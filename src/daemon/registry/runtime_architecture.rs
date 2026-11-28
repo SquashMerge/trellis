@@ -346,19 +346,14 @@ impl CheckoutRuntime {
         };
         let scheduler = resources.scheduler.clone();
         if pin == response.selected_pin(None)? {
-            // A kept outcome, a failure included, built through other mappings never answers
-            // this read: it asks for the current file's core instead.
-            let first = match &current {
-                Some((_, mappings)) if scheduler.architecture_mappings_differ(pin, mappings) => {
-                    exact
+            // An outcome, a kept failure included, built through other mappings never answers
+            // this read; the owner's lookup excludes it under its own lock.
+            return match &current {
+                Some((_, mappings)) => {
+                    scheduler.architecture_core_mapped(pin, mappings, exact, Duration::ZERO, check)
                 }
-                _ => rules,
+                None => scheduler.architecture_core(pin, rules, Duration::ZERO, check),
             };
-            let core = scheduler.architecture_core(pin, first, Duration::ZERO, check)?;
-            if fits(&core) {
-                return Ok(core);
-            }
-            return scheduler.architecture_core(pin, exact, Duration::ZERO, check);
         }
         if let Some(core) =
             scheduler.architecture_core_if_available(pin, Duration::ZERO, &mut || Ok(()))

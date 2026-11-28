@@ -801,17 +801,41 @@ impl DaemonState {
         self.architecture_outcome(pin, rules, wait, check, true)
     }
 
-    /// #1131: whether the outcome, core or kept failure, that a read of `pin` under any rules
-    /// file would take now was built through other specifier mappings than `mappings`.
-    pub(crate) fn architecture_mappings_differ(
-        &self,
+    /// #1131: the outcome of `pin` for a read that resolves references through `mappings`.
+    /// Under one owner lock it takes the newest published outcome, core or kept failure, whose
+    /// build used exactly those mappings, under any rules file. Otherwise it takes what
+    /// `otherwise` answers: the current file's outcome, or no file's, whose key an outcome
+    /// built through other mappings never has.
+    pub(crate) fn architecture_core_mapped(
+        self: &Arc<Self>,
         pin: IndexPin,
         mappings: &[crate::architecture_inputs::SpecifierMapping],
-    ) -> bool {
-        let state = self.architecture.0.state.lock().unwrap();
-        state
-            .answer(pin, CoreRules::Any)
-            .is_some_and(|published| published.specifiers != mappings)
+        otherwise: CoreRules<'_>,
+        wait: Duration,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Arc<ArchitectureCore>> {
+        let owner = &self.architecture.0;
+        {
+            let mut state = owner.state.lock().unwrap();
+            if let Some(index) = state
+                .published
+                .iter()
+                .position(|published| published.key.pin == pin && published.specifiers == mappings)
+            {
+                let published = &state.published[index];
+                let result = match &published.outcome {
+                    Ok(core) => Ok(core.clone()),
+                    Err(failure) => Err(failure.error()),
+                };
+                if published.report_once {
+                    state.published.retain(|p| p.key.pin != pin);
+                }
+                return result;
+            }
+        }
+        // With the lock released: a test publishes an outcome of other mappings here.
+        owner.hook("architecture_mapped_lookup_missed");
+        self.architecture_outcome(pin, otherwise, wait, check, true)
     }
 
     /// Wait for what `architecture_core` would answer, leaving any failure to that read.
@@ -2167,6 +2191,76 @@ mod owner_state_tests {
             specifiers: Vec::new(),
         }
     }
+    /// #1131 review: an outcome published between the owner's observations, here a kept
+    /// `bounded_work` failure of a build that ran through a mapping, never answers a read that
+    /// resolves through no mappings. The read asks for no file's core instead.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_kept_failure_of_other_mappings_published_during_a_lookup_never_answers() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        state.worker_step().unwrap();
+        state.await_architecture_idle_for_tests();
+        let pin = state
+            .store
+            .evidence_response_daemon_local()
+            .and_then(|response| response.selected_pin(None))
+            .unwrap();
+        state.architecture.0.state.lock().unwrap().published.clear();
+        let weak = Arc::downgrade(&state);
+        let injected = Arc::new(AtomicBool::new(false));
+        let once = injected.clone();
+        state.set_architecture_hook_for_tests(Arc::new(move |at| {
+            if at != "architecture_mapped_lookup_missed" || once.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            state
+                .architecture
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .publish(Published {
+                    key: CoreKey {
+                        pin,
+                        rules_hash: Some("mapped".into()),
+                    },
+                    outcome: Err(CoreFailure::of(&anyhow::anyhow!(
+                        "bounded_work: reference owner lookup"
+                    ))),
+                    report_once: false,
+                    specifiers: vec![crate::architecture_inputs::SpecifierMapping {
+                        prefix: "web:".into(),
+                        dir: Some("b".into()),
+                        ..Default::default()
+                    }],
+                });
+        }));
+        let answer = state.architecture_core_mapped(
+            pin,
+            &[],
+            CoreRules::Exactly(None),
+            Duration::ZERO,
+            &mut || Ok(()),
+        );
+        assert!(
+            injected.load(Ordering::Acquire),
+            "the hook published the failure"
+        );
+        match answer {
+            Ok(core) => assert!(core.specifiers().is_empty()),
+            Err(error) => assert!(
+                error.downcast_ref::<ArchitectureBuilding>().is_some(),
+                "the kept failure of other mappings answered: {error:#}"
+            ),
+        }
+        state.set_architecture_hook_for_tests(Arc::new(|_| {}));
+        state.await_architecture_idle_for_tests();
+    }
+
     /// #851 review: a core answers a rule read only under exactly its own rules file. A core
     /// built with a file never answers a read of the checkout once the file is removed, nor a
     /// core built without one a read under a file; a read that uses no rules takes either.
