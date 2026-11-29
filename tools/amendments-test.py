@@ -114,6 +114,43 @@ class Amendments(unittest.TestCase):
             "```\n[#1400](../amendments/contract/1400-new-tool.md)\n```")
         self.assertOneError(tree(contract=fenced).errors(), "does not link to this amendment")
 
+    def test_a_back_link_inside_an_html_comment_does_not_count(self):
+        pointer = "*Amended by [#1400: a new tool](../amendments/contract/1400-new-tool.md).*"
+        for hidden in (f"<!-- {pointer} -->", f"<!--\n{pointer}\n-->",
+                       f"Kept. <!-- note\n{pointer} --> Kept too."):
+            with self.subTest(hidden=hidden):
+                self.assertOneError(tree(contract=CONTRACT.replace(pointer, hidden)).errors(),
+                                    "docs/spec/contract.md#tools does not link to this amendment")
+        # A comment mark inside a code span is text, so the pointer after it counts.
+        coded = CONTRACT.replace(pointer, "Write `<!--` to open a comment. " + pointer)
+        self.assertEqual(tree(contract=coded).errors(), [])
+
+    def test_reference_style_links_resolve_through_their_definitions(self):
+        pointer = "*Amended by [#1400: a new tool](../amendments/contract/1400-new-tool.md).*"
+        cite = "[failures](../../spec/contract.md#failures--codes)"
+        full = CONTRACT.replace(pointer, "*Amended by [#1400: a new tool][a1400].*") + (
+            "\n[a1400]: ../amendments/contract/1400-new-tool.md\n")
+        short = CONTRACT.replace(pointer, "*Amended by [#1400].*") + (
+            "\n[#1400]: ../amendments/contract/1400-new-tool.md\n")
+        cited = AMENDMENT.replace(cite, "[failures][]") + (
+            "\n[Failures]: ../../spec/contract.md#failures--codes\n")
+        self.assertEqual(tree(contract=full, amendment=cited).errors(), [])
+        self.assertEqual(tree(contract=short).errors(), [])
+        cases = {
+            "reference link [failures][gone] has no definition": dict(
+                amendment=AMENDMENT.replace(cite, "[failures][gone]")),
+            "link ../../spec/contract.md#missing: no anchor #missing": dict(
+                amendment=cited.replace("#failures--codes\n", "#missing\n")),
+            "link ../amendments/contract/1401-gone.md: no such file": dict(
+                contract=full + "[old]: ../amendments/contract/1401-gone.md\n"),
+        }
+        for message, args in cases.items():
+            with self.subTest(message=message):
+                self.assertOneError(tree(**args).errors(), message)
+        # A pointer whose definition is missing is no back-link.
+        undefined = CONTRACT.replace(pointer, "*Amended by [#1400: a new tool][a1400].*")
+        self.assertOneError(tree(contract=undefined).errors(), "does not link to this amendment")
+
     def test_an_html_anchor_names_the_heading_below_it(self):
         t = tree(contract=CONTRACT.replace(
             "*Amended by [#1400: a new tool](../amendments/contract/1400-new-tool.md).*\n\n", ""

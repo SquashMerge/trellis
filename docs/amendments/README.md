@@ -24,7 +24,7 @@ The file starts with its title and status header:
 - **Owner ruling:** what the owner ruled, with a link to the ruling
 - **Date:** 2026-11-28
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [Tools](../../mcp-readonly-pilot-contract.md#tools)
+- **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 The amendment's text, as an in-file amendment section would have said it.
 ```
@@ -40,8 +40,9 @@ The amendment's text, as an in-file amendment section would have said it.
 ## The pointer from the contract
 
 In the contract, inside the section that **Amends** names, add one line right after
-the paragraph, bullet or table the amendment changes, with the whole link on that line
-(the check reads links line by line):
+the paragraph, bullet or table the amendment changes. Use an inline link, with the whole
+link on that line (the check reads links line by line). Not a reference-style link: its
+definitions would gather at the end of the file, a shared append point again.
 
 ```markdown
 *Amended by [#1400: a short title](amendments/mcp-readonly-pilot-contract/1400-short-title.md).*
@@ -64,4 +65,5 @@ issue.
 The `checks` lane runs `tools/amendments.py`. It fails when an amendment's header is
 missing or malformed, when the section its **Amends** link names doesn't link back to
 it, or when a link in an amendment, or a link from any file in `docs/` into this
-directory, doesn't resolve.
+directory, doesn't resolve. Reference-style links resolve through their definitions; in an
+amendment, one with no definition fails. A link inside an HTML comment or fenced code doesn't count.

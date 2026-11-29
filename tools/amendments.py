@@ -16,6 +16,8 @@ The check fails when an amendment's header is missing or malformed, when the
 section its Amends link names does not link back to the amendment file, or when
 a link in an amendment file, or a link anywhere in docs/ into docs/amendments,
 does not resolve (file, and heading or <a id> anchor in a Markdown file).
+Reference-style links resolve through their definitions; text inside fenced
+code or an HTML comment is not a link.
 
 Usage: amendments.py [--root DIR] [--index]
   --index prints a Markdown index of the amendments instead of checking.
@@ -40,23 +42,53 @@ LINK = re.compile(r"\[(?:[^\[\]]|\[[^\]]*\])*\]\(<?([^()\s<>]+)>?(?:\s+\"[^\"]*\
 INLINE_CODE = re.compile(r"(`+).*?\1")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 HTML_ANCHOR = re.compile(r"<a\s+(?:id|name)=\"([^\"]+)\"")
+REF_DEF = re.compile(
+    r"^\s{0,3}\[([^\]]+)\]:\s*<?([^\s<>]+)>?(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*$")
+REF_FULL = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])*)\]\[([^\]]*)\]")
+REF_SHORT = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])*)\](?![(\[:])")
 FENCE = re.compile(r"^\s{0,3}(```|~~~)")
 EXTERNAL = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
 
 
+def without_comments(line, inside):
+    """The line with HTML comments cut out, and whether a comment is still open."""
+    # Find comment marks outside code spans; cut them from the line as written.
+    masked = INLINE_CODE.sub(lambda m: " " * len(m.group(0)), line)
+    out, pos = [], 0
+    while True:
+        if inside:
+            end = masked.find("-->", pos)
+            if end < 0:
+                return "".join(out), True
+            pos, inside = end + 3, False
+        else:
+            start = masked.find("<!--", pos)
+            if start < 0:
+                out.append(line[pos:])
+                return "".join(out), False
+            out.append(line[pos:start])
+            pos, inside = start + 4, True
+
+
 def prose_lines(text):
-    """Yields (index, line) for the lines outside fenced code blocks."""
+    """Yields (index, line) outside fenced code blocks, with HTML comments cut out."""
     fence = None
+    comment = False
     for index, line in enumerate(text.splitlines()):
         opened = FENCE.match(line)
         if fence:
             if opened and opened.group(1) == fence:
                 fence = None
             continue
-        if opened:
+        if opened and not comment:
             fence = opened.group(1)
             continue
+        line, comment = without_comments(line, comment)
         yield index, line
+
+
+def label(text):
+    return " ".join(text.split()).lower()
 
 
 def slug(heading):
@@ -92,8 +124,34 @@ class Doc:
                 above = after in spans and all(
                     not l.strip() or HTML_ANCHOR.search(l) for l in all_lines[i + 1:after])
                 self.sections.setdefault(anchor, spans[after] if above else (i, after))
-        self.links = [(i, target) for i, line in lines
-                      for target in LINK.findall(INLINE_CODE.sub("", line))]
+        # links: every target as written (inline links and reference definitions),
+        # for resolving. uses: where each link appears, reference uses resolved to
+        # their definition, for back-links. undefined: [text][ref] with no [ref]:.
+        self.links, self.uses, self.undefined = [], [], []
+        definitions = {}
+        prose = []
+        for i, line in lines:
+            line = INLINE_CODE.sub("", line)
+            m = REF_DEF.match(line)
+            if m:
+                definitions.setdefault(label(m.group(1)), m.group(2))
+                self.links.append((i, m.group(2)))
+            else:
+                prose.append((i, line))
+        for i, line in prose:
+            for m in LINK.finditer(line):
+                self.links.append((i, m.group(1)))
+                self.uses.append((i, m.group(1)))
+            line = LINK.sub(" ", line)
+            for m in REF_FULL.finditer(line):
+                ref = label(m.group(2) or m.group(1))
+                if ref in definitions:
+                    self.uses.append((i, definitions[ref]))
+                else:
+                    self.undefined.append((i, m.group(0)))
+            for m in REF_SHORT.finditer(REF_FULL.sub(" ", line)):
+                if label(m.group(1)) in definitions:
+                    self.uses.append((i, definitions[label(m.group(1))]))
 
 
 class Checker:
@@ -194,8 +252,9 @@ class Checker:
             valid = False
         if not valid:
             self.fail(path, line, f"Date must be YYYY-MM-DD, not {date!r}")
-        line, amends = fields["Amends"]
-        targets = LINK.findall(INLINE_CODE.sub("", amends))
+        line, _ = fields["Amends"]
+        doc = self.doc(path)
+        targets = [t for i, t in doc.uses if i == line]
         if not targets:
             self.fail(path, line, "Amends must link the section it changes")
         for n, target in enumerate(targets):
@@ -214,15 +273,16 @@ class Checker:
                     self.fail(path, None, f"an amendment of {self.rel(contract)} belongs in "
                               f"{(AMENDMENTS / want).as_posix()}/")
             start, stop = self.doc(contract).sections[anchor]
-            back = [i for i, t in self.doc(contract).links if start <= i < stop
+            back = [i for i, t in self.doc(contract).uses if start <= i < stop
                     and (r := self.resolve(contract, t)) and r[0] == path]
             if not back:
                 self.fail(path, line, f"{self.rel(contract)}#{anchor} does not link to this amendment")
-        doc = self.doc(path)
         for i, target in doc.links:
             why = self.broken(path, target)
             if why:
                 self.fail(path, i, f"link {target}: {why}")
+        for i, use in doc.undefined:
+            self.fail(path, i, f"reference link {use} has no definition")
 
     def check_pointers(self):
         """Every link in docs/ (or a top-level Markdown file) into docs/amendments resolves."""
