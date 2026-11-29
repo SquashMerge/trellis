@@ -1,5 +1,9 @@
 # Reviewed architecture rules
 
+> **Amending this contract:** a new amendment goes in its own file under
+> [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
+> Amendments made before #1388 stay where they are.
+
 Trellis checks human-reviewed architecture in the fixed checkout file
 `.trellis/rules.toml`. Checks do not infer layers or write rules. The
 [Architecture workbench](architecture-view.md#review-and-authoring) can author reviewed

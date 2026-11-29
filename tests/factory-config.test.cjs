@@ -446,6 +446,8 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "tools/flaky-patterns-test.py"],
         ["python3", "tools/flaky-patterns.py"],
         ["python3", "tools/rules-ratchet-test.py"],
+        ["python3", "tools/amendments-test.py"],
+        ["python3", "tools/amendments.py"],
         ["python3", "tools/test-selected-test.py"],
         ["python3", "tools/verify-heavy-lease-test.py"],
         ["python3", "tools/ci-verify-test.py"],

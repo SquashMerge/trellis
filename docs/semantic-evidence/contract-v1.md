@@ -1,5 +1,7 @@
 # Semantic evidence and graph-answer contract, v1
 
+> **Amending this contract:** a new amendment goes in its own file under [`docs/amendments/`](../amendments/README.md), linked from the rule it changes (#1388). Amendments made before #1388 stay where they are.
+
 **Status:** prospective, review-complete contract for ratification. It is not a deployed API, storage schema, or production-ID migration. **Proposed amendment:** [Decision 0003](decisions/0003-per-document-occurrence-ids.md) makes occurrence identity per document version and extraction context (`occ:v2`, the only occurrence form) and moves the "never crosses revisions" guarantee onto revision-scoped semantic validity.
 
 This contract describes static evidence measured from one immutable source snapshot. It never claims an execution trace, runtime reachability, or a runtime-complete call graph. All fields are required. A `?` means the field is present and may be `null`; arrays are present and non-null. A v1 consumer rejects unknown fields.
