@@ -127,7 +127,7 @@ A producer plan reads each producer's settings from the project's own files ([#7
 
 - **TypeScript workspaces.** The plan doesn't pass scip-typescript's `--yarn-workspaces` or `--pnpm-workspaces`, so a monorepo's packages are indexed only through the root project and its `references`. Structural import resolution does resolve workspace packages ([#773](https://github.com/SquashMerge/trellis/issues/773)); this limit is about the producer only.
 - **Project references to other file names.** A `references` entry must name a directory holding a `tsconfig.json`, or that file. A reference to another name, such as Vite's `tsconfig.app.json`, refuses the plan. So does a referenced project whose `extends` names an npm package. `--ts-project generated` runs without them.
-- **`rust-analyzer.toml`.** `rust-analyzer scip` 1.98.1 doesn't read it (probed 2026-11-10), so the plan doesn't capture or hash it. Cargo features come from the manifests, or from `--cargo-features`.
+- **`rust-analyzer.toml`.** `rust-analyzer scip` 1.99.1 doesn't read it (probed 2026-11-10 on 1.98.1 and 2026-11-28 on 1.99.1), so the plan doesn't capture or hash it. Cargo features come from the manifests, or from `--cargo-features`.
 - **The Python environment.** The plan doesn't detect or activate a `.venv`.
 
 ## Not in 0.1

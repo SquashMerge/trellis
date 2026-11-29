@@ -499,8 +499,9 @@ fn resolve_java(
     })
 }
 
-/// The toolchain name rustup runs the pinned rust-analyzer on, `1.98.1` for
-/// the pin version `1.98.1 (48a229ce 2026-09-01)`.
+/// The toolchain name rustup runs the pinned rust-analyzer on, `1.99.1` for
+/// the pin version `1.99.1 (58cf8f9c 2026-10-13)`: the `rust-toolchain.toml`
+/// channel (Decision 0017 Amendment 9).
 pub fn rustup_toolchain(pin: &PinnedProducer) -> &str {
     pin.version.split(' ').next().unwrap_or(&pin.version)
 }

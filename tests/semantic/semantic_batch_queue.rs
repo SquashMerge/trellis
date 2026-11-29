@@ -1877,7 +1877,7 @@ fn capped_document_through_import_and_rejoin(
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     index.metadata = Some(metadata).into();
     let mut artifact = index.write_to_bytes().unwrap();
