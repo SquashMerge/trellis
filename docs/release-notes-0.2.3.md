@@ -13,10 +13,10 @@ checkouts:
 - **First-index memory:** the medium synthetic cohort's first-index peak, 0.2.2's largest
   memory regression, halves.
 - **Larger checkouts:** Architecture now builds on the 1,000- and 10,000-file synthetic
-  cohorts, which 0.2.2 refused, within the owner's 2 GiB medium and 7 GiB large budgets.
+  cohorts, which 0.2.2 refused. Their measured build peaks were within the owner's 2 GiB
+  medium and 7 GiB large budgets.
 - **Semantic imports:** a batch import no longer holds readers out for its whole
-  publication. In the #995 measurement, the longest stretch fell from about 25 s to under
-  2 s.
+  publication. In the #995 measurement, the longest stretch fell from about 25 s to 1.9 s.
 - **Fresher evidence:** semantic evidence stays `fresh` after an edit in another
   language.
 - **Daemon stop:** `trellis daemon stop` no longer waits for accepted work to finish, and
@@ -168,7 +168,8 @@ trade-off on 2026-11-25, with trims to follow under
 0.2.2 refused Architecture on the 1,000- and 10,000-file synthetic cohorts with an
 unnamed `bounded_work` ([#1321](https://github.com/SquashMerge/trellis/issues/1321)).
 Owner rulings of 2026-11-26 set Architecture's build-peak targets: **2 GiB on the medium
-cohort and 7 GiB on the large one**. Both cohorts now build within them.
+cohort and 7 GiB on the large one**. In the PRs' measured runs, both cohorts built within
+them.
 
 - **Each bound is named, with the observed value.** The totals report the whole
   revision's value. The CLI prints the bound. MCP says
@@ -235,7 +236,9 @@ ruling on [#995](https://github.com/SquashMerge/trellis/issues/995)).
 
 In the PR's runs, no MCP read or `producer status` failed during either import, against
 10 and 4 `rebuild_in_progress` before. In total, readers wait longer than before
-(46 / 50 s, against 24.7 / 23.4 s), but in pieces of 2 s or less.
+(46 / 50 s, against 24.7 / 23.4 s), but in short pieces. The longest measured were
+1.9 s and 1.5 s in the two imports. The pre-write transactions are capped by row count;
+no time bound is imposed.
 
 ### Costs
 
@@ -398,10 +401,11 @@ and K1), a rules file can map import specifiers to files and declare cross-app u
   `recovery_required`. `producer plan` now waits for the first head, as `status` does,
   bounded at 90 s ([#1343](https://github.com/SquashMerge/trellis/pull/1343),
   [#1324](https://github.com/SquashMerge/trellis/issues/1324)).
-- **Revisions owed at retirement are released on reactivation.** When startup
-  reconciliation succeeds, the worker now runs a release pass before it reports `Ready`.
-  Before, the pass waited one 60-second maintenance interval, and a stop or quick
-  retirement in that window left the debt in place. The 15-minute grace is unchanged
+- **Revisions owed at retirement are released on reactivation.** Startup reconciliation
+  makes the release pass due immediately. It runs at the first idle maintenance
+  opportunity after reconciliation instead of waiting a full 60-second cadence. Before, a
+  stop or quick retirement in that window left the debt in place. The 15-minute grace is
+  unchanged
   ([#1366](https://github.com/SquashMerge/trellis/pull/1366),
   [#1291](https://github.com/SquashMerge/trellis/issues/1291)).
 - **The private socket directory is removed:** a data root too long for
@@ -572,7 +576,8 @@ See [known limitations](known-limitations.md) before relying on the results. The
 unchanged from [0.2.2](release-notes-0.2.2.md#known-limitations), except:
 
 - **Architecture on large checkouts** now builds up to a stored total of 2 GiB. The
-  10,000-file synthetic cohort charges 1.494 GiB and builds within its 7 GiB budget. The
+  10,000-file synthetic cohort charges 1.494 GiB; in the measured runs it built within its
+  7 GiB budget, at 6.81–6.89 GiB. The
   medium cohort's margin is thin by the daemon's whole-run peak: 1.93 GiB against 2 GiB,
   at n=1. The 7 GiB large budget is a target for measured codebases, not a hard ceiling.
   Decoded rows take about 2.4× their charge, so a revision shaped like that cohort at the
@@ -581,9 +586,11 @@ unchanged from [0.2.2](release-notes-0.2.2.md#known-limitations), except:
 - **A document over 2 MiB has no Architecture detail.** Indexed under a raised
   `--max-file-bytes`, it contributes only its file module, listed in `partialFiles` as
   `oversized` (#1321).
-- **Reads pause briefly while an import publishes.** The import's short pre-write
-  transactions and its publication each hold readers out for 2 s or less. An MCP call that
-  can't outlast one answers the retryable `rebuild_in_progress`
+- **Reads pause briefly while an import publishes.** The import's pre-write transactions,
+  capped by row count, and its publication each hold readers out while they commit. No
+  time bound is imposed. The longest pauses measured were 1.9 s and 1.5 s in the two
+  measured imports. An MCP call that can't outlast one answers the retryable
+  `rebuild_in_progress`
   ([#995](https://github.com/SquashMerge/trellis/issues/995)).
 - **The memory regressions** of 0.2.2 are reduced, as described [above](#less-memory).
   This release's own [costs](#costs) are listed above.
