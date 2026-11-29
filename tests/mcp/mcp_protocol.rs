@@ -4095,7 +4095,21 @@ fn earlier_call_is_decided_while_a_later_final_check_stalls(hold_stage: &'static
         None,
         true,
     );
-    let warm = peer.ask(serde_json::from_slice(&describe_frame(json!(1), Some(&linked))).unwrap());
+    // The warm-up's selection runs Git lookups that are each bounded in wall
+    // time, so on a loaded host it can answer the contract's retryable
+    // `unavailable` (#973). Like any client, the warm-up asks again.
+    let backstop = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    let warm = loop {
+        let warm =
+            peer.ask(serde_json::from_slice(&describe_frame(json!(1), Some(&linked))).unwrap());
+        let error = &warm["result"]["structuredContent"]["error"];
+        if error["code"] != "workspace_selection_failed"
+            || error["reason"] != "unavailable"
+            || std::time::Instant::now() >= backstop
+        {
+            break warm;
+        }
+    };
     tool(&warm, None, true);
     armed.store(true, Ordering::Release);
     peer.send_raw(&describe_frame(json!("B"), None));
