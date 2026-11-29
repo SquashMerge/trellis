@@ -164,13 +164,20 @@ pub(super) fn extract(
     }
     // All mounts must be known before emitting any route, even across documents.
     let mut child_tables = BTreeSet::new();
+    let mut root_tables = BTreeSet::new();
     for (at, node) in aiohttp_calls {
-        if let Some(table) = reading.aiohttp_child_table(at, node, work, check)? {
-            child_tables.insert(table);
+        if let Some((child, tables)) = reading.aiohttp_attached_tables(at, node, work, check)? {
+            if child {
+                child_tables.extend(tables);
+            } else {
+                root_tables.extend(tables);
+            }
         }
         reading.aiohttp_registration(at, node, work, check)?;
     }
-    roots.retain(|(key, kind)| *kind != Kind::AioTable || !child_tables.contains(key));
+    roots.retain(|(key, kind)| {
+        *kind != Kind::AioTable || !child_tables.contains(key) || root_tables.contains(key)
+    });
     reading.mount(&roots, &sites, &edges, work, check)?;
     reading.django(urlconfs, work, check)?;
     let mut found = reading.found;
@@ -532,14 +539,15 @@ impl<'t> Reading<'_, 't> {
         Ok(())
     }
 
-    /// Tables attached to mounted children must not be emitted as bare roots.
-    fn aiohttp_child_table(
+    /// Track table attachments per Application: a root attachment survives even
+    /// when the same table is also attached to an omitted mounted child.
+    fn aiohttp_attached_tables(
         &self,
         doc: usize,
         call: Node<'t>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<Key>> {
+    ) -> Result<Option<(bool, Vec<Key>)>> {
         let d = &self.py.docs[doc];
         if call.has_error() || test_span(d.input, &range(call)) {
             return Ok(None);
@@ -556,27 +564,47 @@ impl<'t> Reading<'_, 't> {
         if d.reader().text(attribute) != "add_routes" {
             return Ok(None);
         }
-        let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, owner, work)?
-        else {
+        let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, owner, work)? else {
             return Ok(None);
         };
-        if !self.aiohttp_children.contains(&(at, name)) {
+        if !self
+            .object(at, &name, work, check)?
+            .is_some_and(|object| object.kind == Kind::AioApp)
+        {
             return Ok(None);
         }
+        let child = self.aiohttp_children.contains(&(at, name));
         let Some(args) = Args::of(call, d.reader().source) else {
             return Ok(None);
         };
-        let Arg::Given(table) = args.get("routes", Some(0)) else {
+        let Arg::Given(routes) = args.get("routes", Some(0)) else {
             return Ok(None);
         };
-        let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, table, work)?
-        else {
-            return Ok(None);
+        // A table is iterable. Inside a list only an unpacked table attaches its
+        // entries; a plain [table] is not a valid aiohttp route list.
+        let expressions = if routes.kind() == "list" {
+            named(routes)
+                .filter(|entry| entry.kind() == "list_splat")
+                .filter_map(|entry| named(entry).next())
+                .collect::<Vec<_>>()
+        } else {
+            vec![routes]
         };
-        Ok(self
-            .object(at, &name, work, check)?
-            .filter(|object| object.kind == Kind::AioTable)
-            .map(|_| (at, name)))
+        let mut tables = Vec::new();
+        for table in expressions {
+            check()?;
+            charge(work, 1)?;
+            let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, table, work)? else {
+                continue;
+            };
+            if self
+                .object(at, &name, work, check)?
+                .is_some_and(|object| object.kind == Kind::AioTable)
+            {
+                tables.push((at, name));
+            }
+        }
+        Ok(Some((child, tables)))
     }
 
     fn aiohttp_registration(

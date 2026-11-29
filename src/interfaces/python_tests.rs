@@ -291,6 +291,8 @@ fn aiohttp_mounted_child_route_tables_never_emit_bare_routes() {
         for attachment in [
             "child.add_routes(child_routes)",
             "child.add_routes(routes=child_routes)",
+            "child.add_routes([*child_routes])",
+            "child.add_routes(routes=[*child_routes])",
         ] {
             let source = format!(
                 "from aiohttp import web\napp = web.Application()\nchild = web.Application()\nchild_routes = web.RouteTableDef()\nasync def root_handler(request): pass\napp.router.add_get(\"/root\", root_handler)\n@child_routes.get(\"/child\")\nasync def child_handler(request): pass\n{attachment}\n{mount}\n"
@@ -327,6 +329,50 @@ fn aiohttp_imported_child_tables_are_suppressed_after_all_mounts_are_known() {
             routes(&documents),
             ["GET /root <- svc/z_mount.py:root_handler"]
         );
+    }
+}
+
+#[test]
+fn aiohttp_shared_tables_preserve_root_attachments() {
+    for child_routes in ["shared", "[*shared]"] {
+        for root_routes in ["shared", "[*shared]"] {
+            let source = format!(
+                "from aiohttp import web\napp = web.Application()\nchild = web.Application()\nshared = web.RouteTableDef()\nasync def root_handler(request): pass\napp.router.add_get(\"/root\", root_handler)\n@shared.get(\"/shared\")\nasync def shared_handler(request): pass\napp.add_routes({root_routes})\nchild.add_routes({child_routes})\napp.add_subapp(\"/api\", child)\n"
+            );
+            assert_eq!(
+                routes(&[("svc/app.py", &source)]),
+                [
+                    "GET /root <- svc/app.py:root_handler",
+                    "GET /shared <- svc/app.py:shared_handler"
+                ],
+                "root={root_routes}; child={child_routes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn aiohttp_imported_unpacked_tables_preserve_only_root_attachments() {
+    let table = (
+        "svc/a_table.py",
+        "from aiohttp import web\nshared = web.RouteTableDef()\n@shared.get(\"/shared\")\nasync def handler(request): pass\n",
+    );
+    let child = (
+        "svc/b_child.py",
+        "from aiohttp import web\nfrom .a_table import shared as imported\nchild = web.Application()\nchild.add_routes([*imported])\n",
+    );
+    for root_attachment in ["", "app.add_routes([*shared])"] {
+        let source = format!(
+            "from aiohttp import web\nfrom .a_table import shared\nfrom .b_child import child\napp = web.Application()\nasync def root_handler(request): pass\napp.router.add_get(\"/root\", root_handler)\n{root_attachment}\napp.add_subapp(\"/api\", child)\n"
+        );
+        let mount = ("svc/z_mount.py", source.as_str());
+        let mut expected = vec!["GET /root <- svc/z_mount.py:root_handler"];
+        if !root_attachment.is_empty() {
+            expected.push("GET /shared <- svc/a_table.py:handler");
+        }
+        for documents in [[table, child, mount], [mount, child, table]] {
+            assert_eq!(routes(&documents), expected, "{root_attachment}");
+        }
     }
 }
 
