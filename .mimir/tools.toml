@@ -1,0 +1,10 @@
+version = 1
+
+# Decision 0017: same pin and integrity as tools/extraction/package-lock.json.
+# When Decision 0017 bumps scip-typescript, update this entry in the same change.
+[[tool]]
+kind = "npm"
+package = "@sourcegraph/scip-typescript"
+version = "0.4.0"
+integrity = "sha512-k+AtsrqmS41Sd5qjkZlHcmvoSQIvBOonRj4jpgp0KNFM6aqvMGpdSuPUqrUcg8ENTKjUbfaUVszgQwq3bCOvwA=="
+bin = "scip-typescript"
