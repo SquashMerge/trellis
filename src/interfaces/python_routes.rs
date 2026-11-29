@@ -2,6 +2,10 @@
 //! router objects, under the prefixes their registrations mount them at, and Django URL
 //! patterns reached from a `ROOT_URLCONF`. Objects, mounts and views are followed across
 //! documents only through bindings that resolve; anything else registers nothing.
+//! aiohttp sub-applications named by `add_subapp` or `add_domain` are omitted until
+//! their mounts can be followed. RouteTableDef `route` and `view` decorators are unsupported.
+//! Broad `.add_`/`.router` candidate words retain registrations in documents that import
+//! an evidenced router without importing aiohttp themselves.
 use super::js::verb;
 use super::python::{Arg, Args, Bound, Python, Target, named, visit};
 use super::{
@@ -92,6 +96,7 @@ struct Reading<'p, 't> {
     py: &'p Python<'t>,
     handlers: Vec<OnceCell<Handlers>>,
     found: Vec<Found>,
+    aiohttp_children: BTreeSet<Key>,
 }
 
 fn range(node: Node<'_>) -> Range {
@@ -112,7 +117,9 @@ pub(super) fn extract(
         py,
         handlers: (0..py.docs.len()).map(|_| OnceCell::new()).collect(),
         found: Vec::new(),
+        aiohttp_children: BTreeSet::new(),
     };
+    let mut aiohttp_calls = Vec::new();
     let mut sites: BTreeMap<Key, Vec<Site>> = BTreeMap::new();
     let mut edges: BTreeMap<Key, Vec<Edge>> = BTreeMap::new();
     let mut roots: Vec<(Key, Kind)> = Vec::new();
@@ -151,8 +158,13 @@ pub(super) fn extract(
         }
         for node in calls {
             reading.registration(at, node, &mut edges, work, check)?;
-            reading.aiohttp_registration(at, node, work, check)?;
+            reading.aiohttp_child(at, node, work, check)?;
+            aiohttp_calls.push((at, node));
         }
+    }
+    // All mounts must be known before emitting any route, even across documents.
+    for (at, node) in aiohttp_calls {
+        reading.aiohttp_registration(at, node, work, check)?;
     }
     reading.mount(&roots, &sites, &edges, work, check)?;
     reading.django(urlconfs, work, check)?;
@@ -474,7 +486,45 @@ impl<'t> Reading<'_, 't> {
         };
         Ok(self
             .object(at, &name, work, check)?
-            .is_some_and(|object| object.kind == Kind::AioApp))
+            .is_some_and(|object| object.kind == Kind::AioApp)
+            && !self.aiohttp_children.contains(&(at, name)))
+    }
+
+    /// Conservatively omit resolved children, even when the prefix is unreadable.
+    fn aiohttp_child(
+        &mut self,
+        doc: usize,
+        call: Node<'t>,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let d = &self.py.docs[doc];
+        if call.has_error() || test_span(d.input, &range(call)) {
+            return Ok(());
+        }
+        let Some(function) = call.child_by_field_name("function") else {
+            return Ok(());
+        };
+        let Some(attribute) = function.child_by_field_name("attribute") else {
+            return Ok(());
+        };
+        if !matches!(d.reader().text(attribute), "add_subapp" | "add_domain") {
+            return Ok(());
+        }
+        let Some(args) = Args::of(call, d.reader().source) else {
+            return Ok(());
+        };
+        let Arg::Given(child) = args.get("subapp", Some(1)) else {
+            return Ok(());
+        };
+        if let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, child, work)?
+            && self
+                .object(at, &name, work, check)?
+                .is_some_and(|object| object.kind == Kind::AioApp)
+        {
+            self.aiohttp_children.insert((at, name));
+        }
+        Ok(())
     }
 
     fn aiohttp_registration(

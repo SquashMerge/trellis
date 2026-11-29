@@ -241,6 +241,47 @@ fn aiohttp_router_variables_can_be_imported_from_an_evidenced_application() {
 }
 
 #[test]
+fn aiohttp_subapplications_never_emit_bare_routes() {
+    for mount in [
+        "app.add_subapp(\"/api\", child)",
+        "app.add_subapp(prefix, child)",
+        "app.add_subapp(prefix=\"/api\", subapp=child)",
+        "app.add_domain(\"example.com\", child)",
+        "app.add_domain(domain=domain, subapp=child)",
+    ] {
+        let source = format!(
+            "from aiohttp import web\napp = web.Application()\nchild = web.Application()\nrouter = child.router\nasync def handler(request): pass\napp.router.add_get(\"/root\", handler)\nchild.router.add_get(\"/bare\", handler)\nrouter.add_post(\"/alias\", handler)\nchild.add_routes([web.get(\"/list\", handler)])\n{mount}\n"
+        );
+        assert_eq!(
+            routes(&[("svc/app.py", &source)]),
+            ["GET /root <- svc/app.py:handler"],
+            "{mount}"
+        );
+    }
+}
+
+#[test]
+fn aiohttp_imported_subapplication_mounts_suppress_earlier_registrations() {
+    assert_eq!(
+        routes(&[
+            (
+                "svc/a_child.py",
+                "from aiohttp import web\nchild = web.Application()\nrouter = child.router\nasync def handler(request): pass\nchild.router.add_get(\"/bare\", handler)\nchild.add_routes([web.post(\"/list\", handler)])\n"
+            ),
+            (
+                "svc/b_registration.py",
+                "from .a_child import router\nasync def handler(request): pass\nrouter.add_get(\"/alias\", handler)\n"
+            ),
+            (
+                "svc/z_mount.py",
+                "from aiohttp import web\nfrom .a_child import child as imported\napp = web.Application()\nasync def handler(request): pass\napp.router.add_get(\"/root\", handler)\napp.add_subapp(\"/api\", imported)\n"
+            ),
+        ]),
+        ["GET /root <- svc/z_mount.py:handler"]
+    );
+}
+
+#[test]
 fn aiohttp_unproven_receivers_and_dynamic_arguments_register_nothing() {
     let prelude = "from aiohttp import web\napp = web.Application()\nroutes = web.RouteTableDef()\nasync def handler(request): pass\n";
     for invalid in [
