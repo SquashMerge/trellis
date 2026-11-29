@@ -151,6 +151,33 @@ class Amendments(unittest.TestCase):
         undefined = CONTRACT.replace(pointer, "*Amended by [#1400: a new tool][a1400].*")
         self.assertOneError(tree(contract=undefined).errors(), "does not link to this amendment")
 
+    def test_an_image_is_no_back_link_but_its_target_must_resolve(self):
+        pointer = "*Amended by [#1400: a new tool](../amendments/contract/1400-new-tool.md).*"
+        for image, extra in (("![#1400](../amendments/contract/1400-new-tool.md)", ""),
+                             ("![#1400][a1400]", "\n[a1400]: ../amendments/contract/1400-new-tool.md\n")):
+            with self.subTest(image=image):
+                self.assertOneError(tree(contract=CONTRACT.replace(pointer, image) + extra).errors(),
+                                    "docs/spec/contract.md#tools does not link to this amendment")
+        broken = CONTRACT.replace("Bounds.", "Bounds. ![x](../amendments/contract/1401-gone.png)")
+        self.assertOneError(tree(contract=broken).errors(),
+                            "link ../amendments/contract/1401-gone.png: no such file")
+
+    def test_a_definition_may_wrap_its_target_onto_the_next_line(self):
+        pointer = "*Amended by [#1400: a new tool](../amendments/contract/1400-new-tool.md).*"
+        cite = "[failures](../../spec/contract.md#failures--codes)"
+        uses = CONTRACT.replace(pointer, "*Amended by [#1400: a new tool][a1400].*")
+        for definition in ("[a1400]:\n  ../amendments/contract/1400-new-tool.md\n",
+                           "[a1400]:\n  <../amendments/contract/1400-new-tool.md> \"Title\"\n",
+                           "[a1400]: ../amendments/contract/1400-new-tool.md\n  'Title'\n"):
+            with self.subTest(definition=definition):
+                cited = AMENDMENT.replace(cite, "[failures][]") + (
+                    "\n[Failures]:\n    ../../spec/contract.md#failures--codes 'Title'\n")
+                self.assertEqual(tree(contract=uses + "\n" + definition, amendment=cited).errors(), [])
+        broken = uses + "\n[a1400]:\n  ../amendments/contract/1400-new-tool.md\n" + (
+            "[old]:\n  ../amendments/contract/1401-gone.md\n")
+        self.assertOneError(tree(contract=broken).errors(),
+                            "link ../amendments/contract/1401-gone.md: no such file")
+
     def test_an_html_anchor_names_the_heading_below_it(self):
         t = tree(contract=CONTRACT.replace(
             "*Amended by [#1400: a new tool](../amendments/contract/1400-new-tool.md).*\n\n", ""

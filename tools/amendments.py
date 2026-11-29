@@ -38,12 +38,17 @@ FIELD = re.compile(r"^- \*\*([A-Za-z ]+):\*\*(.*)$")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ISSUE_LINK = re.compile(
     r"\[#(\d+)\]\(https://github\.com/SquashMerge/trellis/issues/(\d+)(?:#[^)\s]*)?\)")
-LINK = re.compile(r"\[(?:[^\[\]]|\[[^\]]*\])*\]\(<?([^()\s<>]+)>?(?:\s+\"[^\"]*\")?\)")
+LINK = re.compile(
+    r"(!?)\[(?:[^\[\]]|\[[^\]]*\])*\]\(<?([^()\s<>]+)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
+IMAGE_REF = re.compile(r"!\[(?:[^\[\]]|\[[^\]]*\])*\](?:\[[^\]]*\])?")
 INLINE_CODE = re.compile(r"(`+).*?\1")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 HTML_ANCHOR = re.compile(r"<a\s+(?:id|name)=\"([^\"]+)\"")
-REF_DEF = re.compile(
-    r"^\s{0,3}\[([^\]]+)\]:\s*<?([^\s<>]+)>?(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*$")
+TITLE_OPT = r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*$"
+REF_DEF = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*<?([^\s<>]+)>?" + TITLE_OPT)
+# CommonMark lets the destination start on the line after `[ref]:`.
+REF_OPEN = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*$")
+REF_DEST = re.compile(r"^\s*<?([^\s<>]+)>?" + TITLE_OPT)
 REF_FULL = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])*)\]\[([^\]]*)\]")
 REF_SHORT = re.compile(r"\[((?:[^\[\]]|\[[^\]]*\])*)\](?![(\[:])")
 FENCE = re.compile(r"^\s{0,3}(```|~~~)")
@@ -130,19 +135,32 @@ class Doc:
         self.links, self.uses, self.undefined = [], [], []
         definitions = {}
         prose = []
-        for i, line in lines:
-            line = INLINE_CODE.sub("", line)
-            m = REF_DEF.match(line)
-            if m:
-                definitions.setdefault(label(m.group(1)), m.group(2))
-                self.links.append((i, m.group(2)))
+        cleaned = [(i, INLINE_CODE.sub("", line)) for i, line in lines]
+        n = 0
+        while n < len(cleaned):
+            i, line = cleaned[n]
+            n += 1
+            one = REF_DEF.match(line)
+            opened = REF_OPEN.match(line)
+            after = cleaned[n] if n < len(cleaned) and cleaned[n][0] == i + 1 else None
+            wrapped = opened and after and REF_DEST.match(after[1])
+            if wrapped:
+                ref, target, i = opened.group(1), wrapped.group(1), after[0]
+                n += 1
+            elif one:
+                ref, target = one.groups()
             else:
                 prose.append((i, line))
+                continue
+            definitions.setdefault(label(ref), target)
+            self.links.append((i, target))
         for i, line in prose:
             for m in LINK.finditer(line):
-                self.links.append((i, m.group(1)))
-                self.uses.append((i, m.group(1)))
-            line = LINK.sub(" ", line)
+                # An image's target must resolve, but an image is no back-link.
+                self.links.append((i, m.group(2)))
+                if not m.group(1):
+                    self.uses.append((i, m.group(2)))
+            line = IMAGE_REF.sub(" ", LINK.sub(" ", line))
             for m in REF_FULL.finditer(line):
                 ref = label(m.group(2) or m.group(1))
                 if ref in definitions:
