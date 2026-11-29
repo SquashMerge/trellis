@@ -28,6 +28,15 @@ if (process.env.TRELLIS_SEQUENCE_CLEANUP_CHILD === "1") {
   });
 } else {
   const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // #661: kill(pid, 0) also finds a dead process that is not yet reaped. Its ps
+  // row, without the environment, says which: stat Z is an unreaped zombie.
+  const processRow = async pid => {
+    try {
+      const row = (await H.run("ps", ["-o", "pid=,ppid=,lstart=,stat=,command=", "-p", String(pid)])).stdout.trim();
+      const stat = row.match(/^\d+\s+\d+\s+(?:\S+\s+){5}(\S+)/)?.[1] ?? "";
+      return `${stat.startsWith("Z") ? "unreaped zombie" : "running"} (${row})`;
+    } catch (error) { return `no ps row (${error.message.split("\n")[0]})`; }
+  };
   let unrelatedPaths;
   test.before(async () => {
     await H.setup();
@@ -179,10 +188,13 @@ if (process.env.TRELLIS_SEQUENCE_CLEANUP_CHILD === "1") {
         ]);
         assert.ok(alive(owned.pid), "detached fixture daemon is running before teardown");
         if (action.startsWith("SIG")) child.kill(action); else child.send(action);
-        const [code] = await exited;
-        assert.equal(alive(owned.pid), false, `test-owned daemon ${owned.pid} leaked after ${action}`);
-        assert.equal(alive(owned.servePid), false, "owned serve client is stopped before daemon inventory");
-        assert.equal(code, action === "SIGTERM" ? 143 : action === "SIGINT" ? 130 : action === "fail" ? 1 : 0, stderr);
+        const [code, exitSignal] = await exited;
+        // A leak names the daemon's state and how the fixture exited, so a
+        // cleanup that failed early is not hidden behind the leak (#661).
+        const exit = `fixture exited ${code ?? exitSignal}; stderr: ${stderr}`;
+        if (alive(owned.pid)) assert.fail(`test-owned daemon ${owned.pid} leaked after ${action}: ${await processRow(owned.pid)}; ${exit}`);
+        assert.equal(alive(owned.servePid), false, `owned serve client is stopped before daemon inventory; ${exit}`);
+        assert.equal(code, action === "SIGTERM" ? 143 : action === "SIGINT" ? 130 : action === "fail" ? 1 : 0, exit);
         assert.equal(existsSync(dirname(owned.binary)), false, "suite binary is removed only after daemon exit");
         assert.ok(alive(unrelated.pid), "unrelated process survives fixture cleanup");
       } finally {
