@@ -368,7 +368,7 @@ fn aiohttp_imported_unpacked_tables_preserve_only_root_attachments() {
         let mount = ("svc/z_mount.py", source.as_str());
         let mut expected = vec!["GET /root <- svc/z_mount.py:root_handler"];
         if !root_attachment.is_empty() {
-            expected.push("GET /shared <- svc/a_table.py:handler");
+            expected.insert(0, "GET /shared <- svc/a_table.py:handler");
         }
         for documents in [[table, child, mount], [mount, child, table]] {
             assert_eq!(routes(&documents), expected, "{root_attachment}");
