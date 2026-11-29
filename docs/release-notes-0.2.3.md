@@ -2,7 +2,7 @@
 
 **Version:** `0.2.3`. **Release date:** on tag. These notes cover pull requests merged
 after the [0.2.2 release](release-notes-0.2.2.md) (tag `v0.2.2`) through
-[PR #1395](https://github.com/SquashMerge/trellis/pull/1395). This release trims the memory
+[PR #1385](https://github.com/SquashMerge/trellis/pull/1385), the last to merge. This release trims the memory
 that 0.2.2's incremental Architecture snapshot kept, and makes Architecture work on larger
 checkouts:
 
@@ -21,6 +21,8 @@ checkouts:
   language.
 - **Daemon stop:** `trellis daemon stop` no longer waits for accepted work to finish, and
   clients that arrive during a stop wait for the next daemon.
+- **Rules:** a rules file can map virtual import specifiers to files, and an app can
+  declare which layers of another app it may use, so that use is judged.
 
 The MCP `toolVersion` goes from **34 to 37**. The native extractor stays `native-v20` and
 `metricsVersion` stays `metrics:v1`. The index schema goes from **49 to 50**, so every
@@ -311,6 +313,44 @@ Some figures rose:
   (#1352, below).
 - **`bounded_work` names its bound** in every tool that returns it (#1357, above).
 
+## Rules
+
+By owner ruling on [#1131](https://github.com/SquashMerge/trellis/issues/1131) (options R2
+and K1), a rules file can map import specifiers to files and declare cross-app use
+([#1385](https://github.com/SquashMerge/trellis/pull/1385)).
+
+- **`[[specifiers]]` maps import specifiers to files.** It is an optional top-level key:
+  an array of tables with `prefix` (required), `dir`, `suffix` (only with `dir`) and
+  `exact`. An entry needs `dir` or `exact`, and no prefix may start another.
+  - JavaScript and TypeScript resolution consults the mappings first, before tsconfig
+    `paths`, `baseUrl`, workspaces and package labels.
+  - An `exact` name gives its file; otherwise the file is `dir/<name><suffix>`. The path
+    is literal, with no extension or `index` candidates.
+  - A mapping owns its prefix. A name it can't place is unresolved with
+    `javascript_specifier_unmapped`. A mapped path that is no indexed script is unresolved
+    with `javascript_specifier_not_indexed`. Neither falls back to a package label.
+  - A read that loads no rules, such as a plain `trellis_references`, takes the mappings
+    from the checkout's rules file. They never change a semantic producer's tsconfig. A
+    checkout without mappings does the same reference work as before.
+- **`may_use` judges declared cross-app use.** It is an optional key of an authored
+  `[apps.<name>]` table, for example `may_use = { web = ["web-pure", "web-adapters"] }`.
+  For a `$layers` pair whose layers share no app, the declaring app's direction is
+  judged:
+  - it conforms when an app of the source layer declares `may_use` of the destination's
+    app and lists the destination layer;
+  - it deviates when that app declares `may_use` of the destination's app but lists other
+    layers;
+  - it stays `unknown`/`cross_app` when nothing is declared, as before.
+
+  Judged pairs still count under `noApp`, and the Architecture view still draws no layer
+  edge between apps. A bad `may_use` is a located `invalid_rules`.
+- **Trellis's own rules file** maps `trellis-web:`, so the Herdr mod's 16 `trellis-web:`
+  imports resolve to `web/` files. By owner ruling, the `web` app's layer is split into
+  `web-controllers`, `web-adapters` and `web-pure`. The mod app declares
+  `may_use` of `web-pure` and `web-adapters`, and all 14 mod → web pairs conform. The two
+  data imports, `tokens` and `controls`, stay unresolved with
+  `javascript_specifier_not_indexed`.
+
 ## Daemon, CLI and storage
 
 - **`trellis daemon stop` cancels accepted work instead of draining it.** Startup
@@ -427,6 +467,9 @@ Some figures rose:
   [#1389](https://github.com/SquashMerge/trellis/issues/1389)).
 - **Tooling:** `/target-ratchet/` is ignored
   ([#1346](https://github.com/SquashMerge/trellis/pull/1346)).
+- **Agent images:** `.mimir/tools.toml` pins scip-typescript 0.4.0 for the agent images
+  mimir builds. Nothing reads it until a later mimir release
+  ([#1398](https://github.com/SquashMerge/trellis/pull/1398)).
 - **Dependencies:**
   - `@agentclientprotocol/claude-agent-acp` 0.110.1 and `@agentclientprotocol/sdk` 2.9.1,
     used by the selection tooling
@@ -452,7 +495,11 @@ Trellis is pre-release; there is no backward compatibility.
     - a head move during an Architecture wait answers `building` (#1329);
     - a recreate after upgrade answers `index_not_ready` (#1324);
     - semantic imports no longer answer `rebuild_in_progress` for most of their
-      publication (#995).
+      publication (#995);
+    - `trellis_references` and the rules tools can report the new unresolved reasons
+      `javascript_specifier_unmapped` and `javascript_specifier_not_indexed`, and pairs
+      judged under `may_use` conform or deviate instead of staying `cross_app`
+      (#1131).
 - **Native extractor stays `native-v20`; `metricsVersion` stays `metrics:v1`.**
 - **Index schema 49 → 50.** Stored freshness rows were computed under the old rule (#1327).
   An older index is recreated, not migrated, so every checkout is re-indexed on first use.
@@ -474,8 +521,10 @@ Trellis is pre-release; there is no backward compatibility.
     daemon (#1293).
   - `producer plan` waits up to 90 s for the first head (#1324).
   - GC is hourly. `/api/checkouts` leaves out deleted roots and has a fixed order (#1316).
-- **Durable state and configuration** are unchanged: `requests.db`, producer state,
-  `.trellis/rules.toml` and `.trellis/producers.toml`. GC keeps two cache-wide schedule
+- **Durable state and configuration:** `requests.db`, producer state and
+  `.trellis/producers.toml` are unchanged. `.trellis/rules.toml` gains two optional keys,
+  the top-level `[[specifiers]]` and an authored app's `may_use` (#1131); a file without
+  them reads as before. GC keeps two cache-wide schedule
   stamps, `gc-last-attempt` and `gc-last-run`. A stop leaves a claimed request `running`
   for the next activation, which already completes interrupted claims.
 - **Contract amendments:**
@@ -495,10 +544,12 @@ Trellis is pre-release; there is no backward compatibility.
     - #1324: recreate as `index_not_ready`;
     - #1293: T03, explicit stop and clients during a stop.
   - The [MCP contract](mcp-readonly-pilot-contract.md): #1329, #1278, #1321, #994, #1313
-    (the skipped eager build) and #1293.
-  - [Architecture view](architecture-view.md): #1315, #1329, #1278, #1321 and #1313.
+    (the skipped eager build), #1293 and #1131 (the references reasons and judged pairs).
+  - [Architecture view](architecture-view.md): #1315, #1329, #1278, #1321, #1313 and
+    #1131.
   - [rules.md](rules.md): #1321, the named bounds, the stored total and its 2 GiB limit,
-    and `oversized`; #1359, the References allowance.
+    and `oversized`; #1359, the References allowance; #1131, `[[specifiers]]` and
+    `may_use`.
   - [daemon-v1.md](daemon-v1.md): #1316, `/api/checkouts`.
   - [semantic-search-candle.md](semantic-search-candle.md) and
     [releases.md](releases.md): #1323, the restored reference corpus and its per-release
