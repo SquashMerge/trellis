@@ -40,7 +40,8 @@ The amendment's text, as an in-file amendment section would have said it.
 ## The pointer from the contract
 
 In the contract, inside the section that **Amends** names, add one line right after
-the paragraph, bullet or table the amendment changes:
+the paragraph, bullet or table the amendment changes, with the whole link on that line
+(the check reads links line by line):
 
 ```markdown
 *Amended by [#1400: a short title](amendments/mcp-readonly-pilot-contract/1400-short-title.md).*
