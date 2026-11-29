@@ -584,8 +584,9 @@ impl<'t> Reading<'_, 't> {
         // entries; a plain [table] is not a valid aiohttp route list.
         let expressions = if routes.kind() == "list" {
             named(routes)
+                .into_iter()
                 .filter(|entry| entry.kind() == "list_splat")
-                .filter_map(|entry| named(entry).next())
+                .filter_map(|entry| named(entry).into_iter().next())
                 .collect::<Vec<_>>()
         } else {
             vec![routes]
