@@ -282,6 +282,55 @@ fn aiohttp_imported_subapplication_mounts_suppress_earlier_registrations() {
 }
 
 #[test]
+fn aiohttp_mounted_child_route_tables_never_emit_bare_routes() {
+    for mount in [
+        "app.add_subapp(\"/api\", child)",
+        "app.add_subapp(prefix=prefix, subapp=child)",
+        "app.add_domain(\"example.com\", child)",
+    ] {
+        for attachment in [
+            "child.add_routes(child_routes)",
+            "child.add_routes(routes=child_routes)",
+        ] {
+            let source = format!(
+                "from aiohttp import web\napp = web.Application()\nchild = web.Application()\nchild_routes = web.RouteTableDef()\nasync def root_handler(request): pass\napp.router.add_get(\"/root\", root_handler)\n@child_routes.get(\"/child\")\nasync def child_handler(request): pass\n{attachment}\n{mount}\n"
+            );
+            assert_eq!(
+                routes(&[("svc/app.py", &source)]),
+                ["GET /root <- svc/app.py:root_handler"],
+                "{attachment}; {mount}"
+            );
+        }
+    }
+}
+
+#[test]
+fn aiohttp_imported_child_tables_are_suppressed_after_all_mounts_are_known() {
+    let table = (
+        "svc/a_table.py",
+        "from aiohttp import web\nregistry = web.RouteTableDef()\n@registry.get(\"/child\")\nasync def child_handler(request): pass\n",
+    );
+    let attachment = (
+        "svc/b_child.py",
+        "from aiohttp import web\nfrom .a_table import registry as imported\nchild = web.Application()\nchild.add_routes(routes=imported)\n",
+    );
+    let mount = (
+        "svc/z_mount.py",
+        "from aiohttp import web\nfrom .b_child import child as imported\napp = web.Application()\nroot_routes = web.RouteTableDef()\n@root_routes.get(\"/root\")\nasync def root_handler(request): pass\napp.add_routes(root_routes)\napp.add_subapp(\"/api\", imported)\n",
+    );
+    for documents in [
+        [table, attachment, mount],
+        [mount, attachment, table],
+        [attachment, table, mount],
+    ] {
+        assert_eq!(
+            routes(&documents),
+            ["GET /root <- svc/z_mount.py:root_handler"]
+        );
+    }
+}
+
+#[test]
 fn aiohttp_unproven_receivers_and_dynamic_arguments_register_nothing() {
     let prelude = "from aiohttp import web\napp = web.Application()\nroutes = web.RouteTableDef()\nasync def handler(request): pass\n";
     for invalid in [

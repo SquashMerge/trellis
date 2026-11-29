@@ -163,9 +163,14 @@ pub(super) fn extract(
         }
     }
     // All mounts must be known before emitting any route, even across documents.
+    let mut child_tables = BTreeSet::new();
     for (at, node) in aiohttp_calls {
+        if let Some(table) = reading.aiohttp_child_table(at, node, work, check)? {
+            child_tables.insert(table);
+        }
         reading.aiohttp_registration(at, node, work, check)?;
     }
+    roots.retain(|(key, kind)| *kind != Kind::AioTable || !child_tables.contains(key));
     reading.mount(&roots, &sites, &edges, work, check)?;
     reading.django(urlconfs, work, check)?;
     let mut found = reading.found;
@@ -525,6 +530,53 @@ impl<'t> Reading<'_, 't> {
             self.aiohttp_children.insert((at, name));
         }
         Ok(())
+    }
+
+    /// Tables attached to mounted children must not be emitted as bare roots.
+    fn aiohttp_child_table(
+        &self,
+        doc: usize,
+        call: Node<'t>,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<Key>> {
+        let d = &self.py.docs[doc];
+        if call.has_error() || test_span(d.input, &range(call)) {
+            return Ok(None);
+        }
+        let Some(function) = call.child_by_field_name("function") else {
+            return Ok(None);
+        };
+        let (Some(owner), Some(attribute)) = (
+            function.child_by_field_name("object"),
+            function.child_by_field_name("attribute"),
+        ) else {
+            return Ok(None);
+        };
+        if d.reader().text(attribute) != "add_routes" {
+            return Ok(None);
+        }
+        let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, owner, work)?
+        else {
+            return Ok(None);
+        };
+        if !self.aiohttp_children.contains(&(at, name)) {
+            return Ok(None);
+        }
+        let Some(args) = Args::of(call, d.reader().source) else {
+            return Ok(None);
+        };
+        let Arg::Given(table) = args.get("routes", Some(0)) else {
+            return Ok(None);
+        };
+        let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, table, work)?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .object(at, &name, work, check)?
+            .filter(|object| object.kind == Kind::AioTable)
+            .map(|_| (at, name)))
     }
 
     fn aiohttp_registration(
