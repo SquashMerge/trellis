@@ -440,7 +440,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":36,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":37,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -1177,7 +1177,7 @@ fn spec_table_names_are_the_catalog_names() {
 /// value, as `input_bounds_exceeded` names its bound (#1119 follow-up).
 #[test]
 fn bounded_work_names_its_bound() {
-    let bound = "architecture stored total: 672452376 bytes, over the 512 MiB limit";
+    let bound = "architecture stored total: 2400000000 bytes, over the 2 GiB limit";
     let error = anyhow::anyhow!("bounded_work: {bound}");
     let named = format!("Architecture projection work bound exceeded: {bound}");
     let envelope = crate::mcp::architecture::failure(&json!(7), &error);
