@@ -1,5 +1,9 @@
 # Architecture view
 
+> **Amending this contract:** a new amendment goes in its own file under
+> [`docs/amendments/`](amendments/README.md), linked from the rule it changes (#1388).
+> Amendments made before #1388 stay where they are.
+
 Architecture is a tab in Diagrams for reviewing dependencies and authoring reviewed
 exceptions in the checkout. It shows authored layer bands and directed module references:
 **structural references · syntax evidence**, plus call and type bindings of each
