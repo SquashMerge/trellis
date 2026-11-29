@@ -302,9 +302,13 @@ pub struct DaemonState {
     search_fill: Mutex<Option<crate::daemon::search_fill::FillRegistration>>,
     /// The checkout's one Architecture owner (#556).
     architecture: architecture::ArchitectureHandle,
-    /// Watcher inventories run on the worker and are never cancelled from
-    /// outside it (Decision 0009 §1).
+    /// Watcher inventories run on the worker. Only an explicit daemon stop
+    /// cancels them, through the stop command (#1293).
     watcher_cancel: CancelFlag,
+    /// The explicit daemon stop command (#1293): sticky, set once. The
+    /// worker's own startup, FIFO and watcher captures observe it at their
+    /// cancellation points, and the worker closes at its next step boundary.
+    stop: CancelFlag,
     #[cfg(feature = "test-support")]
     startup_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// A failed startup reconciliation's backoff stays open until retirement.
@@ -345,6 +349,11 @@ pub struct DaemonState {
     /// lives as long as this state. Readers never wait for watcher work.
     watcher_health: Arc<crate::watch::WatcherHealth>,
     retention_last_run: Mutex<Instant>,
+    /// `delay_timed_work_for_tests` was called: retention is never due. A flag
+    /// the worker reads, not a clock it rewrites, so a unit that was already
+    /// running when the test asked cannot undo the delay (#1389).
+    #[cfg(feature = "test-support")]
+    timed_work_delayed: AtomicBool,
     /// The retention pass that settles releases owed at reconciliation is running
     /// (#1291). It releases revisions only; GC keeps its own cadence.
     startup_release_pass: AtomicBool,
