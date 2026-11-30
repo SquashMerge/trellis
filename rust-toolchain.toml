@@ -1,6 +1,8 @@
 # The one Rust toolchain for local builds, Factory runs and CI. rustup reads
 # this file in every directory of the checkout and installs it if missing.
-# Bump it here and in .github/workflows/rust.yml together.
+# Bump it here and in .github/workflows/rust.yml together, and re-pin
+# rust-analyzer to the new toolchain in the same change (Decision 0017
+# Amendment 9: its entry in docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json).
 [toolchain]
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]

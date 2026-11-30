@@ -219,13 +219,13 @@ fn rust_pin(pins: &[(&str, &[u8])]) -> PinnedProducer {
     pinned
 }
 
-/// A declared environment with rustup, and the `rust-analyzer` of `target`'s 1.98.1 toolchain.
+/// A declared environment with rustup, and the `rust-analyzer` of `target`'s 1.99.1 toolchain.
 fn rust_toolchain(tmp: &Path, target: &str, bytes: &[u8]) -> Declared {
     let rustup_dir = tmp.join("cargo/bin");
     write_exe(&rustup_dir.join("rustup"), b"proxy");
     write_exe(
         &tmp.join(format!(
-            "home/.rustup/toolchains/1.98.1-{target}/bin/rust-analyzer"
+            "home/.rustup/toolchains/1.99.1-{target}/bin/rust-analyzer"
         )),
         bytes,
     );
@@ -279,11 +279,11 @@ fn rust_analyzer_hashes_the_real_binary_not_the_proxy() {
     let tmp = tempfile::tempdir().unwrap();
     let triple = crate::scip_admission::host_target();
     let mut pinned = rust_pin(&[(&triple, b"pinned analyzer")]);
-    assert_eq!(rustup_toolchain(&pinned), "1.98.1");
+    assert_eq!(rustup_toolchain(&pinned), "1.99.1");
     let rustup_dir = tmp.path().join("cargo/bin");
     write_exe(&rustup_dir.join("rustup"), b"proxy");
     let real = tmp.path().join(format!(
-        "home/.rustup/toolchains/1.98.1-{triple}/bin/rust-analyzer"
+        "home/.rustup/toolchains/1.99.1-{triple}/bin/rust-analyzer"
     ));
     let declared = declared(&rustup_dir.display().to_string(), &tmp.path().join("home"));
     let target = Target::Real(ProducerName::RustAnalyzer);
@@ -299,6 +299,47 @@ fn rust_analyzer_hashes_the_real_binary_not_the_proxy() {
     let found = resolve_base(target, &pinned, &declared, None, None).unwrap();
     assert_eq!(found.launcher, rustup_dir.join("rustup"));
     assert_eq!(found.rustup.unwrap().dir, rustup_dir);
+}
+
+/// Decision 0017 (as amended by #1399): rust-analyzer runs on the `rust-toolchain.toml`
+/// toolchain, so a toolchain bump re-pins rust-analyzer in the same change.
+#[test]
+fn rust_analyzer_is_pinned_on_the_repository_toolchain() {
+    let manifest: toml::Table = include_str!("../../rust-toolchain.toml").parse().unwrap();
+    let channel = manifest["toolchain"]["channel"].as_str().unwrap();
+    assert_eq!(
+        rustup_toolchain(&pin(ProducerName::RustAnalyzer)),
+        channel,
+        "re-pin rust-analyzer in docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json \
+         to the rust-toolchain.toml channel"
+    );
+}
+
+/// #1399: the checked-in pin is the 1.99.1 binary, and a host with only a 1.98.1
+/// rust-analyzer has none for it.
+#[test]
+fn the_rust_analyzer_pin_refuses_a_1_98_1_install() {
+    let pinned = pin(ProducerName::RustAnalyzer);
+    assert_eq!(rustup_toolchain(&pinned), "1.99.1");
+    assert_eq!(
+        pinned.target_hash(MAC),
+        Some("c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf")
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let rustup_dir = tmp.path().join("cargo/bin");
+    write_exe(&rustup_dir.join("rustup"), b"proxy");
+    write_exe(
+        &tmp.path().join(format!(
+            "home/.rustup/toolchains/1.98.1-{MAC}/bin/rust-analyzer"
+        )),
+        b"1.98.1 analyzer",
+    );
+    let declared = declared(&rustup_dir.display().to_string(), &tmp.path().join("home"));
+    let error = resolve_rust_on(MAC, &pinned, &declared, None).unwrap_err();
+    assert!(
+        error.0.starts_with("no rust-analyzer for host") && error.0.contains("/1.99.1-"),
+        "{error}"
+    );
 }
 
 #[test]

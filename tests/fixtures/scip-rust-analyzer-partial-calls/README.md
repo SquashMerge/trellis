@@ -3,10 +3,17 @@
 Real rust-analyzer 1.98.1 (48a229ce 2026-09-01) SCIP output for `workspace`.
 The source combines macro/attribute gaps with `run -> helper -> leaf` calls.
 
-Generate with the pinned producer, not the application toolchain:
+It was generated with the producer pinned at the time:
 
 ```sh
 rustup run 1.98.1 rust-analyzer scip "$PWD/workspace" --output index.scip
+```
+
+rust-analyzer 1.99.1, the pin since Decision 0017 Amendment 9, writes the same
+document bytes. To regenerate it with the current pin:
+
+```sh
+rustup run 1.99.1 rust-analyzer scip "$PWD/workspace" --output index.scip
 ```
 
 `documents.scip` retains the original Index document units byte-for-byte. Only

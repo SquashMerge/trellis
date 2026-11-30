@@ -14,7 +14,7 @@ import { confinedFileCapped } from "../load.mjs";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const pin = "0".repeat(64);
-const executableHash = "78082ea1a96a008751767bd35f43738b5d4565cbef06ee5b31ad742a316133b5";
+const executableHash = "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf";
 const source = Buffer.from("function f(){g();}\n");
 // Independent #57 canonical bytes and full digests, not derived expected values.
 const vectors = [
@@ -37,7 +37,7 @@ async function fixture(envelopes = vectors.slice(0, 5).map(([bytes]) => JSON.par
   const sourceRow = { language: "rust", relativePath: "src/A.js", contentHash: hash(source) };
   const artifact = { formatVersion: 1, mappingVersion: "CapturedScipJsonFixtureV1/1", documents: [{ language: "rust", relativePath: "src/A.js", positionEncoding: envelopes[0]?.positionEncoding ?? 1, facts: envelopes.map((e) => ({ recordKind: e.recordKind, raw: e.raw })) }] };
   const artifactBytes = Buffer.from(JSON.stringify(artifact));
-  const manifest = { formatVersion: 1, trustOrigin: "referenceProfile", completion: "complete", decoderVersion: "CapturedScipJsonFixtureV1/1", profileId: "mac-mini-m5-pro-v1", producer: { name: "rust-analyzer", version: "1.98.1 (48a229ce 2026-09-01)", executableHash, positionEncoding: 1 }, sourceSet: { id: "source-set:v1:root", rootId: "root", languages: ["java", "rust", "python", "javascript"], dependencies: [] }, sourceRevision: `revision:v2:${pin}`, sourceManifestHash: sourceManifestHash([{ document: { sourceSetId: "source-set:v1:root", language: "rust", path: "src/A.js" }, contentHash: hash(source) }]), components: { toolchainHash: pin, configHash: pin, dependencyHash: pin }, metadata: { protocolVersion: 0, projectRoot: pathToFileURL(root).href, textDocumentEncoding: 1 }, sourceDocuments: [sourceRow], documents: [sourceRow], exclusions: [], artifacts: [{ kind: "scipJson", path: "captured-scip/artifact.json", hash: hash(artifactBytes), language: "rust", documents: ["src/A.js"] }] };
+  const manifest = { formatVersion: 1, trustOrigin: "referenceProfile", completion: "complete", decoderVersion: "CapturedScipJsonFixtureV1/1", profileId: "mac-mini-m5-pro-v1", producer: { name: "rust-analyzer", version: "1.99.1 (58cf8f9c 2026-10-13)", executableHash, positionEncoding: 1 }, sourceSet: { id: "source-set:v1:root", rootId: "root", languages: ["java", "rust", "python", "javascript"], dependencies: [] }, sourceRevision: `revision:v2:${pin}`, sourceManifestHash: sourceManifestHash([{ document: { sourceSetId: "source-set:v1:root", language: "rust", path: "src/A.js" }, contentHash: hash(source) }]), components: { toolchainHash: pin, configHash: pin, dependencyHash: pin }, metadata: { protocolVersion: 0, projectRoot: pathToFileURL(root).href, textDocumentEncoding: 1 }, sourceDocuments: [sourceRow], documents: [sourceRow], exclusions: [], artifacts: [{ kind: "scipJson", path: "captured-scip/artifact.json", hash: hash(artifactBytes), language: "rust", documents: ["src/A.js"] }] };
   async function save() { const bytes = Buffer.from(JSON.stringify(manifest)); await writeFile(join(root, "captured-scip/manifest.json"), bytes); return hash(bytes); }
   await writeFile(join(root, "captured-scip/artifact.json"), artifactBytes);
   return { root, manifest, artifact, save, expected: await save() };
@@ -79,7 +79,7 @@ test("external digest, profile, sources and artifact remain independently bound"
     await assert.rejects(checkCapturedScip(f.root, pin), { code: "InvalidAdmission" });
     f.manifest.producer.version = "0.0.0";
     await assert.rejects(checkCapturedScip(f.root, await f.save()), { code: "InvalidAdmission" });
-    f.manifest.producer.version = "1.98.1 (48a229ce 2026-09-01)";
+    f.manifest.producer.version = "1.99.1 (58cf8f9c 2026-10-13)";
     f.expected = await f.save();
     await writeFile(join(f.root, "sources/src/A.js"), "different");
     await assert.rejects(checkCapturedScip(f.root, f.expected), { code: "InvalidAdmission" });

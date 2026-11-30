@@ -70,6 +70,9 @@ Clean up operation-scoped requests on every exit, including dropped futures, wit
 Owner rulings and contracts live in:
 - [`docs/semantic-evidence/decisions/`](docs/semantic-evidence/decisions/);
 - [`docs/semantic-evidence/contract-v1.md`](docs/semantic-evidence/contract-v1.md);
-- [`docs/local-topology.md`](docs/local-topology.md).
+- [`docs/local-topology.md`](docs/local-topology.md);
+- [`docs/amendments/`](docs/amendments/README.md), for amendments made from #1388 on.
 
 Issue bodies point at these rather than restating them. When they conflict, the ratified record wins.
+
+**A new amendment** to a contract or decision goes in its own file, `docs/amendments/<contract>/<issue>-<slug>.md`, with the status header described in [`docs/amendments/README.md`](docs/amendments/README.md). The contract gets a one-line pointer at the rule it changes, never at the end of the file. That way two PRs amending the same contract don't conflict. Amendments made before #1388 stay where they are. The `checks` lane runs `tools/amendments.py`, which checks the headers, the pointers and the links.

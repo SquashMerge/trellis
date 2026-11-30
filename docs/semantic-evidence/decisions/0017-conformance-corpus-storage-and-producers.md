@@ -9,7 +9,7 @@
 2. **Producer and toolchain binaries are not stored in fixtures.** A fixture capture of kind `executable` or `toolchain` may be attested by the reference hardware profile instead of stored bytes. Captured producer output, meaning SCIP indexes and semantic captures, stays checked in, as do the small config and dependency captures.
 3. **The JavaScript corpus deferral is partly lifted.** A JavaScript corpus ([#28](https://github.com/SquashMerge/trellis/issues/28)) may start as `profile:"draft"` with source, native captures and annotations only. Semantic captures and outcome answers wait for [#87](https://github.com/SquashMerge/trellis/issues/87)–[#90](https://github.com/SquashMerge/trellis/issues/90) and [#62](https://github.com/SquashMerge/trellis/issues/62).
 4. **The conformance corpus stays source-controlled, as ratified.** Pinned upstream repositories, downloaded at test time and cached by hash, belong to the `cohorts-v1.json` `realProjects` qualification and scale harness. That harness runs outside `./tools/verify`. Such downloads never become conformance fixtures.
-5. **rust-analyzer is pinned on its own toolchain.** It runs as `rustup run 1.98.1 rust-analyzer`, independent of the repository's `rust-toolchain.toml`. A rust-analyzer upgrade, like any producer upgrade, is a deliberate re-pin: update the hardware profile entry and re-capture the affected fixtures.
+5. **rust-analyzer is pinned on its own toolchain.** It runs as `rustup run 1.98.1 rust-analyzer`, independent of the repository's `rust-toolchain.toml`. A rust-analyzer upgrade, like any producer upgrade, is a deliberate re-pin: update the hardware profile entry and re-capture the affected fixtures. [Amendment 9](#amendment-9-2026-11-28-rust-analyzer-runs-on-the-repository-toolchain) replaces this independence: rust-analyzer runs on the `rust-toolchain.toml` toolchain.
 
 ## Rationale for decision 2
 
@@ -142,3 +142,21 @@ Amendment 6 pinned one rust-analyzer hash for each target but kept one version t
 2. **The pin is unchanged.** The executable hash stays the qualification gate, and the profile's shape and values do not change. The entry's `version` stays the reference host's capture: it names the toolchain to run, and it is the version of every batch item 1 does not cover.
 3. **Admission.** For a descriptor of item 1, every `producer` field except `version` must equal the pin exactly, the hash being the host target's; `version` must be non-empty. Every other descriptor (an external batch, an owner pickup, a run verified another way) must still equal the pin in every field. The artifact check of tool name and version against the descriptor is unchanged for every batch.
 4. **Reference host.** On `aarch64-apple-darwin` the binary reports the pin's text, so a run writes the same descriptor as before.
+
+## Amendment 9 (2026-11-28): rust-analyzer runs on the repository toolchain
+
+- **Status:** owner-approved 2026-11-28 ([#1399](https://github.com/SquashMerge/trellis/issues/1399)).
+- **Amends:** decision item 5, which pinned rust-analyzer independently of `rust-toolchain.toml`.
+
+Item 5 ran rust-analyzer as `rustup run 1.98.1 rust-analyzer` while `rust-toolchain.toml` was at 1.99.1. Every environment that runs the rules ratchet or a semantic Rust import then needed a second Rust toolchain only for the producer.
+
+1. **Coupling.** rust-analyzer runs on the toolchain named by `rust-toolchain.toml`'s `channel`: it is that toolchain's `rust-analyzer` component, run as `rustup run <channel> rust-analyzer`. Every change that bumps the toolchain re-pins rust-analyzer in the same change: the version, `executableHash`, `artifactDigest` and every `targetPins` entry of its `semanticProducers[]` entry, by Amendment 6's method. A test fails when the toolchain of the pinned version differs from `rust-toolchain.toml`'s channel. Like any producer upgrade, the re-pin makes the existing rust-analyzer evidence stale once, and it is re-imported.
+2. **Re-pin to 1.99.1.** The pinned version text is `1.99.1 (58cf8f9c 2026-10-13)`, what `rustup run 1.99.1 rust-analyzer --version` reports on `aarch64-apple-darwin`. Each hash is the SHA-256 of `rust-analyzer-preview/bin/rust-analyzer` in the official `rust-analyzer-1.99.1-<target>.tar.xz` component from `static.rust-lang.org` (`dist/2026-10-15`). Each tarball was checked against its published `.sha256` and the `xz_hash` of `channel-rust-1.99.1.toml`. The `aarch64-apple-darwin` result equals the binary of a rustup-installed 1.99.1 toolchain. As in Amendment 6, the Linux hashes come from the distribution only: those binaries were not run.
+
+| Target | `rust-analyzer` binary SHA-256 | Component `.tar.xz` SHA-256 |
+|---|---|---|
+| `aarch64-apple-darwin` | `c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf` | `c1ee8a54e685e13414e53fc46029d46db12613bc45c081f1a49020f1674ad6b4` |
+| `x86_64-unknown-linux-gnu` | `e800226d398f8f8f501319b887bf04da8e14da877a2df382dc1bf6e4748b9839` | `5f2613d62003fc8cbe788d4ae409359c91c241ba248adbefe032df8bb77357bf` |
+| `aarch64-unknown-linux-gnu` | `8b04261f15b2967c5bd1b3060e1ddc39c6e29c5f45ae7b389b05e4c0237aa446` | `b626351402eb9ea16af2ebc2b2cd02ec6f6ca6f0c18fa74b41243eb42996e2b1` |
+
+3. **Fixtures.** No committed conformance corpus is captured with rust-analyzer, so nothing is re-captured. The five rust-analyzer SCIP test inputs under `tests/fixtures/scip-rust-analyzer*` were captured with 1.98.1; 1.99.1 writes byte-identical document units for each of their workspaces, so they stay as they are.
