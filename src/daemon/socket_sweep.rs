@@ -117,9 +117,9 @@ fn remove_if_dead(
     // A live owner holds this lock for its lifetime, and an owner that is
     // creating the directory takes it before it binds. Holding it here means
     // no Trellis owner can bind into the directory while it is checked and
-    // removed; a busy lock keeps the directory. An owner waits for this lock
-    // only boundedly, past this sweep's budget, and every destructive step
-    // below checks that budget first.
+    // removed; a busy lock keeps the directory. Every destructive step below
+    // runs under this lock and checks the budget first; an owner that meets
+    // the lock waits boundedly and never binds without it.
     let Ok(lock) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

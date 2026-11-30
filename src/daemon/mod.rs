@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 /// elected daemon sweeps dead ones ([`socket_sweep`]).
 pub const PRIVATE_SOCKET_ROOT: &str = "/tmp";
 /// How long an owner retries its private directory's lock while another
-/// daemon's sweep holds it: past that sweep's whole budget.
+/// daemon's sweep holds it, before its election fails as retryable
+/// `ResourceBusy`: past that sweep's whole budget.
 pub const PRIVATE_LOCK_WAIT: Duration = Duration::from_secs(2 * socket_sweep::BUDGET.as_secs());
 const PRIVATE_LOCK_RETRY: Duration = Duration::from_millis(10);
 
@@ -127,12 +128,12 @@ impl SocketPaths {
     /// election lock. Only the lock holder creates or removes it, so a losing
     /// candidate never binds into a directory its predecessor just removed.
     /// The returned descriptor holds the directory's lock, which keeps another
-    /// daemon's startup sweep from removing it (#1422); it is absent only when
-    /// a sweep held that lock past [`PRIVATE_LOCK_WAIT`].
+    /// daemon's startup sweep out of it (#1422): the owner removes the old
+    /// socket, binds and publishes only under that lock.
     fn prepare_private(
         &self,
         mut hook: Option<&mut dyn FnMut(&'static str)>,
-    ) -> io::Result<Option<(PathBuf, Option<File>)>> {
+    ) -> io::Result<Option<(PathBuf, File)>> {
         let Some(private) = self.private_dir() else {
             return Ok(None);
         };
@@ -194,13 +195,16 @@ impl SocketPaths {
                 }
                 // Only another process's sweep holds this lock (this daemon
                 // holds the election), and the lock is the only signal it
-                // publishes, so contention is retried on a short poll. Past
-                // the wait, that sweep is past its own budget and takes no
-                // further destructive step, so the owner serves without the
-                // directory lock rather than fail or stall its election.
+                // publishes, so contention is retried on a short poll. A
+                // sweep that still holds it after the wait is stalled; the
+                // owner never binds without the lock, so the election fails
+                // as retryable `ResourceBusy` and the next start retries.
                 let until = *busy_until.get_or_insert_with(|| Instant::now() + PRIVATE_LOCK_WAIT);
                 if Instant::now() >= until {
-                    return Ok(Some((private.to_path_buf(), None)));
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "private socket directory busy: another daemon's sweep holds its lock",
+                    ));
                 }
                 std::thread::sleep(PRIVATE_LOCK_RETRY);
                 continue;
@@ -208,7 +212,7 @@ impl SocketPaths {
             let locked = lock.metadata()?;
             match fs::symlink_metadata(private) {
                 Ok(named) if (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {
-                    return Ok(Some((private.to_path_buf(), Some(lock))));
+                    return Ok(Some((private.to_path_buf(), lock)));
                 }
                 Ok(_) => disappeared += 1,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => disappeared += 1,
@@ -228,7 +232,7 @@ pub struct SocketOwner {
     inode: u64,
     /// The long-data-root socket directory, removed with the socket (#1338),
     /// and the descriptor holding its lock until after that removal (#1422).
-    private_dir: Option<(PathBuf, Option<File>)>,
+    private_dir: Option<(PathBuf, File)>,
 }
 
 impl SocketOwner {
@@ -276,13 +280,7 @@ impl SocketOwner {
         }
         let private_dir = paths.prepare_private(hook)?;
         match fs::symlink_metadata(&paths.socket) {
-            // A sweep that outlived the owner's lock wait may unlink it first.
-            Ok(metadata) if metadata.file_type().is_socket() => {
-                match fs::remove_file(&paths.socket) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                    _ => (),
-                }
-            }
+            Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&paths.socket)?,
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

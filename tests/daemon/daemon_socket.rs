@@ -495,37 +495,57 @@ fn owner_takes_its_private_lock_once_a_sweep_releases_it() {
     assert!(!private.exists());
 }
 
-/// #1422: a sweep that holds a starting owner's directory lock past
-/// PRIVATE_LOCK_WAIT neither fails nor stalls the election: the owner serves
-/// without the lock.
+/// #1422: a real sweep paused after its unlink budget check, before it removes
+/// anything, holds the directory lock while an owner for that directory starts.
+/// The owner's bounded wait ends in a retryable `ResourceBusy` without
+/// publishing a socket, so the resumed sweep removes nothing live; the next
+/// start serves and keeps its socket.
 #[test]
-fn owner_serves_when_a_sweep_holds_its_private_lock_past_the_wait() {
+fn owner_never_publishes_where_a_paused_sweep_can_remove_it() {
+    use trellis::daemon::socket_sweep::{STALE_AFTER, Step, sweep_until};
     let temp = tempfile::Builder::new()
         .prefix("sweep-1422-")
         .tempdir_in("/tmp")
         .unwrap();
     let private = private_socket_dir(temp.path(), unsafe { libc::geteuid() }, 12);
     let paths = fixture_private_paths(&temp, &private);
-    let sweep_lock = std::fs::File::open(&private).unwrap();
-    assert_eq!(flock(&sweep_lock), 0);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let acquiring = paths.clone();
-    thread::spawn(move || {
-        let mut busy = false;
-        let owner = SocketOwner::acquire_with_hook(
-            &acquiring,
-            Some(&mut |stage| busy |= stage == "private_lock_busy"),
-        );
-        let _ = sender.send((busy, owner));
+    drop(UnixListener::bind(&paths.socket).unwrap()); // a killed owner's socket
+    let now = std::time::SystemTime::now() + STALE_AFTER * 2;
+    let mut outcome = None;
+    let report = sweep_until(temp.path(), None, now, &mut |step| {
+        if step == Step::Unlink && outcome.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let acquiring = paths.clone();
+            thread::spawn(move || {
+                let mut busy = false;
+                let owner = SocketOwner::acquire_with_hook(
+                    &acquiring,
+                    Some(&mut |stage| busy |= stage == "private_lock_busy"),
+                );
+                let _ = sender.send((busy, owner));
+            });
+            outcome = Some(
+                receiver
+                    .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                    .expect("the owner blocked on the sweep's directory lock"),
+            );
+        }
+        false // the sweep resumes past its budget check
     });
-    let (busy, owner) = receiver
-        .recv_timeout(trellis::testing::HANG_BACKSTOP)
-        .expect("the owner blocked on a sweep's directory lock");
-    let owner = owner.unwrap().unwrap();
-    assert!(busy, "the owner never met the held lock");
-    UnixStream::connect(&paths.socket).expect("the owner serves");
+    let (busy, owner) = outcome.expect("the sweep never reached its unlink");
+    assert!(busy, "the owner never met the sweep's lock");
+    if let Ok(Some(_)) = &owner {
+        UnixStream::connect(&paths.socket)
+            .expect("the resumed sweep removed the owner's live socket");
+    }
+    let error = owner
+        .err()
+        .expect("the owner bound without its directory lock");
+    assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{error}");
+    assert_eq!(report.removed, vec![private.clone()]);
+    let owner = SocketOwner::acquire(&paths).unwrap().unwrap();
+    UnixStream::connect(&paths.socket).expect("the next start serves");
     drop(owner);
-    drop(sweep_lock);
     assert!(!private.exists());
 }
 
