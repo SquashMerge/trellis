@@ -982,7 +982,9 @@ fn unpack(packed: &[u8]) -> anyhow::Result<PackedRows> {
         serde_json::from_slice(&json).context("store_unavailable: kept architecture document")?;
     // Decoded lists get exact capacities, as Read A's own decode gives them (#1406).
     rows.1.shrink_to_fit();
+    rows.1.iter_mut().for_each(Declaration::shrink_to_fit);
     rows.2.shrink_to_fit();
+    rows.2.iter_mut().for_each(Call::shrink_to_fit);
     rows.3.shrink_to_fit();
     Ok(rows)
 }

@@ -2018,7 +2018,26 @@ fn shaped_checkout() -> (tempfile::TempDir, tempfile::TempDir, Store) {
 #[test]
 fn architecture_read_a_rows_hold_no_spare_capacity() {
     let (_state, _root, store) = shaped_checkout();
-    let input = native_input(&store);
+    let (lists, spare) = row_list_capacity(&native_input(&store));
+    assert!(lists > 20, "{lists} lists");
+    assert_eq!(spare, 0, "unused slots in {lists} lists");
+}
+
+/// #1430: a Read A that restores packed kept documents gives the same exact capacities.
+#[test]
+fn architecture_kept_packed_read_a_rows_hold_no_spare_capacity() {
+    let (_state, _root, store) = shaped_checkout();
+    let kept = kept_slot(true);
+    drop(kept_read(&store, &kept, &mut || Ok(())).unwrap());
+    let again = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+    assert!(again.read_documents().is_empty(), "every document restored");
+    let (lists, spare) = row_list_capacity(&again);
+    assert!(lists > 20, "{lists} lists");
+    assert_eq!(spare, 0, "unused slots in {lists} lists");
+}
+
+/// The non-empty lists of `input`'s rows, and their unused slots.
+fn row_list_capacity(input: &ArchitectureInput) -> (usize, usize) {
     let (mut lists, mut spare) = (0, 0);
     let mut list = |len: usize, capacity: usize| {
         lists += usize::from(len > 0);
@@ -2049,8 +2068,7 @@ fn architecture_read_a_rows_hold_no_spare_capacity() {
             list(call.region_ids.len(), call.region_ids.capacity());
         }
     }
-    assert!(lists > 20, "{lists} lists");
-    assert_eq!(spare, 0, "unused slots in {lists} lists");
+    (lists, spare)
 }
 
 /// #1406: a core's metrics rows leave no slot unused.
