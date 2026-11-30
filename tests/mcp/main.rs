@@ -19,6 +19,7 @@ mod graph_query_store;
 mod graph_query_store_filters;
 mod mcp_protocol;
 mod metrics_ranked;
+mod metrics_ranked_parity;
 mod navigation_resolved;
 mod sequence_callbacks;
 mod sequence_columns;
