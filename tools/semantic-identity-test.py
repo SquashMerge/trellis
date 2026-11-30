@@ -105,6 +105,25 @@ class Digests(unittest.TestCase):
         self.assertEqual(H.compare(one, two), ["t"])
         self.assertEqual(H.compare(one, dict(one)), [])
 
+    def test_a_masked_column_still_compares_null_and_storage_class(self):
+        # NULL against a value, and TEXT against BLOB, differ in a volatile column and in a
+        # cross-binary column; equal storage classes with other values do not.
+        def db(name, key, ordinal):
+            path = Path(self.temp.name) / name
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("CREATE TABLE semantic_payloads(payload_id, payload_key)")
+                conn.execute("CREATE TABLE refs(provenance_ordinal)")
+                conn.execute("INSERT INTO semantic_payloads VALUES(1, ?)", (key,))
+                conn.execute("INSERT INTO refs VALUES(?)", (ordinal,))
+                conn.commit()
+            return H.digest_db(path, [], H.CROSS_BINARY)
+        base = db("base.db", "k1", 3)
+        self.assertEqual(H.compare(base, db("same.db", "k2", 4)), [])
+        self.assertEqual(H.compare(base, db("null.db", None, 3)), ["semantic_payloads"])
+        self.assertEqual(H.compare(base, db("blob.db", b"k1", 3)), ["semantic_payloads"])
+        self.assertEqual(H.compare(base, db("nullord.db", "k1", None)), ["refs"])
+        self.assertEqual(H.compare(base, db("textord.db", "k1", "3")), ["refs"])
+
     def test_sample_names_the_rows_on_each_side(self):
         a = self.db("a.db", [(1, "same", None), (2, "left", None)])
         b = self.db("b.db", [(1, "same", None), (2, "right", None)])

@@ -22,7 +22,8 @@ root a pickup accepts. Nothing else in the artifact changes.
 Values that differ between two imports by the same binary are normalized. The random index
 generation (inside every revision key), each pickup's generation ID (inside its descriptor), its
 request ID and its descriptor digest are replaced by markers wherever they occur in a value; the
-columns in VOLATILE (wall-clock times and digests over those random values) are masked. To confirm
+columns in VOLATILE (wall-clock times and digests over those random values) are masked: NULL stays
+NULL, and any other value becomes a placeholder that keeps its storage class. To confirm
 that the normalization is complete, compare one binary with itself (`--binary a=X --binary b=X`):
 that must report `identical`. FTS5 virtual tables are compared through their shadow tables.
 
@@ -205,14 +206,23 @@ def _encode(value):
     return b"b" + bytes(value)
 
 
+def _placeholder(kind, value):
+    """A masked value: NULL stays NULL, and anything else keeps its storage class, so a masked
+    column still compares NULL-ness and type."""
+    if value is None:
+        return None
+    storage = {int: "integer", float: "real", str: "text"}.get(type(value), "blob")
+    return f"<{kind}:{storage}>"
+
+
 def normalize(table, columns, row, substitutions, masked=()):
     out = []
     for column, value in zip(columns, row):
         if (table, column) in VOLATILE:
-            out.append("<volatile>")
+            out.append(_placeholder("volatile", value))
             continue
         if (table, column) in masked or ("*", column) in masked:
-            out.append("<binary-identity>")
+            out.append(_placeholder("binary-identity", value))
             continue
         if isinstance(value, str):
             for token, marker in substitutions:
