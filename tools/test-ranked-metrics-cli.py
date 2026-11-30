@@ -12,6 +12,7 @@ COMMON = ["--locked", "--features", "test-support"]
 REQUIRED = {
     "trellis::bin/trellis": [
         "daemon_main::metrics_request::metrics_request_tests::metrics_ranked_decoder_defaults",
+        "daemon_main::metrics_request::metrics_request_tests::metrics_ranked_default_scope_work_budget",
         "daemon_main::metrics_request::metrics_request_tests::metrics_ranked_decoder_closed_fields_and_exact_numbers",
         "daemon_main::metrics_request::metrics_request_tests::role_selection_defaults_and_strict_daemon_option_validation",
         "daemon_main::metrics_request::metrics_request_tests::identifier_rules_are_shared_and_accept_both_source_set_forms",

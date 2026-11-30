@@ -177,6 +177,40 @@ mod metrics_request_tests {
     }
 
     #[test]
+    fn metrics_ranked_default_scope_work_budget() {
+        let budget = |args| {
+            crate::metrics_work_budget(&crate::protocol::Request {
+                id: 1,
+                operation: "metrics".into(),
+                payload: json!({"args": args}),
+            })
+        };
+        let minimal = json!({"rankBy": "cognitive"});
+        let MetricsRequest::Ranked(options) = metrics_request_from_args(&minimal).unwrap() else {
+            panic!("expected ranked request");
+        };
+        assert_eq!(options.scope, "revision");
+        assert_eq!(budget(minimal), std::time::Duration::from_secs(300));
+        for args in [
+            json!({"rankBy": "loc", "scope": "revision"}),
+            json!({"rankBy": "loc", "scope": "directory"}),
+            json!({"scope": "revision", "aggregate": "sum"}),
+            json!({"scope": "directory", "aggregate": "sum"}),
+        ] {
+            assert_eq!(budget(args), std::time::Duration::from_secs(300));
+        }
+        for args in [
+            json!({"scope": "file", "aggregate": "sum"}),
+            json!({"scope": "declaration", "aggregate": "sum"}),
+            json!({"aggregate": "sum"}),
+            json!({"rankBy": "loc", "scope": null}),
+            json!({"rankBy": "loc", "scope": ""}),
+        ] {
+            assert_eq!(budget(args), std::time::Duration::from_secs(30));
+        }
+    }
+
+    #[test]
     fn metrics_ranked_decoder_closed_fields_and_exact_numbers() {
         for key in [
             "scope",

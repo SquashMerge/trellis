@@ -983,11 +983,14 @@ fn validate_cli_metrics_options(options: &trellis::metrics_read::MetricsOptions)
 
 /// The work budget of a metrics request, from its still unvalidated scope.
 fn metrics_work_budget(request: &protocol::Request) -> Duration {
-    trellis::metrics_read::MetricsOptions::work_budget(
-        request.payload["args"]["scope"]
-            .as_str()
+    let args = &request.payload["args"];
+    let scope = match args.get("scope") {
+        None if args.get("rankBy").is_some() => "revision",
+        scope => scope
+            .and_then(serde_json::Value::as_str)
             .unwrap_or_default(),
-    )
+    };
+    trellis::metrics_read::MetricsOptions::work_budget(scope)
 }
 
 struct DaemonStop {
