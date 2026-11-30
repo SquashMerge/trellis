@@ -62,9 +62,7 @@ CREATE INDEX coverage_artifact ON coverage(artifact, source_ord);
 CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, languages TEXT NOT NULL, sha256 TEXT NOT NULL UNIQUE, byte_length INTEGER NOT NULL, documents INTEGER NOT NULL DEFAULT 0, claims INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3)), UNIQUE(artifact,path));
 CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL, canonical_bytes BLOB NOT NULL, symbol TEXT, presence INTEGER NOT NULL, target_root INTEGER, target_lib INTEGER NOT NULL DEFAULT 0, target_package TEXT, target_version TEXT, UNIQUE(artifact,fact_digest));
-CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
 CREATE UNIQUE INDEX claims_proof ON claims(proof_id);
-CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;
 CREATE TABLE witness_proofs(identity_id INTEGER PRIMARY KEY CHECK(identity_id<0), artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL UNIQUE, capture_id INTEGER NOT NULL, UNIQUE(artifact,fact_digest));
 CREATE INDEX witness_proofs_source ON witness_proofs(source_ord, record_kind);
 CREATE VIEW proof_identities AS SELECT claim_id AS identity_id, claim_id, artifact, source_ord, record_kind, fact_digest, proof_id, NULL AS capture_id FROM claims c UNION ALL SELECT identity_id, identity_id AS claim_id, artifact, source_ord, record_kind, fact_digest, proof_id, capture_id FROM witness_proofs w;
@@ -90,6 +88,14 @@ CREATE TABLE out_declaration_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT N
 CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, reference_id TEXT NOT NULL UNIQUE, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+";
+
+/// The claim indexes only reads after the claim load use. An admission creates them once its
+/// claims are staged (#1415): built in one pass from the loaded table, they cost far less than
+/// maintaining them through a million random inserts. Every other stage has them from the start.
+const CLAIM_READ_INDEXES: &str = "
+CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
+CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;
 ";
 
 /// Tables one join attempt fills from its claims and destination. Every attempt clears them all;
@@ -225,6 +231,14 @@ fn open_connection(path: &Path) -> Result<Connection> {
 impl Stage {
     /// Creates the stage directory under `index_dir` and `stage.db` with its full schema.
     pub fn create(index_dir: &Path, request_id: &str, incarnation: &str) -> Result<Self> {
+        let mut stage = Self::create_loading(index_dir, request_id, incarnation)?;
+        stage.index_claims()?;
+        Ok(stage)
+    }
+
+    /// [`Self::create`] without the claim read indexes, for an admission that loads every claim
+    /// first. It calls [`Self::index_claims`] once the load is done, before any join reads.
+    pub fn create_loading(index_dir: &Path, request_id: &str, incarnation: &str) -> Result<Self> {
         let dir = index_dir.join(stage_dir_name(request_id, incarnation)?);
         let baseline = index_files_bytes(index_dir);
         std::fs::create_dir(&dir).context("stage directory")?;
@@ -239,6 +253,13 @@ impl Stage {
         conn.execute_batch(STAGE_SCHEMA).context("stage schema")?;
         stage.conn = Some(conn);
         Ok(stage)
+    }
+
+    /// Creates the claim read indexes (see [`CLAIM_READ_INDEXES`]).
+    pub fn index_claims(&mut self) -> Result<()> {
+        self.conn()?
+            .execute_batch(CLAIM_READ_INDEXES)
+            .context("stage claim indexes")
     }
 
     pub fn dir(&self) -> &Path {

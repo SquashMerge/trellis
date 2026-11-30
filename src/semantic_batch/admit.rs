@@ -696,7 +696,8 @@ pub fn stage_batch(
     descriptor.check_paths(root)?;
     let native_config = store.retained_native_components_at(captured)?.1;
     let module_roots = scip_raw::ModuleRoots::from_native_config(&native_config);
-    let mut stage = Stage::create(
+    // The claim read indexes are built once the claims are loaded (#1415).
+    let mut stage = Stage::create_loading(
         &store.semantic_stage_parent()?,
         owner.request_id,
         owner.incarnation,
@@ -735,6 +736,8 @@ pub fn stage_batch(
             counters,
         )
     })?;
+    stage.index_claims()?;
+    stage.budget(limits).check()?;
     Ok(AdmittedBatch::new(
         AdmissionProof::admitted(),
         stage,

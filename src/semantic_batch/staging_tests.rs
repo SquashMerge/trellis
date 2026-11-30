@@ -390,3 +390,39 @@ fn admitted_claims_record_the_symbol_presence_discovery_reads() {
         [(Some("pkg A#".to_owned()), PRESENCE_DECLARED), (None, 0)]
     );
 }
+
+#[test]
+fn a_loading_stage_gains_the_full_schema_once_its_claims_are_indexed() {
+    // An admission creates the claim read indexes after its claim load (#1415); the stage then
+    // has exactly the schema every other stage starts with.
+    let schema = |stage: &mut Stage| -> Vec<(String, String)> {
+        stage
+            .conn()
+            .unwrap()
+            .prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let parent = tempfile::tempdir().unwrap();
+    let mut full = Stage::create(parent.path(), "request", "full").unwrap();
+    let mut loading = Stage::create_loading(parent.path(), "request", "loading").unwrap();
+    let names = |schema: &[(String, String)]| -> Vec<String> {
+        schema.iter().map(|(name, _)| name.clone()).collect()
+    };
+    let before = names(&schema(&mut loading));
+    assert!(!before.contains(&"claims_order".to_owned()));
+    assert!(!before.contains(&"claims_symbol".to_owned()));
+    loading
+        .conn()
+        .unwrap()
+        .execute(
+            "INSERT INTO claims(artifact,source_ord,record_kind,fact_digest,proof_id,canonical_bytes,presence) VALUES(0,0,'occurrence','d','p',x'00',0)",
+            [],
+        )
+        .unwrap();
+    loading.index_claims().unwrap();
+    assert_eq!(schema(&mut loading), schema(&mut full));
+}
