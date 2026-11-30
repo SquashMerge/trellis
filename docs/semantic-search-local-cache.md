@@ -153,6 +153,46 @@ and lexical results remain available.
 Do not delete the socket or lock file to restart it; the newly elected daemon handles
 any stale socket left by the stopped process.
 
+## Daemon allocator mode (macOS)
+
+The same file can opt the daemon into the macOS system allocator's space-efficient mode.
+It is off by default:
+
+```toml
+[daemon]
+malloc_space_efficient = true
+```
+
+The allocator reads this mode only at process start. When the option is on, a daemon that
+the CLI or MCP launcher starts gets `MallocSpaceEfficient=1` in its environment. A daemon
+started directly with `trellis daemon` restarts itself once with the variable set. For a
+one-off run without editing the file, start the daemon with the allocator's own variable:
+`MallocSpaceEfficient=1 trellis daemon`. Producers are unaffected, because they run with a
+cleared environment. Other platforms ignore the option. Like the rest of the file, it
+applies from the next daemon start.
+
+In this mode the allocator returns freed pages to the system as soon as it can, instead
+of keeping them dirty for reuse. It trades time for memory. On an Apple M5 Pro running
+macOS 27.2, measured with the 0.2.2 re-measure harness and v0.2.3 (#1397; medians, n=3
+unless noted):
+
+| | default | space-efficient |
+|---|---|---|
+| idle footprint after first index: synthetic small / medium / large cohort | 70 / 902 / 4,663 MB | 36 / 443 / 2,672 MB |
+| idle footprint after first index: Trellis / a 441-file Rust checkout | 861 / 328 MB | 288 / 78 MB |
+| footprint peak during first index: medium / large / Trellis | 1,824 / 6,668 / 1,644 MB | 1,113 / 5,812 / 806 MB |
+| first index: medium / large / Trellis | 12.2 / 52 / 8.7 s | 13.7 / 63 / 10.9 s |
+| semantic Trellis: idle after start-up / after five edits (n=2 space-efficient) | 1,185 / 1,149 MB | 568 / 492 MB |
+| semantic Trellis: incremental Architecture build per edit (n=2) | 1,927 ms | 2,056 ms |
+| semantic Trellis: edit to settled (n=2) | 2.83 s | 3.12 s |
+| semantic Trellis: all MCP reads in one answer pass (n=2) | 11.4 s | 13.0 s (+14%) |
+| native-only Trellis: incremental Architecture build per edit | NATIVE_OFF ms | NATIVE_SE ms |
+| native-only Trellis: edit to settled | NATIVE_OFF_S s | NATIVE_SE_S s |
+
+So idle memory falls by half to three quarters and peaks fall, but first index takes
+12–25% longer, MCP reads about 14% longer and semantic edit builds about 7% longer. Turn it
+on when idle memory matters more than that time, for example with several checkouts open.
+
 ## Configuration diagnostics, availability and lexical fallback
 
 CLI status, `trellis_workspace_describe` and browser diagnostics expose
