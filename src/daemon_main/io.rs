@@ -1,5 +1,7 @@
 //! Reading daemon requests, writing replies and waiting for a `serve` client to disconnect.
 #[cfg(feature = "test-support")]
+use super::metrics_request::metrics_test_duration_file;
+#[cfg(feature = "test-support")]
 use crate::metrics_test_duration;
 use anyhow::Result;
 use std::time::{Duration, Instant};
@@ -123,12 +125,6 @@ pub(super) fn write_daemon_reply(
     Ok(())
 }
 
-pub(super) fn result_is_deadline(payload: &serde_json::Value) -> bool {
-    payload["error"]
-        .as_str()
-        .is_some_and(|value| value.contains("deadline_exceeded") || value.contains("cancelled"))
-}
-
 pub(super) fn write_daemon_reply_until(
     stream: &mut std::os::unix::net::UnixStream,
     reply: &protocol::Reply,
@@ -185,7 +181,9 @@ pub(super) fn write_daemon_reply_until(
     #[cfg(feature = "test-support")]
     let chunk_bytes = forced_chunks.unwrap_or(chunk_bytes);
     #[cfg(feature = "test-support")]
-    let last_chunk_delay = metrics_test_duration("TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS");
+    let last_chunk_delay =
+        metrics_test_duration_file("TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS_FILE")
+            .or_else(|| metrics_test_duration("TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS"));
     #[cfg(feature = "test-support")]
     let small_frame = forced_chunks.is_none() && payload.len() + 64 <= protocol::MAX_FRAME;
     #[cfg(not(feature = "test-support"))]
