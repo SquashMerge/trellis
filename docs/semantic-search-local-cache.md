@@ -186,11 +186,11 @@ unless noted):
 | semantic Trellis: incremental Architecture build per edit (n=2) | 1,927 ms | 2,056 ms |
 | semantic Trellis: edit to settled (n=2) | 2.83 s | 3.12 s |
 | semantic Trellis: all MCP reads in one answer pass (n=2) | 11.4 s | 13.0 s (+14%) |
-| native-only Trellis: incremental Architecture build per edit | NATIVE_OFF ms | NATIVE_SE ms |
-| native-only Trellis: edit to settled | NATIVE_OFF_S s | NATIVE_SE_S s |
+| native-only Trellis: incremental Architecture build per edit (n=1) | 1,810 ms | 1,995 ms |
+| native-only Trellis: edit to settled (n=1) | 1.31 s | 1.37 s |
 
 So idle memory falls by half to three quarters and peaks fall, but first index takes
-12–25% longer, MCP reads about 14% longer and semantic edit builds about 7% longer. Turn it
+12–25% longer, MCP reads about 14% longer and incremental Architecture builds 7–10% longer. Turn it
 on when idle memory matters more than that time, for example with several checkouts open.
 
 ## Configuration diagnostics, availability and lexical fallback
