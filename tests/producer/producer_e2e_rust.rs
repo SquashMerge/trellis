@@ -1,5 +1,5 @@
 //! Real rust-analyzer through the trusted profile. The default variant skips with
-//! `SKIP producer_unavailable: <reason>` when rustup, toolchain 1.98.1 or its rust-analyzer
+//! `SKIP producer_unavailable: <reason>` when rustup, toolchain 1.99.1 or its rust-analyzer
 //! is not provisioned (CI). The strict `#[ignore]` variant fails instead and prints an
 //! `E2E-EVIDENCE` line on pass. Build output goes to the run directory. Nothing is installed.
 #![cfg(feature = "test-support")]

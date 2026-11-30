@@ -8,3 +8,9 @@ package = "@sourcegraph/scip-typescript"
 version = "0.4.0"
 integrity = "sha512-k+AtsrqmS41Sd5qjkZlHcmvoSQIvBOonRj4jpgp0KNFM6aqvMGpdSuPUqrUcg8ENTKjUbfaUVszgQwq3bCOvwA=="
 bin = "scip-typescript"
+
+# Decision 0017 (as amended by #1399): rust-analyzer runs on the rust-toolchain.toml
+# toolchain and is re-pinned whenever that toolchain changes.
+[[tool]]
+kind = "rustup-component"
+name = "rust-analyzer"

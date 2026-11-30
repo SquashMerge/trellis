@@ -8521,7 +8521,7 @@ fn rust_analyzer_artifact_of(world: &World, fixture: &str) -> Vec<u8> {
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     index.metadata = Some(metadata).into();
     let mut bytes = index.write_to_bytes().unwrap();
@@ -13264,7 +13264,7 @@ fn rust_targets_batch(
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     let mut header = scip::types::Index::new();
     header.metadata = Some(metadata).into();
@@ -13840,7 +13840,7 @@ fn rust_packages_batch(world: &World, rename: &dyn Fn(&str, &str) -> String) -> 
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     let mut header = scip::types::Index::new();
     header.metadata = Some(metadata).into();

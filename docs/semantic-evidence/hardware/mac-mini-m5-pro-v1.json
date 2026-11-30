@@ -260,27 +260,27 @@
     {
       "name": "rust-analyzer",
       "status": "recorded",
-      "version": "1.98.1 (48a229ce 2026-09-01)",
+      "version": "1.99.1 (58cf8f9c 2026-10-13)",
       "installedAtCapture": true,
-      "capturedOn": "2026-09-27",
-      "installMethod": "rustup component add rust-analyzer (stable-aarch64-apple-darwin)",
-      "artifactDigest": "sha256:78082ea1a96a008751767bd35f43738b5d4565cbef06ee5b31ad742a316133b5",
-      "executableHash": "78082ea1a96a008751767bd35f43738b5d4565cbef06ee5b31ad742a316133b5",
+      "capturedOn": "2026-11-28",
+      "installMethod": "rustup component add rust-analyzer --toolchain 1.99.1 (the rust-toolchain.toml toolchain, 1.99.1-aarch64-apple-darwin)",
+      "artifactDigest": "sha256:c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf",
+      "executableHash": "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf",
       "targetPins": [
         {
           "target": "aarch64-apple-darwin",
-          "executableHash": "78082ea1a96a008751767bd35f43738b5d4565cbef06ee5b31ad742a316133b5"
+          "executableHash": "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf"
         },
         {
           "target": "aarch64-unknown-linux-gnu",
-          "executableHash": "a0c3f11a153e5d5f12a6de6ceabd2def60c2793293e901a4a045946050456e2f"
+          "executableHash": "8b04261f15b2967c5bd1b3060e1ddc39c6e29c5f45ae7b389b05e4c0237aa446"
         },
         {
           "target": "x86_64-unknown-linux-gnu",
-          "executableHash": "25da0296e9aa8e538e6ee36675f48b0cd3896c5d1764a3a71a0e2438757f5640"
+          "executableHash": "e800226d398f8f8f501319b887bf04da8e14da877a2df382dc1bf6e4748b9839"
         }
       ],
-      "runtime": "Rust 1.98.1 toolchain",
+      "runtime": "Rust 1.99.1 toolchain",
       "positionEncoding": "utf8"
     }
   ],

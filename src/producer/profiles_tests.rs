@@ -89,7 +89,7 @@ fn profile_commands_are_closed_table() {
         [
             "/opt/launcher",
             "run",
-            "1.98.1",
+            "1.99.1",
             "rust-analyzer",
             "scip",
             ".",
