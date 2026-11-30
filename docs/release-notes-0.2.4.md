@@ -141,8 +141,9 @@ How each row was measured:
 - **#1436:** one release binary, with each setting toggled through the run's private
   configuration, n=3. The kept Read A figures are per edit build after a warm-up edit, over
   three body edits to one Rust file. The "before" of the kept Read A row is #1427's binary,
-  which restored kept documents serially. The measured binary predates #1427's merge; the
-  change's code is otherwise the same.
+  which restored kept documents serially. The measured binary predates #1427's merge and
+  #1436's final commit, which gives packed restores exact list capacities; the change's
+  code is otherwise the same.
 
 Some things didn't move:
 
@@ -402,13 +403,14 @@ Some figures rose:
   601 MB for 0.2.1 in the same runs. The 0.2.2 re-measure had put 0.2.2 at 331 and
   869 MB ([#1397](https://github.com/SquashMerge/trellis/issues/1397)). 0.2.4's exact list capacities trim this by default, and the
   [opt-in memory modes](#opt-in-memory-modes) bring the large cohort down to 879 MB.
-- **Peak of an edit-forced full rebuild on the large cohort:** about 9.2 GiB (#1427),
-  over the 8 GiB figure. The owner accepted this on 2026-11-30, from the #1406
-  investigation, and funded the fixes for 0.3:
+- **Peak of an edit-forced full rebuild on the large cohort:** #1427 reported about
+  9.2 GiB on its `main` baseline, over the 8 GiB figure. The owner accepted the overshoot
+  for now on 2026-11-30, from the #1406 investigation, and funded the fixes for 0.3:
   [#1431](https://github.com/SquashMerge/trellis/issues/1431) (shared per-row identity per
   document, about −1 GiB at the peak) and
   [#1432](https://github.com/SquashMerge/trellis/issues/1432) (smaller parse lanes, up to
-  −2 GiB). Today's mitigations are the [opt-in memory modes](#opt-in-memory-modes).
+  −2 GiB). The [opt-in memory modes](#opt-in-memory-modes) cut idle memory; they weren't
+  measured for this rebuild.
 - **The #1315 stack's kept state:** against `main` 5d2abf4e, footprint after the edit
   series rose by 110 MiB (semantic) and 219 MiB (native). The edit-series footprint peak
   rose by 374 and 174 MiB, and idle after start-up or restart by 7–36 MiB. #1339 and #1345,
@@ -465,7 +467,7 @@ Some figures rose:
   digest changes, because a module it covers now imports a moved type
   ([#1396](https://github.com/SquashMerge/trellis/pull/1396)). Stored payloads are keyed by
   this digest, so they are re-joined once after upgrade. The owner accepted this on
-  2026-11-28. The extractor-input hash is unchanged.
+  2026-11-28. #1396 itself leaves the extractor-input hash unchanged.
 
 ## Endpoints
 
@@ -866,10 +868,11 @@ The usual [upgrade recovery](quickstart.md#upgrading-trellis) applies:
 
 For rust-analyzer:
 
-- Install the new pin before your next Rust import:
-  `trellis producer install rust-analyzer`, or
-  `rustup component add rust-analyzer --toolchain 1.99.1`. `trellis producer doctor` shows
-  whether it is ready.
+- Install the new pin before your next Rust import. Without the 1.99.1 toolchain, run
+  `rustup toolchain install 1.99.1 --component rust-analyzer`. With the toolchain already
+  installed, run `rustup component add rust-analyzer --toolchain 1.99.1`, which is what
+  `trellis producer install rust-analyzer` runs. `trellis producer doctor` shows whether
+  it is ready.
 - Evidence imported with 1.98.1 goes stale once. Run the producer again, as the
   [quickstart](quickstart.md) shows, to re-import it.
 - If automatic re-runs are on, `producer status` shows `needsApproval` for rust-analyzer
@@ -892,15 +895,15 @@ unchanged from [0.2.2](release-notes-0.2.2.md#known-limitations), except:
   2 GiB limit may peak near 8 GiB. Past the limit the revision is refused, typed
   `bounded_work` ([#1321](https://github.com/SquashMerge/trellis/issues/1321)). On the
   large cohort, #1427 measured an RSS peak of 7.76 GiB through the build after first
-  index, and notes that an edit that forces a full rebuild reaches about 9.2 GiB, over the
-  8 GiB figure. By owner ruling on 2026-11-30, from the
+  index. It also reported about 9.2 GiB for an edit-forced full rebuild on its `main`
+  baseline, over the 8 GiB figure. By owner ruling on 2026-11-30, from the
   [#1406](https://github.com/SquashMerge/trellis/issues/1406) investigation, that
   overshoot is accepted for now. The fixes are planned for 0.3:
   [#1431](https://github.com/SquashMerge/trellis/issues/1431) shares per-row identity per
   document, about −1 GiB at the peak, and
   [#1432](https://github.com/SquashMerge/trellis/issues/1432) makes the parse lanes
-  smaller, up to −2 GiB. Until then, the [opt-in memory modes](#opt-in-memory-modes) are
-  today's mitigations.
+  smaller, up to −2 GiB. The [opt-in memory modes](#opt-in-memory-modes) cut idle memory;
+  they weren't measured for this rebuild.
 - **Idle memory on large checkouts is high by default.** The kept Architecture state is
   live memory: on the large synthetic cohort the idle footprint after first index is about
   4.4 GB with default settings. The [opt-in memory modes](#opt-in-memory-modes) lower it
