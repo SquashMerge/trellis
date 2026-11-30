@@ -74,7 +74,7 @@ paths = [
   # The core's submodules, such as its dependency projection (#1308), are query code with it
   # (#1393).
   "src/architecture_core/**",
-  "src/metrics_read.rs", "src/metrics_read_parallel_tests.rs",
+  "src/metrics_read.rs", "src/metrics_ranked.rs", "src/metrics_read_parallel_tests.rs",
   # The Sequence, graph and navigation reads, moved up from storage (S6, #1048): the snapshot
   # graph source and Sequence enrichment, the Sequence boundary hops, and the read bodies and
   # forwarding methods of each view, with the tests that moved with them. They contain SQL

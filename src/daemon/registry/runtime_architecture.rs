@@ -31,6 +31,100 @@ struct CoreNeeds {
 }
 
 impl CheckoutRuntime {
+    /// Shared admitted projection for the daemon and MCP adapters. App membership is
+    /// evaluated at the selected pin, using one capture of the live rules file.
+    pub fn ranked_metrics_read(
+        &self,
+        response: &CheckoutEvidence,
+        options: &crate::metrics_ranked::RankedMetricsOptions,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<crate::metrics_ranked::RankedMetricsPayload> {
+        options.validate()?;
+        check()?;
+        let pin = response.selected_pin(options.pin)?;
+        let mut selected = options.clone();
+        selected.pin = Some(pin);
+        let resources = self.resources()?;
+        let mut files = None;
+        let core = if let Some(app) = &options.app {
+            let assignment = (|| {
+                let config = crate::rules::load(Path::new(resources.store.workspace_root()))?;
+                let core = self.architecture_core_for_read(
+                    response,
+                    pin,
+                    config.as_ref(),
+                    CoreNeeds {
+                        rules: true,
+                        metrics: false,
+                        compute_older_pin: true,
+                    },
+                    check,
+                )?;
+                let (assignment, whole) = crate::store::EvidenceResponse::app_assignment_at(
+                    config.as_ref(),
+                    &core,
+                    check,
+                )?;
+                let named = assignment.named(app)?;
+                let files =
+                    crate::store::EvidenceResponse::app_files(&assignment, &whole, &named, check)?;
+                Ok::<_, anyhow::Error>((core, files))
+            })()
+            .map_err(|error| {
+                if crate::rules::diagnostic(&error).is_some() {
+                    anyhow::anyhow!("invalid_rules")
+                } else {
+                    error
+                }
+            })?;
+            files = Some(assignment.1);
+            Some(assignment.0)
+        } else {
+            resources
+                .scheduler
+                .architecture_core_if_available(pin, Duration::ZERO, check)
+        };
+        let prepared = core.as_ref().and_then(|core| {
+            core.metrics_if_computed()
+                .map(|documents| crate::metrics_read::PreparedMetrics {
+                    pin: core.pin,
+                    documents,
+                })
+        });
+        response.ranked_metrics_at_prepared(&selected, files.as_ref(), prepared, check)
+    }
+
+    /// A CLI wait happens before admission; MCP uses `architecture_still_building` after
+    /// dropping a read that found the owner building.
+    pub fn await_ranked_metrics(
+        &self,
+        options: &crate::metrics_ranked::RankedMetricsOptions,
+        wait: Duration,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) {
+        if options.validate().is_ok() && options.app.is_some() {
+            self.await_architecture(
+                options.pin,
+                ArchitectureRules::IfPresent,
+                false,
+                wait,
+                check,
+            );
+        }
+    }
+
+    pub fn ranked_metrics_response(
+        &self,
+        options: &crate::metrics_ranked::RankedMetricsOptions,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+        hooks: MetricsResponseHooks<'_>,
+        max_bytes: usize,
+    ) -> anyhow::Result<(Vec<u8>, bool)> {
+        self.projected_response(check, hooks, max_bytes, |response, check| {
+            self.ranked_metrics_read(response, options, &mut || check())
+        })
+    }
+
     pub fn metrics_response(
         &self,
         options: &crate::metrics_read::MetricsOptions,
@@ -50,7 +144,13 @@ impl CheckoutRuntime {
                 Duration::ZERO,
                 &mut || Ok(()),
             );
-            let prepared = core.as_ref().and_then(|core| core.metrics_if_computed());
+            let prepared = core.as_ref().and_then(|core| {
+                core.metrics_if_computed()
+                    .map(|documents| crate::metrics_read::PreparedMetrics {
+                        pin: core.pin,
+                        documents,
+                    })
+            });
             response.metrics_at_prepared(options, prepared, &mut || check())
         })
     }
