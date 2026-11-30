@@ -29,6 +29,8 @@ pub struct BatchCounters {
     /// Charged staged-row attempts of the latest join attempt, by owning table, including the
     /// retained native seed under `seed:retained-native`. Their sum is the attempt's row meter.
     pub staged_row_attempts: std::collections::BTreeMap<String, u64>,
+    /// `staging::claim_index_sort_bound` summed over the claims staged so far (#1415).
+    pub claim_index_sort_bytes: u64,
 }
 
 impl BatchCounters {

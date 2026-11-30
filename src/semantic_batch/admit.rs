@@ -525,6 +525,9 @@ impl Passes<'_> {
             }
         };
         let totals = sink.finish()?;
+        counters.claim_index_sort_bytes = counters
+            .claim_index_sort_bytes
+            .saturating_add(totals.index_sort_bytes);
         conn.execute(
             "UPDATE artifacts SET documents=?2,claims=?3 WHERE ordinal=?1",
             params![
@@ -722,6 +725,7 @@ pub fn stage_batch(
     })?;
     passes.coverage_pass(stage.conn()?, &mut inputs, counters)?;
     let dir = stage.dir().to_owned();
+    let sort_before = counters.claim_index_sort_bytes;
     store.with_native_reader(captured, |reader| {
         let mut native = ReaderSource {
             reader,
@@ -736,8 +740,10 @@ pub fn stage_batch(
             counters,
         )
     })?;
-    stage.index_claims()?;
-    stage.budget(limits).check()?;
+    stage.index_claims_within(
+        limits,
+        counters.claim_index_sort_bytes.saturating_sub(sort_before),
+    )?;
     Ok(AdmittedBatch::new(
         AdmissionProof::admitted(),
         stage,

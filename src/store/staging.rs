@@ -90,6 +90,26 @@ CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, pr
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 ";
 
+/// An upper bound, in bytes, on what building the claim read indexes may spill to SQLite's
+/// temporary sort files for one staged claim, given its `canonical_bytes` length and its
+/// symbol's length (claims without a symbol are not in `claims_symbol`).
+///
+/// `CREATE INDEX` sorts one record per indexed row: the key columns and the rowid, each record
+/// prefixed by its length. A `claims_order` record is at most 37 bytes beyond the canonical
+/// bytes (a 9-byte length, a header of at most 12 bytes, two 8-byte integers); a
+/// `claims_symbol` record is at most 46 bytes beyond the symbol. Each is counted as 64. The
+/// single-threaded sorter writes every record once to its sorted runs, and its incremental
+/// merges add one buffer of at most half a run per merge node (one node per 16 runs), well
+/// under the same total again; doubling covers both. The indexes are built one after the
+/// other, so the doubled sum of both also covers the first index's own pages while the second
+/// one sorts.
+pub fn claim_index_sort_bound(canonical_bytes: usize, symbol: Option<usize>) -> u64 {
+    const RECORD_OVERHEAD: u64 = 64;
+    let order = canonical_bytes as u64 + RECORD_OVERHEAD;
+    let symbol = symbol.map_or(0, |bytes| bytes as u64 + RECORD_OVERHEAD);
+    2 * (order + symbol)
+}
+
 /// The claim indexes only reads after the claim load use. An admission creates them once its
 /// claims are staged (#1415): built in one pass from the loaded table, they cost far less than
 /// maintaining them through a million random inserts. Every other stage has them from the start.
@@ -179,7 +199,13 @@ impl StageBudget {
     }
 
     pub fn check(&self) -> std::result::Result<(), ScipCaptureError> {
-        let staged = tree_bytes(&self.dir);
+        self.check_reserving(0)
+    }
+
+    /// [`Self::check`] with `extra` bytes that are about to be written outside the stage
+    /// directory counted as if they were already staged.
+    pub fn check_reserving(&self, extra: u64) -> std::result::Result<(), ScipCaptureError> {
+        let staged = tree_bytes(&self.dir).saturating_add(extra);
         if staged > self.staging_bytes {
             return Err(ScipCaptureError::LimitExceeded("staging bytes".into()));
         }
@@ -260,6 +286,17 @@ impl Stage {
         self.conn()?
             .execute_batch(CLAIM_READ_INDEXES)
             .context("stage claim indexes")
+    }
+
+    /// [`Self::index_claims`] for a loaded admission. Its sort spills to temporary files outside
+    /// the stage directory, so `sort_bytes` (the sum of [`claim_index_sort_bound`] over its
+    /// claims) is charged against the stage budget first: a build that might not fit is refused
+    /// with the typed limit before it starts. The stage is measured again afterwards.
+    pub fn index_claims_within(&mut self, limits: &BatchLimits, sort_bytes: u64) -> Result<()> {
+        self.budget(limits).check_reserving(sort_bytes)?;
+        self.index_claims()?;
+        self.budget(limits).check()?;
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -826,6 +863,8 @@ impl From<rusqlite::Error> for StageLookupError {
 pub struct SinkTotals {
     pub documents: u64,
     pub claims: u64,
+    /// [`claim_index_sort_bound`] summed over the claims this sink staged.
+    pub index_sort_bytes: u64,
 }
 
 /// Stages one artifact's claims. `UNIQUE(artifact, fact_digest)` deduplicates; an ignored
@@ -855,6 +894,7 @@ impl<'c> StageClaimSink<'c> {
             totals: SinkTotals {
                 documents: 0,
                 claims: 0,
+                index_sort_bytes: 0,
             },
             rows_since_check: 0,
             fault: None,
@@ -983,6 +1023,13 @@ impl ClaimSink for StageClaimSink<'_> {
             }
         } else {
             self.totals.claims += 1;
+            self.totals.index_sort_bytes =
+                self.totals
+                    .index_sort_bytes
+                    .saturating_add(claim_index_sort_bound(
+                        claim.canonical_bytes.len(),
+                        symbol.map(str::len),
+                    ));
             self.rows_since_check += 1;
         }
         Ok(())

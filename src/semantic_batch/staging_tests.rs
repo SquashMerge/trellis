@@ -3,12 +3,16 @@ use crate::scip_raw::{
     CapturedClaim, CapturedScipFactV1, ClaimSink, ScipCaptureError, UnitDocument,
 };
 use crate::store::staging::{
-    Stage, StageClaimSink, lookup_assigned, remove_abandoned_semantic_stages, stage_dir_name,
+    Stage, StageClaimSink, claim_index_sort_bound, lookup_assigned,
+    remove_abandoned_semantic_stages, stage_dir_name,
 };
 use rusqlite::params;
 
 fn seeded(parent: &std::path::Path, incarnation: &str) -> Stage {
-    let mut stage = Stage::create(parent, "request", incarnation).unwrap();
+    seed(Stage::create(parent, "request", incarnation).unwrap())
+}
+
+fn seed(mut stage: Stage) -> Stage {
     let conn = stage.conn().unwrap();
     conn.execute_batch(
         "INSERT INTO sources VALUES(0,'java','a.java','h',1),(1,'java','b.java','h',1);
@@ -425,4 +429,53 @@ fn a_loading_stage_gains_the_full_schema_once_its_claims_are_indexed() {
         .unwrap();
     loading.index_claims().unwrap();
     assert_eq!(schema(&mut loading), schema(&mut full));
+}
+
+#[test]
+fn a_claim_index_build_that_might_not_fit_is_refused_typed_before_it_starts() {
+    // #1415: the deferred claim indexes sort in temporary files outside the stage directory, so
+    // their bound is charged against the stage budget before CREATE INDEX runs.
+    let parent = tempfile::tempdir().unwrap();
+    let mut stage = seed(Stage::create_loading(parent.path(), "request", "spill").unwrap());
+    let budget = stage.budget(&BatchLimits::PRODUCTION);
+    let totals = {
+        let conn = stage.conn().unwrap();
+        let mut sink = StageClaimSink::new(conn, &budget, 0);
+        sink.begin_document(&unit("a.java")).unwrap();
+        sink.claim(claim(&[7; 300], "d1", "p1")).unwrap();
+        let mut declared = claim(b"declared", "d2", "p2");
+        declared.envelope.raw = serde_json::json!({"symbol": "pkg A#", "symbolRoles": 1});
+        sink.claim(declared).unwrap();
+        // A repeated claim is not staged again, so it adds nothing to the bound.
+        sink.claim(claim(&[7; 300], "d1", "p1")).unwrap();
+        sink.end_document().unwrap();
+        sink.finish().unwrap()
+    };
+    let bound = claim_index_sort_bound(300, None) + claim_index_sort_bound(8, Some(6));
+    assert_eq!(totals.index_sort_bytes, bound);
+    let indexes = |stage: &mut Stage| -> i64 {
+        stage
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('claims_order','claims_symbol')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let below = BatchLimits {
+        staging_bytes: stage.bytes() + bound - 1,
+        ..BatchLimits::PRODUCTION
+    };
+    let error = stage.index_claims_within(&below, bound).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ScipCaptureError>(),
+        Some(&ScipCaptureError::LimitExceeded("staging bytes".into()))
+    );
+    assert_eq!(indexes(&mut stage), 0, "refused before CREATE INDEX");
+    stage
+        .index_claims_within(&BatchLimits::PRODUCTION, bound)
+        .unwrap();
+    assert_eq!(indexes(&mut stage), 2);
 }
