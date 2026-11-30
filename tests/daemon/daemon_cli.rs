@@ -2262,6 +2262,67 @@ fn elected_daemon_exits_after_its_test_owner_process_ends() {
     });
 }
 
+/// #1397: `[daemon] malloc_space_efficient = true` reaches the daemon's environment,
+/// whether the CLI starts the daemon or it is started directly (it then re-execs once).
+/// Without the opt-in the daemon runs without it.
+#[cfg(target_os = "macos")]
+#[test]
+fn malloc_space_efficient_reaches_the_daemon_only_when_opted_in() {
+    const VAR: &str = "MallocSpaceEfficient";
+    fn daemon_has_it(pid: u32) -> bool {
+        let output = Command::new("ps")
+            .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .any(|word| word == "MallocSpaceEfficient=1")
+    }
+    for opted_in in [false, true] {
+        let temp = short_temp();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        if opted_in {
+            let config = home.join(".config/trellis/config.toml");
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(config, "[daemon]\nmalloc_space_efficient = true\n").unwrap();
+        }
+        let marker = home.join("auto-daemon.pid");
+        let root = checkout(temp.path(), "alloc");
+        let started: i32 = {
+            let _daemon = AutoDaemonGuard::for_home(&home);
+            let output = cli(&home)
+                .env_remove(VAR)
+                .arg("index")
+                .arg("--workspace")
+                .arg(&root)
+                .output()
+                .unwrap();
+            crate::child::assert_cli_success(&output, "index");
+            let pid = fs::read_to_string(&marker).unwrap().parse().unwrap();
+            assert_eq!(daemon_has_it(pid as u32), opted_in, "CLI-started daemon");
+            pid
+        };
+        trellis::testing::wait_until("CLI-started daemon exit", || {
+            !trellis::testing::process_running(started)
+        });
+        let mut command = cli(&home);
+        command.env_remove(VAR).arg("daemon");
+        let mut daemon = detached(command);
+        let socket = fixture_socket_paths(&home).socket;
+        trellis::testing::wait_until("direct daemon socket", || {
+            assert!(daemon.0.try_wait().unwrap().is_none());
+            fs::read_to_string(&marker).ok().as_deref() == Some(&daemon.0.id().to_string())
+                && std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        });
+        assert_eq!(
+            daemon_has_it(daemon.0.id()),
+            opted_in,
+            "directly started daemon"
+        );
+    }
+}
+
 #[test]
 fn metrics_cli_scores_callables_inside_measured_macros() {
     let temp = short_temp();

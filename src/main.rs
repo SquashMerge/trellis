@@ -524,7 +524,10 @@ async fn main() -> Result<()> {
         .init();
     if let Command::Daemon(args) = &command {
         return match args.command {
-            None => run_daemon().await,
+            None => {
+                exec_with_requested_allocator()?;
+                run_daemon().await
+            }
             Some(DaemonCommand::Stop) => print_json(&stop_existing_daemon()?),
         };
     }
@@ -881,6 +884,26 @@ mod trusted_toolchain_probe_tests {
     }
 }
 
+/// macOS libmalloc's switch for its space-efficient mode, read only at process start (#1397).
+const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+
+fn space_efficient_requested() -> bool {
+    cfg!(target_os = "macos") && trellis::search_config::malloc_space_efficient_requested()
+}
+
+/// A daemon started without the variable it opted into replaces itself once with it set.
+fn exec_with_requested_allocator() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(MALLOC_SPACE_EFFICIENT).is_some() || !space_efficient_requested() {
+        return Ok(());
+    }
+    let error = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env(MALLOC_SPACE_EFFICIENT, "1")
+        .exec();
+    Err(error).context("restart the daemon with MallocSpaceEfficient=1")
+}
+
 fn start_daemon() -> std::io::Result<client::StartOutcome> {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -889,6 +912,9 @@ fn start_daemon() -> std::io::Result<client::StartOutcome> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if space_efficient_requested() {
+        command.env(MALLOC_SPACE_EFFICIENT, "1");
+    }
     // A fixture may keep an auto-started daemon's diagnostics.
     #[cfg(feature = "test-support")]
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_STDERR") {
