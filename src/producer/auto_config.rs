@@ -12,7 +12,7 @@ const PATH: &str = ".trellis/producers.toml";
 pub(crate) const PRODUCERS_CONFIG_BYTES: usize = 65_536;
 
 const DEFAULT_QUIET_SECS: u64 = 60;
-const DEFAULT_MIN_INTERVAL_SECS: u64 = 600;
+const DEFAULT_MIN_INTERVAL_SECS: u64 = 120;
 const QUIET_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
 const MIN_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
 

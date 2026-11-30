@@ -32,7 +32,7 @@ fn defaults_apply_to_an_empty_table() {
     assert_eq!(config, AutoConfig::default());
     assert!(!config.enabled);
     assert_eq!(config.quiet, Duration::from_secs(60));
-    assert_eq!(config.min_interval, Duration::from_secs(600));
+    assert_eq!(config.min_interval, Duration::from_secs(120));
     assert!(config.battery_gate && config.load_gate);
 }
 
@@ -80,6 +80,20 @@ fn explicit_values_are_read() {
     );
     assert_eq!(tables["scip-python"].quiet, Duration::from_secs(1));
     assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(60));
+}
+
+#[test]
+fn an_explicit_min_interval_overrides_the_default() {
+    // 600 was the default before #1421; written out, it is still honoured.
+    let ConfigState::Valid(tables) = load_text("[auto.rust-analyzer]\nminIntervalSecs = 600\n")
+    else {
+        panic!("valid");
+    };
+    assert_eq!(tables["rust-analyzer"].min_interval, Duration::from_secs(600));
+    assert_ne!(
+        tables["rust-analyzer"].min_interval,
+        AutoConfig::default().min_interval
+    );
 }
 
 #[test]
