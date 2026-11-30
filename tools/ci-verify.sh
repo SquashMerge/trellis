@@ -139,11 +139,23 @@ esac
 # One page-set of the commit's check runs from GitHub Actions, as
 # "id<TAB>name<TAB>status<TAB>conclusion" lines in $tmp/runs. Status 1 is an
 # API error; the caller retries until the outage window closes.
+#
+# `fetch baseline` is the look before the push. A commit that exists only
+# locally is unknown to GitHub, which answers 422 "No commit found for SHA"
+# (gh: "gh: No commit found for SHA: <sha> (HTTP 422)" on stderr). Such a commit
+# has no earlier check runs, so that answer is an empty list, not an outage.
+# After the push GitHub knows the commit, so the polls keep every error.
 last_ok=$started
 fetch() {
   if bounded gh api --hostname github.com --paginate "repos/$repo/commits/$sha/check-runs?filter=all&per_page=100" \
     --jq '.check_runs[] | select(.app.slug == "github-actions") | [.id, .name, .status, (.conclusion // "")] | @tsv'; then
     mv "$tmp/out" "$tmp/runs" || internal "cannot keep the API's answer"
+    last_ok=$(date +%s)
+    return 0
+  fi
+  if [ "${1:-}" = baseline ] && grep '(HTTP 422)' "$tmp/err" | grep -qi 'no commit found for sha'; then
+    say "GitHub does not know $sha yet; it has no earlier check runs"
+    : >"$tmp/runs" || internal "cannot keep the API's answer"
     last_ok=$(date +%s)
     return 0
   fi
@@ -162,7 +174,7 @@ well_formed='NF != 4 || $1 !~ /^[0-9]+$/ || $3 == "" || ($3 == "completed" && $4
 
 # Check runs that already exist for this commit belong to earlier pushes; only
 # runs created after this push (higher ids) answer it.
-until fetch; do
+until fetch baseline; do
   past_deadline && unavailable "deadline of ${deadline_s} s reached"
   sleep "$poll_s"
 done
