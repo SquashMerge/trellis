@@ -16,6 +16,294 @@ use trellis::{
 };
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn metrics_http_ordinary_and_top_cognitive_preserved() {
+    use trellis::metrics_ranked::{RankedMetric, RankedMetricsOptions};
+    let sources: Vec<_> = (0..12)
+        .map(|i| {
+            (
+                format!("ranked/f{i:02}.js"),
+                format!("function f{i}(x) {{ if (x) return {i}; return 0; }}"),
+            )
+        })
+        .collect();
+    let borrowed: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (_base, runtime, browser, key) =
+        fixture_with_identity(None, true, false, false, false, &borrowed).await;
+    let (_, before) = request(browser.clone().router(), &key, "?topCognitive=10").await;
+    assert_eq!(
+        before["payload"]["topCognitive"].as_array().unwrap().len(),
+        10
+    );
+    let (response, _) = runtime.evidence_response().unwrap();
+    let ranked = runtime
+        .ranked_metrics_read(
+            &response,
+            &RankedMetricsOptions::new(RankedMetric::Cognitive),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(ranked.eligible_count, 14);
+    response.finish(()).unwrap();
+    drop(response);
+    let (_, after) = request(browser.clone().router(), &key, "?topCognitive=10").await;
+    assert_eq!(before["payload"], after["payload"]);
+    assert_eq!(after["payload"]["topCognitive"][0]["name"], "f0");
+    let (_, ordinary) = request(browser.router(), &key, "").await;
+    assert!(ordinary["payload"].get("topCognitive").is_none());
+    assert!(ordinary["payload"].get("crossingCount").is_none());
+}
+
+#[tokio::test]
+async fn metrics_ranked_runtime_apps_pins_and_rules() {
+    use trellis::metrics_ranked::{RankedMetric, RankedMetricsOptions};
+    let (base, runtime, _browser, _) = fixture_with_identity(
+        None,
+        true,
+        false,
+        false,
+        false,
+        &[
+            ("one/package.json", "{\"name\":\"shared\"}"),
+            ("one/a.js", "function a() {}"),
+            ("two/package.json", "{\"name\":\"shared\"}"),
+            ("two/b.js", "function b() {}"),
+        ],
+    )
+    .await;
+    let root = base.path().join("checkout");
+    let read = |options: &RankedMetricsOptions| {
+        let (response, _) = runtime.evidence_response()?;
+        let payload = runtime.ranked_metrics_read(&response, options, &mut || Ok(()))?;
+        response.finish(payload)
+    };
+    let mut options = RankedMetricsOptions::new(RankedMetric::Parameters);
+    let all = read(&options).unwrap();
+    let pin = trellis::model::IndexPin {
+        index_generation: all.index_generation.parse().unwrap(),
+        index_revision: all.index_revision,
+    };
+    options.app = Some("shared".into());
+    // On-demand fixture: a first app read asks the owner but does not wait in its snapshot.
+    let building = read(&options).unwrap_err();
+    assert!(
+        building
+            .to_string()
+            .contains("Architecture is being computed"),
+        "{building:#}"
+    );
+    let wait = runtime.clone();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests())
+        .await
+        .unwrap();
+    let union = read(&options).unwrap();
+    assert_eq!(union.eligible_count, 2);
+    assert!(
+        union
+            .declarations
+            .iter()
+            .all(|row| row.path.starts_with("one/") || row.path.starts_with("two/"))
+    );
+    options.app = Some("one/package.json".into());
+    assert_eq!(read(&options).unwrap().eligible_count, 1);
+    options.app = Some("unknown".into());
+    assert!(
+        read(&options)
+            .unwrap_err()
+            .to_string()
+            .starts_with("not_found")
+    );
+    fs::create_dir_all(root.join(".trellis")).unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[apps.empty]\nroots = [\"zero\"]\n[apps.authored]\nroots = [\"deep\"]\n",
+    )
+    .unwrap();
+    let wait = runtime.clone();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests())
+        .await
+        .unwrap();
+    options.app = Some("empty".into());
+    assert_eq!(read(&options).unwrap().eligible_count, 0);
+    options.app = Some("authored".into());
+    let live = read(&options).unwrap();
+    assert_eq!(live.eligible_count, 1);
+    assert_eq!(live.declarations[0].path, "deep/extra.js");
+    fs::write(root.join(".trellis/rules.toml"), "not valid toml [").unwrap();
+    assert_eq!(read(&options).unwrap_err().to_string(), "invalid_rules");
+    options.app = None;
+    assert_eq!(
+        read(&options).unwrap().eligible_count,
+        all.eligible_count,
+        "non-app read is rules independent"
+    );
+    fs::remove_file(root.join(".trellis/rules.toml")).unwrap();
+    fs::write(root.join("one/package.json"), "{\"name\":\"renamed-one\"}").unwrap();
+    fs::write(root.join("two/package.json"), "{\"name\":\"renamed-two\"}").unwrap();
+    fs::write(
+        root.join("one/a.js"),
+        "function a(x) {}\nfunction newFunction() {}",
+    )
+    .unwrap();
+    let index = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        index.cli_index(&trellis::indexer::IndexOptions::new(root))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    options.pin = Some(pin);
+    options.app = Some("shared".into());
+    let retained = read(&options).unwrap();
+    assert_eq!(retained.eligible_count, 2);
+    assert!(retained.declarations.iter().all(|row| row.value == 0));
+    assert_eq!(retained.index_revision, pin.index_revision);
+    options.pin = None;
+    let wait = runtime.clone();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests())
+        .await
+        .unwrap();
+    assert!(
+        read(&options)
+            .unwrap_err()
+            .to_string()
+            .starts_with("not_found")
+    );
+    options.pin = Some(trellis::model::IndexPin {
+        index_revision: u64::MAX,
+        ..pin
+    });
+    assert!(read(&options).is_err());
+    runtime.release_past_grace_for_tests(pin).unwrap();
+    options.pin = Some(pin);
+    assert!(
+        read(&options)
+            .unwrap_err()
+            .to_string()
+            .contains("pin_expired")
+    );
+}
+
+#[tokio::test]
+async fn metrics_ranked_runtime_fences_and_failures() {
+    use trellis::{
+        daemon::registry::MetricsResponseHooks,
+        metrics_ranked::{RankedMetric, RankedMetricsOptions},
+    };
+    let (base, runtime, _browser, _) = fixture().await;
+    let options = RankedMetricsOptions::new(RankedMetric::Loc);
+    let materialize = |cap, check: &mut (dyn FnMut() -> anyhow::Result<()> + Send)| {
+        runtime.ranked_metrics_response(
+            &options,
+            &mut || check(),
+            MetricsResponseHooks {
+                before_work: &mut || {},
+                before_finish: &mut || {},
+                after_finish: &mut || {},
+                on_write: &mut |_| {},
+                on_progress: &mut || {},
+            },
+            cap,
+        )
+    };
+    let (bytes, _) = materialize(64 * 1024 * 1024, &mut || Ok(())).unwrap();
+    let wrapper: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wrapper["payload"]["eligibleCount"], 2);
+    assert!(wrapper["catchingUp"].is_boolean());
+    assert_eq!(
+        materialize(bytes.len() - 1, &mut || Ok(()))
+            .unwrap_err()
+            .to_string(),
+        "response_too_large"
+    );
+    assert_eq!(
+        materialize(bytes.len(), &mut || anyhow::bail!("deadline_exceeded"))
+            .unwrap_err()
+            .to_string(),
+        "deadline_exceeded"
+    );
+    let failure = runtime
+        .ranked_metrics_response(
+            &options,
+            &mut || Ok(()),
+            MetricsResponseHooks {
+                before_work: &mut || {},
+                before_finish: &mut || {},
+                after_finish: &mut || {},
+                on_write: &mut |_| {},
+                on_progress: &mut || {},
+            },
+            bytes.len(),
+        )
+        .unwrap();
+    assert_eq!(
+        failure.0.len(),
+        bytes.len(),
+        "exact bound succeeds atomically"
+    );
+    let cancelled = runtime
+        .ranked_metrics_response(
+            &options,
+            &mut || Ok(()),
+            MetricsResponseHooks {
+                before_work: &mut || {},
+                before_finish: &mut || {},
+                after_finish: &mut || {},
+                on_write: &mut |_| {},
+                on_progress: &mut || {},
+            },
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(cancelled.to_string(), "response_too_large");
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let after_finish = runtime
+        .ranked_metrics_response(
+            &options,
+            &mut || {
+                anyhow::ensure!(
+                    !expired.load(std::sync::atomic::Ordering::Acquire),
+                    "deadline_exceeded"
+                );
+                Ok(())
+            },
+            MetricsResponseHooks {
+                before_work: &mut || {},
+                before_finish: &mut || {},
+                after_finish: &mut || expired.store(true, std::sync::atomic::Ordering::Release),
+                on_write: &mut |_| {},
+                on_progress: &mut || {},
+            },
+            bytes.len(),
+        )
+        .unwrap_err();
+    assert_eq!(after_finish.to_string(), "deadline_exceeded");
+    let root = base.path().join("checkout");
+    let moved = base.path().join("moved");
+    let root_change = runtime
+        .ranked_metrics_response(
+            &options,
+            &mut || Ok(()),
+            MetricsResponseHooks {
+                before_work: &mut || {},
+                before_finish: &mut || fs::rename(&root, &moved).unwrap(),
+                after_finish: &mut || {},
+                on_write: &mut |_| {},
+                on_progress: &mut || {},
+            },
+            bytes.len(),
+        )
+        .unwrap_err();
+    fs::rename(&moved, &root).unwrap();
+    assert!(
+        root_change.to_string().contains("root_changed"),
+        "{root_change:#}"
+    );
+}
 async fn request(app: axum::Router, key: &str, query: &str) -> (StatusCode, Value) {
     let response = app
         .oneshot(

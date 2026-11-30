@@ -10,6 +10,7 @@ pub mod session;
 pub mod show;
 pub mod tools;
 pub mod wire;
+pub use wire::uint;
 
 use crate::daemon::registry::SelectionError;
 use crate::store::topology::WorkspaceIdentity;

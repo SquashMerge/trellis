@@ -56,6 +56,7 @@ mod language_set_tests;
 pub mod mcp;
 pub mod measured_parse;
 pub mod metrics;
+pub mod metrics_ranked;
 pub mod metrics_read;
 mod metrics_records;
 pub mod model;

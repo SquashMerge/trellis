@@ -17,6 +17,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Prepared rows belong to exactly one published pin, not merely a set of document keys.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedMetrics<'a> {
+    pub(crate) pin: IndexPin,
+    pub(crate) documents: &'a ArchitectureMetrics,
+}
+
 /// Validated transport options for one pinned metrics projection.
 #[derive(Debug, Clone)]
 pub struct MetricsOptions {
@@ -462,11 +469,12 @@ impl EvidenceResponse {
         self.metrics_at_prepared(options, None, check)
     }
 
-    /// `metrics_at`, taking this revision's rows from `prepared` when it has them.
+    /// `metrics_at`, taking all selected rows from a matching prepared pin. A different
+    /// pin is a cache miss; an incomplete matching map fails rather than mixing producers.
     pub(crate) fn metrics_at_prepared(
         &self,
         options: &MetricsOptions,
-        prepared: Option<&ArchitectureMetrics>,
+        prepared: Option<PreparedMetrics<'_>>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<MetricsPayload> {
         options.validate()?;
@@ -493,7 +501,21 @@ impl EvidenceResponse {
         options: &MetricsOptions,
         config: Option<&crate::rules::Config>,
         strict_rules: bool,
-        prepared: Option<&ArchitectureMetrics>,
+        prepared: Option<PreparedMetrics<'_>>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<MetricsPayload> {
+        self.visit_metrics(options, config, strict_rules, prepared, None, check)
+    }
+
+    /// The two consumers share manifest selection, bounded computation, ordered acceptance
+    /// and memo publication. Ranked reads retain only compact callable identities and scores.
+    pub(crate) fn visit_metrics(
+        &self,
+        options: &MetricsOptions,
+        config: Option<&crate::rules::Config>,
+        strict_rules: bool,
+        prepared: Option<PreparedMetrics<'_>>,
+        mut ranked: Option<&mut crate::metrics_ranked::RankedCollector<'_>>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<MetricsPayload> {
         let progress = MetricsReadCheck {
@@ -503,6 +525,9 @@ impl EvidenceResponse {
         };
         progress.check()?;
         let selected = self.selected(options.pin)?;
+        let prepared = prepared
+            .filter(|prepared| prepared.pin == selected.pin)
+            .map(|prepared| prepared.documents);
         let selected_metrics: Vec<String> = crate::metrics::METRIC_ORDER
             .iter()
             .filter(|name| {
@@ -562,6 +587,14 @@ impl EvidenceResponse {
         if options.scope != "revision" && included.is_empty() {
             anyhow::bail!("not_found: metrics selector");
         }
+        let included: Vec<_> = included
+            .into_iter()
+            .filter(|key| {
+                ranked
+                    .as_ref()
+                    .is_none_or(|ranked| ranked.includes(&key.path))
+            })
+            .collect();
         let mut layer_exclusions_warning = None;
         let hidden_layers = if options.workbench && options.role == "production" {
             if let Some(config) = config {
@@ -683,6 +716,10 @@ impl EvidenceResponse {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()),
             )?;
+            if let Some(ranked) = &mut ranked {
+                ranked.accept(rows, &mut || progress.check())?;
+                return Ok(());
+            }
             let mut role_counts = MetricsRoleCounts {
                 production: 0,
                 test: 0,
