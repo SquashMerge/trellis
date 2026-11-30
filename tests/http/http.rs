@@ -703,8 +703,41 @@ async fn live_control_corruption_returns_typed_503_and_hard_latches_clones() {
     }
 }
 
+/// A descriptor on a file a live SQLite connection in this process may use,
+/// kept open until the process exits as production's witness handles are:
+/// closing a separate descriptor would drop the process's fcntl locks on the
+/// file, SQLite's own included (#67).
+fn live_sqlite_file(path: &std::path::Path) -> &'static std::fs::File {
+    Box::leak(Box::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap(),
+    ))
+}
+
+/// The bytes of a live SQLite file, read through its retained descriptor,
+/// after checking that its pathname still names that inode.
+fn live_sqlite_bytes(path: &std::path::Path, file: &std::fs::File) -> Vec<u8> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let held = file.metadata().unwrap();
+    let named = std::fs::symlink_metadata(path).unwrap();
+    assert_eq!(
+        (named.dev(), named.ino()),
+        (held.dev(), held.ino()),
+        "{} was replaced",
+        path.display()
+    );
+    let mut bytes = vec![0; usize::try_from(held.len()).unwrap()];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    bytes
+}
+
+/// With `startup_hook`, the daemon retains the old owner, and its worker's
+/// first startup reconciliation runs the hook before it captures.
 fn corrupt_recovery_fixture(
-    retain_old: bool,
+    startup_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     alias_options: bool,
 ) -> (
     tempfile::TempDir,
@@ -734,7 +767,10 @@ fn corrupt_recovery_fixture(
     let (pin, old_owner) =
         trellis::index_coordinator::reconcile_workspace(&initial, &options, &cancel, |_| {})
             .unwrap();
-    std::fs::write(&index, b"bad sqlite index header").unwrap();
+    // The old owner's connection still uses this file.
+    let live = live_sqlite_file(&index);
+    live.set_len(0).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(live, b"bad sqlite index header", 0).unwrap();
     let pending = Store::open_for_tests(&dir.path().join("state"), &root).unwrap();
     if alias_options {
         // The final workspace component is a real directory; only its parent
@@ -758,7 +794,8 @@ fn corrupt_recovery_fixture(
         "127.0.0.1:7331".parse().unwrap(),
     )
     .unwrap();
-    if retain_old {
+    if let Some(hook) = startup_hook {
+        state.set_startup_hook_for_tests(hook);
         state.retain_serving_session(old_owner);
     }
     let app = http::router(state.clone());
@@ -783,14 +820,15 @@ async fn finished_index_job(app: &Router, id: &str) -> Value {
 #[tokio::test]
 async fn explicit_recovery_without_startup_owner_rejects_pin_then_installs_same_new_leader() {
     let (_dir, store, state, app, index, _roots, identity, old) =
-        corrupt_recovery_fixture(false, true);
+        corrupt_recovery_fixture(None, true);
     assert!(state.retained_serving_session().is_err());
-    let bytes = std::fs::read(&index).unwrap();
+    let index_file = live_sqlite_file(&index);
+    let bytes = live_sqlite_bytes(&index, index_file);
     let (conflict, rejected) =
         call(&app, "POST", "/api/index", json!({"expectedRevision":old})).await;
     assert_eq!(conflict, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "revision_conflict");
-    assert_eq!(std::fs::read(&index).unwrap(), bytes);
+    assert_eq!(live_sqlite_bytes(&index, index_file), bytes);
     assert_eq!(
         call(&app, "GET", "/api/jobs/current", Value::Null).await.1,
         Value::Null
@@ -846,36 +884,60 @@ async fn explicit_recovery_without_startup_owner_rejects_pin_then_installs_same_
 
 #[tokio::test]
 async fn explicit_recovery_releases_only_daemon_old_owner_and_retries_after_foreign_reader() {
+    use std::sync::{Mutex, mpsc};
+    use trellis::testing::HANG_BACKSTOP;
+    // The worker releases a damaged index's old owner on its own, then pauses
+    // before its recreation takes the exclusive use lock, until the foreign
+    // reader below holds its shared one (#1405).
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(HANG_BACKSTOP);
+    });
     let (_dir, store, state, app, index, roots, identity, old) =
-        corrupt_recovery_fixture(true, false);
-    let bytes = std::fs::read(&index).unwrap();
+        corrupt_recovery_fixture(Some(hook), false);
+    let index_file = live_sqlite_file(&index);
+    let bytes = live_sqlite_bytes(&index, index_file);
     let (conflict, rejected) =
         call(&app, "POST", "/api/index", json!({"expectedRevision":old})).await;
     assert_eq!(conflict, StatusCode::CONFLICT);
     assert_eq!(rejected["error"]["code"], "revision_conflict");
-    // The worker releases a damaged index's old owner on its own; a rejected
-    // request changes nothing.
-    assert_eq!(std::fs::read(&index).unwrap(), bytes);
+    // A rejected request changes nothing.
+    assert_eq!(live_sqlite_bytes(&index, index_file), bytes);
     let reader = roots.index_use_existing(&identity).unwrap();
     let (status, admitted) = call(&app, "POST", "/api/index", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
     let id = admitted["id"].as_str().unwrap();
     let queue = store.request_db_path();
-    let accepted_bytes = std::fs::read(&queue).unwrap();
-    // Poll at the queue tick cadence; CI may schedule its blocking worker late.
-    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
-        while state.retained_serving_session().is_ok() {
+    let queue_file = live_sqlite_file(&queue);
+    let accepted_bytes = live_sqlite_bytes(&queue, queue_file);
+    entered
+        .recv_timeout(HANG_BACKSTOP)
+        .expect("startup reconciliation never began");
+    assert!(
+        state.retained_serving_session().is_err(),
+        "recovery did not release daemon old owner"
+    );
+    assert_eq!(state.startup_error(), None);
+    release.send(()).unwrap();
+    // Recreation meets the reader's lock: typed contention, retried later.
+    tokio::time::timeout(HANG_BACKSTOP, async {
+        while state.startup_error().is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("recovery tick did not release daemon old owner");
+    .expect("recreation never met the foreign reader");
+    let contention = state.startup_error().unwrap();
+    assert!(contention.contains("storage_busy"), "{contention}");
     let (_, blocked) = call(&app, "GET", &format!("/api/jobs/{id}"), Value::Null).await;
     assert_eq!(blocked["id"], id);
     assert_eq!(blocked["state"], "queued", "{blocked}");
     assert!(blocked["finishedAt"].is_null());
-    assert_eq!(std::fs::read(&index).unwrap(), bytes);
-    assert_eq!(std::fs::read(&queue).unwrap(), accepted_bytes);
+    assert_eq!(live_sqlite_bytes(&index, index_file), bytes);
+    assert_eq!(live_sqlite_bytes(&queue, queue_file), accepted_bytes);
     assert!(store.status().is_err());
     drop(reader);
     let done = finished_index_job(&app, id).await;
