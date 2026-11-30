@@ -32,6 +32,7 @@ function response(name) {
   }
   if (name === 'trellis_rules_check') { data = {instances: [instance], testOnly: [], page: {nextOffset: null}}; evidenceBasis = rulesBasis; }
   if (name === 'trellis_search_symbols') data = {searchIndex: {state: 'complete', unavailableReason: null}};
+  if (name === 'trellis_metrics') { data = {declarations: [], page: {nextOffset: null}}; evidenceBasis = declarationBasis; }
   return {content: [{type: 'text', text: 'SECRET content must never be printed'}], structuredContent: {liveMarker: true, evidenceBasis, data}};
 }
 // Deliberately different live output schemas: the smoke must use advertised
@@ -52,7 +53,7 @@ function clientFor(transform = (_, result) => result, promptTransform = result =
   }};
 }
 
-test('all thirteen live tools use discovered inputs, declaration refs and pinned rule identity', async () => {
+test('all fourteen live tools use discovered inputs, declaration refs and pinned rule identity', async () => {
   const client = clientFor();
   const report = await exercise(client, liveTools, '/fixture', 'fixtureMain');
   assert.equal(report.ok, true, JSON.stringify(report));
@@ -85,6 +86,17 @@ test('schema-valid typed failures remain failures and every catalog recipe is ac
   assert.ok(report.results.filter(row => row.reason === 'tool_error').length >= 5);
   assert.ok(report.results.filter(row => row.reason === 'tool_error').every(row => row.code === 'deadline_exceeded'));
   assert.ok(!JSON.stringify(report).includes('SECRET'));
+});
+
+test('ranked metrics smoke recipe uses the selected code pin and a bounded page', async () => {
+  const client = clientFor();
+  const report = await exercise(client, liveTools, '/fixture', 'main');
+  assert.equal(report.ok, true);
+  const call = client.calls.find(call => call.name === 'trellis_metrics');
+  assert.ok(call);
+  assert.equal(call.args.metric, 'cognitive');
+  assert.equal(call.args.limit, 5);
+  assert.deepEqual(call.args.expectedBasis, basis);
 });
 
 test('live schema mismatches, thrown transport errors and lexical-only search fail without hiding unrelated calls', async () => {
