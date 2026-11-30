@@ -298,7 +298,7 @@ Trellis can re-run a producer for you after you edit, switch branches or pull. I
 [auto.rust-analyzer]
 enabled = true
 quietSecs = 60          # 1 to 3600: wait this long after the last change
-minIntervalSecs = 600   # 60 to 86400: at least this long between automatic starts
+minIntervalSecs = 120   # 60 to 86400: at least this long between automatic starts
 batteryGate = true      # don't start on battery
 loadGate = true         # don't start while the machine is busy
 ```
