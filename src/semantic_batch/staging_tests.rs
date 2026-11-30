@@ -3,7 +3,7 @@ use crate::scip_raw::{
     CapturedClaim, CapturedScipFactV1, ClaimSink, ScipCaptureError, UnitDocument,
 };
 use crate::store::staging::{
-    Stage, StageClaimSink, claim_index_sort_bound, lookup_assigned,
+    CLAIM_INDEX_EDGE_PAGES, Stage, StageClaimSink, claim_index_build_bound, lookup_assigned,
     remove_abandoned_semantic_stages, stage_dir_name,
 };
 use rusqlite::params;
@@ -451,8 +451,10 @@ fn a_claim_index_build_that_might_not_fit_is_refused_typed_before_it_starts() {
         sink.end_document().unwrap();
         sink.finish().unwrap()
     };
-    let bound = claim_index_sort_bound(300, None) + claim_index_sort_bound(8, Some(6));
-    assert_eq!(totals.index_sort_bytes, bound);
+    let bound =
+        claim_index_build_bound(300, None, 4096) + claim_index_build_bound(8, Some(6), 4096);
+    assert_eq!(totals.index_build_bytes, bound);
+    let bound = bound + 2 * CLAIM_INDEX_EDGE_PAGES * 4096;
     let indexes = |stage: &mut Stage| -> i64 {
         stage
             .conn()
@@ -475,7 +477,78 @@ fn a_claim_index_build_that_might_not_fit_is_refused_typed_before_it_starts() {
     );
     assert_eq!(indexes(&mut stage), 0, "refused before CREATE INDEX");
     stage
-        .index_claims_within(&BatchLimits::PRODUCTION, bound)
+        .index_claims_within(&BatchLimits::PRODUCTION, totals.index_build_bytes)
         .unwrap();
     assert_eq!(indexes(&mut stage), 2);
+}
+
+#[test]
+fn the_claim_index_build_bound_follows_the_btree_layout() {
+    // At 4 KiB pages an index cell keeps at most 1002 payload bytes locally (minLocal 489).
+    // A 300-byte key fits locally: cell 363, counted twice; spill 2 x (344 + 9).
+    assert_eq!(claim_index_build_bound(300, None, 4096), 2 * 363 + 2 * 353);
+    // A 2 KiB key (2092-byte record) keeps 489 bytes locally and spills to one whole overflow
+    // page: 4096 + 2 x 508, plus the sort spill 2 x 2101.
+    assert_eq!(
+        claim_index_build_bound(2048, None, 4096),
+        4096 + 2 * 508 + 2 * 2101
+    );
+    // Just over the local threshold still costs a whole overflow page.
+    assert!(claim_index_build_bound(1000, None, 4096) > 4096);
+    assert!(claim_index_build_bound(950, None, 4096) < 4096);
+    // A symbol adds its own claims_symbol record.
+    assert_eq!(
+        claim_index_build_bound(8, Some(6), 4096) - claim_index_build_bound(8, None, 4096),
+        2 * (4 + 9 + 70 + 4 + 2) + 2 * (70 + 9)
+    );
+}
+
+#[test]
+fn a_cap_the_old_sort_only_bound_allowed_is_now_refused_up_front() {
+    // #1415 review: 2 KiB keys go to overflow pages, so the index grows by about twice the key
+    // bytes while the sorter is still open. A cap that the old reservation of 2 x (key + 64)
+    // per row allowed is below the real peak and must be refused before CREATE INDEX.
+    let parent = tempfile::tempdir().unwrap();
+    let mut stage = seed(Stage::create_loading(parent.path(), "request", "overflow").unwrap());
+    let budget = stage.budget(&BatchLimits::PRODUCTION);
+    let rows = 64u64;
+    let totals = {
+        let conn = stage.conn().unwrap();
+        let mut sink = StageClaimSink::new(conn, &budget, 0);
+        sink.begin_document(&unit("a.java")).unwrap();
+        for row in 0..rows {
+            let mut key = vec![0u8; 2048];
+            key[..8].copy_from_slice(&row.to_be_bytes());
+            sink.claim(claim(&key, &format!("d{row}"), &format!("p{row}")))
+                .unwrap();
+        }
+        sink.end_document().unwrap();
+        sink.finish().unwrap()
+    };
+    let old_reservation = rows * 2 * (2048 + 64);
+    assert!(totals.index_build_bytes > old_reservation);
+    let cap = BatchLimits {
+        staging_bytes: stage.bytes() + old_reservation,
+        ..BatchLimits::PRODUCTION
+    };
+    let error = stage
+        .index_claims_within(&cap, totals.index_build_bytes)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ScipCaptureError>(),
+        Some(&ScipCaptureError::LimitExceeded("staging bytes".into()))
+    );
+    let growth = BatchLimits {
+        disk_growth_bytes: old_reservation,
+        ..BatchLimits::PRODUCTION
+    };
+    let error = stage
+        .index_claims_within(&growth, totals.index_build_bytes)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ScipCaptureError>(),
+        Some(&ScipCaptureError::LimitExceeded(
+            "operation disk growth".into()
+        ))
+    );
 }

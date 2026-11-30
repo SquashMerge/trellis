@@ -90,24 +90,58 @@ CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, pr
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 ";
 
-/// An upper bound, in bytes, on what building the claim read indexes may spill to SQLite's
-/// temporary sort files for one staged claim, given its `canonical_bytes` length and its
-/// symbol's length (claims without a symbol are not in `claims_symbol`).
+/// An upper bound, in bytes, on what building the claim read indexes may add to the disk for one
+/// staged claim, given its `canonical_bytes` length, its symbol's length (claims without a symbol
+/// are not in `claims_symbol`) and the stage's page size. It counts the index pages and SQLite's
+/// temporary sort files together, because the sorter stays open while the index grows (#1415).
 ///
-/// `CREATE INDEX` sorts one record per indexed row: the key columns and the rowid, each record
-/// prefixed by its length. A `claims_order` record is at most 37 bytes beyond the canonical
-/// bytes (a 9-byte length, a header of at most 12 bytes, two 8-byte integers); a
-/// `claims_symbol` record is at most 46 bytes beyond the symbol. Each is counted as 64. The
-/// single-threaded sorter writes every record once to its sorted runs, and its incremental
-/// merges add one buffer of at most half a run per merge node (one node per 16 runs), well
-/// under the same total again; doubling covers both. The indexes are built one after the
-/// other, so the doubled sum of both also covers the first index's own pages while the second
-/// one sorts.
-pub fn claim_index_sort_bound(canonical_bytes: usize, symbol: Option<usize>) -> u64 {
-    const RECORD_OVERHEAD: u64 = 64;
-    let order = canonical_bytes as u64 + RECORD_OVERHEAD;
-    let symbol = symbol.map_or(0, |bytes| bytes as u64 + RECORD_OVERHEAD);
-    2 * (order + symbol)
+/// Per index record, of at most `payload` bytes (the key columns, the rowid and the record
+/// header: `claims_order` is at most 44 bytes beyond the canonical bytes, `claims_symbol` at most
+/// 64 beyond the symbol):
+/// - **Index pages.** An index b-tree holds each key exactly once, in a leaf or an interior cell.
+///   A cell keeps at most `maxLocal` (about a quarter page) of its payload locally, and the rest
+///   goes to whole overflow pages, laid out as SQLite does (`btreeParseCellAdjustSizeForOverflow`).
+///   Cells are at most a quarter page, so a page that cannot take another cell is at least half
+///   full: the local part, with its cell overhead, counts twice. Overflow pages count in full.
+/// - **Sort spill.** The single-threaded sorter writes each record, with its length, once to its
+///   sorted runs; its incremental merges add at most half a run per merge node (one node per 16
+///   runs). Twice the record bytes covers both.
+pub fn claim_index_build_bound(
+    canonical_bytes: usize,
+    symbol: Option<usize>,
+    page_size: u64,
+) -> u64 {
+    let order = index_record_bound(canonical_bytes as u64 + 44, page_size);
+    let symbol = symbol.map_or(0, |bytes| index_record_bound(bytes as u64 + 64, page_size));
+    order.saturating_add(symbol)
+}
+
+/// Pages a claim index may add besides its records' share: the partially filled page at the
+/// right edge of each b-tree level, and the root. Counted per index.
+pub const CLAIM_INDEX_EDGE_PAGES: u64 = 16;
+
+/// [`claim_index_build_bound`] for one index record of at most `payload` bytes.
+fn index_record_bound(payload: u64, page_size: u64) -> u64 {
+    let usable = page_size;
+    let max_local = (usable - 12) * 64 / 255 - 23;
+    let min_local = (usable - 12) * 32 / 255 - 23;
+    let (local, overflow_pages) = if payload <= max_local {
+        (payload, 0)
+    } else {
+        let surplus = min_local + (payload - min_local) % (usable - 4);
+        let local = if surplus <= max_local {
+            surplus
+        } else {
+            min_local
+        };
+        (local, (payload - local).div_ceil(usable - 4))
+    };
+    // An interior cell's 4-byte child pointer, the payload length varint, the local payload,
+    // the 4-byte first overflow page number and the 2-byte cell pointer.
+    let cell = 4 + 9 + local + 4 + 2;
+    let index = overflow_pages * page_size + 2 * cell;
+    let spill = 2 * (payload + 9);
+    index + spill
 }
 
 /// The claim indexes only reads after the claim load use. An admission creates them once its
@@ -288,12 +322,18 @@ impl Stage {
             .context("stage claim indexes")
     }
 
-    /// [`Self::index_claims`] for a loaded admission. Its sort spills to temporary files outside
-    /// the stage directory, so `sort_bytes` (the sum of [`claim_index_sort_bound`] over its
-    /// claims) is charged against the stage budget first: a build that might not fit is refused
-    /// with the typed limit before it starts. The stage is measured again afterwards.
-    pub fn index_claims_within(&mut self, limits: &BatchLimits, sort_bytes: u64) -> Result<()> {
-        self.budget(limits).check_reserving(sort_bytes)?;
+    /// [`Self::index_claims`] for a loaded admission. Building the indexes grows the stage and
+    /// sorts in temporary files outside it at the same time, so `build_bytes` (the sum of
+    /// [`claim_index_build_bound`] over its claims) and the indexes' edge pages are charged
+    /// against the stage budget first: a build that might not fit is refused with the typed limit
+    /// before it starts. The stage is measured again afterwards.
+    pub fn index_claims_within(&mut self, limits: &BatchLimits, build_bytes: u64) -> Result<()> {
+        let page_size: i64 = self
+            .conn()?
+            .pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let edges = 2 * CLAIM_INDEX_EDGE_PAGES * u64::try_from(page_size)?;
+        self.budget(limits)
+            .check_reserving(build_bytes.saturating_add(edges))?;
         self.index_claims()?;
         self.budget(limits).check()?;
         Ok(())
@@ -863,8 +903,8 @@ impl From<rusqlite::Error> for StageLookupError {
 pub struct SinkTotals {
     pub documents: u64,
     pub claims: u64,
-    /// [`claim_index_sort_bound`] summed over the claims this sink staged.
-    pub index_sort_bytes: u64,
+    /// [`claim_index_build_bound`] summed over the claims this sink staged.
+    pub index_build_bytes: u64,
 }
 
 /// Stages one artifact's claims. `UNIQUE(artifact, fact_digest)` deduplicates; an ignored
@@ -878,6 +918,8 @@ pub struct StageClaimSink<'c> {
     totals: SinkTotals,
     rows_since_check: u64,
     fault: Option<anyhow::Error>,
+    /// The stage's page size, read with the first staged claim.
+    page_size: Option<u64>,
 }
 
 fn stage_storage() -> ScipCaptureError {
@@ -894,10 +936,11 @@ impl<'c> StageClaimSink<'c> {
             totals: SinkTotals {
                 documents: 0,
                 claims: 0,
-                index_sort_bytes: 0,
+                index_build_bytes: 0,
             },
             rows_since_check: 0,
             fault: None,
+            page_size: None,
         }
     }
 
@@ -1023,12 +1066,24 @@ impl ClaimSink for StageClaimSink<'_> {
             }
         } else {
             self.totals.claims += 1;
-            self.totals.index_sort_bytes =
+            let page_size = match self.page_size {
+                Some(page_size) => page_size,
+                None => {
+                    let read = self
+                        .conn
+                        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0));
+                    let page_size =
+                        u64::try_from(self.record(read)?).map_err(|_| stage_storage())?;
+                    *self.page_size.insert(page_size)
+                }
+            };
+            self.totals.index_build_bytes =
                 self.totals
-                    .index_sort_bytes
-                    .saturating_add(claim_index_sort_bound(
+                    .index_build_bytes
+                    .saturating_add(claim_index_build_bound(
                         claim.canonical_bytes.len(),
                         symbol.map(str::len),
+                        page_size,
                     ));
             self.rows_since_check += 1;
         }
