@@ -7,7 +7,8 @@ semantic, payload, proof and search head) counts, as an order-free multiset of n
 
 usage:
   semantic-identity.py --workspace WS --artifact rust-analyzer=A.scip [--artifact P=B.scip ...]
-      --binary base=TRELLIS --binary head=TRELLIS --scratch DIR [--json OUT] [--keep]
+      --binary base=TRELLIS --binary head=TRELLIS [--env LABEL=KEY=VALUE ...] [--cross-binary]
+      --scratch DIR [--json OUT] [--keep]
 
 For each binary, in turn:
 - a new private HOME under DIR (the caller's HOME, user daemon and state are never used);
@@ -24,6 +25,21 @@ request ID and its descriptor digest are replaced by markers wherever they occur
 columns in VOLATILE (wall-clock times and digests over those random values) are masked. To confirm
 that the normalization is complete, compare one binary with itself (`--binary a=X --binary b=X`):
 that must report `identical`. FTS5 virtual tables are compared through their shadow tables.
+
+Two different Trellis binaries never publish byte-identical evidence. The native index captures
+the running executable's own digest: it is part of the toolchain hash, so of every native
+revision ID, and of every proof and provenance ID derived from one (and the order of provenance,
+which is by ID). So:
+
+- **Strict comparison, one binary:** to show a code change publishes the same evidence, build
+  the change with a measurement-only switch that restores the old path under an environment
+  variable, give that one binary twice, and set the variable for one run with
+  `--env LABEL=KEY=VALUE`. That comparison must report `identical`.
+- **`--cross-binary`:** compares two different binaries with the binary's identity masked: its
+  executable digest, path and stat, each native revision's toolchain hash and revision ID
+  (replaced by markers wherever they occur), and the columns derived from them, listed in
+  CROSS_BINARY. Every other column, and every table's row count, must still match. It is a
+  second check, which catches what a switch might miss; it is not a byte-identity proof.
 
 The private HOMEs are removed after the report unless `--keep` is given; the report is
 `DIR/report.json`.
@@ -54,6 +70,17 @@ VOLATILE = {
     ("native_revision_supersessions", "superseded_at"): "wall-clock time",
     ("revision_producer_bindings", "binding_sha"): "digest over the revision key, which names the index generation",
     ("semantic_payloads", "payload_key"): "digest over the descriptor, which names the generation ID",
+}
+# With --cross-binary, also masked: columns that are, or are ordered by, digests over the
+# binary's identity. ("*", column) masks that column in every table.
+CROSS_BINARY = {
+    ("native_producers", "executable_hash"): "the Trellis executable's digest",
+    ("revision_producer_bindings", "producer_sha"): "the Trellis executable's digest",
+    ("semantic_raw_proofs", "proof_id"): "digest over the captured native revision",
+    ("semantic_provenance", "provenance_id"): "digest over the captured native revision",
+    ("semantic_provenance", "derived_from_provenance_id"): "digest over the captured native revision",
+    ("semantic_provenance", "ordinal"): "provenance is ordered by its ID",
+    ("*", "provenance_ordinal"): "an index into provenance, which is ordered by its ID",
 }
 MAX_SAMPLE_ROWS = 5
 TIMEOUT = 3600
@@ -170,11 +197,14 @@ def _encode(value):
     return b"b" + bytes(value)
 
 
-def normalize(table, columns, row, substitutions):
+def normalize(table, columns, row, substitutions, masked=()):
     out = []
     for column, value in zip(columns, row):
         if (table, column) in VOLATILE:
             out.append("<volatile>")
+            continue
+        if (table, column) in masked or ("*", column) in masked:
+            out.append("<binary-identity>")
             continue
         if isinstance(value, str):
             for token, marker in substitutions:
@@ -232,7 +262,34 @@ def db_tokens(path):
     return sorted(set(out))
 
 
-def digest_db(path, substitutions):
+def binary_tokens(path):
+    """With --cross-binary: substitutions for the binary's identity. The executable's digest,
+    path and capture payload, and each native revision's toolchain hash and revision ID, by
+    revision key; and the payload join inputs, a digest over the binary's limits."""
+    out = []
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+        names = set(tables(conn))
+        if "native_producers" in names:
+            for (digest,) in conn.execute("SELECT executable_hash FROM native_producers"):
+                out.append((digest, "<trellis-executable>"))
+        if "revision_capture_inputs" in names:
+            for key, payload in conn.execute(
+                    "SELECT DISTINCT input_key, payload FROM revision_capture_inputs WHERE input_key LIKE 'executable:%'"):
+                out.append((payload, "<trellis-executable-input>"))
+                out.append((key, "executable:<trellis-executable-path>"))
+        if "native_revisions" in names:
+            for ordinal, (toolchain, revision) in enumerate(conn.execute(
+                    "SELECT toolchain_hash, native_revision_id FROM native_revisions ORDER BY published_index_revision, id")):
+                out.append((toolchain, "<toolchain>"))
+                out.append((revision, f"<native-revision:{ordinal}>"))
+        if "semantic_payloads" in names:
+            for (inputs,) in conn.execute("SELECT DISTINCT join_inputs FROM semantic_payloads WHERE join_inputs IS NOT NULL"):
+                out.append((inputs, "<join-inputs>"))
+    # Longer tokens first, so a token inside another is replaced inside it, not split.
+    return sorted(set(out), key=lambda item: (-len(item[0]), item))
+
+
+def digest_db(path, substitutions, masked=()):
     """{table: {"rows": n, "digest": hex}}: an order-free multiset digest of normalized rows."""
     out = {}
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
@@ -240,20 +297,20 @@ def digest_db(path, substitutions):
             columns, cursor = table_rows(conn, table)
             total = count = 0
             for row in cursor:
-                total = (total + int.from_bytes(row_digest(normalize(table, columns, row, substitutions)), "big")) % (1 << 256)
+                total = (total + int.from_bytes(row_digest(normalize(table, columns, row, substitutions, masked)), "big")) % (1 << 256)
                 count += 1
             out[table] = {"rows": count, "columns": columns, "digest": f"{total:064x}"}
     return out
 
 
-def sample_difference(path_a, subs_a, path_b, subs_b, table):
+def sample_difference(path_a, subs_a, path_b, subs_b, table, masked=()):
     """Up to MAX_SAMPLE_ROWS normalized rows of `table` found on only one side."""
     def rows(path, subs):
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
             columns, cursor = table_rows(conn, table)
             seen = {}
             for row in cursor:
-                normalized = normalize(table, columns, row, subs)
+                normalized = normalize(table, columns, row, subs, masked)
                 key = row_digest(normalized)
                 entry = seen.setdefault(key, [0, normalized])
                 entry[0] += 1
@@ -291,7 +348,7 @@ def compare(first, second):
 # --- Running one binary ----------------------------------------------------------------------
 
 class Session:
-    def __init__(self, binary, workspace, home):
+    def __init__(self, binary, workspace, home, extra_env=None):
         self.binary, self.workspace, self.home = binary, workspace, home
         real = Path.home()
         env = {k: v for k, v in os.environ.items() if not k.startswith("TRELLIS_")}
@@ -301,6 +358,7 @@ class Session:
         env.setdefault("RUSTUP_HOME", str(real / ".rustup"))
         env.setdefault("CARGO_HOME", str(real / ".cargo"))
         env["HOME"] = str(home)
+        env.update(extra_env or {})
         self.env = env
         self.daemon = None
 
@@ -358,13 +416,13 @@ class Session:
         self.daemon = None
 
 
-def import_with(label, binary, workspace, artifacts, scratch):
+def import_with(label, binary, workspace, artifacts, scratch, extra_env=None, cross_binary=False):
     home = scratch / f"{label}-home"
     if home.exists():
         die(f"{home} exists; use a new --scratch directory")
     home.mkdir(mode=0o700, parents=True)
-    session = Session(binary, workspace, home)
-    record = {"label": label, "binary": str(binary), "imports": []}
+    session = Session(binary, workspace, home, extra_env)
+    record = {"label": label, "binary": str(binary), "env": dict(extra_env or {}), "imports": []}
     substitutions = []
     with (scratch / f"{label}-daemon.log").open("ab") as log:
         try:
@@ -393,7 +451,21 @@ def import_with(label, binary, workspace, artifacts, scratch):
         raise RuntimeError(f"expected one index.db, found {len(found)}")
     record["index"] = str(found[0])
     record["substitutions"] = substitutions + db_tokens(found[0])
+    if cross_binary:
+        record["substitutions"] = binary_tokens(found[0]) + record["substitutions"]
     return record
+
+
+def parse_env(items, labels):
+    """`--env LABEL=KEY=VALUE` items as {label: {key: value}}, for known labels only."""
+    out = {}
+    for item in items:
+        label, _, assignment = item.partition("=")
+        key, _, value = assignment.partition("=")
+        if label not in labels or not key or "=" not in assignment:
+            die(f"--env {item}: want LABEL=KEY=VALUE for a --binary label")
+        out.setdefault(label, {})[key] = value
+    return out
 
 
 def _find(value, key):
@@ -420,6 +492,9 @@ def main(argv=None):
     ap.add_argument("--scratch", required=True, type=Path, help="new directory for HOMEs and copies")
     ap.add_argument("--json", type=Path, help="write the report here too")
     ap.add_argument("--keep", action="store_true", help="keep the private HOMEs and their indexes")
+    ap.add_argument("--env", action="append", default=[], help="LABEL=KEY=VALUE, set for that run only")
+    ap.add_argument("--cross-binary", action="store_true",
+                    help="mask the binary's own identity (see the docstring); not a byte-identity proof")
     args = ap.parse_args(argv)
     workspace = args.workspace.resolve()
     if args.scratch.exists():
@@ -434,6 +509,8 @@ def main(argv=None):
         binaries.append((label, Path(path).resolve()))
     if len({label for label, _ in binaries}) != len(binaries):
         die("binary labels must differ")
+    envs = parse_env(args.env, {label for label, _ in binaries})
+    masked = CROSS_BINARY if args.cross_binary else ()
     sources = []
     for item in args.artifact:
         producer, _, path = item.partition("=")
@@ -451,12 +528,12 @@ def main(argv=None):
         copy.write_bytes(rewrite_project_root(source.read_bytes(), file_uri(workspace)))
         artifacts.append((producer, copy))
     report = {"workspace": str(workspace), "artifacts": {p: hashlib.sha256(Path(a).read_bytes()).hexdigest() for p, a in artifacts},
-              "runs": [], "comparisons": []}
+              "mode": "cross-binary" if args.cross_binary else "strict", "runs": [], "comparisons": []}
     try:
         for label, binary in binaries:
             started = time.monotonic()
-            run = import_with(label, binary, workspace, artifacts, scratch)
-            run["digests"] = digest_db(run["index"], run["substitutions"])
+            run = import_with(label, binary, workspace, artifacts, scratch, envs.get(label), args.cross_binary)
+            run["digests"] = digest_db(run["index"], run["substitutions"], masked)
             run["seconds"] = round(time.monotonic() - started, 1)
             report["runs"].append(run)
             print(f"{label}: imported and digested {len(run['digests'])} tables in {run['seconds']} s", flush=True)
@@ -466,17 +543,18 @@ def main(argv=None):
     status = 0
     for other in report["runs"][1:]:
         differing = compare(first["digests"], other["digests"])
-        entry = {"first": first["label"], "second": other["label"], "result": "different" if differing else "identical",
+        entry = {"first": first["label"], "second": other["label"], "mode": report["mode"],
+                 "result": "different" if differing else "identical",
                  "tables": len(first["digests"]), "rows": sum(t["rows"] for t in first["digests"].values()),
                  "differingTables": {}}
         for table in differing:
             entry["differingTables"][table] = {
                 "rows": [(first["digests"].get(table) or {}).get("rows"), (other["digests"].get(table) or {}).get("rows")],
-                **(sample_difference(first["index"], first["substitutions"], other["index"], other["substitutions"], table)
+                **(sample_difference(first["index"], first["substitutions"], other["index"], other["substitutions"], table, masked)
                    if table in first["digests"] and table in other["digests"] else {}),
             }
         report["comparisons"].append(entry)
-        print(f"{first['label']} vs {other['label']}: {entry['result']} ({entry['tables']} tables, {entry['rows']} rows)"
+        print(f"{first['label']} vs {other['label']} ({report['mode']}): {entry['result']} ({entry['tables']} tables, {entry['rows']} rows)"
               + (f"; differing: {', '.join(differing)}" if differing else ""), flush=True)
         if differing:
             status = 1

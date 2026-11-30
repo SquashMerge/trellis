@@ -107,7 +107,48 @@ class Digests(unittest.TestCase):
         self.assertEqual(sample["onlySecond"], [[2, "right", None]])
 
 
+class CrossBinary(unittest.TestCase):
+    def test_only_the_binary_identity_is_masked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def index(name, exe, toolchain, revision, proof, span):
+                path = Path(temp) / name
+                with closing(sqlite3.connect(path)) as conn:
+                    conn.executescript(
+                        "CREATE TABLE native_producers(id, executable_hash);"
+                        "CREATE TABLE native_revisions(id, toolchain_hash, native_revision_id, published_index_revision);"
+                        "CREATE TABLE revision_capture_inputs(revision_id, input_key, payload);"
+                        "CREATE TABLE semantic_raw_proofs(capture_id, proof_id, fact_digest);"
+                        "CREATE TABLE semantic_references(spelling, start_byte, provenance_ordinal, revision);")
+                    conn.execute("INSERT INTO native_producers VALUES('trellis', ?)", (exe,))
+                    conn.execute("INSERT INTO native_revisions VALUES('pin:1', ?, ?, 1)", (toolchain, revision))
+                    conn.execute("INSERT INTO revision_capture_inputs VALUES('pin:1', ?, ?)",
+                                 (f"executable:/bin/{exe}", f'{{"hash":"{exe}","inode":7}}'))
+                    conn.execute("INSERT INTO semantic_raw_proofs VALUES(1, ?, 'fact')", (proof,))
+                    conn.execute("INSERT INTO semantic_references VALUES('env', ?, ?, ?)", (span, len(proof), f"in {revision}"))
+                    conn.commit()
+                return path
+
+            def digests(path, cross):
+                subs = H.binary_tokens(path) if cross else []
+                return H.digest_db(path, subs, H.CROSS_BINARY if cross else ())
+
+            a = index("a.db", "exe-a", "tool-a", "revision:a", "p1", 10)
+            b = index("b.db", "exe-b", "tool-b", "revision:b", "p22", 10)
+            self.assertEqual(H.compare(digests(a, True), digests(b, True)), [])
+            self.assertNotEqual(H.compare(digests(a, False), digests(b, False)), [])
+            # A change in any other column is still a difference.
+            c = index("c.db", "exe-c", "tool-c", "revision:c", "p333", 11)
+            self.assertEqual(H.compare(digests(a, True), digests(c, True)), ["semantic_references"])
+
+
 class Arguments(unittest.TestCase):
+    def test_env_is_per_known_label(self):
+        self.assertEqual(H.parse_env(["head=TRELLIS_X=1", "head=Y=a=b"], {"base", "head"}),
+                         {"head": {"TRELLIS_X": "1", "Y": "a=b"}})
+        for bad in ("nobody=X=1", "head=X", "head==1"):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                H.parse_env([bad], {"base", "head"})
+
     def test_a_producer_given_twice_is_refused_before_anything_runs(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = Path(temp)
