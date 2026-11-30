@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check the re-import identity harness's pure parts, without a Trellis binary or daemon."""
 import importlib.util
+import io
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -104,6 +105,23 @@ class Digests(unittest.TestCase):
         sample = H.sample_difference(a, [], b, [], "facts")
         self.assertEqual(sample["onlyFirst"], [[2, "left", None]])
         self.assertEqual(sample["onlySecond"], [[2, "right", None]])
+
+
+class Arguments(unittest.TestCase):
+    def test_a_producer_given_twice_is_refused_before_anything_runs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            for name in ("a.scip", "b.scip", "trellis"):
+                (temp / name).write_bytes(b"x")
+            scratch = temp / "scratch"
+            argv = ["--workspace", str(temp), "--artifact", f"rust-analyzer={temp / 'a.scip'}",
+                    "--artifact", f"rust-analyzer={temp / 'b.scip'}", "--binary", f"a={temp / 'trellis'}",
+                    "--binary", f"b={temp / 'trellis'}", "--scratch", str(scratch)]
+            with self.assertRaises(SystemExit) as exit, redirect_stderr(io.StringIO()) as err:
+                H.main(argv)
+            self.assertEqual(exit.exception.code, 2)
+            self.assertIn("rust-analyzer is given more than once", err.getvalue())
+            self.assertFalse(scratch.exists())
 
 
 if __name__ == "__main__":

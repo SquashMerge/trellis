@@ -434,14 +434,19 @@ def main(argv=None):
         binaries.append((label, Path(path).resolve()))
     if len({label for label, _ in binaries}) != len(binaries):
         die("binary labels must differ")
+    sources = []
+    for item in args.artifact:
+        producer, _, path = item.partition("=")
+        if not producer or not Path(path).is_file():
+            die(f"--artifact {item}: want producer=path to an existing file")
+        # One pickup entry per producer: a second artifact would replace the first.
+        if producer in (p for p, _ in sources):
+            die(f"--artifact {item}: {producer} is given more than once; give one artifact per producer")
+        sources.append((producer, Path(path)))
     args.scratch.mkdir(parents=True)
     scratch = args.scratch.resolve()
     artifacts = []
-    for item in args.artifact:
-        producer, _, path = item.partition("=")
-        source = Path(path)
-        if not producer or not source.is_file():
-            die(f"--artifact {item}: want producer=path to an existing file")
+    for producer, source in sources:
         copy = scratch / f"{producer}.scip"
         copy.write_bytes(rewrite_project_root(source.read_bytes(), file_uri(workspace)))
         artifacts.append((producer, copy))
