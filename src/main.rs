@@ -456,12 +456,22 @@ struct MetricsArgs {
     path: Option<String>,
     #[arg(long)]
     sid: Option<String>,
-    #[arg(long, default_value = "sum")]
-    aggregate: String,
+    #[arg(long)]
+    aggregate: Option<String>,
     #[arg(long, default_value = "all")]
     role: String,
     #[arg(long)]
     metrics: Option<String>,
+    #[arg(long)]
+    rank_by: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    min: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    limit: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    offset: Option<String>,
+    #[arg(long)]
+    app: Option<String>,
 }
 impl WorkspaceArgs {
     fn resolve_unattached(&self) -> Result<(TopologyRoots, WorkspaceIdentity)> {
