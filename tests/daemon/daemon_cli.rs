@@ -870,24 +870,12 @@ fn daemon_keeps_private_socket_after_transient_accept_errors() {
         let root = checkout(temp.path(), "work");
         let startup_path = home.join("startup.sock");
         let startup_listener = UnixListener::bind(&startup_path).unwrap();
-        startup_listener.set_nonblocking(true).unwrap();
         let (arrived, startup) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let mut accepted = None;
-            trellis::testing::wait_until("daemon startup fixture connection", || {
-                match startup_listener.accept() {
-                    Ok((stream, _)) => {
-                        accepted = Some(stream);
-                        true
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
-                    Err(error) => panic!("accept daemon startup fixture: {error}"),
-                }
-            });
-            let mut stream = accepted.unwrap();
-            stream
-                .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
-                .unwrap();
+            // The listener stays blocking: on macOS a stream accepted from a
+            // nonblocking listener inherits O_NONBLOCK, and this read would
+            // fail with WouldBlock before the daemon writes its byte (#900).
+            let mut stream = trellis::testing::accept_within_backstop(&startup_listener);
             stream.read_exact(&mut [0]).unwrap();
             // A failed status assertion may already have dropped the receiver.
             let _ = arrived.send(stream);
