@@ -3696,9 +3696,10 @@ fn metrics_file_and_declaration_work_deadlines_are_typed() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    // Measure the typed transition from a real matching admission frame,
-    // excluding CLI process startup and requiring the error inside the grace.
-    fs::write(&error_delay_file, "50").unwrap();
+    // A real matching admission frame, with the typed transition held past
+    // the error window the client allows: however late, a deadline ends in
+    // its typed error, never a dropped connection (#1404).
+    fs::write(&error_delay_file, "600").unwrap();
     let mut stream = UnixStream::connect(fixture_socket_paths(&home).socket).unwrap();
     let ingress = Instant::now() + trellis::testing::HANG_BACKSTOP;
     let request = Request {
@@ -3713,41 +3714,18 @@ fn metrics_file_and_declaration_work_deadlines_are_typed() {
     let admission: Reply = protocol::read_frame_until(&mut stream, ingress).unwrap();
     assert_eq!(admission.id, request.id);
     assert_eq!(admission.payload, serde_json::json!({"admitted": true}));
-    // The server enforces both budgets on its own clock: a typed error at all
-    // means the transition finished inside the grace (past it, the server
-    // disconnects, as below). The client's bound is only a hang backstop.
+    // The client's bound is only a hang backstop.
     let error: Reply = protocol::read_frame_until(
         &mut stream,
         Instant::now() + trellis::testing::HANG_BACKSTOP,
     )
-    .unwrap();
+    .expect("a late deadline transition dropped the connection");
     assert_eq!(error.id, request.id);
     assert!(
         error.payload["error"]
             .as_str()
             .unwrap()
             .contains("deadline_exceeded")
-    );
-    // A transition held beyond the fixed 500ms grace must disconnect rather
-    // than publish a typed error or a partial success after expiry.
-    fs::write(&error_delay_file, "600").unwrap();
-    let mut late = UnixStream::connect(fixture_socket_paths(&home).socket).unwrap();
-    let ingress = Instant::now() + trellis::testing::HANG_BACKSTOP;
-    protocol::write_preface_until(&mut late, ingress).unwrap();
-    protocol::write_frame_until(&mut late, &request, ingress).unwrap();
-    let admission: Reply = protocol::read_frame_until(&mut late, ingress).unwrap();
-    assert_eq!(admission.payload, serde_json::json!({"admitted": true}));
-    let late_read = protocol::read_frame_until::<Reply>(
-        &mut late,
-        Instant::now() + trellis::testing::HANG_BACKSTOP,
-    );
-    let error = late_read.expect_err("over-budget error transition wrote a late reply");
-    assert!(
-        !matches!(
-            error.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        ),
-        "over-budget transition did not disconnect: {error}"
     );
     assert!(run(&home, "status", &root)["catchingUp"].is_boolean());
 }
@@ -3761,7 +3739,7 @@ fn metrics_real_near_ingress_ack_and_late_multiframe_preserve_original_end() {
     let root = checkout(temp.path(), "metricslate");
     let phase = temp.path().join("phase-order");
     let chunks = temp.path().join("sent-chunks");
-    let transfer_budget = temp.path().join("transfer-budget");
+    let last_chunk_delay = temp.path().join("last-chunk-delay");
     let indexed = cli(&home)
         .arg("index")
         .arg("--workspace")
@@ -3771,12 +3749,12 @@ fn metrics_real_near_ingress_ack_and_late_multiframe_preserve_original_end() {
         .env("TRELLIS_TEST_METRICS_WORK_DEADLINE_MS", "3500")
         .env("TRELLIS_TEST_METRICS_WORK_DELAY_MS", "2800")
         .env("TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS", "3500")
-        .env(
-            "TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS_FILE",
-            &transfer_budget,
-        )
         .env("TRELLIS_TEST_METRICS_FORCE_CHUNK_BYTES", "300")
         .env("TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS", "2800")
+        .env(
+            "TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS_FILE",
+            &last_chunk_delay,
+        )
         .env("TRELLIS_TEST_METRICS_PHASE_ORDER_FILE", &phase)
         .env("TRELLIS_TEST_METRICS_CHUNK_COUNT_FILE", &chunks)
         .output()
@@ -3820,9 +3798,16 @@ fn metrics_real_near_ingress_ack_and_late_multiframe_preserve_original_end() {
     assert_eq!(envelope["payload"]["files"].as_array().unwrap().len(), 1);
     assert!(envelope["catchingUp"].is_boolean());
 
-    // Shortening only the server's transfer window leaves earlier chunks on
-    // the socket, but the delayed final chunk cannot become a partial success.
-    fs::write(&transfer_budget, "500").unwrap();
+    // Holding the final chunk past the server's transfer deadline leaves
+    // earlier chunks on the socket, but cannot become a partial success. The
+    // hook waits out that deadline itself (its delay is capped at the
+    // deadline plus 100 ms), so earlier chunks keep the whole window rather
+    // than racing a shortened one (#1404).
+    fs::write(
+        &last_chunk_delay,
+        trellis::testing::HANG_BACKSTOP.as_millis().to_string(),
+    )
+    .unwrap();
     fs::remove_file(&chunks).unwrap();
     let began = Instant::now();
     let incomplete = metrics();
