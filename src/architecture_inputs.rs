@@ -846,14 +846,17 @@ impl KeptNativeDocument {
             strip_rows(&mut input, &mut regions);
             let rows: (&String, &Vec<Declaration>, &Vec<Call>, &Vec<_>) =
                 (&text, &input.declarations, &input.calls, &regions);
-            let mut encoder =
-                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-            Packed(
-                serde_json::to_writer(&mut encoder, &rows)
-                    .and_then(|()| encoder.finish().map_err(serde_json::Error::io))
-                    .expect("encoding rows into memory cannot fail")
-                    .into(),
-            )
+            // Serialized whole, then deflated in one call: the encoder handles one large
+            // write far faster than the serializer's many small ones.
+            let json = serde_json::to_vec(&rows).expect("rows serialize into memory");
+            let mut encoder = flate2::write::DeflateEncoder::new(
+                Vec::with_capacity(json.len() / 4),
+                flate2::Compression::fast(),
+            );
+            std::io::Write::write_all(&mut encoder, &json)
+                .and_then(|()| encoder.finish())
+                .map(|deflated| Packed(deflated.into()))
+                .expect("deflating into memory cannot fail")
         });
         Self {
             table,
