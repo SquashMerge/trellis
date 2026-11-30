@@ -123,19 +123,31 @@ impl SocketPaths {
     /// candidate never binds into a directory its predecessor just removed.
     /// The returned descriptor holds the directory's lock, which keeps another
     /// daemon's startup sweep from removing it (#1422).
-    fn prepare_private(&self) -> io::Result<Option<(PathBuf, File)>> {
+    fn prepare_private(
+        &self,
+        mut hook: Option<&mut dyn FnMut(&'static str)>,
+    ) -> io::Result<Option<(PathBuf, File)>> {
         let Some(private) = self.private_dir() else {
             return Ok(None);
         };
-        // A sweep that held the lock may have removed the directory just
-        // after it was created here; the next attempt creates it again.
+        // A sweep removes only a stale directory, so it can remove one that
+        // already existed here at any point before this lock is held, but never
+        // one this loop just created. Each disappearance retries; the attempt
+        // after one creates a fresh directory, so three attempts suffice.
         for _ in 0..3 {
             match fs::DirBuilder::new().mode(0o700).create(private) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(error) => return Err(error),
             }
-            let metadata = fs::symlink_metadata(private)?;
+            if let Some(hook) = hook.as_mut() {
+                hook("private_created");
+            }
+            let metadata = match fs::symlink_metadata(private) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
                 || metadata.uid() != unsafe { libc::geteuid() }
@@ -158,7 +170,11 @@ impl SocketPaths {
             // A sweep holds this lock only for its bounded checks of one
             // directory, so the wait is short.
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
             }
             let locked = lock.metadata()?;
             match fs::symlink_metadata(private) {
@@ -189,6 +205,16 @@ pub struct SocketOwner {
 impl SocketOwner {
     /// Only the elected lock holder is allowed to clear a crashed owner's socket.
     pub fn acquire(paths: &SocketPaths) -> io::Result<Option<Self>> {
+        Self::acquire_with_hook(paths, None)
+    }
+
+    /// Hook for deterministic interleaving tests: `private_created` runs
+    /// after each attempt to create the private socket directory.
+    #[doc(hidden)]
+    pub fn acquire_with_hook(
+        paths: &SocketPaths,
+        hook: Option<&mut dyn FnMut(&'static str)>,
+    ) -> io::Result<Option<Self>> {
         paths.prepare()?;
         let lock = OpenOptions::new()
             .read(true)
@@ -219,7 +245,7 @@ impl SocketOwner {
                 Err(error)
             };
         }
-        let private_dir = paths.prepare_private()?;
+        let private_dir = paths.prepare_private(hook)?;
         match fs::symlink_metadata(&paths.socket) {
             Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&paths.socket)?,
             Ok(_) => {

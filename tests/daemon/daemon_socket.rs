@@ -1,6 +1,6 @@
 use serde_json::json;
 use std::io::{self, Cursor};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -411,4 +411,41 @@ fn long_data_root_owner_locks_its_private_socket_directory() {
     drop(owner);
     assert!(!private.exists());
     assert_eq!(flock(&probe), 0, "the owner kept its directory lock");
+}
+
+/// #1422: a sweep that removes a stale private directory after the owner's
+/// create found it, and before the owner read or locked it, does not fail the
+/// election: the owner creates the directory again and serves.
+#[test]
+fn owner_recreates_a_private_dir_a_sweep_removed_during_acquire() {
+    use trellis::daemon::socket_sweep::{STALE_AFTER, sweep};
+    let temp = tempfile::Builder::new()
+        .prefix("sweep-1422-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let mut paths = SocketPaths::new(&temp.path().join("data"));
+    let private = private_socket_dir(temp.path(), uid, 10);
+    paths.socket = private.join("daemon.sock");
+    // A stale private directory a killed owner left behind.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .unwrap();
+    let mut swept = Vec::new();
+    let owner = SocketOwner::acquire_with_hook(
+        &paths,
+        Some(&mut |stage| {
+            if stage == "private_created" && swept.is_empty() {
+                let now = std::time::SystemTime::now() + STALE_AFTER * 2;
+                swept = sweep(temp.path(), None, now).removed;
+            }
+        }),
+    )
+    .expect("a concurrent sweep failed the election")
+    .expect("the election was lost");
+    assert_eq!(swept, vec![private.clone()]);
+    UnixStream::connect(&paths.socket).expect("the owner serves its recreated directory");
+    drop(owner);
+    assert!(!private.exists());
 }

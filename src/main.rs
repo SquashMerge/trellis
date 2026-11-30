@@ -991,11 +991,11 @@ struct DaemonControl {
     stop_sender: tokio::sync::mpsc::UnboundedSender<DaemonStop>,
 }
 
-/// Remove this user's dead private socket directories (#1422), once the elected
-/// daemon owns its own, and before it accepts. The sweep is bounded and ignores
-/// every error, so startup neither fails nor stalls on it. A test daemon sweeps
-/// only the root its fixture names, never the real one.
-async fn sweep_private_socket_dirs(paths: &daemon::SocketPaths) {
+/// Remove this user's dead private socket directories (#1422) once the elected
+/// daemon owns its own. The sweep runs on its own detached thread, off the
+/// readiness path: the daemon serves while it runs, and neither waits for it nor
+/// sees its errors. A test daemon sweeps only the root its fixture names.
+fn spawn_private_socket_sweep(paths: &daemon::SocketPaths) {
     #[cfg(not(feature = "test-support"))]
     let root = Some(std::path::PathBuf::from(daemon::PRIVATE_SOCKET_ROOT));
     #[cfg(feature = "test-support")]
@@ -1003,11 +1003,35 @@ async fn sweep_private_socket_dirs(paths: &daemon::SocketPaths) {
     let Some(root) = root else {
         return;
     };
+    // A fixture socket reports the sweep's start, holds it until released,
+    // then reports its end.
+    #[cfg(feature = "test-support")]
+    let hook = std::env::var_os("TRELLIS_TEST_SOCKET_SWEEP_HOOK");
     let own = paths.private_dir().map(std::path::Path::to_path_buf);
-    let _ = tokio::task::spawn_blocking(move || {
-        daemon::socket_sweep::sweep(&root, own.as_deref(), std::time::SystemTime::now())
-    })
-    .await;
+    let _ = std::thread::Builder::new()
+        .name("socket-sweep".into())
+        .spawn(move || {
+            #[cfg(feature = "test-support")]
+            let mut hook = hook.map(|path| {
+                use std::io::{Read, Write};
+                let mut stream = std::os::unix::net::UnixStream::connect(path)
+                    .expect("connect socket sweep fixture");
+                stream
+                    .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+                    .unwrap();
+                stream.write_all(b"S").expect("report socket sweep start");
+                stream
+                    .read_exact(&mut [0])
+                    .expect("release socket sweep fixture");
+                stream
+            });
+            daemon::socket_sweep::sweep(&root, own.as_deref(), std::time::SystemTime::now());
+            #[cfg(feature = "test-support")]
+            if let Some(stream) = hook.as_mut() {
+                use std::io::Write;
+                let _ = stream.write_all(b"D");
+            }
+        });
 }
 
 async fn run_daemon() -> Result<()> {
@@ -1021,7 +1045,7 @@ async fn run_daemon() -> Result<()> {
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_PID_FILE") {
         trellis::testing::write_daemon_marker(std::path::Path::new(&path))?;
     }
-    sweep_private_socket_dirs(&paths).await;
+    spawn_private_socket_sweep(&paths);
     let search = Arc::new(daemon::search::SearchService::from_environment(
         TopologyRoots::production()?,
     )?);

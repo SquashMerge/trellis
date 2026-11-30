@@ -4307,26 +4307,52 @@ fn backdate(path: &Path) {
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
 }
 
-/// Start `trellis daemon` with this sweep root, then stop it. The stop's reply
-/// proves the startup sweep finished: the daemon accepts only after it.
-fn start_and_stop_daemon_sweeping(home: &Path, root: &Path) {
-    let marker = home.join("auto-daemon.pid");
-    let socket = fixture_socket_paths(home).socket;
+/// Start `trellis daemon` sweeping `root`, and return once its startup sweep has
+/// reported its start through the hook, which holds it until [`finish_sweep`].
+fn start_sweeping_daemon(home: &Path, root: &Path) -> (Owned, std::os::unix::net::UnixStream) {
+    use std::io::Read;
+    let hook_path = home.join("sweep-hook.sock");
+    let hook = std::os::unix::net::UnixListener::bind(&hook_path).unwrap();
     let mut command = cli(home);
     command
         .arg("daemon")
-        .env("TRELLIS_TEST_SOCKET_SWEEP_ROOT", root);
-    let mut daemon = detached(command);
-    trellis::testing::wait_until("fixture daemon election", || {
-        assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon exited");
-        fs::read_to_string(&marker).ok().as_deref() == Some(&daemon.0.id().to_string())
-            && socket.exists()
-    });
+        .env("TRELLIS_TEST_SOCKET_SWEEP_ROOT", root)
+        .env("TRELLIS_TEST_SOCKET_SWEEP_HOOK", &hook_path);
+    let daemon = detached(command);
+    let mut sweep = trellis::testing::accept_within_backstop(&hook);
+    let mut started = [0];
+    sweep.read_exact(&mut started).unwrap();
+    assert_eq!(&started, b"S");
+    (daemon, sweep)
+}
+
+/// Release the held sweep and wait for it to report its end.
+fn finish_sweep(mut sweep: std::os::unix::net::UnixStream) {
+    use std::io::{Read, Write};
+    sweep.write_all(&[1]).unwrap();
+    let mut done = [0];
+    sweep.read_exact(&mut done).unwrap();
+    assert_eq!(&done, b"D");
+}
+
+fn stop_daemon(home: &Path, mut daemon: Owned) {
     let output = cli(home).args(["daemon", "stop"]).output().unwrap();
     crate::child::assert_cli_success(&output, "daemon stop");
     let stopped: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(stopped["stopped"], true, "{stopped}");
     assert!(daemon.0.wait().unwrap().success());
+}
+
+/// A private socket directory under `root` whose socket has no listener,
+/// backdated past the sweep's age.
+fn stale_dead_socket_dir(root: &Path, seed: char) -> std::path::PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    let dir = root.join(format!("trellis-{uid}-{}", seed.to_string().repeat(32)));
+    fs::create_dir(&dir).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(dir.join("daemon.sock")).unwrap());
+    backdate(&dir.join("daemon.sock"));
+    backdate(&dir);
+    dir
 }
 
 /// #1422: the elected daemon sweeps dead private socket directories at startup
@@ -4338,27 +4364,59 @@ fn daemon_startup_sweeps_dead_private_socket_dirs() {
     fs::create_dir(&home).unwrap();
     let root = temp.path().join("sweep");
     fs::create_dir(&root).unwrap();
+    let dead = stale_dead_socket_dir(&root, '1');
     let uid = unsafe { libc::geteuid() };
-    let dead = root.join(format!("trellis-{uid}-{}", "1".repeat(32)));
     let live = root.join(format!("trellis-{uid}-{}", "2".repeat(32)));
-    fs::create_dir(&dead).unwrap();
     fs::create_dir(&live).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(dead.join("daemon.sock")).unwrap());
     let _listener = std::os::unix::net::UnixListener::bind(live.join("daemon.sock")).unwrap();
-    for path in [
-        dead.join("daemon.sock"),
-        dead.clone(),
-        live.join("daemon.sock"),
-        live.clone(),
-    ] {
-        backdate(&path);
-    }
-    start_and_stop_daemon_sweeping(&home, &root);
+    backdate(&live.join("daemon.sock"));
+    backdate(&live);
+    let (daemon, sweep) = start_sweeping_daemon(&home, &root);
+    finish_sweep(sweep);
     assert!(!dead.exists(), "the dead private socket directory stayed");
     assert!(
         live.join("daemon.sock").exists(),
         "a live socket was removed"
     );
+    stop_daemon(&home, daemon);
+}
+
+/// #1422: the startup sweep is off the readiness path. While it is held, the
+/// daemon still answers; the sweep then finishes on its own.
+#[test]
+fn daemon_answers_while_its_startup_sweep_is_held() {
+    use trellis::daemon::protocol;
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = temp.path().join("sweep");
+    fs::create_dir(&root).unwrap();
+    let dead = stale_dead_socket_dir(&root, '3');
+    let (daemon, sweep) = start_sweeping_daemon(&home, &root);
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(fixture_socket_paths(&home).socket).unwrap();
+    socket
+        .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+        .unwrap();
+    protocol::write_frame(
+        &mut socket,
+        &protocol::Request {
+            id: 1422,
+            operation: "socket-sweep-readiness-proof".into(),
+            payload: serde_json::json!({"workspace": checkout(temp.path(), "readiness")}),
+        },
+    )
+    .unwrap();
+    let reply: protocol::Reply = protocol::read_frame(&mut socket).unwrap();
+    assert_eq!(reply.id, 1422);
+    assert_eq!(
+        reply.payload,
+        serde_json::json!({"error": "unknown daemon operation"})
+    );
+    assert!(dead.exists(), "the held sweep ran before the reply");
+    finish_sweep(sweep);
+    assert!(!dead.exists(), "the released sweep did not finish");
+    stop_daemon(&home, daemon);
 }
 
 /// #1422: a sweep that cannot read its root leaves startup working.
@@ -4371,6 +4429,8 @@ fn daemon_starts_when_the_socket_sweep_fails() {
     let root = temp.path().join("unreadable");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
-    start_and_stop_daemon_sweeping(&home, &root);
+    let (daemon, sweep) = start_sweeping_daemon(&home, &root);
+    finish_sweep(sweep);
+    stop_daemon(&home, daemon);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 }

@@ -12,8 +12,9 @@
 //! - it is empty, or it holds only Unix sockets that each refuse a connection
 //!   (`ECONNREFUSED` or `ENOENT`).
 //!
-//! Anything else is kept. Every error keeps the directory, and the sweep stops at
-//! its [`BUDGET`], so it can neither fail nor stall the daemon's startup.
+//! Anything else is kept. Every error keeps the directory. The daemon runs the
+//! sweep on its own thread, off the readiness path, and the sweep takes no new
+//! step after its [`BUDGET`], so it can neither fail nor delay startup.
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// A directory, or any entry in it, changed more recently than this is kept.
 pub const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
-/// The sweep stops examining candidates after this long.
+/// The sweep takes no new step (a candidate, a probe, a removal) after this long.
 pub const BUDGET: Duration = Duration::from_secs(1);
 /// A private socket directory holds one socket; one holding more is kept.
 const MAX_ENTRIES: usize = 8;
@@ -60,7 +61,7 @@ pub fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> SweepReport {
         if own == Some(dir.as_path()) {
             continue;
         }
-        if remove_if_dead(&dir, uid, now) {
+        if remove_if_dead(&dir, uid, now, deadline) {
             report.removed.push(dir);
         }
     }
@@ -80,7 +81,7 @@ fn private_name(name: &OsStr, prefix: &str) -> bool {
 }
 
 /// Remove `dir` when every rule in the module comment holds; any error keeps it.
-fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime) -> bool {
+fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime, deadline: Instant) -> bool {
     let Ok(named) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -109,9 +110,12 @@ fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime) -> bool {
     if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) || !stale(&named, now) {
         return false;
     }
-    let Some(sockets) = dead_sockets(dir, now) else {
+    let Some(sockets) = dead_sockets(dir, now, deadline) else {
         return false;
     };
+    if Instant::now() >= deadline {
+        return false;
+    }
     for socket in &sockets {
         let _ = fs::remove_file(socket);
     }
@@ -123,7 +127,7 @@ fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime) -> bool {
 
 /// The directory's entries when each is an old socket that refuses a
 /// connection; `None` keeps the directory.
-fn dead_sockets(dir: &Path, now: SystemTime) -> Option<Vec<PathBuf>> {
+fn dead_sockets(dir: &Path, now: SystemTime, deadline: Instant) -> Option<Vec<PathBuf>> {
     let mut sockets = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
         let path = entry.ok()?.path();
@@ -138,7 +142,7 @@ fn dead_sockets(dir: &Path, now: SystemTime) -> Option<Vec<PathBuf>> {
     }
     sockets
         .iter()
-        .all(|socket| refuses_connection(socket))
+        .all(|socket| Instant::now() < deadline && refuses_connection(socket))
         .then_some(sockets)
 }
 
