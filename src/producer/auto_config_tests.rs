@@ -89,11 +89,9 @@ fn an_explicit_min_interval_overrides_the_default() {
     else {
         panic!("valid");
     };
-    assert_eq!(tables["rust-analyzer"].min_interval, Duration::from_secs(600));
-    assert_ne!(
-        tables["rust-analyzer"].min_interval,
-        AutoConfig::default().min_interval
-    );
+    let explicit = tables["rust-analyzer"].min_interval;
+    assert_eq!(explicit, Duration::from_secs(600));
+    assert_ne!(explicit, AutoConfig::default().min_interval);
 }
 
 #[test]
