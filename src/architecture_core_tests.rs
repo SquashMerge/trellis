@@ -2004,14 +2004,6 @@ fn architecture_kept_read_a_equals_a_full_read_a_at_a_new_revision() {
         let kept = kept.lock().unwrap();
         let native = kept.native.as_ref().unwrap();
         assert_eq!(native.documents.len(), all.len());
-        // #1313: kept rows hold no copies of their document's key, revision or proof ID; the
-        // reads below refill them.
-        assert!(
-            native
-                .documents
-                .values()
-                .all(|document| !document.holds_row_copies())
-        );
     }
     // The same revision again: every kept document restores exactly as a full read decodes it.
     let again = kept_read(&store, &kept, &mut || Ok(())).unwrap();

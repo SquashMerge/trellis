@@ -672,13 +672,53 @@ pub(crate) struct NativeRead {
 
 /// One document an earlier Read A read, kept for the next one (#1315).
 ///
-/// Its rows are kept without their per-row copies of the document's key, native revision ID
-/// and native proof ID (#1313): a read decodes the same three values into every row, so
-/// [`Self::restore`] refills them for the revision that takes the document.
+/// Its rows are kept without the document's key, native revision ID and native proof ID
+/// (#1313): a read decodes the same three values into every row, so [`Self::restore`] gives
+/// them back for the revision that takes the document. The kept row types have no fields for
+/// them, so an emptied copy takes no room either (#1406).
 pub(crate) struct KeptNativeDocument {
     pub(crate) table: NativeTable,
-    input: DocumentInput,
-    regions: Vec<crate::native_records::ControlRegion>,
+    key: DocumentKey,
+    file: SourceFile,
+    declarations: Vec<KeptDeclaration>,
+    calls: Vec<KeptCall>,
+    regions: Vec<KeptRegion>,
+}
+
+/// A [`Declaration`] without its document, revision and proof.
+struct KeptDeclaration {
+    role: crate::native_records::DeclarationRole,
+    syntax_id: String,
+    kind: String,
+    name: Option<String>,
+    lookup_key: Option<String>,
+    ancestors: Vec<crate::native_records::Key>,
+    key: crate::native_records::Key,
+    range: crate::native_records::Range,
+    name_range: Option<crate::native_records::Range>,
+    header: crate::native_records::Header,
+}
+
+/// A [`Call`] without its document, revision and proof.
+struct KeptCall {
+    id: String,
+    owner_syntax_id: String,
+    ordinal: usize,
+    range: crate::native_records::Range,
+    callee_range: Option<crate::native_records::Range>,
+    spelling: Option<String>,
+    region_ids: Vec<String>,
+}
+
+/// A [`crate::native_records::ControlRegion`] without its document, revision and proof.
+struct KeptRegion {
+    id: String,
+    owner_syntax_id: String,
+    ordinal: usize,
+    kind: String,
+    range: crate::native_records::Range,
+    parent_id: Option<String>,
+    arm: Option<String>,
 }
 
 /// The native documents of the owner's last Read A, by key, within one index generation.
@@ -686,6 +726,14 @@ pub(crate) struct KeptNativeDocument {
 pub(crate) struct KeptNative {
     pub(crate) generation: uuid::Uuid,
     pub(crate) documents: BTreeMap<DocumentKey, KeptNativeDocument>,
+}
+
+/// `rows` mapped into a vector of their exact length.
+fn mapped<T, U>(rows: Vec<T>, map: impl FnMut(T) -> U) -> Vec<U> {
+    // A fresh vector: collecting in place would keep the larger rows' allocation.
+    let mut out = Vec::with_capacity(rows.len());
+    out.extend(rows.into_iter().map(map));
+    out
 }
 
 impl KeptNative {
@@ -705,73 +753,111 @@ impl KeptNative {
                 .into_iter()
                 .zip(regions)
                 .zip(tables)
-                .map(|((mut input, mut regions), table)| {
-                    input.semantic = DocumentSemantic::default();
-                    strip_rows(&mut input, &mut regions);
-                    (
-                        input.key.clone(),
-                        KeptNativeDocument {
-                            table,
-                            input,
-                            regions,
-                        },
-                    )
+                .map(|((input, regions), table)| {
+                    let document = KeptNativeDocument::of(input, regions, table);
+                    (document.key.clone(), document)
                 })
                 .collect(),
         })
     }
 }
 
-/// Drops the per-row copies of the document's key, native revision ID and proof ID.
-fn strip_rows(input: &mut DocumentInput, regions: &mut [crate::native_records::ControlRegion]) {
-    let empty = || DocumentKey {
-        source_set_id: String::new(),
-        language: String::new(),
-        path: String::new(),
-    };
-    for declaration in &mut input.declarations {
-        declaration.document = empty();
-        declaration.revision_id = String::new();
-        declaration.provenance_id = String::new();
-    }
-    for call in &mut input.calls {
-        call.document = empty();
-        call.revision_id = String::new();
-        call.provenance_id = String::new();
-    }
-    for region in regions {
-        region.document = empty();
-        region.revision_id = String::new();
-        region.provenance_id = String::new();
-    }
-}
-
 impl KeptNativeDocument {
-    /// Whether any kept row still holds a copy of its document's key, native revision ID or
-    /// proof ID.
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn holds_row_copies(&self) -> bool {
-        let empty = |document: &DocumentKey, revision: &str, proof: &str| {
-            document.source_set_id.is_empty()
-                && document.language.is_empty()
-                && document.path.is_empty()
-                && revision.is_empty()
-                && proof.is_empty()
-        };
-        !(self
-            .input
-            .declarations
-            .iter()
-            .all(|row| empty(&row.document, &row.revision_id, &row.provenance_id))
-            && self
-                .input
-                .calls
-                .iter()
-                .all(|row| empty(&row.document, &row.revision_id, &row.provenance_id))
-            && self
-                .regions
-                .iter()
-                .all(|row| empty(&row.document, &row.revision_id, &row.provenance_id)))
+    fn of(
+        input: DocumentInput,
+        regions: Vec<crate::native_records::ControlRegion>,
+        table: NativeTable,
+    ) -> Self {
+        let DocumentInput {
+            key,
+            file,
+            declarations,
+            calls,
+            semantic: _,
+        } = input;
+        let declarations = mapped(declarations, |row| {
+            let Declaration {
+                role,
+                syntax_id,
+                document: _,
+                revision_id: _,
+                kind,
+                name,
+                lookup_key,
+                ancestors,
+                key,
+                range,
+                name_range,
+                header,
+                provenance_id: _,
+            } = row;
+            KeptDeclaration {
+                role,
+                syntax_id,
+                kind,
+                name,
+                lookup_key,
+                ancestors,
+                key,
+                range,
+                name_range,
+                header,
+            }
+        });
+        let calls = mapped(calls, |row| {
+            let Call {
+                id,
+                owner_syntax_id,
+                ordinal,
+                document: _,
+                revision_id: _,
+                range,
+                callee_range,
+                spelling,
+                region_ids,
+                provenance_id: _,
+            } = row;
+            KeptCall {
+                id,
+                owner_syntax_id,
+                ordinal,
+                range,
+                callee_range,
+                spelling,
+                region_ids,
+            }
+        });
+        let regions = mapped(regions, |row| {
+            let crate::native_records::ControlRegion {
+                id,
+                owner_syntax_id,
+                ordinal,
+                document: _,
+                revision_id: _,
+                kind,
+                range,
+                parent_id,
+                arm,
+                provenance_id: _,
+            } = row;
+            KeptRegion {
+                id,
+                owner_syntax_id,
+                ordinal,
+                kind,
+                range,
+                parent_id,
+                arm,
+            }
+        });
+        Self {
+            table,
+            key,
+            file,
+            declarations,
+            calls,
+            regions,
+        }
     }
 
     /// The kept document as a read at native revision `native_revision` decodes it: every
@@ -784,31 +870,58 @@ impl KeptNativeDocument {
     ) -> (DocumentInput, Vec<crate::native_records::ControlRegion>) {
         let Self {
             table: _,
-            mut input,
-            mut regions,
-        } = self;
-        let DocumentInput {
             key,
-            file: _,
+            file,
             declarations,
             calls,
-            semantic: _,
-        } = &mut input;
-        for declaration in declarations {
-            declaration.document.clone_from(key);
-            declaration.revision_id = native_revision.to_owned();
-            declaration.provenance_id = proof.to_owned();
-        }
-        for call in calls {
-            call.document.clone_from(key);
-            call.revision_id = native_revision.to_owned();
-            call.provenance_id = proof.to_owned();
-        }
-        for region in &mut regions {
-            region.document.clone_from(key);
-            region.revision_id = native_revision.to_owned();
-            region.provenance_id = proof.to_owned();
-        }
+            regions,
+        } = self;
+        let declarations = mapped(declarations, |row| Declaration {
+            role: row.role,
+            syntax_id: row.syntax_id,
+            document: key.clone(),
+            revision_id: native_revision.to_owned(),
+            kind: row.kind,
+            name: row.name,
+            lookup_key: row.lookup_key,
+            ancestors: row.ancestors,
+            key: row.key,
+            range: row.range,
+            name_range: row.name_range,
+            header: row.header,
+            provenance_id: proof.to_owned(),
+        });
+        let calls = mapped(calls, |row| Call {
+            id: row.id,
+            owner_syntax_id: row.owner_syntax_id,
+            ordinal: row.ordinal,
+            document: key.clone(),
+            revision_id: native_revision.to_owned(),
+            range: row.range,
+            callee_range: row.callee_range,
+            spelling: row.spelling,
+            region_ids: row.region_ids,
+            provenance_id: proof.to_owned(),
+        });
+        let regions = mapped(regions, |row| crate::native_records::ControlRegion {
+            id: row.id,
+            owner_syntax_id: row.owner_syntax_id,
+            ordinal: row.ordinal,
+            document: key.clone(),
+            revision_id: native_revision.to_owned(),
+            kind: row.kind,
+            range: row.range,
+            parent_id: row.parent_id,
+            arm: row.arm,
+            provenance_id: proof.to_owned(),
+        });
+        let input = DocumentInput {
+            key,
+            file,
+            declarations,
+            calls,
+            semantic: DocumentSemantic::default(),
+        };
         (input, regions)
     }
 }
