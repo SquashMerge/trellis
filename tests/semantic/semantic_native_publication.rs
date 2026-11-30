@@ -2770,6 +2770,20 @@ finally:
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // The runner stops each daemon with SIGTERM, which skips the daemon's own
+    // socket cleanup; its teardown removes a long data root's /tmp directory (#1338).
+    for home in ["home", "oracle-home"] {
+        let paths =
+            trellis::daemon::SocketPaths::new(&crate::support::data_dir(&scratch.join(home)));
+        let private = paths.socket.parent().unwrap();
+        if private != paths.run {
+            assert!(
+                !private.exists(),
+                "the runner left {home}'s private socket directory {}",
+                private.display()
+            );
+        }
+    }
 }
 
 /// A FULL rejoin joins its stored claims grouped by document (#494). Stored claims are keyed
