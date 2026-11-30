@@ -34,11 +34,14 @@ which is by ID). So:
 - **Strict comparison, one binary:** to show a code change publishes the same evidence, build
   the change with a measurement-only switch that restores the old path under an environment
   variable, give that one binary twice, and set the variable for one run with
-  `--env LABEL=KEY=VALUE`. That comparison must report `identical`.
+  `--env LABEL=KEY=VALUE`. That comparison must report `identical`. `--env` accepts only switch
+  names of the form TRELLIS_<issue>_<NAME>, so a run can never be pointed at another HOME, data
+  root, socket or daemon.
 - **`--cross-binary`:** compares two different binaries with the binary's identity masked: its
   executable digest, path and stat, each native revision's toolchain hash and revision ID
-  (replaced by markers wherever they occur), and the columns derived from them, listed in
-  CROSS_BINARY. Every other column, and every table's row count, must still match. It is a
+  (replaced by markers wherever they occur), the columns derived from them, and the payloads'
+  join-input digest (of the build's join sources and limits), listed in CROSS_BINARY. Every other
+  column, and every table's row count, must still match. It is a
   second check, which catches what a switch might miss; it is not a byte-identity proof.
 
 The private HOMEs are removed after the report unless `--keep` is given; the report is
@@ -51,6 +54,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -81,7 +85,11 @@ CROSS_BINARY = {
     ("semantic_provenance", "derived_from_provenance_id"): "digest over the captured native revision",
     ("semantic_provenance", "ordinal"): "provenance is ordered by its ID",
     ("*", "provenance_ordinal"): "an index into provenance, which is ordered by its ID",
+    ("semantic_payloads", "join_inputs"): "digest of the build's join sources and limits; differs whenever they do",
 }
+# --env sets only measurement switches, named TRELLIS_<issue>_<NAME>. Anything else could route
+# a run to the caller's HOME, data, socket or daemon (HOME, XDG_*, TMPDIR, TRELLIS_* roots).
+MEASUREMENT_SWITCH = re.compile(r"TRELLIS_[0-9]+_[A-Z0-9_]+")
 MAX_SAMPLE_ROWS = 5
 TIMEOUT = 3600
 
@@ -264,8 +272,8 @@ def db_tokens(path):
 
 def binary_tokens(path):
     """With --cross-binary: substitutions for the binary's identity. The executable's digest,
-    path and capture payload, and each native revision's toolchain hash and revision ID, by
-    revision key; and the payload join inputs, a digest over the binary's limits."""
+    path and capture payload, and each native revision's toolchain hash and revision ID, in
+    revision order."""
     out = []
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
         names = set(tables(conn))
@@ -282,9 +290,6 @@ def binary_tokens(path):
                     "SELECT toolchain_hash, native_revision_id FROM native_revisions ORDER BY published_index_revision, id")):
                 out.append((toolchain, "<toolchain>"))
                 out.append((revision, f"<native-revision:{ordinal}>"))
-        if "semantic_payloads" in names:
-            for (inputs,) in conn.execute("SELECT DISTINCT join_inputs FROM semantic_payloads WHERE join_inputs IS NOT NULL"):
-                out.append((inputs, "<join-inputs>"))
     # Longer tokens first, so a token inside another is replaced inside it, not split.
     return sorted(set(out), key=lambda item: (-len(item[0]), item))
 
@@ -338,11 +343,12 @@ def _show(value):
 
 
 def compare(first, second):
-    """Names of tables whose rows differ (missing tables included)."""
+    """Names of tables whose rows differ: a missing table, other columns, another row count or
+    another multiset of rows."""
     names = sorted(set(first) | set(second))
     return [name for name in names
-            if (first.get(name) or {}).get("digest") != (second.get(name) or {}).get("digest")
-            or (first.get(name) or {}).get("columns") != (second.get(name) or {}).get("columns")]
+            if any((first.get(name) or {}).get(field) != (second.get(name) or {}).get(field)
+                   for field in ("rows", "columns", "digest"))]
 
 
 # --- Running one binary ----------------------------------------------------------------------
@@ -457,13 +463,17 @@ def import_with(label, binary, workspace, artifacts, scratch, extra_env=None, cr
 
 
 def parse_env(items, labels):
-    """`--env LABEL=KEY=VALUE` items as {label: {key: value}}, for known labels only."""
+    """`--env LABEL=KEY=VALUE` items as {label: {key: value}}, for known labels and measurement
+    switches (TRELLIS_<issue>_<NAME>) only."""
     out = {}
     for item in items:
         label, _, assignment = item.partition("=")
         key, _, value = assignment.partition("=")
         if label not in labels or not key or "=" not in assignment:
             die(f"--env {item}: want LABEL=KEY=VALUE for a --binary label")
+        if not MEASUREMENT_SWITCH.fullmatch(key):
+            die(f"--env {item}: only a measurement switch named TRELLIS_<issue>_<NAME> may be set; "
+                f"{key} could route the run to another HOME, data root, socket or daemon")
         out.setdefault(label, {})[key] = value
     return out
 

@@ -99,6 +99,12 @@ class Digests(unittest.TestCase):
         self.assertEqual(H.db_tokens(path), [("abc123", "<generation:scip-typescript>"),
                                              ("g-1", "<index-generation>")])
 
+    def test_another_row_count_is_a_difference_even_with_equal_digests(self):
+        one = {"t": {"rows": 1, "columns": ["a"], "digest": "00"}}
+        two = {"t": {"rows": 2, "columns": ["a"], "digest": "00"}}
+        self.assertEqual(H.compare(one, two), ["t"])
+        self.assertEqual(H.compare(one, dict(one)), [])
+
     def test_sample_names_the_rows_on_each_side(self):
         a = self.db("a.db", [(1, "same", None), (2, "left", None)])
         b = self.db("b.db", [(1, "same", None), (2, "right", None)])
@@ -142,12 +148,34 @@ class CrossBinary(unittest.TestCase):
 
 
 class Arguments(unittest.TestCase):
-    def test_env_is_per_known_label(self):
-        self.assertEqual(H.parse_env(["head=TRELLIS_X=1", "head=Y=a=b"], {"base", "head"}),
-                         {"head": {"TRELLIS_X": "1", "Y": "a=b"}})
-        for bad in ("nobody=X=1", "head=X", "head==1"):
+    def test_env_sets_only_measurement_switches_of_known_labels(self):
+        self.assertEqual(H.parse_env(["head=TRELLIS_1415_BASELINE=1", "head=TRELLIS_7_X=a=b"], {"base", "head"}),
+                         {"head": {"TRELLIS_1415_BASELINE": "1", "TRELLIS_7_X": "a=b"}})
+        for bad in ("nobody=TRELLIS_1_X=1", "head=TRELLIS_1_X", "head==1"):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 H.parse_env([bad], {"base", "head"})
+
+    def test_env_never_routes_a_run_elsewhere(self):
+        for key in ("HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "PATH", "TRELLIS_SEARCH_MODEL",
+                    "TRELLIS_DATA_DIR", "TRELLIS_1415", "trellis_1415_x"):
+            with self.assertRaises(SystemExit) as exit, redirect_stderr(io.StringIO()) as err:
+                H.parse_env([f"head={key}=/somewhere"], {"base", "head"})
+            self.assertEqual(exit.exception.code, 2, key)
+            self.assertIn("only a measurement switch", err.getvalue(), key)
+
+    def test_a_routing_env_is_refused_before_anything_runs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            for name in ("a.scip", "trellis"):
+                (temp / name).write_bytes(b"x")
+            scratch = temp / "scratch"
+            argv = ["--workspace", str(temp), "--artifact", f"rust-analyzer={temp / 'a.scip'}",
+                    "--binary", f"a={temp / 'trellis'}", "--binary", f"b={temp / 'trellis'}",
+                    "--env", f"b=HOME={temp}", "--scratch", str(scratch)]
+            with self.assertRaises(SystemExit) as exit, redirect_stderr(io.StringIO()):
+                H.main(argv)
+            self.assertEqual(exit.exception.code, 2)
+            self.assertFalse(scratch.exists())
 
     def test_a_producer_given_twice_is_refused_before_anything_runs(self):
         with tempfile.TemporaryDirectory() as temp:

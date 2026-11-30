@@ -91,11 +91,14 @@ python3 tools/semantic-identity.py --workspace <checkout> \
   executable's own digest, which is part of every native revision ID and of every proof and
   provenance ID derived from one. So the strict check compares one binary with itself: build the
   change with a measurement-only switch that restores the old code path under an environment
-  variable, and set it for one run with `--env <label>=<KEY>=<VALUE>`.
+  variable, and set it for one run with `--env <label>=<KEY>=<VALUE>`. Only switch names of the
+  form `TRELLIS_<issue>_<NAME>` are accepted, so a run can't be pointed at another HOME, data root,
+  socket or daemon.
 - `--cross-binary` compares two different binaries with only the binary's identity masked: its
-  executable digest and path, the toolchain hash and revision ID of each native revision, and the
-  proof, provenance and join-input values derived from them. Every other column, and every table's
-  row count, must still match. Use it as a second check beside the strict one, not instead of it.
+  executable digest and path, the toolchain hash and revision ID of each native revision, the
+  proof and provenance values derived from them, and each payload's join-input digest (of the
+  build's join sources and limits). Every other column, and every table's row count, must still
+  match. Use it as a second check beside the strict one, not instead of it.
 - The exit status is 0 when identical and 1 when different. The report (`<dir>/report.json`) lists
   each differing table with sample rows from each side.
 - It runs real imports, so run it through the heavy-run lease at the medium tier.
