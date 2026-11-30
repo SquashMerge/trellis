@@ -200,13 +200,69 @@ fn query_cli_payload(args: &QueryArgs) -> Result<serde_json::Value> {
 }
 
 fn metrics_cli_payload(args: &MetricsArgs) -> Result<serde_json::Value> {
+    if let Some(metric) = &args.rank_by {
+        ensure!(
+            args.aggregate.is_none()
+                && args.metrics.is_none()
+                && args.language.is_none()
+                && args.sid.is_none(),
+            "invalid_argument: ranked metrics conflicts with aggregate, metrics, language or sid"
+        );
+        let mut payload = serde_json::json!({
+            "rankBy": metric, "scope": args.scope, "role": args.role
+        });
+        for (key, value) in [
+            ("app", &args.app),
+            ("sourceSetId", &args.source_set_id),
+            ("path", &args.path),
+        ] {
+            if let Some(value) = value {
+                payload[key] = serde_json::json!(value);
+            }
+        }
+        for (key, value) in [
+            ("min", &args.min),
+            ("limit", &args.limit),
+            ("offset", &args.offset),
+        ] {
+            if let Some(value) = value {
+                let number: serde_json::Value = serde_json::from_str(value)
+                    .map_err(|_| anyhow::anyhow!("invalid_argument: {key}"))?;
+                ensure!(
+                    trellis::mcp::uint(&number).is_some(),
+                    "invalid_argument: {key}"
+                );
+                payload[key] = number;
+            }
+        }
+        if let Some(pin) = &args.pin {
+            let (generation, revision) = pin
+                .rsplit_once(':')
+                .context("invalid_argument: pin requires generation:revision")?;
+            ensure!(
+                !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit()),
+                "invalid_argument: invalid revision"
+            );
+            let revision = revision
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("invalid_argument: invalid revision"))?;
+            payload["pin"] =
+                serde_json::json!({"indexGeneration": generation, "indexRevision": revision});
+        }
+        crate::daemon_main::metrics_request::metrics_request_from_args(&payload)?;
+        return Ok(payload);
+    }
+    ensure!(
+        args.min.is_none() && args.limit.is_none() && args.offset.is_none() && args.app.is_none(),
+        "invalid_argument: min, limit, offset and app require rank-by"
+    );
     let mut options = trellis::metrics_read::MetricsOptions {
         scope: args.scope.clone(),
         source_set_id: args.source_set_id.clone(),
         language: args.language.clone(),
         path: args.path.clone(),
         sid: args.sid.clone(),
-        aggregate: args.aggregate.clone(),
+        aggregate: args.aggregate.clone().unwrap_or_else(|| "sum".into()),
         role: args.role.clone(),
         ..Default::default()
     };
@@ -337,6 +393,50 @@ pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) ->
 
 fn print_metrics_text(value: &serde_json::Value) {
     let payload = &value["payload"];
+    if payload.get("metric").is_some() {
+        println!(
+            "metrics {}:{} metric={} scope={} app={} sourceSetId={} path={} role={} min={} catchingUp={}",
+            payload["indexGeneration"],
+            payload["indexRevision"],
+            payload["metric"],
+            payload["scope"],
+            payload["app"],
+            payload["sourceSetId"],
+            payload["path"],
+            payload["role"],
+            payload["min"],
+            value["catchingUp"]
+        );
+        println!(
+            "eligibleCount={} crossingCount={}",
+            payload["eligibleCount"], payload["crossingCount"]
+        );
+        if let Some(rows) = payload["declarations"].as_array() {
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    row["value"],
+                    row["sourceSetId"],
+                    row["language"],
+                    row["path"],
+                    row["range"],
+                    row["kind"],
+                    row["name"],
+                    row["sid"],
+                    row["role"]
+                );
+            }
+            println!(
+                "page offset={} returned={} next={} total={}",
+                payload["page"]["offset"],
+                rows.len(),
+                payload["page"]["nextOffset"],
+                payload["page"]["total"]
+            );
+        }
+        println!("partialFiles={}", payload["partialFiles"]);
+        return;
+    }
     println!(
         "metrics {}:{} ({}, {}, role={}, catchingUp={})",
         payload["indexGeneration"].as_str().unwrap_or("?"),

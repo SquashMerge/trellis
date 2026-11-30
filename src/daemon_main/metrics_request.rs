@@ -26,7 +26,76 @@ pub(super) fn metrics_test_phase(mark: &[u8]) {
     }
 }
 
-pub(super) fn metrics_options_from_request(
+#[derive(Debug)]
+pub(crate) enum MetricsRequest {
+    Ordinary(trellis::metrics_read::MetricsOptions),
+    Ranked(trellis::metrics_ranked::RankedMetricsOptions),
+}
+
+pub(crate) fn metrics_request_from_args(args: &serde_json::Value) -> Result<MetricsRequest> {
+    let fields = args
+        .as_object()
+        .context("invalid_argument: metrics args object")?;
+    if !fields.contains_key("rankBy") {
+        return metrics_options_from_request(args).map(MetricsRequest::Ordinary);
+    }
+    ensure!(
+        fields.keys().all(|key| matches!(
+            key.as_str(),
+            "rankBy"
+                | "scope"
+                | "role"
+                | "app"
+                | "sourceSetId"
+                | "path"
+                | "pin"
+                | "min"
+                | "limit"
+                | "offset"
+        )),
+        "invalid_argument: unknown ranked metrics option"
+    );
+    fn optional<T: serde::de::DeserializeOwned>(
+        args: &serde_json::Value,
+        key: &str,
+    ) -> Result<Option<T>> {
+        args.get(key)
+            .map(|value| {
+                ensure!(!value.is_null(), "invalid_argument: {key}");
+                serde_json::from_value(value.clone())
+                    .map_err(|_| anyhow::anyhow!("invalid_argument: {key}"))
+            })
+            .transpose()
+    }
+    fn number(args: &serde_json::Value, key: &str) -> Result<Option<u64>> {
+        args.get(key)
+            .map(|value| {
+                trellis::mcp::uint(value).with_context(|| format!("invalid_argument: {key}"))
+            })
+            .transpose()
+    }
+    let metric = args["rankBy"]
+        .as_str()
+        .context("invalid_argument: rankBy")?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid_argument: rankBy"))?;
+    let mut options = trellis::metrics_ranked::RankedMetricsOptions::new(metric);
+    options.scope = optional(args, "scope")?.unwrap_or_else(|| "revision".into());
+    options.role = optional(args, "role")?.unwrap_or_else(|| "all".into());
+    options.app = optional(args, "app")?;
+    options.source_set_id = optional(args, "sourceSetId")?;
+    options.path = optional(args, "path")?;
+    options.pin = optional(args, "pin")?;
+    options.min = number(args, "min")?;
+    options.limit = number(args, "limit")?.unwrap_or(20);
+    options.offset = number(args, "offset")?.unwrap_or(0);
+    options
+        .validate()
+        .map_err(|error| anyhow::anyhow!("invalid_argument: {error}"))?;
+    Ok(MetricsRequest::Ranked(options))
+}
+
+fn metrics_options_from_request(
     args: &serde_json::Value,
 ) -> Result<trellis::metrics_read::MetricsOptions> {
     fn field<T: serde::de::DeserializeOwned>(args: &serde_json::Value, name: &str) -> Result<T> {
@@ -90,8 +159,164 @@ pub(super) fn metrics_options_from_request(
 
 #[cfg(test)]
 mod metrics_request_tests {
-    use super::metrics_options_from_request;
+    use super::{MetricsRequest, metrics_options_from_request, metrics_request_from_args};
     use serde_json::json;
+
+    #[test]
+    fn metrics_ranked_decoder_defaults() {
+        let MetricsRequest::Ranked(options) =
+            metrics_request_from_args(&json!({"rankBy": "cognitive"})).unwrap()
+        else {
+            panic!("expected ranked request");
+        };
+        assert_eq!(options.limit, 20);
+        assert_eq!(options.offset, 0);
+        assert_eq!(options.scope, "revision");
+        assert_eq!(options.role, "all");
+        assert_eq!(options.min, None);
+    }
+
+    #[test]
+    fn metrics_ranked_default_scope_work_budget() {
+        let budget = |args| {
+            crate::metrics_work_budget(&crate::protocol::Request {
+                id: 1,
+                operation: "metrics".into(),
+                payload: json!({"args": args}),
+            })
+        };
+        let minimal = json!({"rankBy": "cognitive"});
+        let MetricsRequest::Ranked(options) = metrics_request_from_args(&minimal).unwrap() else {
+            panic!("expected ranked request");
+        };
+        assert_eq!(options.scope, "revision");
+        assert_eq!(budget(minimal), std::time::Duration::from_secs(300));
+        for args in [
+            json!({"rankBy": "loc", "scope": "revision"}),
+            json!({"rankBy": "loc", "scope": "directory"}),
+            json!({"scope": "revision", "aggregate": "sum"}),
+            json!({"scope": "directory", "aggregate": "sum"}),
+        ] {
+            assert_eq!(budget(args), std::time::Duration::from_secs(300));
+        }
+        for args in [
+            json!({"scope": "file", "aggregate": "sum"}),
+            json!({"scope": "declaration", "aggregate": "sum"}),
+            json!({"aggregate": "sum"}),
+            json!({"rankBy": "loc", "scope": null}),
+            json!({"rankBy": "loc", "scope": ""}),
+        ] {
+            assert_eq!(budget(args), std::time::Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn metrics_ranked_decoder_closed_fields_and_exact_numbers() {
+        for key in [
+            "scope",
+            "role",
+            "app",
+            "sourceSetId",
+            "path",
+            "pin",
+            "min",
+            "limit",
+            "offset",
+            "rankBy",
+        ] {
+            let mut args = json!({"rankBy": "loc"});
+            args[key] = serde_json::Value::Null;
+            assert!(
+                metrics_request_from_args(&args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid_argument"),
+                "{key}"
+            );
+            args[key] = json!([]);
+            assert!(metrics_request_from_args(&args).is_err(), "{key}");
+            args[key] = json!(true);
+            assert!(metrics_request_from_args(&args).is_err(), "{key}");
+        }
+        for key in ["aggregate", "metrics", "language", "sid", "extra"] {
+            let mut args = json!({"rankBy": "loc"});
+            args[key] = json!("anything");
+            assert!(metrics_request_from_args(&args).is_err(), "{key}");
+        }
+        for key in ["min", "limit", "offset", "app"] {
+            let mut args = json!({"scope": "revision", "aggregate": "sum"});
+            args[key] = json!(1);
+            assert!(metrics_request_from_args(&args).is_err(), "{key}");
+        }
+        for key in ["min", "limit", "offset"] {
+            for spelling in [
+                "null",
+                "true",
+                "\"1\"",
+                "[]",
+                "{}",
+                "-1",
+                "1.1",
+                "9007199254740992",
+                "1e100",
+            ] {
+                let args =
+                    serde_json::from_str(&format!(r#"{{"rankBy":"loc","{key}":{spelling}}}"#))
+                        .unwrap();
+                assert!(
+                    metrics_request_from_args(&args).is_err(),
+                    "{key}={spelling}"
+                );
+            }
+        }
+        for spelling in ["1", "1.0", "1e0", "10e-1"] {
+            let args = serde_json::from_str(&format!(
+                r#"{{"rankBy":"loc","min":{spelling},"limit":{spelling},"offset":{spelling}}}"#
+            ))
+            .unwrap();
+            let MetricsRequest::Ranked(options) = metrics_request_from_args(&args).unwrap() else {
+                panic!("expected ranked");
+            };
+            assert_eq!(
+                (options.min, options.limit, options.offset),
+                (Some(1), 1, 1)
+            );
+        }
+        for args in [
+            json!({"rankBy": "unknown"}),
+            json!({"rankBy": true}),
+            json!({"rankBy": "loc", "scope": "file"}),
+            json!({"rankBy": "loc", "scope": "declaration"}),
+            json!({"rankBy": "loc", "limit": 0}),
+            json!({"rankBy": "loc", "limit": 51}),
+            json!({"rankBy": "loc", "role": "unknown"}),
+            json!({"rankBy": "loc", "app": ""}),
+            json!({"rankBy": "loc", "scope": "directory", "app": "web"}),
+            json!({"rankBy": "loc", "path": "src"}),
+            json!({"rankBy": "loc", "sourceSetId": "bad"}),
+        ] {
+            assert!(metrics_request_from_args(&args).is_err(), "{args}");
+        }
+        let args = json!({"rankBy": "parameters", "min": 9007199254740991_u64, "offset": 9007199254740991_u64});
+        assert!(metrics_request_from_args(&args).is_ok());
+        let directory = json!({
+            "rankBy":"parameters", "scope":"directory",
+            "sourceSetId": format!("source-set:v1:path-{}", "a".repeat(64)), "path":"",
+            "role":"test", "min":0, "limit":50, "offset":0
+        });
+        let MetricsRequest::Ranked(options) = metrics_request_from_args(&directory).unwrap() else {
+            panic!("expected ranked directory");
+        };
+        assert_eq!(options.path.as_deref(), Some(""));
+        assert_eq!(options.role, "test");
+        let mut conflicting = directory;
+        conflicting["app"] = json!("web");
+        assert!(metrics_request_from_args(&conflicting).is_err());
+        assert!(matches!(
+            metrics_request_from_args(&json!({"scope": "revision", "aggregate": "sum"})).unwrap(),
+            MetricsRequest::Ordinary(_)
+        ));
+    }
 
     #[test]
     fn role_selection_defaults_and_strict_daemon_option_validation() {
