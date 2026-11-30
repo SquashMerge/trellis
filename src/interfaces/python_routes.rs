@@ -595,7 +595,8 @@ impl<'t> Reading<'_, 't> {
         for table in expressions {
             check()?;
             charge(work, 1)?;
-            let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, table, work)? else {
+            let Some(Target::Binding(at, name)) = self.py.resolve_expression(doc, table, work)?
+            else {
                 continue;
             };
             if self
