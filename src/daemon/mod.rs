@@ -9,6 +9,7 @@ pub mod search_fill;
 pub mod search_head;
 pub mod search_startup;
 pub mod shutdown_read;
+pub mod socket_sweep;
 pub mod view_request;
 
 use sha2::{Digest, Sha256};
@@ -18,6 +19,10 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+
+/// Where a long data root's private socket directory lives, and where the
+/// elected daemon sweeps dead ones ([`socket_sweep`]).
+pub const PRIVATE_SOCKET_ROOT: &str = "/tmp";
 
 #[derive(Debug, Clone)]
 pub struct SocketPaths {
@@ -50,7 +55,9 @@ impl SocketPaths {
                 unsafe { libc::geteuid() },
                 hex::encode(&digest[..16])
             );
-            Path::new("/tmp").join(name).join("daemon.sock")
+            Path::new(PRIVATE_SOCKET_ROOT)
+                .join(name)
+                .join("daemon.sock")
         };
         Self {
             lock: run.join("daemon.lock"),
@@ -103,36 +110,69 @@ impl SocketPaths {
         Ok(())
     }
 
+    /// The private socket directory, when this data root is too long for the
+    /// socket to live in its run directory.
+    pub fn private_dir(&self) -> Option<&Path> {
+        self.socket
+            .parent()
+            .filter(|parent| *parent != self.run.as_path())
+    }
+
     /// The private socket directory a long data root uses, created under the
     /// election lock. Only the lock holder creates or removes it, so a losing
     /// candidate never binds into a directory its predecessor just removed.
-    fn prepare_private(&self) -> io::Result<Option<PathBuf>> {
-        if self.socket.parent() == Some(self.run.as_path()) {
+    /// The returned descriptor holds the directory's lock, which keeps another
+    /// daemon's startup sweep from removing it (#1422).
+    fn prepare_private(&self) -> io::Result<Option<(PathBuf, File)>> {
+        let Some(private) = self.private_dir() else {
             return Ok(None);
+        };
+        // A sweep that held the lock may have removed the directory just
+        // after it was created here; the next attempt creates it again.
+        for _ in 0..3 {
+            match fs::DirBuilder::new().mode(0o700).create(private) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
+            let metadata = fs::symlink_metadata(private)?;
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o777 != 0o700
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe private socket directory",
+                ));
+            }
+            let lock = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(private)
+            {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            // A sweep holds this lock only for its bounded checks of one
+            // directory, so the wait is short.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let locked = lock.metadata()?;
+            match fs::symlink_metadata(private) {
+                Ok(named) if (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {
+                    return Ok(Some((private.to_path_buf(), lock)));
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
         }
-        let private = self.socket.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "missing private socket directory",
-            )
-        })?;
-        match fs::DirBuilder::new().mode(0o700).create(private) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error),
-        }
-        let metadata = fs::symlink_metadata(private)?;
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o777 != 0o700
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unsafe private socket directory",
-            ));
-        }
-        Ok(Some(private.to_path_buf()))
+        Err(io::Error::other(
+            "private socket directory kept disappearing",
+        ))
     }
 }
 
@@ -141,8 +181,9 @@ pub struct SocketOwner {
     listener: UnixListener,
     socket: PathBuf,
     inode: u64,
-    /// The long-data-root socket directory, removed with the socket (#1338).
-    private_dir: Option<PathBuf>,
+    /// The long-data-root socket directory, removed with the socket (#1338),
+    /// and the descriptor holding its lock until after that removal (#1422).
+    private_dir: Option<(PathBuf, File)>,
 }
 
 impl SocketOwner {
@@ -216,7 +257,7 @@ impl Drop for SocketOwner {
         }
         // Still under the election lock, which drops after this body. Only an
         // empty directory is removed: one holding another socket stays.
-        if let Some(private_dir) = &self.private_dir {
+        if let Some((private_dir, _lock)) = &self.private_dir {
             let _ = fs::remove_dir(private_dir);
         }
     }

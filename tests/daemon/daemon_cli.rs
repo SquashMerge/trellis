@@ -4282,3 +4282,95 @@ fn api_cli_types_an_unreachable_daemon() {
     assert_eq!(code, 2, "{answer}");
     assert_eq!(answer["error"]["code"], "daemon_unavailable", "{answer}");
 }
+
+/// Backdate `path` itself (never a symlink target) by twice the sweep's age.
+fn backdate(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let then = std::time::SystemTime::now() - trellis::daemon::socket_sweep::STALE_AFTER * 2;
+    let seconds = then
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let time = libc::timespec {
+        tv_sec: seconds as libc::time_t,
+        tv_nsec: 0,
+    };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let result = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            [time, time].as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Start `trellis daemon` with this sweep root, then stop it. The stop's reply
+/// proves the startup sweep finished: the daemon accepts only after it.
+fn start_and_stop_daemon_sweeping(home: &Path, root: &Path) {
+    let marker = home.join("auto-daemon.pid");
+    let socket = fixture_socket_paths(home).socket;
+    let mut command = cli(home);
+    command
+        .arg("daemon")
+        .env("TRELLIS_TEST_SOCKET_SWEEP_ROOT", root);
+    let mut daemon = detached(command);
+    trellis::testing::wait_until("fixture daemon election", || {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon exited");
+        fs::read_to_string(&marker).ok().as_deref() == Some(&daemon.0.id().to_string())
+            && socket.exists()
+    });
+    let output = cli(home).args(["daemon", "stop"]).output().unwrap();
+    crate::child::assert_cli_success(&output, "daemon stop");
+    let stopped: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+/// #1422: the elected daemon sweeps dead private socket directories at startup
+/// and keeps one with a listener. The fixture root stands in for `/tmp`.
+#[test]
+fn daemon_startup_sweeps_dead_private_socket_dirs() {
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = temp.path().join("sweep");
+    fs::create_dir(&root).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let dead = root.join(format!("trellis-{uid}-{}", "1".repeat(32)));
+    let live = root.join(format!("trellis-{uid}-{}", "2".repeat(32)));
+    fs::create_dir(&dead).unwrap();
+    fs::create_dir(&live).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(dead.join("daemon.sock")).unwrap());
+    let _listener = std::os::unix::net::UnixListener::bind(live.join("daemon.sock")).unwrap();
+    for path in [
+        dead.join("daemon.sock"),
+        dead.clone(),
+        live.join("daemon.sock"),
+        live.clone(),
+    ] {
+        backdate(&path);
+    }
+    start_and_stop_daemon_sweeping(&home, &root);
+    assert!(!dead.exists(), "the dead private socket directory stayed");
+    assert!(
+        live.join("daemon.sock").exists(),
+        "a live socket was removed"
+    );
+}
+
+/// #1422: a sweep that cannot read its root leaves startup working.
+#[test]
+fn daemon_starts_when_the_socket_sweep_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = temp.path().join("unreadable");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    start_and_stop_daemon_sweeping(&home, &root);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+}

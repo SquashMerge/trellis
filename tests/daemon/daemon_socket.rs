@@ -275,3 +275,140 @@ fn long_data_root_owner_removes_its_empty_private_socket_directory() {
     std::fs::remove_file(other).unwrap();
     std::fs::remove_dir(private).unwrap();
 }
+
+/// A `trellis-<uid>-<32 hex>` name under `root`; `seed` picks the hash.
+fn private_socket_dir(root: &std::path::Path, uid: libc::uid_t, seed: u8) -> std::path::PathBuf {
+    root.join(format!(
+        "trellis-{uid}-{}",
+        format!("{seed:02x}").repeat(16)
+    ))
+}
+
+/// A private socket directory whose `daemon.sock` has no listener.
+fn dead_socket_dir(dir: &std::path::Path) {
+    std::fs::create_dir(dir).unwrap();
+    drop(UnixListener::bind(dir.join("daemon.sock")).unwrap());
+}
+
+fn flock(file: &std::fs::File) -> i32 {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
+}
+
+/// #1422: only a stale directory of this uid that is empty or holds only dead
+/// sockets, and that no owner has locked, is removed. The root is a fixture,
+/// never the real `/tmp`.
+#[test]
+fn socket_sweep_removes_only_dead_private_socket_dirs() {
+    use trellis::daemon::socket_sweep::{STALE_AFTER, sweep};
+    let temp = tempfile::Builder::new()
+        .prefix("sweep-1422-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path();
+    let uid = unsafe { libc::geteuid() };
+    // Everything below is older than STALE_AFTER at `now`, unless made young.
+    let now = std::time::SystemTime::now() + STALE_AFTER * 2;
+
+    let dead = private_socket_dir(root, uid, 1);
+    dead_socket_dir(&dead);
+    let empty = private_socket_dir(root, uid, 2);
+    std::fs::create_dir(&empty).unwrap();
+    let live = private_socket_dir(root, uid, 3);
+    std::fs::create_dir(&live).unwrap();
+    let _listener = UnixListener::bind(live.join("daemon.sock")).unwrap();
+    let young = private_socket_dir(root, uid, 4);
+    dead_socket_dir(&young);
+    std::fs::File::open(&young)
+        .unwrap()
+        .set_modified(now)
+        .unwrap();
+    let foreign = private_socket_dir(root, uid, 5);
+    dead_socket_dir(&foreign);
+    std::fs::write(foreign.join("notes"), b"not a socket").unwrap();
+    let own = private_socket_dir(root, uid, 6);
+    dead_socket_dir(&own);
+    // An owner holds its directory's lock from before it binds.
+    let locked = private_socket_dir(root, uid, 7);
+    dead_socket_dir(&locked);
+    let lock = std::fs::File::open(&locked).unwrap();
+    assert_eq!(flock(&lock), 0);
+    let other_uid = private_socket_dir(root, uid + 1, 8);
+    std::fs::create_dir(&other_uid).unwrap();
+    let short_name = root.join(format!("trellis-{uid}-abc"));
+    std::fs::create_dir(&short_name).unwrap();
+    let target = root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let symlink = private_socket_dir(root, uid, 9);
+    std::os::unix::fs::symlink(&target, &symlink).unwrap();
+
+    let mut removed = sweep(root, Some(&own), now).removed;
+    removed.sort();
+    assert_eq!(removed, vec![dead.clone(), empty.clone()]);
+    assert!(!dead.exists() && !empty.exists());
+    for kept in [
+        &live,
+        &young,
+        &foreign,
+        &own,
+        &locked,
+        &other_uid,
+        &short_name,
+        &target,
+        &symlink,
+    ] {
+        assert!(
+            std::fs::symlink_metadata(kept).is_ok(),
+            "{} was removed",
+            kept.display()
+        );
+    }
+    UnixStream::connect(live.join("daemon.sock")).expect("the live listener's socket stays");
+    assert!(foreign.join("daemon.sock").exists() && foreign.join("notes").exists());
+    assert!(young.join("daemon.sock").exists() && own.join("daemon.sock").exists());
+    assert!(locked.join("daemon.sock").exists());
+}
+
+/// #1422: a root the sweep cannot read is an empty sweep, not a failure.
+#[test]
+fn socket_sweep_of_an_unreadable_root_removes_nothing() {
+    let temp = tempfile::Builder::new()
+        .prefix("sweep-1422-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().join("root");
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return; // root reads a mode-000 directory
+    }
+    let dead = private_socket_dir(&root, uid, 1);
+    std::fs::create_dir(&root).unwrap();
+    dead_socket_dir(&dead);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let now = std::time::SystemTime::now() + trellis::daemon::socket_sweep::STALE_AFTER * 2;
+    let report = trellis::daemon::socket_sweep::sweep(&root, None, now);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(report.removed, Vec::<std::path::PathBuf>::new());
+    assert!(dead.exists());
+}
+
+/// #1422: a live owner holds its private directory's lock, which a sweep needs.
+#[test]
+fn long_data_root_owner_locks_its_private_socket_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = SocketPaths::new(&temp.path().join("long-data-root-".repeat(8)));
+    let private = paths
+        .private_dir()
+        .expect("a private socket directory")
+        .to_path_buf();
+    let owner = SocketOwner::acquire(&paths).unwrap().unwrap();
+    let probe = std::fs::File::open(&private).unwrap();
+    assert_ne!(
+        flock(&probe),
+        0,
+        "the owner does not hold its directory lock"
+    );
+    drop(owner);
+    assert!(!private.exists());
+    assert_eq!(flock(&probe), 0, "the owner kept its directory lock");
+}

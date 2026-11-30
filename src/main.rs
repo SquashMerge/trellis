@@ -991,6 +991,25 @@ struct DaemonControl {
     stop_sender: tokio::sync::mpsc::UnboundedSender<DaemonStop>,
 }
 
+/// Remove this user's dead private socket directories (#1422), once the elected
+/// daemon owns its own, and before it accepts. The sweep is bounded and ignores
+/// every error, so startup neither fails nor stalls on it. A test daemon sweeps
+/// only the root its fixture names, never the real one.
+async fn sweep_private_socket_dirs(paths: &daemon::SocketPaths) {
+    #[cfg(not(feature = "test-support"))]
+    let root = Some(std::path::PathBuf::from(daemon::PRIVATE_SOCKET_ROOT));
+    #[cfg(feature = "test-support")]
+    let root = std::env::var_os("TRELLIS_TEST_SOCKET_SWEEP_ROOT").map(std::path::PathBuf::from);
+    let Some(root) = root else {
+        return;
+    };
+    let own = paths.private_dir().map(std::path::Path::to_path_buf);
+    let _ = tokio::task::spawn_blocking(move || {
+        daemon::socket_sweep::sweep(&root, own.as_deref(), std::time::SystemTime::now())
+    })
+    .await;
+}
+
 async fn run_daemon() -> Result<()> {
     let paths = daemon::SocketPaths::new(&TopologyRoots::production()?.data);
     let Some(owner) = daemon::SocketOwner::acquire(&paths)? else {
@@ -1002,6 +1021,7 @@ async fn run_daemon() -> Result<()> {
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_PID_FILE") {
         trellis::testing::write_daemon_marker(std::path::Path::new(&path))?;
     }
+    sweep_private_socket_dirs(&paths).await;
     let search = Arc::new(daemon::search::SearchService::from_environment(
         TopologyRoots::production()?,
     )?);
