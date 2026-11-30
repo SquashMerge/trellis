@@ -1141,14 +1141,16 @@ async fn executable_daemon_is_socket_only_until_explicit_serve_and_registers_two
     let output = serve(&home, &second, address, &token_file)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("bind conflicts"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("bind conflicts"), "{stderr}");
     let other_token = temp.path().join("other-token");
     let output = serve(&home, &second, requested_bind, &other_token)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("token file conflicts"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("token file conflicts"), "{stderr}");
     assert!(!other_token.exists());
     assert_eq!(
         authenticated()
@@ -1282,7 +1284,8 @@ async fn executable_daemon_is_socket_only_until_explicit_serve_and_registers_two
                 "active checkout accepted conflicting options"
             );
             let output = conflict.wait_with_output().unwrap();
-            assert!(String::from_utf8_lossy(&output.stderr).contains("registration_conflict"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("registration_conflict"), "{stderr}");
             break;
         }
         if Instant::now() >= deadline {
