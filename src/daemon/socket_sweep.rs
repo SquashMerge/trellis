@@ -40,6 +40,27 @@ pub struct SweepReport {
 /// `own`. `now` is the reference time for [`STALE_AFTER`].
 pub fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> SweepReport {
     let deadline = Instant::now() + BUDGET;
+    sweep_until(root, own, now, &mut |_| Instant::now() >= deadline)
+}
+
+/// A step the sweep checks its budget before taking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Candidate,
+    Probe,
+    Unlink,
+    Rmdir,
+}
+
+/// [`sweep`] with the budget as a predicate checked before every step, so a
+/// test can expire it between two removals.
+#[doc(hidden)]
+pub fn sweep_until(
+    root: &Path,
+    own: Option<&Path>,
+    now: SystemTime,
+    expired: &mut dyn FnMut(Step) -> bool,
+) -> SweepReport {
     let uid = unsafe { libc::geteuid() };
     let prefix = format!("trellis-{uid}-");
     let mut report = SweepReport::default();
@@ -47,7 +68,7 @@ pub fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> SweepReport {
         return report;
     };
     for entry in entries {
-        if Instant::now() >= deadline {
+        if expired(Step::Candidate) {
             break;
         }
         let Ok(entry) = entry else {
@@ -61,7 +82,7 @@ pub fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> SweepReport {
         if own == Some(dir.as_path()) {
             continue;
         }
-        if remove_if_dead(&dir, uid, now, deadline) {
+        if remove_if_dead(&dir, uid, now, expired) {
             report.removed.push(dir);
         }
     }
@@ -81,7 +102,12 @@ fn private_name(name: &OsStr, prefix: &str) -> bool {
 }
 
 /// Remove `dir` when every rule in the module comment holds; any error keeps it.
-fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime, deadline: Instant) -> bool {
+fn remove_if_dead(
+    dir: &Path,
+    uid: libc::uid_t,
+    now: SystemTime,
+    expired: &mut dyn FnMut(Step) -> bool,
+) -> bool {
     let Ok(named) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -91,7 +117,9 @@ fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime, deadline: Insta
     // A live owner holds this lock for its lifetime, and an owner that is
     // creating the directory takes it before it binds. Holding it here means
     // no Trellis owner can bind into the directory while it is checked and
-    // removed; a busy lock keeps the directory.
+    // removed; a busy lock keeps the directory. An owner waits for this lock
+    // only boundedly, past this sweep's budget, and every destructive step
+    // below checks that budget first.
     let Ok(lock) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -110,14 +138,17 @@ fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime, deadline: Insta
     if (locked.dev(), locked.ino()) != (named.dev(), named.ino()) || !stale(&named, now) {
         return false;
     }
-    let Some(sockets) = dead_sockets(dir, now, deadline) else {
+    let Some(sockets) = dead_sockets(dir, now, expired) else {
         return false;
     };
-    if Instant::now() >= deadline {
-        return false;
-    }
     for socket in &sockets {
+        if expired(Step::Unlink) {
+            return false;
+        }
         let _ = fs::remove_file(socket);
+    }
+    if expired(Step::Rmdir) {
+        return false;
     }
     // Fails, and keeps the directory, if anything new appeared in it.
     let removed = fs::remove_dir(dir).is_ok();
@@ -127,7 +158,11 @@ fn remove_if_dead(dir: &Path, uid: libc::uid_t, now: SystemTime, deadline: Insta
 
 /// The directory's entries when each is an old socket that refuses a
 /// connection; `None` keeps the directory.
-fn dead_sockets(dir: &Path, now: SystemTime, deadline: Instant) -> Option<Vec<PathBuf>> {
+fn dead_sockets(
+    dir: &Path,
+    now: SystemTime,
+    expired: &mut dyn FnMut(Step) -> bool,
+) -> Option<Vec<PathBuf>> {
     let mut sockets = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
         let path = entry.ok()?.path();
@@ -142,7 +177,7 @@ fn dead_sockets(dir: &Path, now: SystemTime, deadline: Instant) -> Option<Vec<Pa
     }
     sockets
         .iter()
-        .all(|socket| Instant::now() < deadline && refuses_connection(socket))
+        .all(|socket| !expired(Step::Probe) && refuses_connection(socket))
         .then_some(sockets)
 }
 

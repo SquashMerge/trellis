@@ -19,10 +19,15 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Where a long data root's private socket directory lives, and where the
 /// elected daemon sweeps dead ones ([`socket_sweep`]).
 pub const PRIVATE_SOCKET_ROOT: &str = "/tmp";
+/// How long an owner retries its private directory's lock while another
+/// daemon's sweep holds it: past that sweep's whole budget.
+pub const PRIVATE_LOCK_WAIT: Duration = Duration::from_secs(2 * socket_sweep::BUDGET.as_secs());
+const PRIVATE_LOCK_RETRY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone)]
 pub struct SocketPaths {
@@ -122,19 +127,22 @@ impl SocketPaths {
     /// election lock. Only the lock holder creates or removes it, so a losing
     /// candidate never binds into a directory its predecessor just removed.
     /// The returned descriptor holds the directory's lock, which keeps another
-    /// daemon's startup sweep from removing it (#1422).
+    /// daemon's startup sweep from removing it (#1422); it is absent only when
+    /// a sweep held that lock past [`PRIVATE_LOCK_WAIT`].
     fn prepare_private(
         &self,
         mut hook: Option<&mut dyn FnMut(&'static str)>,
-    ) -> io::Result<Option<(PathBuf, File)>> {
+    ) -> io::Result<Option<(PathBuf, Option<File>)>> {
         let Some(private) = self.private_dir() else {
             return Ok(None);
         };
+        let mut busy_until = None;
         // A sweep removes only a stale directory, so it can remove one that
         // already existed here at any point before this lock is held, but never
         // one this loop just created. Each disappearance retries; the attempt
-        // after one creates a fresh directory, so three attempts suffice.
-        for _ in 0..3 {
+        // after one creates a fresh directory, so three suffice.
+        let mut disappeared = 0;
+        while disappeared < 3 {
             match fs::DirBuilder::new().mode(0o700).create(private) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -145,7 +153,10 @@ impl SocketPaths {
             }
             let metadata = match fs::symlink_metadata(private) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    disappeared += 1;
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             if !metadata.is_dir()
@@ -164,25 +175,43 @@ impl SocketPaths {
                 .open(private)
             {
                 Ok(lock) => lock,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            // A sweep holds this lock only for its bounded checks of one
-            // directory, so the wait is short.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    disappeared += 1;
                     continue;
                 }
-                return Err(error);
+                Err(error) => return Err(error),
+            };
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = io::Error::last_os_error();
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    return Err(error);
+                }
+                if let Some(hook) = hook.as_mut() {
+                    hook("private_lock_busy");
+                }
+                // Only another process's sweep holds this lock (this daemon
+                // holds the election), and the lock is the only signal it
+                // publishes, so contention is retried on a short poll. Past
+                // the wait, that sweep is past its own budget and takes no
+                // further destructive step, so the owner serves without the
+                // directory lock rather than fail or stall its election.
+                let until = *busy_until.get_or_insert_with(|| Instant::now() + PRIVATE_LOCK_WAIT);
+                if Instant::now() >= until {
+                    return Ok(Some((private.to_path_buf(), None)));
+                }
+                std::thread::sleep(PRIVATE_LOCK_RETRY);
+                continue;
             }
             let locked = lock.metadata()?;
             match fs::symlink_metadata(private) {
                 Ok(named) if (named.dev(), named.ino()) == (locked.dev(), locked.ino()) => {
-                    return Ok(Some((private.to_path_buf(), lock)));
+                    return Ok(Some((private.to_path_buf(), Some(lock))));
                 }
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Ok(_) => disappeared += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => disappeared += 1,
                 Err(error) => return Err(error),
             }
         }
@@ -199,7 +228,7 @@ pub struct SocketOwner {
     inode: u64,
     /// The long-data-root socket directory, removed with the socket (#1338),
     /// and the descriptor holding its lock until after that removal (#1422).
-    private_dir: Option<(PathBuf, File)>,
+    private_dir: Option<(PathBuf, Option<File>)>,
 }
 
 impl SocketOwner {
@@ -247,7 +276,13 @@ impl SocketOwner {
         }
         let private_dir = paths.prepare_private(hook)?;
         match fs::symlink_metadata(&paths.socket) {
-            Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&paths.socket)?,
+            // A sweep that outlived the owner's lock wait may unlink it first.
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                match fs::remove_file(&paths.socket) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => (),
+                }
+            }
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

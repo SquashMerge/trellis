@@ -449,3 +449,120 @@ fn owner_recreates_a_private_dir_a_sweep_removed_during_acquire() {
     drop(owner);
     assert!(!private.exists());
 }
+
+/// Paths whose private socket directory is `private`, under a fixture root.
+fn fixture_private_paths(temp: &tempfile::TempDir, private: &std::path::Path) -> SocketPaths {
+    let mut paths = SocketPaths::new(&temp.path().join("data"));
+    paths.socket = private.join("daemon.sock");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(private)
+        .unwrap();
+    paths
+}
+
+/// #1422: a sweep that releases the directory lock it held lets a starting
+/// owner take it; the owner never waits on the lock without a bound.
+#[test]
+fn owner_takes_its_private_lock_once_a_sweep_releases_it() {
+    let temp = tempfile::Builder::new()
+        .prefix("sweep-1422-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let private = private_socket_dir(temp.path(), unsafe { libc::geteuid() }, 11);
+    let paths = fixture_private_paths(&temp, &private);
+    let mut sweep_lock = Some(std::fs::File::open(&private).unwrap());
+    assert_eq!(flock(sweep_lock.as_ref().unwrap()), 0);
+    let owner = SocketOwner::acquire_with_hook(
+        &paths,
+        Some(&mut |stage| {
+            if stage == "private_lock_busy" {
+                sweep_lock = None; // the sweep finishes with this directory
+            }
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(sweep_lock.is_none(), "the owner never met the held lock");
+    let probe = std::fs::File::open(&private).unwrap();
+    assert_ne!(
+        flock(&probe),
+        0,
+        "the owner does not hold its directory lock"
+    );
+    UnixStream::connect(&paths.socket).expect("the owner serves");
+    drop(owner);
+    assert!(!private.exists());
+}
+
+/// #1422: a sweep that holds a starting owner's directory lock past
+/// PRIVATE_LOCK_WAIT neither fails nor stalls the election: the owner serves
+/// without the lock.
+#[test]
+fn owner_serves_when_a_sweep_holds_its_private_lock_past_the_wait() {
+    let temp = tempfile::Builder::new()
+        .prefix("sweep-1422-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let private = private_socket_dir(temp.path(), unsafe { libc::geteuid() }, 12);
+    let paths = fixture_private_paths(&temp, &private);
+    let sweep_lock = std::fs::File::open(&private).unwrap();
+    assert_eq!(flock(&sweep_lock), 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let acquiring = paths.clone();
+    thread::spawn(move || {
+        let mut busy = false;
+        let owner = SocketOwner::acquire_with_hook(
+            &acquiring,
+            Some(&mut |stage| busy |= stage == "private_lock_busy"),
+        );
+        let _ = sender.send((busy, owner));
+    });
+    let (busy, owner) = receiver
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .expect("the owner blocked on a sweep's directory lock");
+    let owner = owner.unwrap().unwrap();
+    assert!(busy, "the owner never met the held lock");
+    UnixStream::connect(&paths.socket).expect("the owner serves");
+    drop(owner);
+    drop(sweep_lock);
+    assert!(!private.exists());
+}
+
+/// #1422: a sweep whose budget expires between two removals takes no further
+/// destructive step.
+#[test]
+fn socket_sweep_stops_between_removals_when_its_budget_expires() {
+    use trellis::daemon::socket_sweep::{STALE_AFTER, Step, sweep_until};
+    let now = std::time::SystemTime::now() + STALE_AFTER * 2;
+    let uid = unsafe { libc::geteuid() };
+    for (expire_at, sockets_left) in [(Step::Unlink, 1), (Step::Rmdir, 0)] {
+        let temp = tempfile::Builder::new()
+            .prefix("sweep-1422-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir = private_socket_dir(temp.path(), uid, 13);
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a.sock", "b.sock"] {
+            drop(UnixListener::bind(dir.join(name)).unwrap());
+        }
+        // Expire once the first removal of `expire_at`'s kind has been allowed.
+        let mut seen = 0;
+        let report = sweep_until(temp.path(), None, now, &mut |step| {
+            if step == expire_at {
+                seen += 1;
+            }
+            match expire_at {
+                Step::Unlink => seen > 1,
+                _ => seen > 0,
+            }
+        });
+        assert!(report.removed.is_empty(), "{expire_at:?}");
+        assert!(dir.exists(), "{expire_at:?}: the directory was removed");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            sockets_left,
+            "{expire_at:?}"
+        );
+    }
+}
