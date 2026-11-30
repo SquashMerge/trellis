@@ -38,11 +38,7 @@ def main():
         return subprocess.run(argv, cwd=ROOT, env=env, shell=False, check=True, **kwargs)
 
     run(["npm", "ci", "--prefix", "tests/mcp"])
-    # The lint lane's exact commands, without invoking the repository-wide verifier.
-    run(["cargo", "fmt", "--all", "--", "--check"])
-    run(["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"])
-    run(["cargo", "clippy", "--locked", "--all-targets", "--features", "test-support",
-         "--", "-D", "warnings"])
+    run(["./tools/verify", "--lane", "lint"])
     listing = run(
         ["cargo", "nextest", "list", *COMMON, "--message-format", "json",
          "--lib", "--test", "mcp", "--test", "daemon", "--test", "semantic"],
