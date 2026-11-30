@@ -3,7 +3,7 @@
 - **Issue:** [#1421](https://github.com/SquashMerge/trellis/issues/1421)
 - **Owner ruling:** lower the default `minIntervalSecs` of automatic producer re-runs from 600 s to 120 s; the allowed range stays 60 to 86400 ([#1421](https://github.com/SquashMerge/trellis/issues/1421), owner, 2026-11-29)
 - **Date:** 2026-11-29
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-11-29 under the owner's amendment-ratification delegation (2026-11-08); it matches the owner ruling on #1421 (2026-11-29).
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 An `[auto.<producer>]` table in `.trellis/producers.toml` that sets no `minIntervalSecs`
