@@ -9,7 +9,7 @@ const names = [
   'trellis_workspace_describe', 'trellis_find_symbols', 'trellis_search_symbols',
   'trellis_declaration', 'trellis_outgoing_calls', 'trellis_incoming_calls',
   'trellis_read_source', 'trellis_call_graph', 'trellis_references',
-  'trellis_rules_check', 'trellis_rules_explain', 'trellis_show', 'trellis_endpoints',
+  'trellis_rules_check', 'trellis_rules_explain', 'trellis_show', 'trellis_endpoints', 'trellis_metrics',
 ];
 const promptName = 'trellis_propose_rules';
 const callableKinds = new Set(['function', 'method', 'constructor']);
@@ -277,6 +277,7 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
   await call('trellis_show', {...symbolPin, view: 'source', path: '.trellis-smoke/absent', line: 1});
   // #851: one page of endpoints; a checkout with fewer than two apps answers none.
   await call('trellis_endpoints', {...symbolPin, limit: 5});
+  await call('trellis_metrics', {...symbolPin, metric: 'cognitive', limit: 5});
   await prompt();
   return {ok: results.length > 0 && results.every(row => row.status === 'pass'),
     catalogTools: tools.length, calls, distinctToolsCalled: called.size, semanticCapabilities,

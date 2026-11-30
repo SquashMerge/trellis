@@ -3,7 +3,7 @@ use super::{IdentityError, OpenedWorkspace, wire};
 use crate::daemon::registry::SelectionError;
 use serde_json::{Value, json};
 
-const TOOLS: [&str; 13] = super::catalog::NAMES;
+const TOOLS: [&str; 14] = super::catalog::NAMES;
 #[derive(Debug)]
 pub struct PreparedTool {
     pub name: String,
@@ -386,6 +386,29 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
         validate: endpoint_args,
         summary: Summary::Count(&[(&["endpoints"], "endpoint rows")], "endpoints"),
     },
+    ToolSpec {
+        name: "trellis_metrics",
+        fields: &[
+            "schemaVersion",
+            "workspace",
+            "expectedBasis",
+            "metric",
+            "scope",
+            "app",
+            "sourceSetId",
+            "path",
+            "role",
+            "min",
+            "limit",
+            "offset",
+        ],
+        required: &["schemaVersion", "metric"],
+        validate: metrics_args,
+        summary: Summary::Count(
+            &[(&["declarations"], "ranked declarations")],
+            "declarations",
+        ),
+    },
 ];
 fn spec(name: &str) -> Option<&'static ToolSpec> {
     SPECS.iter().find(|spec| spec.name == name)
@@ -452,6 +475,23 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "symbolId") => {
             "`symbolId` must be a syntax ID: sid:v1: followed by 32 lowercase hex digits"
+        }
+        ("trellis_metrics", "role") => "`role` must be \"all\", \"production\" or \"test\"",
+        ("trellis_metrics", "metric") => {
+            "`metric` must be \"cognitive\", \"cyclomatic\", \"loc\" or \"parameters\""
+        }
+        ("trellis_metrics", "scope") => {
+            "`scope` must be \"revision\" or \"directory\"; directory takes `sourceSetId` and `path`, not `app`"
+        }
+        ("trellis_metrics", "sourceSetId") => {
+            "`sourceSetId` must be a source-set ID, only with directory `scope` and `path`"
+        }
+        ("trellis_metrics", "path") => {
+            "`path` must be a checkout-relative directory (empty for its root), only with directory `scope` and `sourceSetId`"
+        }
+        ("trellis_metrics", "min") => "`min` must be a safe unsigned integer",
+        ("trellis_metrics", "app") => {
+            "`app` must be an app name or manifest path of 1 to 4096 bytes, only with revision `scope`"
         }
         (_, "role") => "`role` must be \"any\", \"production\" or \"test\"",
         ("trellis_call_graph", "semanticProducerId") => {
@@ -618,6 +658,45 @@ fn describe_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     limit(request).map_err(|code| r.coded("coverageDocuments", code))?;
     offset(request).map_err(|code| r.coded("coverageDocuments", code))
+}
+
+fn metrics_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if !matches!(
+        string(o.get("metric")),
+        Some("cognitive" | "cyclomatic" | "loc" | "parameters")
+    ) {
+        return Err(r.bad("metric"));
+    }
+    if o.get("scope")
+        .is_some_and(|value| !matches!(value.as_str(), Some("revision" | "directory")))
+    {
+        return Err(r.bad("scope"));
+    }
+    if o.get("role")
+        .is_some_and(|value| !matches!(value.as_str(), Some("all" | "production" | "test")))
+    {
+        return Err(r.bad("role"));
+    }
+    for field in ["sourceSetId", "path"] {
+        if o.get(field).is_some_and(|value| !value.is_string()) {
+            return Err(r.bad(field));
+        }
+    }
+    if o.get("min")
+        .is_some_and(|value| wire::uint(value).is_none())
+    {
+        return Err(r.bad("min"));
+    }
+    page(o, r)?;
+    super::metrics::options(o).map(|_| ()).map_err(|error| {
+        let field = match error.to_string().as_str() {
+            "invalid metrics path" | "path" => "path",
+            "source set ID" => "sourceSetId",
+            "invalid app" => "app",
+            _ => "scope",
+        };
+        r.bad(field)
+    })
 }
 /// `trellis_references` and `trellis_rules_check`: each accepts a subset of these fields.
 fn reference_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
