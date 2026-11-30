@@ -10,8 +10,9 @@ const GIB: u64 = 1024 * MIB;
 pub const IO_BUFFER_BYTES: u64 = MIB;
 /// Number of such buffers that count against `cache_bytes`.
 pub const IO_BUFFERS: u64 = 4;
-/// `PRAGMA cache_size` of the stage connection, in KiB.
-pub const STAGE_CACHE_KIB: u64 = 8 * 1024;
+/// `PRAGMA cache_size` of the stage connection, in KiB. 16 MiB (was 8 MiB, #1415) uses most of the
+/// cache budget's headroom: an admission's random-key claim inserts are what the stage cache holds.
+pub const STAGE_CACHE_KIB: u64 = 16 * 1024;
 /// `PRAGMA stage.cache_size` of the schema the publishing writer attaches, in KiB.
 pub const STAGE_ATTACH_CACHE_KIB: u64 = 2 * 1024;
 /// `PRAGMA cache_size` of the native reader used by batch staging, in KiB.
