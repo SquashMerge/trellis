@@ -11081,7 +11081,18 @@ fn decode_read_a<D: Decode<FetchedDocument>>(
                     stopped.load(std::sync::atomic::Ordering::Acquire)
                 }
             };
-            decode(Some(&poll))
+            // Read A's rows are the snapshot's and then the owner's kept documents (#1406).
+            decode(Some(&poll)).map(|mut fetched: FetchedDocument| {
+                fetched
+                    .declarations
+                    .iter_mut()
+                    .for_each(crate::native_records::Declaration::shrink_to_fit);
+                fetched
+                    .calls
+                    .iter_mut()
+                    .for_each(crate::native_records::Call::shrink_to_fit);
+                fetched
+            })
         },
     );
     if let Some(error) = progress_failure.lock().unwrap().take() {

@@ -1121,3 +1121,34 @@ fn kept_rust_catalog_equals_a_fresh_one() {
     // macro-rules name, a parser error) and build in full.
     assert_eq!(reused.len(), 2, "{reused:?}");
 }
+
+/// #1406: a core's resolved sites, sampled by edge or unresolved, leave no list slot unused.
+#[test]
+fn resolved_sites_hold_no_spare_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let before = parallel_tests::snapshot_in(root.path(), KEPT_FILES);
+    let (base, _) = kept_full(&before);
+    let (sites, spare) = base.site_capacity_for_tests();
+    assert!(sites > 0);
+    assert_eq!(spare, 0, "{sites} sites");
+}
+
+/// #1406: the kept Rust catalog half leaves no list slot unused, built in full or spliced.
+#[test]
+fn kept_rust_catalog_holds_no_spare_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let before = parallel_tests::snapshot_in(root.path(), KEPT_FILES);
+    let (_, kept_syntax) = kept_full(&before);
+    assert_eq!(kept_syntax.spare_capacity_for_tests(), 0);
+    let path = "src/a.rs";
+    let after = parallel_tests::snapshot_in(
+        root.path(),
+        &[(
+            path,
+            "pub fn f() { let x = 7; { let _ = x + 2; } }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { f(); }\n}\n",
+        )],
+    );
+    let dirty = BTreeSet::from([after.documents[document(&after, path)].key.clone()]);
+    let spliced = kept_prepare(&after, &kept_syntax, &dirty);
+    assert_eq!(spliced.kept.as_ref().unwrap().spare_capacity_for_tests(), 0);
+}

@@ -207,6 +207,29 @@ pub struct Call {
     pub region_ids: Vec<String>,
     pub provenance_id: String,
 }
+impl Declaration {
+    /// Gives each of the row's lists its length as capacity (#1406). A decoded list grows
+    /// from four slots, and most hold one or two.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.ancestors.shrink_to_fit();
+        for key in self.ancestors.iter_mut().chain([&mut self.key]) {
+            if let Some(signature) = &mut key.signature {
+                signature.parameter_types.shrink_to_fit();
+            }
+        }
+        let header = &mut self.header;
+        header.modifiers.shrink_to_fit();
+        header.type_parameters.shrink_to_fit();
+        header.parameters.shrink_to_fit();
+        header.bases.shrink_to_fit();
+    }
+}
+impl Call {
+    /// Gives the row's region list its length as capacity (#1406).
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.region_ids.shrink_to_fit();
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControlRegion {

@@ -1987,6 +1987,76 @@ fn assert_same_read_a(kept: &ArchitectureInput, full: &ArchitectureInput) {
     }
 }
 
+/// A checkout with a Rust document whose rows have ancestors, parameters, signatures and
+/// calls inside a control region, and more than four metrics rows.
+fn shaped_checkout() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+    let (state, root, store) = checkout();
+    write(
+        root.path(),
+        "crates/alpha/src/shapes.rs",
+        &format!(
+            "pub struct S;\nimpl S {{\n    pub fn m(&self, a: u32, b: u32) -> u32 {{\n        if a > b {{ helper(a) }} else {{ helper(b) }}\n    }}\n}}\npub fn helper(x: u32) -> u32 {{ x }}\n{}",
+            (0..9)
+                .map(|n| format!("pub fn f{n}() {{ helper({n}); }}\n"))
+                .collect::<String>()
+        ),
+    );
+    publish(&store, root.path());
+    (state, root, store)
+}
+
+/// #1406: Read A's rows, which the snapshot and then the owner's kept documents hold, leave
+/// no list slot unused.
+#[test]
+fn architecture_read_a_rows_hold_no_spare_capacity() {
+    let (_state, _root, store) = shaped_checkout();
+    let input = native_input(&store);
+    let (mut lists, mut spare) = (0, 0);
+    let mut list = |len: usize, capacity: usize| {
+        lists += usize::from(len > 0);
+        spare += capacity - len;
+    };
+    for (doc, regions) in input.snapshot.documents.iter().zip(&input.regions) {
+        list(doc.declarations.len(), doc.declarations.capacity());
+        list(doc.calls.len(), doc.calls.capacity());
+        list(regions.len(), regions.capacity());
+        for declaration in &doc.declarations {
+            list(
+                declaration.ancestors.len(),
+                declaration.ancestors.capacity(),
+            );
+            for key in declaration.ancestors.iter().chain([&declaration.key]) {
+                if let Some(signature) = &key.signature {
+                    let types = &signature.parameter_types;
+                    list(types.len(), types.capacity());
+                }
+            }
+            let header = &declaration.header;
+            for strings in [&header.modifiers, &header.type_parameters, &header.bases] {
+                list(strings.len(), strings.capacity());
+            }
+            list(header.parameters.len(), header.parameters.capacity());
+        }
+        for call in &doc.calls {
+            list(call.region_ids.len(), call.region_ids.capacity());
+        }
+    }
+    assert!(lists > 20, "{lists} lists");
+    assert_eq!(spare, 0, "unused slots in {lists} lists");
+}
+
+/// #1406: a core's metrics rows leave no slot unused.
+#[test]
+fn architecture_metrics_rows_hold_no_spare_capacity() {
+    let (_state, _root, store) = shaped_checkout();
+    let core = core(&store);
+    let metrics = core.metrics().unwrap();
+    assert!(metrics.values().any(|document| document.rows.len() > 4));
+    for (key, document) in metrics {
+        assert_eq!(document.rows.capacity(), document.rows.len(), "{key:?}");
+    }
+}
+
 #[test]
 fn architecture_kept_read_a_equals_a_full_read_a_at_a_new_revision() {
     let (_state, root, store) = incremental_checkout();
