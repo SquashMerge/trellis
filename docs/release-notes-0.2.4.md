@@ -435,8 +435,9 @@ Some figures rose:
   `1.99.1 (58cf8f9c 2026-10-13)`, with new executable hashes for all three targets. A host
   with only a 1.98.1 rust-analyzer gets `no rust-analyzer for host`. Like any producer
   upgrade, the re-pin makes existing rust-analyzer evidence stale once, and it is
-  re-imported. The five rust-analyzer SCIP test fixtures were re-captured with 1.99.1 and
-  are byte-identical, and the rules ratchet's figures are the same with either version
+  re-imported. The five existing SCIP fixtures were left unchanged; a 1.99.1 capture
+  produced byte-identical document units for each fixture workspace. The rules ratchet's
+  figures are the same with either version
   ([#1400](https://github.com/SquashMerge/trellis/pull/1400)).
 - **Automatic re-runs default to `minIntervalSecs = 120`,** down from 600, by owner ruling
   on [#1421](https://github.com/SquashMerge/trellis/issues/1421). One edit during a run
