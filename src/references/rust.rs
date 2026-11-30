@@ -362,7 +362,75 @@ fn crate_root(
     Some(path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned())
 }
 
+impl Scope {
+    /// Gives the scope's lists their lengths as capacity (#1406).
+    fn shrink_to_fit(&mut self) {
+        self.directory.shrink_to_fit();
+        for bindings in self.explicit.values_mut() {
+            bindings.shrink_to_fit();
+            for binding in bindings {
+                if let Some(path) = &mut binding.restricted {
+                    path.shrink_to_fit();
+                }
+            }
+        }
+        let imports = &mut self.imports;
+        imports.all.shrink_to_fit();
+        for import in &mut imports.all {
+            import.path.shrink_to_fit();
+        }
+        imports.named.values_mut().for_each(Vec::shrink_to_fit);
+        imports.stars.shrink_to_fit();
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    fn spare_capacity(&self) -> usize {
+        let bindings = self.explicit.values().map(|bindings| {
+            bindings.capacity() - bindings.len()
+                + bindings
+                    .iter()
+                    .filter_map(|binding| binding.restricted.as_ref())
+                    .map(|path| path.capacity() - path.len())
+                    .sum::<usize>()
+        });
+        let imports = &self.imports;
+        bindings.sum::<usize>() + imports.all.capacity() - imports.all.len()
+            + imports
+                .all
+                .iter()
+                .map(|import| import.path.capacity() - import.path.len())
+                .sum::<usize>()
+            + imports
+                .named
+                .values()
+                .map(|indexes| indexes.capacity() - indexes.len())
+                .sum::<usize>()
+            + imports.stars.capacity()
+            - imports.stars.len()
+    }
+}
+
 impl Catalog {
+    /// Gives the catalog's scope lists their lengths as capacity, once a build keeps it
+    /// (#1406).
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.scopes.shrink_to_fit();
+        self.scopes.iter_mut().for_each(Scope::shrink_to_fit);
+        self.proofs.shrink_to_fit();
+        self.statement_macros.shrink_to_fit();
+    }
+
+    /// Unused slots in the catalog's scope lists.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn spare_capacity(&self) -> usize {
+        self.scopes.capacity() - self.scopes.len()
+            + self.scopes.iter().map(Scope::spare_capacity).sum::<usize>()
+            + self.proofs.capacity()
+            - self.proofs.len()
+            + self.statement_macros.capacity()
+            - self.statement_macros.len()
+    }
+
     fn empty() -> Self {
         Self {
             scopes: Vec::new(),

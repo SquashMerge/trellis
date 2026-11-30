@@ -121,9 +121,12 @@ impl Computed {
         self.gap.as_ref()
     }
     /// Accept this document: record its new scores in `memo`, return its rows.
+    /// The rows, with their length as capacity (#1406): a core keeps them.
     pub(crate) fn commit(self, memo: &mut MetricsMemo) -> Result<Vec<DeclarationMetrics>> {
         memo.commit(self.uncached)?;
-        Ok(self.rows)
+        let mut rows = self.rows;
+        rows.shrink_to_fit();
+        Ok(rows)
     }
 }
 
