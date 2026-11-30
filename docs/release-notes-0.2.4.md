@@ -402,6 +402,13 @@ Some figures rose:
   601 MB for 0.2.1 in the same runs. The 0.2.2 re-measure had put 0.2.2 at 331 and
   869 MB ([#1397](https://github.com/SquashMerge/trellis/issues/1397)). 0.2.4's exact list capacities trim this by default, and the
   [opt-in memory modes](#opt-in-memory-modes) bring the large cohort down to 879 MB.
+- **Peak of an edit-forced full rebuild on the large cohort:** about 9.2 GiB (#1427),
+  over the 8 GiB figure. The owner accepted this on 2026-11-30, from the #1406
+  investigation, and funded the fixes for 0.3:
+  [#1431](https://github.com/SquashMerge/trellis/issues/1431) (shared per-row identity per
+  document, about −1 GiB at the peak) and
+  [#1432](https://github.com/SquashMerge/trellis/issues/1432) (smaller parse lanes, up to
+  −2 GiB). Today's mitigations are the [opt-in memory modes](#opt-in-memory-modes).
 - **The #1315 stack's kept state:** against `main` 5d2abf4e, footprint after the edit
   series rose by 110 MiB (semantic) and 219 MiB (native). The edit-series footprint peak
   rose by 374 and 174 MiB, and idle after start-up or restart by 7–36 MiB. #1339 and #1345,
@@ -884,9 +891,15 @@ unchanged from [0.2.2](release-notes-0.2.2.md#known-limitations), except:
   2 GiB limit may peak near 8 GiB. Past the limit the revision is refused, typed
   `bounded_work` ([#1321](https://github.com/SquashMerge/trellis/issues/1321)). On the
   large cohort, #1427 measured an RSS peak of 7.76 GiB through the build after first
-  index, and notes that an edit that rebuilds in full reaches about 9.2 GiB. The budget
-  for those builds is an open owner decision
-  ([#1406](https://github.com/SquashMerge/trellis/issues/1406)).
+  index, and notes that an edit that forces a full rebuild reaches about 9.2 GiB, over the
+  8 GiB figure. By owner ruling on 2026-11-30, from the
+  [#1406](https://github.com/SquashMerge/trellis/issues/1406) investigation, that
+  overshoot is accepted for now. The fixes are planned for 0.3:
+  [#1431](https://github.com/SquashMerge/trellis/issues/1431) shares per-row identity per
+  document, about −1 GiB at the peak, and
+  [#1432](https://github.com/SquashMerge/trellis/issues/1432) makes the parse lanes
+  smaller, up to −2 GiB. Until then, the [opt-in memory modes](#opt-in-memory-modes) are
+  today's mitigations.
 - **Idle memory on large checkouts is high by default.** The kept Architecture state is
   live memory: on the large synthetic cohort the idle footprint after first index is about
   4.4 GB with default settings. The [opt-in memory modes](#opt-in-memory-modes) lower it
