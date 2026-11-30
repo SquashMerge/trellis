@@ -5,7 +5,10 @@ Each test runs the real script with fake `git` and `gh` first on PATH in a
 temporary directory: nothing reaches the network and nothing is pushed. The
 fake gh answers each call with the next scripted response (the last one
 repeats) and applies the script's own --jq filter with the real jq. The first
-gh call is the script's look at the commit's runs before it pushes."""
+gh call is the script's look at the commit's runs before it pushes. With
+FAKE_LOCAL_COMMIT set, GitHub does not know the commit until it is pushed: gh
+answers those calls with 422 "No commit found for SHA" and they use up no
+scripted response."""
 import json
 import os
 import re
@@ -70,10 +73,31 @@ exec {date} "$@"
 FAKE_GH = r"""#!{python}
 import json, os, subprocess, sys
 d = os.environ["FAKE_DIR"]
+
+
+def http_error(status, message):
+    # What real gh does: the error body on stdout, "gh: <message> (HTTP <status>)"
+    # on stderr, exit 1. The --jq filter is not applied to an error body.
+    sys.stdout.write(json.dumps({{"message": message, "status": str(status)}}))
+    sys.stderr.write("gh: " + message + " (HTTP " + str(status) + ")\n")
+    sys.exit(1)
+
+
 with open(os.path.join(d, "gh-calls"), "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
+git_calls = os.path.join(d, "git-calls")
+pushed = os.path.exists(git_calls) and any(
+    line.startswith("push --porcelain") for line in open(git_calls))
+if os.environ.get("FAKE_LOCAL_COMMIT") and not pushed:
+    with open(os.path.join(d, "gh-unknown"), "a") as f:
+        f.write("x\n")
+    http_error(422, "No commit found for SHA: " + os.environ["FAKE_SHA"])
 with open(os.path.join(d, "gh-calls")) as f:
     n = sum(1 for _ in f)
+unknown = os.path.join(d, "gh-unknown")
+if os.path.exists(unknown):
+    with open(unknown) as f:
+        n -= sum(1 for _ in f)
 with open(os.path.join(d, "gh-responses.json")) as f:
     responses = json.load(f)
 r = responses[min(n, len(responses)) - 1]
@@ -83,6 +107,8 @@ host = args[args.index("--hostname") + 1] if "--hostname" in args else os.enviro
 if host != "github.com":
     sys.stderr.write("could not resolve host " + host + "\n")
     sys.exit(1)
+if isinstance(r, dict) and "http" in r:  # an HTTP error answer
+    http_error(r["http"], r["message"])
 if isinstance(r, dict):  # raw output, as if the filter's output were cut or mangled
     sys.stdout.write(r["raw"])
     sys.exit(0)
@@ -244,6 +270,53 @@ class CiVerify(unittest.TestCase):
     def test_single_api_errors_are_retried(self):
         code, err = self.run_script(["down", [], "down", "down", six()], CI_VERIFY_OUTAGE_S="30")
         self.assertEqual(code, 0, err)
+
+    def test_a_commit_github_does_not_know_yet_has_no_earlier_runs(self):
+        # The baseline look gets 422 "No commit found": verify pushes at once
+        # (no retry, no outage) and judges the checks this push starts.
+        for runs, expected in ((six(), 0), (six("failure"), 1)):
+            with self.subTest(conclusion=runs[0]["conclusion"]):
+                for f in ("git-calls", "gh-calls", "gh-unknown"):
+                    (self.dir / f).unlink(missing_ok=True)
+                code, err = self.run_script([[], runs], FAKE_LOCAL_COMMIT="1")
+                self.assertEqual(code, expected, err)
+                self.assertNotIn("GitHub API call failed", err)
+                self.assertEqual(self.pushes(), [f"push --porcelain origin {SHA}:{REF}",
+                                                 f"push origin --delete {REF}"])
+                # One 422 before the push, then a poll with nothing yet, then the runs.
+                self.assertEqual(len(self.calls("gh")), 3)
+
+    def test_other_baseline_errors_still_count_toward_the_outage(self):
+        no_commit = f"No commit found for SHA: {SHA}"
+        cases = {
+            "another 422": {"http": 422, "message": "Validation Failed"},
+            "a 502": {"http": 502, "message": "Bad Gateway"},
+            "no commit found, but a 500": {"http": 500, "message": no_commit},
+            "a connection error": "down",
+        }
+        for label, answer in cases.items():
+            with self.subTest(label):
+                # A single one is retried like any API error...
+                for f in ("git-calls", "gh-calls"):
+                    (self.dir / f).unlink(missing_ok=True)
+                code, err = self.run_script([answer, [], six()], CI_VERIFY_OUTAGE_S="30")
+                self.assertEqual(code, 0, err)
+                self.assertIn("GitHub API call failed", err)
+                self.assertNotIn("does not know", err)
+                # ...and a sustained one closes the outage window before any push.
+                for f in ("git-calls", "gh-calls"):
+                    (self.dir / f).unlink(missing_ok=True)
+                code, err = self.run_script([answer])
+                self.assertEqual(code, 75, err)
+                self.assertIn("GitHub unreachable for 1 s", err)
+                self.assertEqual(self.pushes(), [])
+
+    def test_no_commit_found_after_the_push_is_an_error(self):
+        # Only the look before the push may read 422 "No commit found" as "no runs".
+        code, err = self.run_script([[], {"http": 422, "message": f"No commit found for SHA: {SHA}"}])
+        self.assertEqual(code, 75, err)
+        self.assertIn("GitHub unreachable for 1 s", err)
+        self.assertEqual(self.pushes()[-1], f"push origin --delete {REF}")
 
     def test_a_sustained_outage_is_unavailable(self):
         code, err = self.run_script([[], "down"])
