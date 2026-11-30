@@ -402,7 +402,9 @@ fn spawn_sites_are_closed_inventory() {
         (("src/daemon/registry.rs", "executable"), 1),
         (("src/git_status.rs", "&self.executable"), 1),
         (("src/main.rs", "&compiler"), 1),
-        (("src/main.rs", "std::env::current_exe()?"), 1),
+        // `start_daemon`, and the daemon's one re-exec into the opted-in allocator mode
+        // (owner ruling on #1397, 2026-11-29).
+        (("src/main.rs", "std::env::current_exe()?"), 2),
         (("src/producer/exec.rs", "&spec.argv[0]"), 1),
         // The pinned install command, run only by the explicit `producer install` (#880).
         (("src/producer/install.rs", "&program"), 1),
