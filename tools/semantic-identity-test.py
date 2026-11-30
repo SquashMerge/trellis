@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Check the re-import identity harness's pure parts, without a Trellis binary or daemon."""
+import importlib.util
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("semantic_identity", TOOLS / "semantic-identity.py")
+H = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(H)
+
+
+def field(number, payload):
+    return H._length_field(number, payload)
+
+
+def varint_field(number, value):
+    return H._encode_varint(number << 3) + H._encode_varint(value)
+
+
+class ProjectRoot(unittest.TestCase):
+    def index(self, root):
+        tool = field(1, b"rust-analyzer") + field(2, b"1.99.1")
+        metadata = varint_field(1, 0) + field(2, tool) + field(3, root.encode()) + varint_field(4, 1)
+        document = field(1, b"src/lib.rs") + field(4, b"python")
+        return field(1, metadata) + field(2, document) + field(2, document) + field(3, b"external")
+
+    def test_only_the_project_root_changes(self):
+        before = self.index("file:///runs/abc/worktree")
+        after = H.rewrite_project_root(before, "file:///work/space")
+        self.assertEqual(after, self.index("file:///work/space"))
+
+    def test_a_root_longer_than_127_bytes_reencodes_lengths(self):
+        root = "file:///" + "d/" * 100
+        after = H.rewrite_project_root(self.index("file:///x"), root)
+        self.assertEqual(after, self.index(root))
+
+    def test_missing_metadata_is_refused(self):
+        with self.assertRaises(ValueError):
+            H.rewrite_project_root(field(2, b"doc"), "file:///x")
+
+    def test_truncated_input_is_refused(self):
+        with self.assertRaises(ValueError):
+            H.rewrite_project_root(self.index("file:///x")[:-3], "file:///y")
+
+    def test_file_uri_percent_encodes(self):
+        self.assertEqual(H.file_uri("/a b/c"), "file:///a%20b/c")
+
+
+class Digests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def db(self, name, rows, metadata=(("2026-01-01", 7),)):
+        path = Path(self.temp.name) / name
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE facts(id, body, blob)")
+            conn.execute("CREATE TABLE index_metadata(indexed_at TEXT, last_opened_at INTEGER)")
+            conn.executemany("INSERT INTO facts VALUES(?,?,?)", rows)
+            conn.executemany("INSERT INTO index_metadata VALUES(?,?)", metadata)
+            conn.commit()
+        return path
+
+    def test_row_order_does_not_matter(self):
+        a = self.db("a.db", [(1, "x", b"\x00"), (2, "y", None)])
+        b = self.db("b.db", [(2, "y", None), (1, "x", b"\x00")])
+        self.assertEqual(H.compare(H.digest_db(a, []), H.digest_db(b, [])), [])
+
+    def test_a_changed_value_type_or_duplicate_is_a_difference(self):
+        a = H.digest_db(self.db("a.db", [(1, "x", None)]), [])
+        for name, rows in (("type.db", [(1, b"x", None)]), ("int.db", [("1", "x", None)]),
+                           ("dup.db", [(1, "x", None), (1, "x", None)]), ("value.db", [(1, "z", None)])):
+            self.assertEqual(H.compare(a, H.digest_db(self.db(name, rows), [])), ["facts"], name)
+
+    def test_volatile_columns_and_substituted_tokens_are_normalized(self):
+        a = self.db("a.db", [(1, "gen-aaaa in text", b"req-1")], metadata=(("t1", 1),))
+        b = self.db("b.db", [(1, "gen-bbbb in text", b"req-2")], metadata=(("t2", 2),))
+        first = H.digest_db(a, [("gen-aaaa", "<g>"), ("req-1", "<r>")])
+        second = H.digest_db(b, [("gen-bbbb", "<g>"), ("req-2", "<r>")])
+        self.assertEqual(H.compare(first, second), [])
+        self.assertEqual(H.compare(first, H.digest_db(b, [])), ["facts"])
+
+    def test_random_identities_become_markers(self):
+        path = Path(self.temp.name) / "tokens.db"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE index_metadata(index_generation TEXT)")
+            conn.execute("CREATE TABLE semantic_raw_batches(producer_id TEXT, descriptor_bytes BLOB)")
+            conn.execute("INSERT INTO index_metadata VALUES('g-1')")
+            conn.execute("INSERT INTO semantic_raw_batches VALUES('scip-typescript', ?)",
+                         (b'{"generation":{"generationId":"abc123"}}',))
+            conn.commit()
+        self.assertEqual(H.db_tokens(path), [("abc123", "<generation:scip-typescript>"),
+                                             ("g-1", "<index-generation>")])
+
+    def test_sample_names_the_rows_on_each_side(self):
+        a = self.db("a.db", [(1, "same", None), (2, "left", None)])
+        b = self.db("b.db", [(1, "same", None), (2, "right", None)])
+        sample = H.sample_difference(a, [], b, [], "facts")
+        self.assertEqual(sample["onlyFirst"], [[2, "left", None]])
+        self.assertEqual(sample["onlySecond"], [[2, "right", None]])
+
+
+if __name__ == "__main__":
+    unittest.main()

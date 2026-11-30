@@ -68,3 +68,26 @@ b315f4b2d2ba43299b7c2b06a045a22e382a29b9a2eddef6694066519dff8598  heavy_run.py
 changes. Only its usage message still says `scripts/heavy_run.sh`.
 
 `verify-heavy-lease-test.py` (in the `checks` lane) covers how verify uses them.
+
+## Re-import identity harness
+
+`semantic-identity.py` checks that a change to the semantic import publishes the same evidence
+(#1415). Each binary under test gets its own private HOME and daemon, indexes the same workspace,
+and imports the same saved SCIP artifacts with `trellis producer pickup`. The harness then compares
+every table of the two `index.db` files, row for row, after normalizing the random IDs and
+wall-clock times that differ between any two imports.
+
+```
+python3 tools/semantic-identity.py --workspace <checkout> \
+  --artifact rust-analyzer=<saved.scip> --artifact scip-typescript=<saved.scip> \
+  --binary base=<trellis from main> --binary head=<trellis from the change> --scratch <new dir>
+```
+
+- An artifact saved from a `producer run` names the run's private worktree as its project root, so
+  the harness imports a copy that names the workspace instead. Nothing else in it changes.
+- Give the same binary twice first. That comparison must report `identical`, which shows that the
+  normalization is complete for that workspace and those artifacts.
+- The exit status is 0 when identical and 1 when different. The report (`<dir>/report.json`) lists
+  each differing table with sample rows from each side.
+- It runs real imports, so run it through the heavy-run lease at the medium tier.
+
