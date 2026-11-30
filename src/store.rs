@@ -1866,6 +1866,7 @@ impl EvidenceResponse {
                         std::mem::take(&mut snapshot.documents),
                         regions,
                         tables,
+                        kept.packed,
                     )
                 {
                     *kept = back;
@@ -2167,6 +2168,7 @@ impl EvidenceResponse {
                     bytes,
                     stored_bytes: stored,
                     read: false,
+                    packed: None,
                 });
                 pending.push((key, None));
                 progress(pending.len(), total);
@@ -2199,6 +2201,7 @@ impl EvidenceResponse {
                 bytes,
                 stored_bytes: stored,
                 read: true,
+                packed: None,
             });
             pending.push((key, Some(std::sync::Mutex::new(Some(fetched)))));
             progress(pending.len(), total);
@@ -2471,30 +2474,58 @@ impl EvidenceResponse {
         let mut kept_documents = kept
             .map(|kept| std::mem::take(&mut kept.documents))
             .unwrap_or_default();
+        // Kept documents are restored first, on workers: a packed one (#1430) is decoded.
+        let restoring: Vec<_> = pending
+            .iter()
+            .zip(&tables)
+            .filter(|((_, decode), _)| decode.is_none())
+            .filter_map(|((key, _), table)| {
+                let document = kept_documents.remove(key)?;
+                let proof = native_proof_id(&table.identity.producer_id, key, &native_revision);
+                Some(Mutex::new(Some((document, proof))))
+            })
+            .collect();
+        let restored = crate::parallel::map_ordered(
+            &restoring,
+            crate::parallel::default_workers(),
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, job| {
+                let (document, proof) = job
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("each kept document is restored once");
+                document.restore(&native_revision, &proof)
+            },
+        );
+        let mut restored = restored.into_iter();
         let mut fetched_documents = fetched_documents.into_iter();
-        for ((key, decode), table) in pending.into_iter().zip(&tables) {
-            let Some(document) = decode
-                .is_none()
-                .then(|| kept_documents.remove(&key))
-                .flatten()
-            else {
-                let fetched = fetched_documents
+        for ((key, decode), table) in pending.into_iter().zip(&mut tables) {
+            if decode.is_none() {
+                let (input, kept_regions, packed) = restored
                     .next()
-                    .expect("one decoded document per read row");
-                regions.push(fetched.regions);
-                documents.push(crate::architecture_inputs::DocumentInput {
-                    key,
-                    file: fetched.file,
-                    declarations: fetched.declarations,
-                    calls: fetched.calls,
-                    semantic: Default::default(),
-                });
+                    .flatten()
+                    .context("store_unavailable: architecture decode inventory")??;
+                ensure!(
+                    input.key == key,
+                    "store_unavailable: architecture decode inventory"
+                );
+                table.packed = packed;
+                regions.push(kept_regions);
+                documents.push(input);
                 continue;
-            };
-            let proof = native_proof_id(&table.identity.producer_id, &key, &native_revision);
-            let (input, kept_regions) = document.restore(&native_revision, &proof);
-            regions.push(kept_regions);
-            documents.push(input);
+            }
+            let fetched = fetched_documents
+                .next()
+                .expect("one decoded document per read row");
+            regions.push(fetched.regions);
+            documents.push(crate::architecture_inputs::DocumentInput {
+                key,
+                file: fetched.file,
+                declarations: fetched.declarations,
+                calls: fetched.calls,
+                semantic: Default::default(),
+            });
         }
         Ok(NativeRead {
             snapshot: crate::architecture_inputs::Snapshot {

@@ -1743,6 +1743,16 @@ impl DaemonState {
         }
     }
 
+    /// Keep the owner's Read A documents packed between builds (#1430).
+    pub fn compress_kept_architecture_documents(&self) {
+        self.architecture
+            .0
+            .kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packed = true;
+    }
+
     #[cfg(feature = "test-support")]
     pub fn set_architecture_on_demand_for_tests(&self) {
         self.architecture.0.on_demand.store(true, Ordering::Release);

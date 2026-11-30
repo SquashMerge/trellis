@@ -419,6 +419,8 @@ pub(crate) struct Kept {
     pub(crate) syntax: Option<Arc<crate::references::KeptSyntax>>,
     /// The interface extractors' parts of the last build that extracted interfaces.
     pub(crate) interfaces: Option<Arc<crate::interfaces::KeptInterfaces>>,
+    /// Keep the native documents packed (#1430, `[daemon] compress_kept_documents`).
+    pub(crate) packed: bool,
 }
 
 impl Drop for ArchitectureInput {
@@ -426,11 +428,13 @@ impl Drop for ArchitectureInput {
         let Some(slot) = self.kept.take() else {
             return;
         };
+        let packed = slot.lock().unwrap_or_else(|e| e.into_inner()).packed;
         let kept = crate::store::KeptNative::of(
             self.snapshot.pin.index_generation,
             std::mem::take(&mut self.snapshot.documents),
             std::mem::take(&mut self.regions),
             std::mem::take(&mut self.tables),
+            packed,
         );
         slot.lock().unwrap_or_else(|e| e.into_inner()).native = kept;
     }

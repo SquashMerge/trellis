@@ -1048,6 +1048,8 @@ async fn run_daemon() -> Result<()> {
         checkouts.architecture_on_demand_for_tests();
     }
     checkouts.set_search_fill(search_fill);
+    checkouts
+        .set_compress_kept_documents(trellis::search_config::compress_kept_documents_requested());
     checkouts.set_search_service(search.clone());
     let registry = Arc::new(tokio::sync::Mutex::new(checkouts));
     // A private fixture socket moves the existing virtual lifecycle clock;
