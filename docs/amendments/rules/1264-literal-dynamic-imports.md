@@ -3,7 +3,7 @@
 - **Issue:** [#1264](https://github.com/SquashMerge/trellis/issues/1264)
 - **Owner ruling:** `import("literal")` always resolves; `require("literal")` resolves only when `require` isn't declared or imported in the file; a no-substitution template literal counts as literal; anything non-literal stays `dynamic_import_unsupported`; the same resolver as static imports (owner ruling 2026-11-20 on SquashMerge/combine's rules request, item 8, filed as [#1264](https://github.com/SquashMerge/trellis/issues/1264))
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-20 ruling item 8, as amended by the owner on 2026-12-01 to need no native revision bump (resolution is computed at read time).
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means)
 
 A JavaScript or TypeScript `import(...)` or `require(...)` call whose one argument is a
