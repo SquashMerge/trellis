@@ -6,8 +6,9 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 rulings on #1373.
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [Amendment (#769)](../../mcp-readonly-pilot-contract.md#amendment-769-rules-tools-point-to-the-next-call)
 
-`toolVersion` is **38** (previously 37, #1293). The thirteen earlier tools, their schemas and
-their answers are unchanged.
+`toolVersion` is **38** (previously 37, #1293). Except as
+[Hints name the checkout](#hints-name-the-checkout) describes for `trellis_rules_check`'s
+`nextCall`, the thirteen earlier tools, their schemas and their answers are unchanged.
 
 - **One new tool.** `trellis_rules_diff` is entry 14 of the catalog, after
   `trellis_endpoints`. It is read-only (`readOnlyHint` and `idempotentHint` true), like
