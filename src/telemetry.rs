@@ -30,7 +30,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// How long shutdown waits for the last export before the process goes on without it.
+/// How long shutdown waits for the last export before the process goes on without it. The
+/// silent-collector test (`tests/daemon/telemetry.rs`) holds an export for an hour and checks
+/// the process still exits before the hang backstop, so this, not the export timeout, bounds
+/// the flush.
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 /// The OTLP default export timeout, in milliseconds, when the environment sets none.
 const DEFAULT_EXPORT_TIMEOUT_MS: u64 = 10_000;
