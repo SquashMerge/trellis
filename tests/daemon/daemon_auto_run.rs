@@ -997,11 +997,85 @@ async fn an_explicit_workspace_stream_writes_and_attaches_nothing() {
         id
     );
     assert_untouched(&auto, &other);
+    let key = WorkspaceIdentity::discover_unattached(Some(&other), &other)
+        .unwrap()
+        .root_key;
+    let hubs = || auto.registry.try_lock().unwrap().event_hubs_for_tests();
+    assert!(hubs().contains(&key), "the open stream holds its hub");
     let requests = auto.accepted_requests();
     mcp.cancel(id);
     mcp.quiet();
     assert_untouched(&auto, &other);
     assert_eq!(auto.accepted_requests(), requests);
+    // Its last subscription gone and no runtime holding it, the hub is not kept.
+    assert!(!hubs().contains(&key), "a hub outlived its interest");
+    assert!(
+        hubs().contains(&auto.key),
+        "the active checkout's runtime keeps its hub"
+    );
+}
+
+/// #1456: a stream cancelled while its registration is between resolving and subscribing
+/// never subscribes and never asks the checkout's owner for a reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_cancelled_before_its_interest_is_inserted_never_subscribes() {
+    if !in_own_process("a_stream_cancelled_before_its_interest_is_inserted_never_subscribes") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let gate = Arc::new((
+        std::sync::Mutex::new((0usize, false, 0usize)),
+        std::sync::Condvar::new(),
+    ));
+    let (entered, reported) = (gate.clone(), gate.clone());
+    let hooks = trellis::mcp::TransportHooksForTests {
+        // The registration has resolved and found the hub; it waits here, just before the
+        // point where interest would be inserted.
+        subscription_registering: Some(Arc::new(move || {
+            let (state, changed) = &*entered;
+            let mut state = state.lock().unwrap();
+            state.0 += 1;
+            changed.notify_all();
+            while !state.1 {
+                state = changed.wait(state).unwrap();
+            }
+        })),
+        subscription_reported: Some(Arc::new(move || {
+            let (state, changed) = &*reported;
+            state.lock().unwrap().2 += 1;
+            changed.notify_all();
+        })),
+        ..Default::default()
+    };
+    let wait = |what: &str, done: &dyn Fn(&(usize, bool, usize)) -> bool| {
+        let (state, changed) = &*gate;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, trellis::testing::HANG_BACKSTOP, |state| !done(state))
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "{what} never happened");
+    };
+    let mut mcp = Mcp::start_hooked(&auto, hooks);
+    let id = mcp.request("events/stream", json!({"name":"evidence.fresh"}), true);
+    wait("the registration resolved", &|state| state.0 == 1);
+    // The cancel is settled: a later call's answer proves the session handled it.
+    mcp.cancel(id);
+    mcp.quiet();
+    {
+        let (state, changed) = &*gate;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+    wait("the worker reported", &|state| state.2 == 1);
+    // Its report is taken in before this call is decided.
+    mcp.quiet();
+    assert_eq!(auto.hub().subscribers_for_tests(), 0);
+    assert_eq!(
+        auto.runtime.event_readings_for_tests(),
+        0,
+        "the owner was asked for a reading"
+    );
 }
 
 /// #1456: cancelled registrations keep their slots until their workers exit, so eight held
@@ -1066,10 +1140,21 @@ async fn cancelled_registrations_hold_their_slots_until_their_workers_exit() {
         changed.notify_all();
     }
     wait("eight workers reported", &|state| state.2 == 8);
-    // Nothing late: no stream, no interest, no marker, no attachment.
+    // Their reports are taken in before this call is decided.
+    mcp.quiet();
+    // Nothing late: no stream, no interest, no hub, no marker, no attachment.
     let key = WorkspaceIdentity::discover_unattached(Some(&other), &other)
         .unwrap()
         .root_key;
+    assert!(
+        !auto
+            .registry
+            .try_lock()
+            .unwrap()
+            .event_hubs_for_tests()
+            .contains(&key),
+        "cancelled registrations left a hub"
+    );
     let hub = auto.registry.try_lock().unwrap().event_hub(&key);
     assert_eq!(hub.subscribers_for_tests(), 0);
     assert_untouched(&auto, &other);

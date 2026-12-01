@@ -78,7 +78,8 @@ pub struct TransportHooksForTests {
     /// This connection's phase barrier and `git`, on the coordinator and every
     /// thread it starts, in place of process environment (#869).
     pub scope: crate::testing::FixtureScope,
-    /// On an `events/stream` registration worker, before it resolves its checkout (#1456).
+    /// On an `events/stream` registration worker, once it resolved its checkout and found the
+    /// hub, the last point before the coordinator may insert interest (#1456).
     pub subscription_registering: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// On that worker, once it has sent its report, just before it exits.
     pub subscription_reported: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -994,7 +995,7 @@ enum Input {
     /// A call's final selected-root check, run off the coordinator (#131).
     FinalChecked(u64, CheckedResult),
     /// An `events/stream` request's registration, made off the coordinator (#1456).
-    Subscribed(u64, Result<events::Subscription, wire::ProtocolError>),
+    Subscribed(u64, Result<ResolvedStream, wire::ProtocolError>),
     /// Some stream may have events to deliver. Sent at most once per delivery.
     Events,
 }
@@ -1015,7 +1016,6 @@ struct Stream {
 /// checkout's hub, nothing else. The worker reports on every exit, so the connection counts it
 /// against the stream limit until then; `cancel` (a cancelled request or the connection's end)
 /// stops it from registering.
-#[allow(clippy::too_many_arguments)]
 fn start_subscription(
     token: u64,
     id: &serde_json::Value,
@@ -1023,16 +1023,14 @@ fn start_subscription(
     workspace: &std::sync::Arc<OpenedWorkspace>,
     registry: &Registry,
     inbox: &std::sync::mpsc::Sender<Input>,
-    due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> bool {
-    let (id, request, workspace, registry, inbox, due, cancel) = (
+    let (id, request, workspace, registry, inbox, cancel) = (
         id.clone(),
         request.clone(),
         workspace.clone(),
         registry.clone(),
         inbox.clone(),
-        due.clone(),
         cancel.clone(),
     );
     let scope = crate::testing::inherit_scope();
@@ -1055,10 +1053,6 @@ fn start_subscription(
             };
             let cancelled = || refused(-32603, serde_json::json!({"code":"cancelled"}));
             report.result = Some((|| {
-                #[cfg(feature = "test-support")]
-                if let Some(hook) = &workspace.hooks.subscription_registering {
-                    hook();
-                }
                 let Some((shared, _)) = &registry else {
                     return Err(refused(
                         -32603,
@@ -1099,23 +1093,25 @@ fn start_subscription(
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(cancelled());
                 }
+                // The worker only finds the hub. Interest is inserted by the coordinator after
+                // the fence that settles any cancel, so a cancelled stream never subscribes
+                // and never asks the checkout's owner for a reading.
                 let hub = shared.blocking_lock().event_hub(&key);
-                if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(cancelled());
-                }
-                let waker_inbox = std::sync::Mutex::new(inbox);
-                let waker_due = due.clone();
-                let waker = std::sync::Arc::new(move || {
-                    // A burst of publications wakes the coordinator once.
-                    if !waker_due.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        let _ = waker_inbox.lock().unwrap().send(Input::Events);
-                    }
-                });
                 let root = root.to_str().expect("canonical root is UTF-8").to_owned();
-                Ok(hub.subscribe(request.kind, root, waker))
+                #[cfg(feature = "test-support")]
+                if let Some(hook) = &workspace.hooks.subscription_registering {
+                    hook();
+                }
+                Ok(ResolvedStream { hub, root })
             })());
         })
         .is_ok()
+}
+
+/// A resolved `events/stream` request: its checkout's hub and root, not yet subscribed.
+struct ResolvedStream {
+    hub: std::sync::Arc<events::EventHub>,
+    root: String,
 }
 
 /// A registration worker's report, sent when it is dropped: on its normal end and on an
@@ -1123,7 +1119,7 @@ fn start_subscription(
 struct Registration {
     token: u64,
     inbox: std::sync::mpsc::Sender<Input>,
-    result: Option<Result<events::Subscription, wire::ProtocolError>>,
+    result: Option<Result<ResolvedStream, wire::ProtocolError>>,
     #[cfg(feature = "test-support")]
     reported: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -2098,8 +2094,7 @@ struct Connection<W: std::io::Write> {
     streams: std::collections::HashMap<u64, Stream>,
     /// Streams whose registration is running, and registrations not yet taken in.
     subscribing: std::collections::HashMap<u64, OpeningStream>,
-    subscribed:
-        std::collections::VecDeque<(u64, Result<events::Subscription, wire::ProtocolError>)>,
+    subscribed: std::collections::VecDeque<(u64, Result<ResolvedStream, wire::ProtocolError>)>,
     /// Set by a subscription's waker; the delivery phase clears it.
     events_due: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2110,6 +2105,7 @@ struct OpeningStream {
     id: serde_json::Value,
     relay: Option<u64>,
     heartbeat: std::time::Duration,
+    kind: events::Kind,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -2831,7 +2827,6 @@ impl<W: std::io::Write> Connection<W> {
                         &self.workspace,
                         &self.registry,
                         &self.sender,
-                        &self.events_due,
                         &cancel,
                     ) {
                         self.subscribing.insert(
@@ -2840,6 +2835,7 @@ impl<W: std::io::Write> Connection<W> {
                                 id: admission.id.clone(),
                                 relay,
                                 heartbeat: std::time::Duration::from_millis(request.heartbeat_ms),
+                                kind: request.kind,
                                 cancel,
                             },
                         );
@@ -2916,7 +2912,18 @@ impl<W: std::io::Write> Connection<W> {
                 continue;
             }
             match subscribed {
-                Ok(subscription) => {
+                Ok(ResolvedStream { hub, root }) => {
+                    // After the fence: the stream is still wanted, so interest is inserted now.
+                    let inbox = std::sync::Mutex::new(self.sender.clone());
+                    let due = self.events_due.clone();
+                    let waker = std::sync::Arc::new(move || {
+                        // A burst of publications wakes the coordinator once.
+                        if !due.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let _ = inbox.lock().unwrap().send(Input::Events);
+                        }
+                    });
+                    let kind = pending.kind;
+                    let subscription = hub.subscribe(kind, root, waker);
                     let active = events::active(&pending.id, pending.heartbeat.as_millis() as u64);
                     wire::write_relayed_response(&mut self.writer, pending.relay, &active)?;
                     self.streams.insert(

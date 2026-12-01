@@ -210,10 +210,11 @@ pub struct CheckoutRegistry {
     test_architecture_on_demand: bool,
     /// `[daemon] compress_kept_documents` (#1430), for every checkout's Architecture owner.
     compress_kept_documents: bool,
-    /// Each checkout's MCP event state and subscriptions (#1456), by root key. A hub outlives
-    /// the checkout's runtimes, so a subscription registers interest whether or not the
-    /// checkout is active, and never activates it.
-    event_hubs: HashMap<String, Arc<crate::mcp::events::EventHub>>,
+    /// Each checkout's MCP event state and subscriptions (#1456), by root key. The registry
+    /// holds a hub only weakly: the checkout's active runtime and each live subscription keep
+    /// it, so a subscription registers interest whether or not the checkout is active, never
+    /// activates it, and leaves nothing behind once its interest and the runtime are gone.
+    event_hubs: HashMap<String, std::sync::Weak<crate::mcp::events::EventHub>>,
 }
 
 impl Default for CheckoutRegistry {
@@ -255,9 +256,26 @@ impl CheckoutRegistry {
         }
     }
 
-    /// The checkout's MCP event hub (#1456), created on first use. It opens nothing.
+    /// The checkout's MCP event hub (#1456), created on first use. It opens nothing. Entries
+    /// whose hub nobody holds any more are forgotten here.
     pub fn event_hub(&mut self, key: &str) -> Arc<crate::mcp::events::EventHub> {
-        self.event_hubs.entry(key.to_owned()).or_default().clone()
+        self.event_hubs.retain(|_, hub| hub.strong_count() > 0);
+        if let Some(hub) = self.event_hubs.get(key).and_then(std::sync::Weak::upgrade) {
+            return hub;
+        }
+        let hub = Arc::new(crate::mcp::events::EventHub::default());
+        self.event_hubs.insert(key.to_owned(), Arc::downgrade(&hub));
+        hub
+    }
+
+    /// The event hubs something still holds (#1456).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn event_hubs_for_tests(&mut self) -> Vec<String> {
+        self.event_hubs.retain(|_, hub| hub.strong_count() > 0);
+        let mut keys: Vec<String> = self.event_hubs.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     /// Keep each checkout's Architecture Read A documents packed (#1430).

@@ -1042,7 +1042,7 @@ const SETUP_RELAY_ID: u64 = 0;
 fn spawn_reply_reader(
     stream: &UnixStream,
     generation: u64,
-    replies: std::sync::mpsc::Sender<DaemonReply>,
+    replies: std::sync::mpsc::SyncSender<DaemonReply>,
     doorbell: std::sync::Arc<Doorbell>,
 ) -> io::Result<()> {
     use io::BufRead;
@@ -1198,6 +1198,12 @@ struct Due {
     relay: Option<u64>,
 }
 
+/// Undecided notifications one stream may hold; beyond it they are dropped (#1456).
+const STREAM_BACKLOG: usize = 16;
+/// Daemon frames the reply reader may hold for the relay loop; beyond it the reader waits,
+/// and the daemon's writes wait behind it (#1456).
+const REPLY_CHANNEL: usize = 64;
+
 /// Outcomes held for a fence. With this many due, the relay reads no more
 /// input until they are decided; any it cannot settle by its bound becomes
 /// outcome_unknown. Each is small, and this covers every frame a 64 KiB pipe
@@ -1233,6 +1239,8 @@ struct Relay<'a, W: std::io::Write> {
     stopping: bool,
     /// Connection generations a failed write gave up, not yet recovered (#1456).
     lost_generations: Vec<u64>,
+    /// Streams whose backlog overflowed and were told so (#1456).
+    overflowed: std::collections::HashSet<u64>,
     connect: Reconnect<'a>,
     attachments:
         std::collections::BTreeMap<std::path::PathBuf, crate::store::topology::WorkspaceIdentity>,
@@ -1579,8 +1587,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                     {
                         // A push notification: the stream stays open (#1456).
                         let value = request.value.clone();
-                        let due = self.due_for(&value, DueOutcome::Notification(line), None, None);
-                        self.due.push_back(due);
+                        self.notify(relay, &value, line);
                         continue;
                     }
                     let id_matches = reply
@@ -1690,6 +1697,43 @@ impl<W: std::io::Write> Relay<'_, W> {
         }
     }
 
+    /// Queue a stream's notification, within its backlog (#1456). While a slow client leaves
+    /// [`STREAM_BACKLOG`] of a stream's notifications undecided, later ones are dropped, and
+    /// the stream is told once, after its backlog, that events were dropped.
+    fn notify(&mut self, relay: u64, value: &serde_json::Value, line: Vec<u8>) {
+        let id = value.get("id").cloned().unwrap_or_default();
+        let pending = self
+            .due
+            .iter()
+            .filter(|due| matches!(due.outcome, DueOutcome::Notification(_)) && due.id == id)
+            .count();
+        if pending == 0 {
+            self.overflowed.remove(&relay);
+        }
+        if pending < STREAM_BACKLOG {
+            let due = self.due_for(value, DueOutcome::Notification(line), None, None);
+            self.due.push_back(due);
+        } else if self.overflowed.insert(relay) {
+            let error = crate::mcp::events::error(
+                &id,
+                "events_dropped",
+                serde_json::json!({"retryable":true}),
+            );
+            let line = serde_json::to_vec(&error).expect("notification");
+            let due = self.due_for(value, DueOutcome::Notification(line), None, None);
+            self.due.push_back(due);
+        }
+    }
+
+    /// Outcomes due, not counting stream notifications: those have their own bound, and never
+    /// stop a fence from reading a queued cancel.
+    fn outcomes_due(&self) -> usize {
+        self.due
+            .iter()
+            .filter(|due| !matches!(due.outcome, DueOutcome::Notification(_)))
+            .count()
+    }
+
     /// Recover every connection a failed write gave up since the last turn.
     fn recover(&mut self) {
         while let Some(generation) = self.lost_generations.pop() {
@@ -1747,7 +1791,7 @@ impl<W: std::io::Write> Relay<'_, W> {
             let settled = self.stdin.settled(written);
             let mut later = false;
             let mut exhausted = false;
-            while self.due.len() < self.max_due {
+            while self.outcomes_due() < self.max_due {
                 match self.next_frame() {
                     Some((frame, end, accepted)) if end > written => {
                         self.held = Some((frame, end, accepted));
@@ -1902,7 +1946,7 @@ pub fn relay_stdio(
 ) -> io::Result<()> {
     let doorbell = std::sync::Arc::new(Doorbell::default());
     let (receiver, stdin) = spawn_ringing_frame_reader(0, Some(doorbell.clone()))?;
-    let (reply_sender, replies) = std::sync::mpsc::channel::<DaemonReply>();
+    let (reply_sender, replies) = std::sync::mpsc::sync_channel::<DaemonReply>(REPLY_CHANNEL);
     let open = {
         let doorbell = doorbell.clone();
         move |stream: io::Result<UnixStream>,
@@ -1981,6 +2025,7 @@ pub fn relay_stdio(
         restart_required,
         stopping: false,
         lost_generations: Vec::new(),
+        overflowed: Default::default(),
         connect: Box::new(move |generation, attachments| {
             let connected = reconnect(Instant::now() + ATTACH_TIMEOUT);
             open(
@@ -2340,6 +2385,7 @@ mod reply_gate_tests {
                 restart_required: false,
                 stopping: false,
                 lost_generations: Vec::new(),
+                overflowed: Default::default(),
                 connect: Box::new(|_, _| Err(io::Error::other("no daemon in this fixture"))),
                 attachments: Default::default(),
                 legacy_init: None,
@@ -3269,6 +3315,83 @@ mod reply_gate_tests {
         let stream = relay.forwarded.values().find(|f| f.stream).unwrap();
         assert_eq!((stream.generation, stream.retried), (1, true));
         assert!(relay.lost_generations.is_empty());
+    }
+
+    /// A client too slow to take a stream's notifications holds at most its backlog of them;
+    /// later ones are dropped, and the stream is told so once, after the backlog.
+    #[test]
+    fn a_slow_client_drops_events_beyond_the_backlog_and_is_told() {
+        let fixture = Fixture::new();
+        fixture.write(&stream(5));
+        let (mut relay, _daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        run_to_quiet(&mut relay);
+        let relay_id = *relay.forwarded.keys().next().unwrap();
+        let (replies_tx, replies) = std::sync::mpsc::channel::<DaemonReply>();
+        for _ in 0..40 {
+            replies_tx
+                .send((
+                    0,
+                    Ok((relay_id, notification("notifications/events/event", 5))),
+                ))
+                .unwrap();
+        }
+        relay.collect_replies(&replies).unwrap();
+        assert_eq!(relay.due.len(), STREAM_BACKLOG + 1);
+        run_to_quiet(&mut relay);
+        let lines = written(&mut relay);
+        assert_eq!(lines.len(), STREAM_BACKLOG + 1, "{lines:?}");
+        assert!(
+            lines[..STREAM_BACKLOG]
+                .iter()
+                .all(|line| line["method"] == "notifications/events/event")
+        );
+        assert_eq!(
+            lines[STREAM_BACKLOG]["method"],
+            "notifications/events/error"
+        );
+        assert_eq!(
+            lines[STREAM_BACKLOG]["params"]["error"]["message"],
+            "events_dropped"
+        );
+        // Once taken, the stream flows again.
+        replies_tx
+            .send((
+                0,
+                Ok((relay_id, notification("notifications/events/event", 5))),
+            ))
+            .unwrap();
+        relay.collect_replies(&replies).unwrap();
+        run_to_quiet(&mut relay);
+        assert_eq!(written(&mut relay).len(), 1);
+    }
+
+    /// A notification backlog never fills the outcome cap: a cancel queued behind it is
+    /// still read at the next fence, and nothing more is written for the stream.
+    #[test]
+    fn a_queued_cancel_is_read_past_a_notification_backlog() {
+        let fixture = Fixture::new();
+        fixture.write(&stream(5));
+        let (mut relay, _daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        relay.max_due = 4;
+        run_to_quiet(&mut relay);
+        let relay_id = *relay.forwarded.keys().next().unwrap();
+        let (replies_tx, replies) = std::sync::mpsc::channel::<DaemonReply>();
+        for _ in 0..STREAM_BACKLOG {
+            replies_tx
+                .send((
+                    0,
+                    Ok((relay_id, notification("notifications/events/event", 5))),
+                ))
+                .unwrap();
+        }
+        relay.collect_replies(&replies).unwrap();
+        assert!(relay.due.len() > relay.max_due);
+        fixture.write(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":5}}\n",
+        );
+        run_to_quiet(&mut relay);
+        assert!(written(&mut relay).is_empty(), "events after the cancel");
+        assert!(relay.forwarded.is_empty());
     }
 
     /// When the daemon connection is lost, each open stream is told events may have been

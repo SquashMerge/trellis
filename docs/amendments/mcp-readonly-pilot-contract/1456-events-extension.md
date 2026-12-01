@@ -43,8 +43,9 @@ subscriptions that register interest only, deviation counts summed per publicati
   from now. `maxAgeMs` is ignored. An open stream stays pending until it is cancelled or
   the connection ends. It doesn't count toward the 16 non-call or 4 call limits, and it
   has no deadline. A stream whose registration is still running counts toward the limit of
-  eight until that registration ends, even after a cancel; a cancelled registration
-  registers nothing.
+  eight until that registration ends, even after a cancel. Interest is inserted by the
+  session only after the decision point that settles a cancel, so a cancelled stream never
+  subscribes and never asks the checkout's owner for a reading.
 - **Delivery.** `notifications/events/active {cursor:null, truncated:false, heartbeatMs}`
   confirms a stream; then `notifications/events/event`, and
   `notifications/events/heartbeat {cursor:null}` after each granted interval without
@@ -90,7 +91,12 @@ subscriptions that register interest only, deviation counts summed per publicati
   `notifications/events/error {message:"daemon_unavailable", data:{retryable:true}}`,
   since events may have been missed, then reopens the stream once
   on the next connection. If that fails, the stream ends with the JSON-RPC error a failed
-  forward gets.
+  forward gets. Notifications have their own bound: a stream holds at most 16 the client
+  has not yet taken. Later ones are dropped, and the stream gets one
+  `notifications/events/error {message:"events_dropped", data:{retryable:true}}` after its
+  backlog. They never count toward the relay's cap on undecided outcomes, so a queued cancel
+  is always read. The relay buffers at most 64 daemon frames; beyond that the daemon's
+  writes wait.
 - **Origin.** Each active checkout runtime has one event owner. It sleeps on its own wake,
   a sticky flag in the pattern of Decision 0009 §8, which three owner-published signals
   ring: every bump of the runtime's state signal, the automatic re-run owner when a
@@ -104,7 +110,8 @@ subscriptions that register interest only, deviation counts summed per publicati
   - the automatic re-run owner's published statuses.
 
   Subscribing registers interest only: it never activates a checkout, and events flow
-  while the checkout's runtime is active.
+  while the checkout's runtime is active. A checkout's event state is kept only while its
+  runtime is active or a stream on it is open.
 - **Content.** Payloads contain no source text. Repository-authored strings appear only
   under `repositoryData`, which the payload schema labels untrusted data.
 - **Read-only.** Events report published state. Producing or receiving one never starts,
