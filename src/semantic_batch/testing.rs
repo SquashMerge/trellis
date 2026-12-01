@@ -525,11 +525,11 @@ pub fn single_artifact_batch_languages(
             continue;
         }
         coverage_rows.push(if languages.contains(&file.language.as_str()) {
-            serde_json::json!({"artifact": 0, "exclusion": null,
+            serde_json::json!({"artifact": 0, "exclusion": null, "inherited": false,
                 "language": file.language, "relativePath": file.path})
         } else {
             excluded += 1;
-            serde_json::json!({"artifact": null, "exclusion": "notRequested",
+            serde_json::json!({"artifact": null, "exclusion": "notRequested", "inherited": false,
                 "language": file.language, "relativePath": file.path})
         });
     }
@@ -573,6 +573,7 @@ pub fn single_artifact_batch_languages(
             "sourceDocuments": source_rows.len(),
             "coveredDocuments": coverage_rows.len() as u64 - excluded,
             "excludedDocuments": excluded,
+            "inheritedDocuments": 0,
             "pageBytes": page_bytes, "artifactBytes": artifact.len(),
         },
         "pages": entries,
@@ -581,6 +582,7 @@ pub fn single_artifact_batch_languages(
             "sha256": scip_raw::sha(artifact), "languages": languages,
         }],
         "generation": null,
+        "delta": null,
     });
     Ok((serde_json::to_vec(&descriptor)?, pages))
 }
@@ -698,4 +700,253 @@ pub fn join_cursor_sql() -> Vec<String> {
 /// The staged join's per-call target-callable probe (#470), for query-plan tests.
 pub fn join_target_callable_sql() -> &'static str {
     crate::semantic_import::staged_target_callable_sql()
+}
+
+/// The #1416 equality harness's comparison: `producer`'s evidence at `delta`, whose selection
+/// names a delta, equals its evidence at `full`, whose selection names a full batch of the same
+/// capture N, document by document. Every field is compared except the ones the amendment
+/// normalizes, which name a capture or an original artifact: `Provenance.id` and every record's
+/// `provenanceId` link (after each link is verified on its own side), the provenance's
+/// `derivedFrom.provenanceId` (its `capturedProofId`), and the basis's `revisionId`,
+/// `sourceManifestHash` and `artifactHash`. Each side's normalized fields are first checked
+/// against its own capture: an inherited document's against the base batch and C, a
+/// re-emitted one's against the delta batch and N, the full run's against its batch and N.
+/// Every proof is minted (`derivedFrom` set), as staged publication mints every one, and is
+/// compared by raw kind and `factDigest`.
+///
+/// Each side is a store and a revision: the two may be one index, or two indexes that
+/// published the same captures.
+pub fn delta_equals_full(
+    (delta_store, delta): (&Store, crate::model::IndexPin),
+    (full_store, full): (&Store, crate::model::IndexPin),
+    producer: &str,
+) -> Result<()> {
+    let delta_batch = delta_store
+        .selected_batch_for_tests(delta, producer)?
+        .ok_or_else(|| anyhow!("no selection at the delta revision"))?;
+    anyhow::ensure!(
+        delta_batch.base.is_some(),
+        "the delta revision selects a full batch"
+    );
+    let full_batch = full_store
+        .selected_batch_for_tests(full, producer)?
+        .ok_or_else(|| anyhow!("no selection at the full revision"))?;
+    anyhow::ensure!(
+        full_batch.base.is_none(),
+        "the full revision selects a delta"
+    );
+    anyhow::ensure!(
+        delta_batch.descriptor.source_revision == full_batch.descriptor.source_revision,
+        "the delta and the full run captured different revisions"
+    );
+    let left = normalized_evidence(&delta_store.semantic_at(delta)?, producer, &delta_batch)?;
+    let right = normalized_evidence(&full_store.semantic_at(full)?, producer, &full_batch)?;
+    anyhow::ensure!(
+        !left["provenance"].is_empty(),
+        "the delta revision has no evidence of {producer}"
+    );
+    for (family, rows) in &left {
+        let other = right.get(family).cloned().unwrap_or_default();
+        if *rows != other {
+            let missing: Vec<_> = other.iter().filter(|row| !rows.contains(row)).collect();
+            let extra: Vec<_> = rows.iter().filter(|row| !other.contains(row)).collect();
+            return Err(anyhow!(
+                "{family} differ: delta has {extra:?}; full has {missing:?}"
+            ));
+        }
+    }
+    anyhow::ensure!(left.keys().eq(right.keys()), "the record families differ");
+    Ok(())
+}
+
+/// The per-side half of [`delta_equals_full`] alone: every proof of `producer` at `pin` names
+/// its own capture, batch and artifact, and every `provenanceId` link resolves.
+pub fn check_own_captures(
+    store: &Store,
+    pin: crate::model::IndexPin,
+    producer: &str,
+) -> Result<()> {
+    let batch = store
+        .selected_batch_for_tests(pin, producer)?
+        .ok_or_else(|| anyhow!("no selection at {pin:?}"))?;
+    normalized_evidence(&store.semantic_at(pin)?, producer, &batch).map(drop)
+}
+
+/// One side's evidence of `producer`, each family's rows normalized and sorted.
+fn normalized_evidence(
+    snapshot: &crate::semantic_records::SemanticSnapshot,
+    producer: &str,
+    batch: &crate::store::SelectedBatchForTests,
+) -> Result<BTreeMap<&'static str, Vec<String>>> {
+    use serde_json::{Value, json};
+    let canonical = |value: &Value| String::from_utf8(crate::native_ids::canonical(value));
+    let mut ids = BTreeMap::new();
+    let mut provenance = Vec::new();
+    for proof in snapshot
+        .provenance
+        .iter()
+        .filter(|p| p.producer_id == producer)
+    {
+        let basis = proof
+            .basis
+            .as_ref()
+            .ok_or_else(|| anyhow!("semantic proof {} has no basis", proof.id))?;
+        let derived = proof
+            .derived_from
+            .as_ref()
+            .ok_or_else(|| anyhow!("semantic proof {} is not minted", proof.id))?;
+        // Checked per side: the capture, batch and artifact this proof names are its own.
+        let key = (proof.document.language.clone(), proof.document.path.clone());
+        let own = match &batch.base {
+            Some(base) if batch.inherited.contains(&key) => base,
+            _ => &batch.descriptor,
+        };
+        anyhow::ensure!(
+            basis.revision_id == own.source_revision
+                && basis.source_manifest_hash == own.source_manifest_hash
+                && own
+                    .artifacts
+                    .iter()
+                    .any(|a| a.sha256 == basis.artifact_hash),
+            "proof {} of {}:{} names another capture than its own",
+            proof.id,
+            key.0,
+            key.1
+        );
+        let proof_id = crate::native_ids::digest(
+            b"trellis.capture-proof.v1\0",
+            &crate::native_ids::canonical(&json!({
+                "producerId": proof.producer_id,
+                "artifactHash": basis.artifact_hash,
+                "sourceSetId": basis.source_set_id,
+                "sourceRevision": basis.revision_id,
+                "language": proof.document.language,
+                "relativePath": proof.document.path,
+                "factDigest": derived.fact_digest,
+            })),
+        );
+        anyhow::ensure!(
+            derived.provenance_id == proof_id,
+            "proof {} derives from another capture's proof",
+            proof.id
+        );
+        let normal = canonical(&json!({
+            "document": proof.document,
+            "evidenceKind": proof.evidence_kind,
+            "recordKind": derived.record_kind,
+            "factDigest": derived.fact_digest,
+        }))?;
+        anyhow::ensure!(
+            ids.insert(proof.id.clone(), normal.clone()).is_none(),
+            "duplicate provenance {}",
+            proof.id
+        );
+        let mut value = serde_json::to_value(proof)?;
+        value["id"] = json!(normal);
+        value["derivedFrom"] = json!({
+            "recordKind": derived.record_kind,
+            "factDigest": derived.fact_digest,
+        });
+        let basis = value["basis"].as_object_mut().expect("a basis object");
+        for field in ["revisionId", "sourceManifestHash", "artifactHash"] {
+            basis.remove(field);
+        }
+        provenance.push(canonical(&value)?);
+    }
+    // Every `provenanceId` link must name a proof of this side; it is then normalized.
+    fn relink(value: &mut Value, ids: &BTreeMap<String, String>) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                for (key, field) in object.iter_mut() {
+                    if key == "provenanceId"
+                        && let Value::String(id) = field
+                    {
+                        *id = ids
+                            .get(id.as_str())
+                            .cloned()
+                            .ok_or_else(|| anyhow!("dangling provenance link {id}"))?;
+                    } else {
+                        relink(field, ids)?;
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    relink(item, ids)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut out: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let mut family = |name: &'static str, rows: Vec<Value>| -> Result<()> {
+        let mut normalized = Vec::new();
+        for mut row in rows {
+            relink(&mut row, &ids)?;
+            normalized.push(canonical(&row)?);
+        }
+        normalized.sort();
+        out.insert(name, normalized);
+        Ok(())
+    };
+    let mine = |producer_id: &str| producer_id == producer;
+    family(
+        "coverage",
+        snapshot
+            .coverage
+            .iter()
+            .filter(|row| mine(&row.producer_id))
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    )?;
+    let owned = |id: &str| ids.contains_key(id);
+    family(
+        "symbols",
+        snapshot
+            .symbols
+            .iter()
+            .filter(|row| owned(&row.provenance_id))
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    )?;
+    family(
+        "declarationBindings",
+        snapshot
+            .declaration_bindings
+            .iter()
+            .filter(|row| owned(&row.provenance_id))
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    )?;
+    family(
+        "references",
+        snapshot
+            .references
+            .iter()
+            .filter(|row| owned(&row.provenance_id))
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    )?;
+    family(
+        "callBindings",
+        snapshot
+            .call_bindings
+            .iter()
+            .filter(|row| owned(&row.provenance_id))
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    )?;
+    family(
+        "typeRelationships",
+        snapshot
+            .type_relationships
+            .iter()
+            .filter(|row| owned(&row.provenance_id))
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    )?;
+    provenance.sort();
+    out.insert("provenance", provenance);
+    Ok(out)
 }

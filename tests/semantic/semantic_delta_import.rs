@@ -1,0 +1,916 @@
+//! Delta batches on the storage side (#1416): a Trellis run of the qualified test stand-in
+//! submits a full batch, then deltas that name it and inherit the documents they do not
+//! re-emit. Each admission rule, failure code, freshness case, reuse rule, reconciliation
+//! count and GC rule is checked in process, and the delta's effective batch is compared with a
+//! full import at the same capture under the amendment's comparison rule.
+#![cfg(feature = "test-support")]
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+};
+use tempfile::TempDir;
+use trellis::{
+    batch_descriptor::DeltaBase,
+    indexer::{IndexOptions, index_workspace_bundle},
+    model::IndexPin,
+    producer::{
+        TrustProfile,
+        batch::{self, BatchSpec, DeltaSpec},
+        detect::{Resolution, Verification},
+        profiles::{self, Target},
+        state::{DaemonIdentity, RunOrigin, RunRecord, RunState, StateDir},
+    },
+    semantic_batch::{
+        BatchCounters, BatchLimits, LookupBudget, StageInput, StageOwner,
+        descriptor::GenerationOrigin, stage_batch, testing,
+    },
+    semantic_evidence::{CoverageState, Freshness},
+    semantic_import::{DestinationMutations, join_staged},
+    store::Store,
+};
+
+use crate::semantic_batch_support::{DocSpec, edit_descriptor};
+
+const STUB: &str = "trellis-synthetic-scip";
+const SETTINGS: &str = "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
+
+/// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
+/// method) defines `pkg NAME.`, and each other `NAME(` uses it. Output depends only on the
+/// document's own text, so an unchanged document has the same output in every run.
+fn doc_spec(path: &str, text: &str) -> DocSpec {
+    let mut doc = DocSpec::new(path);
+    for (line, content) in text.lines().enumerate() {
+        let line = line as i32;
+        let bytes = content.as_bytes();
+        let trimmed = content.trim_start();
+        let method = trimmed.starts_with("class ") || trimmed.starts_with("impl ");
+        let mut at = 0;
+        while at < bytes.len() {
+            if !bytes[at].is_ascii_alphabetic() || (at > 0 && bytes[at - 1].is_ascii_alphanumeric())
+            {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+                at += 1;
+            }
+            let name = &content[start..at];
+            if name == "function" || bytes.get(at) != Some(&b'(') {
+                continue;
+            }
+            let symbol = format!("pkg {name}.");
+            let close = content[at..].find(')').map_or(at, |offset| at + offset + 1);
+            let defines = content[close..].trim_start().starts_with('{');
+            let (start, end) = (start as i32, at as i32);
+            if defines {
+                doc = doc.occurrence(&[line, start, end], &[], &symbol, 1).symbol(
+                    &symbol,
+                    if method { 26 } else { 17 },
+                    &[],
+                );
+            } else {
+                doc = doc.occurrence(&[line, start, end], &[line, start, end + 2], &symbol, 0);
+            }
+        }
+    }
+    doc
+}
+
+struct World {
+    _state: TempDir,
+    _workspace: TempDir,
+    root: PathBuf,
+    store: Store,
+    cancel: Arc<AtomicBool>,
+    runs: std::cell::Cell<u32>,
+    /// The one language the stub's runs cover here.
+    language: &'static str,
+}
+
+/// A run's batch, written and not yet imported.
+struct Run {
+    id: String,
+    dir: PathBuf,
+    descriptor: PathBuf,
+    sha: String,
+}
+
+const FILES: [(&str, &str); 5] = [
+    ("src/a.js", "function alpha(){ beta(); }\n"),
+    ("src/b.js", "function beta(){ }\n"),
+    ("src/c.js", "function gamma(){ }\n"),
+    ("src/k.js", "class K { run(){ } }\n"),
+    ("src/u.js", "function use(k){ k.run(); }\n"),
+];
+
+fn world() -> World {
+    world_of(&FILES, "javascript")
+}
+
+/// A workspace of `files`, all of `language`, natively published.
+fn world_of(files: &[(&str, &str)], language: &'static str) -> World {
+    let state = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    for (path, text) in files {
+        write(&root, path, text);
+    }
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), &root));
+    store.set_retention_clock_for_tests(1_000, 0);
+    let world = World {
+        _state: state,
+        _workspace: temp,
+        root,
+        store,
+        cancel: Arc::new(AtomicBool::new(false)),
+        runs: std::cell::Cell::new(0),
+        language,
+    };
+    world.publish_native();
+    world
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+impl World {
+    fn publish_native(&self) {
+        let (graph, native, capture) = index_workspace_bundle(
+            &IndexOptions::new(self.root.clone()),
+            self.store.root_id(),
+            &self.cancel,
+            |_| {},
+        )
+        .unwrap();
+        let leader = self.store.publication_for_tests().unwrap();
+        self.store
+            .publish_native(
+                &graph,
+                &capture,
+                &native,
+                &leader,
+                self.store.index_baseline().unwrap(),
+                &self.cancel,
+            )
+            .unwrap();
+    }
+
+    /// An edit: native N, then the semantic S the checkout worker would run.
+    fn edit(&self, edits: &[(&str, Option<&str>)]) {
+        for (path, text) in edits {
+            match text {
+                Some(text) => write(&self.root, path, text),
+                None => fs::remove_file(self.root.join(path)).unwrap(),
+            }
+        }
+        self.publish_native();
+        self.store
+            .catch_up_semantic_for_tests(&self.cancel)
+            .unwrap();
+    }
+
+    fn head(&self) -> IndexPin {
+        self.store.index_baseline().unwrap()
+    }
+
+    fn state(&self) -> StateDir {
+        let (roots, identity) = self.store.state_topology();
+        StateDir::open(roots, identity).unwrap()
+    }
+
+    fn index_db(&self) -> PathBuf {
+        let (roots, identity) = self.store.state_topology();
+        roots.index_db(identity)
+    }
+
+    /// Every document of the world's language, as the head's inventory lists them.
+    fn sources(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root.join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str())
+                    == Some(if self.language == "rust" { "rs" } else { "js" })
+                {
+                    let relative = path.strip_prefix(&self.root).unwrap();
+                    out.push(relative.to_str().unwrap().to_owned());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The stub's artifact over `paths` at their current text. Its project root is left empty,
+    /// so equal documents give equal artifact bytes in every run.
+    fn artifact(&self, paths: &[String]) -> Vec<u8> {
+        use protobuf::Message;
+        let docs: Vec<DocSpec> = paths
+            .iter()
+            .map(|path| doc_spec(path, &fs::read_to_string(self.root.join(path)).unwrap()))
+            .collect();
+        let fixture = crate::semantic_batch_support::BatchFixture::from_published(
+            &self.index_db(),
+            &self.root,
+        )
+        .synthetic();
+        let mut index =
+            scip::types::Index::parse_from_bytes(&fixture.scip_bytes(self.language, &docs))
+                .unwrap();
+        index.metadata.as_mut().unwrap().project_root = String::new();
+        index.write_to_bytes().unwrap()
+    }
+
+    /// Writes a stub run's batch over `emitted`, at the head: a full batch, or with `delta`,
+    /// a delta on the head selection's base with `delta` as the re-emitted documents. The run
+    /// record carries `settings`.
+    fn run(
+        &self,
+        trust: TrustProfile,
+        emitted: &[String],
+        delta: Option<BTreeSet<String>>,
+        settings: Option<&str>,
+    ) -> Run {
+        self.runs.set(self.runs.get() + 1);
+        let id = format!("{:032x}", self.runs.get());
+        let row = profiles::row(Target::Stub, trust).unwrap();
+        let state = self.state();
+        let dir = fs::canonicalize(state.create_run_dir(&id).unwrap()).unwrap();
+        fs::create_dir(dir.join("out")).unwrap();
+        fs::write(dir.join(batch::ARTIFACT_PATH), self.artifact(emitted)).unwrap();
+        state
+            .write_run_record(&record(&id, trust, settings))
+            .unwrap();
+        let resolution = Resolution {
+            launcher: "/stub".into(),
+            verification: Verification {
+                method: "testStub",
+                observed: String::new(),
+            },
+            node: None,
+            java: None,
+            java_home: None,
+            rustup: None,
+            python3: None,
+        };
+        let pin = row.target.pin().unwrap();
+        let delta = delta.map(|reemitted| {
+            let (sha, revision) = self
+                .store
+                .head_selection_base_identity(STUB)
+                .unwrap()
+                .expect("a selected base");
+            DeltaSpec {
+                base: DeltaBase {
+                    base_descriptor_sha256: sha,
+                    base_source_revision: revision,
+                },
+                reemitted,
+            }
+        });
+        let written = self
+            .store
+            .with_native_reader(self.head(), |reader| {
+                batch::write_batch(
+                    reader,
+                    &BatchSpec {
+                        pin: &pin,
+                        languages: &[self.language],
+                        workspace: &self.root,
+                        dir: &dir,
+                        generation: batch::run_generation(
+                            &profiles::run_generation(&row, &resolution),
+                            GenerationOrigin::TrellisRun,
+                            &id,
+                        ),
+                        snapshot: false,
+                        delta,
+                    },
+                )
+            })
+            .unwrap();
+        Run {
+            id,
+            dir,
+            descriptor: written.descriptor,
+            sha: written.descriptor_sha256,
+        }
+    }
+
+    fn full(&self) -> Run {
+        self.run(
+            TrustProfile::Restricted,
+            &self.sources(),
+            None,
+            Some(SETTINGS),
+        )
+    }
+
+    fn delta(&self, reemitted: &[&str]) -> Run {
+        let reemitted: BTreeSet<String> = reemitted.iter().map(|p| (*p).to_owned()).collect();
+        let emitted: Vec<String> = reemitted
+            .iter()
+            .filter(|path| self.root.join(path).exists())
+            .cloned()
+            .collect();
+        self.run(
+            TrustProfile::Restricted,
+            &emitted,
+            Some(reemitted),
+            Some(SETTINGS),
+        )
+    }
+
+    fn stage(&self, run: &Run) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
+        let input =
+            StageInput::generated(&self.root, GenerationOrigin::TrellisRun, &run.id, &run.dir)?;
+        let request = format!("request-{}", run.id);
+        stage_batch(
+            &self.store,
+            &input,
+            StageOwner {
+                request_id: &request,
+                incarnation: "claim-1",
+            },
+            &run.descriptor,
+            &run.sha,
+            &BatchLimits::PRODUCTION,
+            &mut BatchCounters::default(),
+            &self.cancel,
+        )
+    }
+
+    fn publish_admitted(
+        &self,
+        mut admitted: trellis::semantic_batch::AdmittedBatch,
+    ) -> anyhow::Result<IndexPin> {
+        let limits = BatchLimits::PRODUCTION;
+        let joined = join_staged(
+            &mut admitted,
+            &self.store,
+            self.head(),
+            &limits,
+            &mut LookupBudget::new(&limits),
+            &mut BatchCounters::default(),
+            DestinationMutations::default(),
+            &self.cancel,
+        )?;
+        let leader = self.store.publication_for_tests()?;
+        self.store.publish_semantic_batch(
+            &joined,
+            admitted.stage_mut(),
+            joined.destination_pin(),
+            &leader,
+            &self.cancel,
+        )
+    }
+
+    fn import(&self, run: &Run) -> anyhow::Result<IndexPin> {
+        self.publish_admitted(self.stage(run)?)
+    }
+
+    /// The `(payload_id, batch_id)` a revision's manifest row of `path` names.
+    fn payload(&self, pin: IndexPin, path: &str) -> (i64, i64) {
+        let db =
+            Connection::open_with_flags(self.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.query_row(
+            "SELECT c.payload_id,p.batch_id FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.path=?3",
+            rusqlite::params![
+                format!("pin:v1:{}:{}", pin.index_generation, pin.index_revision),
+                STUB,
+                path
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// The descriptor digest of the #632 hold's retained run of the stub.
+    fn held(&self) -> String {
+        let db = Connection::open_with_flags(
+            self.state().path().join("retention.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT descriptor_sha256 FROM retained_runs WHERE producer=?1",
+            [STUB],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+}
+
+fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
+    RunRecord {
+        version: 1,
+        run_id: id.to_owned(),
+        producer: STUB.to_owned(),
+        trust_profile: trust,
+        plan_sha256: "0".repeat(64),
+        source_revision: "native".into(),
+        state: RunState::Done,
+        outcome: Some("imported".into()),
+        error_code: None,
+        daemon: DaemonIdentity::current(),
+        process: None,
+        request_id: None,
+        created_at: 1,
+        finished_at: Some(2),
+        diagnostics: None,
+        group_status: None,
+        failure: None,
+        origin: RunOrigin::Manual,
+        settings_sha256: settings.map(str::to_owned),
+    }
+}
+
+fn error_text(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn assert_delta_base(result: anyhow::Result<impl std::fmt::Debug>) {
+    let text = error_text(result.unwrap_err());
+    assert!(
+        text.contains("InvalidAdmission(\"delta base\")") || text.contains("delta base"),
+        "{text}"
+    );
+}
+
+/// A world with a full base imported at C, then `edits` published as N with S done.
+fn based(edits: &[(&str, Option<&str>)]) -> (World, Run, IndexPin) {
+    let world = world();
+    let base = world.full();
+    let base_pin = world.import(&base).unwrap();
+    world.edit(edits);
+    (world, base, base_pin)
+}
+
+const B_EDITED: &str = "function beta(){ return 1; }\n";
+
+// ---------------------------------------------------------------------------------------------
+// Import, identity and reuse.
+// ---------------------------------------------------------------------------------------------
+
+/// A delta re-emitting the edited document inherits the rest: the selection names the delta
+/// and its base, inherited proofs keep the base's artifact and capture C, re-emitted ones name
+/// the delta and N, and every tuple is fresh at N (freshness compares against N).
+#[test]
+fn a_delta_imports_its_effective_batch() {
+    let (world, base, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let base_descriptor = descriptor_of(&base.descriptor);
+    let delta = world.delta(&["src/b.js"]);
+    let pin = world.import(&delta).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        selected.base.as_ref().unwrap().source_revision,
+        base_descriptor.source_revision
+    );
+    assert_eq!(selected.deltas_on_base, 1);
+    assert_eq!(
+        selected.inherited,
+        ["src/a.js", "src/c.js", "src/k.js", "src/u.js"]
+            .into_iter()
+            .map(|path| ("javascript".to_owned(), path.to_owned()))
+            .collect::<BTreeSet<_>>()
+    );
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    for row in snapshot
+        .coverage
+        .iter()
+        .filter(|row| row.producer_id == STUB)
+    {
+        assert_eq!(row.state, CoverageState::Complete, "{row:?}");
+    }
+    let mut seen = BTreeSet::new();
+    for proof in snapshot.provenance.iter().filter(|p| p.producer_id == STUB) {
+        let basis = proof.basis.as_ref().unwrap();
+        let (revision, artifact) = if proof.document.path == "src/b.js" {
+            (
+                &selected.descriptor.source_revision,
+                &selected.descriptor.artifacts[0].sha256,
+            )
+        } else {
+            (
+                &base_descriptor.source_revision,
+                &base_descriptor.artifacts[0].sha256,
+            )
+        };
+        assert_eq!(&basis.revision_id, revision, "{proof:?}");
+        assert_eq!(&basis.artifact_hash, artifact, "{proof:?}");
+        assert_eq!(proof.freshness, Freshness::Fresh, "{proof:?}");
+        seen.insert(proof.document.path.clone());
+    }
+    assert_eq!(seen.len(), FILES.len());
+    // The hold stays on the base run (#632).
+    assert_eq!(world.held(), base.sha);
+}
+
+/// R1: an inherited document whose D4 key matches reuses its base payload; one whose key
+/// misses (a dependency term differs at N) is settled again and keyed by the delta, as is every
+/// re-emitted document.
+#[test]
+fn inherited_documents_reuse_base_payloads_by_key() {
+    let world = world();
+    let base = world.full();
+    let base_pin = world.import(&base).unwrap();
+    // Renaming `beta` changes the declaration `alpha`'s call targets: a.js's term differs.
+    world.edit(&[("src/b.js", Some("function beta2(){ }\n"))]);
+    let delta = world.delta(&["src/b.js"]);
+    let pin = world.import(&delta).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    let (base_c, base_batch) = world.payload(base_pin, "src/c.js");
+    assert_eq!(world.payload(pin, "src/c.js"), (base_c, base_batch));
+    assert_eq!(Some(base_batch), selected.base_batch_id);
+    let (base_a, _) = world.payload(base_pin, "src/a.js");
+    let (delta_a, delta_a_batch) = world.payload(pin, "src/a.js");
+    assert_ne!(delta_a, base_a);
+    assert_eq!(delta_a_batch, selected.batch_id);
+    assert_eq!(world.payload(pin, "src/b.js").1, selected.batch_id);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The equality oracle.
+// ---------------------------------------------------------------------------------------------
+
+/// Each edit step publishes a delta at N, then a full import of the same N, and the two
+/// revisions' evidence must be equal under the amendment's comparison rule. The full import is
+/// the next step's base: one base, never chained.
+#[test]
+fn a_delta_equals_a_full_import_at_the_same_capture() {
+    let world = world();
+    world.import(&world.full()).unwrap();
+    type Step = (
+        &'static str,
+        Vec<(&'static str, Option<&'static str>)>,
+        Vec<&'static str>,
+    );
+    let steps: Vec<Step> = vec![
+        (
+            "body edit",
+            vec![("src/b.js", Some(B_EDITED))],
+            vec!["src/b.js"],
+        ),
+        (
+            "signature edit with a dependent",
+            vec![("src/b.js", Some("function beta3(){ }\n"))],
+            vec!["src/b.js"],
+        ),
+        (
+            "addition",
+            vec![("src/d.js", Some("function delta(){ gamma(); }\n"))],
+            vec!["src/d.js"],
+        ),
+        ("deletion", vec![("src/c.js", None)], vec![]),
+        (
+            "rename",
+            vec![
+                ("src/d.js", None),
+                ("src/e.js", Some("function delta(){ gamma(); }\n")),
+            ],
+            vec!["src/e.js"],
+        ),
+        (
+            "revert",
+            vec![("src/b.js", Some("function beta(){ }\n"))],
+            vec!["src/b.js"],
+        ),
+        (
+            "method body edit under an inherited caller",
+            vec![("src/k.js", Some("class K { run(){ return 1; } }\n"))],
+            vec!["src/k.js"],
+        ),
+    ];
+    for (name, edits, reemitted) in steps {
+        world.edit(&edits);
+        let delta = world
+            .import(&world.delta(&reemitted))
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        let full = world.import(&world.full()).unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB)
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    }
+}
+
+/// A direct call to a method another document declares keeps its `direct` while that document
+/// is unchanged since the capture, and every read demotes it otherwise (#1279). An inherited
+/// caller's base payload names the target's hash at C, so it is reused only while the target is
+/// also unchanged at N; here it is not, and the delta still equals the full import.
+#[test]
+fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
+    let world = world_of(
+        &[
+            (
+                "src/lib.rs",
+                "pub struct K;\nimpl K { pub fn run(&self) {} }\n",
+            ),
+            ("src/u.rs", "pub fn use_k(k: &K) { k.run(); }\n"),
+        ],
+        "rust",
+    );
+    let base = world.import(&world.full()).unwrap();
+    let direct = |pin: IndexPin| {
+        world
+            .store
+            .semantic_at(pin)
+            .unwrap()
+            .call_bindings
+            .iter()
+            .filter(|call| call.join.anchor.document.path == "src/u.rs")
+            .map(|call| format!("{:?}", call.dispatch))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(direct(base), ["Direct"], "the fixture's call is direct");
+    world.edit(&[(
+        "src/lib.rs",
+        Some("pub struct K;\nimpl K { pub fn run(&self) { let _ = 1; } }\n"),
+    )]);
+    let delta = world.import(&world.delta(&["src/lib.rs"])).unwrap();
+    let full = world.import(&world.full()).unwrap();
+    assert_eq!(direct(delta), direct(full));
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// After a later edit, S re-joins a selected delta over its effective batch (FULL): the
+/// selection keeps the delta and its base, every proof still names its own capture, and the
+/// evidence of documents unchanged since N is `possiblyStale` against the later revision.
+#[test]
+fn semantic_catch_up_rejoins_a_delta_over_its_effective_batch() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+    world.edit(&[("src/c.js", Some("function gamma(){ beta(); }\n"))]);
+    let head = world.head();
+    let selected = world
+        .store
+        .selected_batch_for_tests(head, STUB)
+        .unwrap()
+        .unwrap();
+    assert!(selected.base.is_some());
+    assert_eq!(selected.deltas_on_base, 1);
+    testing::check_own_captures(&world.store, head, STUB).unwrap();
+    let snapshot = world.store.semantic_at(head).unwrap();
+    for path in ["src/a.js", "src/b.js"] {
+        let proof = snapshot
+            .provenance
+            .iter()
+            .find(|p| p.producer_id == STUB && p.document.path == path)
+            .unwrap_or_else(|| panic!("{path} has evidence"));
+        assert_eq!(proof.freshness, Freshness::PossiblyStale, "{proof:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admission rules and failure codes.
+// ---------------------------------------------------------------------------------------------
+
+/// Rule 1: a base the index does not hold, or one that is itself a delta, is refused.
+#[test]
+fn a_delta_names_a_stored_full_base() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let delta = world.delta(&["src/b.js"]);
+    let (descriptor, sha) = edit_descriptor(&delta.descriptor, |value| {
+        value["delta"]["baseDescriptorSha256"] = "f".repeat(64).into();
+    });
+    assert_delta_base(world.import(&Run {
+        descriptor,
+        sha,
+        ..delta
+    }));
+    // A delta naming a delta.
+    let first = world.delta(&["src/b.js"]);
+    let first_sha = first.sha.clone();
+    let first_revision = descriptor_of(&first.descriptor).source_revision;
+    world.import(&first).unwrap();
+    let second = world.delta(&["src/b.js"]);
+    let (descriptor, sha) = edit_descriptor(&second.descriptor, |value| {
+        value["delta"]["baseDescriptorSha256"] = first_sha.clone().into();
+        value["delta"]["baseSourceRevision"] = first_revision.clone().into();
+    });
+    assert_delta_base(world.import(&Run {
+        descriptor,
+        sha,
+        ..second
+    }));
+}
+
+/// Rule 1 and the strict basis: a base that is no longer the base of the producer's selection
+/// is `stale_basis: base batch changed`, at admission and again when the admitted delta
+/// publishes.
+#[test]
+fn a_replaced_base_is_stale() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let early = world.delta(&["src/b.js"]);
+    let staged = world.stage(&early).unwrap();
+    let late = world.delta(&["src/b.js"]);
+    world.import(&world.full()).unwrap();
+    let text = error_text(world.publish_admitted(staged).unwrap_err());
+    assert!(text.contains("stale_basis: base batch changed"), "{text}");
+    let text = error_text(world.import(&late).unwrap_err());
+    assert!(text.contains("stale_basis: base batch changed"), "{text}");
+}
+
+/// Rule 2: the trust profile and the producer settings must equal the base's; an unreadable
+/// settings record refuses.
+#[test]
+fn a_delta_keeps_its_base_trust_and_settings() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let reemitted = || Some(BTreeSet::from(["src/b.js".to_owned()]));
+    let emitted = ["src/b.js".to_owned()];
+    let trusted = world.run(TrustProfile::Trusted, &emitted, reemitted(), Some(SETTINGS));
+    assert_delta_base(world.import(&trusted));
+    let other = world.run(
+        TrustProfile::Restricted,
+        &emitted,
+        reemitted(),
+        Some(&"1".repeat(64)),
+    );
+    assert_delta_base(world.import(&other));
+    let unrecorded = world.run(TrustProfile::Restricted, &emitted, reemitted(), None);
+    assert_delta_base(world.import(&unrecorded));
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+}
+
+/// Rule 2: the runtime the generation records must equal the base's.
+#[test]
+fn a_delta_keeps_its_base_runtime() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let delta = world.delta(&["src/b.js"]);
+    let (descriptor, sha) = edit_descriptor(&delta.descriptor, |value| {
+        value["generation"]["runtime"] =
+            serde_json::json!([{"name": "trellis-driver", "sha256": "a".repeat(64)}]);
+    });
+    assert_delta_base(world.import(&Run {
+        descriptor,
+        sha,
+        ..delta
+    }));
+}
+
+/// Rule 3: config captured at C and N must be equal; deltas resume only after a full run.
+#[test]
+fn a_config_change_needs_a_full_run() {
+    let (world, _, _) = based(&[("package.json", Some("{\"name\":\"x\"}\n"))]);
+    assert_delta_base(world.import(&world.delta(&[])));
+    world.import(&world.full()).unwrap();
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+}
+
+/// Rule 4: an inherited document must be unchanged since C, and must have a base disposition.
+#[test]
+fn inherited_documents_are_unchanged_base_documents() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    // b.js changed but is not re-emitted.
+    assert_delta_base(world.import(&world.delta(&[])));
+    let (world, _, _) = based(&[("src/d.js", Some("function delta(){ }\n"))]);
+    // d.js is new: it has no base disposition to inherit.
+    assert_delta_base(world.import(&world.delta(&[])));
+    world.import(&world.delta(&["src/d.js"])).unwrap();
+}
+
+/// Only a qualified pin's Trellis run may be a delta: an external batch with the key is
+/// refused.
+#[test]
+fn an_external_batch_is_never_a_delta() {
+    let (world, base, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let base_descriptor = descriptor_of(&base.descriptor);
+    let mut fixture =
+        crate::semantic_batch_support::BatchFixture::from_published(&world.index_db(), &world.root)
+            .synthetic();
+    let docs = fixture.paths("javascript");
+    fixture.artifact("javascript", docs);
+    let (descriptor, _) = fixture.write(&world.root.join(".trellis-semantic-batch"));
+    let (descriptor, sha) = edit_descriptor(&descriptor, |value| {
+        value["delta"] = serde_json::json!({
+            "baseDescriptorSha256": base.sha,
+            "baseSourceRevision": base_descriptor.source_revision,
+        });
+    });
+    let input = StageInput::external(&world.root).unwrap();
+    let result = stage_batch(
+        &world.store,
+        &input,
+        StageOwner {
+            request_id: "request-2",
+            incarnation: "claim-1",
+        },
+        &descriptor,
+        &sha,
+        &BatchLimits::PRODUCTION,
+        &mut BatchCounters::default(),
+        &world.cancel,
+    );
+    assert_delta_base(result.map(|_| ()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reconciliation, retention and GC.
+// ---------------------------------------------------------------------------------------------
+
+/// The selection counts the deltas published on its base; at 50 a full run is due, and a full
+/// import starts the count again. A full selection is never due for reconciliation.
+#[test]
+fn fifty_deltas_on_a_base_make_a_full_run_due() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let due = |world: &World| {
+        let head = world
+            .store
+            .auto_run_due(&[(STUB, &["javascript"][..])])
+            .unwrap();
+        head.deltas.get(STUB).cloned()
+    };
+    assert_eq!(due(&world), None);
+    for count in 1..=trellis::store::RECONCILE_DELTAS {
+        // Each delta captures a new revision: equal artifact bytes at one capture are one
+        // capture, whichever batch names them.
+        world.edit(&[(
+            "src/b.js",
+            Some(&format!("function beta(){{ return {count}; }}\n")),
+        )]);
+        let pin = world.import(&world.delta(&["src/b.js"])).unwrap();
+        let selected = world
+            .store
+            .selected_batch_for_tests(pin, STUB)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.deltas_on_base, count);
+        let mut reconcile = due(&world).unwrap();
+        assert_eq!(reconcile.deltas_on_base, count);
+        // A base that just ended: only the count decides.
+        reconcile.base_finished_at_ms = Some(1_000);
+        assert_eq!(
+            reconcile.full_due(1_000),
+            count >= trellis::store::RECONCILE_DELTAS,
+            "after {count} deltas"
+        );
+    }
+    world.import(&world.full()).unwrap();
+    assert_eq!(due(&world), None);
+}
+
+/// While a delta is selected, GC keeps both raw batches and C. Once later full imports
+/// replace them and their revisions are released, both are collected.
+#[test]
+fn gc_keeps_a_selected_delta_and_its_base() {
+    let (world, base, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let base_descriptor = descriptor_of(&base.descriptor);
+    let pin = world.import(&world.delta(&["src/b.js"])).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    let pair = BTreeSet::from([selected.batch_id, selected.base_batch_id.unwrap()]);
+    let release = |clock: i64| {
+        world
+            .store
+            .set_retention_clock_for_tests(clock, (clock - 1_000) as u64);
+        let leader = world.store.publication_for_tests().unwrap();
+        world.store.maintain_revisions(&leader).unwrap();
+    };
+    release(1_000_000);
+    assert!(
+        world
+            .store
+            .raw_batch_ids_for_tests()
+            .unwrap()
+            .is_superset(&pair)
+    );
+    world
+        .store
+        .retained_native_pin_for(
+            &base_descriptor.source_revision,
+            &base_descriptor.source_set.id,
+        )
+        .unwrap();
+    // A full import replaces the selection; the next capture's full import releases the
+    // revision it was captured at, which selected the delta.
+    world.import(&world.full()).unwrap();
+    world.edit(&[("src/c.js", Some("function gamma(){ return 2; }\n"))]);
+    world.import(&world.full()).unwrap();
+    release(2_000_000);
+    let held = world.store.raw_batch_ids_for_tests().unwrap();
+    assert!(held.is_disjoint(&pair), "{held:?} still holds {pair:?}");
+}
+
+fn descriptor_of(path: &Path) -> trellis::batch_descriptor::Descriptor {
+    trellis::batch_descriptor::Descriptor::parse(&fs::read(path).unwrap()).unwrap()
+}
