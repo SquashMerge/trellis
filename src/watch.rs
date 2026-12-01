@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use crate::model::WatcherWitness;
+pub use crate::model::{WatcherDegradedReason, WatcherWitness};
 
 const MAX_DIRTY_PATHS: usize = 256;
 const QUIET: Duration = Duration::from_millis(75);
@@ -27,9 +27,10 @@ const MAX_WAIT: Duration = Duration::from_millis(250);
 /// replaced watcher can never mark the current one degraded (#138 item 22).
 #[derive(Default)]
 pub struct WatcherHealth {
-    /// `epoch << 2 | native << 1 | degraded`: the epoch check and the health
-    /// update are one compare-and-swap, so a report from a replaced watcher
-    /// can never land after a new epoch began.
+    /// `epoch << EPOCH_SHIFT | reason << 2 | native << 1 | degraded`: the
+    /// epoch check and the health update are one compare-and-swap, so a
+    /// report from a replaced watcher can never land after a new epoch began.
+    /// `reason` is the first degradation's [`WatcherDegradedReason`] code.
     state: AtomicU64,
     /// Transitions to degraded, across all epochs. Counted before the
     /// transition is published, so a reader that sees the transition (or any
@@ -39,6 +40,9 @@ pub struct WatcherHealth {
     #[cfg(test)]
     after_load: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+
+const EPOCH_SHIFT: u32 = 5;
+const REASON_MASK: u64 = 0b111 << 2;
 
 impl std::fmt::Debug for WatcherHealth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,10 +64,11 @@ impl WatcherHealth {
     pub fn witness(&self) -> WatcherWitness {
         let state = self.state.load(Ordering::Acquire);
         WatcherWitness {
-            epoch: state >> 2,
+            epoch: state >> EPOCH_SHIFT,
             native: state & 2 != 0,
             degraded: state & 1 != 0,
             degradations: self.degradations.load(Ordering::Acquire),
+            degraded_reason: WatcherDegradedReason::from_code((state & REASON_MASK) >> 2),
         }
     }
 
@@ -72,10 +77,10 @@ impl WatcherHealth {
     fn begin_epoch(&self) -> u64 {
         let mut current = self.state.load(Ordering::Acquire);
         loop {
-            let epoch = (current >> 2) + 1;
+            let epoch = (current >> EPOCH_SHIFT) + 1;
             match self.state.compare_exchange_weak(
                 current,
-                epoch << 2,
+                epoch << EPOCH_SHIFT,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -85,8 +90,9 @@ impl WatcherHealth {
         }
     }
 
-    /// Set `bits` as of `epoch`; ignored once a later epoch has begun.
-    fn set(&self, epoch: u64, bits: u64) {
+    /// Apply `update` as of `epoch`; ignored once a later epoch has begun.
+    /// A transition to degraded is counted first.
+    fn set(&self, epoch: u64, update: impl Fn(u64) -> u64) {
         let mut current = self.state.load(Ordering::Acquire);
         #[cfg(test)]
         {
@@ -96,14 +102,15 @@ impl WatcherHealth {
             }
         }
         let mut counted = false;
-        while current >> 2 == epoch && current & bits != bits {
-            if bits & 1 == 1 && current & 1 == 0 && !counted {
+        while current >> EPOCH_SHIFT == epoch && update(current) != current {
+            let next = update(current);
+            if next & 1 == 1 && current & 1 == 0 && !counted {
                 self.degradations.fetch_add(1, Ordering::AcqRel);
                 counted = true;
             }
             match self.state.compare_exchange_weak(
                 current,
-                current | bits,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -113,21 +120,27 @@ impl WatcherHealth {
         }
     }
 
-    /// Report the watcher of `epoch` degraded. Degradation is sticky for the
-    /// epoch.
-    fn degrade(&self, epoch: u64) {
-        self.set(epoch, 1);
+    /// Report the watcher of `epoch` degraded for `reason`. Degradation, and
+    /// its first reason, are sticky for the epoch.
+    fn degrade(&self, epoch: u64, reason: WatcherDegradedReason) {
+        self.set(epoch, |state| {
+            if state & 1 == 1 {
+                state
+            } else {
+                state | 1 | reason.code() << 2
+            }
+        });
     }
 
     /// What setup found, published after the callback is installed. The epoch
     /// began healthy and setup only adds to it, so an error the callback
     /// already published is never cleared.
-    fn publish_setup(&self, epoch: u64, native: bool, degraded: bool) {
+    fn publish_setup(&self, epoch: u64, native: bool, degraded: Option<WatcherDegradedReason>) {
         if native {
-            self.set(epoch, 2);
+            self.set(epoch, |state| state | 2);
         }
-        if degraded {
-            self.degrade(epoch);
+        if let Some(reason) = degraded {
+            self.degrade(epoch, reason);
         }
     }
 
@@ -155,11 +168,92 @@ struct Signal {
 }
 
 /// Whether an event can affect the checkout. This may read file metadata, so
-/// a callback runs it before taking its liveness lock.
+/// a callback runs it before taking its liveness lock. A rescan or a change
+/// to the root is never filtered by kind or path (#1387).
 fn relevant(event: &notify::Result<Event>, root: &Path, executable: Option<&Path>) -> bool {
-    !event
-        .as_ref()
-        .is_ok_and(|event| read_only(event.kind) || certainly_excluded(event, root, executable))
+    match event {
+        Ok(event) => {
+            whole_checkout(event, root)
+                || !(read_only(event.kind) || certainly_excluded(event, root, executable))
+        }
+        Err(error) => !error_excluded(error, root, executable),
+    }
+}
+
+/// notify's `info` on a FSEvents root-change event: a rename, move or
+/// delete of the watched root or one of its ancestors (notify 9).
+const ROOT_CHANGED: &str = "root changed";
+
+/// Whether `event` needs a full inventory at once, whatever its paths: a
+/// rescan (notify 9 can send one with no path, or at an ancestor of the
+/// root), an event naming no path or no kind, or a removal or rename of the
+/// root or an ancestor (FSEvents' `root changed`, inotify's own-root
+/// events). The worker's next step then checks the root, and a lost root
+/// becomes `root_changed` (#1387). Checked before any path filtering.
+fn whole_checkout(event: &Event, root: &Path) -> bool {
+    event.need_rescan()
+        || event.paths.is_empty()
+        || matches!(event.kind, EventKind::Any | EventKind::Other)
+        || event.info() == Some(ROOT_CHANGED)
+        || (matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event
+            .paths
+            .iter()
+            .any(|path| path.is_absolute() && root.starts_with(path)))
+}
+
+/// A watcher error that names only paths inside subtrees capture always
+/// excludes: notify 9 reports each directory a recursive walk could not
+/// watch, and losing coverage there loses nothing. Reaching the watch limit
+/// stops the rest of the walk, so it always counts (#1387).
+fn error_excluded(error: &notify::Error, root: &Path, executable: Option<&Path>) -> bool {
+    if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) || error.paths.is_empty() {
+        return false;
+    }
+    let event = error.paths.iter().fold(
+        Event::new(EventKind::Create(notify::event::CreateKind::Any)),
+        |event, path| event.add_path(path.clone()),
+    );
+    certainly_excluded(&event, root, executable)
+}
+
+/// The degraded reason a watcher error reports.
+fn error_reason(error: &notify::Error) -> WatcherDegradedReason {
+    if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
+        WatcherDegradedReason::WatchLimit
+    } else {
+        WatcherDegradedReason::Runtime
+    }
+}
+
+/// The degraded reason a failed native registration reports. Past the OS
+/// watch limit notify fails with `MaxFilesWatch`: on macOS, notify 9's
+/// FSEvents stream-root budget of a twelfth of the soft `RLIMIT_NOFILE`. On
+/// macOS FSEvents can refuse the stream first, at about a thirteenth, which
+/// notify reports as `WatchStartFailed`; that is the same limit (#1387).
+fn setup_reason(error: &notify::Error) -> WatcherDegradedReason {
+    if matches!(
+        error.kind,
+        notify::ErrorKind::MaxFilesWatch | notify::ErrorKind::WatchStartFailed
+    ) {
+        WatcherDegradedReason::WatchLimit
+    } else {
+        WatcherDegradedReason::Registration
+    }
+}
+
+/// Report a watcher's degradation with its reason in the `watch_degraded`
+/// marker. The status witness carries the same reason.
+fn report_degraded(root: &Path, reason: WatcherDegradedReason) {
+    if crate::diagnostic_markers::diagnostics_enabled() {
+        crate::diagnostic_markers::diagnostic_marker(
+            "-",
+            "watch_degraded",
+            &format!("reason={reason:?} root={}", root.display()),
+        );
+    }
 }
 
 /// The optional `watch_event` marker detail for one native callback (#1355):
@@ -290,6 +384,47 @@ fn read_only(kind: EventKind) -> bool {
 
 /// One per active checkout, plus 4 for replacement and stuck teardown.
 pub const MAX_NATIVE_WATCHERS: usize = crate::model::MAX_ACTIVE_CHECKOUTS + 4;
+
+/// The soft open-file limit the daemon asks for at startup (#1387). notify 9's
+/// macOS FSEvents backend allows a twelfth of the soft `RLIMIT_NOFILE` in
+/// stream roots per process, one per native watcher. At the 256 a
+/// launchd-started parent passes on, that is 21: below the native-watcher
+/// budget, before counting the producer pickup watches. 8192 allows 682.
+pub const OPEN_FILE_TARGET: libc::rlim_t = 8192;
+
+/// Raise the soft `RLIMIT_NOFILE` to [`OPEN_FILE_TARGET`], never above the
+/// hard limit and never lowering it, and return the soft limit in effect. If
+/// the OS refuses, the old limit stays: a watch past it fails with
+/// `MaxFilesWatch`, and that checkout runs degraded for `watchLimit`.
+pub fn raise_open_file_limit() -> Option<libc::rlim_t> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes only the rlimit it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    let target = OPEN_FILE_TARGET.min(limit.rlim_max);
+    let raised = libc::rlimit {
+        rlim_cur: target,
+        rlim_max: limit.rlim_max,
+    };
+    // SAFETY: setrlimit reads only the rlimit it is given.
+    let soft = if limit.rlim_cur < target
+        && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0
+    {
+        target
+    } else {
+        limit.rlim_cur
+    };
+    crate::diagnostic_markers::diagnostic_marker(
+        "-",
+        "open_file_limit",
+        &format!("inherited={} soft={soft}", limit.rlim_cur),
+    );
+    Some(soft)
+}
 
 /// The native-watcher budget (Decision 0009 §§2, 5, as amended 2026-10-15).
 /// A slot is reserved before a native watcher is created and freed only when
@@ -538,11 +673,11 @@ impl WatchSignals {
                     pause();
                 }
             }
-            // A watcher error is published at once, not when the worker drains.
-            if event.is_err() {
-                callback_health.degrade(epoch);
-            }
             if relevant {
+                // A watcher error is published at once, not when the worker drains.
+                if let Err(error) = &event {
+                    callback_health.degrade(epoch, error_reason(error));
+                }
                 accept(
                     &callback_sender,
                     &callback_generation,
@@ -555,30 +690,35 @@ impl WatchSignals {
         // A native watcher first reserves its slot; past the budget none is
         // created and the checkout runs degraded.
         let native_callback = Arc::clone(&callback);
-        let watcher = (native && budget.reserve())
-            .then(
-                || match notify::recommended_watcher(move |event| native_callback(event)) {
-                    Ok(mut watcher) => match watcher.watch(&root, RecursiveMode::Recursive) {
-                        Ok(()) => Some(watcher),
-                        Err(_) => {
-                            // A failed setup is torn down off this thread too;
-                            // it keeps its slot until that teardown returns.
-                            *live
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-                            release_watcher(&budget, Some(watcher));
-                            None
-                        }
-                    },
-                    Err(_) => {
-                        budget.free();
-                        None
+        let (watcher, setup_failure) = if !native {
+            (None, None)
+        } else if !budget.reserve() {
+            (None, Some(WatcherDegradedReason::Budget))
+        } else {
+            match notify::recommended_watcher(move |event| native_callback(event)) {
+                Ok(mut watcher) => match watcher.watch(&root, RecursiveMode::Recursive) {
+                    Ok(()) => (Some(watcher), None),
+                    Err(error) => {
+                        // A failed setup is torn down off this thread too;
+                        // it keeps its slot until that teardown returns.
+                        *live
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+                        release_watcher(&budget, Some(watcher));
+                        (None, Some(setup_reason(&error)))
                     }
                 },
-            )
-            .flatten();
-        let degraded = native && watcher.is_none();
-        health.publish_setup(epoch, watcher.is_some(), degraded);
+                Err(error) => {
+                    budget.free();
+                    (None, Some(setup_reason(&error)))
+                }
+            }
+        };
+        if let Some(reason) = setup_failure {
+            report_degraded(&root, reason);
+        }
+        let degraded = setup_failure.is_some();
+        health.publish_setup(epoch, watcher.is_some(), setup_failure);
         Self {
             root,
             watcher,
@@ -728,12 +868,12 @@ impl WatchSignals {
             match self.receiver.try_recv() {
                 Ok(Signal { event, received_at }) => match event {
                     Ok(event) => self.record(&event, received_at),
-                    Err(_) => self.fail(),
+                    Err(error) => self.fail(error_reason(&error)),
                 },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !self.degraded {
-                        self.fail();
+                        self.fail(WatcherDegradedReason::Runtime);
                     }
                     break;
                 }
@@ -795,9 +935,12 @@ impl WatchSignals {
         true
     }
 
-    fn fail(&mut self) {
+    fn fail(&mut self, reason: WatcherDegradedReason) {
+        if !self.degraded {
+            report_degraded(&self.root, reason);
+        }
         self.degraded = true;
-        self.health.degrade(self.epoch);
+        self.health.degrade(self.epoch, reason);
         self.pending.full = true;
         self.urgent = true;
         self.release_native();
@@ -806,8 +949,9 @@ impl WatchSignals {
     /// Direct feed for the leader's wider event loop. The normal notify callback
     /// goes through `submit`; both paths share event classification.
     pub fn observe_event(&mut self, event: &Event) {
-        if read_only(event.kind)
-            || certainly_excluded(event, &self.root, self.executable.as_deref())
+        if !whole_checkout(event, &self.root)
+            && (read_only(event.kind)
+                || certainly_excluded(event, &self.root, self.executable.as_deref()))
         {
             return;
         }
@@ -818,7 +962,7 @@ impl WatchSignals {
     fn record(&mut self, event: &Event, received_at: Instant) {
         self.first_signal.get_or_insert(received_at);
         self.last_signal = Some(received_at);
-        if event.paths.is_empty() || matches!(event.kind, EventKind::Any | EventKind::Other) {
+        if whole_checkout(event, &self.root) {
             self.pending.full = true;
             self.urgent = true;
         }
@@ -982,13 +1126,13 @@ mod health_epoch_tests {
         let health = WatcherHealth::default();
         let replaced = health.begin_epoch();
         let current = health.begin_epoch();
-        health.degrade(replaced);
+        health.degrade(replaced, WatcherDegradedReason::Runtime);
         assert!(!health.degraded());
-        health.degrade(current);
+        health.degrade(current, WatcherDegradedReason::Runtime);
         assert!(health.degraded());
         health.reset();
         assert!(!health.degraded());
-        health.degrade(current);
+        health.degrade(current, WatcherDegradedReason::Runtime);
         assert!(!health.degraded(), "a reset ends the current epoch too");
     }
 
@@ -1006,7 +1150,7 @@ mod health_epoch_tests {
         }));
         let stale = {
             let health = Arc::clone(&health);
-            std::thread::spawn(move || health.degrade(old))
+            std::thread::spawn(move || health.degrade(old, WatcherDegradedReason::Runtime))
         };
         paused_rx.recv().unwrap();
         health.begin_epoch();
@@ -1020,8 +1164,8 @@ mod health_epoch_tests {
     fn a_setup_error_from_the_callback_is_not_cleared() {
         let health = WatcherHealth::default();
         let epoch = health.begin_epoch();
-        health.degrade(epoch); // the OS callback, mid-setup
-        health.publish_setup(epoch, true, false);
+        health.degrade(epoch, WatcherDegradedReason::Runtime); // the OS callback, mid-setup
+        health.publish_setup(epoch, true, None);
         assert!(health.degraded());
     }
 
@@ -1031,13 +1175,13 @@ mod health_epoch_tests {
     fn the_witness_keeps_a_degradation_the_health_bit_lost() {
         let health = WatcherHealth::default();
         let epoch = health.begin_epoch();
-        health.publish_setup(epoch, true, false);
+        health.publish_setup(epoch, true, None);
         let baseline = health.witness();
         assert!(baseline.native && !baseline.degraded);
         assert_eq!(health.witness(), baseline, "an unchanged reading");
-        health.degrade(epoch);
+        health.degrade(epoch, WatcherDegradedReason::Runtime);
         let replacement = health.begin_epoch();
-        health.publish_setup(replacement, true, false);
+        health.publish_setup(replacement, true, None);
         let after = health.witness();
         assert!(
             after.native && !after.degraded,
@@ -1053,9 +1197,9 @@ mod health_epoch_tests {
         let health = WatcherHealth::default();
         let epoch = health.begin_epoch();
         assert!(!health.witness().native);
-        health.publish_setup(epoch, false, false);
+        health.publish_setup(epoch, false, None);
         assert!(!health.witness().native);
-        health.publish_setup(epoch, true, false);
+        health.publish_setup(epoch, true, None);
         assert!(health.witness().native);
     }
 }
@@ -1272,6 +1416,10 @@ mod reaper_tests {
         assert!(failed.watcher.is_none());
         assert!(health.degraded());
         assert_eq!(
+            health.witness().degraded_reason,
+            Some(WatcherDegradedReason::Registration)
+        );
+        assert_eq!(
             (budget.0.stranded(), budget.0.held()),
             (1, 1),
             "the failed watcher was dropped on the constructing thread"
@@ -1279,5 +1427,364 @@ mod reaper_tests {
         drop(failed);
         budget.open();
         budget.drained();
+    }
+}
+
+/// notify 9 (#1387): rescans, root changes, walk errors, the FSEvents
+/// stream-root limit and nested checkouts.
+#[cfg(test)]
+mod notify9_tests {
+    use super::*;
+    use notify::event::{AccessKind, DataChange, Flag, RemoveKind, RenameMode};
+
+    /// A fixture watcher with synthetic ingress only, its initial full
+    /// inventory acknowledged.
+    fn synthetic(root: &Path) -> WatchSignals {
+        let mut watch = WatchSignals::synthetic_for_tests(root.to_path_buf());
+        let initial = watch.drain();
+        assert!(watch.acknowledge(&initial));
+        assert!(!watch.accepted_unacked());
+        watch
+    }
+
+    /// Submit `event`; it must be accepted as an urgent full inventory.
+    fn assert_urgent_full(watch: &mut WatchSignals, event: Event, what: &str) {
+        let before = watch.drain().generation;
+        watch.submit_event(Ok(event));
+        assert!(watch.accepted_unacked(), "{what}: dropped");
+        let batch = watch.drain();
+        assert!(batch.generation > before, "{what}: no new generation");
+        assert!(batch.full && watch.urgent, "{what}: not an urgent full");
+        assert!(watch.batch_ready_at(Instant::now()), "{what}: debounced");
+        assert!(watch.acknowledge(&batch));
+    }
+
+    /// Audit 1: a rescan forces a full inventory at once, with no path, at
+    /// an ancestor of the root (where FSEvents reports `MustScanSubDirs`),
+    /// and before any kind or path filter could drop it.
+    #[test]
+    fn a_rescan_forces_an_urgent_full_inventory_whatever_its_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        fs::write(root.join("target/out.js"), "noise").unwrap();
+        let mut watch = synthetic(&root);
+        let rescan = || Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_urgent_full(&mut watch, rescan(), "path-less rescan");
+        assert_urgent_full(
+            &mut watch,
+            rescan()
+                .set_info("rescan: kernel dropped")
+                .add_path(PathBuf::from("/")),
+            "rescan at an ancestor",
+        );
+        // A kind and a path that alone are filtered as noise.
+        assert_urgent_full(
+            &mut watch,
+            Event::new(EventKind::Access(AccessKind::Read))
+                .set_flag(Flag::Rescan)
+                .add_path(root.join("target/out.js")),
+            "rescan on filtered noise",
+        );
+        let mut observed = synthetic(&root);
+        let before = observed.drain().generation;
+        observed.observe_event(
+            &Event::new(EventKind::Access(AccessKind::Read))
+                .set_flag(Flag::Rescan)
+                .add_path(root.join("target/out.js")),
+        );
+        let batch = observed.drain();
+        assert!(batch.generation > before && batch.full && observed.urgent);
+    }
+
+    /// Audit 2: a rename, move or delete of the root or an ancestor, in
+    /// notify 9's FSEvents shape (`info = "root changed"`) and inotify's
+    /// (an own-root event with no info), forces a full inventory at once.
+    /// The worker's next step then finds the root lost (`root_changed`).
+    #[test]
+    fn a_root_change_forces_an_urgent_full_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("work");
+        fs::create_dir(&root).unwrap();
+        let mut watch = synthetic(&root);
+        let parent = root.parent().unwrap().to_path_buf();
+        for (event, what) in [
+            (
+                Event::new(EventKind::Remove(RemoveKind::Folder)),
+                "FSEvents root removed",
+            ),
+            (
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From))),
+                "FSEvents root renamed",
+            ),
+            (
+                Event::new(EventKind::Remove(RemoveKind::Any)),
+                "FSEvents root changed, no hint",
+            ),
+        ] {
+            assert_urgent_full(
+                &mut watch,
+                event
+                    .clone()
+                    .set_info("root changed")
+                    .add_path(root.clone()),
+                what,
+            );
+            assert_urgent_full(
+                &mut watch,
+                event.set_info("root changed").add_path(parent.clone()),
+                what,
+            );
+        }
+        assert_urgent_full(
+            &mut watch,
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.clone()),
+            "inotify root deleted",
+        );
+        assert_urgent_full(
+            &mut watch,
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(root.clone()),
+            "inotify root moved",
+        );
+        // An ordinary change inside the root is debounced, not urgent.
+        fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+        watch.submit_event(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(root.join("a.js"))));
+        let batch = watch.drain();
+        assert!(!batch.full && !watch.urgent);
+        assert!(batch.paths.contains(Path::new("a.js")));
+    }
+
+    /// Audit 3: notify 9 reports each directory a recursive walk could not
+    /// watch. One inside an always-excluded subtree loses nothing and
+    /// leaves the watcher healthy; one elsewhere, or the watch limit
+    /// anywhere, degrades it with a typed reason.
+    #[test]
+    fn walk_errors_degrade_with_a_reason_unless_inside_excluded_subtrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("target/private")).unwrap();
+        fs::create_dir_all(root.join("src/private")).unwrap();
+        let error = |kind: notify::ErrorKind, path: &str| {
+            Err(notify::Error::new(kind).add_path(root.join(path)))
+        };
+        let watcher = |health: &Arc<WatcherHealth>| {
+            let watch = WatchSignals::construct(root.clone(), false, Arc::clone(health));
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&wakes);
+            watch.set_waker(Arc::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+            }));
+            (watch, wakes)
+        };
+        let denied = || notify::ErrorKind::Io(std::io::ErrorKind::PermissionDenied.into());
+
+        let health = Arc::new(WatcherHealth::default());
+        let (watch, wakes) = watcher(&health);
+        (watch.callback)(error(denied(), "target/private"));
+        assert!(!health.degraded(), "an excluded subtree's walk error");
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+        (watch.callback)(error(denied(), "src/private"));
+        let witness = health.witness();
+        assert!(witness.degraded);
+        assert_eq!(
+            witness.degraded_reason,
+            Some(WatcherDegradedReason::Runtime)
+        );
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        drop(watch);
+
+        let health = Arc::new(WatcherHealth::default());
+        let (mut watch, _) = watcher(&health);
+        (watch.callback)(error(notify::ErrorKind::MaxFilesWatch, "target/private"));
+        assert_eq!(
+            health.witness().degraded_reason,
+            Some(WatcherDegradedReason::WatchLimit)
+        );
+        let batch = watch.drain();
+        assert!(batch.full && watch.degraded());
+        // The first reason is sticky for the epoch.
+        (watch.callback)(error(denied(), "src/private"));
+        assert_eq!(
+            health.witness().degraded_reason,
+            Some(WatcherDegradedReason::WatchLimit)
+        );
+        health.reset();
+        assert_eq!(health.witness().degraded_reason, None);
+    }
+
+    /// A full native-watcher budget is reported as `budget`.
+    #[test]
+    fn a_full_native_budget_degrades_for_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let health = Arc::new(WatcherHealth::default());
+        let watch = WatchSignals::construct_in(
+            temp.path().to_path_buf(),
+            true,
+            Arc::clone(&health),
+            Arc::new(NativeBudget::new(0)),
+        );
+        assert!(watch.watcher.is_none());
+        assert_eq!(
+            health.witness().degraded_reason,
+            Some(WatcherDegradedReason::Budget)
+        );
+        assert_eq!(
+            setup_reason(&notify::Error::path_not_found()),
+            WatcherDegradedReason::Registration
+        );
+        for limit in [
+            notify::ErrorKind::MaxFilesWatch,
+            notify::ErrorKind::WatchStartFailed,
+        ] {
+            assert_eq!(
+                setup_reason(&notify::Error::new(limit)),
+                WatcherDegradedReason::WatchLimit
+            );
+        }
+    }
+
+    /// A native watcher on `root` with its own budget, its initial full
+    /// inventory acknowledged.
+    fn native(root: &Path) -> WatchSignals {
+        let mut watch = WatchSignals::construct_in(
+            root.to_path_buf(),
+            true,
+            Arc::new(WatcherHealth::default()),
+            Arc::new(NativeBudget::new(4)),
+        );
+        assert!(watch.watching(), "no native watcher on {}", root.display());
+        crate::testing::wait_until("the initial inventory acknowledged", || {
+            let batch = watch.drain();
+            watch.acknowledge(&batch)
+        });
+        watch
+    }
+
+    /// Wait until `watch` has an urgent full inventory pending: only a
+    /// whole-checkout event (a rescan or a root change) makes one here.
+    fn wait_urgent(watch: &mut WatchSignals, what: &str) {
+        crate::testing::wait_until(what, || {
+            let batch = watch.drain();
+            batch.full && watch.urgent
+        });
+    }
+
+    /// Audits 2, 4 and 5 with real OS delivery: a checkout nested inside
+    /// another watched checkout sees its own edits, in its own root's path
+    /// form, and its own root change. Each checkout has its own notify
+    /// watcher, so FSEvents never coalesces the inner root into the outer
+    /// stream.
+    #[test]
+    fn a_nested_checkout_sees_its_own_edits_and_root_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer_root = fs::canonicalize(temp.path()).unwrap().join("outer");
+        let inner_root = outer_root.join("inner");
+        fs::create_dir_all(&inner_root).unwrap();
+        fs::write(inner_root.join("a.js"), "function before() {}\n").unwrap();
+        let mut outer = native(&outer_root);
+        let mut inner = native(&inner_root);
+        fs::write(inner_root.join("a.js"), "function after() {}\n").unwrap();
+        crate::testing::wait_until("the inner edit", || {
+            inner.drain().paths.contains(Path::new("a.js"))
+        });
+        crate::testing::wait_until("the outer copy of the inner edit", || {
+            outer.drain().paths.contains(Path::new("inner/a.js"))
+        });
+        fs::rename(&inner_root, outer_root.join("moved")).unwrap();
+        wait_urgent(&mut inner, "the inner root change");
+    }
+
+    /// Audit 2 with real OS delivery: deleting a watched root forces an
+    /// urgent full inventory.
+    #[test]
+    fn a_deleted_root_forces_an_urgent_full_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("work");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.js"), "function a() {}\n").unwrap();
+        let mut watch = native(&root);
+        fs::remove_dir_all(&root).unwrap();
+        wait_urgent(&mut watch, "the root deletion");
+    }
+
+    const LIMIT_CHILD: &str = "TRELLIS_TEST_OPEN_FILE_LIMIT_CHILD";
+
+    fn soft_open_files() -> libc::rlim_t {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur
+    }
+
+    /// Audit 3: the daemon raises a launchd-style soft `RLIMIT_NOFILE` of
+    /// 256 (21 FSEvents stream roots under notify 9) to the target, never
+    /// above the hard limit and never lowering it, and a native watcher then
+    /// registers. Runs in a child process, because the limit is process-wide.
+    #[test]
+    fn the_daemon_raises_a_low_open_file_limit() {
+        if std::env::var_os(LIMIT_CHILD).is_none() {
+            let name = format!(
+                "{}::the_daemon_raises_a_low_open_file_limit",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(LIMIT_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the child ran no test"
+            );
+            return;
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_max.min(256);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let raised = raise_open_file_limit().unwrap();
+        assert_eq!(raised, soft_open_files());
+        assert_eq!(raised, OPEN_FILE_TARGET.min(limit.rlim_max));
+        // At the target, every native watcher of a full daemon fits, with a
+        // producer pickup watch per checkout besides.
+        if raised == OPEN_FILE_TARGET {
+            let roots = usize::try_from(raised / 12).unwrap();
+            assert!(roots >= 2 * MAX_NATIVE_WATCHERS, "{roots} stream roots");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let health = Arc::new(WatcherHealth::default());
+        let watch = WatchSignals::construct_in(
+            fs::canonicalize(temp.path()).unwrap(),
+            true,
+            Arc::clone(&health),
+            Arc::new(NativeBudget::new(1)),
+        );
+        assert!(watch.watching() && !health.degraded());
+        // Never lowered, including past the target (on macOS, FSEvents may
+        // raise the soft limit again when its first stream starts).
+        let after = soft_open_files();
+        assert!(after >= raised);
+        assert_eq!(raise_open_file_limit(), Some(after));
     }
 }

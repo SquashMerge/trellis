@@ -288,24 +288,33 @@ impl Default for PickupWatch {
     }
 }
 
+/// Whether a watch event on the artifact's parent is a hint to look at the
+/// artifact named `name`. A failed watch is a hint too, and so is a rescan or
+/// a change to the parent itself, which notify 9 can report with no path or
+/// with the parent's path: neither may be dropped by the name filter (#1387).
+fn pickup_relevant(event: &notify::Result<Event>, name: &std::ffi::OsStr) -> bool {
+    match event {
+        Err(_) => true,
+        Ok(event) => {
+            event.need_rescan()
+                || event.paths.is_empty()
+                || event.info() == Some("root changed")
+                || (!matches!(event.kind, EventKind::Access(_))
+                    && event
+                        .paths
+                        .iter()
+                        .any(|path| path.file_name() == Some(name)))
+        }
+    }
+}
+
 fn arm(shared: &Shared, producer: &str, artifact: &Path) -> Option<RecommendedWatcher> {
     let parent = artifact.parent()?;
     let name: OsString = artifact.file_name()?.to_owned();
     let tx = shared.tx.clone();
     let producer = producer.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        let relevant = match &event {
-            // A failed watch is a hint too: look at the file.
-            Err(_) => true,
-            Ok(event) => {
-                !matches!(event.kind, EventKind::Access(_))
-                    && event
-                        .paths
-                        .iter()
-                        .any(|path| path.file_name() == Some(name.as_os_str()))
-            }
-        };
-        if relevant {
+        if pickup_relevant(&event, &name) {
             let _ = tx.send(Msg::Event(producer.clone()));
         }
     })
@@ -463,4 +472,50 @@ fn step_all(shared: &Shared, host: &dyn Host, intervals: &Intervals, now: Instan
 #[cfg(test)]
 pub(super) fn parse_intervals(raw: &str) -> Option<Intervals> {
     Intervals::from_json(raw)
+}
+
+#[cfg(test)]
+mod relevance_tests {
+    use super::*;
+    use notify::event::{AccessKind, DataChange, ModifyKind, RemoveKind, RenameMode};
+    use std::path::PathBuf;
+
+    /// #1387: notify 9 can send a rescan with no path, or a root change at
+    /// the watched parent. Both are hints; another file's change is not.
+    #[test]
+    fn rescans_and_parent_changes_are_hints_and_other_names_are_not() {
+        let name = std::ffi::OsStr::new("index.scip");
+        let hint = |event: Event| pickup_relevant(&Ok(event), name);
+        assert!(hint(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+        assert!(hint(
+            Event::new(EventKind::Other)
+                .set_flag(notify::event::Flag::Rescan)
+                .add_path(PathBuf::from("/"))
+        ));
+        assert!(hint(
+            Event::new(EventKind::Remove(RemoveKind::Folder))
+                .set_info("root changed")
+                .add_path(PathBuf::from("/w/out"))
+        ));
+        assert!(hint(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .set_info("root changed")
+                .add_path(PathBuf::from("/w/out"))
+        ));
+        assert!(hint(
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(PathBuf::from("/w/out/index.scip"))
+        ));
+        assert!(pickup_relevant(&Err(notify::Error::generic("lost")), name));
+        assert!(!hint(
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(PathBuf::from("/w/out/other.scip"))
+        ));
+        assert!(!hint(
+            Event::new(EventKind::Access(AccessKind::Read))
+                .add_path(PathBuf::from("/w/out/index.scip"))
+        ));
+    }
 }
