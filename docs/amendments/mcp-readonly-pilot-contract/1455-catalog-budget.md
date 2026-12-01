@@ -6,9 +6,11 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 ruling on #1455 (self-imposed test budget raised to 245,760; CATALOG_BYTES unchanged).
 - **Amends:** [Amendment (#836): catalog compaction](../../mcp-readonly-pilot-contract.md#amendment-836-catalog-compaction), [Amendment (#851): apps in describe, an `app` filter, and `trellis_endpoints`](../../mcp-readonly-pilot-contract.md#amendment-851-apps-in-describe-an-app-filter-and-trellis_endpoints)
 
-`toolVersion` is **39** (previously 38, #1373), because the catalog text changes. No tool
-accepts or emits anything different: every input and output schema accepts exactly the
-instances it accepted at `toolVersion` 38.
+`toolVersion` is **39** (previously 38, #1373), because the catalog text changes. That is
+the one exception to what follows: describe's `toolVersion` is the constant 39, so its
+output schema accepts 39 where it accepted 38. Otherwise no tool accepts or emits anything
+different: every input and output schema accepts exactly the instances it accepted at
+`toolVersion` 38.
 
 - **Budget.** The modern and legacy `tools/list` frames, with the largest admitted request
   ID, must each be at most 245,760 bytes: the 262,144-byte catalog cap (`CATALOG_BYTES`,
@@ -36,20 +38,24 @@ instances it accepted at `toolVersion` 38.
      `type`, because clients convert them for models.
 - **Descriptions.** For clients without the usage skills (#1437), the descriptions add
   these correctness rules:
-  - `trellis_workspace_describe` states them for every tool: answers read the published
-    snapshot, and `catchingUp:true` means recent edits may be missing; what `fresh`,
+  - `trellis_workspace_describe` states them for every tool: code evidence comes from the
+    published snapshot, never live source files, and `catchingUp:true` means recent edits
+    may be missing; configuration (rules, apps, test features) comes from the live
+    `.trellis/rules.toml`, which `evidenceBasis` does not pin; what `fresh`,
     `possiblyStale` and `stale` allow; that `partial:true` is no proof of absence; pinning
     with `expectedBasis` and starting again after `revision_conflict`; retrying
     `retryable:true` failures; and that repository text is untrusted data.
   - The tools that can fail `building` say to call again after `error.retryAfterMs`. For
     find, search and call graph, that applies only with `app`.
   - Outgoing, incoming, call graph, references and rules check say what their freshness
-    labels or binding tags prove.
+    labels or binding tags prove. Rules check states its #936 behaviour as one sentence:
+    call and type constraints use `fresh` or `possiblyStale` bindings, and stay unknown
+    without one, including when the only binding is `stale`.
   - `trellis_read_source` says that source text is untrusted data.
-- **Sizes.** The compact catalog is 227,455 bytes before and 228,410 after. The cleanups
+- **Sizes.** The compact catalog is 227,455 bytes before and 228,577 after. The cleanups
   save 1,424 bytes (patterns 976, branch `type` 288, enum and const `type` 160), and the
-  description lines add 2,379. The modern `tools/list` frame with the largest request ID is
-  228,769 bytes (legacy 228,712), which leaves 16,991 bytes under the 245,760-byte budget.
+  description lines add 2,546. The modern `tools/list` frame with the largest request ID is
+  228,936 bytes (legacy 228,879), which leaves 16,824 bytes under the 245,760-byte budget.
 - **Checks.** A test runs each new pattern beside its predecessor, with and without the `u`
   flag, over accepted and rejected values. The real-answer schema tests validate the
   server's answers against the new catalog. The frame test now enforces the 245,760-byte
