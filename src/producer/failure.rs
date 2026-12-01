@@ -33,7 +33,11 @@ pub fn node_heap_exhausted(producer: &str, diagnostics: &Diagnostics) -> bool {
 }
 
 fn exit_text(diagnostics: &Diagnostics) -> String {
-    let exit = &diagnostics.exit;
+    exit_label(&diagnostics.exit)
+}
+
+/// `code <n>`, `signal <NAME>`, or `unknown` when the exit was not observed.
+pub fn exit_label(exit: &super::ExitReport) -> String {
     match (exit.code, &exit.signal_name, exit.signal) {
         (Some(code), _, _) => format!("code {code}"),
         (None, Some(name), _) => format!("signal {name}"),
@@ -48,6 +52,18 @@ fn cut(line: &str) -> String {
         end -= 1;
     }
     line[..end].to_owned()
+}
+
+/// The last `MAX_LINES` non-empty lines of a stderr tail, each cut to `MAX_LINE_BYTES`.
+pub fn last_lines(tail: &str) -> Vec<String> {
+    let lines: Vec<&str> = tail
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(MAX_LINES)..]
+        .iter()
+        .map(|line| cut(line))
+        .collect()
 }
 
 /// A V8 GC trace line: `[pid:0x...]   143012 ms: Mark-Compact ...`.

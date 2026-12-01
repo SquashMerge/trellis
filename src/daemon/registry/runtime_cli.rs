@@ -111,6 +111,7 @@ impl CheckoutRuntime {
                 let name = producer["name"].as_str().unwrap_or_default().to_owned();
                 producer["pickup"] = self.pickup.status(&resources.store, &name);
                 producer["autoRun"] = self.auto_run_status(&name, &status_run);
+                producer["resident"] = self.resident.status(&name);
             }
         }
         Ok(status)

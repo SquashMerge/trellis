@@ -657,6 +657,47 @@ fn auto_owner_names_neither_start_run_nor_watch() {
     assert!(!auto.contains("watch"), "auto.rs consults a watcher");
 }
 
+/// Resident servers (#1420): a server process is created only through `spawn_resident`, which
+/// only the resident owner calls; a server is lent only to the run path; the policy that keeps
+/// servers comes only from the automatic owner, through the registry; and the owner learns
+/// nothing from a watcher.
+#[test]
+fn resident_servers_start_only_through_their_owner() {
+    let files = production(|_| true, false);
+    let naming = |word: &str| -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| whole_words(text, word) > 0)
+            .map(|(file, _)| file.clone())
+            .collect()
+    };
+    assert_eq!(
+        naming("spawn_resident"),
+        ["src/producer/exec.rs", "src/producer/resident.rs"],
+        "spawn_resident is reachable from exec.rs (definition) and resident.rs only"
+    );
+    for file in naming("acquire_server") {
+        assert!(
+            file == "src/producer/resident.rs" || file == "src/producer/run.rs",
+            "{file} acquires a resident server outside the run path"
+        );
+    }
+    assert_eq!(
+        naming("retain_resident"),
+        ["src/daemon/registry.rs", "src/producer/auto.rs"],
+        "only the automatic owner's runtime seam sets the resident policy"
+    );
+    let (_, resident) = files
+        .iter()
+        .find(|(file, _)| file == "src/producer/resident.rs")
+        .unwrap();
+    assert!(
+        !resident.contains("watch"),
+        "resident.rs consults a watcher"
+    );
+    assert_eq!(whole_words(resident, "start_run"), 0);
+}
+
 /// The body of the first `fn name(` item in `text`, braces included.
 fn fn_body<'a>(text: &'a str, name: &str) -> &'a str {
     let start = text
