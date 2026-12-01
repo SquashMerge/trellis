@@ -18,10 +18,10 @@ EXCLUSIONS = ("notRequested", "unsupported", "failed")
 DESCRIPTOR_KEYS = frozenset({
     "formatVersion", "trustOrigin", "profileId", "decoderVersion", "producer", "sourceSet",
     "sourceRevision", "sourceManifestHash", "components", "metadata", "completion", "totals",
-    "pages", "artifacts", "generation",
+    "pages", "artifacts", "generation", "delta",
 })
 HEADER_KEYS = DESCRIPTOR_KEYS - {
-    "formatVersion", "completion", "totals", "pages", "artifacts", "generation"}
+    "formatVersion", "completion", "totals", "pages", "artifacts", "generation", "delta"}
 
 
 def canonical(value):
@@ -90,7 +90,8 @@ def write_batch(out_dir, header, sources, coverage, artifacts, rows_per_page=MAX
 
     `header` holds the descriptor keys that are not derived (HEADER_KEYS).
     `sources` rows: byteLength, contentHash, language, relativePath.
-    `coverage` rows: artifact (ordinal or None), exclusion (or None), language, relativePath.
+    `coverage` rows: artifact (ordinal or None), exclusion (or None), language, relativePath;
+    `inherited` is added as false (an emitted batch is never a delta, #1416).
     `artifacts`: dicts with `language` and either `data` (bytes, written to
     `artifact-<ordinal>.scip`) or `relativePath`, `byteLength` and `sha256` for a file
     that already exists. `root` is the workspace root that descriptor paths are
@@ -105,7 +106,10 @@ def write_batch(out_dir, header, sources, coverage, artifacts, rows_per_page=MAX
         raise ValueError("at least one artifact is required")
     check_strictly_sorted(sources, "source")
     check_strictly_sorted(coverage, "coverage")
+    coverage = [{**row, "inherited": row.get("inherited", False)} for row in coverage]
     for row in coverage:
+        if row["inherited"] is not False:
+            raise ValueError("an emitted batch is never a delta")
         if (row["artifact"] is None) == (row["exclusion"] is None):
             raise ValueError("coverage row needs exactly one of artifact or exclusion")
         if row["exclusion"] is not None and row["exclusion"] not in EXCLUSIONS:
@@ -145,12 +149,14 @@ def write_batch(out_dir, header, sources, coverage, artifacts, rows_per_page=MAX
         "formatVersion": FORMAT_VERSION, **header,
         "completion": "complete" if excluded == 0 else "partial",
         "totals": {"sourceDocuments": len(sources), "coveredDocuments": len(coverage) - excluded,
-                   "excludedDocuments": excluded,
+                   "excludedDocuments": excluded, "inheritedDocuments": 0,
                    "pageBytes": sum(entry["byteLength"] for entry in page_entries),
                    "artifactBytes": sum(entry["byteLength"] for entry in artifact_entries)},
         "pages": page_entries, "artifacts": artifact_entries,
         # Required and nullable: an emitted batch is external, never Trellis-generated.
         "generation": None,
+        # Required and nullable: an emitted batch is full, never a delta (#1416).
+        "delta": None,
     }
     data = canonical(descriptor)
     path = out_dir / "descriptor.json"

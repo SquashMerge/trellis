@@ -3,7 +3,7 @@
 //! The grammar, the producer pin check, the context profile and the checks over bytes, limits
 //! and the captured revision are in `crate::batch_descriptor`, re-exported here.
 pub use crate::batch_descriptor::{
-    ArtifactEntry, CoverageRow, Descriptor, DescriptorComponents, DescriptorMetadata,
+    ArtifactEntry, CoverageRow, DeltaBase, Descriptor, DescriptorComponents, DescriptorMetadata,
     DescriptorProducer, DescriptorSourceSet, Disposition, ExclusionReason, FORMAT_VERSION,
     Generation, GenerationComponent, GenerationOrigin, GenerationRuntime, GenerationTrust,
     IdentityKind, ImportOrigin, Page, PageEntry, PageKind, ProducerManifestHasher, RowOrder,

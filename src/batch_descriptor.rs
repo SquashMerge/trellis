@@ -91,6 +91,9 @@ pub struct Totals {
     pub source_documents: u64,
     pub covered_documents: u64,
     pub excluded_documents: u64,
+    /// Coverage rows that inherit their base disposition; zero unless the batch is a delta
+    /// (#1416).
+    pub inherited_documents: u64,
     pub page_bytes: u64,
     pub artifact_bytes: u64,
 }
@@ -152,6 +155,18 @@ pub struct Descriptor {
     /// means an external batch.
     #[serde(deserialize_with = "nullable")]
     pub generation: Option<Generation>,
+    /// The full base batch a delta batch inherits from (#1416). Required on every descriptor;
+    /// `null` means a full batch.
+    #[serde(deserialize_with = "nullable")]
+    pub delta: Option<DeltaBase>,
+}
+
+/// The base a delta batch names: one full batch of the same producer (#1416).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeltaBase {
+    pub base_descriptor_sha256: String,
+    pub base_source_revision: String,
 }
 
 /// The origin of an import as the worker sees it: external, or one of the generated origins.
@@ -436,6 +451,7 @@ impl Descriptor {
                 .totals
                 .covered_documents
                 .checked_add(self.totals.excluded_documents)
+                .and_then(|rows| rows.checked_add(self.totals.inherited_documents))
                 != Some(coverage_rows)
         {
             return Err(admission("page totals"));
@@ -443,7 +459,29 @@ impl Descriptor {
         if (self.completion == Completion::Complete) != (self.totals.excluded_documents == 0) {
             return Err(admission("coverage completion"));
         }
-        Ok(())
+        self.check_delta()
+    }
+
+    /// The delta key's shape (#1416): a full batch inherits nothing; a delta names a well-formed
+    /// base and is written by a Trellis run. The base itself is checked against the index.
+    pub fn check_delta(&self) -> Result<()> {
+        match &self.delta {
+            None if self.totals.inherited_documents != 0 => Err(admission("delta base")),
+            None => Ok(()),
+            Some(base) => {
+                let run = self
+                    .generation
+                    .as_ref()
+                    .is_some_and(|generation| generation.origin == GenerationOrigin::TrellisRun);
+                if !run
+                    || !hexhash(&base.base_descriptor_sha256)
+                    || base.base_source_revision.is_empty()
+                {
+                    return Err(admission("delta base"));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Check 5: artifact entries and totals.
@@ -543,6 +581,8 @@ pub struct CoverageRow {
     pub artifact: Option<u32>,
     #[serde(deserialize_with = "nullable")]
     pub exclusion: Option<ExclusionReason>,
+    /// The document keeps its base batch's disposition (#1416); only a delta has such rows.
+    pub inherited: bool,
     pub language: String,
     pub relative_path: String,
 }
@@ -550,16 +590,21 @@ pub struct CoverageRow {
 /// What a coverage row says about its document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
-    Covered { artifact: u32 },
+    Covered {
+        artifact: u32,
+    },
     Excluded(ExclusionReason),
+    /// The delta's base disposition applies (#1416).
+    Inherited,
 }
 
 impl CoverageRow {
-    /// Exactly one of `artifact` and `exclusion` is non-null.
+    /// Exactly one of `artifact`, `exclusion` and `inherited` is set.
     pub fn disposition(&self) -> Result<Disposition> {
-        match (self.artifact, self.exclusion) {
-            (Some(artifact), None) => Ok(Disposition::Covered { artifact }),
-            (None, Some(reason)) => Ok(Disposition::Excluded(reason)),
+        match (self.artifact, self.exclusion, self.inherited) {
+            (Some(artifact), None, false) => Ok(Disposition::Covered { artifact }),
+            (None, Some(reason), false) => Ok(Disposition::Excluded(reason)),
+            (None, None, true) => Ok(Disposition::Inherited),
             _ => Err(admission("coverage disposition")),
         }
     }
