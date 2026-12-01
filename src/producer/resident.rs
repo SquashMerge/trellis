@@ -14,6 +14,7 @@ use super::auto_gate::{self, Gate, Probes};
 use super::exec::{self, ProducerSpec, ResidentProcess};
 use super::failure;
 use super::profiles::Target;
+pub use super::state::ResidentRecord;
 use super::state::StateDir;
 use super::{ExitReport, GroupStatus, ProcessIdentity};
 use crate::native_ids::canonical;
@@ -161,14 +162,14 @@ pub trait Spawner: Send + Sync {
 }
 
 /// A server directory found at activation: `(producer, serverId, server.json bytes)`.
-pub type Leftover = (String, String, Option<Vec<u8>>);
+pub type Leftover = (String, String, ResidentRecord);
 
 /// The servers' private directories: `<producer state>/resident/<producer>/<serverId>/`.
 pub trait ServerDirs: Send + Sync {
     fn create(&self, producer: &str, server_id: &str) -> Result<PathBuf>;
     fn write_record(&self, record: &ServerRecord) -> Result<()>;
     fn remove(&self, producer: &str, server_id: &str) -> Result<()>;
-    /// Every server directory, as `(producer, serverId, server.json bytes)`.
+    /// Every server directory, as `(producer, serverId, server.json)`.
     fn leftovers(&self) -> Result<Vec<Leftover>>;
 }
 
@@ -179,11 +180,18 @@ pub struct ServerRecord {
     pub server_id: String,
     pub producer: String,
     pub key: String,
-    pub process: ProcessIdentity,
+    /// The spawned group, once there is one.
+    pub process: Option<ProcessIdentity>,
     pub started_at: u64,
-    /// `running`, or `abandoned` once a later activation found it left by a crash.
+    /// `preparing` (nothing spawned yet), `spawning` (a spawn may have happened), `running`,
+    /// or `abandoned` once a later activation found it left by a crash.
     pub state: String,
 }
+
+const PREPARING: &str = "preparing";
+const SPAWNING: &str = "spawning";
+const RUNNING: &str = "running";
+const ABANDONED: &str = "abandoned";
 
 pub(crate) struct Deps {
     pub clock: Arc<dyn Clock>,
@@ -882,14 +890,21 @@ struct Start<'a> {
     cancel: &'a AtomicBool,
 }
 
-/// Why a prepared start must not spawn: the owner closed, a stop was asked for, the run was
-/// cancelled or its deadline passed. `None` lets it spawn.
+/// Why a prepared start must not spawn: the owner closed, the producer is no longer retained,
+/// a stop was asked for, the run was cancelled or its deadline passed. `None` lets it spawn.
+/// Read under the owner's lock just before the spawn.
 fn start_refused(core: &Core, start: &Start<'_>) -> Option<StopReason> {
     let mut st = core.lock();
     let closed = st.closed;
+    let retained = matches!(st.policy.get(start.producer), Retained::Allowed { .. });
     let server = st.server_mut(start.producer, start.id)?;
     if closed {
         return Some(StopReason::requested("stopped: runtime closing"));
+    }
+    // The policy may have changed while preparing: the monitor does not look at a server that
+    // has no process yet, so this is the check that keeps it from being spawned.
+    if !retained {
+        return Some(StopReason::requested("stopped: not retained"));
     }
     if let Some(stop) = server.stop.take() {
         return Some(stop);
@@ -937,7 +952,20 @@ fn abandon_start(core: &Core, start: &Start<'_>, reason: StopReason, spawned: Op
 fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshake: Handshake) {
     let deps = &core.deps;
     let (producer, id) = (start.producer, start.id);
-    let prepared = deps.dirs.create(producer, id).and_then(|dir| prepare(&dir));
+    let record = |state: &str, process: Option<ProcessIdentity>| ServerRecord {
+        server_id: id.to_owned(),
+        producer: producer.to_owned(),
+        key: start.key.to_owned(),
+        process,
+        started_at: deps.clock.epoch_ms(),
+        state: state.to_owned(),
+    };
+    // `preparing` proves to a later sweep that nothing was spawned yet; a directory without a
+    // record never got this far.
+    let prepared = deps.dirs.create(producer, id).and_then(|dir| {
+        deps.dirs.write_record(&record(PREPARING, None))?;
+        prepare(&dir)
+    });
     let spec = match prepared {
         Ok(spec) => spec,
         Err(error) => {
@@ -949,6 +977,12 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
     if let Some(reason) = start_refused(core, start) {
         return abandon_start(core, start, reason, None);
     }
+    // From here a crash may leave a process the record cannot name: a sweep keeps it.
+    if let Err(error) = deps.dirs.write_record(&record(SPAWNING, None)) {
+        let code = super::run::typed_code(&error).0;
+        let reason = StopReason::failure(format!("start failed: {code}"));
+        return abandon_start(core, start, reason, None);
+    }
     let mut process = match deps.spawner.spawn(&spec) {
         Ok(process) => process,
         Err(error) => {
@@ -957,15 +991,10 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
             return abandon_start(core, start, reason, None);
         }
     };
-    let record = ServerRecord {
-        server_id: id.to_owned(),
-        producer: producer.to_owned(),
-        key: start.key.to_owned(),
-        process: process.identity(),
-        started_at: deps.clock.epoch_ms(),
-        state: "running".to_owned(),
-    };
-    if let Err(error) = deps.dirs.write_record(&record) {
+    if let Err(error) = deps
+        .dirs
+        .write_record(&record(RUNNING, Some(process.identity())))
+    {
         let code = super::run::typed_code(&error).0;
         let stopped = process.stop();
         let reason = StopReason::failure(format!("start failed: {code}"));
@@ -1238,27 +1267,46 @@ fn monitor(core: &Arc<Core>) {
     }
 }
 
-/// Crash recovery at activation (T06 as amended by #1420): a leftover whose group no process
-/// has any more is removed; one whose group still exists is marked `abandoned` and left. Its
-/// group is never signalled (#624): its server exits when its stdin closes, which the crash did.
+/// Crash recovery at activation (T06 as amended by #1420). A leftover is removed only with
+/// proof that no server of it can be running: no `server.json` (the directory was created and
+/// nothing else happened), a `preparing` record (nothing was spawned), or a record whose group
+/// no process has any more (a signal-0 probe that delivers nothing). A record that cannot be
+/// read, does not parse or names no group after a spawn may have happened is kept, as is the
+/// worktree; a live group's record is marked `abandoned`. No group is ever signalled (#624):
+/// a server exits when its stdin closes, which the crash did.
 fn sweep(deps: &Deps) {
     let Ok(leftovers) = deps.dirs.leftovers() else {
         return;
     };
-    for (producer, id, bytes) in leftovers {
-        let record = bytes
-            .and_then(|bytes| serde_json::from_slice::<ServerRecord>(&bytes).ok())
-            .filter(|record| record.producer == producer && record.server_id == id);
-        match record {
-            Some(mut record) if deps.spawner.group_exists(record.process.pgid) => {
-                if record.state != "abandoned" {
-                    record.state = "abandoned".to_owned();
-                    let _ = deps.dirs.write_record(&record);
+    for (producer, id, read) in leftovers {
+        let record = match read {
+            ResidentRecord::Absent => {
+                let _ = deps.dirs.remove(&producer, &id);
+                continue;
+            }
+            ResidentRecord::Unreadable => continue,
+            ResidentRecord::Present(bytes) => {
+                match serde_json::from_slice::<ServerRecord>(&bytes) {
+                    Ok(record) if record.producer == producer && record.server_id == id => record,
+                    // Malformed or another server's: nothing is proven.
+                    _ => continue,
                 }
             }
-            _ => {
+        };
+        match record.process {
+            _ if record.state == PREPARING => {
                 let _ = deps.dirs.remove(&producer, &id);
             }
+            Some(process) if !deps.spawner.group_exists(process.pgid) => {
+                let _ = deps.dirs.remove(&producer, &id);
+            }
+            Some(_) if record.state != ABANDONED => {
+                let _ = deps.dirs.write_record(&ServerRecord {
+                    state: ABANDONED.to_owned(),
+                    ..record
+                });
+            }
+            _ => {}
         }
     }
 }

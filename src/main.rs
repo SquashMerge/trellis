@@ -1186,7 +1186,12 @@ async fn run_daemon() -> Result<()> {
             Ok("econnaborted") => Some(libc::ECONNABORTED),
             _ => None,
         };
-    let stop = loop {
+    // Everything from here on runs inside `served`, so every exit, an early `?` included,
+    // reaches the one epilogue below (#1420).
+    let mut stop = None;
+    let mut stopping = None;
+    let served = async {
+    stop = loop {
         tokio::select! {
             stop = stop_receiver.recv() => break stop,
             result = &mut idle => { result.map_err(|e| anyhow::anyhow!("{}", e.reason()))?; break None; }
@@ -1248,7 +1253,7 @@ async fn run_daemon() -> Result<()> {
     drop(idle);
     // The listener now only answers `daemon_stopping`, until the owner
     // releases the socket and election lock below (#1293).
-    let stopping = tokio::spawn(answer_stopping(listener));
+    stopping = Some(tokio::spawn(answer_stopping(listener)));
     if let Some(stop) = &stop {
         sockets.remove(&stop.session);
     }
@@ -1284,14 +1289,23 @@ async fn run_daemon() -> Result<()> {
     if stop.is_some() {
         registry::CheckoutRegistry::shutdown(registry.clone()).await?;
     }
-    // Resident servers are stopped and their records settled before the socket and election
-    // lock are released (#1420).
-    registry::CheckoutRegistry::wait_resident_servers(registry.clone()).await?;
-    drop(browser);
-    drop(registry);
-    stopping.abort();
-    let _ = stopping.await;
-    drop(owner);
+    Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    daemon_epilogue(
+        served,
+        registry::CheckoutRegistry::wait_resident_servers(registry.clone()),
+        async move {
+            drop(browser);
+            drop(registry);
+            if let Some(stopping) = stopping {
+                stopping.abort();
+                let _ = stopping.await;
+            }
+            drop(owner);
+        },
+    )
+    .await?;
     if let Some(mut stop) = stop {
         // Acknowledgment proves this elected owner released its socket/lock.
         // Another client may already be starting a successor.
@@ -1305,6 +1319,20 @@ async fn run_daemon() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The one exit of an elected daemon once its registry exists (#1420), on the normal path and
+/// on every error path: `drain` (every resident server stopped and its record settled) runs
+/// before `release` gives up the socket and election lock, and the first error, the serving
+/// one before the drain's, is returned only after both.
+async fn daemon_epilogue(
+    served: Result<()>,
+    drain: impl std::future::Future<Output = Result<()>>,
+    release: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let drained = drain.await;
+    release.await;
+    served.and(drained)
 }
 
 /// A candidate that lost the election exits 0; say why on stderr (#1293).
@@ -1698,4 +1726,54 @@ fn metrics_test_duration(name: &str) -> Option<Duration> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
+}
+
+#[cfg(test)]
+mod daemon_epilogue_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Run the epilogue with a serving result and a drain result, recording the order of the
+    /// drain and the release.
+    fn run(served: Result<()>, drained: Result<()>) -> (Result<()>, Vec<&'static str>) {
+        let order = Mutex::new(Vec::new());
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(daemon_epilogue(
+                served,
+                async {
+                    order.lock().unwrap().push("drain");
+                    drained
+                },
+                async {
+                    order.lock().unwrap().push("release");
+                },
+            ));
+        (result, order.into_inner().unwrap())
+    }
+
+    /// The normal exit and every error exit drain the resident servers before the socket and
+    /// election lock are released, and the serving error wins (#1420).
+    #[test]
+    fn every_exit_drains_before_release_and_keeps_the_first_error() {
+        let (result, order) = run(Ok(()), Ok(()));
+        assert!(result.is_ok());
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(Err(anyhow::anyhow!("accept failed: EMFILE")), Ok(()));
+        assert_eq!(result.unwrap_err().to_string(), "accept failed: EMFILE");
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(
+            Err(anyhow::anyhow!("finish_owned failed")),
+            Err(anyhow::anyhow!("drain failed")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "finish_owned failed");
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(Ok(()), Err(anyhow::anyhow!("drain failed")));
+        assert_eq!(result.unwrap_err().to_string(), "drain failed");
+        assert_eq!(order, ["drain", "release"]);
+    }
 }

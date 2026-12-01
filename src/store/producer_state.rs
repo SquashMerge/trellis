@@ -262,8 +262,19 @@ fn corrupt(what: &str) -> anyhow::Error {
     anyhow::anyhow!("{PRODUCER_STATE_CORRUPT}: {what}")
 }
 
-/// A resident server directory: `(producer, serverId, server.json bytes)` (#1420).
-pub type ResidentDir = (String, String, Option<Vec<u8>>);
+/// What a resident server directory's `server.json` read found (#1420).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentRecord {
+    /// No `server.json`: the directory was created and nothing else happened.
+    Absent,
+    /// It exists but cannot be read: an I/O error, a symlink or not a regular file, or over
+    /// 64 KiB. Nothing about the server can be proven from it.
+    Unreadable,
+    Present(Vec<u8>),
+}
+
+/// A resident server directory: `(producer, serverId, server.json)` (#1420).
+pub type ResidentDir = (String, String, ResidentRecord);
 
 /// The producer state directory of one checkout.
 #[derive(Clone, Debug)]
@@ -608,9 +619,10 @@ impl StateDir {
         remove_tree(&self.resident_dir(producer, server_id)?)
     }
 
-    /// Every resident server directory, as `(producer, serverId, server.json)`. A record that
-    /// is missing, over 64 KiB or unreadable is `None`; an entry whose name is not a producer
-    /// slug and a server ID is skipped.
+    /// Every resident server directory, as `(producer, serverId, server.json)`. A missing
+    /// record is `Absent`; one that cannot be read, is not a regular file or is over 64 KiB is
+    /// `Unreadable`. An entry whose name is not a producer slug and a server ID is skipped, and
+    /// so is a producer directory that cannot be listed.
     pub fn resident_dirs(&self) -> Result<Vec<ResidentDir>> {
         use std::io::Read;
         let mut found = Vec::new();
@@ -633,22 +645,28 @@ impl StateDir {
                 if self.resident_dir(&name, &id).is_err() {
                     continue;
                 }
-                let record = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(server.path().join("server.json"))
-                    .ok()
-                    .and_then(|file| {
-                        let mut bytes = Vec::new();
-                        file.take(MAX_APPROVAL_BYTES + 1)
-                            .read_to_end(&mut bytes)
-                            .ok()?;
-                        (bytes.len() as u64 <= MAX_APPROVAL_BYTES).then_some(bytes)
-                    });
+                let path = server.path().join("server.json");
+                let record = match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ResidentRecord::Absent,
+                    Ok(meta) if meta.is_file() => fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&path)
+                        .ok()
+                        .and_then(|file| {
+                            let mut bytes = Vec::new();
+                            file.take(MAX_APPROVAL_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .ok()?;
+                            (bytes.len() as u64 <= MAX_APPROVAL_BYTES).then_some(bytes)
+                        })
+                        .map_or(ResidentRecord::Unreadable, ResidentRecord::Present),
+                    _ => ResidentRecord::Unreadable,
+                };
                 found.push((name.clone(), id, record));
             }
         }
-        found.sort();
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         Ok(found)
     }
 

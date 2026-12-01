@@ -238,10 +238,17 @@ impl ServerDirs for FakeDirs {
             let producer = producer?;
             for server in fs::read_dir(producer.path())? {
                 let server = server?;
+                let record = match fs::read(server.path().join("server.json")) {
+                    Ok(bytes) => ResidentRecord::Present(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        ResidentRecord::Absent
+                    }
+                    Err(_) => ResidentRecord::Unreadable,
+                };
                 found.push((
                     producer.file_name().into_string().unwrap(),
                     server.file_name().into_string().unwrap(),
-                    fs::read(server.path().join("server.json")).ok(),
+                    record,
                 ));
             }
         }
@@ -707,32 +714,39 @@ fn shutdown_stops_every_server_and_ends_the_monitor() {
 #[test]
 fn activation_sweeps_leftovers_without_signalling() {
     let base = tempfile::tempdir().unwrap();
-    let record = |id: &str, pgid: i32| ServerRecord {
+    let record = |id: &str, state: &str, pgid: Option<i32>| ServerRecord {
         server_id: id.to_owned(),
         producer: STUB.to_owned(),
         key: "k".to_owned(),
-        process: ProcessIdentity {
+        process: pgid.map(|pgid| ProcessIdentity {
             pgid,
             leader_start_time: 1,
-        },
+        }),
         started_at: NOW_MS,
-        state: "running".to_owned(),
+        state: state.to_owned(),
     };
-    let write = |id: &str, record: Option<ServerRecord>| {
+    let write = |id: &str, bytes: Option<Vec<u8>>| {
         let dir = base.path().join(STUB).join(id);
-        fs::create_dir_all(&dir).unwrap();
-        if let Some(record) = record {
-            fs::write(
-                dir.join("server.json"),
-                serde_json::to_vec(&record).unwrap(),
-            )
-            .unwrap();
+        fs::create_dir_all(dir.join("worktree")).unwrap();
+        if let Some(bytes) = bytes {
+            fs::write(dir.join("server.json"), bytes).unwrap();
         }
     };
-    let (live, gone, bare) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
-    write(&live, Some(record(&live, 77)));
-    write(&gone, Some(record(&gone, 78)));
+    let json = |record: ServerRecord| Some(serde_json::to_vec(&record).unwrap());
+    let id = |c: char| c.to_string().repeat(32);
+    let (live, gone, bare) = (id('a'), id('b'), id('c'));
+    let (preparing, spawning, malformed, unreadable, foreign) =
+        (id('d'), id('e'), id('f'), id('0'), id('1'));
+    write(&live, json(record(&live, "running", Some(77))));
+    write(&gone, json(record(&gone, "running", Some(78))));
     write(&bare, None);
+    write(&preparing, json(record(&preparing, "preparing", None)));
+    write(&spawning, json(record(&spawning, "spawning", None)));
+    write(&malformed, Some(b"{not json".to_vec()));
+    // Another server's record in this directory proves nothing about this one.
+    write(&foreign, json(record(&live, "running", Some(78))));
+    write(&unreadable, None);
+    fs::create_dir(base.path().join(STUB).join(&unreadable).join("server.json")).unwrap();
     let spawner = Arc::new(FakeSpawner::default());
     spawner.alive.lock().unwrap().insert(77);
     let h = H::with_dirs(base, spawner);
@@ -741,8 +755,24 @@ fn activation_sweeps_leftovers_without_signalling() {
         serde_json::from_slice(&fs::read(h.dirs.dir(STUB, &live).join("server.json")).unwrap())
             .unwrap();
     assert_eq!(kept.state, "abandoned");
+    // Removed only with proof: the group is gone, nothing was recorded, or nothing was spawned.
     assert!(!h.dirs.dir(STUB, &gone).exists());
     assert!(!h.dirs.dir(STUB, &bare).exists());
+    assert!(!h.dirs.dir(STUB, &preparing).exists());
+    // Kept, record and worktree, when nothing can be proven.
+    for kept in [&spawning, &malformed, &unreadable, &foreign] {
+        let dir = h.dirs.dir(STUB, kept);
+        assert!(dir.join("server.json").exists(), "{kept}");
+        assert!(dir.join("worktree").exists(), "{kept}");
+    }
+    assert_eq!(
+        fs::read(h.dirs.dir(STUB, &malformed).join("server.json")).unwrap(),
+        b"{not json"
+    );
+    let spawning: ServerRecord =
+        serde_json::from_slice(&fs::read(h.dirs.dir(STUB, &spawning).join("server.json")).unwrap())
+            .unwrap();
+    assert_eq!(spawning.state, "spawning");
     assert_eq!(h.spawner.count(), 0);
 }
 
@@ -976,13 +1006,52 @@ fn a_group_not_proven_empty_keeps_its_record_for_the_sweep() {
         let record: ServerRecord =
             serde_json::from_slice(&fs::read(h.dirs.dir(STUB, &id).join("server.json")).unwrap())
                 .unwrap();
-        assert_eq!(record.process.pgid, ctl.pgid, "{group:?}");
+        assert_eq!(record.process.unwrap().pgid, ctl.pgid, "{group:?}");
         assert!(h.dirs.dir(STUB, &id).join("worktree").exists());
         let status = h.status();
         assert_eq!(status["state"], "off");
         assert_eq!(
             status["lastExit"]["groupStatus"],
             serde_json::to_value(group).unwrap()
+        );
+    }
+}
+
+// --- The policy is rechecked before the spawn (review of #1446) ---
+
+#[test]
+fn a_producer_no_longer_retained_while_preparing_is_not_spawned() {
+    for revoked in [
+        Retained::Off,
+        Retained::NeedsApproval("no approval record".into()),
+    ] {
+        let h = Arc::new(H::new());
+        let (request, entered, release) = held_prepare("k");
+        let waiter = {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                h.owner
+                    .acquire_server(request, &AtomicBool::new(false))
+                    .err()
+            })
+        };
+        entered.recv().unwrap();
+        h.owner.retain(policy(revoked.clone()));
+        // The monitor does not look at a server with no process yet.
+        h.owner.settle();
+        release.send(()).unwrap();
+        let refusal = waiter.join().unwrap();
+        assert!(
+            matches!(refusal, Some(Refusal::NotRetained(_))),
+            "{revoked:?}: {refusal:?}"
+        );
+        assert_eq!(h.spawner.count(), 0, "{revoked:?}: nothing was spawned");
+        let status = h.status();
+        assert_eq!(status["consecutiveFailures"], 0);
+        assert_eq!(status["lastExit"]["reason"], "stopped: not retained");
+        assert_eq!(
+            fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
+            0
         );
     }
 }

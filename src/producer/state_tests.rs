@@ -1,7 +1,7 @@
 use super::process_info;
 use super::state::{
-    DaemonIdentity, PickupConfig, PickupEntry, RETAINED_RUNS, RunOrigin, RunRecord, RunState,
-    StateDir,
+    DaemonIdentity, MAX_APPROVAL_BYTES, PickupConfig, PickupEntry, RETAINED_RUNS, ResidentRecord,
+    RunOrigin, RunRecord, RunState, StateDir,
 };
 use super::{GroupStatus, ProcessIdentity, TrustProfile};
 use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -778,15 +778,43 @@ fn resident_dirs_are_private_listed_and_removed() {
     let bare = run_id(8);
     state.create_resident_dir("trellis-stub", &bare).unwrap();
     fs::create_dir_all(state.path().join("resident/trellis-stub/not-an-id")).unwrap();
+    let unreadable = run_id(9);
+    let unreadable_dir = state
+        .create_resident_dir("trellis-stub", &unreadable)
+        .unwrap();
+    fs::create_dir(unreadable_dir.join("server.json")).unwrap();
+    let oversized = run_id(10);
+    let oversized_dir = state
+        .create_resident_dir("trellis-stub", &oversized)
+        .unwrap();
+    fs::write(
+        oversized_dir.join("server.json"),
+        vec![b' '; MAX_APPROVAL_BYTES as usize + 1],
+    )
+    .unwrap();
     assert_eq!(
         state.resident_dirs().unwrap(),
         vec![
             (
                 "trellis-stub".to_owned(),
                 id.clone(),
-                Some(b"{\"a\":1}".to_vec())
+                ResidentRecord::Present(b"{\"a\":1}".to_vec())
             ),
-            ("trellis-stub".to_owned(), bare.clone(), None),
+            (
+                "trellis-stub".to_owned(),
+                bare.clone(),
+                ResidentRecord::Absent
+            ),
+            (
+                "trellis-stub".to_owned(),
+                unreadable.clone(),
+                ResidentRecord::Unreadable
+            ),
+            (
+                "trellis-stub".to_owned(),
+                oversized.clone(),
+                ResidentRecord::Unreadable
+            ),
         ]
     );
     assert!(state.create_resident_dir("../x", &id).is_err());

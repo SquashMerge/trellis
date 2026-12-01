@@ -66,9 +66,12 @@ a failed start, or a failed or timed-out ready handshake or use.
   counts the producer's consecutive failures. A completed use resets n. There is no
   terminal failed state. The count lives for the runtime's lifetime.
 - **Gates:** the D7 battery and load gates are checked at every server start.
-- **Crash recovery:** after a daemon crash, the next activation marks a leftover
-  `server.json` as `abandoned`. It removes the directory only once no process has the
-  recorded group ID, and it never signals the group (#624).
+- **Crash recovery:** after a daemon crash, the next activation never signals a
+  leftover's group (#624). It removes a leftover directory only with proof that no server
+  of it can be running: no `server.json` (nothing was recorded or started), a record still
+  `preparing` (nothing was spawned), or a record whose group ID no process has. A live
+  group's record is marked `abandoned` and kept. A record that cannot be read, does not
+  parse, or names no group after a spawn may have happened is kept with its worktree.
 
 **Processes.** A server is not a Trellis process. It opens no Trellis state, lock or
 socket, and publishes only through its run's FIFO import. Per active checkout runtime
@@ -84,5 +87,8 @@ rssBytes, peakRssBytes, memoryLimitBytes, consecutiveFailures, nextStartAt, last
 - Times are epoch milliseconds or null.
 
 **T02.** The producer-state folder also holds `resident/<producer>/<serverId>/` (with
-`server.json`, the worktree, `home/`, `tmp/` and the server's log). A server's directory
-is removed when it stops; the run sweep never touches it; GC removes it with the folder.
+`server.json`, the worktree, `home/`, `tmp/` and the server's log). `server.json` records
+the server's state (`preparing`, `spawning`, `running` or `abandoned`) and, once spawned,
+its group. When a server stops, its directory is removed only if its group is proven
+empty; otherwise the record and worktree stay for the activation sweep above. The run
+sweep never touches these directories; GC removes them with the folder.
