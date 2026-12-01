@@ -3,7 +3,7 @@
 - **Issue:** [#1265](https://github.com/SquashMerge/trellis/issues/1265)
 - **Owner ruling:** F1a, Cargo-accurate tables everywhere: normal and dev tables bind in lib/bin sources and build tables don't, which aligns the root rule with #772; no `build.rs` crate root for now; the underscore table spellings are read by the root and member parsers; members are the #772 set; a conflicting binding gets its own named reason (owner ruling 2026-11-20, item 3, on the Combine rules-language request; recorded on [#1265](https://github.com/SquashMerge/trellis/issues/1265))
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-20 ruling, item 3 (F1a).
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Semantic bindings (#523)](../../rules.md#semantic-bindings-523)
 
 This supersedes the "first Rust slice" text, from "The first Rust slice applies root
