@@ -1388,7 +1388,16 @@ impl<W: std::io::Write> Relay<'_, W> {
         self.forwarded
             .retain(|_, request| request.value.get("id") != Some(id));
         self.due.retain(|due| &due.id != id);
+        self.forget_overflow();
         self.cancel_on_daemon(id);
+    }
+
+    /// Drop the overflow marker of every stream that is no longer forwarded (#1456): a
+    /// stream's marker never outlives it, however it ended.
+    fn forget_overflow(&mut self) {
+        let forwarded = &self.forwarded;
+        self.overflowed
+            .retain(|relay| forwarded.contains_key(relay));
     }
 
     /// Whether an ID is outstanding: forwarded, or waiting for its decision.
@@ -1654,6 +1663,8 @@ impl<W: std::io::Write> Relay<'_, W> {
             .map(|(relay, _)| *relay)
             .collect();
         for relay in waiting {
+            // The backlog it overflowed belonged to the lost connection.
+            self.overflowed.remove(&relay);
             if self.forwarded[&relay].stream {
                 // Events published while no daemon was connected are lost: say
                 // so before the stream is reopened or ended (#1456).
@@ -1912,6 +1923,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                 }
             }
         }
+        self.forget_overflow();
         Ok(())
     }
 
@@ -3392,6 +3404,77 @@ mod reply_gate_tests {
         run_to_quiet(&mut relay);
         assert!(written(&mut relay).is_empty(), "events after the cancel");
         assert!(relay.forwarded.is_empty());
+    }
+
+    /// Many streams that overflow one after another, ended by a cancel, by the daemon's error
+    /// reply or by a lost daemon, leave no overflow marker behind.
+    #[test]
+    fn overflow_markers_never_outlive_their_streams() {
+        let fixture = Fixture::new();
+        let (mut relay, daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        // The daemon end reads everything forwarded, so the socket never fills.
+        let drain = std::thread::spawn(move || {
+            let mut daemon = daemon;
+            let _ = io::copy(&mut daemon, &mut io::sink());
+        });
+        let (replies_tx, replies) = std::sync::mpsc::channel::<DaemonReply>();
+        for id in 1..=30u64 {
+            fixture.write(&stream(id));
+            run_to_quiet(&mut relay);
+            let relay_id = *relay
+                .forwarded
+                .iter()
+                .find(|(_, f)| f.value["id"] == id)
+                .unwrap()
+                .0;
+            for _ in 0..=STREAM_BACKLOG {
+                replies_tx
+                    .send((
+                        0,
+                        Ok((relay_id, notification("notifications/events/event", id))),
+                    ))
+                    .unwrap();
+            }
+            relay.collect_replies(&replies).unwrap();
+            assert!(relay.overflowed.contains(&relay_id));
+            if id % 2 == 0 {
+                fixture.write(&format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{id}}}}}\n"
+                ));
+            } else {
+                let error = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32603,\"message\":\"Internal error\"}}}}"
+                );
+                replies_tx
+                    .send((0, Ok((relay_id, error.into_bytes()))))
+                    .unwrap();
+                relay.collect_replies(&replies).unwrap();
+            }
+            run_to_quiet(&mut relay);
+            written(&mut relay);
+            assert!(relay.forwarded.is_empty(), "stream {id} still forwarded");
+            assert!(relay.overflowed.is_empty(), "stream {id} left its marker");
+        }
+        // A lost daemon ends the last one.
+        fixture.write(&stream(99));
+        run_to_quiet(&mut relay);
+        let relay_id = *relay.forwarded.keys().next().unwrap();
+        for _ in 0..=STREAM_BACKLOG {
+            replies_tx
+                .send((
+                    0,
+                    Ok((relay_id, notification("notifications/events/event", 99))),
+                ))
+                .unwrap();
+        }
+        replies_tx
+            .send((0, Err(io::Error::from(io::ErrorKind::UnexpectedEof))))
+            .unwrap();
+        relay.collect_replies(&replies).unwrap();
+        run_to_quiet(&mut relay);
+        assert!(relay.forwarded.is_empty());
+        assert!(relay.overflowed.is_empty());
+        drain.join().unwrap();
     }
 
     /// When the daemon connection is lost, each open stream is told events may have been
