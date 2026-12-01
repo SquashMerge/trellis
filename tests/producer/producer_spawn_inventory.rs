@@ -441,6 +441,16 @@ fn spawn_sites_are_closed_inventory() {
     );
 }
 
+/// The reqwest sites of the opt-in OTLP exporter's client adapter (#1442): its client type,
+/// the builder with its no-redirect policy, and the request conversion. Telemetry is off
+/// unless the user names a collector endpoint.
+const OTLP_EXPORTER_REQWEST_SITES: [&str; 4] = [
+    "reqwest::blocking::Client)",
+    "reqwest::blocking::Client::builder()",
+    "reqwest::redirect::Policy::none()",
+    "reqwest::blocking::Request::try_from(",
+];
+
 #[test]
 fn download_clients_are_confined_to_explicit_model_management() {
     for (file, text) in production(|_| true, false) {
@@ -459,13 +469,28 @@ fn download_clients_are_confined_to_explicit_model_management() {
             );
         }
         // Only the explicit model installer may download (#594). All other
-        // source keeps the existing URL-parser-only exception.
+        // source keeps the existing URL-parser-only exception, and the opt-in
+        // OTLP span exporter (#1442, the owner's opt-in telemetry request of
+        // 2026-11-30) may post spans to the collector its user configured,
+        // through exactly these reqwest sites of its client adapter.
         for (at, _) in text.match_indices("reqwest") {
             let rest = &text[at..];
             assert!(
                 file == "src/model_management.rs"
-                    || (file == "src/mcp/session.rs" && rest.starts_with("reqwest::Url::parse(")),
-                "{file} uses reqwest outside explicit model management or URL parsing"
+                    || (file == "src/mcp/session.rs" && rest.starts_with("reqwest::Url::parse("))
+                    || (file == "src/telemetry.rs"
+                        && OTLP_EXPORTER_REQWEST_SITES
+                            .iter()
+                            .any(|site| rest.starts_with(site))),
+                "{file} uses reqwest outside explicit model management, URL parsing or the \
+                 opt-in OTLP exporter"
+            );
+        }
+        if file == "src/telemetry.rs" {
+            assert_eq!(
+                text.matches("reqwest").count(),
+                OTLP_EXPORTER_REQWEST_SITES.len(),
+                "the OTLP exporter's reqwest sites are a closed list (#1442)"
             );
         }
     }

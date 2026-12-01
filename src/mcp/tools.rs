@@ -390,6 +390,13 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
 fn spec(name: &str) -> Option<&'static ToolSpec> {
     SPECS.iter().find(|spec| spec.name == name)
 }
+/// The catalog's own spelling of a tool or prompt `name`, for a label that must never echo
+/// a caller's text (#1442).
+pub fn known_name(name: &str) -> Option<&'static str> {
+    spec(name).map(|spec| spec.name).or_else(|| {
+        (name == super::architecture::PROMPT_NAME).then_some(super::architecture::PROMPT_NAME)
+    })
+}
 /// The accepted and required argument fields of a known tool.
 #[cfg(test)]
 fn fields(name: &str) -> (&'static [&'static str], &'static [&'static str]) {

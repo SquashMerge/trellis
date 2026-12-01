@@ -195,6 +195,8 @@ Start `claude` in the repository and approve the server when asked. `claude mcp 
 
 **In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Agents get tools for finding symbols, reading source, following calls and references, and checking architecture rules. `trellis_workspace_describe` is the place to start: it reports what evidence each language has.
 
+**Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
+
 ## 5. Add semantic evidence
 
 Out of the box, Trellis knows what your code *says*: which functions exist and which calls are written where. That's **syntax evidence**. It doesn't know which function a call really reaches.
@@ -456,4 +458,5 @@ release archive.
 - [Known limitations](known-limitations.md)
 - [Rules reference](rules.md)
 - [Release builds](releases.md)
+- [Telemetry: exporting spans to an OTLP collector](telemetry.md)
 - [Optional local semantic search](../README.md#local-semantic-search)

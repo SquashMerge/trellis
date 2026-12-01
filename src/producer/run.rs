@@ -16,7 +16,7 @@ use super::state::{
 use super::worktree;
 use super::{
     Diagnostics, GroupStatus, NOT_CANCELLABLE, NOT_FOUND, PLAN_CHANGED, PRODUCER_BUSY,
-    ProcessIdentity, ROOT_CHANGED,
+    ProcessIdentity, ROOT_CHANGED, TrustProfile,
 };
 use crate::{
     semantic_batch::{
@@ -999,6 +999,22 @@ impl ProducerOwner {
             owner: self,
             run: active.clone(),
         };
+        let mut span = crate::telemetry::Span::start("trellis.producer.run");
+        span.label("trellis.producer", prepared.row.target.name());
+        span.label(
+            "trellis.producer.trust_profile",
+            match active.trust_profile {
+                TrustProfile::Restricted => "restricted",
+                TrustProfile::Trusted => "trusted",
+            },
+        );
+        span.label(
+            "trellis.producer.origin",
+            match active.origin {
+                RunOrigin::Manual => "manual",
+                RunOrigin::Auto => "auto",
+            },
+        );
 
         let (roots, identity) = store.state_topology();
         let state = StateDir::open(roots, identity)?;
@@ -1058,6 +1074,12 @@ impl ProducerOwner {
             Err(error) => run.finish_from_error(&error, None),
         };
         active.control().finished = true;
+        span.label("trellis.producer.result", finish.outcome);
+        span.outcome(if finish.state == RunState::Done {
+            "ok"
+        } else {
+            finish.error_code.as_deref().unwrap_or(finish.outcome)
+        });
         let failure = failure::summarize(
             &active.producer,
             finish.state != RunState::Done,

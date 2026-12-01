@@ -125,6 +125,9 @@ pub fn owned(mut command: std::process::Command) -> std::process::Command {
         .env_remove("TRELLIS_SEARCH_MODEL")
         .env_remove("TRELLIS_SEARCH_BACKEND")
         .env_remove("TRELLIS_INDEX_DIAGNOSTICS")
+        // A developer's own OTLP endpoint never receives a fixture's spans (#1442).
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
         .env(OWNER_PID_ENV, std::process::id().to_string());
     command
 }
