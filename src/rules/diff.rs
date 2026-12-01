@@ -1,0 +1,467 @@
+//! The architecture diff between two revisions (#1373): the production rule instances of two
+//! `rules check` evaluations under one rules file, compared by a portable identity.
+//!
+//! A deviation is `new` or `fixed` only when the source file's evidence on the side that lacks
+//! it is at least as good as on the side that has it; otherwise the change is `unconfirmed`,
+//! with the reasons. Missing evidence never makes a deviation look fixed (or new).
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const DIFF_VERSION: &str = "rules-diff:v1";
+
+/// Evidence entries each pair keeps in the two evaluations a diff compares: the most the core
+/// retains per edge, so a pair whose sites are all listed shows whether any is semantic.
+pub(crate) const DIFF_EVIDENCE: usize = 50;
+
+/// How well producer evidence covers one document at one revision, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SemanticStanding {
+    /// No selected producer evidence is served for the document.
+    None,
+    /// Evidence projected from an older semantic basis (#620).
+    Projected,
+    /// A selected current tuple that is partial.
+    Partial,
+    /// A selected current tuple that is complete.
+    Complete,
+}
+
+/// A document's `(language, path)`.
+pub(crate) type DocumentPath = (String, String);
+
+/// One revision's side of a diff: its `rules check` payload (production `instances`, with
+/// up to [`DIFF_EVIDENCE`] evidence entries each) and the semantic standing of every document.
+pub(crate) struct DiffSide<'a> {
+    pub(crate) check: &'a Value,
+    pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
+}
+
+/// A rule instance's identity across revisions: the portable exception key for pairs, and
+/// the declaration's SID for a declaration rule. Sorted by source path first.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    source_path: String,
+    source_language: String,
+    rule: String,
+    destination: String,
+    sid: String,
+}
+
+/// One identity's instances on one side, merged.
+struct Entry<'a> {
+    status: &'static str,
+    excepted: bool,
+    references: u64,
+    /// The first instance, which supplies identities, layers and the sample.
+    instance: &'a Value,
+    /// Any of its listed evidence is semantic, or some of its sites are not listed.
+    may_be_semantic: bool,
+}
+
+/// What one side knows about the sources and destinations its instances name.
+struct SideView<'a> {
+    entries: BTreeMap<Key, Entry<'a>>,
+    /// First-party unknown references from each source file.
+    unknown: BTreeMap<DocumentPath, u64>,
+    unknown_all: u64,
+    unknown_first_party: u64,
+    partial: BTreeSet<DocumentPath>,
+    standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
+    semantic: bool,
+}
+
+fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+    value[field]
+        .as_str()
+        .with_context(|| format!("store_unavailable: rules diff: {field} absent"))
+}
+
+fn path_of(identity: &Value) -> Result<DocumentPath> {
+    Ok((
+        text(identity, "language")?.to_owned(),
+        text(identity, "path")?.to_owned(),
+    ))
+}
+
+fn external(destination: &Value) -> bool {
+    destination["kind"] == "externalPackage"
+}
+
+/// A destination without its source set or SID: `{language,path}` for a module, the package
+/// tuple for an external package, null for an unresolved reference.
+fn portable_destination(destination: &Value) -> Result<Value> {
+    Ok(if destination.is_null() {
+        Value::Null
+    } else if external(destination) {
+        json!({"kind":"externalPackage","language":destination["language"],
+            "package":destination["package"],"standardLibrary":destination["standardLibrary"]})
+    } else {
+        let (language, path) = path_of(destination)?;
+        json!({"language":language,"path":path})
+    })
+}
+
+fn semantic_item(item: &Value) -> bool {
+    matches!(
+        item["kind"].as_str(),
+        Some("semanticBinding" | "typeRelationship")
+    )
+}
+
+fn status(value: &Value) -> Result<&'static str> {
+    Ok(match value["status"].as_str() {
+        Some("deviates") => "deviates",
+        Some("unknown") => "unknown",
+        Some("conforms") => "conforms",
+        _ => anyhow::bail!("store_unavailable: rules diff: invalid instance status"),
+    })
+}
+
+/// The worse of two statuses of one identity: deviates, then unknown, then conforms.
+fn worse(a: &'static str, b: &'static str) -> &'static str {
+    let rank = |status| match status {
+        "deviates" => 2,
+        "unknown" => 1,
+        _ => 0,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
+impl<'a> SideView<'a> {
+    fn of(side: &DiffSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
+        let mut entries: BTreeMap<Key, Entry<'a>> = BTreeMap::new();
+        let mut unknown = BTreeMap::new();
+        let (mut unknown_all, mut unknown_first_party) = (0u64, 0u64);
+        let mut semantic = false;
+        let instances = side.check["instances"]
+            .as_array()
+            .context("store_unavailable: rules diff: instances absent")?;
+        for instance in instances {
+            check()?;
+            let target = &instance["target"];
+            let (language, path) = path_of(target)?;
+            let rule = text(instance, "rule")?.to_owned();
+            let destination = &instance["destination"];
+            let layer_rule = matches!(rule.as_str(), "$layers" | "$external");
+            let key = Key {
+                source_path: path.clone(),
+                source_language: language.clone(),
+                destination: portable_destination(destination)?.to_string(),
+                sid: if layer_rule {
+                    String::new()
+                } else {
+                    text(target, "sid")?.to_owned()
+                },
+                rule,
+            };
+            let status = status(instance)?;
+            let excepted = instance["excepted"].as_bool().unwrap_or(false);
+            let references = instance["referenceCount"].as_u64().unwrap_or(0);
+            let evidence: Vec<&Value> = instance["evidence"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    instance["constraints"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|constraint| {
+                            constraint["evidence"].as_array().into_iter().flatten()
+                        }),
+                )
+                .collect();
+            let listed_semantic = evidence.iter().any(|item| semantic_item(item));
+            semantic |= listed_semantic;
+            let listed = instance["evidence"].as_array().map_or(0, Vec::len) as u64;
+            let may_be_semantic = listed_semantic || listed < references;
+            if status == "unknown" && !excepted {
+                unknown_all += references;
+                if !external(destination) {
+                    unknown_first_party += references;
+                    *unknown.entry((language, path)).or_insert(0) += references;
+                }
+            }
+            entries
+                .entry(key)
+                .and_modify(|entry| {
+                    entry.status = worse(entry.status, status);
+                    entry.excepted &= excepted;
+                    entry.references += references;
+                    entry.may_be_semantic |= may_be_semantic;
+                })
+                .or_insert(Entry {
+                    status,
+                    excepted,
+                    references,
+                    instance,
+                    may_be_semantic,
+                });
+        }
+        let partial = side.check["partialFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(path_of)
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            entries,
+            unknown,
+            unknown_all,
+            unknown_first_party,
+            partial,
+            standing: side.standing,
+            semantic,
+        })
+    }
+
+    /// An unexcepted production deviation.
+    fn deviates(&self, key: &Key) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.status == "deviates" && !entry.excepted)
+    }
+
+    fn excepted(&self, key: &Key) -> bool {
+        self.entries.get(key).is_some_and(|entry| entry.excepted)
+    }
+
+    fn unknown_from(&self, source: &DocumentPath) -> u64 {
+        self.unknown.get(source).copied().unwrap_or(0)
+    }
+}
+
+/// Why a pair present on the side `has` and absent (or not deviating) on `lacks` is not
+/// proved gone there: each condition the lacking side's evidence fails. Empty means the
+/// change is confirmed.
+fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static str> {
+    let entry = &has.entries[key];
+    let source = (key.source_language.clone(), key.source_path.clone());
+    let mut reasons = Vec::new();
+    if lacks
+        .entries
+        .get(key)
+        .is_some_and(|other| other.status == "unknown")
+    {
+        reasons.push("unknown");
+    }
+    let destination = &entry.instance["destination"];
+    let destination_partial = !destination.is_null()
+        && !external(destination)
+        && path_of(destination).is_ok_and(|path| lacks.partial.contains(&path));
+    if lacks.partial.contains(&source) || destination_partial {
+        reasons.push("partialFile");
+    }
+    if lacks.unknown_from(&source) > has.unknown_from(&source) {
+        reasons.push("unknownRise");
+    }
+    if entry.may_be_semantic
+        && let Some(lacking) = lacks.standing.get(&source)
+        && *lacking
+            < has
+                .standing
+                .get(&source)
+                .copied()
+                .unwrap_or(SemanticStanding::None)
+    {
+        reasons.push("semanticEvidence");
+    }
+    reasons
+}
+
+/// One side's view of an identity: its status, whether excepted, and its reference count.
+fn side_value(context: &SideView<'_>, key: &Key) -> Value {
+    context.entries.get(key).map_or(Value::Null, |entry| {
+        json!({"status":entry.status,"excepted":entry.excepted,"referenceCount":entry.references})
+    })
+}
+
+/// The first listed site of an instance, so a reader can name the reference.
+fn sample(instance: &Value) -> Value {
+    instance["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|item| {
+            let path = item["document"]["path"].as_str()?;
+            Some(json!({"path":path,
+                "lines":item.get("lines").filter(|lines| lines.is_object()).cloned().unwrap_or(Value::Null),
+                "spelling":item.get("spelling").and_then(Value::as_str)}))
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// The `trellis_rules_explain` call that shows an instance's evidence at its own revision.
+fn next_call(instance: &Value, pin: &Value) -> Value {
+    let mut arguments = json!({"schemaVersion":1,"expectedBasis":pin,
+        "rule":instance["rule"],"target":instance["target"]});
+    if matches!(instance["rule"].as_str(), Some("$layers" | "$external"))
+        && !instance["destination"].is_null()
+    {
+        arguments["destination"] = instance["destination"].clone();
+    }
+    json!({"tool":"trellis_rules_explain","arguments":arguments})
+}
+
+/// One change: the identity, both sides, and the evidence pointer of the side that has the
+/// instance (`from`, at `pin`).
+fn change(
+    key: &Key,
+    base: &SideView<'_>,
+    head: &SideView<'_>,
+    from: &SideView<'_>,
+    pin: &Value,
+    extra: Option<(&str, Vec<&'static str>)>,
+) -> Result<Value> {
+    let entry = &from.entries[key];
+    let instance = entry.instance;
+    let mut value = json!({
+        "rule": key.rule,
+        "source": {"language": key.source_language, "path": key.source_path},
+        "destination": portable_destination(&instance["destination"])?,
+        "sid": (!key.sid.is_empty()).then_some(&key.sid),
+        "sourceLayer": instance["sourceLayer"],
+        "destinationLayer": instance["destinationLayer"],
+        "base": side_value(base, key),
+        "head": side_value(head, key),
+        "reasons": [],
+        "sample": sample(instance),
+        "nextCall": next_call(instance, pin),
+    });
+    if let Some((direction, reasons)) = extra {
+        value["direction"] = json!(direction);
+        value["reasons"] = json!(reasons);
+    }
+    Ok(value)
+}
+
+fn pin_of(check: &Value) -> Value {
+    json!({"indexGeneration":check["indexGeneration"],"indexRevision":check["indexRevision"]})
+}
+
+/// The diff of two `rules check` evaluations of one rules file: `head`'s pin is the answer's.
+pub(crate) fn diff(
+    base: DiffSide<'_>,
+    head: DiffSide<'_>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Value> {
+    let base_pin = pin_of(base.check);
+    let head_pin = pin_of(head.check);
+    let rules_file = head.check["rulesFile"].clone();
+    let base = SideView::of(&base, check)?;
+    let head = SideView::of(&head, check)?;
+    let keys: BTreeSet<&Key> = base.entries.keys().chain(head.entries.keys()).collect();
+    let (mut new, mut fixed, mut unconfirmed, mut unchanged, mut exceptions) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for key in keys {
+        check()?;
+        match (base.deviates(key), head.deviates(key)) {
+            (true, true) => unchanged.push(change(key, &base, &head, &head, &head_pin, None)?),
+            (true, false) => {
+                let why = reasons(key, &base, &head);
+                if why.is_empty() {
+                    fixed.push(change(key, &base, &head, &base, &base_pin, None)?);
+                } else {
+                    unconfirmed.push(change(
+                        key,
+                        &base,
+                        &head,
+                        &base,
+                        &base_pin,
+                        Some(("disappeared", why)),
+                    )?);
+                }
+            }
+            (false, true) => {
+                let why = reasons(key, &head, &base);
+                if why.is_empty() {
+                    new.push(change(key, &base, &head, &head, &head_pin, None)?);
+                } else {
+                    unconfirmed.push(change(
+                        key,
+                        &base,
+                        &head,
+                        &head,
+                        &head_pin,
+                        Some(("appeared", why)),
+                    )?);
+                }
+            }
+            (false, false) => match (base.excepted(key), head.excepted(key)) {
+                (true, false) => {
+                    let why = reasons(key, &base, &head);
+                    exceptions.push(change(
+                        key,
+                        &base,
+                        &head,
+                        &base,
+                        &base_pin,
+                        Some(("unmatched", why)),
+                    )?);
+                }
+                (false, true) => {
+                    let why = reasons(key, &head, &base);
+                    exceptions.push(change(
+                        key,
+                        &base,
+                        &head,
+                        &head,
+                        &head_pin,
+                        Some(("matched", why)),
+                    )?);
+                }
+                _ => {}
+            },
+        }
+    }
+    let sources: BTreeSet<&DocumentPath> = base.unknown.keys().chain(head.unknown.keys()).collect();
+    let mut by_source: Vec<(&DocumentPath, u64, u64)> = sources
+        .into_iter()
+        .map(|source| (source, base.unknown_from(source), head.unknown_from(source)))
+        .filter(|(_, before, after)| before != after)
+        .collect();
+    by_source.sort_by(|a, b| (&a.0.1, &a.0.0).cmp(&(&b.0.1, &b.0.0)));
+    let unknown_by_source: Vec<Value> = by_source
+        .into_iter()
+        .map(|((language, path), before, after)| {
+            json!({"source":{"language":language,"path":path},"base":before,"head":after})
+        })
+        .collect();
+    let counts = json!({"new":new.len(),"fixed":fixed.len(),"unconfirmed":unconfirmed.len(),
+        "unchanged":unchanged.len(),"exceptions":exceptions.len()});
+    let tier = if base.semantic || head.semantic {
+        "mixed"
+    } else {
+        "syntax"
+    };
+    Ok(json!({
+        "rulesDiffVersion": DIFF_VERSION,
+        "indexGeneration": head_pin["indexGeneration"],
+        "indexRevision": head_pin["indexRevision"],
+        "base": base_pin,
+        "rulesFile": rules_file,
+        "evidenceTier": tier,
+        "counts": counts,
+        "unknownReferences": {
+            "base": {"all": base.unknown_all, "firstParty": base.unknown_first_party},
+            "head": {"all": head.unknown_all, "firstParty": head.unknown_first_party},
+        },
+        "partialFiles": {"base": base.partial.len(), "head": head.partial.len()},
+        "new": new,
+        "unconfirmed": unconfirmed,
+        "fixed": fixed,
+        "exceptions": exceptions,
+        "unknownBySource": unknown_by_source,
+        "unchanged": unchanged,
+        "limitations": LIMITATIONS,
+    }))
+}
+
+/// What every diff says of itself.
+const LIMITATIONS: [&str; 4] = [
+    "Both revisions are evaluated under the checkout's current .trellis/rules.toml; a pin does not identify rules bytes.",
+    "Pairs are compared by source and destination path: a renamed, split or merged file's deviations are fixed under the old path and new under the new one.",
+    "An unconfirmed change appeared or disappeared where the other revision's evidence for its source is weaker (unknown, partial, more unknown references or less semantic evidence); it is neither new nor fixed.",
+    "Only production instances are compared; test-only rows never fail a check.",
+];

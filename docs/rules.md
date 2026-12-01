@@ -1467,6 +1467,7 @@ sources. Use `--pin GENERATION:REVISION` for a complete generation UUID and nume
 revision, never a bare revision. MCP uses the object pair instead. CLI references
 defaults to 5 sample sites per edge; MCP references and the prompt use the same default. Both accept
 1–50; neither sample limit changes exact site counts or rule results.
+*Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
 
 ## Work bounds and located failures
 
@@ -1904,6 +1905,8 @@ Evidence = {document:DocumentKey,revisionId:string,range:Range,
             owner?:SiteOwner|null,target?:ReferenceTarget|null,targetReason?:TargetReason|null}
 Counts = {comparable:UInt,conforms:UInt,deviates:UInt,unknown:UInt,excepted:UInt}
 ```
+
+*Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the diff of two check evaluations, with new, fixed, unconfirmed and unchanged deviations.*
 
 `ConstraintResult.status` follows the [constraint rules](#roles-and-constraints):
 `unknown` unless a fresh selected binding settles it. A `semanticBinding` evidence

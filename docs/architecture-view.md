@@ -1039,6 +1039,7 @@ generation and live-rules eligibility episode, with complete dependencies and me
 first index, an older-revision request and a rules transition have no base; changing rules A→B→A
 does not resurrect A's old base. Failed or stopped attempts do not displace the base. Eviction
 releases a result when no reader or in-flight computation still borrows it.
+*Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the older place also serves a rules diff's base.*
 
 Dirty is the union of native changes, semantic changes, projected documents whose retained
 endpoint documents changed projection under the projected document's producer, and sources with

@@ -457,6 +457,7 @@ unchanged, as are the CLI and the browser.
     instance with up to `limit` evidence entries, all of them when the count is 50
     or less. A caller that chose a `workspace` for check adds the same one. It may
     also add the check's `evidenceBasis` as `expectedBasis`, to read the same pin.
+    *Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md#hints-name-the-checkout): a check that named its `workspace`, or was pinned by `expectedBasis`, now returns them in the hint's arguments.*
   - An instance whose arguments would not validate as an explain request carries no
     `nextCall`. Neither does an instance with `omittedEvidence:0`. Explain instances
     never carry one.
@@ -1058,6 +1059,8 @@ meaning, clipping rules and errors unchanged. The three new flat closed inputs a
 | `trellis_references` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,paths?:string[],limit?:UInt,offset?:UInt}` |
 | `trellis_rules_check` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,paths?:string[],limit?:UInt,offset?:UInt}` |
 | `trellis_rules_explain` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,rule:string,target:Target,destination?:Destination,limit?:UInt,offset?:UInt}` |
+
+*Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md): a fourth read-only rules tool compares two retained revisions; `toolVersion` 38.*
 
 `Target` is exactly `{sourceSetId,language,path,sid}` with native canonical SID,
 full document identity and indexed checkout-relative path. `rule` is nonempty,

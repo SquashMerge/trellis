@@ -148,8 +148,11 @@ pub(crate) fn architecture_references_completed(trace: crate::references::Refere
 }
 
 /// The checked arguments of one architecture operation.
+#[derive(Clone)]
 pub(crate) struct ArchitectureArguments {
     pub(crate) pin: Option<IndexPin>,
+    /// A rules diff only (#1373): the earlier revision it compares the pinned one with.
+    pub(crate) base: Option<IndexPin>,
     pub(crate) paths: Vec<String>,
     /// References only (#837): the normalized directory every source lies under.
     pub(crate) prefix: Option<String>,
@@ -287,6 +290,8 @@ pub(crate) struct ArchitectureCore {
     dependencies: dependencies::ArchitectureDependencies,
     /// The import specifier mappings its references resolved through (#1131).
     specifiers: Vec<crate::architecture_inputs::SpecifierMapping>,
+    /// Each document's producer evidence standing, which a rules diff compares (#1373).
+    semantic_standing: Arc<BTreeMap<crate::rules::DocumentPath, crate::rules::SemanticStanding>>,
 }
 
 impl ArchitectureCore {
@@ -368,6 +373,12 @@ impl ArchitectureCore {
         &self.specifiers
     }
     /// The rules file hash this core evaluated.
+    /// Each document's producer evidence standing at this revision (#1373).
+    pub(crate) fn semantic_standing(
+        &self,
+    ) -> &BTreeMap<crate::rules::DocumentPath, crate::rules::SemanticStanding> {
+        &self.semantic_standing
+    }
     pub(crate) fn rules_hash(&self) -> Option<&str> {
         self.rules.as_ref().map(|part| part.content_hash.as_str())
     }
@@ -696,6 +707,18 @@ impl ArchitectureCore {
                 total,
             });
         };
+        let semantic_standing = Arc::new(
+            fingerprints
+                .semantic_states
+                .iter()
+                .map(|(key, state)| {
+                    (
+                        (key.language.clone(), key.path.clone()),
+                        semantic_standing(state),
+                    )
+                })
+                .collect(),
+        );
         let mut dependencies = dependencies::ArchitectureDependencies::full(
             snapshot,
             fingerprints,
@@ -830,6 +853,7 @@ impl ArchitectureCore {
             summaries: Mutex::default(),
             dependencies,
             specifiers: snapshot.specifiers.clone(),
+            semantic_standing,
         })
     }
 }
@@ -1595,6 +1619,7 @@ impl ArchitectureCore {
             summaries: _,
             dependencies,
             specifiers,
+            semantic_standing,
         } = self;
         let failure = |failure: &CoreFailure| {
             let CoreFailure {
@@ -1662,7 +1687,29 @@ impl ArchitectureCore {
                     json!([mapping.prefix, mapping.dir, mapping.suffix, mapping.exact])
                 })
                 .collect::<Vec<_>>(),
+            "semanticStanding": semantic_standing
+                .iter()
+                .map(|((language, path), standing)| json!([language, path, format!("{standing:?}")]))
+                .collect::<Vec<_>>(),
         }))
+    }
+}
+
+/// A document's producer evidence standing (#1373): what its selected coverage tuple serves.
+/// A pending projection serves none; an older basis serves projected evidence.
+fn semantic_standing(
+    state: &crate::architecture_inputs::SemanticInputState,
+) -> crate::rules::SemanticStanding {
+    use crate::rules::SemanticStanding;
+    let current = match state.tuple.as_ref().filter(|tuple| tuple.selected) {
+        Some(tuple) if tuple.state == "complete" => SemanticStanding::Complete,
+        Some(tuple) if tuple.state == "partial" => SemanticStanding::Partial,
+        _ => return SemanticStanding::None,
+    };
+    match &state.projection {
+        None => current,
+        Some(projection) if projection.semantic_status.is_pending() => SemanticStanding::None,
+        Some(_) => SemanticStanding::Projected,
     }
 }
 

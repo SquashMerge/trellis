@@ -278,7 +278,18 @@ impl CheckoutRuntime {
     ) {
         if let Ok(parsed) = crate::store::EvidenceResponse::architecture_arguments(kind, arguments)
         {
-            let rules = if matches!(kind, "check" | "explain") {
+            // #1373: a diff waits for its base, an older retained revision the owner builds,
+            // then for the revision it compares the base with.
+            if let Some(base) = parsed.base {
+                self.await_architecture(
+                    Some(base),
+                    ArchitectureRules::Evaluated,
+                    true,
+                    wait,
+                    check,
+                );
+            }
+            let rules = if matches!(kind, "check" | "explain" | "diff") {
                 ArchitectureRules::Evaluated
             } else if parsed.apps() {
                 ArchitectureRules::IfPresent
@@ -531,6 +542,9 @@ impl CheckoutRuntime {
         check()?;
         let config = response.architecture_config(kind, &parsed)?;
         let pin = response.selected_pin(parsed.pin())?;
+        if let Some(base) = parsed.base {
+            return self.rules_diff_tool(response, &parsed, config.as_ref(), base, pin, check);
+        }
         let needs = CoreNeeds {
             // #837: app groups evaluate the rules as check does.
             rules: matches!(kind, "check" | "explain") || parsed.apps(),
@@ -564,6 +578,40 @@ impl CheckoutRuntime {
             }
             answer => answer,
         }
+    }
+
+    /// #1373: the rules diff between `base` and `head`. The base is an older retained revision
+    /// in the usual case, so the owner builds it, as for a page, and keeps it beside the head's
+    /// core; the read answers `building` until then. A released base fails as any stale pin.
+    fn rules_diff_tool(
+        &self,
+        response: &CheckoutEvidence,
+        parsed: &crate::architecture_core::ArchitectureArguments,
+        config: Option<&crate::rules::Config>,
+        base: IndexPin,
+        head: IndexPin,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        let config = config.ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        let base = response.selected_pin(Some(base))?;
+        let core = |pin, compute_older_pin, check: &mut _| {
+            self.architecture_core_for_read(
+                response,
+                pin,
+                Some(config),
+                CoreNeeds {
+                    rules: true,
+                    metrics: false,
+                    compute_older_pin,
+                },
+                check,
+            )
+        };
+        let base_core = core(base, false, &mut *check)?;
+        let head_core = core(head, true, &mut *check)?;
+        let mut payload = response.rules_diff_at(parsed, config, &base_core, &head_core, check)?;
+        crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+        Ok(payload)
     }
 
     /// One paged Architecture detail read, bounded like the summary.
