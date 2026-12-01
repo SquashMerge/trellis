@@ -501,15 +501,20 @@ impl Workspace {
             let target =
                 |dir: &str, key: &str, declaration: &toml::Table| -> Option<(usize, bool)> {
                     let mut package = declaration.get("package");
-                    let path = if declaration.get("workspace").and_then(toml::Value::as_bool)
-                        == Some(true)
-                    {
-                        let shared = inherited?.get(key)?.as_table()?;
-                        // Cargo ignores a member-side `package` beside `workspace = true`.
-                        package = shared.get("package");
-                        join("", shared.get("path")?.as_str()?)?
-                    } else {
-                        join(dir, declaration.get("path")?.as_str()?)?
+                    let path = match declaration.get("workspace") {
+                        None => join(dir, declaration.get("path")?.as_str()?)?,
+                        // Only `workspace = true` inherits, and only from an entry that does
+                        // not itself say `workspace`; any other form proves nothing (#1265).
+                        Some(toml::Value::Boolean(true)) => {
+                            let shared = inherited?.get(key)?.as_table()?;
+                            if shared.contains_key("workspace") {
+                                return None;
+                            }
+                            // Cargo ignores a member-side `package` beside `workspace = true`.
+                            package = shared.get("package");
+                            join("", shared.get("path")?.as_str()?)?
+                        }
+                        Some(_) => return None,
                     };
                     let renamed = package.is_some();
                     let package = match package {
@@ -910,6 +915,24 @@ mod tests {
         assert_eq!(
             ws.externs("s", &app),
             vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"))]
+        );
+        // `workspace = false`, which Cargo rejects, and an entry that itself says
+        // `workspace` prove nothing, whatever path they name.
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['crates/*']\n[workspace.dependencies]\nnested = { workspace = true, path = 'crates/wire', package = 'real-wire' }\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[dependencies]\noff = { workspace = false, path = '../wire', package = 'real-wire' }\nnested = { workspace = true }\n",
+            ),
+            ("crates/wire/Cargo.toml", "[package]\nname = 'real-wire'\n"),
+        ]);
+        let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
+        assert_eq!(
+            ws.externs("s", &app),
+            vec![("nested".to_owned(), None), ("off".to_owned(), None)]
         );
     }
 

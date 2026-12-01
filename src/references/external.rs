@@ -2037,7 +2037,7 @@ target_wire={package='target-upstream',version='4'}",
         tauri-plugin-shell = '2'\n\
         js = { package = 'rquickjs', version = '0.6' }\n\
         local = { path = 'crates/local' }\n\
-        nested = { workspace = true }\n";
+        nested = { workspace = true, version = '1' }\n";
 
     /// Each member's own manifest binds its crate roots, and `workspace = true` inherits the
     /// root's `[workspace.dependencies]` entry, its `package` included (#1265).
@@ -2078,6 +2078,8 @@ target_wire={package='target-upstream',version='4'}",
                 package(&packages, root, "quick").as_deref(),
                 Some("rquickjs")
             );
+            // `off` says `workspace = false`, which Cargo rejects, and the root's `nested`
+            // entry itself says `workspace`: neither proves a package, version or not.
             for unproved in ["local", "nested", "missing", "off", "serde"] {
                 assert!(
                     packages.binding(SET, root, unproved).is_none(),

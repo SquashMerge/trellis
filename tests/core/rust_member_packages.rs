@@ -170,6 +170,7 @@ members = ["crates/*"]
 exclude = ["tools/probe"]
 [workspace.dependencies]
 wire = { path = "crates/wire", package = "real-wire" }
+nested = { workspace = true, path = "crates/wire", package = "real-wire" }
 "#;
 
 /// A crate root that another retained package also names binds no package, and an
@@ -190,9 +191,12 @@ fn shared_roots_bind_nothing_and_inherited_path_renames_use_the_workspace_packag
             ("tools/probe/src/main.rs", "fn main() {}\n"),
             (
                 "crates/app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nwire = { workspace = true, package = \"ignored\" }\n",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nwire = { workspace = true, package = \"ignored\" }\noff = { workspace = false, path = \"../wire\", package = \"real-wire\" }\nnested = { workspace = true }\n",
             ),
-            ("crates/app/src/lib.rs", "use wire::Thing;\n"),
+            (
+                "crates/app/src/lib.rs",
+                "use wire::Thing;\npub fn a(_: off::Thing) {}\npub fn b(_: nested::Thing) {}\n",
+            ),
             (
                 "crates/wire/Cargo.toml",
                 "[package]\nname = \"real-wire\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -223,4 +227,23 @@ fn shared_roots_bind_nothing_and_inherited_path_renames_use_the_workspace_packag
         "{data}"
     );
     assert_eq!(reason(&data, "crates/app/src/lib.rs", "wire::Thing"), None);
+    // `workspace = false` and an inherited entry that itself says `workspace` prove
+    // nothing: no edge, natively or to a package.
+    for spelling in ["off::Thing", "nested::Thing"] {
+        assert!(
+            reason(&data, "crates/app/src/lib.rs", spelling).is_some(),
+            "{spelling}: {data}"
+        );
+        assert!(
+            !data["production"].as_array().unwrap().iter().any(|edge| {
+                edge["source"]["path"] == "crates/app/src/lib.rs"
+                    && edge["sites"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|site| site["spelling"] == spelling)
+            }),
+            "{spelling}: {data}"
+        );
+    }
 }
