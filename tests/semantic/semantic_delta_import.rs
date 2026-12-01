@@ -914,3 +914,136 @@ fn gc_keeps_a_selected_delta_and_its_base() {
 fn descriptor_of(path: &Path) -> trellis::batch_descriptor::Descriptor {
     trellis::batch_descriptor::Descriptor::parse(&fs::read(path).unwrap()).unwrap()
 }
+
+// ---------------------------------------------------------------------------------------------
+// Recoverable inputs and the per-side artifact check.
+// ---------------------------------------------------------------------------------------------
+
+/// Drops the retained document accelerator row of `path` in raw batch `batch`: the input a
+/// FULL re-admission recovers from the proof inventory and verifies by decoding the original
+/// (as `missing_admitted_document_key_uses_same_transaction_full_fallback` does for a full
+/// batch).
+fn drop_accelerator(world: &World, batch: i64, path: &str) {
+    let removed = world
+        .store
+        .with_index_sql_for_tests(|db| {
+            Ok(db.execute(
+                "DELETE FROM semantic_raw_documents WHERE path=?2 AND capture_id IN \
+                 (SELECT capture_id FROM semantic_raw_captures WHERE batch_id=?1)",
+                rusqlite::params![batch, path],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(removed, 1);
+}
+
+/// An inherited base document whose accelerator row is missing keeps its recoverable base
+/// assignment: the delta is admitted and equals a full import.
+#[test]
+fn admission_recovers_a_missing_base_accelerator() {
+    let world = world();
+    let base_pin = world.import(&world.full()).unwrap();
+    let base = world
+        .store
+        .selected_batch_for_tests(base_pin, STUB)
+        .unwrap()
+        .unwrap();
+    drop_accelerator(&world, base.batch_id, "src/a.js");
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    let delta = world.import(&world.delta(&["src/b.js"])).unwrap();
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// S over a selected delta whose base lost an inherited document's accelerator recovers it as
+/// FULL does for a full batch: the document's evidence stays complete.
+#[test]
+fn semantic_catch_up_recovers_a_missing_base_accelerator() {
+    let world = world_with_delta_missing_accelerator();
+    world.edit(&[("src/c.js", Some("function gamma(){ beta(); }\n"))]);
+    let head = world.head();
+    let selected = world
+        .store
+        .selected_batch_for_tests(head, STUB)
+        .unwrap()
+        .unwrap();
+    assert!(selected.base.is_some(), "S keeps the delta selection");
+    let snapshot = world.store.semantic_at(head).unwrap();
+    let a = snapshot
+        .coverage
+        .iter()
+        .find(|row| row.producer_id == STUB && row.document_path == "src/a.js")
+        .unwrap();
+    assert_eq!(a.state, CoverageState::Complete, "{a:?}");
+    testing::check_own_captures(&world.store, head, STUB).unwrap();
+}
+
+/// A world whose selection is a delta, and whose base batch has lost a.js's accelerator.
+fn world_with_delta_missing_accelerator() -> World {
+    let (world, _, base_pin) = based(&[("src/b.js", Some(B_EDITED))]);
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+    let base = world
+        .store
+        .selected_batch_for_tests(base_pin, STUB)
+        .unwrap()
+        .unwrap();
+    drop_accelerator(&world, base.batch_id, "src/a.js");
+    world
+}
+
+/// The per-side check compares each document's proof with the artifact its own coverage
+/// assigned, not merely an artifact of the same batch: with two artifacts, attributing a
+/// document to the other one is rejected.
+#[test]
+fn the_comparator_checks_each_documents_own_artifact() {
+    let world = world();
+    let mut fixture =
+        crate::semantic_batch_support::BatchFixture::from_published(&world.index_db(), &world.root)
+            .synthetic();
+    let spec = |path: &str| doc_spec(path, &fs::read_to_string(world.root.join(path)).unwrap());
+    fixture.artifact("javascript", vec![spec("src/a.js"), spec("src/b.js")]);
+    fixture.artifact(
+        "javascript",
+        vec![spec("src/c.js"), spec("src/k.js"), spec("src/u.js")],
+    );
+    let (descriptor, sha) = fixture.write(&world.root.join(".trellis-semantic-batch"));
+    let input = StageInput::external(&world.root).unwrap();
+    let admitted = stage_batch(
+        &world.store,
+        &input,
+        StageOwner {
+            request_id: "request-external",
+            incarnation: "claim-1",
+        },
+        &descriptor,
+        &sha,
+        &BatchLimits::PRODUCTION,
+        &mut BatchCounters::default(),
+        &world.cancel,
+    )
+    .unwrap();
+    let pin = world.publish_admitted(admitted).unwrap();
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.descriptor.artifacts.len(), 2);
+    testing::check_side(&snapshot, STUB, &selected).unwrap();
+    let mut wrong = selected.clone();
+    let key = ("javascript".to_owned(), "src/a.js".to_owned());
+    let other = selected
+        .descriptor
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.sha256.clone())
+        .find(|hash| Some(hash) != selected.assignments.get(&key))
+        .unwrap();
+    wrong.assignments.insert(key, other);
+    let error = testing::check_side(&snapshot, STUB, &wrong).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another capture or artifact"),
+        "{error:#}"
+    );
+}

@@ -48,6 +48,8 @@ pub(crate) struct RetainedStageContinuation {
     missing_artifact: usize,
     missing_proof: String,
     missing_found: Option<u32>,
+    /// The missing assignment is an inherited document's, recovered from the base (#1416).
+    missing_inherited: bool,
     /// Estimated stage bytes written since the stage directory was last measured.
     unchecked: u64,
     /// Witnessed S: the current artifact's proof progress.
@@ -221,6 +223,7 @@ impl RetainedStageContinuation {
             missing_artifact: 0,
             missing_proof: String::new(),
             missing_found: None,
+            missing_inherited: false,
             unchecked: 0,
             witness: WitnessCursor::default(),
             copy: None,
@@ -473,6 +476,19 @@ impl RetainedStageContinuation {
                                 Some(BASE_ARTIFACT_OFFSET + *ordinal)
                             }
                             ([], Some(_)) => None,
+                            // A missing base accelerator is recovered as for the batch's own
+                            // documents: from the base's proof inventory, then verified by
+                            // decoding the base original.
+                            ([], None) => {
+                                ensure!(!self.trusted, "retained missing validated document");
+                                self.missing_source = Some((ord, language, path));
+                                self.missing_artifact = 0;
+                                self.missing_proof.clear();
+                                self.missing_found = None;
+                                self.missing_inherited = true;
+                                self.phase = Phase::Assignment;
+                                return Ok(None);
+                            }
                             _ => return Err(admission("retained inherited document").into()),
                         };
                         conn.execute(
@@ -523,6 +539,7 @@ impl RetainedStageContinuation {
                                 self.missing_artifact = 0;
                                 self.missing_proof.clear();
                                 self.missing_found = None;
+                                self.missing_inherited = false;
                                 self.phase = Phase::Assignment;
                                 return Ok(None);
                             }
@@ -553,13 +570,22 @@ impl RetainedStageContinuation {
             Phase::Assignment => {
                 let (ord, language, path) =
                     self.missing_source.as_ref().expect("assignment source");
-                if let Some(entry) = descriptor.artifacts.get(self.missing_artifact) {
+                // An inherited document's assignment is its base's (#1416).
+                let base_rows;
+                let (artifacts, assignment_rows) = if self.missing_inherited {
+                    base_rows = rows.base_rows().ok_or_else(|| admission("delta base"))?;
+                    let base = self.base.as_ref().ok_or_else(|| admission("delta base"))?;
+                    (&base.descriptor.artifacts, &base_rows)
+                } else {
+                    (&descriptor.artifacts, rows)
+                };
+                if let Some(entry) = artifacts.get(self.missing_artifact) {
                     if !entry.languages.contains(language) {
                         self.missing_artifact += 1;
                         self.missing_proof.clear();
                     } else {
-                        let proof =
-                            rows.capture_proof_document_after(entry.ordinal, &self.missing_proof)?;
+                        let proof = assignment_rows
+                            .capture_proof_document_after(entry.ordinal, &self.missing_proof)?;
                         if let Some((proof, proof_language, proof_path)) = proof {
                             self.missing_proof = proof;
                             if proof_language == *language && proof_path == *path {
@@ -581,8 +607,7 @@ impl RetainedStageContinuation {
                     let artifact = if let Some(artifact) = self.missing_found {
                         artifact
                     } else {
-                        let mut entries = descriptor
-                            .artifacts
+                        let mut entries = artifacts
                             .iter()
                             .filter(|entry| entry.languages.contains(language));
                         let artifact = entries
@@ -594,13 +619,23 @@ impl RetainedStageContinuation {
                         );
                         artifact.ordinal
                     };
+                    let (artifact, inherited) = if self.missing_inherited {
+                        (BASE_ARTIFACT_OFFSET + artifact, true)
+                    } else {
+                        (artifact, false)
+                    };
                     conn.execute(
-                        "INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(?1,?2,NULL)",
-                        params![ord, artifact],
+                        "INSERT INTO coverage(source_ord,artifact,exclusion,inherited) VALUES(?1,?2,NULL,?3)",
+                        params![ord, artifact, inherited],
                     )?;
                     conn.execute("INSERT INTO retained_assignments VALUES(?1,1) ON CONFLICT(artifact) DO UPDATE SET documents=documents+1", [artifact])?;
-                    self.covered += 1;
+                    if inherited {
+                        self.inherited += 1;
+                    } else {
+                        self.covered += 1;
+                    }
                     self.missing_source = None;
+                    self.missing_inherited = false;
                     self.phase = Phase::Coverage;
                 }
             }

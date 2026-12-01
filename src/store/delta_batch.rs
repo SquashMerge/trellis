@@ -149,6 +149,31 @@ impl Store {
         })
     }
 
+    /// Calls `each` with every `(language, path, artifact ordinal)` of raw batch `batch_id`'s
+    /// proof inventory: the documents its stored proofs name, by capture. A covered document
+    /// whose accelerator row is missing is recovered from this, as retained FULL recovers it.
+    pub(crate) fn raw_batch_proof_documents(
+        &self,
+        batch_id: i64,
+        each: &mut dyn FnMut(&str, &str, i64) -> Result<()>,
+    ) -> Result<()> {
+        self.with_evidence(|db| {
+            let mut statement = db.prepare(
+                "SELECT d.language,d.path,c.ordinal FROM semantic_raw_proof_documents d \
+                 JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1",
+            )?;
+            let mut rows = statement.query([batch_id])?;
+            while let Some(row) = rows.next()? {
+                each(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                    row.get(2)?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Copies the stored original artifact `ordinal` of raw batch `batch_id` to `dest`,
     /// returning its length and SHA-256.
     pub(crate) fn copy_raw_capture(
@@ -202,6 +227,10 @@ pub struct SelectedBatchForTests {
     pub deltas_on_base: i64,
     pub batch_id: i64,
     pub base_batch_id: Option<i64>,
+    /// Each covered document's artifact hash, from the batch's retained per-artifact document
+    /// rows; for a delta, `base_assignments` holds the base's.
+    pub assignments: BTreeMap<(String, String), String>,
+    pub base_assignments: BTreeMap<(String, String), String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -240,6 +269,18 @@ impl Store {
             while let Some(row) = rows.next()? {
                 inherited.insert((row.get(0)?, row.get(1)?));
             }
+            let assignments = |batch: i64| -> Result<BTreeMap<(String, String), String>> {
+                let mut statement = db.prepare(
+                    "SELECT d.language,d.path,c.artifact_hash FROM semantic_raw_documents d \
+                     JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1",
+                )?;
+                let mut rows = statement.query([batch])?;
+                let mut out = BTreeMap::new();
+                while let Some(row) = rows.next()? {
+                    out.insert((row.get(0)?, row.get(1)?), row.get(2)?);
+                }
+                Ok(out)
+            };
             Ok(Some(SelectedBatchForTests {
                 descriptor: descriptor(batch_id)?,
                 base: base_batch_id.map(descriptor).transpose()?,
@@ -247,6 +288,11 @@ impl Store {
                 deltas_on_base,
                 batch_id,
                 base_batch_id,
+                assignments: assignments(batch_id)?,
+                base_assignments: base_batch_id
+                    .map(assignments)
+                    .transpose()?
+                    .unwrap_or_default(),
             }))
         })
     }

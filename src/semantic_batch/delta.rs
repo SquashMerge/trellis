@@ -152,6 +152,41 @@ fn stage_base_documents(
         .execute(params![language, path, artifact, exclusion])?;
         Ok(())
     })?;
+    // A covered base document whose accelerator row is missing keeps a recoverable
+    // assignment, as retained FULL recovers it: the one capture whose stored proofs name it,
+    // else the base's only artifact of its language. Decoding that original verifies it.
+    conn.execute_batch(
+        "CREATE TEMP TABLE base_proof_documents(language TEXT NOT NULL, path TEXT NOT NULL, artifact INTEGER NOT NULL)",
+    )?;
+    store.raw_batch_proof_documents(base.batch_id, &mut |language, path, artifact| {
+        conn.prepare("INSERT INTO base_proof_documents VALUES(?1,?2,?3)")?
+            .execute(params![language, path, artifact])?;
+        Ok(())
+    })?;
+    conn.execute(
+        "UPDATE base_documents SET artifact=(SELECT min(p.artifact) FROM base_proof_documents p \
+         WHERE p.language=base_documents.language AND p.path=base_documents.path) \
+         WHERE artifact IS NULL AND exclusion IS NULL AND (SELECT count(DISTINCT p.artifact) \
+         FROM base_proof_documents p WHERE p.language=base_documents.language \
+         AND p.path=base_documents.path)=1",
+        [],
+    )?;
+    for language in &producer.languages {
+        let mut only = base
+            .descriptor
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.languages.contains(language));
+        if let (Some(artifact), None) = (only.next(), only.next()) {
+            conn.execute(
+                "UPDATE base_documents SET artifact=?2 WHERE language=?1 AND artifact IS NULL \
+                 AND exclusion IS NULL AND NOT EXISTS(SELECT 1 FROM base_proof_documents p \
+                 WHERE p.language=?1 AND p.path=base_documents.path)",
+                params![language, artifact.ordinal],
+            )?;
+        }
+    }
+    conn.execute_batch("DROP TABLE base_proof_documents")?;
     conn.execute_batch(crate::store::staging::UNIT_COMMIT)?;
     Ok(())
 }

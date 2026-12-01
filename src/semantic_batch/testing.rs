@@ -760,7 +760,8 @@ pub fn delta_equals_full(
 }
 
 /// The per-side half of [`delta_equals_full`] alone: every proof of `producer` at `pin` names
-/// its own capture, batch and artifact, and every `provenanceId` link resolves.
+/// its own capture, batch and the artifact its document's coverage assigned, and every
+/// `provenanceId` link resolves.
 pub fn check_own_captures(
     store: &Store,
     pin: crate::model::IndexPin,
@@ -769,7 +770,17 @@ pub fn check_own_captures(
     let batch = store
         .selected_batch_for_tests(pin, producer)?
         .ok_or_else(|| anyhow!("no selection at {pin:?}"))?;
-    normalized_evidence(&store.semantic_at(pin)?, producer, &batch).map(drop)
+    check_side(&store.semantic_at(pin)?, producer, &batch)
+}
+
+/// [`check_own_captures`] against a given expectation of the selection, so a test can show
+/// that a document attributed to another artifact of its own batch is rejected.
+pub fn check_side(
+    snapshot: &crate::semantic_records::SemanticSnapshot,
+    producer: &str,
+    batch: &crate::store::SelectedBatchForTests,
+) -> Result<()> {
+    normalized_evidence(snapshot, producer, batch).map(drop)
 }
 
 /// One side's evidence of `producer`, each family's rows normalized and sorted.
@@ -797,18 +808,29 @@ fn normalized_evidence(
             .ok_or_else(|| anyhow!("semantic proof {} is not minted", proof.id))?;
         // Checked per side: the capture, batch and artifact this proof names are its own.
         let key = (proof.document.language.clone(), proof.document.path.clone());
-        let own = match &batch.base {
-            Some(base) if batch.inherited.contains(&key) => base,
-            _ => &batch.descriptor,
+        let (own, assignments) = match &batch.base {
+            Some(base) if batch.inherited.contains(&key) => (base, &batch.base_assignments),
+            _ => (&batch.descriptor, &batch.assignments),
+        };
+        // The artifact this document's own coverage assigned it, from its batch's retained
+        // per-artifact document rows; an excluded document's basis artifact is the lowest of
+        // its language (§4.4 e).
+        let expected = match assignments.get(&key) {
+            Some(hash) => hash.clone(),
+            None => {
+                let ordinal = basis_artifact_ordinal(&own.artifacts, &key.0, None);
+                own.artifacts
+                    .iter()
+                    .find(|artifact| artifact.ordinal == ordinal)
+                    .map(|artifact| artifact.sha256.clone())
+                    .unwrap_or_default()
+            }
         };
         anyhow::ensure!(
             basis.revision_id == own.source_revision
                 && basis.source_manifest_hash == own.source_manifest_hash
-                && own
-                    .artifacts
-                    .iter()
-                    .any(|a| a.sha256 == basis.artifact_hash),
-            "proof {} of {}:{} names another capture than its own",
+                && basis.artifact_hash == expected,
+            "proof {} of {}:{} names another capture or artifact than its own",
             proof.id,
             key.0,
             key.1
