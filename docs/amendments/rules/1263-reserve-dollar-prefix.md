@@ -3,7 +3,7 @@
 - **Issue:** [#1263](https://github.com/SquashMerge/trellis/issues/1263)
 - **Owner ruling:** reserve the whole `$` prefix: any authored rule ID starting with `$` is a located `invalid_rules` error (owner ruling 2026-11-20, item 7, on the Combine rules-language request; recorded on [#1263](https://github.com/SquashMerge/trellis/issues/1263))
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-11-30 under the owner's amendment-ratification delegation (2026-11-08); it matches the owner ruling of 2026-11-20, item 7, on #1263.
 - **Amends:** [Roles and constraints](../../rules.md#roles-and-constraints)
 
 Every rule ID that starts with `$` is reserved for Trellis's own rules. Before this
