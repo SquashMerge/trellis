@@ -1186,15 +1186,19 @@ async fn run_daemon() -> Result<()> {
             Ok("econnaborted") => Some(libc::ECONNABORTED),
             _ => None,
         };
-    // Everything from here on runs inside `served`, so every exit, an early `?` included,
-    // reaches the one epilogue below (#1420).
-    let mut stop = None;
-    let mut stopping = None;
-    let served = async {
-    stop = loop {
+    // The first error of serving and of shutting down. No error skips a later step: on every
+    // path ingress is ended and joined before the single drain of resident servers, so no
+    // admitted work can activate a runtime after the drain's snapshot (#1420).
+    let mut first_error: Option<anyhow::Error> = None;
+    let stop = loop {
         tokio::select! {
             stop = stop_receiver.recv() => break stop,
-            result = &mut idle => { result.map_err(|e| anyhow::anyhow!("{}", e.reason()))?; break None; }
+            result = &mut idle => {
+                if let Err(error) = result {
+                    first_error = Some(anyhow::anyhow!("{}", error.reason()));
+                }
+                break None;
+            }
             () = &mut owner_gone => break None,
             completed = connections.join_next_with_id(), if !connections.is_empty() => {
                 if let Some(completed) = completed {
@@ -1232,8 +1236,18 @@ async fn run_daemon() -> Result<()> {
                     }
                 };
                 let accepted_at = Instant::now();
-                let stream = stream.into_std()?;
-                stream.set_nonblocking(false)?;
+                let admitted = stream.into_std().and_then(|stream| {
+                    stream.set_nonblocking(false)?;
+                    let tracked = stream.try_clone()?;
+                    Ok((stream, tracked))
+                });
+                let (stream, tracked) = match admitted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        first_error = Some(error.into());
+                        break None;
+                    }
+                };
                 let registry = registry.clone();
                 let browser = browser.clone();
                 let search = search.clone();
@@ -1242,7 +1256,7 @@ async fn run_daemon() -> Result<()> {
                     browser_shutdown: browser_shutdown.clone(),
                     stop_sender: stop_sender.clone(),
                 };
-                sockets.insert(id, stream.try_clone()?);
+                sockets.insert(id, tracked);
                 let task = connections.spawn_blocking(move || {
                     let _ = dispatch_connection(stream, id, registry, browser, search, control, accepted_at);
                 });
@@ -1253,7 +1267,7 @@ async fn run_daemon() -> Result<()> {
     drop(idle);
     // The listener now only answers `daemon_stopping`, until the owner
     // releases the socket and election lock below (#1293).
-    stopping = Some(tokio::spawn(answer_stopping(listener)));
+    let stopping = tokio::spawn(answer_stopping(listener));
     if let Some(stop) = &stop {
         sockets.remove(&stop.session);
     }
@@ -1282,26 +1296,28 @@ async fn run_daemon() -> Result<()> {
                 let _ = hook.write_all(b"S");
             }
         }
-        registry::CheckoutRegistry::cancel_producers(registry.clone()).await?;
+        if let Err(error) = registry::CheckoutRegistry::cancel_producers(registry.clone()).await {
+            first_error.get_or_insert(error);
+        }
     }
     stop_daemon_connections(&browser_shutdown, &mut connections).await;
-    browser.lock().await.finish_owned().await?;
-    if stop.is_some() {
-        registry::CheckoutRegistry::shutdown(registry.clone()).await?;
+    if let Err(error) = browser.lock().await.finish_owned().await {
+        first_error.get_or_insert(error);
     }
-    Ok::<(), anyhow::Error>(())
+    if stop.is_some()
+        && let Err(error) = registry::CheckoutRegistry::shutdown(registry.clone()).await
+    {
+        first_error.get_or_insert(error);
     }
-    .await;
+    // Ingress is ended and joined: the drain's snapshot is the last word.
     daemon_epilogue(
-        served,
+        first_error.map_or(Ok(()), Err),
         registry::CheckoutRegistry::wait_resident_servers(registry.clone()),
         async move {
             drop(browser);
             drop(registry);
-            if let Some(stopping) = stopping {
-                stopping.abort();
-                let _ = stopping.await;
-            }
+            stopping.abort();
+            let _ = stopping.await;
             drop(owner);
         },
     )
@@ -1322,9 +1338,9 @@ async fn run_daemon() -> Result<()> {
 }
 
 /// The one exit of an elected daemon once its registry exists (#1420), on the normal path and
-/// on every error path: `drain` (every resident server stopped and its record settled) runs
-/// before `release` gives up the socket and election lock, and the first error, the serving
-/// one before the drain's, is returned only after both.
+/// on every error path, after ingress is ended and joined: `drain` (every resident server
+/// stopped and its record settled) runs before `release` gives up the socket and election
+/// lock, and the first error, the serving one before the drain's, is returned only after both.
 async fn daemon_epilogue(
     served: Result<()>,
     drain: impl std::future::Future<Output = Result<()>>,

@@ -69,9 +69,11 @@ a failed start, or a failed or timed-out ready handshake or use.
 - **Crash recovery:** after a daemon crash, the next activation never signals a
   leftover's group (#624). It removes a leftover directory only with proof that no server
   of it can be running: no `server.json` (nothing was recorded or started), a record still
-  `preparing` (nothing was spawned), or a record whose group ID no process has. A live
-  group's record is marked `abandoned` and kept. A record that cannot be read, does not
-  parse, or names no group after a spawn may have happened is kept with its worktree.
+  `preparing` that names no group (nothing was spawned), or a `running` or `abandoned`
+  record whose positive group ID no process has. A live group's `running` record is marked
+  `abandoned` and kept. Every other record is kept with its worktree and its group is never
+  probed: one that cannot be read or does not parse, an unknown state, a group named before
+  a spawn or none named after one, or a group ID that is not positive.
 
 **Processes.** A server is not a Trellis process. It opens no Trellis state, lock or
 socket, and publishes only through its run's FIFO import. Per active checkout runtime

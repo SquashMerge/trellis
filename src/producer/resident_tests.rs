@@ -153,6 +153,8 @@ struct FakeSpawner {
     silent: AtomicBool,
     fail: AtomicBool,
     alive: Mutex<BTreeSet<i32>>,
+    /// Every group ID `group_exists` was asked about.
+    probed: Mutex<Vec<i32>>,
 }
 
 impl FakeSpawner {
@@ -200,12 +202,29 @@ impl Spawner for FakeSpawner {
     }
 
     fn group_exists(&self, pgid: i32) -> bool {
+        self.probed.lock().unwrap().push(pgid);
         self.alive.lock().unwrap().contains(&pgid)
     }
 }
 
 struct FakeDirs {
     base: tempfile::TempDir,
+    /// When set, the next write of a record in this state reports on the first channel and
+    /// waits on the second before it writes.
+    hold: Mutex<Option<HeldWrite>>,
+}
+
+/// A held record write: the state it waits for, then (entered, release).
+type HeldWrite = (String, mpsc::Sender<()>, mpsc::Receiver<()>);
+
+impl FakeDirs {
+    /// Hold the next write of a record in `state`: returns (write entered, release).
+    fn hold_write(&self, state: &str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *self.hold.lock().unwrap() = Some((state.to_owned(), entered_tx, release_rx));
+        (entered, release)
+    }
 }
 
 impl FakeDirs {
@@ -222,6 +241,17 @@ impl ServerDirs for FakeDirs {
     }
 
     fn write_record(&self, record: &ServerRecord) -> Result<()> {
+        let held = {
+            let mut hold = self.hold.lock().unwrap();
+            match hold.as_ref() {
+                Some((state, _, _)) if *state == record.state => hold.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, entered, release)) = held {
+            entered.send(()).unwrap();
+            let _ = release.recv();
+        }
         let dir = self.dir(&record.producer, &record.server_id);
         fs::write(dir.join("server.json"), serde_json::to_vec(record)?)?;
         Ok(())
@@ -294,7 +324,10 @@ impl H {
                 offset: Mutex::new(Duration::ZERO),
             }),
             spawner,
-            dirs: Arc::new(FakeDirs { base }),
+            dirs: Arc::new(FakeDirs {
+                base,
+                hold: Mutex::new(None),
+            }),
             probes: Arc::default(),
         };
         h.owner.start(super::resident::Deps {
@@ -1053,5 +1086,98 @@ fn a_producer_no_longer_retained_while_preparing_is_not_spawned() {
             fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
             0
         );
+    }
+}
+
+// --- Round 3 (review of #1446) ---
+
+/// The spawn marker's durable write takes time; a revocation or the deadline landing during it
+/// still keeps the server from being spawned.
+#[test]
+fn a_revocation_or_deadline_during_the_spawn_marker_write_spawns_nothing() {
+    for revoke in [true, false] {
+        let h = Arc::new(H::new());
+        let (entered, release) = h.dirs.hold_write("spawning");
+        let waiter = {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                h.owner
+                    .acquire_server(request("k"), &AtomicBool::new(false))
+                    .err()
+            })
+        };
+        entered.recv().unwrap();
+        if revoke {
+            h.owner.retain(policy(Retained::Off));
+        } else {
+            h.clock.advance(TIMEOUT);
+        }
+        release.send(()).unwrap();
+        let refusal = waiter.join().unwrap();
+        if revoke {
+            assert_eq!(refusal, Some(Refusal::NotRetained("off".to_owned())));
+            assert_eq!(h.status()["consecutiveFailures"], 0);
+        } else {
+            assert_eq!(
+                refusal,
+                Some(Refusal::StartFailed("start failed: timed_out".to_owned()))
+            );
+            assert_eq!(h.status()["consecutiveFailures"], 1);
+        }
+        assert_eq!(h.spawner.count(), 0, "revoke {revoke}: nothing was spawned");
+        assert_eq!(
+            fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
+            0
+        );
+    }
+}
+
+/// Records whose state and group do not form one of the exact proving combinations are
+/// accidental corruption: kept, never probed and never removed.
+#[test]
+fn the_sweep_keeps_invalid_state_and_group_combinations_unprobed() {
+    let base = tempfile::tempdir().unwrap();
+    let write = |id: &str, state: &str, pgid: Option<i32>| {
+        let dir = base.path().join(STUB).join(id);
+        fs::create_dir_all(dir.join("worktree")).unwrap();
+        let record = ServerRecord {
+            server_id: id.to_owned(),
+            producer: STUB.to_owned(),
+            key: "k".to_owned(),
+            process: pgid.map(|pgid| ProcessIdentity {
+                pgid,
+                leader_start_time: 1,
+            }),
+            started_at: NOW_MS,
+            state: state.to_owned(),
+        };
+        fs::write(
+            dir.join("server.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    };
+    let id = |c: char| c.to_string().repeat(32);
+    let cases = [
+        (id('a'), "preparing", Some(81)),
+        (id('b'), "exploded", Some(82)),
+        (id('c'), "exploded", None),
+        (id('d'), "running", Some(0)),
+        (id('e'), "abandoned", Some(-83)),
+        (id('f'), "running", None),
+        (id('0'), "spawning", Some(84)),
+    ];
+    for (id, state, pgid) in &cases {
+        write(id, state, *pgid);
+    }
+    // None of these groups is alive: a probe would let the sweep delete them.
+    let h = H::with_dirs(base, Arc::default());
+    assert_eq!(*h.spawner.probed.lock().unwrap(), Vec::<i32>::new());
+    for (id, state, _) in &cases {
+        let dir = h.dirs.dir(STUB, id);
+        let record: ServerRecord =
+            serde_json::from_slice(&fs::read(dir.join("server.json")).unwrap()).unwrap();
+        assert_eq!(record.state, *state, "{id}");
+        assert!(dir.join("worktree").exists(), "{id}");
     }
 }

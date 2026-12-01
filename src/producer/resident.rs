@@ -983,6 +983,11 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
         let reason = StopReason::failure(format!("start failed: {code}"));
         return abandon_start(core, start, reason, None);
     }
+    // The marker's durable write takes time: the owning check is repeated after it,
+    // immediately before the spawn.
+    if let Some(reason) = start_refused(core, start) {
+        return abandon_start(core, start, reason, None);
+    }
     let mut process = match deps.spawner.spawn(&spec) {
         Ok(process) => process,
         Err(error) => {
@@ -1269,8 +1274,9 @@ fn monitor(core: &Arc<Core>) {
 
 /// Crash recovery at activation (T06 as amended by #1420). A leftover is removed only with
 /// proof that no server of it can be running: no `server.json` (the directory was created and
-/// nothing else happened), a `preparing` record (nothing was spawned), or a record whose group
-/// no process has any more (a signal-0 probe that delivers nothing). A record that cannot be
+/// nothing else happened), a `preparing` record naming no group (nothing was spawned), or a
+/// `running` or `abandoned` record whose positive group ID no process has any more (a signal-0
+/// probe that delivers nothing). A record that cannot be
 /// read, does not parse or names no group after a spawn may have happened is kept, as is the
 /// worktree; a live group's record is marked `abandoned`. No group is ever signalled (#624):
 /// a server exits when its stdin closes, which the crash did.
@@ -1293,18 +1299,23 @@ fn sweep(deps: &Deps) {
                 }
             }
         };
-        match record.process {
-            _ if record.state == PREPARING => {
+        // Only these exact combinations prove anything; any other (an unknown state, a
+        // group named before a spawn, none named after one, or a group ID that is not
+        // positive) is accidental corruption: kept, never probed and never removed.
+        let state = record.state.clone();
+        match (state.as_str(), record.process) {
+            (PREPARING, None) => {
                 let _ = deps.dirs.remove(&producer, &id);
             }
-            Some(process) if !deps.spawner.group_exists(process.pgid) => {
-                let _ = deps.dirs.remove(&producer, &id);
-            }
-            Some(_) if record.state != ABANDONED => {
-                let _ = deps.dirs.write_record(&ServerRecord {
-                    state: ABANDONED.to_owned(),
-                    ..record
-                });
+            (RUNNING | ABANDONED, Some(process)) if process.pgid > 0 => {
+                if !deps.spawner.group_exists(process.pgid) {
+                    let _ = deps.dirs.remove(&producer, &id);
+                } else if state == RUNNING {
+                    let _ = deps.dirs.write_record(&ServerRecord {
+                        state: ABANDONED.to_owned(),
+                        ..record
+                    });
+                }
             }
             _ => {}
         }
