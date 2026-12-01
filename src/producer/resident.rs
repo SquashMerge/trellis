@@ -1,0 +1,1178 @@
+//! Resident producer servers (#1420; `docs/local-topology.md` T09 as amended by #1420). A
+//! resident server is a producer process that an opted-in, approved automatic run starts and
+//! that stays up for the producer's later automatic runs, until it is idle, breaches its memory
+//! bound, fails, loses its opt-in or approval, or the runtime stops.
+//!
+//! One `ResidentOwner` per checkout runtime alone starts, samples, signals and stops servers;
+//! one monitor thread does the sampling and stopping. Only an automatic run that holds the
+//! producer slot acquires a server (`acquire_server`), and only the `AutoRunOwner` says which
+//! producers may keep one (`retain`). A server holds neither the slot nor an admission lease,
+//! so it never keeps a runtime alive. Nothing here triggers on watcher events.
+
+use super::auto::{Clock, SystemClock};
+use super::auto_gate::{self, Gate, Probes};
+use super::exec::{self, ProducerSpec, ResidentProcess};
+use super::failure;
+use super::profiles::Target;
+use super::state::StateDir;
+use super::{ExitReport, GroupStatus, ProcessIdentity};
+use crate::native_ids::canonical;
+use crate::store::Store;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+/// How often a server's resident set is sampled, as a run's is (T09 Bounds).
+pub const SAMPLE: Duration = Duration::from_millis(500);
+/// The back-off after the first consecutive failure; it doubles with each further one.
+pub const BACKOFF_BASE: Duration = Duration::from_secs(10);
+/// The longest back-off (owner ruling 2026-11-30, #1420): there is no terminal failed state.
+pub const BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+/// How often a waiting acquisition re-reads its run's cancel flag. The flag raises no signal
+/// of its own, as in the run owner's monitor loop; every other wake is the owner's signal.
+const CANCEL_TICK: Duration = Duration::from_millis(100);
+
+/// Whether `target` has a resident row. No pinned producer has one yet: #1417
+/// (scip-typescript) and #1419 (rust-analyzer) add them. The test stub stands in.
+pub fn has_resident_row(target: Target) -> bool {
+    matches!(target, Target::Stub)
+}
+
+/// The back-off after `failures` consecutive failures: 10 s × 2^(n−1), at most 30 min.
+pub fn backoff(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    BACKOFF_BASE
+        .saturating_mul(1_u32 << doublings)
+        .min(BACKOFF_CAP)
+}
+
+/// The SHA-256 of the canonical `{templateSha256, trustProfile, argv, env}` of a resident
+/// command. A server is reused only under the same key.
+pub fn server_key(
+    template_sha256: &str,
+    trust_profile: &str,
+    argv: &[OsString],
+    env: &BTreeMap<String, String>,
+) -> String {
+    let argv: Vec<String> = argv
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let value = json!({
+        "templateSha256": template_sha256,
+        "trustProfile": trust_profile,
+        "argv": argv,
+        "env": env,
+    });
+    hex::encode(Sha256::digest(canonical(&value)))
+}
+
+// --- Policy ---
+
+/// What the `AutoRunOwner` decided for one producer at its last configuration and approval
+/// read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Retained {
+    /// No table, `enabled = false` or `resident = false`.
+    Off,
+    /// `producers.toml` was refused, for this reason.
+    InvalidConfig(String),
+    /// `resident = true`, but the approval does not allow an automatic run.
+    NeedsApproval(String),
+    Allowed {
+        idle: Duration,
+        battery_gate: bool,
+        load_gate: bool,
+    },
+}
+
+/// Which producers may keep a server. A producer without an entry gets `fallback`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentPolicy {
+    pub fallback: Retained,
+    pub producers: BTreeMap<String, Retained>,
+}
+
+impl Default for ResidentPolicy {
+    fn default() -> Self {
+        Self {
+            fallback: Retained::Off,
+            producers: BTreeMap::new(),
+        }
+    }
+}
+
+impl ResidentPolicy {
+    fn get(&self, producer: &str) -> &Retained {
+        self.producers.get(producer).unwrap_or(&self.fallback)
+    }
+}
+
+// --- Seams ---
+
+/// A server's protocol pipes: its stdin and its stdout.
+pub struct ServerIo {
+    pub input: Box<dyn Write + Send>,
+    pub output: Box<dyn BufRead + Send>,
+}
+
+/// How a server's group ended.
+#[derive(Clone, Debug, Default)]
+pub struct Stopped {
+    pub exit: ExitReport,
+    pub group_status: GroupStatus,
+    pub stderr_tail: String,
+}
+
+/// A running server process. `exec::ResidentProcess` in a daemon; a fake in the unit tests.
+pub trait ServerProcess: Send {
+    fn identity(&self) -> ProcessIdentity;
+    /// The protocol pipes, once.
+    fn take_io(&mut self) -> Option<ServerIo>;
+    /// The leader exited, or the group can no longer be owned.
+    fn exited(&mut self) -> bool;
+    fn resident_bytes(&mut self) -> u64;
+    /// Close stdin, stop the group and reap the leader.
+    fn stop(self: Box<Self>) -> Stopped;
+}
+
+pub trait Spawner: Send + Sync {
+    fn spawn(&self, spec: &ProducerSpec) -> Result<Box<dyn ServerProcess>>;
+    /// Whether any process has the group ID `pgid` (a signal-0 probe that delivers nothing).
+    fn group_exists(&self, pgid: i32) -> bool;
+}
+
+/// A server directory found at activation: `(producer, serverId, server.json bytes)`.
+pub type Leftover = (String, String, Option<Vec<u8>>);
+
+/// The servers' private directories: `<producer state>/resident/<producer>/<serverId>/`.
+pub trait ServerDirs: Send + Sync {
+    fn create(&self, producer: &str, server_id: &str) -> Result<PathBuf>;
+    fn write_record(&self, record: &ServerRecord) -> Result<()>;
+    fn remove(&self, producer: &str, server_id: &str) -> Result<()>;
+    /// Every server directory, as `(producer, serverId, server.json bytes)`.
+    fn leftovers(&self) -> Result<Vec<Leftover>>;
+}
+
+/// `server.json`: what a later activation needs to recognise a crash leftover.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerRecord {
+    pub server_id: String,
+    pub producer: String,
+    pub key: String,
+    pub process: ProcessIdentity,
+    pub started_at: u64,
+    /// `running`, or `abandoned` once a later activation found it left by a crash.
+    pub state: String,
+}
+
+pub(crate) struct Deps {
+    pub clock: Arc<dyn Clock>,
+    pub probes: Arc<dyn Probes>,
+    pub spawner: Arc<dyn Spawner>,
+    pub dirs: Arc<dyn ServerDirs>,
+    pub sample: Duration,
+}
+
+impl Deps {
+    /// A daemon's: the system clock and probes, real processes and the checkout's producer state.
+    pub(crate) fn system(store: Store) -> Self {
+        Self {
+            clock: Arc::new(SystemClock),
+            probes: auto_gate::current(),
+            spawner: Arc::new(ProcessSpawner),
+            dirs: Arc::new(StoreDirs(store)),
+            sample: SAMPLE,
+        }
+    }
+}
+
+// --- Acquisition ---
+
+/// Fills a new server's directory and returns its command.
+pub type Prepare = Box<dyn FnOnce(&Path) -> Result<ProducerSpec> + Send>;
+/// A resident row's ready handshake.
+pub type Handshake = Box<dyn FnOnce(&mut ServerIo) -> Result<()> + Send>;
+
+/// What an automatic run asks for.
+pub struct AcquireRequest {
+    pub producer: String,
+    /// `server_key` of the command the run would start.
+    pub key: String,
+    /// The approval's memory bound, sampled over the server's group.
+    pub memory_bytes: u64,
+    /// The run's timeout: it bounds the ready wait and the use.
+    pub timeout: Duration,
+    /// Fill the server's directory (its worktree from the run's captured revision) and return
+    /// the command. Called only when a server is started.
+    pub prepare: Prepare,
+    /// The row's ready handshake. It runs on its own thread, so a warm-up outlives a
+    /// superseded run.
+    pub handshake: Handshake,
+}
+
+/// Why no server was lent. The consumer falls back, for example to a batch run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// The runtime is stopping.
+    Closed,
+    /// The producer may not keep a server, for this policy state.
+    NotRetained(String),
+    /// Another use holds the server.
+    Busy,
+    /// A failed server may not start again before this epoch-millisecond time.
+    Backoff { until_ms: u64 },
+    /// A battery or load gate held the start back.
+    Gated(&'static str),
+    /// The server this acquisition started failed: `start failed: <code>` or its stop reason.
+    StartFailed(String),
+    /// The server was not ready within the run's timeout.
+    NotReady,
+    /// The run was cancelled while it waited.
+    Cancelled,
+}
+
+impl Refusal {
+    /// The typed reason, as a consumer would record it.
+    pub fn code(&self) -> String {
+        match self {
+            Self::Closed => "resident: closed".to_owned(),
+            Self::NotRetained(state) => format!("resident: not retained ({state})"),
+            Self::Busy => "resident: busy".to_owned(),
+            Self::Backoff { .. } => "resident: backoff".to_owned(),
+            Self::Gated(reason) => format!("resident: gated ({reason})"),
+            Self::StartFailed(reason) => format!("resident: start failed ({reason})"),
+            Self::NotReady => "resident: not ready".to_owned(),
+            Self::Cancelled => "resident: cancelled".to_owned(),
+        }
+    }
+}
+
+/// One use of a ready server. `complete` returns it ready and clears the failure count; `fail`
+/// stops it as a failure; dropping it without either (a cancelled run) stops it, not as a
+/// failure, because its protocol state is unknown.
+pub struct ResidentLease {
+    core: Arc<Core>,
+    producer: String,
+    server_id: String,
+    io: Option<ServerIo>,
+    end: Option<LeaseEnd>,
+}
+
+enum LeaseEnd {
+    Completed,
+    Failed(String),
+}
+
+impl ResidentLease {
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    pub fn io(&mut self) -> &mut ServerIo {
+        self.io.as_mut().expect("a lease holds the server's pipes")
+    }
+
+    pub fn complete(mut self) {
+        self.end = Some(LeaseEnd::Completed);
+    }
+
+    pub fn fail(mut self, reason: &str) {
+        self.end = Some(LeaseEnd::Failed(reason.to_owned()));
+    }
+}
+
+impl Drop for ResidentLease {
+    fn drop(&mut self) {
+        let core = self.core.clone();
+        let mut st = core.lock();
+        let now = core.deps.clock.instant();
+        let now_ms = core.deps.clock.epoch_ms();
+        let Some(entry) = st.entries.get_mut(&self.producer) else {
+            return;
+        };
+        let Some(server) = entry
+            .server
+            .as_mut()
+            .filter(|server| server.id == self.server_id && server.phase.is_busy())
+        else {
+            // The monitor already stopped it, for its deadline or the runtime's end.
+            return;
+        };
+        match self.end.take() {
+            Some(LeaseEnd::Completed) => {
+                server.phase = Phase::Ready;
+                server.io = self.io.take();
+                server.last_used = now;
+                server.last_used_ms = now_ms;
+                entry.failures = 0;
+                entry.retry_at = None;
+            }
+            Some(LeaseEnd::Failed(reason)) => server.stop = Some(StopReason::failure(reason)),
+            None => server.stop = Some(StopReason::requested("stopped: use cancelled")),
+        }
+        st.bump();
+        drop(st);
+        core.changed.notify_all();
+    }
+}
+
+// --- State ---
+
+#[derive(Clone, Debug)]
+struct StopReason {
+    text: String,
+    /// Counts toward the back-off.
+    failure: bool,
+}
+
+impl StopReason {
+    fn requested(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            failure: false,
+        }
+    }
+
+    fn failure(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            failure: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    /// The acquiring run is preparing the directory and spawning.
+    Launching,
+    /// Spawned; the handshake runs until `deadline`.
+    Starting {
+        deadline: Instant,
+    },
+    Ready,
+    /// Lent to a run until `deadline`.
+    Busy {
+        deadline: Instant,
+    },
+    /// The monitor is stopping it.
+    Stopping,
+}
+
+impl Phase {
+    fn is_busy(self) -> bool {
+        matches!(self, Self::Busy { .. })
+    }
+}
+
+struct Server {
+    id: String,
+    key: String,
+    phase: Phase,
+    /// Held by the monitor once spawned; `None` while launching or stopping.
+    process: Option<Box<dyn ServerProcess>>,
+    /// The pipes while ready.
+    io: Option<ServerIo>,
+    /// A stop someone asked the monitor for.
+    stop: Option<StopReason>,
+    identity: Option<ProcessIdentity>,
+    started_at_ms: u64,
+    last_used: Instant,
+    last_used_ms: u64,
+    next_sample: Instant,
+    rss: u64,
+    peak_rss: u64,
+    memory_limit: u64,
+}
+
+#[derive(Clone, Debug)]
+struct LastExit {
+    at_ms: u64,
+    reason: String,
+    exit: String,
+    group_status: GroupStatus,
+    stderr_lines: Vec<String>,
+}
+
+#[derive(Default)]
+struct Entry {
+    server: Option<Server>,
+    /// Consecutive failures; a completed use clears them.
+    failures: u32,
+    retry_at: Option<(Instant, u64)>,
+    last_exit: Option<LastExit>,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    /// Bumped by every change the monitor must look at.
+    version: u64,
+    /// The version the monitor's last pass saw, when that pass stopped nothing.
+    evaluated: u64,
+    policy: ResidentPolicy,
+    entries: BTreeMap<String, Entry>,
+    /// The monitor returned: the owner closed and every server is gone.
+    monitor_done: bool,
+}
+
+impl State {
+    fn bump(&mut self) {
+        self.version += 1;
+    }
+
+    fn server_mut(&mut self, producer: &str, id: &str) -> Option<&mut Server> {
+        self.entries
+            .get_mut(producer)?
+            .server
+            .as_mut()
+            .filter(|server| server.id == id)
+    }
+}
+
+struct Core {
+    deps: Deps,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Core {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, guard: MutexGuard<'a, State>, timeout: Duration) -> MutexGuard<'a, State> {
+        self.changed
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+    }
+}
+
+// --- Owner ---
+
+/// The checkout's resident servers. Created with the runtime; `start` arms it at activation.
+#[derive(Default)]
+pub struct ResidentOwner {
+    core: OnceLock<Arc<Core>>,
+}
+
+impl ResidentOwner {
+    /// Sweep crash leftovers and start the monitor. Called once, when the runtime is activated.
+    pub(crate) fn start(&self, deps: Deps) {
+        sweep(&deps);
+        let core = Arc::new(Core {
+            deps,
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        });
+        if self.core.set(core.clone()).is_err() {
+            return;
+        }
+        let started = std::thread::Builder::new()
+            .name("trellis-resident".to_owned())
+            .spawn(move || monitor(&core));
+        if started.is_err() {
+            if let Some(core) = self.core.get() {
+                core.lock().closed = true;
+            }
+            let _ = writeln!(std::io::stderr(), "trellis: resident servers unavailable");
+        }
+    }
+
+    /// Replace the policy (`AutoRunOwner`, after every configuration and approval read).
+    /// Servers it no longer allows are stopped by the monitor. Never blocks on a server.
+    pub(crate) fn retain(&self, policy: ResidentPolicy) {
+        let Some(core) = self.core.get() else {
+            return;
+        };
+        let mut st = core.lock();
+        if st.policy != policy {
+            st.policy = policy;
+            st.bump();
+            drop(st);
+            core.notify();
+        }
+    }
+
+    /// Stop every server: the runtime is retiring, closing or lost its root. Never blocks: the
+    /// monitor stops them and then exits.
+    pub fn shutdown(&self) {
+        let Some(core) = self.core.get() else {
+            return;
+        };
+        let mut st = core.lock();
+        st.closed = true;
+        st.bump();
+        drop(st);
+        core.notify();
+    }
+
+    /// Lend `request.producer`'s server to the calling automatic run, starting it if there is
+    /// none. Blocks until the server is ready, the run's timeout passes or `cancel` is raised;
+    /// a server this call started keeps warming up after a cancel.
+    pub fn acquire_server(
+        &self,
+        request: AcquireRequest,
+        cancel: &AtomicBool,
+    ) -> Result<ResidentLease, Refusal> {
+        let core = self.core.get().ok_or(Refusal::Closed)?.clone();
+        let clock = core.deps.clock.clone();
+        let deadline = clock.instant() + request.timeout;
+        let AcquireRequest {
+            producer,
+            key,
+            memory_bytes,
+            timeout,
+            prepare,
+            handshake,
+        } = request;
+        let mut launch = Some((prepare, handshake));
+        let mut launched: Option<String> = None;
+        let mut st = core.lock();
+        loop {
+            if st.closed {
+                return Err(Refusal::Closed);
+            }
+            let (battery_gate, load_gate) = match st.policy.get(&producer) {
+                Retained::Allowed {
+                    battery_gate,
+                    load_gate,
+                    ..
+                } => (*battery_gate, *load_gate),
+                other => return Err(Refusal::NotRetained(state_name(other).to_owned())),
+            };
+            let now = clock.instant();
+            let entry = st.entries.entry(producer.clone()).or_default();
+            match entry.server.as_mut() {
+                None => {
+                    if let Some(id) = &launched {
+                        // The server this call started is gone: it failed.
+                        let reason = entry
+                            .last_exit
+                            .as_ref()
+                            .map_or_else(|| format!("server {id} stopped"), |e| e.reason.clone());
+                        return Err(Refusal::StartFailed(reason));
+                    }
+                    if let Some((at, at_ms)) = entry.retry_at
+                        && now < at
+                    {
+                        return Err(Refusal::Backoff { until_ms: at_ms });
+                    }
+                    if let Some(gate) = gated(&*core.deps.probes, battery_gate, load_gate) {
+                        return Err(Refusal::Gated(gate.reason()));
+                    }
+                    let Some((prepare, handshake)) = launch.take() else {
+                        return Err(Refusal::NotReady);
+                    };
+                    let id = Uuid::new_v4().simple().to_string();
+                    entry.server = Some(Server {
+                        id: id.clone(),
+                        key: key.clone(),
+                        phase: Phase::Launching,
+                        process: None,
+                        io: None,
+                        stop: None,
+                        identity: None,
+                        started_at_ms: clock.epoch_ms(),
+                        last_used: now,
+                        last_used_ms: clock.epoch_ms(),
+                        next_sample: now,
+                        rss: 0,
+                        peak_rss: 0,
+                        memory_limit: memory_bytes,
+                    });
+                    st.bump();
+                    drop(st);
+                    core.notify();
+                    launch_server(&core, &producer, &id, &key, timeout, prepare, handshake);
+                    launched = Some(id);
+                    st = core.lock();
+                    continue;
+                }
+                Some(server) if server.key != key => {
+                    if server.phase.is_busy() {
+                        return Err(Refusal::Busy);
+                    }
+                    if server.stop.is_none() {
+                        server.stop = Some(StopReason::requested("stopped: superseded server"));
+                        st.bump();
+                        core.notify();
+                    }
+                }
+                Some(server) => match server.phase {
+                    Phase::Ready if server.stop.is_none() => {
+                        server.phase = Phase::Busy {
+                            deadline: now + timeout,
+                        };
+                        let io = server.io.take();
+                        let id = server.id.clone();
+                        st.bump();
+                        drop(st);
+                        core.notify();
+                        return Ok(ResidentLease {
+                            core,
+                            producer,
+                            server_id: id,
+                            io,
+                            end: None,
+                        });
+                    }
+                    Phase::Busy { .. } => return Err(Refusal::Busy),
+                    _ => {}
+                },
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Refusal::Cancelled);
+            }
+            // A server this call started is bounded by the monitor, which stops it at the same
+            // deadline; the call then answers with its stop reason.
+            if launched.is_none() && clock.instant() >= deadline {
+                return Err(Refusal::NotReady);
+            }
+            st = core.wait(st, CANCEL_TICK);
+        }
+    }
+
+    /// Test hook: force a monitor pass at the clock's current time and wait until a pass has
+    /// seen every change so far and had nothing left to stop.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        let core = self.core.get().expect("started");
+        let backstop = Instant::now() + Duration::from_secs(30);
+        let mut st = core.lock();
+        st.bump();
+        core.notify();
+        while !st.monitor_done && st.evaluated != st.version {
+            assert!(
+                Instant::now() < backstop,
+                "the resident monitor did not settle"
+            );
+            st = core.wait(st, Duration::from_millis(20));
+        }
+    }
+
+    /// Test hook: whether the monitor has exited.
+    #[cfg(test)]
+    pub(crate) fn monitor_done(&self) -> bool {
+        self.core.get().is_some_and(|core| core.lock().monitor_done)
+    }
+
+    /// `resident` of one producer in `producer status`.
+    pub fn status(&self, producer: &str) -> Value {
+        let Some(core) = self.core.get() else {
+            return status_json(&Retained::Off, None, None);
+        };
+        let st = core.lock();
+        let now = core.deps.clock.instant();
+        let backoff_until = st
+            .entries
+            .get(producer)
+            .and_then(|entry| entry.retry_at)
+            .filter(|(at, _)| now < *at)
+            .map(|(_, at_ms)| at_ms);
+        status_json(
+            st.policy.get(producer),
+            st.entries.get(producer),
+            backoff_until,
+        )
+    }
+}
+
+fn state_name(retained: &Retained) -> &'static str {
+    match retained {
+        Retained::Off => "off",
+        Retained::InvalidConfig(_) => "invalidConfig",
+        Retained::NeedsApproval(_) => "needsApproval",
+        Retained::Allowed { .. } => "allowed",
+    }
+}
+
+fn gated(probes: &dyn Probes, battery_gate: bool, load_gate: bool) -> Option<Gate> {
+    let config = super::auto_config::AutoConfig {
+        battery_gate,
+        load_gate,
+        ..Default::default()
+    };
+    auto_gate::check(&config, probes)
+}
+
+fn status_json(retained: &Retained, entry: Option<&Entry>, backoff_until: Option<u64>) -> Value {
+    let server = entry.and_then(|entry| entry.server.as_ref());
+    let last_exit = entry.and_then(|entry| entry.last_exit.as_ref());
+    let (enabled, state, reason): (bool, &str, Option<String>) = match retained {
+        Retained::Off => (false, "off", None),
+        Retained::InvalidConfig(reason) => (false, "invalidConfig", Some(reason.clone())),
+        Retained::NeedsApproval(reason) => (true, "needsApproval", Some(reason.clone())),
+        Retained::Allowed { .. } => match server.map(|server| (server.phase, &server.stop)) {
+            Some((Phase::Launching | Phase::Starting { .. }, _)) => (true, "starting", None),
+            Some((Phase::Ready, None)) => (true, "ready", None),
+            Some((Phase::Busy { .. }, None)) => (true, "busy", None),
+            Some((_, stop)) => (true, "stopped", stop.as_ref().map(|stop| stop.text.clone())),
+            None => (
+                true,
+                if backoff_until.is_some() {
+                    "backoff"
+                } else {
+                    "stopped"
+                },
+                last_exit.map(|exit| exit.reason.clone()),
+            ),
+        },
+    };
+    let idle_stop_at = match (retained, server) {
+        (Retained::Allowed { idle, .. }, Some(server)) if matches!(server.phase, Phase::Ready) => {
+            Some(server.last_used_ms + idle.as_millis() as u64)
+        }
+        _ => None,
+    };
+    json!({
+        "enabled": enabled,
+        "state": state,
+        "reason": reason,
+        "serverId": server.map(|server| server.id.clone()),
+        "processId": server.and_then(|server| server.identity).map(|identity| identity.pgid),
+        "startedAt": server.map(|server| server.started_at_ms),
+        "lastUsedAt": server.map(|server| server.last_used_ms),
+        "idleStopAt": idle_stop_at,
+        "rssBytes": server.map(|server| server.rss),
+        "peakRssBytes": server.map(|server| server.peak_rss),
+        "memoryLimitBytes": server.map(|server| server.memory_limit),
+        "consecutiveFailures": entry.map_or(0, |entry| entry.failures),
+        "nextStartAt": backoff_until,
+        "lastExit": last_exit.map(|exit| json!({
+            "at": exit.at_ms,
+            "reason": exit.reason,
+            "exit": exit.exit,
+            "groupStatus": exit.group_status,
+            "stderrLines": exit.stderr_lines,
+        })),
+    })
+}
+
+/// Prepare, spawn and record the server `id`, then start its handshake. Runs on the acquiring
+/// run's thread without the owner's lock. A failure stops nothing that was not started and
+/// counts toward the back-off.
+#[allow(clippy::too_many_arguments)]
+fn launch_server(
+    core: &Arc<Core>,
+    producer: &str,
+    id: &str,
+    key: &str,
+    timeout: Duration,
+    prepare: Prepare,
+    handshake: Handshake,
+) {
+    let deps = &core.deps;
+    let spawned = (|| -> Result<Box<dyn ServerProcess>> {
+        let dir = deps.dirs.create(producer, id)?;
+        let spec = prepare(&dir)?;
+        let process = deps.spawner.spawn(&spec)?;
+        let record = ServerRecord {
+            server_id: id.to_owned(),
+            producer: producer.to_owned(),
+            key: key.to_owned(),
+            process: process.identity(),
+            started_at: deps.clock.epoch_ms(),
+            state: "running".to_owned(),
+        };
+        if let Err(error) = deps.dirs.write_record(&record) {
+            process.stop();
+            return Err(error);
+        }
+        Ok(process)
+    })();
+    let mut process = match spawned {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = deps.dirs.remove(producer, id);
+            let code = super::run::typed_code(&error).0;
+            let mut st = core.lock();
+            record_stop(
+                &mut st,
+                deps,
+                producer,
+                id,
+                StopReason::failure(format!("start failed: {code}")),
+                Stopped::default(),
+            );
+            drop(st);
+            core.notify();
+            return;
+        }
+    };
+    let io = process.take_io();
+    let mut st = core.lock();
+    let now = deps.clock.instant();
+    let Some(server) = st.server_mut(producer, id) else {
+        drop(st);
+        process.stop();
+        let _ = deps.dirs.remove(producer, id);
+        return;
+    };
+    server.identity = Some(process.identity());
+    server.process = Some(process);
+    server.phase = Phase::Starting {
+        deadline: now + timeout,
+    };
+    server.next_sample = now;
+    st.bump();
+    drop(st);
+    core.notify();
+
+    let Some(mut io) = io else {
+        request_stop(
+            core,
+            producer,
+            id,
+            StopReason::failure("start failed: pipes"),
+        );
+        return;
+    };
+    let starter = core.clone();
+    let (producer_name, server_id) = (producer.to_owned(), id.to_owned());
+    let started = std::thread::Builder::new()
+        .name("trellis-resident-start".to_owned())
+        .spawn(move || {
+            let result = handshake(&mut io);
+            let core = starter;
+            let mut st = core.lock();
+            let now = core.deps.clock.instant();
+            let now_ms = core.deps.clock.epoch_ms();
+            if let Some(server) = st.server_mut(&producer_name, &server_id)
+                && matches!(server.phase, Phase::Starting { .. })
+            {
+                match result {
+                    Ok(()) => {
+                        server.phase = Phase::Ready;
+                        server.io = Some(io);
+                        server.last_used = now;
+                        server.last_used_ms = now_ms;
+                    }
+                    Err(_) => {
+                        server
+                            .stop
+                            .get_or_insert(StopReason::failure("start failed: handshake"));
+                    }
+                }
+                st.bump();
+            }
+            drop(st);
+            core.notify();
+        });
+    if started.is_err() {
+        request_stop(
+            core,
+            producer,
+            id,
+            StopReason::failure("start failed: handshake thread"),
+        );
+    }
+}
+
+fn request_stop(core: &Core, producer: &str, id: &str, reason: StopReason) {
+    let mut st = core.lock();
+    if let Some(server) = st.server_mut(producer, id) {
+        server.stop.get_or_insert(reason);
+        st.bump();
+    }
+    drop(st);
+    core.notify();
+}
+
+/// Record that server `id` is gone, and why.
+fn record_stop(
+    st: &mut State,
+    deps: &Deps,
+    producer: &str,
+    id: &str,
+    reason: StopReason,
+    stopped: Stopped,
+) {
+    let now = deps.clock.instant();
+    let now_ms = deps.clock.epoch_ms();
+    let entry = st.entries.entry(producer.to_owned()).or_default();
+    if entry.server.as_ref().is_some_and(|server| server.id == id) {
+        entry.server = None;
+    }
+    let exit = failure::exit_label(&stopped.exit);
+    let text = if reason.failure && reason.text == "exited" {
+        format!("exited: {exit}")
+    } else {
+        reason.text
+    };
+    if reason.failure {
+        entry.failures = entry.failures.saturating_add(1);
+        let wait = backoff(entry.failures);
+        entry.retry_at = Some((now + wait, now_ms + wait.as_millis() as u64));
+    }
+    entry.last_exit = Some(LastExit {
+        at_ms: now_ms,
+        reason: text,
+        exit,
+        group_status: stopped.group_status,
+        stderr_lines: failure::last_lines(&stopped.stderr_tail),
+    });
+    st.bump();
+}
+
+// --- Monitor ---
+
+/// The reason `server` must stop now, or `None`, with the next time it must be looked at.
+fn check(
+    server: &mut Server,
+    closed: bool,
+    retained: &Retained,
+    sample: Duration,
+    now: Instant,
+    next: &mut Option<Instant>,
+) -> Option<StopReason> {
+    if closed {
+        return Some(StopReason::requested("stopped: runtime closing"));
+    }
+    if let Some(stop) = server.stop.take() {
+        return Some(stop);
+    }
+    let Retained::Allowed { idle, .. } = retained else {
+        return Some(StopReason::requested("stopped: not retained"));
+    };
+    let process = server.process.as_mut()?;
+    if process.exited() {
+        return Some(StopReason::failure("exited"));
+    }
+    if now >= server.next_sample {
+        let rss = process.resident_bytes();
+        server.rss = rss;
+        server.peak_rss = server.peak_rss.max(rss);
+        server.next_sample = now + sample;
+        if rss > server.memory_limit {
+            return Some(StopReason::failure(format!(
+                "limit_exceeded: {}",
+                exec::LimitKind::Memory.reason()
+            )));
+        }
+    }
+    let deadline = match server.phase {
+        Phase::Ready => Some((server.last_used + *idle, StopReason::requested("idle"))),
+        Phase::Starting { deadline } => {
+            Some((deadline, StopReason::failure("start failed: timed_out")))
+        }
+        Phase::Busy { deadline } => Some((deadline, StopReason::failure("timed_out"))),
+        Phase::Launching | Phase::Stopping => None,
+    };
+    let mut earliest = |at: Instant| *next = Some(next.map_or(at, |next| next.min(at)));
+    if let Some((at, reason)) = deadline {
+        if now >= at {
+            return Some(reason);
+        }
+        earliest(at);
+    }
+    earliest(server.next_sample);
+    None
+}
+
+fn monitor(core: &Arc<Core>) {
+    let deps = &core.deps;
+    loop {
+        let mut st = core.lock();
+        let seen = st.version;
+        let now = deps.clock.instant();
+        let closed = st.closed;
+        let policy = st.policy.clone();
+        let mut next = None;
+        let mut stops = Vec::new();
+        for (producer, entry) in &mut st.entries {
+            let Some(server) = entry.server.as_mut() else {
+                continue;
+            };
+            if server.process.is_none() {
+                // Launching: it is looked at once it is installed, which bumps the version.
+                continue;
+            }
+            let retained = policy.get(producer);
+            if let Some(reason) = check(server, closed, retained, deps.sample, now, &mut next) {
+                server.phase = Phase::Stopping;
+                server.io = None;
+                if let Some(process) = server.process.take() {
+                    stops.push((producer.clone(), server.id.clone(), process, reason));
+                }
+            }
+        }
+        let quiet = closed && st.entries.values().all(|entry| entry.server.is_none());
+        if stops.is_empty() {
+            st.evaluated = seen;
+        }
+        drop(st);
+        core.notify();
+        if !stops.is_empty() {
+            // Stopping takes up to the grace and kill wait: never under the lock.
+            for (producer, id, process, reason) in stops {
+                let stopped = process.stop();
+                let _ = deps.dirs.remove(&producer, &id);
+                let mut st = core.lock();
+                record_stop(&mut st, deps, &producer, &id, reason, stopped);
+                drop(st);
+                core.notify();
+            }
+            continue;
+        }
+        if quiet {
+            core.lock().monitor_done = true;
+            core.notify();
+            return;
+        }
+        let mut st = core.lock();
+        while st.version == seen {
+            match next {
+                None => {
+                    st = core
+                        .changed
+                        .wait(st)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(at) => {
+                    let left = at.saturating_duration_since(deps.clock.instant());
+                    if left.is_zero() {
+                        break;
+                    }
+                    st = core.wait(st, left);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Crash recovery at activation (T06 as amended by #1420): a leftover whose group no process
+/// has any more is removed; one whose group still exists is marked `abandoned` and left. Its
+/// group is never signalled (#624): its server exits when its stdin closes, which the crash did.
+fn sweep(deps: &Deps) {
+    let Ok(leftovers) = deps.dirs.leftovers() else {
+        return;
+    };
+    for (producer, id, bytes) in leftovers {
+        let record = bytes
+            .and_then(|bytes| serde_json::from_slice::<ServerRecord>(&bytes).ok())
+            .filter(|record| record.producer == producer && record.server_id == id);
+        match record {
+            Some(mut record) if deps.spawner.group_exists(record.process.pgid) => {
+                if record.state != "abandoned" {
+                    record.state = "abandoned".to_owned();
+                    let _ = deps.dirs.write_record(&record);
+                }
+            }
+            _ => {
+                let _ = deps.dirs.remove(&producer, &id);
+            }
+        }
+    }
+}
+
+// --- Daemon implementations ---
+
+struct ProcessSpawner;
+
+impl Spawner for ProcessSpawner {
+    fn spawn(&self, spec: &ProducerSpec) -> Result<Box<dyn ServerProcess>> {
+        let limits = exec::Limits::default();
+        #[cfg(feature = "test-support")]
+        let limits = limits.with_test_overrides();
+        Ok(Box::new(exec::spawn_resident(spec, &limits)?))
+    }
+
+    fn group_exists(&self, pgid: i32) -> bool {
+        crate::process_info::group_exists(pgid)
+    }
+}
+
+impl ServerProcess for ResidentProcess {
+    fn identity(&self) -> ProcessIdentity {
+        ResidentProcess::identity(self)
+    }
+
+    fn take_io(&mut self) -> Option<ServerIo> {
+        let (stdin, stdout) = ResidentProcess::take_io(self)?;
+        Some(ServerIo {
+            input: Box::new(stdin),
+            output: Box::new(BufReader::new(stdout)),
+        })
+    }
+
+    fn exited(&mut self) -> bool {
+        ResidentProcess::exited(self)
+    }
+
+    fn resident_bytes(&mut self) -> u64 {
+        ResidentProcess::resident_bytes(self)
+    }
+
+    fn stop(self: Box<Self>) -> Stopped {
+        let stopped = ResidentProcess::stop(*self);
+        Stopped {
+            exit: stopped.exit,
+            group_status: stopped.group_status,
+            stderr_tail: stopped.stderr_tail,
+        }
+    }
+}
+
+/// The checkout's producer state directory.
+struct StoreDirs(Store);
+
+impl StoreDirs {
+    fn open(&self) -> Result<StateDir> {
+        let (roots, identity) = self.0.state_topology();
+        StateDir::open(roots, identity)
+    }
+
+    fn existing(&self) -> Result<Option<StateDir>> {
+        let (roots, identity) = self.0.state_topology();
+        StateDir::existing(roots, identity)
+    }
+}
+
+impl ServerDirs for StoreDirs {
+    fn create(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        self.open()?.create_resident_dir(producer, server_id)
+    }
+
+    fn write_record(&self, record: &ServerRecord) -> Result<()> {
+        self.open()?.write_resident_record(
+            &record.producer,
+            &record.server_id,
+            &serde_json::to_vec(record)?,
+        )
+    }
+
+    fn remove(&self, producer: &str, server_id: &str) -> Result<()> {
+        match self.existing()? {
+            Some(state) => state.remove_resident_dir(producer, server_id),
+            None => Ok(()),
+        }
+    }
+
+    fn leftovers(&self) -> Result<Vec<Leftover>> {
+        match self.existing()? {
+            Some(state) => state.resident_dirs(),
+            None => Ok(Vec::new()),
+        }
+    }
+}

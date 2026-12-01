@@ -753,3 +753,49 @@ fn approval_bytes_are_private_bounded_and_named_safely() {
     assert!(state.read_approval_bytes("rust-analyzer").is_err());
     assert!(state.write_approval_bytes("rust-analyzer", b"x").is_err());
 }
+
+/// Resident server directories (#1420): private at every level, listed with their record, and
+/// names that are not a producer slug and a server ID are refused or skipped.
+#[test]
+fn resident_dirs_are_private_listed_and_removed() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    assert!(state.resident_dirs().unwrap().is_empty());
+    let id = run_id(7);
+    let dir = state.create_resident_dir("trellis-stub", &id).unwrap();
+    assert_eq!(dir, state.path().join("resident/trellis-stub").join(&id));
+    for level in [
+        state.path().join("resident"),
+        state.path().join("resident/trellis-stub"),
+        dir.clone(),
+    ] {
+        assert_eq!(mode(&level), 0o700, "{}", level.display());
+    }
+    state
+        .write_resident_record("trellis-stub", &id, b"{\"a\":1}")
+        .unwrap();
+    assert_eq!(mode(&dir.join("server.json")), 0o600);
+    let bare = run_id(8);
+    state.create_resident_dir("trellis-stub", &bare).unwrap();
+    fs::create_dir_all(state.path().join("resident/trellis-stub/not-an-id")).unwrap();
+    assert_eq!(
+        state.resident_dirs().unwrap(),
+        vec![
+            (
+                "trellis-stub".to_owned(),
+                id.clone(),
+                Some(b"{\"a\":1}".to_vec())
+            ),
+            ("trellis-stub".to_owned(), bare.clone(), None),
+        ]
+    );
+    assert!(state.create_resident_dir("../x", &id).is_err());
+    assert!(state.create_resident_dir("trellis-stub", "x").is_err());
+
+    state.remove_resident_dir("trellis-stub", &id).unwrap();
+    assert!(!dir.exists());
+    assert!(
+        !fixture.workspace.join("resident").exists(),
+        "never in the workspace"
+    );
+}

@@ -262,6 +262,9 @@ fn corrupt(what: &str) -> anyhow::Error {
     anyhow::anyhow!("{PRODUCER_STATE_CORRUPT}: {what}")
 }
 
+/// A resident server directory: `(producer, serverId, server.json bytes)` (#1420).
+pub type ResidentDir = (String, String, Option<Vec<u8>>);
+
 /// The producer state directory of one checkout.
 #[derive(Clone, Debug)]
 pub struct StateDir {
@@ -567,6 +570,86 @@ impl StateDir {
 
     pub fn clear_pickup_config(&self) -> Result<()> {
         remove_tree(&self.path.join("pickup.json"))
+    }
+
+    /// `resident/<producer>/<serverId>/`: one resident server's private directory (#1420).
+    pub fn resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        self.approval_path(producer)?;
+        Ok(self
+            .path
+            .join("resident")
+            .join(producer)
+            .join(generation_id(server_id)?))
+    }
+
+    /// Create a resident server's directory, 0700 at every level.
+    pub fn create_resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        let dir = self.resident_dir(producer, server_id)?;
+        check_private(&self.path)?;
+        ensure_private(&self.path.join("resident"))?;
+        ensure_private(&self.path.join("resident").join(producer))?;
+        ensure_private(&dir)?;
+        Ok(dir)
+    }
+
+    /// Replace a resident server's `server.json` atomically.
+    pub fn write_resident_record(
+        &self,
+        producer: &str,
+        server_id: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let dir = self.resident_dir(producer, server_id)?;
+        check_private(&dir)?;
+        write_atomic(&dir, "server.json", bytes)
+    }
+
+    pub fn remove_resident_dir(&self, producer: &str, server_id: &str) -> Result<()> {
+        remove_tree(&self.resident_dir(producer, server_id)?)
+    }
+
+    /// Every resident server directory, as `(producer, serverId, server.json)`. A record that
+    /// is missing, over 64 KiB or unreadable is `None`; an entry whose name is not a producer
+    /// slug and a server ID is skipped.
+    pub fn resident_dirs(&self) -> Result<Vec<ResidentDir>> {
+        use std::io::Read;
+        let mut found = Vec::new();
+        let Ok(producers) = fs::read_dir(self.path.join("resident")) else {
+            return Ok(found);
+        };
+        for producer in producers {
+            let producer = producer?;
+            let Some(name) = producer.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(servers) = fs::read_dir(producer.path()) else {
+                continue;
+            };
+            for server in servers {
+                let server = server?;
+                let Some(id) = server.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if self.resident_dir(&name, &id).is_err() {
+                    continue;
+                }
+                let record = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(server.path().join("server.json"))
+                    .ok()
+                    .and_then(|file| {
+                        let mut bytes = Vec::new();
+                        file.take(MAX_APPROVAL_BYTES + 1)
+                            .read_to_end(&mut bytes)
+                            .ok()?;
+                        (bytes.len() as u64 <= MAX_APPROVAL_BYTES).then_some(bytes)
+                    });
+                found.push((name.clone(), id, record));
+            }
+        }
+        found.sort();
+        Ok(found)
     }
 
     /// Recover from a crashed daemon. `keep` holds the generation directories

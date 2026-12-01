@@ -133,7 +133,7 @@ pub struct Hooks<'a> {
     /// The child is running and its group identity is known.
     pub spawned: Option<&'a mut dyn FnMut(&ProcessIdentity)>,
     /// A group signal is about to be sent; the leader is still unreaped.
-    pub signal: Option<&'a mut dyn FnMut(i32)>,
+    pub signal: Option<&'a mut (dyn FnMut(i32) + Send)>,
 }
 
 /// Output of one stream: bytes seen, bytes written to disk, and the tail.
@@ -268,7 +268,7 @@ struct Leader<'h> {
     /// reused and the group is never signalled again.
     released: bool,
     kill_wait: Duration,
-    on_signal: Option<&'h mut dyn FnMut(i32)>,
+    on_signal: Option<&'h mut (dyn FnMut(i32) + Send)>,
 }
 
 /// What a group signal returned: `Ok` or the errno.
@@ -441,27 +441,19 @@ fn sigchld_auto_reaps() -> bool {
     read == 0 && children_auto_reaped(&action)
 }
 
-/// Run one producer to the end of its bounds. The child leads a new session
-/// and group; `env_clear` plus `spec.env` is its whole environment. Every
-/// ending stops the group while its leader is held and reports what was
-/// established about it as `groupStatus`; a descendant that left the group is
-/// not tracked.
-pub fn spawn_producer(
-    spec: &ProducerSpec,
-    limits: &Limits,
-    cancel: &AtomicBool,
-    hooks: &mut Hooks<'_>,
-) -> Result<ProcessOutcome> {
+/// Start `spec` as the leader of a new session and process group, with `env_clear` plus
+/// `spec.env` as its whole environment, its stdout and stderr piped and `stdin` as given.
+/// The one place a producer process is created: a batch run and a resident server (#1420)
+/// both come through here.
+fn spawn_group(spec: &ProducerSpec, stdin: Stdio) -> Result<Child> {
     ensure!(!spec.argv.is_empty(), "producer argv is empty");
-    let stdout_log = open_log(spec, "stdout")?;
-    let stderr_log = open_log(spec, "stderr")?;
     let mut command = Command::new(&spec.argv[0]);
     command
         .args(&spec.argv[1..])
         .env_clear()
         .envs(&spec.env)
         .current_dir(&spec.cwd)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // A new session makes the child its own group leader (group ID == PID), so
@@ -486,10 +478,119 @@ pub fn spawn_producer(
         !sigchld_auto_reaps(),
         "producer_failed: SIGCHLD is ignored, so the producer group cannot be held"
     );
-    let started = Instant::now();
-    let child = command
+    command
         .spawn()
-        .with_context(|| format!("spawn {}", spec.argv[0].to_string_lossy()))?;
+        .with_context(|| format!("spawn {}", spec.argv[0].to_string_lossy()))
+}
+
+/// A resident server's process (#1420): the group's leader, held unreaped like a run's, with
+/// its stdin and stdout handed to the server's owner and its stderr read into a bounded tail.
+/// Dropping it without `stop` kills the group, as a run's leader does on an early return.
+pub struct ResidentProcess {
+    leader: Leader<'static>,
+    limits: Limits,
+    process: ProcessIdentity,
+    io: Option<(std::process::ChildStdin, std::process::ChildStdout)>,
+    stderr: Option<Reader>,
+}
+
+/// How a resident server's group ended.
+#[derive(Clone, Debug)]
+pub struct ResidentStop {
+    pub exit: ExitReport,
+    pub group_status: GroupStatus,
+    pub stderr_tail: String,
+}
+
+impl ResidentProcess {
+    pub fn identity(&self) -> ProcessIdentity {
+        self.process
+    }
+
+    /// The server's stdin and stdout, once.
+    pub fn take_io(&mut self) -> Option<(std::process::ChildStdin, std::process::ChildStdout)> {
+        self.io.take()
+    }
+
+    /// The leader exited, or its wait status was lost and the group can no longer be owned.
+    pub fn exited(&mut self) -> bool {
+        self.leader.exited().unwrap_or(true)
+    }
+
+    /// The group's resident set now.
+    pub fn resident_bytes(&self) -> u64 {
+        process_info::group_resident_bytes(self.process.pgid)
+    }
+
+    /// Stop the group as every run ending does: SIGTERM, the grace period, SIGKILL while the
+    /// leader is held, and only then the reap.
+    pub fn stop(mut self) -> ResidentStop {
+        // The server's stdin closes first: a resident row exits at end of input.
+        self.io = None;
+        let (status, group_status) = terminate(&mut self.leader, &self.limits);
+        let stderr_tail = self
+            .stderr
+            .take()
+            .map(|reader| reader.finish(self.limits.log_bytes).1)
+            .unwrap_or_default();
+        ResidentStop {
+            exit: status.map(exit_report).unwrap_or_default(),
+            group_status,
+            stderr_tail,
+        }
+    }
+}
+
+/// Start a resident server (#1420). Its stdin and stdout are pipes for the owner's protocol;
+/// stderr goes to `log_dir` (capped) and a bounded tail. `limits` gives the termination grace
+/// and kill wait and the log cap; the owner samples the memory bound itself.
+pub fn spawn_resident(spec: &ProducerSpec, limits: &Limits) -> Result<ResidentProcess> {
+    let stderr_log = open_log(spec, "stderr")?;
+    let mut child = spawn_group(spec, Stdio::piped())?;
+    let pgid = child.id() as i32;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut process = ResidentProcess {
+        leader: Leader {
+            child,
+            pgid,
+            released: false,
+            kill_wait: limits.kill_wait,
+            on_signal: None,
+        },
+        limits: limits.clone(),
+        process: ProcessIdentity {
+            pgid,
+            leader_start_time: process_info::start_time(pgid).unwrap_or(0),
+        },
+        io: None,
+        stderr: None,
+    };
+    let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+        // Dropping the process stops the group.
+        anyhow::bail!("producer_failed: resident server pipes");
+    };
+    process.io = Some((stdin, stdout));
+    process.stderr = Some(start_reader(stderr, stderr_log, limits.log_bytes));
+    Ok(process)
+}
+
+/// Run one producer to the end of its bounds. The child leads a new session
+/// and group; `env_clear` plus `spec.env` is its whole environment. Every
+/// ending stops the group while its leader is held and reports what was
+/// established about it as `groupStatus`; a descendant that left the group is
+/// not tracked.
+pub fn spawn_producer(
+    spec: &ProducerSpec,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    hooks: &mut Hooks<'_>,
+) -> Result<ProcessOutcome> {
+    let stdout_log = open_log(spec, "stdout")?;
+    let stderr_log = open_log(spec, "stderr")?;
+    let started = Instant::now();
+    let child = spawn_group(spec, Stdio::null())?;
     let pgid = child.id() as i32;
     // From here every return or unwind leaves through the leader's owner.
     let mut leader = Leader {

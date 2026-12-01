@@ -350,6 +350,7 @@ impl CheckoutRegistry {
             pickup: crate::producer::pickup::PickupOwner::default(),
             producer: crate::producer::run::ProducerOwner::default(),
             auto_run: crate::producer::auto::AutoRunOwner::default(),
+            resident: crate::producer::resident::ResidentOwner::default(),
             view_requests: Default::default(),
             search: self.search.clone(),
             search_coverage: std::sync::Mutex::new(None),
@@ -416,6 +417,12 @@ impl CheckoutRegistry {
         runtime
             .pickup
             .start_watch(&runtime.resources()?.store, scheduler.clone());
+        // Before the automatic owner, whose first read hands it the policy.
+        runtime
+            .resident
+            .start(crate::producer::resident::Deps::system(
+                runtime.resources()?.store.clone(),
+            ));
         runtime.auto_run.start(
             Arc::new(AutoHost {
                 runtime: Arc::downgrade(&runtime),
@@ -484,6 +491,7 @@ impl CheckoutRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             runtime.auto_run.shutdown();
+            runtime.resident.shutdown();
             runtime.pickup.shutdown();
             runtime.resources.lock().unwrap().take();
         }
@@ -813,6 +821,8 @@ pub struct CheckoutRuntime {
     producer: crate::producer::run::ProducerOwner,
     /// The only owner of this checkout's automatic producer re-runs (#660).
     auto_run: crate::producer::auto::AutoRunOwner,
+    /// The only owner of this checkout's resident producer servers (#1420).
+    resident: crate::producer::resident::ResidentOwner,
     /// The latest agent `trellis_show` and whether a viewer is open (#818).
     view_requests: super::view_request::ViewRequests,
 }
@@ -922,6 +932,12 @@ impl crate::producer::auto::AutoRunRuntime for AutoHost {
         match self.runtime.upgrade() {
             Some(runtime) => runtime.auto_launch(request),
             None => LaunchOutcome::NotReady,
+        }
+    }
+
+    fn retain_resident(&self, policy: crate::producer::resident::ResidentPolicy) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.resident.retain(policy);
         }
     }
 }

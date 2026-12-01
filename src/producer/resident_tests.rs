@@ -1,0 +1,747 @@
+//! The resident-server owner (#1420) on an injected clock, with fake processes and directories.
+//! Every step is synchronized: `settle` forces a monitor pass at the fake time and waits for it,
+//! and a handshake that must be caught mid-way signals the test and waits to be released.
+
+use super::ExitReport;
+use super::auto::Clock;
+use super::auto_gate::Probes;
+use super::exec::ProducerSpec;
+use super::resident::*;
+use super::{GroupStatus, ProcessIdentity};
+use anyhow::{Result, ensure};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const NOW_MS: u64 = 1_800_000_000_000;
+const STUB: &str = "stub";
+const LIMIT: u64 = 1000;
+const IDLE: Duration = Duration::from_secs(600);
+const TIMEOUT: Duration = Duration::from_secs(60);
+const SAMPLE: Duration = Duration::from_secs(1);
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+// --- Fakes ---
+
+struct FakeClock {
+    base: Instant,
+    offset: Mutex<Duration>,
+}
+
+impl FakeClock {
+    fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch_ms()
+    }
+}
+
+impl Clock for FakeClock {
+    fn instant(&self) -> Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+
+    fn epoch_ms(&self) -> u64 {
+        NOW_MS + self.offset.lock().unwrap().as_millis() as u64
+    }
+}
+
+#[derive(Default)]
+struct FakeProbes {
+    battery: AtomicBool,
+}
+
+impl Probes for FakeProbes {
+    fn on_battery(&self) -> Option<bool> {
+        Some(self.battery.load(Ordering::SeqCst))
+    }
+
+    fn load_saturated(&self) -> Option<bool> {
+        None
+    }
+}
+
+/// One fake server's controls, shared with the test.
+struct Ctl {
+    pgid: i32,
+    exited: AtomicBool,
+    rss: AtomicU64,
+    stopped: AtomicBool,
+    exit_code: AtomicI32,
+    /// The test's end of the socket, kept to end the server's output at a stop.
+    peer: UnixStream,
+}
+
+struct FakeProcess {
+    ctl: Arc<Ctl>,
+    io: Option<ServerIo>,
+}
+
+impl ServerProcess for FakeProcess {
+    fn identity(&self) -> ProcessIdentity {
+        ProcessIdentity {
+            pgid: self.ctl.pgid,
+            leader_start_time: 1,
+        }
+    }
+
+    fn take_io(&mut self) -> Option<ServerIo> {
+        self.io.take()
+    }
+
+    fn exited(&mut self) -> bool {
+        self.ctl.exited.load(Ordering::SeqCst)
+    }
+
+    fn resident_bytes(&mut self) -> u64 {
+        self.ctl.rss.load(Ordering::SeqCst)
+    }
+
+    fn stop(self: Box<Self>) -> Stopped {
+        self.ctl.stopped.store(true, Ordering::SeqCst);
+        let _ = self.ctl.peer.shutdown(Shutdown::Both);
+        Stopped {
+            exit: ExitReport {
+                code: Some(self.ctl.exit_code.load(Ordering::SeqCst)),
+                ..ExitReport::default()
+            },
+            group_status: GroupStatus::Empty,
+            stderr_tail: "first\n\nlast\n".to_owned(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeSpawner {
+    servers: Mutex<Vec<Arc<Ctl>>>,
+    /// Answer `ping` with `pong`; otherwise the server reads and never answers.
+    silent: AtomicBool,
+    fail: AtomicBool,
+    alive: Mutex<BTreeSet<i32>>,
+}
+
+impl FakeSpawner {
+    fn count(&self) -> usize {
+        self.servers.lock().unwrap().len()
+    }
+
+    fn last(&self) -> Arc<Ctl> {
+        self.servers.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+impl Spawner for FakeSpawner {
+    fn spawn(&self, spec: &ProducerSpec) -> Result<Box<dyn ServerProcess>> {
+        ensure!(!self.fail.load(Ordering::SeqCst), "producer_failed: spawn");
+        assert!(spec.cwd.ends_with("worktree"), "{}", spec.cwd.display());
+        let (ours, theirs) = UnixStream::pair()?;
+        let silent = self.silent.load(Ordering::SeqCst);
+        let server = theirs.try_clone()?;
+        std::thread::spawn(move || {
+            let mut out = server.try_clone().unwrap();
+            for line in BufReader::new(server).lines() {
+                let Ok(line) = line else { return };
+                if !silent && line == "ping" && writeln!(out, "pong").is_err() {
+                    return;
+                }
+            }
+        });
+        let ctl = Arc::new(Ctl {
+            pgid: 4000 + self.count() as i32,
+            exited: AtomicBool::new(false),
+            rss: AtomicU64::new(10),
+            stopped: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+            peer: theirs,
+        });
+        self.servers.lock().unwrap().push(ctl.clone());
+        let io = ServerIo {
+            input: Box::new(ours.try_clone()?),
+            output: Box::new(BufReader::new(ours)),
+        };
+        Ok(Box::new(FakeProcess { ctl, io: Some(io) }))
+    }
+
+    fn group_exists(&self, pgid: i32) -> bool {
+        self.alive.lock().unwrap().contains(&pgid)
+    }
+}
+
+struct FakeDirs {
+    base: tempfile::TempDir,
+}
+
+impl FakeDirs {
+    fn dir(&self, producer: &str, id: &str) -> PathBuf {
+        self.base.path().join(producer).join(id)
+    }
+}
+
+impl ServerDirs for FakeDirs {
+    fn create(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        let dir = self.dir(producer, server_id);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn write_record(&self, record: &ServerRecord) -> Result<()> {
+        let dir = self.dir(&record.producer, &record.server_id);
+        fs::write(dir.join("server.json"), serde_json::to_vec(record)?)?;
+        Ok(())
+    }
+
+    fn remove(&self, producer: &str, server_id: &str) -> Result<()> {
+        let _ = fs::remove_dir_all(self.dir(producer, server_id));
+        Ok(())
+    }
+
+    fn leftovers(&self) -> Result<Vec<Leftover>> {
+        let mut found = Vec::new();
+        for producer in fs::read_dir(self.base.path())? {
+            let producer = producer?;
+            for server in fs::read_dir(producer.path())? {
+                let server = server?;
+                found.push((
+                    producer.file_name().into_string().unwrap(),
+                    server.file_name().into_string().unwrap(),
+                    fs::read(server.path().join("server.json")).ok(),
+                ));
+            }
+        }
+        Ok(found)
+    }
+}
+
+// --- Harness ---
+
+struct H {
+    owner: ResidentOwner,
+    clock: Arc<FakeClock>,
+    spawner: Arc<FakeSpawner>,
+    dirs: Arc<FakeDirs>,
+    probes: Arc<FakeProbes>,
+}
+
+fn allowed() -> Retained {
+    Retained::Allowed {
+        idle: IDLE,
+        battery_gate: true,
+        load_gate: true,
+    }
+}
+
+fn policy(retained: Retained) -> ResidentPolicy {
+    ResidentPolicy {
+        fallback: Retained::Off,
+        producers: BTreeMap::from([(STUB.to_owned(), retained)]),
+    }
+}
+
+impl H {
+    fn new() -> Self {
+        Self::with_dirs(tempfile::tempdir().unwrap(), Arc::default())
+    }
+
+    fn with_dirs(base: tempfile::TempDir, spawner: Arc<FakeSpawner>) -> Self {
+        let h = Self {
+            owner: ResidentOwner::default(),
+            clock: Arc::new(FakeClock {
+                base: Instant::now(),
+                offset: Mutex::new(Duration::ZERO),
+            }),
+            spawner,
+            dirs: Arc::new(FakeDirs { base }),
+            probes: Arc::default(),
+        };
+        h.owner.start(super::resident::Deps {
+            clock: h.clock.clone(),
+            probes: h.probes.clone(),
+            spawner: h.spawner.clone(),
+            dirs: h.dirs.clone(),
+            sample: SAMPLE,
+        });
+        h.owner.retain(policy(allowed()));
+        h
+    }
+
+    fn acquire(&self, key: &str) -> Result<ResidentLease, Refusal> {
+        self.owner
+            .acquire_server(request(key), &AtomicBool::new(false))
+    }
+
+    /// Acquire, use once and return the server ready.
+    fn warm(&self, key: &str) -> String {
+        let mut lease = self.acquire(key).unwrap();
+        ping(lease.io()).unwrap();
+        let id = lease.server_id().to_owned();
+        lease.complete();
+        id
+    }
+
+    fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+        self.owner.settle();
+    }
+
+    fn status(&self) -> Value {
+        self.owner.status(STUB)
+    }
+}
+
+fn spec(dir: &Path) -> ProducerSpec {
+    let worktree = dir.join("worktree");
+    fs::create_dir_all(&worktree).unwrap();
+    ProducerSpec {
+        argv: vec!["stub".into()],
+        cwd: worktree,
+        env: BTreeMap::new(),
+        artifact: dir.join("out"),
+        log_dir: None,
+    }
+}
+
+fn ping(io: &mut ServerIo) -> Result<()> {
+    writeln!(io.input, "ping")?;
+    io.input.flush()?;
+    let mut line = String::new();
+    io.output.read_line(&mut line)?;
+    ensure!(line.trim() == "pong", "handshake answered {line:?}");
+    Ok(())
+}
+
+fn request(key: &str) -> AcquireRequest {
+    AcquireRequest {
+        producer: STUB.to_owned(),
+        key: key.to_owned(),
+        memory_bytes: LIMIT,
+        timeout: TIMEOUT,
+        prepare: Box::new(|dir| Ok(spec(dir))),
+        handshake: Box::new(ping),
+    }
+}
+
+/// A request whose handshake reports that it started and then waits for the test.
+fn held_request(key: &str) -> (AcquireRequest, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let mut request = request(key);
+    request.handshake = Box::new(move |io| {
+        entered_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        ping(io)
+    });
+    (request, entered, release)
+}
+
+// --- Tests ---
+
+#[test]
+fn backoff_doubles_from_ten_seconds_and_caps_at_thirty_minutes() {
+    assert_eq!(backoff(1), secs(10));
+    assert_eq!(backoff(2), secs(20));
+    assert_eq!(backoff(8), secs(1280));
+    assert_eq!(backoff(9), secs(1800));
+    assert_eq!(backoff(u32::MAX), secs(1800));
+}
+
+#[test]
+fn server_key_covers_template_trust_argv_and_env() {
+    let env = BTreeMap::from([("HOME".to_owned(), "/h".to_owned())]);
+    let key = server_key("t", "restricted", &["a".into()], &env);
+    assert_eq!(key.len(), 64);
+    assert_eq!(key, server_key("t", "restricted", &["a".into()], &env));
+    assert_ne!(key, server_key("u", "restricted", &["a".into()], &env));
+    assert_ne!(key, server_key("t", "trusted", &["a".into()], &env));
+    assert_ne!(key, server_key("t", "restricted", &["b".into()], &env));
+    assert_ne!(
+        key,
+        server_key("t", "restricted", &["a".into()], &BTreeMap::new())
+    );
+}
+
+#[test]
+fn starts_on_first_acquire_and_reuses_the_ready_server() {
+    let h = H::new();
+    assert_eq!(h.status()["state"], "stopped");
+    assert_eq!(h.spawner.count(), 0, "nothing starts before an acquisition");
+
+    let mut lease = h.acquire("k").unwrap();
+    let status = h.status();
+    assert_eq!(status["state"], "busy");
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["serverId"], lease.server_id());
+    assert_eq!(status["processId"], 4000);
+    assert_eq!(status["startedAt"], NOW_MS);
+    assert_eq!(status["memoryLimitBytes"], LIMIT);
+    assert_eq!(status["idleStopAt"], Value::Null);
+    let record: ServerRecord = serde_json::from_slice(
+        &fs::read(h.dirs.dir(STUB, lease.server_id()).join("server.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.state, "running");
+    assert_eq!(record.key, "k");
+    ping(lease.io()).unwrap();
+    let first = lease.server_id().to_owned();
+    lease.complete();
+
+    h.clock.advance(secs(5));
+    let status = h.status();
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["lastUsedAt"], NOW_MS);
+    assert_eq!(status["idleStopAt"], NOW_MS + IDLE.as_millis() as u64);
+    assert_eq!(h.warm("k"), first, "the same key reuses the server");
+    assert_eq!(h.spawner.count(), 1);
+    assert_eq!(h.status()["lastUsedAt"], NOW_MS + 5000);
+}
+
+#[test]
+fn idle_shutdown_is_not_a_failure() {
+    let h = H::new();
+    let id = h.warm("k");
+    h.advance(IDLE - secs(1));
+    assert_eq!(h.status()["state"], "ready");
+    assert!(!h.spawner.last().stopped.load(Ordering::SeqCst));
+
+    h.advance(secs(1));
+    let status = h.status();
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["reason"], "idle");
+    assert_eq!(status["consecutiveFailures"], 0);
+    assert_eq!(status["nextStartAt"], Value::Null);
+    assert_eq!(status["lastExit"]["reason"], "idle");
+    assert_eq!(status["lastExit"]["groupStatus"], "empty");
+    assert!(h.spawner.last().stopped.load(Ordering::SeqCst));
+    assert!(
+        !h.dirs.dir(STUB, &id).exists(),
+        "a stopped server's directory goes"
+    );
+
+    // No back-off: the next acquisition starts a new server at once.
+    assert_ne!(h.warm("k"), id);
+    assert_eq!(h.spawner.count(), 2);
+}
+
+#[test]
+fn a_memory_breach_stops_the_server_and_backs_off() {
+    let h = H::new();
+    h.warm("k");
+    h.advance(SAMPLE);
+    assert_eq!(h.status()["rssBytes"], 10);
+
+    h.spawner.last().rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.advance(SAMPLE);
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["reason"], "limit_exceeded: producer memory");
+    assert_eq!(status["consecutiveFailures"], 1);
+    let until = h.clock.now_ms() + 10_000;
+    assert_eq!(status["nextStartAt"], until);
+    assert_eq!(
+        status["lastExit"]["stderrLines"],
+        serde_json::json!(["first", "last"])
+    );
+    assert!(h.spawner.last().stopped.load(Ordering::SeqCst));
+    assert!(matches!(
+        h.acquire("k"),
+        Err(Refusal::Backoff { until_ms }) if until_ms == until
+    ));
+    assert_eq!(h.spawner.count(), 1, "no restart during the back-off");
+}
+
+#[test]
+fn a_crash_backs_off_doubling_and_a_completed_use_resets_it() {
+    let h = H::new();
+    h.warm("k");
+    let crashed = h.spawner.last();
+    crashed.exit_code.store(1, Ordering::SeqCst);
+    crashed.exited.store(true, Ordering::SeqCst);
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["reason"], "exited: code 1");
+    assert_eq!(status["lastExit"]["exit"], "code 1");
+    assert_eq!(status["consecutiveFailures"], 1);
+    assert!(matches!(h.acquire("k"), Err(Refusal::Backoff { .. })));
+
+    // After 10 s it restarts lazily; a start that fails doubles the back-off.
+    h.advance(secs(10));
+    assert_eq!(h.status()["state"], "stopped", "the back-off is over");
+    h.spawner.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.acquire("k").err(),
+        Some(Refusal::StartFailed(
+            "start failed: producer_failed".to_owned()
+        ))
+    );
+    let status = h.status();
+    assert_eq!(status["consecutiveFailures"], 2);
+    assert_eq!(status["nextStartAt"], h.clock.now_ms() + 20_000);
+
+    h.advance(secs(20));
+    h.spawner.fail.store(false, Ordering::SeqCst);
+    h.warm("k");
+    let status = h.status();
+    assert_eq!(status["consecutiveFailures"], 0);
+    assert_eq!(status["nextStartAt"], Value::Null);
+    assert_eq!(h.spawner.count(), 2);
+}
+
+#[test]
+fn a_new_key_replaces_the_server_without_a_failure() {
+    let h = H::new();
+    let first = h.warm("k1");
+    let old = h.spawner.last();
+    let second = h.warm("k2");
+    assert_ne!(first, second);
+    assert!(old.stopped.load(Ordering::SeqCst));
+    assert_eq!(h.spawner.count(), 2);
+    let status = h.status();
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["consecutiveFailures"], 0);
+    assert_eq!(status["lastExit"]["reason"], "stopped: superseded server");
+}
+
+#[test]
+fn retain_stops_servers_it_no_longer_allows_and_reports_why() {
+    let h = H::new();
+    h.warm("k");
+    h.owner.retain(policy(Retained::Off));
+    h.owner.settle();
+    assert!(h.spawner.last().stopped.load(Ordering::SeqCst));
+    let status = h.status();
+    assert_eq!(status["state"], "off");
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["lastExit"]["reason"], "stopped: not retained");
+    assert_eq!(status["consecutiveFailures"], 0);
+    assert_eq!(
+        h.acquire("k").err(),
+        Some(Refusal::NotRetained("off".to_owned()))
+    );
+
+    h.owner
+        .retain(policy(Retained::NeedsApproval("no approval record".into())));
+    let status = h.status();
+    assert_eq!(status["state"], "needsApproval");
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["reason"], "no approval record");
+    assert_eq!(
+        h.acquire("k").err(),
+        Some(Refusal::NotRetained("needsApproval".to_owned()))
+    );
+
+    h.owner.retain(ResidentPolicy {
+        fallback: Retained::InvalidConfig("producers.toml syntax error".into()),
+        producers: BTreeMap::new(),
+    });
+    let status = h.status();
+    assert_eq!(status["state"], "invalidConfig");
+    assert_eq!(status["reason"], "producers.toml syntax error");
+    assert_eq!(h.spawner.count(), 1);
+}
+
+#[test]
+fn a_dropped_lease_stops_the_server_but_a_failed_one_counts() {
+    let h = H::new();
+    drop(h.acquire("k").unwrap());
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["reason"], "stopped: use cancelled");
+    assert_eq!(status["consecutiveFailures"], 0);
+
+    h.acquire("k").unwrap().fail("protocol error");
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["reason"], "protocol error");
+    assert_eq!(status["consecutiveFailures"], 1);
+}
+
+#[test]
+fn a_warm_up_outlives_the_cancelled_acquisition_that_started_it() {
+    let h = Arc::new(H::new());
+    let (request, entered, release) = held_request("k");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiter = {
+        let (h, cancel) = (h.clone(), cancel.clone());
+        std::thread::spawn(move || h.owner.acquire_server(request, &cancel).err())
+    };
+    entered.recv().unwrap();
+    assert_eq!(h.status()["state"], "starting");
+    // The run is superseded: its acquisition ends, the server keeps warming up.
+    cancel.store(true, Ordering::SeqCst);
+    assert_eq!(waiter.join().unwrap(), Some(Refusal::Cancelled));
+    assert_eq!(h.status()["state"], "starting");
+    assert!(!h.spawner.last().stopped.load(Ordering::SeqCst));
+
+    // The next run finds the warm-up and gets the server once it is ready.
+    let next = {
+        let h = h.clone();
+        std::thread::spawn(move || h.acquire("k"))
+    };
+    release.send(()).unwrap();
+    let mut lease = next.join().unwrap().unwrap();
+    ping(lease.io()).unwrap();
+    assert_eq!(h.status()["serverId"], lease.server_id());
+    lease.complete();
+    assert_eq!(h.spawner.count(), 1);
+    assert_eq!(h.status()["state"], "ready");
+}
+
+#[test]
+fn a_handshake_past_the_run_timeout_is_a_failed_start() {
+    let h = Arc::new(H::new());
+    h.spawner.silent.store(true, Ordering::SeqCst);
+    let (entered_tx, entered) = mpsc::channel();
+    let mut request = request("k");
+    request.handshake = Box::new(move |io| {
+        entered_tx.send(()).unwrap();
+        ping(io)
+    });
+    let waiter = {
+        let h = h.clone();
+        std::thread::spawn(move || {
+            h.owner
+                .acquire_server(request, &AtomicBool::new(false))
+                .err()
+        })
+    };
+    entered.recv().unwrap();
+    h.advance(TIMEOUT - secs(1));
+    assert_eq!(h.status()["state"], "starting");
+    h.advance(secs(1));
+    assert_eq!(
+        waiter.join().unwrap(),
+        Some(Refusal::StartFailed("start failed: timed_out".to_owned()))
+    );
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["consecutiveFailures"], 1);
+    assert!(h.spawner.last().stopped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_use_past_the_run_timeout_stops_the_server_as_a_failure() {
+    let h = H::new();
+    let lease = h.acquire("k").unwrap();
+    h.advance(TIMEOUT);
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["reason"], "timed_out");
+    // The late lease finds its server gone and changes nothing.
+    lease.complete();
+    assert_eq!(h.status()["state"], "backoff");
+    assert_eq!(h.status()["consecutiveFailures"], 1);
+}
+
+#[test]
+fn a_gate_holds_a_start_back_but_not_a_running_server() {
+    let h = H::new();
+    h.probes.battery.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.acquire("k").err(),
+        Some(Refusal::Gated("deferred: battery"))
+    );
+    assert_eq!(h.spawner.count(), 0);
+    h.owner.retain(policy(Retained::Allowed {
+        idle: IDLE,
+        battery_gate: false,
+        load_gate: true,
+    }));
+    h.warm("k");
+    h.owner.retain(policy(allowed()));
+    // A running server is not gated.
+    h.warm("k");
+    assert_eq!(h.spawner.count(), 1);
+}
+
+#[test]
+fn shutdown_stops_every_server_and_ends_the_monitor() {
+    let h = H::new();
+    h.warm("k");
+    h.owner.shutdown();
+    h.owner.settle();
+    assert!(h.owner.monitor_done());
+    assert!(h.spawner.last().stopped.load(Ordering::SeqCst));
+    assert_eq!(h.status()["lastExit"]["reason"], "stopped: runtime closing");
+    assert_eq!(h.acquire("k").err(), Some(Refusal::Closed));
+}
+
+#[test]
+fn activation_sweeps_leftovers_without_signalling() {
+    let base = tempfile::tempdir().unwrap();
+    let record = |id: &str, pgid: i32| ServerRecord {
+        server_id: id.to_owned(),
+        producer: STUB.to_owned(),
+        key: "k".to_owned(),
+        process: ProcessIdentity {
+            pgid,
+            leader_start_time: 1,
+        },
+        started_at: NOW_MS,
+        state: "running".to_owned(),
+    };
+    let write = |id: &str, record: Option<ServerRecord>| {
+        let dir = base.path().join(STUB).join(id);
+        fs::create_dir_all(&dir).unwrap();
+        if let Some(record) = record {
+            fs::write(
+                dir.join("server.json"),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+    let (live, gone, bare) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+    write(&live, Some(record(&live, 77)));
+    write(&gone, Some(record(&gone, 78)));
+    write(&bare, None);
+    let spawner = Arc::new(FakeSpawner::default());
+    spawner.alive.lock().unwrap().insert(77);
+    let h = H::with_dirs(base, spawner);
+
+    let kept: ServerRecord =
+        serde_json::from_slice(&fs::read(h.dirs.dir(STUB, &live).join("server.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept.state, "abandoned");
+    assert!(!h.dirs.dir(STUB, &gone).exists());
+    assert!(!h.dirs.dir(STUB, &bare).exists());
+    assert_eq!(h.spawner.count(), 0);
+}
+
+#[test]
+fn a_failed_prepare_is_a_failed_start_and_leaves_no_directory() {
+    let h = H::new();
+    let mut request = request("k");
+    request.prepare = Box::new(|_| anyhow::bail!("producer_unavailable: no node"));
+    assert_eq!(
+        h.owner
+            .acquire_server(request, &AtomicBool::new(false))
+            .err(),
+        Some(Refusal::StartFailed(
+            "start failed: producer_unavailable".to_owned()
+        ))
+    );
+    assert_eq!(h.status()["consecutiveFailures"], 1);
+    assert_eq!(
+        fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
+        0
+    );
+}

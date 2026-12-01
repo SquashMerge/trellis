@@ -2,7 +2,8 @@
 //! watcher, the MCP server or daemon launch starts a producer; this module is
 //! reached only from the producer commands and, for a workspace that opted in
 //! and a manual run approved, from the checkout's `AutoRunOwner` (`auto.rs`,
-//! #660). `install` runs a pinned install command only from the explicit
+//! #660), which may also keep an approved producer's resident server between its runs
+//! (`resident.rs`, #1420). `install` runs a pinned install command only from the explicit
 //! `producer install` CLI command (#880).
 
 pub use crate::producer_profiles::{PROFILE_UNSUPPORTED, ProducerName, TrustProfile};
@@ -26,6 +27,7 @@ pub mod pickup_watch;
 pub mod plan;
 pub use crate::process_info;
 pub mod profiles;
+pub mod resident;
 pub(crate) mod retention;
 pub mod run;
 pub mod settings;
@@ -55,6 +57,8 @@ mod plan_tests;
 mod process_info_tests;
 #[cfg(test)]
 mod profiles_tests;
+#[cfg(test)]
+mod resident_tests;
 #[cfg(test)]
 mod run_tests;
 #[cfg(test)]
