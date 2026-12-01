@@ -1,0 +1,212 @@
+//! Delta batch admission (#1416): the base a delta names, admission rules 1–3 and the stage
+//! rows that let the coverage pass check rule 4, then the base artifacts the effective batch
+//! joins. A failure here is `invalid_request: delta base`, except a base that is no longer the
+//! base of the producer's selection, which is `stale_basis: base batch changed`.
+use super::{
+    BatchCounters,
+    admit::{ArtifactSide, NativeSource, Passes, check_cancel},
+    descriptor::{DeltaBase, Descriptor},
+};
+use crate::{
+    producer_pin::delta_qualified,
+    scip_admission::{PinnedProducer, admission},
+    scip_raw,
+    store::{
+        Store,
+        producer_state::StateDir,
+        staging::{StagedDeltaBase, artifact_file},
+    },
+};
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, params};
+use std::path::Path;
+
+/// The typed failure of a delta whose base is malformed, missing or not admissible.
+fn delta_base() -> anyhow::Error {
+    admission("delta base").into()
+}
+
+/// The terminal failure of a delta whose base is no longer its producer's selected base.
+pub(crate) const BASE_BATCH_CHANGED: &str = "stale_basis: base batch changed";
+
+/// Checks that the head still selects `base_batch_id` as `producer`'s base.
+pub(crate) fn check_base_selected(store: &Store, producer: &str, base_batch_id: i64) -> Result<()> {
+    if store.head_selection_base(producer)? != Some(base_batch_id) {
+        return Err(anyhow!(BASE_BATCH_CHANGED));
+    }
+    Ok(())
+}
+
+/// Admits the base a delta descriptor names and stages it: the `delta_base` row and, for
+/// rule 4, the base's documents of the producer's languages at C with their dispositions.
+pub(crate) fn admit_base(
+    store: &Store,
+    descriptor: &Descriptor,
+    producer: &PinnedProducer,
+    conn: &Connection,
+    cancel: &crate::model::CancelFlag,
+) -> Result<StagedDeltaBase> {
+    let base: &DeltaBase = descriptor.delta.as_ref().ok_or_else(delta_base)?;
+    descriptor.check_delta()?;
+    if !delta_qualified(producer) {
+        return Err(delta_base());
+    }
+    // Rule 1: a full batch of the same producer, still its selection's base.
+    let row = store
+        .delta_base_row(
+            &producer.name,
+            &base.base_descriptor_sha256,
+            &base.base_source_revision,
+        )?
+        .ok_or_else(delta_base)?;
+    if row.base_batch_id.is_some() {
+        return Err(delta_base());
+    }
+    let base_descriptor = Descriptor::parse(&row.descriptor_bytes)?;
+    if base_descriptor.delta.is_some() || base_descriptor.check_producer()? != *producer {
+        return Err(delta_base());
+    }
+    check_base_selected(store, &producer.name, row.batch_id)?;
+    // Rule 2: the same producer descriptor, trust profile, runtime and settings.
+    let (Some(generation), Some(base_generation)) =
+        (&descriptor.generation, &base_descriptor.generation)
+    else {
+        return Err(delta_base());
+    };
+    if base_descriptor.producer != descriptor.producer
+        || base_descriptor.trust_origin != descriptor.trust_origin
+        || base_descriptor.profile_id != descriptor.profile_id
+        || base_generation.origin != generation.origin
+        || base_generation.trust_profile != generation.trust_profile
+        || base_generation.runtime != generation.runtime
+    {
+        return Err(delta_base());
+    }
+    let (roots, identity) = store.state_topology();
+    let state = StateDir::open(roots, identity).map_err(|_| delta_base())?;
+    let settings = |run: &str| {
+        state
+            .read_run_record(run)
+            .ok()
+            .flatten()
+            .and_then(|record| record.settings_sha256)
+    };
+    let delta_settings = settings(&generation.generation_id).ok_or_else(delta_base)?;
+    if settings(&base_generation.generation_id) != Some(delta_settings) {
+        return Err(delta_base());
+    }
+    // Rule 3: equal source set, toolchain, config and dependency hashes at C and N.
+    if base_descriptor.components != descriptor.components
+        || base_descriptor.source_set != descriptor.source_set
+        || base_descriptor.decoder_version != descriptor.decoder_version
+    {
+        return Err(delta_base());
+    }
+    let captured_pin = store
+        .retained_native_pin_for(&base.base_source_revision, &descriptor.source_set.id)
+        .map_err(|_| delta_base())?;
+    let staged = StagedDeltaBase {
+        batch_id: row.batch_id,
+        descriptor_sha256: base.base_descriptor_sha256.clone(),
+        descriptor: base_descriptor,
+        captured_pin,
+    };
+    staged.write(conn, &row.descriptor_bytes)?;
+    stage_base_documents(store, conn, &staged, producer, cancel)?;
+    Ok(staged)
+}
+
+/// Stages the base's documents of the producer's languages at C, then their base
+/// dispositions, for the coverage pass's rule-4 check.
+fn stage_base_documents(
+    store: &Store,
+    conn: &Connection,
+    base: &StagedDeltaBase,
+    producer: &PinnedProducer,
+    cancel: &crate::model::CancelFlag,
+) -> Result<()> {
+    conn.execute_batch(crate::store::staging::UNIT_BEGIN)?;
+    store.with_native_reader(base.captured_pin, |reader| {
+        let mut inventory = reader.inventory()?;
+        while let Some(document) = inventory.next_document()? {
+            check_cancel(cancel)?;
+            if !producer.languages.contains(&document.key.language) {
+                continue;
+            }
+            conn.prepare_cached(
+                "INSERT INTO base_documents(language,path,content_hash,byte_length) VALUES(?1,?2,?3,?4)",
+            )?
+            .execute(params![
+                document.key.language,
+                document.key.path,
+                document.content_hash,
+                document.byte_length as i64
+            ])?;
+        }
+        Ok(())
+    })?;
+    store.raw_batch_dispositions(base.batch_id, &mut |language, path, artifact, exclusion| {
+        conn.prepare_cached(
+            "UPDATE base_documents SET artifact=?3,exclusion=?4 WHERE language=?1 AND path=?2",
+        )?
+        .execute(params![language, path, artifact, exclusion])?;
+        Ok(())
+    })?;
+    conn.execute_batch(crate::store::staging::UNIT_COMMIT)?;
+    Ok(())
+}
+
+/// Stages and decodes each base artifact that an inherited document is assigned to, from its
+/// stored original. A base artifact keeps its base identity: its proofs name the base artifact
+/// and C, and its documents the delta does not inherit are skipped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn base_artifact_pass(
+    passes: &Passes<'_>,
+    store: &Store,
+    base: &StagedDeltaBase,
+    stage_dir: &Path,
+    conn: &Connection,
+    native: &mut dyn NativeSource,
+    cargo_targets: &scip_raw::CargoTargets,
+    counters: &mut BatchCounters,
+) -> Result<()> {
+    for entry in &base.descriptor.artifacts {
+        check_cancel(passes.cancel)?;
+        let side = ArtifactSide::base(entry, &base.descriptor);
+        if !stage_base_artifact(conn, side)? {
+            continue;
+        }
+        let dest = artifact_file(stage_dir, side.ordinal);
+        let (length, sha256) = store.copy_raw_capture(base.batch_id, entry.ordinal, &dest)?;
+        if length != entry.byte_length || sha256 != entry.sha256 {
+            return Err(delta_base());
+        }
+        passes.budget.check()?;
+        passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
+    }
+    Ok(())
+}
+
+/// Adds a base artifact's stage row when an inherited document is assigned to it; returns
+/// whether it did.
+pub(crate) fn stage_base_artifact(conn: &Connection, side: ArtifactSide<'_>) -> Result<bool> {
+    let assigned: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM coverage WHERE artifact=?1",
+        [side.ordinal],
+        |row| row.get(0),
+    )?;
+    if assigned == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO artifacts(ordinal, path, languages, sha256, byte_length, base) VALUES(?1,?2,?3,?4,?5,1)",
+        params![
+            side.ordinal,
+            side.entry.relative_path,
+            side.entry.languages_json(),
+            side.entry.sha256,
+            side.entry.byte_length as i64
+        ],
+    )?;
+    Ok(true)
+}

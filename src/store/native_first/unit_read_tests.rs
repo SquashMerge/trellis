@@ -15,6 +15,7 @@ fn selection(producer: &str) -> PendingSemanticSelection {
         batch_id: 1,
         captured_pin: pin(1),
         basis_pin: pin(1),
+        base: None,
     }
 }
 

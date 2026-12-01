@@ -10,7 +10,7 @@ fn pin(revision: u64) -> IndexPin {
 }
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V50).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V51).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     db.execute(
         "INSERT INTO semantic_producers VALUES('producer','1',?1,'semantic','utf8','executable')",
@@ -57,7 +57,7 @@ fn fixture() -> Connection {
     }
     // A retained raw selection: bounded S will catch changed documents up.
     db.execute(
-        "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1)",
+        "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1,NULL,NULL,0)",
         [&key],
     )
     .unwrap();

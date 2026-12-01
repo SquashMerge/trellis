@@ -476,8 +476,10 @@ impl Store {
                             joined.destination_revision_id() == target.native_revision_id,
                             "semantic continuation destination identity mismatch"
                         );
+                        // A delta selection's S is always FULL over its effective batch (#1416),
+                        // which the in-memory oracle, built for one raw batch, does not model.
                         #[cfg(feature = "test-support")]
-                        if self.semantic_oracle_enabled() {
+                        if self.semantic_oracle_enabled() && selection.base.is_none() {
                             let comparison = read.oracle_check(&current.producer, admitted, cancel);
                             admitted.stage_mut().release_connection();
                             // Oracle failures are test failures, never producer unavailability.
@@ -580,7 +582,10 @@ impl Store {
                 // unbounded in-memory oracle cannot model; every other unavailable S must
                 // be one the independent FULL rejoin also fails (#826).
                 #[cfg(feature = "test-support")]
-                if self.semantic_oracle_enabled() && !(_full && resource_limit(&error)) {
+                if self.semantic_oracle_enabled()
+                    && selection.base.is_none()
+                    && !(_full && resource_limit(&error))
+                {
                     let checked =
                         self.with_pending_semantic_read(&target, &selection, &held, |read| {
                             read.oracle_check_unavailable(&producer, cancel)

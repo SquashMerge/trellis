@@ -462,12 +462,12 @@ CREATE TABLE native_version_declarations(vid INTEGER,syntax_id BLOB,kind TEXT,na
         )
         .unwrap();
         db.execute(
-            "INSERT INTO semantic_pending_selections VALUES(?1,'producer',1,?2,?2)",
+            "INSERT INTO semantic_pending_selections VALUES(?1,'producer',1,?2,?2,NULL,NULL)",
             params![current, captured],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?2)",
+            "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?2,NULL,NULL,0)",
             params![current, captured],
         )
         .unwrap();

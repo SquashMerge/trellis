@@ -42,6 +42,10 @@ pub enum ScipCaptureError {
     MissingProof,
     NonUniqueProof,
     DigestCollision,
+    /// A document's resolver declined it: a delta's base artifact copy of a document the
+    /// delta does not inherit (#1416). The decoder drops the whole document unit; it never
+    /// leaves the decoder.
+    Skip,
 }
 impl std::fmt::Display for ScipCaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -59,6 +63,7 @@ impl ScipCaptureError {
             Self::MissingProof => "missing proof",
             Self::NonUniqueProof => "non-unique proof",
             Self::DigestCollision => "digest collision",
+            Self::Skip => "skipped document",
         }
     }
 }
@@ -1794,8 +1799,13 @@ impl<R: Read> ScipDecodeContinuation<R> {
         cancel: &CancelFlag,
     ) -> Result<(), ScipCaptureError> {
         let wire_digest = sha(&unit.bytes);
+        // A skipped document authors nothing: no claim, no symbol and no document row, so a
+        // delta's re-emitted copy replaces its base copy whole (#1416). Its source is not read.
         let (d, source, cap) =
-            self.admit_document(artifact, resolve, unit, budget, limits, cancel)?;
+            match self.admit_document(artifact, resolve, unit, budget, limits, cancel) {
+                Err(ScipCaptureError::Skip) => return Ok(()),
+                admitted => admitted?,
+            };
         // An unread source (#576) is admitted with no claims: the producer read the real
         // file, so its text and positions can't be bound to the stored placeholder, and
         // nothing it said there can be anchored. Every source-independent check still runs.

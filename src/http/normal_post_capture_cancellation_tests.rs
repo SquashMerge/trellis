@@ -120,6 +120,7 @@ fn pair_snapshot(index: &std::path::Path) -> PairSnapshot {
         "semantic_raw_captures",
         "semantic_raw_documents",
         "semantic_raw_exclusions",
+        "semantic_raw_inherited",
         "semantic_raw_proof_documents",
         "semantic_raw_proofs",
         "semantic_reference_candidates",

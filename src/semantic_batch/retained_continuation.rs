@@ -1,5 +1,6 @@
 //! Resumable retained admission. Main-index statements and blobs never survive a unit.
 use super::*;
+use crate::semantic_batch::admit::ArtifactSide;
 use crate::{model::IndexPin, scip_admission::PinnedProducer, store::CanonicalInventoryCursor};
 use std::fs::{File, OpenOptions};
 
@@ -53,6 +54,9 @@ pub(crate) struct RetainedStageContinuation {
     witness: WitnessCursor,
     /// Witnessed S: the documents it copies, whose proof identities are not staged.
     copy: Option<crate::store::native_first::CopyFilter>,
+    /// A selected delta's base, whose artifacts follow the delta's own (#1416).
+    base: Option<StagedDeltaBase>,
+    inherited: u64,
 }
 
 /// Stage bytes charged per row a unit changes, beyond the payload it reports.
@@ -139,6 +143,38 @@ impl RetainedStageContinuation {
             native_config: &native_config,
         };
         passes.begin(stage.conn()?, &bytes, &sha)?;
+        // A delta's effective batch also joins its base's artifacts (#1416). The base was
+        // admitted and published whole; its descriptor is bound to the delta's here.
+        let base = match &descriptor.delta {
+            Some(delta) => {
+                let base_rows = rows.base_rows().ok_or_else(|| admission("delta base"))?;
+                let (base_bytes, base_sha) = base_rows.descriptor()?;
+                ensure!(
+                    scip_raw::sha(&base_bytes) == base_sha
+                        && base_sha == delta.base_descriptor_sha256,
+                    "retained delta base"
+                );
+                let base_descriptor = Descriptor::parse_admitted(&base_bytes, &base_sha, limits)?;
+                ensure!(
+                    base_descriptor.delta.is_none()
+                        && base_descriptor.source_revision == delta.base_source_revision
+                        && base_descriptor.components == descriptor.components,
+                    "retained delta base"
+                );
+                let staged = StagedDeltaBase {
+                    batch_id: base_rows.batch_id(),
+                    descriptor_sha256: base_sha,
+                    descriptor: base_descriptor,
+                    captured_pin: base_rows.captured_pin(),
+                };
+                staged.write(stage.conn()?, &base_bytes)?;
+                Some(staged)
+            }
+            None => {
+                ensure!(rows.base_rows().is_none(), "retained delta base");
+                None
+            }
+        };
         stage.conn()?.execute_batch("CREATE TABLE retained_assignments(artifact INTEGER PRIMARY KEY, documents INTEGER NOT NULL); CREATE INDEX retained_claims_artifact ON claims(artifact,claim_id)")?;
         let hasher = Some(SourceManifestHasher::new(&descriptor.source_set.id));
         Ok(Self {
@@ -188,6 +224,8 @@ impl RetainedStageContinuation {
             unchecked: 0,
             witness: WitnessCursor::default(),
             copy: None,
+            base,
+            inherited: 0,
         })
     }
 
@@ -413,7 +451,39 @@ impl RetainedStageContinuation {
                 ).optional()?;
                 if let Some((ord, language, path, hash)) = source {
                     self.coverage_cursor = ord;
-                    if self.producer.languages.contains(&language) {
+                    if self.producer.languages.contains(&language)
+                        && rows.inherited(&language, &path)?
+                    {
+                        // An inherited document keeps its base disposition (#1416).
+                        let base_rows = rows.base_rows().ok_or_else(|| admission("delta base"))?;
+                        let base = self.base.as_ref().ok_or_else(|| admission("delta base"))?;
+                        let exclusion = base_rows.exclusion(&language, &path)?;
+                        let assignments = base_rows.assignments(&language, &path)?;
+                        let artifact = match (assignments.as_slice(), &exclusion) {
+                            ([(ordinal, source_hash)], None) => {
+                                ensure!(
+                                    *source_hash == hash
+                                        && base
+                                            .descriptor
+                                            .artifacts
+                                            .get(*ordinal as usize)
+                                            .is_some_and(|a| a.languages.contains(&language)),
+                                    "retained inherited document"
+                                );
+                                Some(BASE_ARTIFACT_OFFSET + *ordinal)
+                            }
+                            ([], Some(_)) => None,
+                            _ => return Err(admission("retained inherited document").into()),
+                        };
+                        conn.execute(
+                            "INSERT INTO coverage(source_ord,artifact,exclusion,inherited) VALUES(?1,?2,?3,1)",
+                            params![ord, artifact, exclusion],
+                        )?;
+                        if let Some(artifact) = artifact {
+                            conn.execute("INSERT INTO retained_assignments VALUES(?1,1) ON CONFLICT(artifact) DO UPDATE SET documents=documents+1", [artifact])?;
+                        }
+                        self.inherited += 1;
+                    } else if self.producer.languages.contains(&language) {
                         let exclusion = rows.exclusion(&language, &path)?;
                         let assignments = rows.assignments(&language, &path)?;
                         let artifact = match assignments.as_slice() {
@@ -463,7 +533,7 @@ impl RetainedStageContinuation {
                             }
                         };
                         conn.execute(
-                            "INSERT INTO coverage VALUES(?1,?2,?3)",
+                            "INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(?1,?2,?3)",
                             params![ord, artifact, exclusion],
                         )?;
                         if let Some(artifact) = artifact {
@@ -473,7 +543,8 @@ impl RetainedStageContinuation {
                 } else {
                     ensure!(
                         self.covered == descriptor.totals.covered_documents
-                            && self.excluded == descriptor.totals.excluded_documents,
+                            && self.excluded == descriptor.totals.excluded_documents
+                            && self.inherited == descriptor.totals.inherited_documents,
                         "retained coverage totals"
                     );
                     self.phase = Phase::Exclusions;
@@ -524,7 +595,7 @@ impl RetainedStageContinuation {
                         artifact.ordinal
                     };
                     conn.execute(
-                        "INSERT INTO coverage VALUES(?1,?2,NULL)",
+                        "INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(?1,?2,NULL)",
                         params![ord, artifact],
                     )?;
                     conn.execute("INSERT INTO retained_assignments VALUES(?1,1) ON CONFLICT(artifact) DO UPDATE SET documents=documents+1", [artifact])?;
@@ -547,15 +618,24 @@ impl RetainedStageContinuation {
                 }
             }
             Phase::Artifact => {
-                if let Some(entry) = descriptor.artifacts.get(self.artifact) {
-                    self.capture_id = rows
+                if let Some(side) = artifact_at(descriptor, self.base.as_ref(), self.artifact) {
+                    let entry = side.entry;
+                    if side.skip_unassigned
+                        && !crate::semantic_batch::delta::stage_base_artifact(conn, side)?
+                    {
+                        // No inherited document is assigned to this base artifact.
+                        self.artifact += 1;
+                        return Ok(None);
+                    }
+                    let side_rows = rows_for(rows, side)?;
+                    self.capture_id = side_rows
                         .capture_id(&CaptureKey {
                             ordinal: entry.ordinal,
                             languages_json: &entry.languages_json(),
                             producer_id: &self.producer.name,
                             artifact_hash: &entry.sha256,
                             source_set_id: &descriptor.source_set.id,
-                            captured_revision: &descriptor.source_revision,
+                            captured_revision: side.source_revision,
                             decoder_version: &descriptor.decoder_version,
                             byte_length: entry.byte_length as i64,
                         })?
@@ -572,7 +652,7 @@ impl RetainedStageContinuation {
                     if self.trusted {
                         self.phase = Phase::Documents;
                     } else {
-                        File::create_new(artifact_file(&dir, entry.ordinal))?;
+                        File::create_new(artifact_file(&dir, side.ordinal))?;
                         self.phase = Phase::Copy;
                     }
                 } else {
@@ -586,13 +666,19 @@ impl RetainedStageContinuation {
                 }
             }
             Phase::Copy => {
-                let entry = &descriptor.artifacts[self.artifact];
+                let side = artifact_at(descriptor, self.base.as_ref(), self.artifact)
+                    .context("retained artifact cursor")?;
+                let entry = side.entry;
                 let mut buffer = vec![0; IO_BUFFER_BYTES as usize];
-                let count = rows.read_capture(self.capture_id, self.copy_offset, &mut buffer)?;
+                let count = rows_for(rows, side)?.read_capture(
+                    self.capture_id,
+                    self.copy_offset,
+                    &mut buffer,
+                )?;
                 if count > 0 {
                     let mut file = OpenOptions::new()
                         .append(true)
-                        .open(artifact_file(&dir, entry.ordinal))?;
+                        .open(artifact_file(&dir, side.ordinal))?;
                     file.write_all(&buffer[..count])?;
                     self.copy_hash.update(&buffer[..count]);
                     self.copy_offset += count as u64;
@@ -605,7 +691,7 @@ impl RetainedStageContinuation {
                     #[cfg(feature = "test-support")]
                     crate::semantic_import::note_original_raw_decode();
                     self.decoder = Some(scip_raw::ScipDecodeContinuation::new(
-                        File::open(artifact_file(&dir, entry.ordinal))?,
+                        File::open(artifact_file(&dir, side.ordinal))?,
                         entry.byte_length,
                         &self.limits,
                     )?);
@@ -613,20 +699,21 @@ impl RetainedStageContinuation {
                 }
             }
             Phase::Decode => {
-                let entry = &descriptor.artifacts[self.artifact];
+                let side = artifact_at(descriptor, self.base.as_ref(), self.artifact)
+                    .context("retained artifact cursor")?;
                 let mut native = ReaderSource {
                     reader,
                     stream: None,
                 };
                 let assigned: i64 = conn
                     .prepare_cached("SELECT documents FROM retained_assignments WHERE artifact=?1")?
-                    .query_row([entry.ordinal], |row| row.get(0))
+                    .query_row([side.ordinal], |row| row.get(0))
                     .optional()?
                     .unwrap_or(0);
                 let assigned = u64::try_from(assigned)
                     .map_err(|_| admission("invalid retained assigned document count"))?;
                 if passes.decode_advance(
-                    entry,
+                    side,
                     self.decoder.as_mut().expect("decode cursor"),
                     conn,
                     &mut native,
@@ -682,10 +769,12 @@ impl RetainedStageContinuation {
                 // Trusted admission is witnessed (above): retained envelopes are not stored, so
                 // only FULL, which staged its claims from the binary, compares proofs here.
                 ensure!(!self.trusted, "retained trusted admission is witnessed");
+                let side = artifact_at(descriptor, self.base.as_ref(), self.artifact)
+                    .context("retained artifact cursor")?;
                 let bytes = advance_proof(
-                    rows,
+                    &*rows_for(rows, side)?,
                     self.capture_id,
-                    &descriptor.artifacts[self.artifact],
+                    side.ordinal,
                     conn,
                     &mut self.proof_cursor,
                 )?;
@@ -697,14 +786,23 @@ impl RetainedStageContinuation {
                 } else {
                     self.retained_count = 0;
                     self.proof_key.clear();
-                    self.phase = Phase::ProofInventory;
+                    // A base artifact stages only inherited documents, so only its staged
+                    // proofs are checked, not its whole retained inventory (#1416).
+                    self.phase = if side.skip_unassigned {
+                        Phase::Documents
+                    } else {
+                        Phase::ProofInventory
+                    };
                 }
             }
             Phase::Documents => {
+                let side = artifact_at(descriptor, self.base.as_ref(), self.artifact)
+                    .context("retained artifact cursor")?;
                 if let Some(retained) = advance_document(
-                    rows,
+                    &*rows_for(rows, side)?,
                     self.capture_id,
-                    &descriptor.artifacts[self.artifact],
+                    side.entry,
+                    side.ordinal,
                     conn,
                     self.trusted,
                     &mut self.document_cursor,
@@ -718,6 +816,9 @@ impl RetainedStageContinuation {
                             params![self.artifact as i64, self.document_count],
                         )?;
                         self.phase = Phase::Proofs;
+                    } else if side.skip_unassigned {
+                        self.artifact += 1;
+                        self.phase = Phase::Artifact;
                     } else {
                         self.retained_count = 0;
                         self.document_key = (String::new(), String::new());
@@ -992,10 +1093,12 @@ fn advance_witness(
 type StagedDocumentRow = (i64, String, String, String, String, i64);
 type StagedProofRow = (i64, String, String, String, String, String, i64);
 
+#[allow(clippy::too_many_arguments)]
 fn advance_document(
     rows: &RetainedBatchRows<'_>,
     capture: i64,
     entry: &super::super::descriptor::ArtifactEntry,
+    ordinal: u32,
     conn: &Connection,
     trusted: bool,
     cursor: &mut String,
@@ -1016,18 +1119,18 @@ fn advance_document(
             entry.languages.contains(&language),
             "retained document language"
         );
-        let source = crate::store::staging::lookup_assigned(conn, entry.ordinal, &path)?
+        let source = crate::store::staging::lookup_assigned(conn, ordinal, &path)?
             .ok_or_else(|| admission("retained unlisted document"))?;
         ensure!(source.language == language, "retained document language");
         ensure!(source.content_hash == hash, "retained document source");
         conn.execute(
             "INSERT INTO documents VALUES(?1,?2,?3,?4,?5)",
-            params![source.ord, entry.ordinal, path, wire, capped],
+            params![source.ord, ordinal, path, wire, capped],
         )?;
         *key = (language, path);
     } else {
         let row: Option<StagedDocumentRow> = conn.prepare_cached("SELECT d.source_ord,s.language,s.path,s.content_hash,d.wire_digest,d.capped FROM documents d JOIN sources s ON s.ord=d.source_ord WHERE d.artifact=?1 AND d.path>?2 ORDER BY d.path LIMIT 1")?.query_row(
-            params![entry.ordinal, cursor.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            params![ordinal, cursor.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         ).optional()?;
         let Some((_id, language, path, source_hash, wire_digest, capped)) = row else {
             return Ok(None);
@@ -1057,12 +1160,12 @@ fn advance_document(
 fn advance_proof(
     rows: &RetainedBatchRows<'_>,
     capture: i64,
-    entry: &super::super::descriptor::ArtifactEntry,
+    ordinal: u32,
     conn: &Connection,
     cursor: &mut i64,
 ) -> Result<Option<u64>> {
     let row: Option<StagedProofRow> = conn.prepare_cached("SELECT c.claim_id,c.proof_id,c.record_kind,c.fact_digest,s.language,s.path,length(c.canonical_bytes) FROM claims c JOIN sources s ON s.ord=c.source_ord WHERE c.artifact=?1 AND c.claim_id>?2 ORDER BY c.claim_id LIMIT 1")?.query_row(
-        params![entry.ordinal, *cursor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+        params![ordinal, *cursor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
     ).optional()?;
     let Some((id, proof_id, record_kind, fact_digest, language, path, byte_length)) = row else {
         return Ok(None);
@@ -1079,6 +1182,36 @@ fn advance_proof(
     *cursor = id;
     Ok(Some(u64::try_from(byte_length)?))
 }
+/// The artifact at cursor `index`: the batch's own artifacts, then a delta's base artifacts
+/// (#1416). `None` past the last.
+fn artifact_at<'d>(
+    descriptor: &'d Descriptor,
+    base: Option<&'d StagedDeltaBase>,
+    index: usize,
+) -> Option<ArtifactSide<'d>> {
+    match descriptor.artifacts.get(index) {
+        Some(entry) => Some(ArtifactSide::own(entry, descriptor)),
+        None => base.and_then(|base| {
+            base.descriptor
+                .artifacts
+                .get(index - descriptor.artifacts.len())
+                .map(|entry| ArtifactSide::base(entry, &base.descriptor))
+        }),
+    }
+}
+
+/// The retained rows an artifact's capture belongs to: the batch's, or its base's.
+fn rows_for<'r>(
+    rows: &'r RetainedBatchRows<'r>,
+    side: ArtifactSide<'_>,
+) -> Result<std::borrow::Cow<'r, RetainedBatchRows<'r>>> {
+    Ok(if side.skip_unassigned {
+        std::borrow::Cow::Owned(rows.base_rows().ok_or_else(|| admission("delta base"))?)
+    } else {
+        std::borrow::Cow::Borrowed(rows)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,7 +1333,7 @@ mod tests {
     ) {
         let parent = tempfile::tempdir().unwrap();
         let mut stage = Stage::create(parent.path(), "test", "witness").unwrap();
-        stage.conn().unwrap().execute_batch(&format!("INSERT INTO witness_state(singleton) VALUES(1); {WITNESS_PENDING_TABLE} INSERT INTO sources VALUES(0,'java','a.java','h',1),(1,'java','b.java','h',1),(2,'java','c.java','h',1),(3,'java','d.java','h',1); INSERT INTO coverage VALUES(0,0,NULL),(1,0,NULL),(2,1,NULL),(3,1,NULL); INSERT INTO documents VALUES(0,0,'a.java','w',0),(1,0,'b.java','w',0),(2,1,'c.java','w',0),(3,1,'d.java','w',0)")).unwrap();
+        stage.conn().unwrap().execute_batch(&format!("INSERT INTO witness_state(singleton) VALUES(1); {WITNESS_PENDING_TABLE} INSERT INTO sources VALUES(0,'java','a.java','h',1),(1,'java','b.java','h',1),(2,'java','c.java','h',1),(3,'java','d.java','h',1); INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(0,0,NULL),(1,0,NULL),(2,1,NULL),(3,1,NULL); INSERT INTO documents VALUES(0,0,'a.java','w',0),(1,0,'b.java','w',0),(2,1,'c.java','w',0),(3,1,'d.java','w',0)")).unwrap();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE semantic_raw_proof_documents(document_id INTEGER PRIMARY KEY,capture_id INTEGER NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,UNIQUE(capture_id,language,path)); INSERT INTO semantic_raw_proof_documents(capture_id,language,path) VALUES(10,'java','a.java'),(10,'java','b.java'),(20,'java','c.java'),(20,'java','d.java'); CREATE TABLE semantic_raw_proofs(capture_id INTEGER NOT NULL,proof_id BLOB NOT NULL,record_kind TEXT NOT NULL,fact_digest BLOB NOT NULL,document_id INTEGER NOT NULL,UNIQUE(capture_id,proof_id),UNIQUE(document_id,record_kind,fact_digest))").unwrap();
         let kinds = ["occurrence", "symbolInformation", "relationship"];
@@ -1360,6 +1493,7 @@ mod tests {
                 &rows,
                 1,
                 &entry,
+                entry.ordinal,
                 conn,
                 false,
                 &mut cursor,
@@ -1374,6 +1508,7 @@ mod tests {
                 &rows,
                 1,
                 &entry,
+                entry.ordinal,
                 conn,
                 false,
                 &mut cursor,
@@ -1388,6 +1523,7 @@ mod tests {
                 &rows,
                 1,
                 &entry,
+                entry.ordinal,
                 conn,
                 false,
                 &mut cursor,
@@ -1403,7 +1539,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let mut stage = Stage::create(parent.path(), "test", "trusted").unwrap();
         let conn = stage.conn().unwrap();
-        conn.execute_batch("INSERT INTO sources VALUES(0,'java','a.java','ha',1),(1,'java','b.java','hb',1); INSERT INTO coverage VALUES(0,0,NULL),(1,0,NULL); INSERT INTO artifacts(ordinal,path,languages,sha256,byte_length) VALUES(0,'raw','[\"java\"]','hash',0)").unwrap();
+        conn.execute_batch("INSERT INTO sources VALUES(0,'java','a.java','ha',1),(1,'java','b.java','hb',1); INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(0,0,NULL),(1,0,NULL); INSERT INTO artifacts(ordinal,path,languages,sha256,byte_length) VALUES(0,'raw','[\"java\"]','hash',0)").unwrap();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE semantic_raw_documents(capture_id INTEGER,language TEXT,path TEXT,source_hash TEXT,wire_digest TEXT,capped INTEGER,PRIMARY KEY(capture_id,language,path)); INSERT INTO semantic_raw_documents VALUES(1,'java','a.java','ha','wire-a',0),(1,'java','b.java','hb','wire-b',1)").unwrap();
         let rows = RetainedBatchRows::for_tests(&db, 1, test_pin());
@@ -1418,7 +1554,17 @@ mod tests {
         let mut cursor = String::new();
         for expected in [1, 2] {
             assert_eq!(
-                advance_document(&rows, 1, &entry, conn, true, &mut cursor, &mut key).unwrap(),
+                advance_document(
+                    &rows,
+                    1,
+                    &entry,
+                    entry.ordinal,
+                    conn,
+                    true,
+                    &mut cursor,
+                    &mut key
+                )
+                .unwrap(),
                 Some(true)
             );
             let count: i64 = conn
@@ -1427,7 +1573,17 @@ mod tests {
             assert_eq!(count, expected);
         }
         assert_eq!(
-            advance_document(&rows, 1, &entry, conn, true, &mut cursor, &mut key).unwrap(),
+            advance_document(
+                &rows,
+                1,
+                &entry,
+                entry.ordinal,
+                conn,
+                true,
+                &mut cursor,
+                &mut key
+            )
+            .unwrap(),
             None
         );
         let wire: String = conn
@@ -1480,7 +1636,7 @@ mod tests {
             }
             let (mut lengths, mut cursor) = (Vec::new(), 0);
             loop {
-                match advance_proof(&rows, 1, &entry, conn, &mut cursor) {
+                match advance_proof(&rows, 1, entry.ordinal, conn, &mut cursor) {
                     Ok(Some(length)) => lengths.push(length),
                     Ok(None) => return (lengths, None),
                     Err(error) => return (lengths, Some(error.to_string())),
