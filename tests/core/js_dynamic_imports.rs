@@ -121,6 +121,14 @@ fn literal_dynamic_imports_resolve_in_typescript_and_javascript() {
             "const C = class require {\n  static load() { return require(\"./panel\"); }\n};\nimport(\"./panel\");\n",
         ),
         (
+            "web/src/qualified.ts",
+            "namespace require.Inner {\n  export const n = 1;\n}\nrequire(\"./panel\");\nimport(\"./panel\");\n",
+        ),
+        (
+            "web/src/ambient.ts",
+            "declare module \"require\" {\n  export const n: 1;\n}\nnamespace Other.require {\n  export const n = 1;\n}\nrequire(\"./panel\");\nimport(\"./panel\");\n",
+        ),
+        (
             "web/src/nested.js",
             "export async function load() {\n  await import(await import('./panel.js'));\n  require(require('./panel.js'));\n}\n",
         ),
@@ -210,6 +218,23 @@ fn literal_dynamic_imports_resolve_in_typescript_and_javascript() {
             "{source}"
         );
     }
+    // A qualified namespace binds its leftmost name; a quoted ambient module name and a
+    // namespace's inner name bind nothing (#1450 review).
+    assert_eq!(
+        site(&data, "web/src/qualified.ts", "require(\"./panel\")"),
+        Err("javascript_require_declared".into())
+    );
+    for source in ["web/src/qualified.ts", "web/src/ambient.ts"] {
+        assert_eq!(
+            site(&data, source, "import(\"./panel\")"),
+            Ok("web/src/panel.ts".into()),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        site(&data, "web/src/ambient.ts", "require(\"./panel\")"),
+        Ok("web/src/panel.ts".into())
+    );
     // A literal import inside another call's argument is a site of its own; the outer call,
     // whose argument is no literal, stays unknown.
     for (source, own, specifier) in [

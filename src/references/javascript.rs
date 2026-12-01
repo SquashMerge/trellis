@@ -2089,10 +2089,10 @@ fn body_hazards(
     // calls stay `dynamic_import_unsupported`.
     for (start, end, require, specifier) in calls {
         owner_step(work, check)?;
-        let specifier = match (require, declares_require, partial) {
+        let specifier = match (require, partial, declares_require) {
             (false, _, _) | (true, false, false) => Ok(specifier),
-            (true, true, _) => Err(REQUIRE_DECLARED),
-            (true, false, true) => continue,
+            (true, true, _) => continue,
+            (true, false, true) => Err(REQUIRE_DECLARED),
         };
         hazards.imports.push(DynamicImport {
             start,
@@ -2111,9 +2111,20 @@ fn unscoped_declared_name(doc: &DocumentInput, node: Node<'_>) -> Option<String>
         | "function_signature"
         | "class_declaration"
         | "abstract_class_declaration"
-        | "enum_declaration"
-        | "internal_module"
-        | "module" => node.child_by_field_name("name").and_then(|n| name(doc, n)),
+        | "enum_declaration" => node.child_by_field_name("name").and_then(|n| name(doc, n)),
+        // `namespace a.b.c {}` binds only `a`; `declare module "m" {}` binds no local name.
+        "internal_module" | "module" => {
+            let mut name_node = node.child_by_field_name("name")?;
+            for _ in 0..DEPTH {
+                if !matches!(name_node.kind(), "nested_identifier" | "member_expression") {
+                    break;
+                }
+                name_node = name_node.child_by_field_name("object")?;
+            }
+            (name_node.kind() == "identifier")
+                .then(|| name(doc, name_node))
+                .flatten()
+        }
         "import_alias" => child(node, "identifier").and_then(|n| name(doc, n)),
         _ => None,
     }

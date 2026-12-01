@@ -323,6 +323,10 @@ fn a_declared_require_keeps_require_calls_unknown() {
         "import require = Other.load;",
         "import require = require('r');",
         "namespace require {}",
+        // A qualified namespace binds its leftmost name (#1450 review).
+        "namespace require.Inner { export const n = 1; }",
+        "namespace require.Inner.Deep { export const n = 1; }",
+        "module require.Inner {}",
         "enum require { A }",
         "abstract class require {}",
         "class require {}",
@@ -340,6 +344,16 @@ fn a_declared_require_keeps_require_calls_unknown() {
             "typescript",
             "interface require {}\ntype T = { require: 1 };\n",
         ),
+        // Only a qualified namespace's leftmost name is bound, and a quoted ambient module
+        // name binds nothing (#1450 review).
+        (
+            "typescript",
+            "namespace Other.require { export const n = 1; }\nnamespace A.B.require {}\n",
+        ),
+        (
+            "typescript",
+            "declare module \"require\" { export const n: 1; }\n",
+        ),
     ] {
         let text = format!("{text}{calls}");
         assert_eq!(
@@ -354,15 +368,19 @@ fn a_declared_require_keeps_require_calls_unknown() {
 }
 
 /// #1264: a partial file proves nothing about `require`, so its `require(...)` calls stay
-/// `dynamic_import_unsupported`; `import(...)` is syntax and still resolves.
+/// `dynamic_import_unsupported`, even when its readable part declares `require`;
+/// `import(...)` is syntax and still resolves.
 #[test]
 fn a_partial_file_keeps_require_unknown() {
     for language in ["javascript", "typescript"] {
-        assert_eq!(
-            dynamic_imports(language, "require('./x');\nimport('./y');\nconst = ;\n"),
-            [("import('./y')".to_owned(), Ok("./y".to_owned()))],
-            "{language}"
-        );
+        for declaration in ["", "function require() {}\n"] {
+            let text = format!("{declaration}require('./x');\nimport('./y');\nconst = ;\n");
+            assert_eq!(
+                dynamic_imports(language, &text),
+                [("import('./y')".to_owned(), Ok("./y".to_owned()))],
+                "{language}: {declaration}"
+            );
+        }
     }
 }
 

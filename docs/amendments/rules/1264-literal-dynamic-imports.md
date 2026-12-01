@@ -30,11 +30,13 @@ therefore gives the same edge, and the same `$layers` instance, as `import "./x"
   a named function or class expression, a parameter, a `catch` binding, an import binding
   (`import require from`, `{ require }`, `{ x as require }`, `* as require`,
   `import require = ...`), or, in TypeScript, a function signature (`declare function`, an
-  overload), an abstract class, an enum or a namespace. Otherwise a literal `require(...)`
-  stays unknown with `javascript_require_declared`. A member (`o.require`), a property or a
-  type named `require` declares nothing. A file that could only be partly read (syntax
-  errors or the syntax bounds) proves nothing about `require`, so its `require(...)` calls
-  stay `dynamic_import_unsupported`; its literal `import(...)` calls still resolve.
+  overload), an abstract class, an enum or a namespace. A qualified `namespace a.b` binds
+  only its leftmost name `a`, and a quoted `declare module "m"` binds no local name.
+  Otherwise a literal `require(...)` stays unknown with `javascript_require_declared`. A
+  member (`o.require`), a property or a type named `require` declares nothing. A file that
+  could only be partly read (syntax errors or the syntax bounds) proves nothing about
+  `require`, so its `require(...)` calls stay `dynamic_import_unsupported`, even when its
+  readable part declares `require`; its literal `import(...)` calls still resolve.
 
 There is no wire shape change: the `import` site kind and the unresolved row's reason
 already exist.
