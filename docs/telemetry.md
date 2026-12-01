@@ -15,12 +15,16 @@ Set the standard OpenTelemetry environment variables for the process that should
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full traces URL, used as is. Overrides the base URL. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Request headers, such as authorization: `key=value,key=value`. |
 | `OTEL_RESOURCE_ATTRIBUTES` | Your own resource attributes, for example `benchmark.task=t17,benchmark.arm=trellis`. |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | Export timeout in milliseconds (default 10000). |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Export timeout in milliseconds (default 10000, at most 3600000). |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` to compress exports. |
-| `OTEL_BSP_*` | Batch settings: queue size (default 2048), batch size and schedule delay. |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | Spans held for export (default 2048, at most 65536). |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | Spans per export (default 512, or the queue size if smaller; never more than the queue). |
+| `OTEL_BSP_SCHEDULE_DELAY` | Milliseconds between exports (default 5000, at most 3600000). |
 
 `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` keeps export off. Headers or
-resource attributes alone don't turn it on.
+resource attributes alone don't turn it on. Every number above must be a whole number from 1
+to its ceiling. An invalid one logs a warning naming the variable and leaves telemetry off;
+Trellis itself keeps working.
 
 Trellis exports OTLP over **HTTP/protobuf** only. `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`
 logs a warning and exports protobuf, which every OTLP/HTTP collector accepts. `grpc` logs
@@ -88,3 +92,5 @@ this.
 - Export errors go to the process's stderr log (`opentelemetry=warn` by default; the
   daemon's stderr is discarded when a client starts it).
 - At exit, Trellis waits at most 2 seconds for the last export.
+- Exports never follow a redirect, so the spans and your headers (such as an ingest token)
+  go only to the configured collector. A redirecting collector's export fails and is logged.

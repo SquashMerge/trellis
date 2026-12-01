@@ -32,8 +32,13 @@ use std::{
 
 /// How long shutdown waits for the last export before the process goes on without it.
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
-/// The OTLP default export timeout, when the environment sets none.
-const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The OTLP default export timeout, in milliseconds, when the environment sets none.
+const DEFAULT_EXPORT_TIMEOUT_MS: u64 = 10_000;
+/// The largest span queue (`OTEL_BSP_MAX_QUEUE_SIZE`) Trellis accepts: the SDK allocates it
+/// up front.
+const MAX_QUEUE: u64 = 65_536;
+/// The longest delay or timeout, in milliseconds, Trellis accepts: one hour.
+const MAX_MILLIS: u64 = 3_600_000;
 /// The longest kept outcome code; a longer one reads `other`.
 const CODE_BYTES: usize = 64;
 
@@ -61,12 +66,54 @@ impl Process {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Config {
     Off,
-    /// Export over HTTP/protobuf, logging `note` first when there is one.
+    /// Export over HTTP/protobuf with `settings`, logging `note` first when there is one.
     On {
         note: Option<&'static str>,
+        settings: Settings,
     },
-    /// An endpoint is set with a setting Trellis cannot honour; telemetry stays off.
-    Unsupported(&'static str),
+    /// An endpoint is set with a setting Trellis cannot honour or an invalid value;
+    /// telemetry stays off and this is logged.
+    Unsupported(String),
+}
+
+/// The validated batch and timeout settings. The SDK never reads these variables itself:
+/// a raw value could size an allocation, panic or spin its export thread.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub queue: usize,
+    pub batch: usize,
+    pub delay: Duration,
+    pub export_timeout: Duration,
+}
+
+/// Validate the batch processor and export timeout variables: whole numbers from 1 to a
+/// Trellis ceiling, with the batch no larger than the queue. The message names only the
+/// variable, never its value.
+fn settings(set: &impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
+    let number = |name: &str, default: u64, max: u64| match set(name) {
+        None => Ok(default),
+        Some(value) => match value.parse::<u64>() {
+            Ok(number) if (1..=max).contains(&number) => Ok(number),
+            _ => Err(format!(
+                "telemetry: {name} must be a whole number from 1 to {max}; telemetry stays off"
+            )),
+        },
+    };
+    let queue = number("OTEL_BSP_MAX_QUEUE_SIZE", 2_048, MAX_QUEUE)?;
+    let batch = number("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512.min(queue), queue)?;
+    let delay = number("OTEL_BSP_SCHEDULE_DELAY", 5_000, MAX_MILLIS)?;
+    let general = number(
+        "OTEL_EXPORTER_OTLP_TIMEOUT",
+        DEFAULT_EXPORT_TIMEOUT_MS,
+        MAX_MILLIS,
+    )?;
+    let export_timeout = number("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", general, MAX_MILLIS)?;
+    Ok(Settings {
+        queue: usize::try_from(queue).unwrap_or(usize::MAX),
+        batch: usize::try_from(batch).unwrap_or(usize::MAX),
+        delay: Duration::from_millis(delay),
+        export_timeout: Duration::from_millis(export_timeout),
+    })
 }
 
 /// Read the standard OpenTelemetry settings through `var`. Only an explicit endpoint turns
@@ -92,23 +139,30 @@ pub fn config(var: impl Fn(&str) -> Option<String>) -> Config {
         }
         if !names.any(|name| name == "otlp") {
             return Config::Unsupported(
-                "telemetry: OTEL_TRACES_EXPORTER names no otlp exporter; telemetry stays off",
+                "telemetry: OTEL_TRACES_EXPORTER names no otlp exporter; telemetry stays off"
+                    .to_owned(),
             );
         }
     }
     let protocol =
         set("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL").or_else(|| set("OTEL_EXPORTER_OTLP_PROTOCOL"));
-    match protocol.as_deref() {
-        None | Some("http/protobuf") => Config::On { note: None },
-        Some("http/json") => Config::On {
-            note: Some(
-                "telemetry: http/json is not supported; exporting http/protobuf, which every \
-                 OTLP/HTTP collector accepts",
-            ),
-        },
-        Some(_) => Config::Unsupported(
-            "telemetry: only the http/protobuf OTLP protocol is supported; telemetry stays off",
+    let note = match protocol.as_deref() {
+        None | Some("http/protobuf") => None,
+        Some("http/json") => Some(
+            "telemetry: http/json is not supported; exporting http/protobuf, which every \
+             OTLP/HTTP collector accepts",
         ),
+        Some(_) => {
+            return Config::Unsupported(
+                "telemetry: only the http/protobuf OTLP protocol is supported; telemetry stays \
+                 off"
+                .to_owned(),
+            );
+        }
+    };
+    match settings(&set) {
+        Ok(settings) => Config::On { note, settings },
+        Err(why) => Config::Unsupported(why),
     }
 }
 
@@ -133,11 +187,11 @@ pub fn init(process: Process) -> Option<Telemetry> {
             tracing::warn!(target: "trellis::telemetry", "{why}");
             None
         }
-        Config::On { note } => {
+        Config::On { note, settings } => {
             if let Some(note) = note {
                 tracing::warn!(target: "trellis::telemetry", "{note}");
             }
-            match build(process) {
+            match build(process, &settings) {
                 Ok(provider) => Some(Telemetry { provider }),
                 Err(error) => {
                     tracing::warn!(
@@ -151,14 +205,25 @@ pub fn init(process: Process) -> Option<Telemetry> {
     }
 }
 
-fn build(process: Process) -> anyhow::Result<SdkTracerProvider> {
+fn build(process: Process, settings: &Settings) -> anyhow::Result<SdkTracerProvider> {
     use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
-    let client = BlockingClient::new(export_timeout(|name| std::env::var(name).ok()))?;
+    use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
+    let client = BlockingClient::new(settings.export_timeout)?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+        .with_timeout(settings.export_timeout)
         .with_http_client(client)
         .build()?;
+    // Every value is set from the validated settings, overriding the SDK's own reading.
+    let batch = BatchConfigBuilder::default()
+        .with_max_queue_size(settings.queue)
+        .with_max_export_batch_size(settings.batch)
+        .with_scheduled_delay(settings.delay)
+        .build();
+    let processor = BatchSpanProcessor::builder(exporter)
+        .with_batch_config(batch)
+        .build();
     // The SDK's detectors add `OTEL_RESOURCE_ATTRIBUTES` and its own telemetry.sdk.*; the
     // service name is always Trellis's, even under an agent's `OTEL_SERVICE_NAME`.
     let resource = Resource::builder()
@@ -169,22 +234,11 @@ fn build(process: Process) -> anyhow::Result<SdkTracerProvider> {
         ])
         .build();
     let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
+        .with_span_processor(processor)
         .with_resource(resource)
         .build();
     let _ = TRACER.set(provider.tracer("trellis"));
     Ok(provider)
-}
-
-/// The export timeout the OTLP environment sets, in milliseconds, else the OTLP default.
-fn export_timeout(var: impl Fn(&str) -> Option<String>) -> Duration {
-    [
-        "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
-        "OTEL_EXPORTER_OTLP_TIMEOUT",
-    ]
-    .into_iter()
-    .find_map(|name| var(name)?.trim().parse::<u64>().ok())
-    .map_or(DEFAULT_EXPORT_TIMEOUT, Duration::from_millis)
 }
 
 /// The OTLP exporter's HTTP client: the reqwest client Trellis already links, blocking, so
@@ -199,8 +253,11 @@ impl BlockingClient {
         let client = std::thread::Builder::new()
             .name("trellis-telemetry-client".to_owned())
             .spawn(move || {
+                // Never follow a redirect: it would repost the spans and the configured
+                // headers, such as an ingest token, to another origin.
                 reqwest::blocking::Client::builder()
                     .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
             })?
             .join()
@@ -583,10 +640,10 @@ mod tests {
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         ] {
-            assert_eq!(
+            assert!(matches!(
                 config(env(&[(name, "http://127.0.0.1:4318")])),
-                Config::On { note: None }
-            );
+                Config::On { note: None, .. }
+            ));
         }
     }
 
@@ -605,10 +662,10 @@ mod tests {
             config(env(&[endpoint, ("OTEL_TRACES_EXPORTER", "console")])),
             Config::Unsupported(_)
         ));
-        assert_eq!(
+        assert!(matches!(
             config(env(&[endpoint, ("OTEL_TRACES_EXPORTER", "otlp,console")])),
-            Config::On { note: None }
-        );
+            Config::On { note: None, .. }
+        ));
     }
 
     #[test]
@@ -623,32 +680,149 @@ mod tests {
                 endpoint,
                 ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
             ])),
-            Config::On { note: Some(_) }
+            Config::On { note: Some(_), .. }
         ));
         // The signal-specific protocol wins over the general one.
-        assert_eq!(
+        assert!(matches!(
             config(env(&[
                 endpoint,
                 ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
                 ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf"),
             ])),
-            Config::On { note: None }
+            Config::On { note: None, .. }
+        ));
+    }
+
+    fn on(pairs: &[(&str, &str)]) -> Settings {
+        let mut all = vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")];
+        all.extend_from_slice(pairs);
+        match config(env(&all)) {
+            Config::On { settings, .. } => settings,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch_and_timeout_settings_default_and_read_milliseconds() {
+        assert_eq!(
+            on(&[]),
+            Settings {
+                queue: 2_048,
+                batch: 512,
+                delay: Duration::from_secs(5),
+                export_timeout: Duration::from_secs(10),
+            }
+        );
+        let settings = on(&[
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "64"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "20"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "250"),
+        ]);
+        // A queue below the default batch caps the default batch at the queue.
+        assert_eq!((settings.queue, settings.batch), (64, 64));
+        assert_eq!(settings.delay, Duration::from_millis(20));
+        assert_eq!(settings.export_timeout, Duration::from_millis(250));
+        // The signal-specific timeout wins over the general one.
+        assert_eq!(
+            on(&[
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "250"),
+                ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "40"),
+            ])
+            .export_timeout,
+            Duration::from_millis(40)
         );
     }
 
     #[test]
-    fn export_timeout_reads_milliseconds() {
-        assert_eq!(export_timeout(env(&[])), DEFAULT_EXPORT_TIMEOUT);
-        assert_eq!(
-            export_timeout(env(&[("OTEL_EXPORTER_OTLP_TIMEOUT", "250")])),
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            export_timeout(env(&[
-                ("OTEL_EXPORTER_OTLP_TIMEOUT", "250"),
-                ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "40"),
+    fn invalid_batch_or_timeout_settings_keep_telemetry_off() {
+        let endpoint = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318");
+        for (name, value) in [
+            // Zero, negative, not a number, or past Trellis's ceiling.
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "0"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "-1"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "2k"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "65537"),
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "18446744073709551616"),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "0"),
+            // Larger than the default queue.
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "4096"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "0"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "1.5"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "3600001"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "0"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "99999999999999"),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "-5"),
+        ] {
+            match config(env(&[endpoint, (name, value)])) {
+                Config::Unsupported(why) => {
+                    // The message names the variable and its range, never the value.
+                    let prefix = format!("telemetry: {name} must be a whole number from 1 to ");
+                    let max = why
+                        .strip_prefix(&prefix)
+                        .and_then(|rest| rest.strip_suffix("; telemetry stays off"));
+                    assert!(max.is_some_and(|max| max.parse::<u64>().is_ok()), "{why}");
+                }
+                other => panic!("{name}={value} gave {other:?}"),
+            }
+        }
+        // A batch larger than its own queue.
+        assert!(matches!(
+            config(env(&[
+                endpoint,
+                ("OTEL_BSP_MAX_QUEUE_SIZE", "8"),
+                ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "9"),
             ])),
-            Duration::from_millis(40)
+            Config::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn the_exporter_client_never_follows_a_redirect() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_url = format!("http://{}/v1/traces", first.local_addr().unwrap());
+        let location = format!("http://{}/v1/traces", second.local_addr().unwrap());
+        let collector = std::thread::spawn(move || {
+            let (stream, _) = first.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            (&stream)
+                .write_all(
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\n\
+                         content-length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let client = BlockingClient::new(Duration::from_secs(10)).unwrap();
+        let request = Request::post(first_url)
+            .header("x-ingest-token", "dummy-ingest-token")
+            .body(Bytes::from_static(b"spans"))
+            .unwrap();
+        let response = client.send(request).unwrap();
+        collector.join().unwrap();
+        assert_eq!(response.status().as_u16(), 307);
+        // The send returned without following: nothing ever connected to the target.
+        assert!(
+            matches!(second.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "the redirect reached the second endpoint"
         );
     }
 

@@ -457,38 +457,52 @@ fn telemetry_exports_labelled_spans_with_the_callers_resource_attributes() {
 }
 
 #[test]
-fn a_silent_collector_holds_up_neither_calls_nor_exit() {
+fn a_silent_collector_drops_spans_rather_than_holding_up_calls_or_exit() {
     let fixture = Fixture::new();
     let collector = Collector::black_hole();
-    // Every export waits a minute for an answer that never comes.
+    // Every export waits a minute for an answer that never comes, and the queue holds two
+    // spans: once the first export hangs, later spans can only be dropped or block.
     let env = [
         ("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint.as_str()),
         ("OTEL_EXPORTER_OTLP_TIMEOUT", "60000"),
         ("OTEL_BSP_SCHEDULE_DELAY", "10"),
+        ("OTEL_BSP_MAX_QUEUE_SIZE", "2"),
+        ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1"),
+        ("RUST_LOG", "trellis=info,opentelemetry=warn"),
     ];
     let mut mcp = fixture.mcp(&env);
     mcp.wait_ready();
     trellis::testing::wait_until("an export reached the silent collector", || {
         collector.connections() > 0
     });
-    // Each call answers within the tool deadline while exports hang.
+    // With an export hung for a minute and the queue full, each call still answers at
+    // once. The bound is generous for a loaded machine and far below the hang.
+    let small = Duration::from_secs(2);
+    let mut slowest = Duration::ZERO;
     for _ in 0..20 {
         let started = Instant::now();
         let reply = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
+        slowest = slowest.max(started.elapsed());
         assert!(
             reply["result"]["structuredContent"]["error"].is_null(),
             "{reply}"
         );
-        assert!(
-            started.elapsed() < trellis::mcp::CALL_DEADLINE,
-            "a call took {:?} behind a hung export",
-            started.elapsed()
-        );
     }
-    // Shutdown's flush is bounded, far below the export timeout.
-    let exit = mcp.finish();
     assert!(
-        exit < trellis::telemetry::SHUTDOWN_BOUND + Duration::from_secs(10),
-        "exit took {exit:?}"
+        slowest < small,
+        "a call took {slowest:?} behind a hung export"
+    );
+    // The batch processor reports the first span it drops for a full queue.
+    let stderr = fixture.home().join("mcp.stderr");
+    trellis::testing::wait_until("a dropped span", || {
+        fs::read_to_string(&stderr)
+            .is_ok_and(|log| log.contains("BatchSpanProcessor.SpanDroppingStarted"))
+    });
+    // Shutdown waits out its bound for the hung export, then exits.
+    let exit = mcp.finish();
+    let bound = trellis::telemetry::SHUTDOWN_BOUND;
+    assert!(
+        exit >= bound - Duration::from_millis(100) && exit < bound + Duration::from_millis(1500),
+        "exit took {exit:?}, not about {bound:?}"
     );
 }
