@@ -1,9 +1,9 @@
 # Amendment (#1387): typed degraded reasons and the open-file limit under notify 9
 
 - **Issue:** [#1387](https://github.com/SquashMerge/trellis/issues/1387)
-- **Owner ruling:** land Dependabot's notify 8 → 9 bump after the v0.2.4 tag, with a full dogfood cycle ([#1363](https://github.com/SquashMerge/trellis/pull/1363), owner, 2026-11-30); #1387 asks that `MaxFilesWatch` become a typed, reported condition with the periodic-inventory fallback
-- **Date:** 2026-11-30
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Owner ruling:** approved as proposed (owner, 2026-12-01; recorded on [#1387](https://github.com/SquashMerge/trellis/issues/1387))
+- **Date:** 2026-12-01
+- **Ratification:** Ratified by the owner on 2026-12-01.
 - **Amends:** [5. Retirement](../../semantic-evidence/decisions/0009-checkout-worker.md#5-retirement)
 
 notify 9's macOS FSEvents backend allows each process a twelfth of its soft
