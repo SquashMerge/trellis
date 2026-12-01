@@ -1,7 +1,7 @@
 # Amendment (#1373): `trellis_rules_diff`
 
 - **Issue:** [#1373](https://github.com/SquashMerge/trellis/issues/1373)
-- **Owner ruling:** add a new read-only MCP tool, `trellis_rules_diff`, kept compact; its bases are retained pins only, under the live rules file on both sides (owner, 2026-12-01; recorded on [#1373](https://github.com/SquashMerge/trellis/issues/1373))
+- **Owner ruling:** add a new read-only MCP tool, `trellis_rules_diff`, kept compact; its bases are retained pins only, under the live rules file on both sides; and the server adds an explicit `workspace` (and a pinned check's `expectedBasis`) to `trellis_rules_check`'s `nextCall`, superseding #769's "the caller adds the same one" (owner, 2026-12-01; recorded on [#1373](https://github.com/SquashMerge/trellis/issues/1373))
 - **Date:** 2026-12-01
 - **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 rulings on #1373.
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [Amendment (#769)](../../mcp-readonly-pilot-contract.md#amendment-769-rules-tools-point-to-the-next-call)
@@ -52,7 +52,8 @@ among its arguments. Replaying the hint exactly then reads the hint's pin from t
 the call selected, not from the launch checkout. A check pinned by `expectedBasis` returns
 hints that carry that pin as well, so they explain the revision the check read. A diff's
 hints always carry their own side's pin. This holds for `trellis_rules_diff`, and for
-`trellis_rules_check` too. It supersedes the
+`trellis_rules_check` too. By owner ruling (owner, 2026-12-01; recorded on
+[#1373](https://github.com/SquashMerge/trellis/issues/1373)) it supersedes the
 [#769](../../mcp-readonly-pilot-contract.md#amendment-769-rules-tools-point-to-the-next-call)
 sentence that a caller adds the check's `workspace` and `expectedBasis` itself: the hint's
 arguments may now carry both, and the check's output schema allows them. A call that names
