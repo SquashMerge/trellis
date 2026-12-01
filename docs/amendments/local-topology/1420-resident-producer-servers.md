@@ -92,5 +92,9 @@ rssBytes, peakRssBytes, memoryLimitBytes, consecutiveFailures, nextStartAt, last
 `server.json`, the worktree, `home/`, `tmp/` and the server's log). `server.json` records
 the server's state (`preparing`, `spawning`, `running` or `abandoned`) and, once spawned,
 its group. When a server stops, its directory is removed only if its group is proven
-empty; otherwise the record and worktree stay for the activation sweep above. The run
-sweep never touches these directories; GC removes them with the folder.
+empty; otherwise the record and worktree stay for the activation sweep above. Each level
+(`resident/`, `resident/<producer>/` and the server's directory) follows the rule for every
+producer-state level: created lazily, 0700, owned by the current user and never a symlink.
+Unsafe state is refused with `invalid_request: unsafe producer state`, never repaired, and
+nothing below it is read, written or removed. The run sweep never touches these
+directories; GC removes them with the folder.

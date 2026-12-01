@@ -1181,3 +1181,62 @@ fn the_sweep_keeps_invalid_state_and_group_combinations_unprobed() {
         assert!(dir.join("worktree").exists(), "{id}");
     }
 }
+
+// --- Unsafe resident levels (review of #1446) ---
+
+/// Activation over a symlinked `resident/` or `resident/<producer>/` refuses the state and
+/// leaves what is behind the link untouched: the sweep neither reads nor removes it.
+#[test]
+fn activation_refuses_symlinked_resident_levels_and_leaves_external_state() {
+    use super::state::StateLocation;
+    use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
+    use std::os::unix::fs::symlink;
+    for level in ["resident", "producer"] {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let roots =
+            TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+        let identity = WorkspaceIdentity::discover(Some(&workspace), &workspace).unwrap();
+        let location = StateLocation::new(&roots, &identity);
+        let state = location.open().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let id = "a".repeat(32);
+        let server = external.path().join(STUB).join(&id);
+        fs::create_dir_all(&server).unwrap();
+        fs::write(server.join("sentinel"), "external").unwrap();
+        if level == "resident" {
+            symlink(external.path(), state.path().join("resident")).unwrap();
+        } else {
+            fs::create_dir(state.path().join("resident")).unwrap();
+            fs::set_permissions(
+                state.path().join("resident"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            symlink(
+                external.path().join(STUB),
+                state.path().join("resident").join(STUB),
+            )
+            .unwrap();
+        }
+        let owner = ResidentOwner::default();
+        owner.start(super::resident::Deps {
+            clock: Arc::new(FakeClock {
+                base: Instant::now(),
+                offset: Mutex::new(Duration::ZERO),
+            }),
+            probes: Arc::new(FakeProbes::default()),
+            spawner: Arc::new(FakeSpawner::default()),
+            dirs: Arc::new(super::resident::StateDirs(location)),
+            sample: SAMPLE,
+        });
+        owner.shutdown();
+        assert_eq!(
+            fs::read_to_string(server.join("sentinel")).unwrap(),
+            "external",
+            "{level}"
+        );
+        assert!(!server.join("server.json").exists(), "{level}");
+    }
+}

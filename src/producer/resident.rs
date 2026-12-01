@@ -1284,8 +1284,16 @@ fn monitor(core: &Arc<Core>) {
 /// worktree; a live group's record is marked `abandoned`. No group is ever signalled (#624):
 /// a server exits when its stdin closes, which the crash did.
 fn sweep(deps: &Deps) {
-    let Ok(leftovers) = deps.dirs.leftovers() else {
-        return;
+    let leftovers = match deps.dirs.leftovers() {
+        Ok(leftovers) => leftovers,
+        // Unsafe or unreadable state is refused and left as it is (T02); the sweep says so.
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "trellis: resident sweep refused: {error:#}"
+            );
+            return;
+        }
     };
     for (producer, id, read) in leftovers {
         let record = match read {
@@ -1374,7 +1382,7 @@ impl ServerProcess for ResidentProcess {
 }
 
 /// The checkout's producer state directory, by location only.
-struct StateDirs(StateLocation);
+pub(crate) struct StateDirs(pub(crate) StateLocation);
 
 impl StateDirs {
     fn open(&self) -> Result<StateDir> {

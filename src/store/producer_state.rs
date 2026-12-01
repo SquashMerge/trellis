@@ -201,6 +201,15 @@ fn ensure_private(path: &Path) -> Result<()> {
     check_private(path)
 }
 
+/// Whether `path` exists as a private directory; `false` when it is missing. Any other kind
+/// of entry, a symlink included, is unsafe state.
+fn existing_private(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => check_private(path).map(|()| true),
+    }
+}
+
 fn remove_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
@@ -637,7 +646,8 @@ impl StateDir {
             .join(generation_id(server_id)?))
     }
 
-    /// Create a resident server's directory, 0700 at every level.
+    /// Create a resident server's directory, 0700 at every level. A level that exists but is
+    /// not a private directory (a symlink included) is refused, never repaired (T02).
     pub fn create_resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
         let dir = self.resident_dir(producer, server_id)?;
         check_private(&self.path)?;
@@ -647,7 +657,16 @@ impl StateDir {
         Ok(dir)
     }
 
-    /// Replace a resident server's `server.json` atomically.
+    /// Check every level from the state directory down to `producer`'s resident directory, in
+    /// order, so nothing below an unsafe level is looked at. `false` when a level is missing.
+    fn resident_levels(&self, producer: &str) -> Result<bool> {
+        check_private(&self.path)?;
+        Ok(existing_private(&self.path.join("resident"))?
+            && existing_private(&self.path.join("resident").join(producer))?)
+    }
+
+    /// Replace a resident server's `server.json` atomically. Every level down to the server's
+    /// directory must be an existing private directory.
     pub fn write_resident_record(
         &self,
         producer: &str,
@@ -655,33 +674,45 @@ impl StateDir {
         bytes: &[u8],
     ) -> Result<()> {
         let dir = self.resident_dir(producer, server_id)?;
+        ensure!(self.resident_levels(producer)?, "{UNSAFE_STATE}");
         check_private(&dir)?;
         write_atomic(&dir, "server.json", bytes)
     }
 
+    /// Remove a resident server's directory. A missing level means nothing to remove; an unsafe
+    /// one is refused and nothing below it is touched.
     pub fn remove_resident_dir(&self, producer: &str, server_id: &str) -> Result<()> {
-        remove_tree(&self.resident_dir(producer, server_id)?)
+        let dir = self.resident_dir(producer, server_id)?;
+        if !self.resident_levels(producer)? || !existing_private(&dir)? {
+            return Ok(());
+        }
+        remove_tree(&dir)
     }
 
     /// Every resident server directory, as `(producer, serverId, server.json)`. A missing
     /// record is `Absent`; one that cannot be read, is not a regular file or is over 64 KiB is
-    /// `Unreadable`. An entry whose name is not a producer slug and a server ID is skipped, and
-    /// so is a producer directory that cannot be listed.
+    /// `Unreadable`. An entry whose name is not a producer slug or a server ID is skipped and
+    /// never looked into. Any level that is not a private directory (a symlink included)
+    /// refuses the whole listing with `unsafe producer state`, before anything below it is
+    /// read (T02).
     pub fn resident_dirs(&self) -> Result<Vec<ResidentDir>> {
         use std::io::Read;
         let mut found = Vec::new();
-        let Ok(producers) = fs::read_dir(self.path.join("resident")) else {
+        check_private(&self.path)?;
+        let resident = self.path.join("resident");
+        if !existing_private(&resident)? {
             return Ok(found);
-        };
-        for producer in producers {
+        }
+        for producer in fs::read_dir(&resident)? {
             let producer = producer?;
             let Some(name) = producer.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Ok(servers) = fs::read_dir(producer.path()) else {
+            if self.approval_path(&name).is_err() {
                 continue;
-            };
-            for server in servers {
+            }
+            check_private(&producer.path())?;
+            for server in fs::read_dir(producer.path())? {
                 let server = server?;
                 let Some(id) = server.file_name().to_str().map(str::to_owned) else {
                     continue;
@@ -689,6 +720,7 @@ impl StateDir {
                 if self.resident_dir(&name, &id).is_err() {
                     continue;
                 }
+                check_private(&server.path())?;
                 let path = server.path().join("server.json");
                 let record = match fs::symlink_metadata(&path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => ResidentRecord::Absent,

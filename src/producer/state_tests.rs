@@ -840,3 +840,90 @@ fn state_location_opens_the_same_directory_without_the_identity() {
     assert_eq!(mode(opened.path()), 0o700);
     assert_eq!(location.existing().unwrap().unwrap().path(), opened.path());
 }
+
+use std::os::unix::fs::{DirBuilderExt, symlink};
+
+/// Lay out `<external>/trellis-stub/<id>/` with a sentinel and no `server.json`, which a
+/// sweep that followed the link would take for a removable leftover. Returns the sentinel.
+fn external_resident(external: &Path, id: &str) -> PathBuf {
+    let server = external.join("trellis-stub").join(id);
+    fs::create_dir_all(&server).unwrap();
+    let sentinel = server.join("sentinel");
+    fs::write(&sentinel, "external").unwrap();
+    sentinel
+}
+
+fn assert_unsafe(result: anyhow::Result<impl std::fmt::Debug>) {
+    let error = result.expect_err("unsafe producer state must be refused");
+    assert!(
+        error.to_string().contains("unsafe producer state"),
+        "{error:#}"
+    );
+}
+
+/// A symlinked `resident/` or `resident/<producer>/` level is refused by listing, record
+/// writes, creation and removal, and nothing behind it is read or removed (T02, #1420).
+#[test]
+fn symlinked_resident_levels_are_refused_and_external_state_untouched() {
+    for level in ["resident", "producer"] {
+        let fixture = fixture();
+        let state = state(&fixture);
+        let external = tempfile::tempdir().unwrap();
+        let id = run_id(3);
+        let sentinel = external_resident(external.path(), &id);
+        match level {
+            "resident" => symlink(external.path(), state.path().join("resident")),
+            _ => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(state.path().join("resident"))
+                    .unwrap();
+                symlink(
+                    external.path().join("trellis-stub"),
+                    state.path().join("resident/trellis-stub"),
+                )
+            }
+        }
+        .unwrap();
+
+        assert_unsafe(state.resident_dirs());
+        assert_unsafe(state.write_resident_record("trellis-stub", &id, b"{}"));
+        assert_unsafe(state.remove_resident_dir("trellis-stub", &id));
+        assert_unsafe(state.create_resident_dir("trellis-stub", &run_id(4)));
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "external",
+            "{level}"
+        );
+        assert!(!sentinel.with_file_name("server.json").exists(), "{level}");
+        assert_eq!(
+            fs::read_dir(external.path().join("trellis-stub"))
+                .unwrap()
+                .count(),
+            1,
+            "{level}: nothing created behind the link"
+        );
+    }
+}
+
+/// A server directory that is itself a symlink is refused too.
+#[test]
+fn a_symlinked_resident_server_directory_is_refused() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let external = tempfile::tempdir().unwrap();
+    let id = run_id(5);
+    let sentinel = external_resident(external.path(), &id);
+    state
+        .create_resident_dir("trellis-stub", &run_id(6))
+        .unwrap();
+    symlink(
+        external.path().join("trellis-stub").join(&id),
+        state.path().join("resident/trellis-stub").join(&id),
+    )
+    .unwrap();
+    assert_unsafe(state.resident_dirs());
+    assert_unsafe(state.write_resident_record("trellis-stub", &id, b"{}"));
+    assert_unsafe(state.remove_resident_dir("trellis-stub", &id));
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "external");
+}
