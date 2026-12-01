@@ -17,7 +17,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -38,6 +38,19 @@ const PHASE_DIRS: [&str; 7] = [
 ];
 /// Directories that survive until the generated import request is terminal.
 const IMPORT_DIRS: [&str; 3] = ["out", "snapshot", "batch"];
+/// The kept build-data target directories, one per producer (#1414).
+const BUILD_DATA: &str = "build-data";
+/// The largest build-data target directory a run keeps for the next run (#1414).
+pub const BUILD_DATA_MAX_BYTES: u64 = 4 << 30;
+
+/// Whether a run's build-data target directory was kept for the next run, and if not, why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildDataKept {
+    Kept,
+    /// The run left no target directory, or one that is not a plain directory.
+    Absent,
+    TooLarge,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -426,6 +439,113 @@ impl StateDir {
         Ok(Some(bytes))
     }
 
+    /// `build-data/<producer>-<key>`: a producer's kept target directory, named by the key of
+    /// everything that changes its build outputs (#1414).
+    fn build_data_slot(&self, producer: &str, key: &str) -> Result<PathBuf> {
+        self.approval_path(producer)?;
+        ensure!(build_data_key(key), "invalid_request: build data key");
+        Ok(self.path.join(BUILD_DATA).join(format!("{producer}-{key}")))
+    }
+
+    /// The entries of `build-data/` that hold `producer`'s target directories, under any key.
+    fn build_data_entries(&self, producer: &str) -> Result<Vec<PathBuf>> {
+        let dir = self.path.join(BUILD_DATA);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(producer))
+                .and_then(|rest| rest.strip_prefix('-'))
+            else {
+                continue;
+            };
+            if build_data_key(key) {
+                out.push(entry.path());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Move `producer`'s kept target directory for `key` to `into` (the run's `target/`,
+    /// which must not exist yet) and remove any kept under another key. True when one was
+    /// moved; otherwise the run starts cold. Only `keep_build_data` puts a directory back, so
+    /// a run that crashes or fails leaves none, and the next run is cold (#1414).
+    pub fn take_build_data(&self, producer: &str, key: &str, into: &Path) -> Result<bool> {
+        let slot = self.build_data_slot(producer, key)?;
+        check_private(&self.path)?;
+        let dir = self.path.join(BUILD_DATA);
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => check_private(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
+        }
+        let mut taken = false;
+        for entry in self.build_data_entries(producer)? {
+            if entry == slot && check_private(&entry).is_ok() {
+                fs::rename(&entry, into)
+                    .with_context(|| format!("rename {} to {}", entry.display(), into.display()))?;
+                // Durable before the producer writes into it, so a power loss cannot put a
+                // half-written directory back under its kept name.
+                for parent in [Some(dir.as_path()), into.parent()].into_iter().flatten() {
+                    fs::File::open(parent)
+                        .and_then(|parent| parent.sync_all())
+                        .with_context(|| format!("sync {}", parent.display()))?;
+                }
+                taken = true;
+            } else {
+                remove_tree(&entry)?;
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Keep the run's target directory `from` as `producer`'s for `key`, replacing any kept
+    /// before. The caller keeps only the directory of a producer that exited 0 with its group
+    /// proven empty; anything else is in doubt and is removed with the run's phase
+    /// directories. One larger than `max_bytes` is not kept either.
+    pub fn keep_build_data(
+        &self,
+        producer: &str,
+        key: &str,
+        from: &Path,
+        max_bytes: u64,
+    ) -> Result<BuildDataKept> {
+        let slot = self.build_data_slot(producer, key)?;
+        match fs::symlink_metadata(from) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(BuildDataKept::Absent),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BuildDataKept::Absent);
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", from.display())),
+        }
+        if !within_bytes(from, max_bytes)? {
+            return Ok(BuildDataKept::TooLarge);
+        }
+        check_private(&self.path)?;
+        let dir = self.path.join(BUILD_DATA);
+        ensure_private(&dir)?;
+        for entry in self.build_data_entries(producer)? {
+            remove_tree(&entry)?;
+        }
+        // The producer created it; as a level of producer state it is private.
+        fs::set_permissions(from, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", from.display()))?;
+        fs::rename(from, &slot)
+            .with_context(|| format!("rename {} to {}", from.display(), slot.display()))?;
+        fs::File::open(&dir)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("sync {}", dir.display()))?;
+        Ok(BuildDataKept::Kept)
+    }
+
     /// Replace the approval record atomically, creating `approvals/` at 0700.
     pub fn write_approval_bytes(&self, producer: &str, bytes: &[u8]) -> Result<()> {
         self.approval_path(producer)?;
@@ -692,6 +812,33 @@ impl StateDir {
         }
         Ok(report)
     }
+}
+
+/// A build-data key: 64 lowercase hex digits.
+fn build_data_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the regular files under `dir` total at most `max_bytes`. Symbolic links are not
+/// followed; the walk stops as soon as the total exceeds the bound.
+fn within_bytes(dir: &Path, max_bytes: u64) -> Result<bool> {
+    let mut total = 0_u64;
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("list {}", dir.display()))? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > max_bytes {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `dir`, spelled as given or canonicalized, is in `keep`.

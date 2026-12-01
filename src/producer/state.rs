@@ -1,6 +1,7 @@
 //! Private producer state moved to storage (S8, #1071): `crate::store::producer_state`. Its
 //! names are re-exported here at their old paths.
 pub use crate::store::producer_state::{
-    DaemonIdentity, LastImported, MAX_APPROVAL_BYTES, PickupConfig, PickupEntry, RETAINED_RUNS,
-    RunOrigin, RunRecord, RunState, StateDir, SweepReport, now_millis,
+    BUILD_DATA_MAX_BYTES, BuildDataKept, DaemonIdentity, LastImported, MAX_APPROVAL_BYTES,
+    PickupConfig, PickupEntry, RETAINED_RUNS, RunOrigin, RunRecord, RunState, StateDir,
+    SweepReport, now_millis,
 };

@@ -11,7 +11,8 @@ use super::import::{self, ImportOutcome, ImportScheduler};
 use super::plan::{self, PlanRequest, Prepared};
 use super::profiles::{self, Stub};
 use super::state::{
-    DaemonIdentity, RunOrigin, RunRecord, RunState, StateDir, SweepReport, now_millis,
+    BUILD_DATA_MAX_BYTES, DaemonIdentity, RunOrigin, RunRecord, RunState, StateDir, SweepReport,
+    now_millis,
 };
 use super::worktree;
 use super::{
@@ -621,6 +622,18 @@ impl Run<'_> {
         if !command.bin_links.is_empty() {
             worktree::write_bin_links(&self.dir, &command.bin_links)?;
         }
+        // The build data an earlier run kept, as this run's `target/` (#1414). Any fault
+        // leaves the run cold.
+        let build_data = plan::build_data_key(prepared);
+        if let Some(key) = &build_data
+            && let Err(error) = self.recorder.state.take_build_data(
+                row.target.name(),
+                key,
+                &self.dir.join("target"),
+            )
+        {
+            let _ = writeln_stderr(&format!("producer build data not reused: {error:#}"));
+        }
 
         if !self.transition(RunState::Running)? {
             return Ok(self.cancel_finish(None));
@@ -674,6 +687,22 @@ impl Run<'_> {
         let _ = self
             .recorder
             .update(|record| record.group_status = Some(group_status));
+        // Build data is kept for the next run only when nothing puts it in doubt: the producer
+        // exited 0 and no process of its group is left to write to it (#1414).
+        if let Some(key) = &build_data
+            && matches!(outcome.ending, Ending::Exited)
+            && diagnostics.exit.code == Some(0)
+            && group_status == GroupStatus::Empty
+            && !self.cancelled()
+            && let Err(error) = self.recorder.state.keep_build_data(
+                row.target.name(),
+                key,
+                &self.dir.join("target"),
+                BUILD_DATA_MAX_BYTES,
+            )
+        {
+            let _ = writeln_stderr(&format!("producer build data not kept: {error:#}"));
+        }
         // The producer phase is over, so what only it needed goes now. The log tails are in
         // the diagnostics.
         let _ = self.recorder.state.end_producer_phase(&run_id);

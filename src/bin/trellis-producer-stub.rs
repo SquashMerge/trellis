@@ -13,6 +13,8 @@
 //! - `grow`: bytes to write to the `--output` file;
 //! - `emit`: SCIP file to copy to the `--output` file;
 //! - `tree`: pidfile; spawn two sleeping descendants and record every pid;
+//! - `buildData`: file that receives the number of runs, this one included, recorded in
+//!   `$CARGO_TARGET_DIR/stub-runs`, to which this run appends a line (#1414);
 //! - then one of `sleep` (forever), `abort`, or `exit` (code, default 0).
 //!
 //! `--sleep-forever` is the descendant mode used by `tree`.
@@ -125,6 +127,22 @@ fn main() {
         .expect("identity file");
         let text: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
         fs::write(pidfile, text).expect("pidfile");
+    }
+    if let Some(report) = mode["buildData"].as_str() {
+        let target = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR"));
+        fs::create_dir_all(&target).expect("target directory");
+        let runs = target.join("stub-runs");
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&runs)
+            .expect("stub-runs");
+        writeln!(file, "run").expect("stub-runs");
+        let count = fs::read_to_string(&runs)
+            .expect("stub-runs")
+            .lines()
+            .count();
+        fs::write(report, count.to_string()).expect("build data report");
     }
     if mode["sleep"].as_bool() == Some(true) {
         sleep_forever();
