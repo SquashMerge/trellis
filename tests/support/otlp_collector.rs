@@ -10,9 +10,13 @@ use prost::Message;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
-    thread,
+    net::{Shutdown, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 /// One received export.
@@ -68,11 +72,16 @@ impl SpanRecord {
     }
 }
 
+/// The collector owns its accept thread and every connection it accepted: [`Collector::shutdown`]
+/// (or drop) stops accepting, closes the connections and joins every thread.
 pub struct Collector {
     /// The base URL, for `OTEL_EXPORTER_OTLP_ENDPOINT`.
     pub endpoint: String,
     exports: Arc<Mutex<Vec<Export>>>,
+    /// Every accepted connection; a black hole only holds them.
     connections: Arc<Mutex<Vec<TcpStream>>>,
+    stop: Arc<AtomicBool>,
+    acceptor: Option<JoinHandle<Vec<JoinHandle<()>>>>,
 }
 
 impl Collector {
@@ -89,25 +98,54 @@ impl Collector {
 
     fn listen(silent: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Polled, never a blocking accept: the stop flag ends the thread (#742).
+        listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let exports = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(Mutex::new(Vec::new()));
-        let (recorded, held) = (exports.clone(), connections.clone());
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                if silent {
-                    held.lock().unwrap().push(stream);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (recorded, held, stopping) = (exports.clone(), connections.clone(), stop.clone());
+        let acceptor = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stopping.load(Ordering::Acquire) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
                     continue;
+                };
+                // An accepted socket may inherit the listener's non-blocking mode.
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+                    .unwrap();
+                held.lock().unwrap().push(stream.try_clone().unwrap());
+                if !silent {
+                    let recorded = recorded.clone();
+                    handlers.push(thread::spawn(move || serve(stream, &recorded)));
                 }
-                let recorded = recorded.clone();
-                thread::spawn(move || serve(stream, &recorded));
             }
+            handlers
         });
         Self {
             endpoint,
             exports,
             connections,
+            stop,
+            acceptor: Some(acceptor),
+        }
+    }
+
+    /// Stop accepting, close every accepted connection and join every thread.
+    pub fn shutdown(&mut self) {
+        let Some(acceptor) = self.acceptor.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::Release);
+        let handlers = acceptor.join().expect("the collector's accept thread");
+        for stream in self.connections.lock().unwrap().iter() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        for handler in handlers {
+            handler.join().expect("a collector connection thread");
         }
     }
 
@@ -115,7 +153,7 @@ impl Collector {
         self.exports.lock().unwrap().clone()
     }
 
-    /// How many connections a black hole has accepted.
+    /// How many connections the collector has accepted.
     pub fn connections(&self) -> usize {
         self.connections.lock().unwrap().len()
     }
@@ -147,7 +185,13 @@ impl Collector {
     }
 }
 
-/// Answer HTTP/1.1 exports on one connection until the client closes it.
+impl Drop for Collector {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Answer HTTP/1.1 exports on one connection until the client or shutdown closes it.
 fn serve(stream: TcpStream, exports: &Mutex<Vec<Export>>) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);

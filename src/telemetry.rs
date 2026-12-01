@@ -784,8 +784,18 @@ mod tests {
         let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let first_url = format!("http://{}/v1/traces", first.local_addr().unwrap());
         let location = format!("http://{}/v1/traces", second.local_addr().unwrap());
+        first.set_nonblocking(true).unwrap();
         let collector = std::thread::spawn(move || {
-            let (stream, _) = first.accept().unwrap();
+            let mut accepted = None;
+            crate::testing::wait_until("the client connected", || {
+                accepted = first.accept().ok().map(|(stream, _)| stream);
+                accepted.is_some()
+            });
+            let stream = accepted.unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(crate::testing::HANG_BACKSTOP))
+                .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
             loop {
