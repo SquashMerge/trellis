@@ -1,7 +1,7 @@
 # Amendment (#1414): rust-analyzer keeps its build data between runs
 
-- **Issue:** [#1414](https://github.com/SquashMerge/trellis/issues/1414), from the [#1403](https://github.com/SquashMerge/trellis/issues/1403) investigation
-- **Owner ruling:** keep one rust-analyzer build-data target directory per checkout and producer, keyed by everything that changes its build outputs, discarded for a cold one when its integrity is in doubt, bounded in size and collected by GC ([#1414](https://github.com/SquashMerge/trellis/issues/1414), milestone 0.3)
+- **Issue:** [#1414](https://github.com/SquashMerge/trellis/issues/1414), from the [#1403](https://github.com/SquashMerge/trellis/issues/1403) investigation; [#1445](https://github.com/SquashMerge/trellis/issues/1445) keeps it after a cancel
+- **Owner ruling:** keep one rust-analyzer build-data target directory per checkout and producer, keyed by everything that changes its build outputs, discarded for a cold one when its integrity is in doubt, bounded in size and collected by GC ([#1414](https://github.com/SquashMerge/trellis/issues/1414), milestone 0.3); keep it also after a cancelled run whose group is proven `empty` ([#1445](https://github.com/SquashMerge/trellis/issues/1445), owner, 2026-11-30)
 - **Date:** 2026-11-30
 - **Ratification:** Ratified by the supervisor on 2026-11-30 under the owner's amendment-ratification delegation (2026-11-08); it implements #1414's acceptance as filed with owner approval (2026-11-29).
 - **Amends:** [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities), [T06 — Rebuild and cleanup](../../local-topology.md#t06--rebuild-and-cleanup)
@@ -48,9 +48,14 @@ slot (T09) is the only concurrency rule; nothing new.
 **Keeping it.** When the producer phase ends, before phase cleanup, the owner keeps
 `<run>/target` only when all of these hold:
 
-- the producer exited with code 0, and the run was not cancelled;
+- the producer exited with code 0, or the run was cancelled, for any reason, while the producer
+  ran (#1445): Cargo rebuilds what an interrupted build left unfinished, and never uses it as
+  finished output;
 - its group was proven `empty`, so no process is left to write to it;
 - the regular files in it total at most 4 GiB, counted by a walk that follows no symbolic link.
+
+A producer that exited nonzero, timed out or exceeded a limit, or whose group is not proven
+`empty`, leaves its directory in doubt, and it is discarded.
 
 Before anything else, the keep removes any marker the producer wrote into its own target and
 syncs that removal. If that sync fails, nothing is staged and phase cleanup removes the
@@ -59,25 +64,23 @@ stable storage (`fsync`), followed by one full flush (`sync_all`, which on macOS
 drive's cache). So the contents are durable before the marker exists. A power loss can never
 leave torn build data, or a marker the producer wrote, under a kept name. The keep discards the
 directories that producer kept before. It renames `<run>/target` (made 0700) to
-`build-data/<producer>-<key>`, unmarked. Then
-it commits under the run's control lock, the lock a cancel takes, as the import's enqueue does.
-If the run was cancelled by then, the directory is discarded. Otherwise the owner writes the
-marker and syncs it. If the marker cannot be written or synced, the marker is removed and the
-directory discarded. So a cancel either lands before the commit and nothing is kept, or after
-it, when the producer's build data is already complete: the run still ends `cancelled`, and
-the kept directory stays reusable. A fault at any point before the commit, or a cancel before
-it, leaves nothing reusable, and the next run is cold.
+`build-data/<producer>-<key>`, unmarked. Then the owner writes the marker and syncs it. If the
+marker cannot be written or synced, the marker is removed and the directory discarded. A cancel
+does not change this: one that lands while the keep runs, or after it, ends the run
+`cancelled` and leaves the keep to finish. Only a successful commit makes the directory
+reusable; a fault at any point before it leaves nothing reusable, and the next run is cold.
 
 Where a run's target directory ends up depends on when the run stops:
 
-1. **Before the stage rename.** The directory is still the run's `target/`. That covers a
-   producer that fails or times out, a cancel before the stage, a directory in doubt or too
-   large, a failed stage sync and a crash. Phase cleanup or the crash sweep removes it with the
-   other phase directories, as before.
+1. **Before the stage rename.** The directory is still the run's `target/`. A directory that is
+   not kept stays there: a producer that failed, timed out or exceeded a limit, a group not
+   proven `empty`, a directory too large, a failed stage sync, and a crash. Phase cleanup or the
+   crash sweep removes it with the other phase directories, as before. A cancelled run whose
+   group is proven `empty` goes on to the stage.
 2. **Between the stage rename and the owner's commit.** The directory is under its kept name,
-   unmarked. A cancel or a failed commit makes the keep discard it there. A crash leaves it
-   unmarked under the kept name, and the next take discards it.
-3. **After the commit.** The data is complete and reusable, whatever then happens to the run.
+   unmarked. A failed commit makes the keep discard it there; a cancel does not stop the
+   commit. A crash leaves it unmarked under the kept name, and the next take discards it.
+3. **After the commit.** The build data is reusable, whatever then happens to the run.
 
 In the first two windows the next run is cold. A fault while taking
 or keeping is written to the daemon's stderr; it never changes the run's outcome, except a

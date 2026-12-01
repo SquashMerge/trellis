@@ -714,15 +714,19 @@ impl Run<'_> {
         let _ = self
             .recorder
             .update(|record| record.group_status = Some(group_status));
-        // Build data is kept for the next run only when nothing puts it in doubt: the producer
-        // exited 0 and no process of its group is left to write to it (#1414). The keep
-        // commits under the control lock, as the enqueue does, so a cancel either lands before
-        // it and discards the directory, or after it, once the build data is complete.
+        // Build data is kept for the next run when no process of the producer's group is left
+        // to write to it, and the producer either exited 0 or was cancelled (#1414, #1445):
+        // Cargo rebuilds what an interrupted build left unfinished. A failure, a timeout or a
+        // limit discards it. Whatever happens to the run afterwards, only the stage, its syncs
+        // and the commit make it reusable.
+        let ended_cleanly = match outcome.ending {
+            Ending::Cancelled => true,
+            Ending::Exited => diagnostics.exit.code == Some(0),
+            Ending::TimedOut | Ending::LimitExceeded(_) => false,
+        };
         if let Some(key) = &build_data
-            && matches!(outcome.ending, Ending::Exited)
-            && diagnostics.exit.code == Some(0)
+            && ended_cleanly
             && group_status == GroupStatus::Empty
-            && !self.cancelled()
         {
             match self.recorder.state.stage_build_data(
                 row.target.name(),
@@ -733,19 +737,11 @@ impl Run<'_> {
             ) {
                 Ok(BuildDataStage::Staged(mut staged)) => {
                     test_hook("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET");
-                    let committed = {
-                        let _control = self.active.control();
-                        if self.cancelled() {
-                            Ok(false)
-                        } else {
-                            staged.commit(&build_data_fault).map(|()| true)
-                        }
-                    };
-                    // An uncommitted stage is discarded here, outside the lock.
-                    drop(staged);
-                    if let Err(error) = committed {
+                    if let Err(error) = staged.commit(&build_data_fault) {
                         let _ = writeln_stderr(&format!("producer build data not kept: {error:#}"));
                     }
+                    // A stage that did not commit is discarded here.
+                    drop(staged);
                 }
                 Ok(BuildDataStage::Absent | BuildDataStage::TooLarge) => {}
                 Err(error) => {
