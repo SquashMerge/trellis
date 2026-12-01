@@ -44,6 +44,79 @@ const BUILD_DATA: &str = "build-data";
 pub const BUILD_DATA_MAX_BYTES: u64 = 4 << 30;
 
 /// Whether a run's build-data target directory was kept for the next run, and if not, why.
+/// The file whose presence makes a kept build-data directory reusable (#1414).
+const KEPT_MARKER: &str = ".trellis-kept";
+
+/// A sync of the build-data protocol, where a test can inject a fault.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildDataStep {
+    /// The take's sync of the kept marker's removal, before the move.
+    TakeSync,
+    /// The commit's sync of the kept marker.
+    KeepSync,
+}
+
+/// Called before each build-data sync; an error fails that sync.
+pub type BuildDataFault<'a> = &'a dyn Fn(BuildDataStep) -> std::io::Result<()>;
+
+/// No injected faults.
+pub fn no_build_data_fault(_: BuildDataStep) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// What `stage_build_data` did with a run's target directory.
+pub enum BuildDataStage {
+    Staged(StagedBuildData),
+    /// The run left no target directory, or one that is not a plain directory.
+    Absent,
+    TooLarge,
+}
+
+/// A run's target directory under its kept name, not yet marked reusable. `commit` marks it;
+/// dropped uncommitted, or after a failed commit, it is discarded, so no exit leaves a
+/// reusable directory the run did not commit (#1414).
+#[must_use]
+pub struct StagedBuildData {
+    slot: Option<PathBuf>,
+}
+
+impl StagedBuildData {
+    /// Write the kept marker and sync it. On an error the marker is removed again and the
+    /// directory is discarded when this is dropped.
+    pub fn commit(&mut self, fault: BuildDataFault<'_>) -> Result<()> {
+        let Some(slot) = &self.slot else {
+            return Ok(());
+        };
+        let marker = slot.join(KEPT_MARKER);
+        let result = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&marker)
+            .with_context(|| format!("create {}", marker.display()))
+            .and_then(|_| sync_dir(slot, BuildDataStep::KeepSync, fault));
+        match result {
+            Ok(()) => {
+                self.slot = None;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&marker);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for StagedBuildData {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let _ = discard_slot(&slot);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildDataKept {
     Kept,
@@ -473,77 +546,124 @@ impl StateDir {
         Ok(out)
     }
 
-    /// Move `producer`'s kept target directory for `key` to `into` (the run's `target/`,
-    /// which must not exist yet) and remove any kept under another key. True when one was
-    /// moved; otherwise the run starts cold. Only `keep_build_data` puts a directory back, so
-    /// a run that crashes or fails leaves none, and the next run is cold (#1414).
-    pub fn take_build_data(&self, producer: &str, key: &str, into: &Path) -> Result<bool> {
-        let slot = self.build_data_slot(producer, key)?;
+    /// The safe entries of `producer` in `build-data/`, or `None` when there is no
+    /// `build-data/`. Every entry is checked before anything is changed: an unsafe one is
+    /// refused, never repaired or removed.
+    fn safe_build_data_entries(
+        &self,
+        producer: &str,
+        create: bool,
+    ) -> Result<Option<Vec<PathBuf>>> {
         check_private(&self.path)?;
         let dir = self.path.join(BUILD_DATA);
-        match fs::symlink_metadata(&dir) {
-            Ok(_) => check_private(&dir)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
-        }
-        let mut taken = false;
-        for entry in self.build_data_entries(producer)? {
-            if entry == slot && check_private(&entry).is_ok() {
-                fs::rename(&entry, into)
-                    .with_context(|| format!("rename {} to {}", entry.display(), into.display()))?;
-                // Durable before the producer writes into it, so a power loss cannot put a
-                // half-written directory back under its kept name.
-                for parent in [Some(dir.as_path()), into.parent()].into_iter().flatten() {
-                    fs::File::open(parent)
-                        .and_then(|parent| parent.sync_all())
-                        .with_context(|| format!("sync {}", parent.display()))?;
-                }
-                taken = true;
-            } else {
-                remove_tree(&entry)?;
+        if create {
+            ensure_private(&dir)?;
+        } else {
+            match fs::symlink_metadata(&dir) {
+                Ok(_) => check_private(&dir)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
             }
         }
-        Ok(taken)
+        let entries = self.build_data_entries(producer)?;
+        entries.iter().try_for_each(|entry| check_private(entry))?;
+        Ok(Some(entries))
     }
 
-    /// Keep the run's target directory `from` as `producer`'s for `key`, replacing any kept
-    /// before. The caller keeps only the directory of a producer that exited 0 with its group
-    /// proven empty; anything else is in doubt and is removed with the run's phase
-    /// directories. One larger than `max_bytes` is not kept either.
+    /// Move `producer`'s kept target directory for `key` to `into` (the run's `target/`,
+    /// which must not exist yet) and discard any kept under another key. True when one was
+    /// moved; otherwise, and on any error, `into` was not created and the run starts cold.
+    ///
+    /// A directory is reusable only while it holds its kept marker. The marker's removal is
+    /// made durable before the move, so whatever the move leaves behind after a crash or a
+    /// power loss is never reusable: the producer never writes into a directory that could
+    /// reappear under its kept name with the marker (#1414).
+    pub fn take_build_data(
+        &self,
+        producer: &str,
+        key: &str,
+        into: &Path,
+        fault: BuildDataFault<'_>,
+    ) -> Result<bool> {
+        let slot = self.build_data_slot(producer, key)?;
+        let Some(entries) = self.safe_build_data_entries(producer, false)? else {
+            return Ok(false);
+        };
+        for entry in entries.iter().filter(|entry| **entry != slot) {
+            discard_slot(entry)?;
+        }
+        if !entries.contains(&slot) {
+            return Ok(false);
+        }
+        let marker = slot.join(KEPT_MARKER);
+        if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+            discard_slot(&slot)?;
+            return Ok(false);
+        }
+        fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+        // An unsynced removal could be undone by a power loss: then the directory stays where
+        // it is, unmarked for this daemon, and the next take discards it.
+        sync_dir(&slot, BuildDataStep::TakeSync, fault)?;
+        fs::rename(&slot, into)
+            .with_context(|| format!("rename {} to {}", slot.display(), into.display()))?;
+        Ok(true)
+    }
+
+    /// Move the run's target directory `from` to `producer`'s kept name for `key`, replacing
+    /// any kept before, without its marker: it is not reusable until the returned stage
+    /// commits. The caller stages only the directory of a producer that exited 0 with its
+    /// group proven empty; anything else is in doubt and is removed with the run's phase
+    /// directories. One larger than `max_bytes` is not staged either.
+    pub fn stage_build_data(
+        &self,
+        producer: &str,
+        key: &str,
+        from: &Path,
+        max_bytes: u64,
+    ) -> Result<BuildDataStage> {
+        let slot = self.build_data_slot(producer, key)?;
+        match fs::symlink_metadata(from) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(BuildDataStage::Absent),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BuildDataStage::Absent);
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", from.display())),
+        }
+        if !within_bytes(from, max_bytes)? {
+            return Ok(BuildDataStage::TooLarge);
+        }
+        let entries = self
+            .safe_build_data_entries(producer, true)?
+            .unwrap_or_default();
+        entries.iter().try_for_each(|entry| discard_slot(entry))?;
+        // The producer created it; as a level of producer state it is private.
+        fs::set_permissions(from, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", from.display()))?;
+        // A marker the producer wrote itself must not make the directory reusable.
+        remove_tree(&from.join(KEPT_MARKER))?;
+        fs::rename(from, &slot)
+            .with_context(|| format!("rename {} to {}", from.display(), slot.display()))?;
+        Ok(BuildDataStage::Staged(StagedBuildData { slot: Some(slot) }))
+    }
+
+    /// `stage_build_data`, then commit at once.
     pub fn keep_build_data(
         &self,
         producer: &str,
         key: &str,
         from: &Path,
         max_bytes: u64,
+        fault: BuildDataFault<'_>,
     ) -> Result<BuildDataKept> {
-        let slot = self.build_data_slot(producer, key)?;
-        match fs::symlink_metadata(from) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(BuildDataKept::Absent),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BuildDataKept::Absent);
+        match self.stage_build_data(producer, key, from, max_bytes)? {
+            BuildDataStage::Staged(mut staged) => {
+                staged.commit(fault)?;
+                Ok(BuildDataKept::Kept)
             }
-            Err(e) => return Err(e).with_context(|| format!("inspect {}", from.display())),
+            BuildDataStage::Absent => Ok(BuildDataKept::Absent),
+            BuildDataStage::TooLarge => Ok(BuildDataKept::TooLarge),
         }
-        if !within_bytes(from, max_bytes)? {
-            return Ok(BuildDataKept::TooLarge);
-        }
-        check_private(&self.path)?;
-        let dir = self.path.join(BUILD_DATA);
-        ensure_private(&dir)?;
-        for entry in self.build_data_entries(producer)? {
-            remove_tree(&entry)?;
-        }
-        // The producer created it; as a level of producer state it is private.
-        fs::set_permissions(from, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod {}", from.display()))?;
-        fs::rename(from, &slot)
-            .with_context(|| format!("rename {} to {}", from.display(), slot.display()))?;
-        fs::File::open(&dir)
-            .and_then(|dir| dir.sync_all())
-            .with_context(|| format!("sync {}", dir.display()))?;
-        Ok(BuildDataKept::Kept)
     }
 
     /// Replace the approval record atomically, creating `approvals/` at 0700.
@@ -812,6 +932,28 @@ impl StateDir {
         }
         Ok(report)
     }
+}
+
+/// Sync directory `dir`, after giving `fault` the chance to fail `step`.
+fn sync_dir(dir: &Path, step: BuildDataStep, fault: BuildDataFault<'_>) -> Result<()> {
+    fault(step)
+        .and_then(|()| fs::File::open(dir)?.sync_all())
+        .with_context(|| format!("sync {}", dir.display()))
+}
+
+/// Discard a kept build-data directory: remove its marker, make that durable, and only then
+/// remove the rest, so a power loss can never bring the marker back over partial contents.
+/// When the removal cannot be made durable the directory is left, unmarked, for a later take.
+fn discard_slot(slot: &Path) -> Result<()> {
+    match fs::remove_file(slot.join(KEPT_MARKER)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", slot.display())),
+    }
+    fs::File::open(slot)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("sync {}", slot.display()))?;
+    remove_tree(slot)
 }
 
 /// A build-data key: 64 lowercase hex digits.

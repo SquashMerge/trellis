@@ -28,27 +28,45 @@ The revision, the workspace, the run directory and the limits are not in the key
 fingerprints still decide what in the directory is rebuilt. Like the rest of the folder, the
 directory is disposable derived state.
 
-**Taking it.** After the controlled worktree is written and before the producer starts, the
-run owner renames `build-data/<producer>-<key>` to `<run>/target` and syncs both directories,
-so a power loss cannot leave a directory the producer then writes to under its kept name. It
-removes that producer's directories under any other key. With none to take the run is cold,
-as before. The run owns the directory until its producer phase ends. The one-run-per-checkout
-producer slot (T09) is the only concurrency rule; nothing new.
+**Reusable only when marked.** A kept directory is reusable only while it holds its marker,
+the empty file `.trellis-kept`, which only the owner writes. A directory under a kept name
+without it is a leftover: the next take discards it. A discard first removes the marker and
+syncs the directory, and only then removes the rest, so a power loss can never bring a marker
+back over partial contents. An unsafe kept directory, of this key or another, is refused like
+any other unsafe producer state: it is neither used nor removed, and the run is cold.
 
-**Keeping it.** When the producer phase ends, before phase cleanup, the owner renames
-`<run>/target` back to `build-data/<producer>-<key>` (0700, directory synced), replacing any
-directory that producer kept before, only when all of these hold:
+**Taking it.** After the controlled worktree is written and before the producer starts, the
+run owner takes the directory for the key: it removes the marker, syncs that removal, and only
+then renames the directory to `<run>/target`. Whatever a crash or a power loss leaves under the
+kept name afterwards is therefore unmarked. If the removal cannot be synced, or anything else
+in the take fails, the take creates no `<run>/target` and the run is cold. The producer never
+starts on a target a failed take may have left; if one exists and cannot be removed, the run
+fails before the producer starts. The take also discards that producer's directories under any
+other key. With none to take the run is cold, as before. The one-run-per-checkout producer
+slot (T09) is the only concurrency rule; nothing new.
+
+**Keeping it.** When the producer phase ends, before phase cleanup, the owner keeps
+`<run>/target` only when all of these hold:
 
 - the producer exited with code 0, and the run was not cancelled;
 - its group was proven `empty`, so no process is left to write to it;
 - the regular files in it total at most 4 GiB, counted by a walk that follows no symbolic link.
 
+The keep discards the directories that producer kept before. It renames `<run>/target` (made
+0700, any marker the producer wrote removed) to `build-data/<producer>-<key>`, unmarked. Then
+it commits under the run's control lock, the lock a cancel takes, as the import's enqueue does.
+If the run was cancelled by then, the directory is discarded. Otherwise the owner writes the
+marker and syncs it. If the marker cannot be written or synced, the marker is removed and the
+directory discarded. So a cancel either lands before the commit and nothing is kept, or after
+it, when the producer's build data is already complete. A fault or a cancel at any point leaves
+nothing reusable, and the next run is cold.
+
 Otherwise the directory is in doubt, or too large, and phase cleanup removes it with the
-other phase directories, as before; the next run is cold. A directory therefore sits under its
-kept name only when the last producer that wrote it exited cleanly. A run that fails, times
-out, is cancelled or crashes holds it in its own run directory, where phase cleanup or the
-crash sweep removes it. A fault while taking or keeping is written to the daemon's stderr and
-leaves the next run cold; it never changes the run's outcome.
+other phase directories, as before; the next run is cold. A run that fails, times out, is
+cancelled or crashes holds it in its own run directory, where phase cleanup or the crash sweep
+removes it. A crash between the rename and the commit leaves it unmarked. A fault while taking
+or keeping is written to the daemon's stderr; it never changes the run's outcome, except a
+target that a failed take left and that cannot be removed, above.
 
 **Cleanup (T06).** Phase cleanup, count retention and the crash sweep scan only `runs/` and
 `pickups/`, so they never touch `build-data/`, as for `approvals/`. GC removes it with the

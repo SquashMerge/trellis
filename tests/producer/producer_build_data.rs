@@ -3,13 +3,20 @@
 //! rust-analyzer: with `TRELLIS_TEST_PRODUCER_BUILD_DATA=1` it gets `CARGO_TARGET_DIR` and
 //! reports how many runs its `target/` has seen.
 #![cfg(feature = "test-support")]
-use crate::producer_run::{World, entries, reply};
+use crate::producer_run::{World, entries, reply, stderr};
 use crate::support::state_dir;
 use serde_json::{Value, json};
 use std::fs;
 
 fn world() -> World {
-    World::with_env(&[], &[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")])
+    world_with(&[], &[])
+}
+
+/// A world whose daemon also has `hooks` (socket file names) and `extra` in its environment.
+fn world_with(hooks: &[(&str, &str)], extra: &[(&str, &str)]) -> World {
+    let mut env = vec![("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")];
+    env.extend_from_slice(extra);
+    World::with_env(hooks, &env)
 }
 
 /// Set the stub to emit a valid artifact (its bytes differ per `variant`) and report the runs
@@ -119,4 +126,64 @@ fn a_changed_key_starts_cold() {
 
     stub(&world, 2, json!({}));
     assert_eq!(run(&world, &["--trust", "trusted"]).1, 2);
+}
+
+/// A take whose marker removal cannot be synced hands the run no directory: every run is cold,
+/// none uses the uncertain move, and each still imports.
+#[test]
+fn a_failed_take_sync_never_runs_on_the_moved_directory() {
+    let world = world_with(
+        &[],
+        &[("TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_TAKE_SYNC", "1")],
+    );
+    for variant in 0..3 {
+        stub(&world, variant, json!({}));
+        let (reply, seen) = run(&world, &[]);
+        assert_eq!(reply["outcome"], "imported", "{reply}");
+        assert_eq!(seen, 1, "run {variant} is cold");
+    }
+}
+
+/// A keep whose marker cannot be synced leaves nothing reusable: the next run is cold.
+#[test]
+fn a_failed_keep_sync_leaves_no_kept_directory() {
+    let world = world_with(
+        &[],
+        &[("TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_KEEP_SYNC", "1")],
+    );
+    for variant in 0..2 {
+        stub(&world, variant, json!({}));
+        let (reply, seen) = run(&world, &[]);
+        assert_eq!(reply["outcome"], "imported", "{reply}");
+        assert_eq!(seen, 1, "run {variant} is cold");
+        assert!(kept(&world).is_empty(), "{:?}", kept(&world));
+    }
+}
+
+/// A cancel that lands while the keep is pending discards the directory: the run ends
+/// cancelled with nothing kept, and the next run is cold.
+#[test]
+fn a_cancel_during_the_keep_leaves_no_kept_directory() {
+    let world = world_with(
+        &[("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET", "keep.sock")],
+        &[],
+    );
+    stub(&world, 0, json!({}));
+    let _ = fs::remove_file(report_path(&world));
+    let child = world.spawn_run(&[]);
+    world.wait_hook("keep.sock");
+    let run_id = world.active_run()["runId"].as_str().unwrap().to_owned();
+    let output = world.producer("cancel", &["--run", &run_id]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    world.release_hook("keep.sock");
+    let reply = reply(&child.wait_with_output().unwrap());
+    assert_eq!(reply["outcome"], "cancelled", "{reply}");
+    assert!(kept(&world).is_empty(), "{:?}", kept(&world));
+
+    // The hook holds once; the next run is cold and keeps.
+    stub(&world, 1, json!({}));
+    let (next, seen) = run(&world, &[]);
+    assert_eq!(next["outcome"], "imported", "{next}");
+    assert_eq!(seen, 1);
+    assert_eq!(kept(&world).len(), 1);
 }

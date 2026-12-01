@@ -126,7 +126,13 @@ fn gc_removes_kept_build_data_with_its_index() {
         fs::create_dir_all(target.join("debug/build")).unwrap();
         fs::write(target.join("debug/build/output"), b"build data").unwrap();
         state
-            .keep_build_data("rust-analyzer", &key, &target, 1 << 20)
+            .keep_build_data(
+                "rust-analyzer",
+                &key,
+                &target,
+                1 << 20,
+                &trellis::producer::state::no_build_data_fault,
+            )
             .unwrap();
         state
             .path()
