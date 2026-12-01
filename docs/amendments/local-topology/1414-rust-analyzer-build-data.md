@@ -68,11 +68,18 @@ it, when the producer's build data is already complete: the run still ends `canc
 the kept directory stays reusable. A fault at any point before the commit, or a cancel before
 it, leaves nothing reusable, and the next run is cold.
 
-A directory that is not staged is in doubt, or too large, and phase cleanup removes it with
-the other phase directories, as before; the next run is cold. A run whose producer fails, times
-out or is cancelled before the commit, or that crashes, holds it in its own run directory,
-where phase cleanup or the crash sweep removes it. A crash between the rename and the commit
-leaves it unmarked. A fault while taking
+Where a run's target directory ends up depends on when the run stops:
+
+1. **Before the stage rename.** The directory is still the run's `target/`. That covers a
+   producer that fails or times out, a cancel before the stage, a directory in doubt or too
+   large, a failed stage sync and a crash. Phase cleanup or the crash sweep removes it with the
+   other phase directories, as before.
+2. **Between the stage rename and the owner's commit.** The directory is under its kept name,
+   unmarked. A cancel or a failed commit makes the keep discard it there. A crash leaves it
+   unmarked under the kept name, and the next take discards it.
+3. **After the commit.** The data is complete and reusable, whatever then happens to the run.
+
+In the first two windows the next run is cold. A fault while taking
 or keeping is written to the daemon's stderr; it never changes the run's outcome, except a
 target that a failed take left and that cannot be removed, above.
 
