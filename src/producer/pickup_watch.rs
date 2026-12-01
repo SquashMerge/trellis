@@ -288,17 +288,25 @@ impl Default for PickupWatch {
     }
 }
 
-/// Whether a watch event on the artifact's parent is a hint to look at the
+/// Whether a watch event on the artifact's `parent` is a hint to look at the
 /// artifact named `name`. A failed watch is a hint too, and so is a rescan or
-/// a change to the parent itself, which notify 9 can report with no path or
-/// with the parent's path: neither may be dropped by the name filter (#1387).
-fn pickup_relevant(event: &notify::Result<Event>, name: &std::ffi::OsStr) -> bool {
+/// a removal or rename of the parent or an ancestor, which notify 9 can report
+/// with no path (a rescan), with FSEvents' `root changed`, or (inotify) at
+/// the parent's own path: none may be dropped by the name filter (#1387).
+fn pickup_relevant(event: &notify::Result<Event>, parent: &Path, name: &std::ffi::OsStr) -> bool {
     match event {
         Err(_) => true,
         Ok(event) => {
             event.need_rescan()
                 || event.paths.is_empty()
                 || event.info() == Some("root changed")
+                || (matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                ) && event
+                    .paths
+                    .iter()
+                    .any(|path| path.is_absolute() && parent.starts_with(path)))
                 || (!matches!(event.kind, EventKind::Access(_))
                     && event
                         .paths
@@ -313,8 +321,9 @@ fn arm(shared: &Shared, producer: &str, artifact: &Path) -> Option<RecommendedWa
     let name: OsString = artifact.file_name()?.to_owned();
     let tx = shared.tx.clone();
     let producer = producer.to_owned();
+    let watched = parent.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if pickup_relevant(&event, &name) {
+        if pickup_relevant(&event, &watched, &name) {
             let _ = tx.send(Msg::Event(producer.clone()));
         }
     })
@@ -485,7 +494,8 @@ mod relevance_tests {
     #[test]
     fn rescans_and_parent_changes_are_hints_and_other_names_are_not() {
         let name = std::ffi::OsStr::new("index.scip");
-        let hint = |event: Event| pickup_relevant(&Ok(event), name);
+        let parent = Path::new("/w/out");
+        let hint = |event: Event| pickup_relevant(&Ok(event), parent, name);
         assert!(hint(
             Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
         ));
@@ -508,7 +518,19 @@ mod relevance_tests {
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
                 .add_path(PathBuf::from("/w/out/index.scip"))
         ));
-        assert!(pickup_relevant(&Err(notify::Error::generic("lost")), name));
+        // inotify's own-parent events carry no info.
+        assert!(hint(
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(PathBuf::from("/w/out"))
+        ));
+        assert!(hint(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(PathBuf::from("/w"))
+        ));
+        assert!(pickup_relevant(
+            &Err(notify::Error::generic("lost")),
+            parent,
+            name
+        ));
         assert!(!hint(
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
                 .add_path(PathBuf::from("/w/out/other.scip"))

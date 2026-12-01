@@ -58,6 +58,18 @@ impl WatcherHealth {
         self.state.load(Ordering::Acquire) & 1 == 1
     }
 
+    /// The reason `epoch`'s watcher was reported degraded, if it was and no
+    /// later epoch has begun. A report is published before its error frame
+    /// enters bounded ingress, so the owner reads its decision here even
+    /// when that frame overflowed.
+    fn degraded_in(&self, epoch: u64) -> Option<WatcherDegradedReason> {
+        let state = self.state.load(Ordering::Acquire);
+        (state >> EPOCH_SHIFT == epoch && state & 1 == 1).then(|| {
+            WatcherDegradedReason::from_code((state & REASON_MASK) >> 2)
+                .unwrap_or(WatcherDegradedReason::Runtime)
+        })
+    }
+
     /// The state, then the count: every state change is a release
     /// read-modify-write, so the count of any transition visible in the state
     /// is visible too.
@@ -851,6 +863,10 @@ impl WatchSignals {
             // Fixture ingress uses the callback's claim fence, including
             // after a test disables native delivery. Classification stays outside.
             let _ingress = self.lock_ingress();
+            // As in the callback: an error is published before it is queued.
+            if let Err(error) = &event {
+                self.health.degrade(self.epoch, error_reason(error));
+            }
             accept(
                 &self.sender,
                 &self.generation,
@@ -864,6 +880,13 @@ impl WatchSignals {
     /// Nonblocking, bounded drain: never wait for a continuously active producer.
     /// The caller must drain again before acting on a batch or checking its cutoff.
     pub fn drain(&mut self) -> DirtyBatch {
+        // An error this watcher reported may have been dropped as overflow;
+        // its published decision still puts the owner in degraded mode.
+        if !self.degraded
+            && let Some(reason) = self.health.degraded_in(self.epoch)
+        {
+            self.fail(reason);
+        }
         for _ in 0..MAX_DIRTY_PATHS {
             match self.receiver.try_recv() {
                 Ok(Signal { event, received_at }) => match event {
@@ -1614,6 +1637,83 @@ mod notify9_tests {
         );
         health.reset();
         assert_eq!(health.witness().degraded_reason, None);
+    }
+
+    /// Fill `watch`'s bounded ingress until a further signal overflows.
+    fn fill_ingress(watch: &WatchSignals, deliver: &dyn Fn(notify::Result<Event>)) {
+        let source = watch.root.join("a.js");
+        fs::write(&source, "function a() {}\n").unwrap();
+        while !watch.overflow.load(Ordering::SeqCst) {
+            deliver(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+                DataChange::Content,
+            )))
+            .add_path(source.clone())));
+        }
+    }
+
+    /// Review of #1452: an error dropped as overflow still puts the owner in
+    /// degraded mode, the witness and the worker agree, the native watcher is
+    /// released, and once the full inventory is acknowledged only the
+    /// periodic inventory remains. For both runtime reasons, through the
+    /// native callback and through synthetic ingress.
+    #[test]
+    fn a_runtime_error_lost_to_full_ingress_still_degrades_the_owner() {
+        let limit = || notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        let lost = || notify::Error::generic("lost");
+        let cases: [(&dyn Fn() -> notify::Error, _); 2] = [
+            (&limit, WatcherDegradedReason::WatchLimit),
+            (&lost, WatcherDegradedReason::Runtime),
+        ];
+        for (error, reason) in cases {
+            for native in [true, false] {
+                let what = format!("{reason:?} native={native}");
+                let temp = tempfile::tempdir().unwrap();
+                let root = fs::canonicalize(temp.path()).unwrap();
+                let health = Arc::new(WatcherHealth::default());
+                let budget = Arc::new(NativeBudget::new(1));
+                let mut watch = WatchSignals::construct_in(
+                    root.clone(),
+                    native,
+                    Arc::clone(&health),
+                    Arc::clone(&budget),
+                );
+                assert_eq!(watch.watching(), native, "{what}");
+                crate::testing::wait_until("the initial inventory acknowledged", || {
+                    let batch = watch.drain();
+                    watch.acknowledge(&batch)
+                });
+                let callback = Arc::clone(&watch.callback);
+                let deliver: &dyn Fn(notify::Result<Event>) = if native {
+                    &|event| callback(event)
+                } else {
+                    &|event| watch.submit_event(event)
+                };
+                // The queue is full, so the error frame below is dropped.
+                fill_ingress(&watch, deliver);
+                deliver(Err(error().add_path(root.join("src"))));
+                assert_eq!(health.witness().degraded_reason, Some(reason), "{what}");
+                assert!(!watch.degraded(), "{what}: decided before the drain");
+                let batch = watch.drain();
+                assert!(watch.degraded(), "{what}: the owner lost the decision");
+                assert!(batch.full && watch.urgent, "{what}");
+                assert!(watch.watcher.is_none(), "{what}: native watcher kept");
+                let witness = health.witness();
+                assert!(witness.degraded && witness.degraded_reason == Some(reason));
+                // The queued frames drain; the full inventory is acknowledged.
+                crate::testing::wait_until("the full inventory acknowledged", || {
+                    let batch = watch.drain();
+                    watch.acknowledge(&batch)
+                });
+                assert!(
+                    !watch.accepted_unacked(),
+                    "{what}: degraded ingress still has priority"
+                );
+                assert!(!watch.full_intent(), "{what}");
+                assert!(watch.degraded() && health.degraded(), "{what}");
+                drop(watch);
+                crate::testing::wait_until("the native slot freed", || budget.held() == 0);
+            }
+        }
     }
 
     /// A full native-watcher budget is reported as `budget`.
