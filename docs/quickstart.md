@@ -180,6 +180,8 @@ both example paths with the absolute binary and checkout paths on your machine:
 
 Start `claude` in the repository and approve the server when asked. `claude mcp list` shows its status.
 
+Claude Code versions with MCP skills support also get four Trellis skills from the server, loaded only when a task needs them: `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness` and `trellis:propose-rules`. They ship inside the binary, so they always match its tools. Clients without skills support, such as Claude Desktop, still get the same tools and the `trellis_propose_rules` prompt.
+
 **Claude Desktop.** Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (**Settings → Developer → Edit Config** opens it), then restart the app. Desktop doesn't start in your repository and doesn't use your shell's `PATH`, so use absolute paths for both the binary and the checkout:
 
 ```json
