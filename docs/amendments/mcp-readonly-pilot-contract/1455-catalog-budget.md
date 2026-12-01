@@ -3,7 +3,7 @@
 - **Issue:** [#1455](https://github.com/SquashMerge/trellis/issues/1455)
 - **Owner ruling:** raise the self-imposed `tools/list` budget from 235,520 bytes to the existing 245,760-byte named-headroom line, inside the unchanged 262,144-byte catalog cap; fold in exact pattern and redundant-`type` cleanups; add the missing correctness lines to tool descriptions ([#1455](https://github.com/SquashMerge/trellis/issues/1455), owner, 2026-12-01)
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 ruling on #1455 (self-imposed test budget raised to 245,760; CATALOG_BYTES unchanged).
 - **Amends:** [Amendment (#836): catalog compaction](../../mcp-readonly-pilot-contract.md#amendment-836-catalog-compaction), [Amendment (#851): apps in describe, an `app` filter, and `trellis_endpoints`](../../mcp-readonly-pilot-contract.md#amendment-851-apps-in-describe-an-app-filter-and-trellis_endpoints)
 
 `toolVersion` is **39** (previously 38, #1373), because the catalog text changes. No tool
