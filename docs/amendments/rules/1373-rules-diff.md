@@ -3,7 +3,7 @@
 - **Issue:** [#1373](https://github.com/SquashMerge/trellis/issues/1373)
 - **Owner ruling:** v1 compares two retained pins of one checkout's index, under one policy: the live `.trellis/rules.toml` on both sides. A base older than retention fails with the typed `revision_conflict` or `pin_expired`, and there is no new retention hold. Comparing against another checkout (`--base-workspace`) is a separate follow-up (owner, 2026-12-01; recorded on [#1373](https://github.com/SquashMerge/trellis/issues/1373))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 rulings on #1373.
 - **Amends:** [CLI JSON](../../rules.md#cli-json), [Check and explain data](../../rules.md#check-and-explain-data), [One computation per revision](../../architecture-view.md#one-computation-per-revision-556)
 
 The rules diff answers "what did this change do to the architecture?". It compares the

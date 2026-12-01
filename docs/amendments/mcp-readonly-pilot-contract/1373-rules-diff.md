@@ -3,7 +3,7 @@
 - **Issue:** [#1373](https://github.com/SquashMerge/trellis/issues/1373)
 - **Owner ruling:** add a new read-only MCP tool, `trellis_rules_diff`, kept compact; its bases are retained pins only, under the live rules file on both sides (owner, 2026-12-01; recorded on [#1373](https://github.com/SquashMerge/trellis/issues/1373))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 rulings on #1373.
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129)
 
 `toolVersion` is **38** (previously 37, #1293). The thirteen earlier tools, their schemas and
