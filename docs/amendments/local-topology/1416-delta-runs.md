@@ -27,7 +27,8 @@ ordinary automatic run, so every run rule there and here applies to it.
   and subject to the load and battery gates. Until it publishes, deltas on the current base are
   still admitted. Its publication becomes the new base and clears this condition. A failed,
   superseded or preempted full run follows D5, D6 and D8 unchanged.
-- **Retention (#632) and GC.** A delta run never replaces the producer's #632 hold. The hold
+- **Retention (#632) and GC.** This amends the phase-end hold and **Upgrade semantic
+  recovery (#632)** in T06. A delta run never replaces the producer's #632 hold. The hold
   stays on the base full run. Upgrade recovery re-imports the base only, and the producer is due
   after it. A delta run's input directory is kept only until its import request is terminal,
   like other generated inputs. A revision whose selection names a delta also selects its base,

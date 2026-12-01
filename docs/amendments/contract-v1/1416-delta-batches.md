@@ -48,12 +48,42 @@ base, so its first full emission is.
 **Dependents.** Submitting a delta is the producer's attestation that it re-emitted every
 document whose output from a full run at N would differ from its base output. Trellis checks
 admission rules 1–4 but not this attestation. A producer that cannot bound the dependents of a
-change emits a full batch; there is no delta with unproven dependents. A pinned profile declares
-a qualified delta mode only with a recorded equality-harness result for that pin. The harness
-covers edit sequences that include a change of a document's module status, signature and
-inferred-type edits, additions, deletions, renames and reverts. On every step, the evidence a
-delta publishes must equal the import of a full run at the same revision. Re-pinning
-re-qualifies.
+change emits a full batch; there is no delta with unproven dependents.
+
+**Qualification.** A pinned profile declares a qualified delta mode only with a recorded
+equality-harness result for that pin, and re-pinning re-qualifies. The harness runs edit
+sequences that include a change of a document's module status, signature and inferred-type
+edits, additions, deletions, renames and reverts. On every step it publishes the delta at N.
+Separately, it imports a full run of the same profile at N. It then compares the two revisions'
+evidence document by document:
+- **Compared exactly.**
+  - Each document's coverage tuple: state, supported and observed roles, diagnostic and reasons.
+  - Its semantic records as read at N: symbols, declaration bindings, references with their
+    resolution and targets, call bindings with their declared targets, dispatch and
+    `staleTarget`, and type relationships.
+  - For each record: its provenance's evidence kind, `revisionId`, `contentHash` and freshness,
+    and the raw proof it rests on, by raw kind and `factDigest`. That proof is the captured
+    envelope of a captured provenance, or the `derivedFrom` link of a minted one. The envelope
+    names no capture or artifact, so equal per-document output gives equal digests.
+  - The `SemanticBasis` fields that name neither a capture nor an artifact: producer, version,
+    hash, language, source set, toolchain, config and dependency.
+- **Normalized.** Only the fields that name a capture or an original artifact are normalized:
+  - `Provenance.id`;
+  - whether the provenance is captured or minted (`derivedFrom` null or not), and
+    `derivedFrom.provenanceId`;
+  - the proof's `capturedProofId`;
+  - the `SemanticBasis` fields `revisionId`, `sourceManifestHash` and `artifactHash`.
+- **Checked per side.** Each normalized field must still be correct for its own capture:
+  - an inherited document's, against the base batch and C;
+  - a re-emitted document's, against the delta batch and N;
+  - the full run's, against its own batch and N.
+
+  A provenance that names the wrong batch, artifact or capture fails the harness even when the
+  compared fields match.
+
+The harness qualifies the producer's dependents analysis. It is not the S = FULL oracle, which
+is unchanged: a completed S still equals FULL over the same effective batch, with no field
+normalized.
 
 **Join and publication.** The join treats the **effective batch** as one batch: the base
 artifacts for inherited documents, and the delta artifacts for re-emitted documents. A

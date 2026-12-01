@@ -4,7 +4,7 @@
 - **Owner ruling:** cross-batch payload reuse is allowed only for a delta's inherited documents, which reuse their base batch's payloads; general cross-batch reuse for fresh full runs stays deferred (owner, 2026-11-30; recorded on [#1416](https://github.com/SquashMerge/trellis/issues/1416))
 - **Date:** 2026-11-30
 - **Ratification:** Ratified by the owner on 2026-11-30.
-- **Amends:** [Decision 0021, item 4](../../semantic-evidence/decisions/0021-shared-semantic-payloads.md#decision), [Shared semantic payloads (#680)](../../semantic-evidence/contract-v1.md#shared-semantic-payloads-680)
+- **Amends:** [Decision 0021, item 4](../../semantic-evidence/decisions/0021-shared-semantic-payloads.md#decision), [Shared semantic payloads (#680)](../../semantic-evidence/contract-v1.md#shared-semantic-payloads-680), [T06 shared semantic payloads (#680)](../../local-topology.md#shared-semantic-payloads-680)
 
 D4 deferred cross-batch reuse to its own owner decision. This amendment rules on it for
 [delta batches](../contract-v1/1416-delta-batches.md) only.
