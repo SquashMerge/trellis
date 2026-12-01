@@ -9,6 +9,9 @@ mod child;
 mod common;
 // Only test-support modules use these helpers, which need its hooks.
 #[cfg(feature = "test-support")]
+#[path = "../support/otlp_collector.rs"]
+mod otlp;
+#[cfg(feature = "test-support")]
 #[path = "../support/real_producers.rs"]
 mod real;
 #[cfg(feature = "test-support")]
@@ -31,4 +34,5 @@ mod producer_plan;
 mod producer_profiles;
 mod producer_run;
 mod producer_spawn_inventory;
+mod producer_telemetry;
 mod producer_triggers;

@@ -27,9 +27,15 @@ globset = "0.4"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 libc = "0.2"
 notify = "8"
+# Opt-in OTLP span export (#1442): HTTP/protobuf only, sent through the reqwest
+# client below (src/telemetry.rs), so no second HTTP or TLS stack is linked.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "internal-logs"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "gzip-http", "trace", "internal-logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "internal-logs"] }
 protobuf = "3"
 rand = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 rusqlite = { version = "0.43", features = ["bundled", "blob"] }
 scip = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -67,6 +73,9 @@ sha2 = "0.11"
 
 [dev-dependencies]
 proptest = "1"
+# The fake OTLP collector decodes exported spans (#1442).
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

@@ -9,6 +9,9 @@ mod child;
 mod common;
 // Only the in-process automatic-run tests use these, and they need the test-support hooks.
 #[cfg(feature = "test-support")]
+#[path = "../support/otlp_collector.rs"]
+mod otlp;
+#[cfg(feature = "test-support")]
 #[path = "../support/semantic_batch.rs"]
 mod semantic_batch_support;
 #[cfg(feature = "test-support")]
@@ -34,4 +37,5 @@ mod git_status;
 mod index_coordinator;
 mod pre_startup_read;
 mod requests;
+mod telemetry;
 mod watch;

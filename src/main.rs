@@ -517,16 +517,23 @@ async fn main() -> Result<()> {
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // A closed stderr must not turn a log line into a panic in a daemon loop.
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "trellis=info".into()),
+                .unwrap_or_else(|_| "trellis=info,opentelemetry=warn".into()),
         )
         .init();
     if let Command::Daemon(args) = &command {
         return match args.command {
             None => {
                 exec_with_requested_allocator()?;
-                run_daemon().await
+                let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Daemon);
+                let result = run_daemon().await;
+                #[cfg(feature = "test-support")]
+                trellis::telemetry::report_for_tests(trellis::telemetry::Process::Daemon);
+                drop(telemetry);
+                result
             }
             Some(DaemonCommand::Stop) => print_json(&stop_existing_daemon()?),
         };
@@ -563,9 +570,15 @@ async fn main() -> Result<()> {
             let socket = socket_path()?;
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
-            client::relay_stdio(stream, &identity, |deadline| {
+            let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Mcp);
+            let relayed = client::relay_stdio(stream, &identity, |deadline| {
                 client::connect_or_start_until(&socket, start_daemon, deadline)
-            })?;
+            });
+            #[cfg(feature = "test-support")]
+            trellis::telemetry::report_for_tests(trellis::telemetry::Process::Mcp);
+            // The last spans flush, bounded, before the process exits.
+            drop(telemetry);
+            relayed?;
         }
         Command::Model(args) => model_command(args).await?,
         Command::Producer(ProducerCommand {
