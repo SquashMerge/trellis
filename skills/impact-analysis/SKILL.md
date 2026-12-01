@@ -66,12 +66,18 @@ A public type or function used from other apps or packages widens the change. Ch
 
 When the checkout has `.trellis/rules.toml`, run `trellis_rules_check` with `paths` set to
 the files you will touch and `status:["deviates"]` to see the deviations already there.
-If the change adds a dependency, check the target's layer: an upward or cross-peer edge
-will deviate. `trellis_rules_explain` takes the `rule`, `target` and `destination` of one
-instance (one with `omittedEvidence` carries a ready-made `nextCall`) and shows its
-evidence. `rules_not_found`
-means there is no rules file; skip this step. A `building` failure is retryable after
-`retryAfterMs`.
+If the change adds a dependency, check the target's layer: an upward edge deviates, and a
+cross-peer or shared-to-ordered edge deviates by default, unless the rules file's
+`[layer_policy]` allows it (`peers = "allow"` or `shared_outbound = "allow"`).
+
+To see one instance's evidence: if the instance has a `nextCall`, make that call.
+Otherwise call `trellis_rules_explain` with `{schemaVersion:1, rule, target}` copied from
+the instance, and add its `destination` only when the rule is `$layers` or `$external`
+and the destination is not null. Any other `destination`, including `null`, is
+`invalid_request`.
+
+`rules_not_found` means there is no rules file; skip this step. A `building` failure is
+retryable after `retryAfterMs`.
 
 ## Partial answers and boundaries
 

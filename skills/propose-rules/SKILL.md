@@ -30,8 +30,10 @@ same work through the tools.
 5. **Test.** `trellis_rules_check` and `trellis_rules_explain` read the rules file on
    disk, so they test a draft only after it is written there. `invalid_rules` carries a
    located `diagnostic`. Page the check with `status:["deviates"]` to review deviations
-   first. Explain one instance with `trellis_rules_explain`, passing its `rule`, `target`
-   and `destination`; an instance with `omittedEvidence` carries a ready-made `nextCall`.
+   first. To explain one instance, make its `nextCall` if it has one. Otherwise call
+   `trellis_rules_explain` with `{schemaVersion:1, rule, target}` copied from the
+   instance, adding its `destination` only when the rule is `$layers` or `$external` and
+   the destination is not null (any other `destination`, `null` included, is rejected).
 6. **Exceptions.** Pull exact file-level edges from `trellis_references` (the default
    `groupBy:"file"`) only when writing baseline exceptions, and only for positively
    witnessed production violations under the proposed policy.
