@@ -770,17 +770,17 @@ impl ResidentOwner {
     #[cfg(test)]
     pub(crate) fn settle(&self) {
         let core = self.core.get().expect("started");
-        let backstop = Instant::now() + Duration::from_secs(30);
         let mut st = core.lock();
         st.bump();
         core.notify();
-        while !st.monitor_done && st.evaluated != st.version {
-            assert!(
-                Instant::now() < backstop,
-                "the resident monitor did not settle"
-            );
-            st = core.wait(st, Duration::from_millis(20));
-        }
+        // Every monitor pass signals `changed`; the bound is a hang backstop only.
+        let (_st, waited) = core
+            .changed
+            .wait_timeout_while(st, crate::testing::HANG_BACKSTOP, |st| {
+                !st.monitor_done && st.evaluated != st.version
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!waited.timed_out(), "the resident monitor did not settle");
     }
 
     /// Test hook: whether the monitor has exited.
