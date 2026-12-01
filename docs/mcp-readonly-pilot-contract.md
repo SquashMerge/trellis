@@ -455,6 +455,7 @@ unchanged, as are the CLI and the browser.
     instance with up to `limit` evidence entries, all of them when the count is 50
     or less. A caller that chose a `workspace` for check adds the same one. It may
     also add the check's `evidenceBasis` as `expectedBasis`, to read the same pin.
+    *Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md#hints-name-the-checkout): a check that named its `workspace`, or was pinned by `expectedBasis`, now returns them in the hint's arguments.*
   - An instance whose arguments would not validate as an explain request carries no
     `nextCall`. Neither does an instance with `omittedEvidence:0`. Explain instances
     never carry one.

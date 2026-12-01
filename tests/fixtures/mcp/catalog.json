@@ -14575,6 +14575,13 @@
                     "schemaVersion": {
                       "const": 1
                     },
+                    "workspace": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "expectedBasis": {
+                      "$ref": "#/$defs/Basis"
+                    },
                     "rule": {
                       "$ref": "#/$defs/Text"
                     },
@@ -20300,6 +20307,10 @@
                     "schemaVersion": {
                       "const": 1
                     },
+                    "workspace": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
                     "expectedBasis": {
                       "$ref": "#/$defs/Basis"
                     },
@@ -20337,8 +20348,7 @@
             "base",
             "head",
             "reasons",
-            "sample",
-            "nextCall"
+            "sample"
           ]
         },
         "Changes": {

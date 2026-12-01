@@ -3405,7 +3405,7 @@ fn git_selection(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-fn git_linked_fixture(temp: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn git_linked_fixture(temp: &Path) -> (PathBuf, PathBuf) {
     let main = temp.join("main");
     git_selection(temp, &["init", "--quiet", main.to_str().unwrap()]);
     git_selection(

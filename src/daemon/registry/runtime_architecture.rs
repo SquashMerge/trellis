@@ -609,7 +609,9 @@ impl CheckoutRuntime {
         };
         let base_core = core(base, false, &mut *check)?;
         let head_core = core(head, true, &mut *check)?;
-        response.rules_diff_at(parsed, config, &base_core, &head_core, check)
+        let mut payload = response.rules_diff_at(parsed, config, &base_core, &head_core, check)?;
+        crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+        Ok(payload)
     }
 
     /// One paged Architecture detail read, bounded like the summary.

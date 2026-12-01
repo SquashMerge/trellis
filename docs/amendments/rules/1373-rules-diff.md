@@ -95,7 +95,7 @@ Change = {rule,source:{language,path},destination:{language,path}|
           base:Side|null,head:Side|null,direction?:"appeared"|"disappeared"|"matched"|"unmatched",
           reasons:("unknown"|"partialFile"|"unknownRise"|"semanticEvidence")[],
           sample:{path,lines:Range|null,spelling:string|null}|null,
-          nextCall:{tool:"trellis_rules_explain",arguments}}
+          nextCall?:{tool:"trellis_rules_explain",arguments}}
 Side = {status:"conforms"|"deviates"|"unknown",excepted:boolean,referenceCount:UInt}
 ```
 
@@ -107,8 +107,11 @@ Side = {status:"conforms"|"deviates"|"unknown",excepted:boolean,referenceCount:U
   external-package destinations, as the ratchet counts them.
 - `unknownBySource` lists the source files whose first-party unknown count differs.
 - `sample` is the first listed site of the side that has the instance.
-- `nextCall` explains the instance at that side's pin. A base pin can be released later,
-  and then that call fails as any stale pin does.
+- A change carries a `nextCall` when its explain call is valid; otherwise it is absent. A
+  valid call explains the instance at that side's pin. An identity that
+  `trellis_rules_explain` cannot take, such as a native path with `:`, leaves the change
+  reported with no `nextCall`, as a check instance's hint is left out (#769). A base pin can
+  be released later, and then the call fails as any stale pin does.
 - Every array is sorted by source path, language, rule, destination and SID, so the same two
   revisions and rules file always give the same answer.
 - Before the evidence conditions split off `unconfirmed`, the identities of `new`, `fixed`

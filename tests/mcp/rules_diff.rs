@@ -2,8 +2,8 @@
 //! #1373: `trellis_rules_diff` through the daemon-socket MCP session, each answer validated
 //! against its catalog schema.
 use crate::mcp_protocol::{
-    architecture_built, modern, next_reply, published_inactive_checkout, socket_session, tool,
-    validate_structured_content,
+    architecture_built, git_linked_fixture, modern, next_reply, published_inactive_checkout,
+    socket_session, tool, validate_structured_content,
 };
 use serde_json::{Value, json};
 use std::{fs, io::Write};
@@ -14,8 +14,20 @@ const RULES: &str = "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.
 
 /// Publish the checkout's current files as its next revision, before it is activated.
 fn republish(temp: &std::path::Path, root: &std::path::Path) -> trellis::model::IndexPin {
+    publish(temp, root, false)
+}
+
+/// Publish the checkout's current files, preparing a fresh index's queue first when `first`.
+fn publish(
+    temp: &std::path::Path,
+    root: &std::path::Path,
+    first: bool,
+) -> trellis::model::IndexPin {
     use trellis::store::Store;
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(temp, root));
+    if first {
+        store.mcp_prepare_virgin_queue_for_tests().unwrap();
+    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (graph, native, capture) = trellis::indexer::index_workspace_bundle(
         &trellis::indexer::IndexOptions::new(root.to_path_buf()),
@@ -121,6 +133,8 @@ async fn rules_diff_pages_new_deviations_between_two_revisions() {
     assert_eq!(change["source"]["path"], "src/low_a.rs");
     assert_eq!(change["destination"]["path"], "src/high.rs");
     assert_eq!(change["nextCall"]["tool"], "trellis_rules_explain");
+    // A call that named no checkout gets hints that name none.
+    assert!(change["nextCall"]["arguments"].get("workspace").is_none());
     assert_eq!(
         change["nextCall"]["arguments"]["expectedBasis"],
         serde_json::to_value(head).unwrap()
@@ -144,6 +158,141 @@ async fn rules_diff_pages_new_deviations_between_two_revisions() {
     );
     assert!(missing.get("data").is_none());
     ask(json!({"schemaVersion":1}), Some("invalid_request"));
+    validate_structured_content(&structured);
+    drop(reader);
+    drop(client);
+    thread.join().unwrap().unwrap();
+}
+
+/// One tool call and its reply, retried while the owner builds a core.
+fn call(
+    client: &mut std::os::unix::net::UnixStream,
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    structured: &mut Vec<Value>,
+    id: &mut i64,
+    name: &str,
+    arguments: &Value,
+) -> Value {
+    loop {
+        *id += 1;
+        writeln!(
+            client,
+            "{}",
+            modern(
+                json!(*id),
+                "tools/call",
+                json!({"name":name,"arguments":arguments})
+            )
+        )
+        .unwrap();
+        let reply = next_reply(reader);
+        let envelope = reply["result"]["structuredContent"].clone();
+        structured.push(json!({"name":name,"structuredContent":envelope}));
+        if envelope["error"]["code"] == "building" {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            continue;
+        }
+        tool(&reply, None, true);
+        return envelope;
+    }
+}
+
+/// #1373 review: a session launched in one checkout diffs (and checks) an explicitly
+/// selected second checkout. Each `nextCall` names that checkout, so replaying it exactly
+/// explains the instance at the selected checkout's pin, not the launch checkout's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_calls_of_a_selected_checkout_explain_at_that_checkout() {
+    use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
+    let temp = tempfile::tempdir().unwrap();
+    let (main, linked) = git_linked_fixture(temp.path());
+    for root in [&main, &linked] {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".trellis")).unwrap();
+        fs::write(root.join("src/lib.rs"), "mod high; mod low_a;\n").unwrap();
+        fs::write(root.join("src/high.rs"), "pub fn target() {}\n").unwrap();
+        fs::write(root.join("src/low_a.rs"), "pub fn run() {}\n").unwrap();
+        fs::write(root.join(".trellis/rules.toml"), RULES).unwrap();
+    }
+    let launch = WorkspaceIdentity::discover(Some(&main), &main)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let selected = WorkspaceIdentity::discover(Some(&linked), &linked)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    // The launch checkout has an index of its own, at other pins.
+    publish(temp.path(), &main, true);
+    let base = publish(temp.path(), &linked, true);
+    fs::write(
+        linked.join("src/low_a.rs"),
+        "pub fn run() { crate::high::target(); crate::high::target(); }\n",
+    )
+    .unwrap();
+    let head = republish(temp.path(), &linked);
+    let topology =
+        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(1374, &launch).unwrap();
+    registry.select(1374, &launch, &linked).unwrap();
+    let runtime = registry.activate(&selected.root_key).unwrap();
+    tokio::task::spawn_blocking(move || runtime.await_architecture_for_tests())
+        .await
+        .unwrap();
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    let (mut client, mut reader, thread) = socket_session(&launch, &registry, 1374, None);
+    let (mut structured, mut id) = (Vec::new(), 0);
+    let workspace = json!(linked.to_str().unwrap());
+    let diff = call(
+        &mut client,
+        &mut reader,
+        &mut structured,
+        &mut id,
+        "trellis_rules_diff",
+        &json!({"schemaVersion":1,"workspace":workspace,"base":serde_json::to_value(base).unwrap()}),
+    );
+    assert_eq!(diff["data"]["counts"]["new"], 1, "{diff}");
+    let hint = diff["data"]["new"][0]["nextCall"].clone();
+    assert_eq!(hint["arguments"]["workspace"], workspace);
+    assert_eq!(
+        hint["arguments"]["expectedBasis"],
+        serde_json::to_value(head).unwrap()
+    );
+    let checked = call(
+        &mut client,
+        &mut reader,
+        &mut structured,
+        &mut id,
+        "trellis_rules_check",
+        &json!({"schemaVersion":1,"workspace":workspace,"status":["deviates"],
+            "expectedBasis":serde_json::to_value(head).unwrap()}),
+    );
+    let check_hint = checked["data"]["instances"][0]["nextCall"].clone();
+    assert_eq!(check_hint["arguments"]["workspace"], workspace, "{checked}");
+    // A pinned check's hint is anchored to that pin.
+    assert_eq!(
+        check_hint["arguments"]["expectedBasis"],
+        serde_json::to_value(head).unwrap()
+    );
+    for hint in [hint, check_hint] {
+        let name = hint["tool"].as_str().unwrap();
+        let explained = call(
+            &mut client,
+            &mut reader,
+            &mut structured,
+            &mut id,
+            name,
+            &hint["arguments"],
+        );
+        assert_eq!(
+            explained["evidenceBasis"],
+            serde_json::to_value(head).unwrap()
+        );
+        let instance = &explained["data"]["instances"][0];
+        assert_eq!(instance["status"], "deviates", "{explained}");
+        assert_eq!(instance["target"]["path"], "src/low_a.rs");
+        assert_eq!(instance["destination"]["path"], "src/high.rs");
+    }
     validate_structured_content(&structured);
     drop(reader);
     drop(client);
