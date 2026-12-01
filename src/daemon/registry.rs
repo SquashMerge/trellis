@@ -206,6 +206,8 @@ pub struct CheckoutRegistry {
     test_native_watcher: bool,
     #[cfg(feature = "test-support")]
     test_architecture_on_demand: bool,
+    /// `[daemon] compress_kept_documents` (#1430), for every checkout's Architecture owner.
+    compress_kept_documents: bool,
 }
 
 impl Default for CheckoutRegistry {
@@ -242,7 +244,13 @@ impl CheckoutRegistry {
             test_native_watcher: false,
             #[cfg(feature = "test-support")]
             test_architecture_on_demand: false,
+            compress_kept_documents: false,
         }
+    }
+
+    /// Keep each checkout's Architecture Read A documents packed (#1430).
+    pub fn set_compress_kept_documents(&mut self, on: bool) {
+        self.compress_kept_documents = on;
     }
 
     /// Supply the daemon-wide fill owner before checkout activation.
@@ -398,6 +406,9 @@ impl CheckoutRegistry {
         #[cfg(feature = "test-support")]
         if self.test_architecture_on_demand {
             scheduler.set_architecture_on_demand_for_tests();
+        }
+        if self.compress_kept_documents {
+            scheduler.compress_kept_architecture_documents();
         }
         if let Some(search_fill) = &self.search_fill {
             scheduler.set_search_fill(search_fill.register(&scheduler));

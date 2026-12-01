@@ -1953,6 +1953,14 @@ fn kept_read(
     input
 }
 
+/// An owner's kept slot, keeping its documents packed (#1430) or not.
+fn kept_slot(packed: bool) -> KeptSlot {
+    Arc::new(std::sync::Mutex::new(super::Kept {
+        packed,
+        ..Default::default()
+    }))
+}
+
 fn paths(keys: Vec<DocumentKey>) -> Vec<String> {
     keys.into_iter().map(|key| key.path).collect()
 }
@@ -2010,7 +2018,26 @@ fn shaped_checkout() -> (tempfile::TempDir, tempfile::TempDir, Store) {
 #[test]
 fn architecture_read_a_rows_hold_no_spare_capacity() {
     let (_state, _root, store) = shaped_checkout();
-    let input = native_input(&store);
+    let (lists, spare) = row_list_capacity(&native_input(&store));
+    assert!(lists > 20, "{lists} lists");
+    assert_eq!(spare, 0, "unused slots in {lists} lists");
+}
+
+/// #1430: a Read A that restores packed kept documents gives the same exact capacities.
+#[test]
+fn architecture_kept_packed_read_a_rows_hold_no_spare_capacity() {
+    let (_state, _root, store) = shaped_checkout();
+    let kept = kept_slot(true);
+    drop(kept_read(&store, &kept, &mut || Ok(())).unwrap());
+    let again = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+    assert!(again.read_documents().is_empty(), "every document restored");
+    let (lists, spare) = row_list_capacity(&again);
+    assert!(lists > 20, "{lists} lists");
+    assert_eq!(spare, 0, "unused slots in {lists} lists");
+}
+
+/// The non-empty lists of `input`'s rows, and their unused slots.
+fn row_list_capacity(input: &ArchitectureInput) -> (usize, usize) {
     let (mut lists, mut spare) = (0, 0);
     let mut list = |len: usize, capacity: usize| {
         lists += usize::from(len > 0);
@@ -2041,8 +2068,7 @@ fn architecture_read_a_rows_hold_no_spare_capacity() {
             list(call.region_ids.len(), call.region_ids.capacity());
         }
     }
-    assert!(lists > 20, "{lists} lists");
-    assert_eq!(spare, 0, "unused slots in {lists} lists");
+    (lists, spare)
 }
 
 /// #1406: a core's metrics rows leave no slot unused.
@@ -2059,108 +2085,120 @@ fn architecture_metrics_rows_hold_no_spare_capacity() {
 
 #[test]
 fn architecture_kept_read_a_equals_a_full_read_a_at_a_new_revision() {
-    let (_state, root, store) = incremental_checkout();
-    let kept = KeptSlot::default();
-    let first = kept_read(&store, &kept, &mut || Ok(())).unwrap();
-    let all = paths(first.read_documents());
-    assert_eq!(all.len(), first.snapshot.documents.len());
-    let first_revision = first.fingerprints.native_revision.clone();
-    assert!(
-        kept.lock().unwrap().native.is_none(),
-        "the build holds the documents"
-    );
-    drop(first);
-    {
-        let kept = kept.lock().unwrap();
-        let native = kept.native.as_ref().unwrap();
-        assert_eq!(native.documents.len(), all.len());
-        // #1313: kept rows hold no copies of their document's key, revision or proof ID; the
-        // reads below refill them.
+    // Kept as rows, and packed (#1430).
+    for packed in [false, true] {
+        let (_state, root, store) = incremental_checkout();
+        let kept = kept_slot(packed);
+        let first = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+        let all = paths(first.read_documents());
+        assert_eq!(all.len(), first.snapshot.documents.len());
+        let first_revision = first.fingerprints.native_revision.clone();
         assert!(
-            native
-                .documents
-                .values()
-                .all(|document| !document.holds_row_copies())
+            kept.lock().unwrap().native.is_none(),
+            "the build holds the documents"
+        );
+        drop(first);
+        {
+            let kept = kept.lock().unwrap();
+            let native = kept.native.as_ref().unwrap();
+            assert_eq!(native.documents.len(), all.len());
+            // #1313: kept rows hold no copies of their document's key, revision or proof ID; the
+            // reads below refill them.
+            assert!(
+                native
+                    .documents
+                    .values()
+                    .all(|document| !document.holds_row_copies())
+            );
+            assert!(
+                native
+                    .documents
+                    .values()
+                    .all(|document| document.is_packed() == packed)
+            );
+        }
+        // The same revision again: every kept document restores exactly as a full read decodes it.
+        let again = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+        assert!(again.read_documents().is_empty());
+        assert_same_read_a(&again, &native_input(&store));
+        drop(again);
+        // A body edit, an added and a deleted document, at a new native revision.
+        write(
+            root.path(),
+            "crates/alpha/src/util.rs",
+            "pub fn u() { let _ = 2; }\n",
+        );
+        write(root.path(), "added.rs", "pub fn added() {}\n");
+        fs::remove_file(root.path().join("idle.rs")).unwrap();
+        publish(&store, root.path());
+        let delta = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+        assert_eq!(
+            paths(delta.read_documents()),
+            ["added.rs", "crates/alpha/src/util.rs"]
+        );
+        assert_ne!(delta.fingerprints.native_revision, first_revision);
+        let full = native_input(&store);
+        assert_eq!(full.read_documents().len(), full.snapshot.documents.len());
+        assert_same_read_a(&delta, &full);
+        // Kept documents were rebased to this revision's IDs, not only left equal by chance.
+        let clean = delta
+            .snapshot
+            .documents
+            .iter()
+            .find(|doc| doc.key.path == "crates/alpha/src/main.rs")
+            .unwrap();
+        assert!(
+            clean
+                .declarations
+                .iter()
+                .all(|declaration| declaration.revision_id == delta.fingerprints.native_revision)
         );
     }
-    // The same revision again: every kept document restores exactly as a full read decodes it.
-    let again = kept_read(&store, &kept, &mut || Ok(())).unwrap();
-    assert!(again.read_documents().is_empty());
-    assert_same_read_a(&again, &native_input(&store));
-    drop(again);
-    // A body edit, an added and a deleted document, at a new native revision.
-    write(
-        root.path(),
-        "crates/alpha/src/util.rs",
-        "pub fn u() { let _ = 2; }\n",
-    );
-    write(root.path(), "added.rs", "pub fn added() {}\n");
-    fs::remove_file(root.path().join("idle.rs")).unwrap();
-    publish(&store, root.path());
-    let delta = kept_read(&store, &kept, &mut || Ok(())).unwrap();
-    assert_eq!(
-        paths(delta.read_documents()),
-        ["added.rs", "crates/alpha/src/util.rs"]
-    );
-    assert_ne!(delta.fingerprints.native_revision, first_revision);
-    let full = native_input(&store);
-    assert_eq!(full.read_documents().len(), full.snapshot.documents.len());
-    assert_same_read_a(&delta, &full);
-    // Kept documents were rebased to this revision's IDs, not only left equal by chance.
-    let clean = delta
-        .snapshot
-        .documents
-        .iter()
-        .find(|doc| doc.key.path == "crates/alpha/src/main.rs")
-        .unwrap();
-    assert!(
-        clean
-            .declarations
-            .iter()
-            .all(|declaration| declaration.revision_id == delta.fingerprints.native_revision)
-    );
 }
 
 #[test]
 fn architecture_kept_read_a_that_stops_keeps_every_document() {
-    let (_state, root, store) = incremental_checkout();
-    let kept = KeptSlot::default();
-    drop(kept_read(&store, &kept, &mut || Ok(())).unwrap());
-    let documents = kept
-        .lock()
-        .unwrap()
-        .native
-        .as_ref()
-        .unwrap()
-        .documents
-        .len();
-    write(
-        root.path(),
-        "crates/alpha/src/util.rs",
-        "pub fn u() { let _ = 3; }\n",
-    );
-    publish(&store, root.path());
-    // A read that stops part way, as one that gives way to a publication does.
-    let mut calls = 0;
-    let stopped = kept_read(&store, &kept, &mut || {
-        calls += 1;
-        anyhow::ensure!(calls < 4, "cancelled: injected give-way");
-        Ok(())
-    });
-    assert!(stopped.err().unwrap().to_string().starts_with("cancelled"));
-    assert_eq!(
-        kept.lock()
+    // Kept as rows, and packed (#1430).
+    for packed in [false, true] {
+        let (_state, root, store) = incremental_checkout();
+        let kept = kept_slot(packed);
+        drop(kept_read(&store, &kept, &mut || Ok(())).unwrap());
+        let documents = kept
+            .lock()
             .unwrap()
             .native
             .as_ref()
             .unwrap()
             .documents
-            .len(),
-        documents
-    );
-    let delta = kept_read(&store, &kept, &mut || Ok(())).unwrap();
-    assert_eq!(paths(delta.read_documents()), ["crates/alpha/src/util.rs"]);
-    assert_same_read_a(&delta, &native_input(&store));
+            .len();
+        write(
+            root.path(),
+            "crates/alpha/src/util.rs",
+            "pub fn u() { let _ = 3; }\n",
+        );
+        publish(&store, root.path());
+        // A read that stops part way, as one that gives way to a publication does.
+        let mut calls = 0;
+        let stopped = kept_read(&store, &kept, &mut || {
+            calls += 1;
+            anyhow::ensure!(calls < 4, "cancelled: injected give-way");
+            Ok(())
+        });
+        assert!(stopped.err().unwrap().to_string().starts_with("cancelled"));
+        assert_eq!(
+            kept.lock()
+                .unwrap()
+                .native
+                .as_ref()
+                .unwrap()
+                .documents
+                .len(),
+            documents
+        );
+        let delta = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+        assert_eq!(paths(delta.read_documents()), ["crates/alpha/src/util.rs"]);
+        assert_same_read_a(&delta, &native_input(&store));
+    }
 }
 
 /// A Read A that stops at any of its checks, before or after it took the kept documents
@@ -2168,57 +2206,60 @@ fn architecture_kept_read_a_that_stops_keeps_every_document() {
 /// (#1315 review): the next read reads at most what changed, and equals a full Read A.
 #[test]
 fn architecture_kept_read_a_that_stops_late_keeps_every_document() {
-    let (_state, root, store) = incremental_checkout();
-    let kept = KeptSlot::default();
-    let mut checks = 0;
-    drop(
-        kept_read(&store, &kept, &mut || {
-            checks += 1;
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let documents = kept
-        .lock()
-        .unwrap()
-        .native
-        .as_ref()
-        .unwrap()
-        .documents
-        .len();
-    write(
-        root.path(),
-        "crates/alpha/src/util.rs",
-        "pub fn u() { let _ = 4; }\n",
-    );
-    publish(&store, root.path());
-    // Each read stops at its `stop`th check, until one makes fewer checks and succeeds. The
-    // last read that stops does so at its own last check, the fingerprint stage's, after
-    // it took the kept documents and read the edited one.
-    let mut stopped = Vec::new();
-    for stop in 1..=checks {
-        let mut calls = 0;
-        let read = kept_read(&store, &kept, &mut || {
-            calls += 1;
-            anyhow::ensure!(calls < stop, "cancelled: injected give-way");
-            Ok(())
-        });
-        let Err(error) = read else {
-            continue;
-        };
-        assert!(error.to_string().starts_with("cancelled"), "{error:#}");
-        let kept = kept.lock().unwrap();
-        let native = kept.native.as_ref().expect("the kept documents stay");
-        assert_eq!(native.documents.len(), documents, "stopped at check {stop}");
-        stopped.push(stop);
+    // Kept as rows, and packed (#1430).
+    for packed in [false, true] {
+        let (_state, root, store) = incremental_checkout();
+        let kept = kept_slot(packed);
+        let mut checks = 0;
+        drop(
+            kept_read(&store, &kept, &mut || {
+                checks += 1;
+                Ok(())
+            })
+            .unwrap(),
+        );
+        let documents = kept
+            .lock()
+            .unwrap()
+            .native
+            .as_ref()
+            .unwrap()
+            .documents
+            .len();
+        write(
+            root.path(),
+            "crates/alpha/src/util.rs",
+            "pub fn u() { let _ = 4; }\n",
+        );
+        publish(&store, root.path());
+        // Each read stops at its `stop`th check, until one makes fewer checks and succeeds. The
+        // last read that stops does so at its own last check, the fingerprint stage's, after
+        // it took the kept documents and read the edited one.
+        let mut stopped = Vec::new();
+        for stop in 1..=checks {
+            let mut calls = 0;
+            let read = kept_read(&store, &kept, &mut || {
+                calls += 1;
+                anyhow::ensure!(calls < stop, "cancelled: injected give-way");
+                Ok(())
+            });
+            let Err(error) = read else {
+                continue;
+            };
+            assert!(error.to_string().starts_with("cancelled"), "{error:#}");
+            let kept = kept.lock().unwrap();
+            let native = kept.native.as_ref().expect("the kept documents stay");
+            assert_eq!(native.documents.len(), documents, "stopped at check {stop}");
+            stopped.push(stop);
+        }
+        assert!(stopped.len() > 1);
+        assert_eq!(stopped, (1..=stopped.len() as i32).collect::<Vec<_>>());
+        let delta = kept_read(&store, &kept, &mut || Ok(())).unwrap();
+        let read = paths(delta.read_documents());
+        assert!(
+            read.is_empty() || read == ["crates/alpha/src/util.rs"],
+            "{read:?}"
+        );
+        assert_same_read_a(&delta, &native_input(&store));
     }
-    assert!(stopped.len() > 1);
-    assert_eq!(stopped, (1..=stopped.len() as i32).collect::<Vec<_>>());
-    let delta = kept_read(&store, &kept, &mut || Ok(())).unwrap();
-    let read = paths(delta.read_documents());
-    assert!(
-        read.is_empty() || read == ["crates/alpha/src/util.rs"],
-        "{read:?}"
-    );
-    assert_same_read_a(&delta, &native_input(&store));
 }

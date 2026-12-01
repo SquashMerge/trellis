@@ -195,6 +195,50 @@ So idle memory falls by half to three quarters and peaks fall, but first index t
 Turn it on when idle memory matters more than that time, for example with several
 checkouts open.
 
+## Compressed Architecture documents
+
+Between builds, the Architecture owner keeps the native documents of its last read, so the
+next build after an edit reads only what changed (#1315). On a large checkout those kept
+documents are most of the daemon's idle memory. The same `[daemon]` table can keep them
+compressed instead. It is off by default:
+
+```toml
+[daemon]
+compress_kept_documents = true
+```
+
+Each kept document's source text and rows are then serialized and deflated, and decoded
+again when the next build reads them. Results are the same either way. A document that did
+not change keeps its compressed form across builds. Like the rest of the file, the option
+applies from the next daemon start.
+
+Pair it with `malloc_space_efficient`. Compression lowers what the daemon holds in use in
+every case. On the default allocator, though, freed pages stay with the process: on the
+medium cohort the idle footprint after the first build does not fall at all, although it
+does after the next edits. With the space-efficient allocator the footprint follows the
+in-use figure. Measured on an Apple M5 Pro running macOS 27.2, with the #1397 harness on the
+synthetic cohorts (#1430; medians, n=3):
+
+| | off | on | off, space-efficient | on, space-efficient |
+|---|---|---|---|---|
+| medium: idle in use after first index | 716 MiB | 192 MiB | 716 MiB | 192 MiB |
+| medium: idle footprint after first index | 909 MB | 916 MB | 437 MB | 100 MB |
+| medium: footprint after three edits | 1,108 MB | 608 MB | – | – |
+| large: idle in use after first index | 3,317 MiB | 922 MiB | 3,317 MiB | 922 MiB |
+| large: idle footprint after first index | 4,650 MB | 1,381 MB | 2,800 MB | 879 MB |
+| large: footprint after three edits | 5,902 MB | 4,005 MB | 2,876 MB | 881 MB |
+| large: footprint peak, first build | 6,603 MB | 6,618 MB | 5,868 MB | 5,864 MB |
+| large: RSS peak, first build | 7.97 GiB | 8.17 GiB | 8.01 GiB | 8.25 GiB |
+| medium: kept documents read per edit | 22 ms | 130 ms | – | – |
+| large: kept documents read per edit | 141 ms | 762 ms | 168 ms | 1,023 ms |
+| large: Architecture build per edit | 9.5 s | 9.9 s | 9.7 s | 10.8 s |
+| large: edit to settled | 2.09 s | 2.31 s | 2.33 s | 2.77 s |
+
+So each edit's build decodes the kept documents: about +0.1 s on the medium cohort and
++0.6 s on the large one, of which about +0.4 s shows in the whole build. The first build's
+RSS peak rises by about 0.2 GiB, because the documents are compressed after it. Turn it on
+for large checkouts when idle memory matters more than that time.
+
 ## Configuration diagnostics, availability and lexical fallback
 
 CLI status, `trellis_workspace_describe` and browser diagnostics expose
