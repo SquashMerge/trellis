@@ -38,8 +38,8 @@ fn pair_snapshot(index: &std::path::Path) -> PairSnapshot {
             .unwrap();
     assert_eq!(
         tables.len(),
-        92,
-        "compare exact schema-50 derived evidence inventory"
+        93,
+        "compare exact schema-51 derived evidence inventory"
     );
     let expected = vec![
         "class_projections",
