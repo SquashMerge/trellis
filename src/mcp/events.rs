@@ -329,6 +329,18 @@ pub struct DeviationDelta {
     pub deviating: u64,
 }
 
+/// What one reading of a checkout's deviations publishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviationReading {
+    /// The first reading since a subscription wanted it: the baseline, never an event.
+    Observed,
+    /// The rules file changed, appeared or went away: earlier changes are dropped and every
+    /// subscription's baseline moves to now, silently.
+    Reset,
+    /// A new revision under the same rules file changed what deviates.
+    Change(DeviationDelta),
+}
+
 /// A producer whose published automatic re-run state needs the owner. `producer` is `None`
 /// for a configuration file that is invalid as a whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -585,23 +597,42 @@ impl EventHub {
         wake_all(wakers);
     }
 
-    /// A reading of the deviations: `None` marks it observed (a first reading, or a rules
-    /// file change that resets the baseline silently), `Some` adds a non-empty change.
-    pub fn publish_deviations(&self, delta: Option<DeviationDelta>, at: u64) {
+    /// One reading of the deviations (see [`DeviationReading`]).
+    pub fn publish_deviations(&self, reading: DeviationReading, at: u64) {
         let wakers = {
             let mut hub = self.lock();
-            let mut changes = hub.deviations.take().unwrap_or_default();
-            let changed = delta.is_some();
-            if let Some(delta) = delta {
-                hub.last_seq += 1;
-                let seq = hub.last_seq;
-                changes.push_back(Change { seq, delta, at });
-                while changes.len() > DEVIATION_RING {
-                    changes.pop_front();
+            match reading {
+                DeviationReading::Observed => {
+                    if hub.deviations.is_none() {
+                        hub.deviations = Some(VecDeque::new());
+                    }
+                    hub.observed_now(Kind::DeviationsChanged, false)
+                }
+                DeviationReading::Reset => {
+                    // No delivered event may sum counts across two rules files: the changes
+                    // under the old one are dropped, and every subscription starts again from
+                    // now, silently (owner ruling 2026-12-01, Q4).
+                    hub.deviations = Some(VecDeque::new());
+                    let now = Baseline::Deviations(hub.last_seq);
+                    for subscriber in hub.subscribers.values_mut() {
+                        if subscriber.kind == Kind::DeviationsChanged {
+                            subscriber.baseline = Some(now.clone());
+                        }
+                    }
+                    Vec::new()
+                }
+                DeviationReading::Change(delta) => {
+                    let mut changes = hub.deviations.take().unwrap_or_default();
+                    hub.last_seq += 1;
+                    let seq = hub.last_seq;
+                    changes.push_back(Change { seq, delta, at });
+                    while changes.len() > DEVIATION_RING {
+                        changes.pop_front();
+                    }
+                    hub.deviations = Some(changes);
+                    hub.observed_now(Kind::DeviationsChanged, true)
                 }
             }
-            hub.deviations = Some(changes);
-            hub.observed_now(Kind::DeviationsChanged, changed)
         };
         wake_all(wakers);
     }
@@ -946,10 +977,10 @@ mod tests {
     fn deviation_changes_are_summed_until_delivered() {
         let hub = Arc::new(EventHub::default());
         let sub = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
-        hub.publish_deviations(None, 0);
-        hub.publish_deviations(Some(delta(1, 2, "$layers", 2, 0)), 10);
-        hub.publish_deviations(Some(delta(2, 3, "$layers", 0, 1)), 20);
-        hub.publish_deviations(Some(delta(3, 4, "custom", 1, 0)), 30);
+        hub.publish_deviations(DeviationReading::Observed, 0);
+        hub.publish_deviations(DeviationReading::Change(delta(1, 2, "$layers", 2, 0)), 10);
+        hub.publish_deviations(DeviationReading::Change(delta(2, 3, "$layers", 0, 1)), 20);
+        hub.publish_deviations(DeviationReading::Change(delta(3, 4, "custom", 1, 0)), 30);
         let events = sub.take();
         assert_eq!(events.len(), 1);
         let data = &events[0]["data"];
@@ -972,10 +1003,13 @@ mod tests {
     fn a_subscriber_past_the_ring_gets_an_incomplete_event() {
         let hub = Arc::new(EventHub::default());
         let sub = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
-        hub.publish_deviations(None, 0);
+        hub.publish_deviations(DeviationReading::Observed, 0);
         let changes = DEVIATION_RING as u64 + 2;
         for revision in 1..=changes {
-            hub.publish_deviations(Some(delta(revision, revision + 1, "$layers", 1, 0)), 0);
+            hub.publish_deviations(
+                DeviationReading::Change(delta(revision, revision + 1, "$layers", 1, 0)),
+                0,
+            );
         }
         let events = sub.take();
         let data = &events[0]["data"];
@@ -984,6 +1018,37 @@ mod tests {
         assert_eq!(data["fromBasis"], Value::Null);
         assert_eq!(data["coalesced"], changes);
         assert_eq!(data["repositoryData"]["byRule"], json!([]));
+    }
+
+    /// A rules file change between two undelivered changes: the event that follows counts only
+    /// the change under the new file, never a sum across the two.
+    #[test]
+    fn a_rules_reset_cuts_the_sum() {
+        let hub = Arc::new(EventHub::default());
+        let sub = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
+        hub.publish_deviations(DeviationReading::Observed, 0);
+        hub.publish_deviations(DeviationReading::Change(delta(1, 2, "$layers", 3, 0)), 0);
+        hub.publish_deviations(DeviationReading::Reset, 0);
+        assert!(sub.take().is_empty(), "a reset alone is no event");
+        hub.publish_deviations(DeviationReading::Change(delta(2, 3, "$layers", 0, 1)), 0);
+        hub.publish_deviations(DeviationReading::Change(delta(3, 4, "$layers", 2, 0)), 0);
+        hub.publish_deviations(DeviationReading::Reset, 0);
+        hub.publish_deviations(DeviationReading::Change(delta(4, 5, "$layers", 1, 0)), 0);
+        let events = sub.take();
+        assert_eq!(events.len(), 1);
+        let data = &events[0]["data"];
+        assert_eq!(
+            (&data["newCount"], &data["fixedCount"]),
+            (&json!(1), &json!(0))
+        );
+        assert_eq!(data["coalesced"], 1);
+        assert_eq!(data["complete"], true);
+        assert_eq!(data["fromBasis"]["indexRevision"], 4);
+        // A subscription that joins after a reset starts from it too.
+        let late = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
+        hub.publish_deviations(DeviationReading::Reset, 0);
+        hub.publish_deviations(DeviationReading::Change(delta(5, 6, "$layers", 1, 0)), 0);
+        assert_eq!(late.take()[0]["data"]["fromBasis"]["indexRevision"], 5);
     }
 
     #[test]
@@ -1037,13 +1102,13 @@ mod tests {
         let hub = Arc::new(EventHub::default());
         let workspace = format!("/{}", "w".repeat(1000));
         let sub = hub.subscribe(Kind::DeviationsChanged, workspace, counter().1);
-        hub.publish_deviations(None, 0);
+        hub.publish_deviations(DeviationReading::Observed, 0);
         let by_rule = (0..MAX_RULES + 5)
             .map(|n| (format!("{n:0>120}"), (1, 0)))
             .chain([("x".repeat(MAX_RULE_ID_BYTES + 1), (1, 0))])
             .collect();
         hub.publish_deviations(
-            Some(DeviationDelta {
+            DeviationReading::Change(DeviationDelta {
                 from: pin(1),
                 to: pin(2),
                 by_rule,

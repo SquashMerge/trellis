@@ -44,6 +44,7 @@ mod runtime_events;
 mod runtime_mcp;
 mod runtime_search;
 mod selection;
+pub use selection::event_checkout;
 #[cfg(feature = "test-support")]
 mod test_support;
 

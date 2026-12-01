@@ -1012,6 +1012,8 @@ struct Forwarded {
     /// An `events/stream` push stream (#1456): it has no reply bound, it counts against its
     /// own limit, and the daemon's notifications for it are written as they come.
     stream: bool,
+    /// The daemon connection generation it was last sent on.
+    generation: u64,
 }
 
 type Reconnect<'a> =
@@ -1229,6 +1231,8 @@ struct Relay<'a, W: std::io::Write> {
     restart_required: bool,
     /// The last reconnect reached a stopping daemon (#1293).
     stopping: bool,
+    /// Connection generations a failed write gave up, not yet recovered (#1456).
+    lost_generations: Vec<u64>,
     connect: Reconnect<'a>,
     attachments:
         std::collections::BTreeMap<std::path::PathBuf, crate::store::topology::WorkspaceIdentity>,
@@ -1350,6 +1354,8 @@ impl<W: std::io::Write> Relay<'_, W> {
         if connection.stream.write_all(&framed).is_err() {
             if let Some(lost) = self.daemon.take() {
                 let _ = lost.stream.shutdown(std::net::Shutdown::Both);
+                // The requests still forwarded on it recover at the next turn (#1456).
+                self.lost_generations.push(lost.generation);
             }
             return false;
         }
@@ -1535,6 +1541,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                     selection,
                     due: false,
                     stream,
+                    generation: self.generation,
                 },
             );
         } else {
@@ -1550,7 +1557,7 @@ impl<W: std::io::Write> Relay<'_, W> {
         replies: &std::sync::mpsc::Receiver<DaemonReply>,
     ) -> io::Result<()> {
         while let Ok((generation, reply)) = replies.try_recv() {
-            if self.daemon.as_ref().map(|d| d.generation) != Some(generation) {
+            if reply.is_ok() && self.daemon.as_ref().map(|d| d.generation) != Some(generation) {
                 continue;
             }
             match reply {
@@ -1612,64 +1619,82 @@ impl<W: std::io::Write> Relay<'_, W> {
                     // Never replay a truncated reply's request or one already
                     // replayed; nothing is replayed after end of input.
                     let partial = error.kind() == io::ErrorKind::InvalidData;
-                    if let Some(lost) = self.daemon.take() {
-                        let _ = lost.stream.shutdown(std::net::Shutdown::Both);
-                    }
-                    let waiting: Vec<u64> = self
-                        .forwarded
-                        .iter()
-                        .filter(|(_, request)| !request.due)
-                        .map(|(relay, _)| *relay)
-                        .collect();
-                    for relay in waiting {
-                        if self.forwarded[&relay].stream {
-                            // Events published while no daemon was connected are lost: say
-                            // so before the stream is reopened or ended (#1456).
-                            let value = self.forwarded[&relay].value.clone();
-                            let error = crate::mcp::events::error(
-                                &value["id"],
-                                "daemon_unavailable",
-                                serde_json::json!({"retryable":true}),
-                            );
-                            let line = serde_json::to_vec(&error).expect("notification");
-                            let due =
-                                self.due_for(&value, DueOutcome::Notification(line), None, None);
-                            self.due.push_back(due);
-                        }
-                        let (line, retried, method_initialize) = {
-                            let request = &self.forwarded[&relay];
-                            (
-                                request.line.clone(),
-                                request.retried,
-                                request.value.get("method").and_then(|v| v.as_str())
-                                    == Some("initialize"),
-                            )
-                        };
-                        if !partial
-                            && !retried
-                            && !self.eof
-                            && self.send(relay, &line, !method_initialize)
-                        {
-                            self.forwarded.get_mut(&relay).expect("forwarded").retried = true;
-                            continue;
-                        }
-                        let request = self.forwarded.get_mut(&relay).expect("forwarded");
-                        request.due = true;
-                        let deadline = request.call.then_some(request.deadline);
-                        let value = request.value.clone();
-                        let response = self.connection_failure(&value);
-                        let due = self.due_for(
-                            &value,
-                            DueOutcome::Response(response),
-                            deadline,
-                            Some(relay),
-                        );
-                        self.due.push_back(due);
-                    }
+                    self.lost(generation, partial);
                 }
             }
         }
         Ok(())
+    }
+
+    /// The daemon connection of `generation` is gone (#1456): its reader reported an error, a
+    /// write on it failed, or a reply on it is overdue. Every request still forwarded on it,
+    /// streams included, takes the one recovery transition: a stream is told events may have
+    /// been missed, then each request is sent again once on a new connection, or answered as
+    /// a failed forward.
+    fn lost(&mut self, generation: u64, partial: bool) {
+        if self
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| daemon.generation == generation)
+            && let Some(lost) = self.daemon.take()
+        {
+            let _ = lost.stream.shutdown(std::net::Shutdown::Both);
+        }
+        let waiting: Vec<u64> = self
+            .forwarded
+            .iter()
+            .filter(|(_, request)| !request.due && request.generation == generation)
+            .map(|(relay, _)| *relay)
+            .collect();
+        for relay in waiting {
+            if self.forwarded[&relay].stream {
+                // Events published while no daemon was connected are lost: say
+                // so before the stream is reopened or ended (#1456).
+                let value = self.forwarded[&relay].value.clone();
+                let error = crate::mcp::events::error(
+                    &value["id"],
+                    "daemon_unavailable",
+                    serde_json::json!({"retryable":true}),
+                );
+                let line = serde_json::to_vec(&error).expect("notification");
+                let due = self.due_for(&value, DueOutcome::Notification(line), None, None);
+                self.due.push_back(due);
+            }
+            let (line, retried, method_initialize) = {
+                let request = &self.forwarded[&relay];
+                (
+                    request.line.clone(),
+                    request.retried,
+                    request.value.get("method").and_then(|v| v.as_str()) == Some("initialize"),
+                )
+            };
+            if !partial && !retried && !self.eof && self.send(relay, &line, !method_initialize) {
+                let current = self.generation;
+                let request = self.forwarded.get_mut(&relay).expect("forwarded");
+                request.retried = true;
+                request.generation = current;
+                continue;
+            }
+            let request = self.forwarded.get_mut(&relay).expect("forwarded");
+            request.due = true;
+            let deadline = request.call.then_some(request.deadline);
+            let value = request.value.clone();
+            let response = self.connection_failure(&value);
+            let due = self.due_for(
+                &value,
+                DueOutcome::Response(response),
+                deadline,
+                Some(relay),
+            );
+            self.due.push_back(due);
+        }
+    }
+
+    /// Recover every connection a failed write gave up since the last turn.
+    fn recover(&mut self) {
+        while let Some(generation) = self.lost_generations.pop() {
+            self.lost(generation, false);
+        }
     }
 
     /// Calls past the strict client-facing deadline, and non-call replies
@@ -1693,6 +1718,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                 // A non-call reply is overdue: the connection is broken.
                 if let Some(lost) = self.daemon.take() {
                     let _ = lost.stream.shutdown(std::net::Shutdown::Both);
+                    self.lost_generations.push(lost.generation);
                 }
                 let response = self.connection_failure(&value);
                 self.due_for(&value, DueOutcome::Response(response), None, Some(relay))
@@ -1849,6 +1875,7 @@ impl<W: std::io::Write> Relay<'_, W> {
     /// next frame. Returns false when there is nothing to do but wait.
     fn turn(&mut self) -> io::Result<bool> {
         self.overdue();
+        self.recover();
         if !self.due.is_empty() {
             let fence = self.fence()?;
             self.decide(fence)?;
@@ -1953,6 +1980,7 @@ pub fn relay_stdio(
         generation: 0,
         restart_required,
         stopping: false,
+        lost_generations: Vec::new(),
         connect: Box::new(move |generation, attachments| {
             let connected = reconnect(Instant::now() + ATTACH_TIMEOUT);
             open(
@@ -2311,6 +2339,7 @@ mod reply_gate_tests {
                 generation: 0,
                 restart_required: false,
                 stopping: false,
+                lost_generations: Vec::new(),
                 connect: Box::new(|_, _| Err(io::Error::other("no daemon in this fixture"))),
                 attachments: Default::default(),
                 legacy_init: None,
@@ -2351,6 +2380,7 @@ mod reply_gate_tests {
                     selection: None,
                     due: true,
                     stream: false,
+                    generation: 0,
                 },
             );
             let mut due = relay.due_for(
@@ -2575,6 +2605,7 @@ mod reply_gate_tests {
                     selection: Some(captured),
                     due: false,
                     stream: false,
+                    generation: 0,
                 },
             );
             let mut envelope = json!({"workspace":identity.root});
@@ -2660,6 +2691,7 @@ mod reply_gate_tests {
                 selection: None,
                 due: false,
                 stream: false,
+                generation: 0,
             },
         );
         run_to_quiet(&mut relay);
@@ -3187,6 +3219,56 @@ mod reply_gate_tests {
         );
         assert_eq!(relay.forwarded.values().filter(|f| f.stream).count(), 8);
         assert_eq!(relay.forwarded.values().filter(|f| !f.stream).count(), 1);
+    }
+
+    /// A daemon connection that a later request's write finds broken, before its reader has
+    /// reported anything, takes the same recovery as a reader error: the open stream is told
+    /// events may have been missed and is reopened on the new connection, never stranded.
+    #[test]
+    fn a_write_detected_loss_recovers_open_streams() {
+        use std::io::BufRead;
+        let fixture = Fixture::new();
+        fixture.write(&stream(5));
+        let (mut relay, daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        run_to_quiet(&mut relay);
+        assert_eq!(relay.forwarded.values().next().unwrap().generation, 0);
+        // The first daemon goes away; its reader has not reported it.
+        drop(daemon);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut next = Some(ours);
+        relay.connect = Box::new(move |generation, _| {
+            Ok(DaemonConnection {
+                stream: next
+                    .take()
+                    .ok_or_else(|| io::Error::other("one replacement"))?,
+                generation,
+            })
+        });
+        fixture.write(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{{{META}}}}}\n"
+        ));
+        run_to_quiet(&mut relay);
+        let lines = written(&mut relay);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["method"], "notifications/events/error");
+        assert_eq!(lines[0]["params"]["error"]["message"], "daemon_unavailable");
+        assert_eq!(
+            lines[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            5
+        );
+        // Both reached the replacement: the new request, then the reopened stream.
+        let mut reader = std::io::BufReader::new(&theirs);
+        let mut methods = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let (_, frame) = line.trim_end().split_once(' ').unwrap();
+            methods.push(serde_json::from_str::<Value>(frame).unwrap()["method"].clone());
+        }
+        assert_eq!(methods, [json!("tools/list"), json!("events/stream")]);
+        let stream = relay.forwarded.values().find(|f| f.stream).unwrap();
+        assert_eq!((stream.generation, stream.retried), (1, true));
+        assert!(relay.lost_generations.is_empty());
     }
 
     /// When the daemon connection is lost, each open stream is told events may have been

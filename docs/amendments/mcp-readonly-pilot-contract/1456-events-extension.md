@@ -33,15 +33,18 @@ subscriptions that register interest only, deviation counts summed per publicati
   - no `"io.modelcontextprotocol/events"` in that request's client-capability
     `extensions`: `-32021`, with `data.requiredCapabilities`;
   - an unknown event name: `-32023` (`NotFound`), with `data:{kind:"event"}`;
-  - other arguments: `-32602`. A workspace that cannot be selected is `-32602` with
-    `data:{code:"workspace_selection_failed",reason,retryable}`;
+  - other arguments: `-32602`. A workspace that cannot be resolved is `-32602` with
+    `data:{code:"workspace_selection_failed",reason,retryable}`. Resolving it is read-only:
+    it writes no marker, attaches nothing to the session and runs no Git;
   - a ninth open stream on one connection: `-32025` (`ResourceExhausted`), with
     `data:{limit:"subscriptions",max:8}`.
 
   `cursor` is accepted and ignored: every type is emit-only, so delivery always starts
   from now. `maxAgeMs` is ignored. An open stream stays pending until it is cancelled or
   the connection ends. It doesn't count toward the 16 non-call or 4 call limits, and it
-  has no deadline.
+  has no deadline. A stream whose registration is still running counts toward the limit of
+  eight until that registration ends, even after a cancel; a cancelled registration
+  registers nothing.
 - **Delivery.** `notifications/events/active {cursor:null, truncated:false, heartbeatMs}`
   confirms a stream; then `notifications/events/event`, and
   `notifications/events/heartbeat {cursor:null}` after each granted interval without
@@ -65,7 +68,9 @@ subscriptions that register interest only, deviation counts summed per publicati
     check's `instances`). `data` adds `fromBasis`, `newCount`, `fixedCount`, `deviating`,
     `coalesced` (the publications summed), `complete`, `repositoryData:{byRule:[{ruleId,
     new, fixed}]}` (at most 20 rows, IDs over 128 bytes counted, not listed) and
-    `omittedRules`. A rules file change resets the baseline and emits nothing. Each
+    `omittedRules`. A rules file that is edited, added or removed resets the baseline and
+    emits nothing: undelivered earlier changes are dropped and every subscription starts
+    again from the reset, so no event sums counts across two rules files. Each
     checkout keeps the last 8 changes; a subscription that fell further behind gets
     `complete:false`, null counts and `fromBasis`, and no rows.
   - `producer.attention_needed`: a producer's published automatic re-run state entered a
@@ -79,9 +84,11 @@ subscriptions that register interest only, deviation counts summed per publicati
   deviations event, and one per attention episode, and a slow client never holds the
   owner.
 - **Relay.** `trellis mcp` forwards a stream like any other request and writes the
-  daemon's notifications for it while it is open. When the daemon connection is lost it
-  writes `notifications/events/error {message:"daemon_unavailable",
-  data:{retryable:true}}`, since events may have been missed, then reopens the stream once
+  daemon's notifications for it while it is open. When the daemon connection is lost,
+  whether its reader reports it, a write on it fails or a reply on it is overdue, every
+  stream forwarded on it takes the same transition. The relay writes
+  `notifications/events/error {message:"daemon_unavailable", data:{retryable:true}}`,
+  since events may have been missed, then reopens the stream once
   on the next connection. If that fails, the stream ends with the JSON-RPC error a failed
   forward gets.
 - **Origin.** Each active checkout runtime has one event owner. It sleeps on its own wake,

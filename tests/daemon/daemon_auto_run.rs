@@ -499,6 +499,10 @@ struct Mcp {
 
 impl Mcp {
     fn start(auto: &Auto) -> Self {
+        Self::start_hooked(auto, Default::default())
+    }
+
+    fn start_hooked(auto: &Auto, hooks: trellis::mcp::TransportHooksForTests) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
@@ -508,7 +512,8 @@ impl Mcp {
             .attach_marker()
             .unwrap();
         let workspace = trellis::mcp::OpenedWorkspace::new(identity)
-            .with_call_workers_for_tests(Default::default());
+            .with_call_workers_for_tests(Default::default())
+            .with_transport_hooks_for_tests(hooks);
         let (registry, handle) = (auto.registry.clone(), tokio::runtime::Handle::current());
         let session = std::thread::spawn(move || {
             trellis::mcp::run_socket(workspace, server, registry, 1, handle)
@@ -945,4 +950,136 @@ async fn cancelled_streams_unsubscribe_and_a_ninth_is_refused() {
     auto.edit("function edited() { g(); }\nfunction g() {}\n");
     auto.approve(1);
     mcp.quiet();
+}
+
+/// An unmarked checkout beside the fixture's: a Git directory Trellis never wrote to.
+fn unmarked_checkout(auto: &Auto) -> PathBuf {
+    let other = auto._base.path().join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    fs::canonicalize(other).unwrap()
+}
+
+/// Nothing marks or attaches `root`: no marker, and no registry entry.
+fn assert_untouched(auto: &Auto, root: &std::path::Path) {
+    assert!(
+        !root.join(".git/trellis").exists(),
+        "a subscription wrote a marker"
+    );
+    let registry = auto.registry.try_lock().unwrap();
+    assert!(
+        registry
+            .known_roots()
+            .iter()
+            .all(|(_, known)| known != root),
+        "a subscription attached the checkout"
+    );
+}
+
+/// #1456: a stream that names another checkout registers interest only. It writes no marker
+/// and attaches nothing, whether it opens or is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_workspace_stream_writes_and_attaches_nothing() {
+    if !in_own_process("an_explicit_workspace_stream_writes_and_attaches_nothing") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let other = unmarked_checkout(&auto);
+    let mut mcp = Mcp::start(&auto);
+    let id = mcp.request(
+        "events/stream",
+        json!({"name":"evidence.fresh","arguments":{"workspace":other}}),
+        true,
+    );
+    let active = mcp.next();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(
+        active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+    assert_untouched(&auto, &other);
+    let requests = auto.accepted_requests();
+    mcp.cancel(id);
+    mcp.quiet();
+    assert_untouched(&auto, &other);
+    assert_eq!(auto.accepted_requests(), requests);
+}
+
+/// #1456: cancelled registrations keep their slots until their workers exit, so eight held
+/// registrations refuse a ninth stream; once released they register nothing, and the slots
+/// are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_registrations_hold_their_slots_until_their_workers_exit() {
+    if !in_own_process("cancelled_registrations_hold_their_slots_until_their_workers_exit") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let other = unmarked_checkout(&auto);
+    let gate = Arc::new((
+        std::sync::Mutex::new((0usize, false, 0usize)),
+        std::sync::Condvar::new(),
+    ));
+    let (entered, reported) = (gate.clone(), gate.clone());
+    let hooks = trellis::mcp::TransportHooksForTests {
+        // Each registration worker waits here, inside its registration, until released.
+        subscription_registering: Some(Arc::new(move || {
+            let (state, changed) = &*entered;
+            let mut state = state.lock().unwrap();
+            state.0 += 1;
+            changed.notify_all();
+            while !state.1 {
+                state = changed.wait(state).unwrap();
+            }
+        })),
+        subscription_reported: Some(Arc::new(move || {
+            let (state, changed) = &*reported;
+            state.lock().unwrap().2 += 1;
+            changed.notify_all();
+        })),
+        ..Default::default()
+    };
+    let wait = |what: &str, done: &dyn Fn(&(usize, bool, usize)) -> bool| {
+        let (state, changed) = &*gate;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, trellis::testing::HANG_BACKSTOP, |state| !done(state))
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "{what} never happened");
+    };
+    let mut mcp = Mcp::start_hooked(&auto, hooks);
+    let arguments = json!({"name":"evidence.fresh","arguments":{"workspace":other}});
+    let held: Vec<i64> = (0..8)
+        .map(|_| mcp.request("events/stream", arguments.clone(), true))
+        .collect();
+    wait("eight registrations held", &|state| state.0 == 8);
+    for id in &held {
+        mcp.cancel(*id);
+    }
+    // Cancelled, but their workers still run: the bound holds.
+    let ninth = mcp.request("events/stream", arguments.clone(), true);
+    let refused = mcp.next();
+    assert_eq!(refused["id"], ninth);
+    assert_eq!(refused["error"]["code"], -32025, "{refused}");
+    {
+        let (state, changed) = &*gate;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+    wait("eight workers reported", &|state| state.2 == 8);
+    // Nothing late: no stream, no interest, no marker, no attachment.
+    let key = WorkspaceIdentity::discover_unattached(Some(&other), &other)
+        .unwrap()
+        .root_key;
+    let hub = auto.registry.try_lock().unwrap().event_hub(&key);
+    assert_eq!(hub.subscribers_for_tests(), 0);
+    assert_untouched(&auto, &other);
+    // The slots are free again.
+    let id = mcp.request("events/stream", arguments, true);
+    let active = mcp.next();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(
+        active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+    assert_eq!(hub.subscribers_for_tests(), 1);
 }

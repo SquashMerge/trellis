@@ -20,7 +20,9 @@
 //! starts, approves or cancels a producer. Its 60 s wait is a liveness backstop only.
 use super::{ActiveResources, CheckoutRuntime};
 use crate::http::RuntimePhase;
-use crate::mcp::events::{AttentionRow, DeviationDelta, EventHub, Kind, LanguageRow};
+use crate::mcp::events::{
+    AttentionRow, DeviationDelta, DeviationReading, EventHub, Kind, LanguageRow,
+};
 use crate::model::IndexPin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -164,7 +166,7 @@ struct Readings {
     languages: Option<(IndexPin, crate::store::AutoRunLabels)>,
     core: Option<(IndexPin, Option<String>)>,
     /// The deviating instances of the last core read, under its rules file.
-    deviations: Option<(IndexPin, String, BTreeMap<String, String>)>,
+    deviations: Option<(IndexPin, Option<String>, BTreeMap<String, String>)>,
     attention: Option<Vec<AttentionRow>>,
 }
 
@@ -177,20 +179,26 @@ impl Readings {
         hub: &EventHub,
     ) -> bool {
         let wanted = hub.wanted();
-        let mut read = false;
+        if wanted == [false; 3] {
+            // No interest: nothing is read, not even the head.
+            *self = Self::default();
+            return false;
+        }
         let pin = resources.store.index_baseline().ok();
+        // Every pass that gets here read the store, at least the head.
+        let read = true;
         if wanted[0] {
-            read |= self.languages(runtime, resources, hub, pin);
+            self.languages(runtime, resources, hub, pin);
         } else {
             self.languages = None;
         }
         if wanted[1] {
-            read |= self.deviations(resources, hub, pin);
+            self.deviations(resources, hub, pin);
         } else {
             (self.core, self.deviations) = (None, None);
         }
         if wanted[2] {
-            read |= self.attention(runtime, hub, pin);
+            self.attention(runtime, hub, pin);
         } else {
             self.attention = None;
         }
@@ -246,9 +254,6 @@ impl Readings {
     ) -> bool {
         let Some(pin) = pin else { return false };
         let observed = hub.observed(Kind::DeviationsChanged);
-        if !observed {
-            self.deviations = None;
-        }
         // Only a core the Architecture owner already published; this never asks for one.
         let Some(core) =
             resources
@@ -261,35 +266,44 @@ impl Readings {
         if observed && self.core.as_ref() == Some(&key) {
             return false;
         }
-        let Some(hash) = key.1.clone() else {
-            // No rules file: nothing deviates, and no baseline carries over.
-            self.deviations = None;
-            self.core = Some(key);
-            hub.publish_deviations(None, crate::mcp::events::now_ms());
-            return true;
-        };
-        let root = std::path::Path::new(resources.store.workspace_root());
-        let Ok(Some(config)) = crate::rules::load(root) else {
-            return false;
-        };
-        // The file changed since this core was built: wait for the core of the current one.
-        if config.content_hash != hash {
-            return false;
-        }
-        let Ok(deviating) = deviating_instances(&config, &core) else {
-            return false;
-        };
-        let delta = match self.deviations.take() {
-            // Only a new revision under the same rules file is a change. A rules file change
-            // resets the baseline silently (owner ruling 2026-12-01, Q4).
-            Some((from, from_hash, before)) if from_hash == hash && from != core.pin => {
-                difference(from, core.pin, &before, &deviating)
+        let deviating = match &key.1 {
+            // No rules file: nothing deviates.
+            None => BTreeMap::new(),
+            Some(hash) => {
+                let root = std::path::Path::new(resources.store.workspace_root());
+                let Ok(Some(config)) = crate::rules::load(root) else {
+                    return false;
+                };
+                // The file changed since this core was built: wait for the current one's core.
+                if config.content_hash != *hash {
+                    return false;
+                }
+                let Ok(deviating) = deviating_instances(&config, &core) else {
+                    return false;
+                };
+                deviating
             }
-            _ => None,
         };
-        self.deviations = Some((core.pin, hash, deviating));
+        let last = self.deviations.take();
+        let reading = match deviation_step(
+            observed,
+            last.as_ref().map(|(pin, hash, _)| (*pin, hash.as_deref())),
+            core.pin,
+            key.1.as_deref(),
+        ) {
+            Step::First => Some(DeviationReading::Observed),
+            Step::Reset => Some(DeviationReading::Reset),
+            Step::Same => None,
+            Step::Compare => {
+                let (from, _, before) = last.as_ref().expect("compared with a reading");
+                difference(*from, core.pin, before, &deviating).map(DeviationReading::Change)
+            }
+        };
+        self.deviations = Some((core.pin, key.1.clone(), deviating));
         self.core = Some(key);
-        hub.publish_deviations(delta, crate::mcp::events::now_ms());
+        if let Some(reading) = reading {
+            hub.publish_deviations(reading, crate::mcp::events::now_ms());
+        }
         true
     }
 
@@ -366,6 +380,35 @@ fn deviating_instances(
         deviating.insert(key, rule);
     }
     Ok(deviating)
+}
+
+/// How one reading of the head's core relates to the owner's last one.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// The kind was not observed: this reading is the baseline.
+    First,
+    /// The rules file differs from the last reading's (edited, added or removed), or there is
+    /// no last reading to compare with: the baseline restarts, silently.
+    Reset,
+    /// The same revision under the same file: nothing to publish.
+    Same,
+    /// A new revision under the same file: its difference is the change.
+    Compare,
+}
+
+fn deviation_step(
+    observed: bool,
+    last: Option<(IndexPin, Option<&str>)>,
+    pin: IndexPin,
+    hash: Option<&str>,
+) -> Step {
+    match last {
+        _ if !observed => Step::First,
+        None => Step::Reset,
+        Some((_, last_hash)) if last_hash != hash => Step::Reset,
+        Some((last_pin, _)) if last_pin == pin => Step::Same,
+        Some(_) => Step::Compare,
+    }
 }
 
 /// New and fixed deviations from `before` to `after`, or `None` when nothing changed.
@@ -457,6 +500,52 @@ mod tests {
             ..tier(Some("rust-analyzer"), "fresh")
         };
         assert_eq!(language_state(&empty, &labels, "rust"), "unavailable");
+    }
+
+    /// A rules file edited, removed or recreated restarts the baseline; only a new revision
+    /// under the same file is compared.
+    #[test]
+    fn a_rules_change_resets_and_a_new_revision_compares() {
+        let pin = |revision| IndexPin {
+            index_generation: uuid::Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888),
+            index_revision: revision,
+        };
+        assert_eq!(deviation_step(false, None, pin(1), Some("a")), Step::First);
+        assert_eq!(
+            deviation_step(false, Some((pin(1), Some("a"))), pin(2), Some("a")),
+            Step::First
+        );
+        assert_eq!(deviation_step(true, None, pin(1), Some("a")), Step::Reset);
+        assert_eq!(
+            deviation_step(true, Some((pin(1), Some("a"))), pin(1), Some("a")),
+            Step::Same
+        );
+        assert_eq!(
+            deviation_step(true, Some((pin(1), Some("a"))), pin(2), Some("a")),
+            Step::Compare
+        );
+        // Edited, at the same revision or a new one.
+        assert_eq!(
+            deviation_step(true, Some((pin(1), Some("a"))), pin(1), Some("b")),
+            Step::Reset
+        );
+        assert_eq!(
+            deviation_step(true, Some((pin(1), Some("a"))), pin(2), Some("b")),
+            Step::Reset
+        );
+        // Removed, then recreated.
+        assert_eq!(
+            deviation_step(true, Some((pin(2), Some("a"))), pin(2), None),
+            Step::Reset
+        );
+        assert_eq!(
+            deviation_step(true, Some((pin(2), None)), pin(3), None),
+            Step::Compare
+        );
+        assert_eq!(
+            deviation_step(true, Some((pin(3), None)), pin(3), Some("a")),
+            Step::Reset
+        );
     }
 
     #[test]
