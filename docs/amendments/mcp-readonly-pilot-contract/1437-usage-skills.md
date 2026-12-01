@@ -3,7 +3,7 @@
 - **Issue:** [#1437](https://github.com/SquashMerge/trellis/issues/1437)
 - **Owner ruling:** serve Trellis usage skills from `trellis mcp` through the MCP skills extension, embedded in the binary, with the `rules.toml` proposal guidance moved into a skill; fix `serverInfo.version` ([#1437](https://github.com/SquashMerge/trellis/issues/1437), owner, 2026-11-30)
 - **Date:** 2026-11-30
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-01 under the owner's amendment-ratification delegation (2026-11-08); it implements #1437 as requested by the owner (2026-11-30).
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 Modern connections can load four Trellis usage skills on demand through the
