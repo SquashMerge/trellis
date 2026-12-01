@@ -1100,7 +1100,9 @@ fn an_uncommitted_stage_is_never_reusable() {
     let fixture = fixture();
     let state = state(&fixture);
     let first = run_with_target(&state, 1, 10);
-    let BuildDataStage::Staged(staged) = state.stage_build_data(RA, &key(1), &first, 1024).unwrap()
+    let BuildDataStage::Staged(staged) = state
+        .stage_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap()
     else {
         panic!("staged");
     };
@@ -1109,8 +1111,9 @@ fn an_uncommitted_stage_is_never_reusable() {
     assert!(kept_slots(&state).is_empty());
 
     let second = run_with_target(&state, 2, 10);
-    let BuildDataStage::Staged(staged) =
-        state.stage_build_data(RA, &key(1), &second, 1024).unwrap()
+    let BuildDataStage::Staged(staged) = state
+        .stage_build_data(RA, &key(1), &second, 1024, &no_build_data_fault)
+        .unwrap()
     else {
         panic!("staged");
     };
@@ -1126,8 +1129,9 @@ fn an_uncommitted_stage_is_never_reusable() {
     // A marker the producer wrote into its own target does not make it reusable.
     let fourth = run_with_target(&state, 4, 10);
     fs::write(fourth.join(".trellis-kept"), b"").unwrap();
-    let BuildDataStage::Staged(staged) =
-        state.stage_build_data(RA, &key(1), &fourth, 1024).unwrap()
+    let BuildDataStage::Staged(staged) = state
+        .stage_build_data(RA, &key(1), &fourth, 1024, &no_build_data_fault)
+        .unwrap()
     else {
         panic!("staged");
     };
@@ -1136,6 +1140,80 @@ fn an_uncommitted_stage_is_never_reusable() {
     assert!(
         !state
             .take_build_data(RA, &key(1), &fifth, &no_build_data_fault)
+            .unwrap()
+    );
+}
+
+/// A marker the producer wrote into its own target is removed, and that removal synced, before
+/// anything else of the stage: before the walk syncs the contents and before the rename. The
+/// staged directory never holds an inherited marker.
+#[test]
+fn an_inherited_marker_is_removed_durably_before_the_walk_and_the_rename() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let target = run_with_target(&state, 1, 10);
+    fs::write(target.join(".trellis-kept"), b"").unwrap();
+    let slot = state
+        .path()
+        .join("build-data")
+        .join(format!("{RA}-{}", key(1)));
+    let steps = std::cell::RefCell::new(Vec::new());
+    let observe = |step: BuildDataStep| {
+        if step == BuildDataStep::StageSync {
+            assert!(
+                !target.join(".trellis-kept").exists(),
+                "removed before its sync"
+            );
+            assert!(
+                target.exists() && !slot.exists(),
+                "synced before the rename"
+            );
+        }
+        steps.borrow_mut().push(step);
+        Ok(())
+    };
+    let BuildDataStage::Staged(mut staged) = state
+        .stage_build_data(RA, &key(1), &target, 1024, &observe)
+        .unwrap()
+    else {
+        panic!("staged");
+    };
+    assert!(
+        !slot.join(".trellis-kept").exists(),
+        "the stage is unmarked"
+    );
+    staged.commit(&observe).unwrap();
+    assert_eq!(
+        *steps.borrow(),
+        [BuildDataStep::StageSync, BuildDataStep::KeepSync]
+    );
+    assert!(
+        slot.join(".trellis-kept").exists(),
+        "only the owner's commit marks it"
+    );
+}
+
+/// If the removal of an inherited marker cannot be synced, nothing is staged: the directory
+/// stays in the run for phase cleanup, and no kept name exists to take.
+#[test]
+fn a_failed_stage_sync_stages_nothing() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let target = run_with_target(&state, 1, 10);
+    fs::write(target.join(".trellis-kept"), b"").unwrap();
+    assert!(
+        state
+            .stage_build_data(RA, &key(1), &target, 1024, &fail(BuildDataStep::StageSync))
+            .is_err()
+    );
+    assert!(target.exists());
+    assert!(!target.join(".trellis-kept").exists());
+    assert!(kept_slots(&state).is_empty());
+    state.end_producer_phase(&run_id(1)).unwrap();
+    let next = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &next, &no_build_data_fault)
             .unwrap()
     );
 }

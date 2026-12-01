@@ -52,6 +52,8 @@ const KEPT_MARKER: &str = ".trellis-kept";
 pub enum BuildDataStep {
     /// The take's sync of the kept marker's removal, before the move.
     TakeSync,
+    /// The stage's sync of the removal of a marker the producer wrote, before anything else.
+    StageSync,
     /// The commit's sync of the kept marker.
     KeepSync,
 }
@@ -620,6 +622,7 @@ impl StateDir {
         key: &str,
         from: &Path,
         max_bytes: u64,
+        fault: BuildDataFault<'_>,
     ) -> Result<BuildDataStage> {
         let slot = self.build_data_slot(producer, key)?;
         match fs::symlink_metadata(from) {
@@ -630,6 +633,11 @@ impl StateDir {
             }
             Err(e) => return Err(e).with_context(|| format!("inspect {}", from.display())),
         }
+        // A marker the producer wrote itself must never make the directory reusable: its
+        // removal is durable before the walk could make the marker durable, and before the
+        // rename. If the removal cannot be synced, nothing is staged.
+        remove_tree(&from.join(KEPT_MARKER))?;
+        sync_dir(from, BuildDataStep::StageSync, fault)?;
         if !sync_within_bytes(from, max_bytes)? {
             return Ok(BuildDataStage::TooLarge);
         }
@@ -645,8 +653,6 @@ impl StateDir {
         // The producer created it; as a level of producer state it is private.
         fs::set_permissions(from, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("chmod {}", from.display()))?;
-        // A marker the producer wrote itself must not make the directory reusable.
-        remove_tree(&from.join(KEPT_MARKER))?;
         fs::rename(from, &slot)
             .with_context(|| format!("rename {} to {}", from.display(), slot.display()))?;
         Ok(BuildDataStage::Staged(StagedBuildData { slot: Some(slot) }))
@@ -661,7 +667,7 @@ impl StateDir {
         max_bytes: u64,
         fault: BuildDataFault<'_>,
     ) -> Result<BuildDataKept> {
-        match self.stage_build_data(producer, key, from, max_bytes)? {
+        match self.stage_build_data(producer, key, from, max_bytes, fault)? {
             BuildDataStage::Staged(mut staged) => {
                 staged.commit(fault)?;
                 Ok(BuildDataKept::Kept)

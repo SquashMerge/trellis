@@ -361,11 +361,13 @@ fn test_fault(_variable: &str) -> Result<()> {
 }
 
 /// The build-data faults a test-support daemon injects (#1414):
-/// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_TAKE_SYNC` and
+/// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_TAKE_SYNC`,
+/// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_STAGE_SYNC` and
 /// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_KEEP_SYNC` fail that sync.
 fn build_data_fault(step: BuildDataStep) -> std::io::Result<()> {
     let variable = match step {
         BuildDataStep::TakeSync => "TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_TAKE_SYNC",
+        BuildDataStep::StageSync => "TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_STAGE_SYNC",
         BuildDataStep::KeepSync => "TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_KEEP_SYNC",
     };
     if test_flag(variable) {
@@ -727,6 +729,7 @@ impl Run<'_> {
                 key,
                 &self.dir.join("target"),
                 BUILD_DATA_MAX_BYTES,
+                &build_data_fault,
             ) {
                 Ok(BuildDataStage::Staged(mut staged)) => {
                     test_hook("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET");
