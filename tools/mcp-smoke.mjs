@@ -10,6 +10,7 @@ const names = [
   'trellis_declaration', 'trellis_outgoing_calls', 'trellis_incoming_calls',
   'trellis_read_source', 'trellis_call_graph', 'trellis_references',
   'trellis_rules_check', 'trellis_rules_explain', 'trellis_show', 'trellis_endpoints',
+  'trellis_rules_diff',
 ];
 const promptName = 'trellis_propose_rules';
 const callableKinds = new Set(['function', 'method', 'constructor']);
@@ -277,6 +278,14 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
   await call('trellis_show', {...symbolPin, view: 'source', path: '.trellis-smoke/absent', line: 1});
   // #851: one page of endpoints; a checkout with fewer than two apps answers none.
   await call('trellis_endpoints', {...symbolPin, limit: 5});
+  // #1373: the rules check's revision against itself, so the live smoke needs no second
+  // revision; an empty diff is a typed answer.
+  const rulesPin = checked?.evidenceBasis ?? symbolPin.expectedBasis;
+  if (rulesPin) {
+    await call('trellis_rules_diff', {base: rulesPin, expectedBasis: rulesPin, limit: 5});
+  } else {
+    missing('trellis_rules_diff', 'missing_basis');
+  }
   await prompt();
   return {ok: results.length > 0 && results.every(row => row.status === 'pass'),
     catalogTools: tools.length, calls, distinctToolsCalled: called.size, semanticCapabilities,

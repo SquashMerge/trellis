@@ -620,6 +620,22 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
                     + data["tests"].as_array().unwrap().len(),
                 "edges",
             )
+        } else if data.get("rulesDiffVersion").is_some() {
+            (
+                "trellis_rules_diff",
+                [
+                    "new",
+                    "unconfirmed",
+                    "fixed",
+                    "exceptions",
+                    "unknownBySource",
+                    "unchanged",
+                ]
+                .iter()
+                .map(|field| data[*field].as_array().unwrap().len())
+                .sum(),
+                "rows",
+            )
         } else if data.get("rulesVersion").is_some() {
             (
                 if text.starts_with("trellis_rules_explain:") {
@@ -1135,7 +1151,7 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
             let discover = peer.ask(modern(json!(1), "server/discover", json!({})));
             assert_eq!(
                 discover["result"],
-                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
+                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
             );
         }
         let list = if legacy {
@@ -1146,7 +1162,7 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
         let response = peer.ask(list);
         let catalog: Value =
             serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-        assert_eq!(catalog.as_array().unwrap().len(), 13);
+        assert_eq!(catalog.as_array().unwrap().len(), 14);
         let expected_list = |id: Value| {
             let result = if legacy {
                 json!({"tools":catalog})
@@ -1329,7 +1345,7 @@ fn framing_ids_negotiation_and_application_validation() {
     for spelling in [r#""\u00e9""#, r#""é""#, r#""\ud83d\ude00""#, r#""😀""#] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{spelling},"method":"tools/list","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
         let v = peer.reply();
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 14);
     }
     for n in ["1e0", "1.0", "-0", "9007199254740991", "-9007199254740991"] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{n},"method":"server/discover","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
@@ -1434,7 +1450,7 @@ fn legacy_title_recovery_max_id_and_root_selection() {
             .as_array()
             .unwrap()
             .len(),
-        13
+        14
     );
     peer.assert_success("trellis mcp");
     // Topology overlap is refused before marker attachment.
@@ -1473,6 +1489,155 @@ fn eof_and_cancellation_are_silent_for_no_pending_request() {
         peer.ask(modern(json!(1), "server/discover", json!({})))["result"]["resultType"],
         "complete"
     );
+    peer.assert_success("trellis mcp");
+}
+
+/// #1437: a modern connection lists, gets and reads the embedded skills through the real
+/// server. Every manifest digest and size matches the bytes `resources/read` serves, which
+/// are the repository's skill files; unknown URIs and stray params are `-32602`.
+#[test]
+fn modern_skills_extension_serves_the_embedded_skills() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    let mut peer = Peer::start(Some(&root));
+    let discover = peer.ask(modern(json!(1), "server/discover", json!({})));
+    assert_eq!(
+        discover["result"]["capabilities"]["extensions"],
+        json!({"io.modelcontextprotocol/skills":{}})
+    );
+    assert_eq!(discover["result"]["capabilities"]["resources"], json!({}));
+    let list = peer.ask(modern(json!(2), "skills/list", json!({})));
+    let result = &list["result"];
+    assert_eq!(
+        (
+            &result["resultType"],
+            &result["ttlMs"],
+            &result["cacheScope"]
+        ),
+        (&json!("complete"), &json!(0), &json!("private"))
+    );
+    assert!(result.get("nextCursor").is_none());
+    let skills = result["skills"].as_array().unwrap();
+    let names: Vec<_> = skills
+        .iter()
+        .map(|skill| skill["frontmatter"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "explore-checkout",
+            "impact-analysis",
+            "evidence-freshness",
+            "propose-rules"
+        ]
+    );
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let mut id = 10;
+    for skill in skills {
+        id += 1;
+        let get = peer.ask(modern(json!(id), "skills/get", json!({"uri":skill["uri"]})));
+        assert_eq!(
+            get["result"],
+            json!({"resultType":"complete","skill":skill,"ttlMs":0,"cacheScope":"private"})
+        );
+        for resource in skill["resources"].as_array().unwrap() {
+            id += 1;
+            let uri = resource["uri"].as_str().unwrap();
+            let read = peer.ask(modern(json!(id), "resources/read", json!({"uri":uri})));
+            assert_eq!(read["result"]["resultType"], "complete");
+            let contents = read["result"]["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 1);
+            assert_eq!(contents[0]["uri"], uri);
+            assert_eq!(contents[0]["mimeType"], "text/markdown");
+            let text = contents[0]["text"].as_str().unwrap();
+            let on_disk = fs::read(repo.join(uri.strip_prefix("skill://").unwrap())).unwrap();
+            assert_eq!(text.as_bytes(), on_disk, "{uri}");
+            assert_eq!(resource["size"], text.len());
+            assert_eq!(
+                resource["digest"],
+                format!(
+                    "sha256:{}",
+                    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+                )
+            );
+        }
+    }
+    let invalid = [
+        ("skills/get", json!({"uri":"skill://nope/SKILL.md"})),
+        (
+            "skills/get",
+            json!({"uri":"skill://propose-rules/references/apps.md"}),
+        ),
+        ("skills/get", json!({})),
+        ("skills/get", json!({"uri":7})),
+        (
+            "skills/get",
+            json!({"uri":"skill://explore-checkout/SKILL.md","extra":1}),
+        ),
+        (
+            "resources/read",
+            json!({"uri":"skill://explore-checkout/missing.md"}),
+        ),
+        (
+            "resources/read",
+            json!({"uri":"skill://propose-rules/references"}),
+        ),
+        ("resources/read", json!({"uri":"file:///etc/passwd"})),
+        ("resources/read", json!({})),
+        ("skills/list", json!({"cursor":"next"})),
+        ("resources/list", json!({"cursor":"next"})),
+    ];
+    for (method, params) in invalid {
+        id += 1;
+        error(
+            &peer.ask(modern(json!(id), method, params)),
+            -32602,
+            json!(id),
+        );
+    }
+    let resources = peer.ask(modern(json!(100), "resources/list", json!({})));
+    assert_eq!(resources["result"]["resources"], json!([]));
+    let templates = peer.ask(modern(json!(101), "resources/templates/list", json!({})));
+    assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+    peer.assert_success("trellis mcp");
+}
+
+/// #1437: a legacy connection, whose initialize declares no skills or resources, keeps
+/// its method set: the skills and resources methods stay unknown.
+#[test]
+fn legacy_connections_do_not_see_the_skills_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    let mut peer = Peer::start(Some(&root));
+    let init = peer.ask(request(
+        json!(1),
+        "initialize",
+        fixture()["legacyInitialize"].clone(),
+    ));
+    assert_eq!(
+        init["result"]["capabilities"],
+        json!({"tools":{},"prompts":{}})
+    );
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    peer.send_raw(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let uri = json!({"uri":"skill://explore-checkout/SKILL.md"});
+    for (id, method, params) in [
+        (2, "skills/list", json!({})),
+        (3, "skills/get", uri.clone()),
+        (4, "resources/read", uri),
+        (5, "resources/list", json!({})),
+        (6, "resources/templates/list", json!({})),
+    ] {
+        error(
+            &peer.ask(request(json!(id), method, params)),
+            -32601,
+            json!(id),
+        );
+    }
     peer.assert_success("trellis mcp");
 }
 
@@ -2084,6 +2249,7 @@ async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
             "trellis_rules_explain".to_owned(),
             "trellis_show".to_owned(),
             "trellis_endpoints".to_owned(),
+            "trellis_rules_diff".to_owned(),
         ]);
         assert_eq!(names, expected_names);
         let found = peer.ask(call(
@@ -3348,7 +3514,7 @@ fn per_call_selection_admits_unrelated_checkouts() {
 fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
     let catalog: Value =
         serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 13);
+    assert_eq!(catalog.as_array().unwrap().len(), 14);
     for entry in catalog.as_array().unwrap() {
         let defs = &entry["outputSchema"]["$defs"];
         // #864: one `Failure` per tool. An answering `workspace` requires `catchingUp` and
@@ -3388,7 +3554,7 @@ fn git_selection(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-fn git_linked_fixture(temp: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn git_linked_fixture(temp: &Path) -> (PathBuf, PathBuf) {
     let main = temp.join("main");
     git_selection(temp, &["init", "--quiet", main.to_str().unwrap()]);
     git_selection(
@@ -6418,7 +6584,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 37,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 38,
             "{reply}"
         );
     }
@@ -14015,7 +14181,7 @@ fn object_valued_input_refs_declare_type_object() {
     assert!(checked.contains(&"trellis_rules_explain.target".to_owned()));
     assert!(checked.contains(&"trellis_rules_explain.destination".to_owned()));
     assert!(checked.contains(&"trellis_find_symbols.expectedBasis".to_owned()));
-    assert_eq!(checked.len(), 14, "{checked:?}");
+    assert_eq!(checked.len(), 16, "{checked:?}");
     // Nested: the explain destination union and each of its branches say so too.
     let explain = list["result"]["tools"]
         .as_array()

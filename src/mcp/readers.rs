@@ -71,6 +71,8 @@ pub(super) fn architecture_read<'a>(
                 if kind == "check" {
                     architecture::next_calls(&mut payload);
                 }
+                // #1373 review: a hint answers from the checkout and pin this call read.
+                architecture::next_call_context(&mut payload, args);
                 Ok(architecture::envelope_with(id, payload, semantic))
             }
             // Time is left for the owner: wait for it outside this read.

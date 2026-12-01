@@ -37,17 +37,25 @@ impl EvidenceResponse {
         ensure!(
             matches!(
                 kind,
-                "references" | "check" | "explain" | "prompt" | "endpoints" | "apps"
+                "references" | "check" | "explain" | "prompt" | "endpoints" | "apps" | "diff"
             ),
             "invalid_request"
         );
-        let pin = arguments
-            .get("expectedBasis")
-            .map(|value| {
-                serde_json::from_value::<IndexPin>(value.clone())
-                    .map_err(|_| anyhow::anyhow!("invalid_request: expectedBasis"))
-            })
-            .transpose()?;
+        let pin_field = |field: &str| {
+            arguments
+                .get(field)
+                .map(|value| {
+                    serde_json::from_value::<IndexPin>(value.clone())
+                        .map_err(|_| anyhow::anyhow!("invalid_request: {field}"))
+                })
+                .transpose()
+        };
+        let pin = pin_field("expectedBasis")?;
+        // #1373: a diff compares the pinned revision with `base`, which it requires.
+        let base = match kind {
+            "diff" => Some(pin_field("base")?.context("invalid_request: base")?),
+            _ => None,
+        };
         let paths: Vec<String> = arguments
             .get("paths")
             .map(|value| {
@@ -104,6 +112,7 @@ impl EvidenceResponse {
         };
         Ok(ArchitectureArguments {
             pin,
+            base,
             paths,
             prefix,
             apps,
@@ -147,10 +156,50 @@ impl EvidenceResponse {
         } else {
             crate::rules::load(Path::new(self.store.workspace_root()))?
         };
-        if matches!(kind, "check" | "explain") && config.is_none() {
+        if matches!(kind, "check" | "explain" | "diff") && config.is_none() {
             anyhow::bail!("rules_not_found");
         }
         Ok(config)
+    }
+
+    /// A rules diff (#1373): the production instances of `base` and `head`, two cores of the
+    /// same rules file, each evaluated as `rules check` evaluates it, then compared.
+    pub(crate) fn rules_diff_at(
+        &self,
+        parsed: &ArchitectureArguments,
+        config: &crate::rules::Config,
+        base: &ArchitectureCore,
+        head: &ArchitectureCore,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let mut evaluated = Vec::with_capacity(2);
+        for core in [base, head] {
+            let mut side = parsed.clone();
+            side.pin = Some(core.pin);
+            side.base = None;
+            side.sample_limit = crate::rules::DIFF_EVIDENCE;
+            evaluated.push(self.architecture_response_at(
+                "check",
+                &serde_json::Value::Null,
+                &side,
+                Some(config),
+                core,
+                check,
+            )?);
+        }
+        let [before, after] = <[serde_json::Value; 2]>::try_from(evaluated)
+            .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
+        crate::rules::diff(
+            crate::rules::DiffSide {
+                check: &before,
+                standing: base.semantic_standing(),
+            },
+            crate::rules::DiffSide {
+                check: &after,
+                standing: head.semantic_standing(),
+            },
+            check,
+        )
     }
 
     /// The test features a read's reference sites follow (#988): those of the rules file the

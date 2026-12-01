@@ -576,6 +576,13 @@ impl CompletionOutcome {
         }
     }
 }
+/// The typed code a failed request's terminal row records, without its reason (#1442).
+pub(crate) fn failure_code(kind: RequestKind, error: &anyhow::Error) -> &'static str {
+    if error.to_string().starts_with("revision conflict") {
+        return "revision_conflict";
+    }
+    failure::classify(kind, error).0
+}
 #[derive(Clone, Debug)]
 pub(crate) struct PendingCompletion {
     request: Request,

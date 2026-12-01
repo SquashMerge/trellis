@@ -380,6 +380,7 @@ fn a_kept_failure_is_part_of_the_canonical_core() {
         summaries,
         dependencies,
         specifiers,
+        semantic_standing,
     } = core;
     let rules = rules.map(|part| RulesPart {
         content_hash: part.content_hash,
@@ -395,6 +396,7 @@ fn a_kept_failure_is_part_of_the_canonical_core() {
         summaries,
         dependencies,
         specifiers,
+        semantic_standing,
     }
     .canonical()
     .unwrap();

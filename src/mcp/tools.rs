@@ -3,7 +3,7 @@ use super::{IdentityError, OpenedWorkspace, wire};
 use crate::daemon::registry::SelectionError;
 use serde_json::{Value, json};
 
-const TOOLS: [&str; 13] = super::catalog::NAMES;
+const TOOLS: [&str; 14] = super::catalog::NAMES;
 #[derive(Debug)]
 pub struct PreparedTool {
     pub name: String,
@@ -386,9 +386,41 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
         validate: endpoint_args,
         summary: Summary::Count(&[(&["endpoints"], "endpoint rows")], "endpoints"),
     },
+    ToolSpec {
+        name: "trellis_rules_diff",
+        fields: &[
+            "schemaVersion",
+            "workspace",
+            "base",
+            "expectedBasis",
+            "paths",
+            "limit",
+            "offset",
+        ],
+        required: &["schemaVersion", "base"],
+        validate: diff_args,
+        summary: Summary::Count(
+            &[
+                (&["new"], "new deviations"),
+                (&["unconfirmed"], "unconfirmed changes"),
+                (&["fixed"], "fixed deviations"),
+                (&["exceptions"], "exception changes"),
+                (&["unknownBySource"], "unknown reference changes"),
+                (&["unchanged"], "unchanged deviations"),
+            ],
+            "rows",
+        ),
+    },
 ];
 fn spec(name: &str) -> Option<&'static ToolSpec> {
     SPECS.iter().find(|spec| spec.name == name)
+}
+/// The catalog's own spelling of a tool or prompt `name`, for a label that must never echo
+/// a caller's text (#1442).
+pub fn known_name(name: &str) -> Option<&'static str> {
+    spec(name).map(|spec| spec.name).or_else(|| {
+        (name == super::architecture::PROMPT_NAME).then_some(super::architecture::PROMPT_NAME)
+    })
 }
 /// The accepted and required argument fields of a known tool.
 #[cfg(test)]
@@ -418,6 +450,14 @@ fn field_message(name: &str, field: &str) -> &'static str {
             "`status` must be 1 to 3 distinct values from \"conforms\", \"deviates\", \"unknown\""
         }
         (_, "rule") => "`rule` must be a rule name of 1 to 256 bytes, such as \"$layers\"",
+        (_, "base") => {
+            "`base` must be the evidenceBasis object of an earlier result: \
+             {indexGeneration, indexRevision}"
+        }
+        (_, "base:string") => {
+            "`base` must be a JSON object (got a string): the evidenceBasis object of an \
+             earlier result, {indexGeneration, indexRevision}"
+        }
         // A client that stringifies an object argument is told so (#769).
         (_, "expectedBasis:string") => {
             "`expectedBasis` must be a JSON object (got a string): the evidenceBasis object \
@@ -646,6 +686,14 @@ fn reference_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
         return Err(r.bad("status"));
     }
     page(o, r)
+}
+/// `trellis_rules_diff` (#1373): a required `base` pin, then the check's source globs and
+/// paging.
+fn diff_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if !o.get("base").is_some_and(basis) {
+        return Err(r.object("base", "base:string"));
+    }
+    reference_args(o, r)
 }
 fn endpoint_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if !o.get("method").is_none_or(|method| {

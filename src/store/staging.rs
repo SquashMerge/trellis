@@ -763,6 +763,31 @@ pub fn claim_presence(claim: &CapturedClaim) -> (Option<&str>, i64) {
     }
 }
 
+/// A staged claim's canonical envelope, decoded straight into its fields: only `raw` becomes
+/// a `Value`, and no envelope object or key is built and dropped (#1435). The join's size
+/// prepass (`claim_size::measure`) has already admitted the exact canonical shape.
+#[derive(serde::Deserialize)]
+struct StagedEnvelope {
+    #[serde(rename = "cargoTarget", default)]
+    cargo_target: Option<StagedCargoTarget>,
+    #[serde(rename = "positionEncoding", default)]
+    position_encoding: u64,
+    #[serde(default)]
+    raw: serde_json::Value,
+    #[serde(rename = "recordKind")]
+    record_kind: String,
+    #[serde(rename = "relativePath")]
+    relative_path: String,
+}
+
+#[derive(serde::Deserialize)]
+struct StagedCargoTarget {
+    kind: String,
+    package: String,
+    root: String,
+    version: Option<String>,
+}
+
 /// Rebuilds the staged join's view of a claim from its staged row: the parsed envelope and
 /// identity, decoded from the row's borrowed canonical bytes. The join never reads the
 /// canonical bytes again (they stay in the stage), so the claim does not keep a copy.
@@ -773,26 +798,30 @@ pub(crate) fn claim_from_stage(
     language: String,
     artifact_hash: String,
 ) -> Result<CapturedClaim> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(canonical_bytes).context("staged claim")?;
-    let text = |name: &str| {
-        value[name]
-            .as_str()
-            .map(str::to_owned)
-            .context("staged claim")
-    };
-    let record_kind = text("recordKind")?;
-    let relative_path = text("relativePath")?;
-    let position_encoding = u8::try_from(value["positionEncoding"].as_u64().unwrap_or(0))?;
-    let cargo_target = crate::scip_raw::CapturedScipFactV1::cargo_target_from(&value)?;
-    let raw = value["raw"].take();
+    // One UTF-8 check of the whole envelope, instead of one for each string it holds.
+    let text = std::str::from_utf8(canonical_bytes).context("staged claim")?;
+    let envelope: StagedEnvelope = serde_json::from_str(text).context("staged claim")?;
+    let position_encoding = u8::try_from(envelope.position_encoding)?;
+    let cargo_target = envelope
+        .cargo_target
+        .map(|target| {
+            crate::scip_raw::CapturedScipFactV1::checked_cargo_target(
+                crate::scip_raw::cargo_targets::CargoTarget {
+                    kind: target.kind,
+                    root: target.root,
+                    package: target.package,
+                    version: target.version,
+                },
+            )
+        })
+        .transpose()?;
     Ok(CapturedClaim {
         envelope: crate::scip_raw::CapturedScipFactV1 {
             format_version: 1,
-            record_kind,
-            relative_path,
+            record_kind: envelope.record_kind,
+            relative_path: envelope.relative_path,
             position_encoding,
-            raw,
+            raw: envelope.raw,
             cargo_target,
         },
         canonical_bytes: Vec::new(),
