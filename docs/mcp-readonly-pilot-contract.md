@@ -1057,6 +1057,8 @@ meaning, clipping rules and errors unchanged. The three new flat closed inputs a
 | `trellis_rules_check` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,paths?:string[],limit?:UInt,offset?:UInt}` |
 | `trellis_rules_explain` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,rule:string,target:Target,destination?:Destination,limit?:UInt,offset?:UInt}` |
 
+*Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md): a fourth read-only rules tool compares two retained revisions; `toolVersion` 38.*
+
 `Target` is exactly `{sourceSetId,language,path,sid}` with native canonical SID,
 full document identity and indexed checkout-relative path. `rule` is nonempty,
 at most 256 UTF-8 bytes. Sources and rule `target` remain native. `Destination`

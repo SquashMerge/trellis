@@ -83,9 +83,21 @@ pub fn valid_destination(value: &Value) -> bool {
 pub fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "trellis_references" | "trellis_rules_check" | "trellis_rules_explain" | ENDPOINTS
+        "trellis_references" | "trellis_rules_check" | "trellis_rules_explain" | ENDPOINTS | DIFF
     )
 }
+
+/// The #1373 rules diff tool: new and fixed deviations between two retained revisions.
+pub const DIFF: &str = "trellis_rules_diff";
+const DIFF_ENTRY: &str = include_str!("rules_diff_entry.json");
+
+/// The `trellis_rules_diff` catalog entry.
+pub fn diff_entry() -> Value {
+    serde_json::from_str(DIFF_ENTRY).expect("static rules diff catalog entry")
+}
+
+/// Diff rows a `trellis_rules_diff` page holds without a `limit` (#1373).
+pub const DIFF_DEFAULT_ROWS: usize = 20;
 
 /// The #851 endpoints tool: an architecture read of the core's interface extraction.
 pub const ENDPOINTS: &str = "trellis_endpoints";
@@ -105,6 +117,7 @@ pub fn operation(name: &str) -> &'static str {
         "trellis_rules_check" => "check",
         "trellis_rules_explain" => "explain",
         ENDPOINTS => "endpoints",
+        DIFF => "diff",
         PROMPT_NAME => "prompt",
         _ => unreachable!("architecture operation"),
     }
@@ -384,10 +397,22 @@ fn paged_fields(name: &str) -> &'static [&'static str] {
         ]
     } else if name == ENDPOINTS {
         &["endpoints"]
+    } else if name == DIFF {
+        &DIFF_FIELDS
     } else {
         &["instances", "testOnly", "unassigned", "externalPackages"]
     }
 }
+
+/// The paged arrays of a rules diff (#1373), in page order: what a reader acts on first.
+const DIFF_FIELDS: [&str; 6] = [
+    "new",
+    "unconfirmed",
+    "fixed",
+    "exceptions",
+    "unknownBySource",
+    "unchanged",
+];
 
 /// The paged arrays that hold rule instances.
 fn is_instance_field(field: &str) -> bool {
@@ -624,7 +649,8 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     let mut next = None;
     for (index, (field, mut item)) in items.into_iter().enumerate().skip(offset as usize) {
         let instance = is_instance_field(field);
-        let limited = instance || matches!(field, "groups" | "endpoints");
+        let limited =
+            instance || matches!(field, "groups" | "endpoints") || DIFF_FIELDS.contains(&field);
         if limited && instance_limit.is_some_and(|limit| shown >= limit) {
             next = Some(index as u64);
             break;
@@ -866,6 +892,9 @@ impl Paging {
             } else if endpoints {
                 // #851: `limit` counts endpoint rows.
                 Some(limit.map_or(ENDPOINTS_DEFAULT_ROWS, |limit| limit as usize))
+            } else if name == DIFF {
+                // #1373: `limit` counts diff rows.
+                Some(limit.map_or(DIFF_DEFAULT_ROWS, |limit| limit as usize))
             } else if group.is_some() {
                 limit.map(|limit| limit as usize)
             } else {

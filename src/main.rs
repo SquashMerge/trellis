@@ -186,6 +186,9 @@ struct RulesArgs {
 #[derive(Subcommand)]
 enum RulesCommand {
     Check(RulesCheckArgs),
+    /// New and fixed deviations between two retained revisions (#1373), under the
+    /// checkout's current rules file. Fails when the later revision adds a deviation.
+    Diff(RulesDiffArgs),
 }
 #[derive(Args)]
 struct RulesCheckArgs {
@@ -197,6 +200,22 @@ struct RulesCheckArgs {
     #[arg(long)]
     pin: Option<String>,
     /// Source path glob; target evidence is not restricted.
+    #[arg(long = "path")]
+    paths: Vec<String>,
+}
+#[derive(Args)]
+struct RulesDiffArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    #[arg(long, default_value = "json", value_parser = ["json"])]
+    format: String,
+    /// The earlier revision, a full index generation:revision pair the index still retains.
+    #[arg(long)]
+    base: String,
+    /// The later revision, generation:revision; omitted means the admitted head.
+    #[arg(long)]
+    pin: Option<String>,
+    /// Source path glob; both revisions are compared for those sources only.
     #[arg(long = "path")]
     paths: Vec<String>,
 }

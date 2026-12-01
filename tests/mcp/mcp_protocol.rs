@@ -620,6 +620,22 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
                     + data["tests"].as_array().unwrap().len(),
                 "edges",
             )
+        } else if data.get("rulesDiffVersion").is_some() {
+            (
+                "trellis_rules_diff",
+                [
+                    "new",
+                    "unconfirmed",
+                    "fixed",
+                    "exceptions",
+                    "unknownBySource",
+                    "unchanged",
+                ]
+                .iter()
+                .map(|field| data[*field].as_array().unwrap().len())
+                .sum(),
+                "rows",
+            )
         } else if data.get("rulesVersion").is_some() {
             (
                 if text.starts_with("trellis_rules_explain:") {
@@ -1146,7 +1162,7 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
         let response = peer.ask(list);
         let catalog: Value =
             serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-        assert_eq!(catalog.as_array().unwrap().len(), 13);
+        assert_eq!(catalog.as_array().unwrap().len(), 14);
         let expected_list = |id: Value| {
             let result = if legacy {
                 json!({"tools":catalog})
@@ -1329,7 +1345,7 @@ fn framing_ids_negotiation_and_application_validation() {
     for spelling in [r#""\u00e9""#, r#""é""#, r#""\ud83d\ude00""#, r#""😀""#] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{spelling},"method":"tools/list","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
         let v = peer.reply();
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 14);
     }
     for n in ["1e0", "1.0", "-0", "9007199254740991", "-9007199254740991"] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{n},"method":"server/discover","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
@@ -1434,7 +1450,7 @@ fn legacy_title_recovery_max_id_and_root_selection() {
             .as_array()
             .unwrap()
             .len(),
-        13
+        14
     );
     peer.assert_success("trellis mcp");
     // Topology overlap is refused before marker attachment.
@@ -2084,6 +2100,7 @@ async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
             "trellis_rules_explain".to_owned(),
             "trellis_show".to_owned(),
             "trellis_endpoints".to_owned(),
+            "trellis_rules_diff".to_owned(),
         ]);
         assert_eq!(names, expected_names);
         let found = peer.ask(call(
@@ -3348,7 +3365,7 @@ fn per_call_selection_admits_unrelated_checkouts() {
 fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
     let catalog: Value =
         serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 13);
+    assert_eq!(catalog.as_array().unwrap().len(), 14);
     for entry in catalog.as_array().unwrap() {
         let defs = &entry["outputSchema"]["$defs"];
         // #864: one `Failure` per tool. An answering `workspace` requires `catchingUp` and
@@ -6418,7 +6435,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 37,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 38,
             "{reply}"
         );
     }
@@ -14015,7 +14032,7 @@ fn object_valued_input_refs_declare_type_object() {
     assert!(checked.contains(&"trellis_rules_explain.target".to_owned()));
     assert!(checked.contains(&"trellis_rules_explain.destination".to_owned()));
     assert!(checked.contains(&"trellis_find_symbols.expectedBasis".to_owned()));
-    assert_eq!(checked.len(), 14, "{checked:?}");
+    assert_eq!(checked.len(), 16, "{checked:?}");
     // Nested: the explain destination union and each of its branches say so too.
     let explain = list["result"]["tools"]
         .as_array()

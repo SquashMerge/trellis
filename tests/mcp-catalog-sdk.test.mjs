@@ -45,7 +45,7 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
   for (const result of [{messages}, {resultType: "complete", messages}]) {
     assert.ok(GetPromptResultSchema.safeParse(result).success);
   }
-  assert.equal(tools.length, 13);
+  assert.equal(tools.length, 14);
   assert.ok(!tools.some(tool => tool.name === "trellis_propose_rules"));
 });
 
@@ -54,15 +54,15 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the thirteen-tool order and unchanged schemas are explicit", () => {
+test("the fourteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
     "trellis_read_source", "trellis_call_graph", "trellis_references", "trellis_rules_check",
-    "trellis_rules_explain", "trellis_show", "trellis_endpoints",
+    "trellis_rules_explain", "trellis_show", "trellis_endpoints", "trellis_rules_diff",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 37);
+  assert.equal(describe.toolVersion.const, 38);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -372,7 +372,7 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
     "input_bounds_exceeded"];
   const reasons = ["not_absolute", "not_checkout", "identity_changed", "unavailable"];
   const architecture = ["trellis_references", "trellis_rules_check", "trellis_rules_explain",
-    "trellis_endpoints"];
+    "trellis_endpoints", "trellis_rules_diff"];
   // #851: an `app` filter of these fails as the rules check does, and answers `building`
   // while the core builds (#1278).
   const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph"];
