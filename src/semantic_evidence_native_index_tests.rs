@@ -36,8 +36,8 @@ fn artifact(n: usize) -> (native::Artifact, Vec<u8>) {
     let declaration = native::Declaration {
         role: native::DeclarationRole::Production,
         syntax_id: owner.clone(),
-        document: key.clone(),
-        revision_id: revision.clone(),
+        document: key.clone().into(),
+        revision_id: revision.clone().into(),
         kind: "function".into(),
         name: Some("main".into()),
         lookup_key: Some("main".into()),
@@ -66,8 +66,8 @@ fn artifact(n: usize) -> (native::Artifact, Vec<u8>) {
             id: format!("occ:v2:{}", hex(i)),
             owner_syntax_id: owner.clone(),
             ordinal: i,
-            document: key.clone(),
-            revision_id: revision.clone(),
+            document: key.clone().into(),
+            revision_id: revision.clone().into(),
             range: range(line(i), line(i) + 3),
             callee_range: Some(range(line(i), line(i) + 1)),
             spelling: Some("f".into()),
@@ -80,8 +80,8 @@ fn artifact(n: usize) -> (native::Artifact, Vec<u8>) {
             id: format!("occ:v2:{}", hex(n + i)),
             owner_syntax_id: owner.clone(),
             ordinal: i,
-            document: key.clone(),
-            revision_id: revision.clone(),
+            document: key.clone().into(),
+            revision_id: revision.clone().into(),
             range: range(line(i), line(i) + 1),
             spelling: "f".into(),
             lookup_key: "f".into(),
@@ -241,8 +241,8 @@ fn row(r: &native::Reference, site: ReferenceSite, role: Role) -> Reference {
         id: r.id.clone(),
         owner_syntax_id: r.owner_syntax_id.clone(),
         ordinal: r.ordinal,
-        document: r.document.clone(),
-        revision_id: r.revision_id.clone(),
+        document: (*r.document).clone(),
+        revision_id: r.revision_id.to_string(),
         range: r.range.clone(),
         spelling: r.spelling.clone(),
         lookup_key: r.lookup_key.clone(),
@@ -385,15 +385,15 @@ fn admitted_bytes_bound_what_the_index_allocates() {
         rekey(&mut document.key);
         many.revision.documents.push(document);
         for mut d in one.declarations.clone() {
-            rekey(&mut d.document);
+            rekey(std::sync::Arc::make_mut(&mut d.document));
             many.declarations.push(d);
         }
         for mut c in one.calls.clone() {
-            rekey(&mut c.document);
+            rekey(std::sync::Arc::make_mut(&mut c.document));
             many.calls.push(c);
         }
         for mut r in one.references.clone() {
-            rekey(&mut r.document);
+            rekey(std::sync::Arc::make_mut(&mut r.document));
             many.references.push(r);
         }
         let mut report = one.capability_reports[0].clone();
@@ -618,9 +618,24 @@ fn with_root_modules(count: usize, language: &str, source: &[u8]) -> native::Art
         .documents
         .iter_mut()
         .map(|d| &mut d.key)
-        .chain(native.declarations.iter_mut().map(|d| &mut d.document))
-        .chain(native.calls.iter_mut().map(|c| &mut c.document))
-        .chain(native.references.iter_mut().map(|r| &mut r.document))
+        .chain(
+            native
+                .declarations
+                .iter_mut()
+                .map(|d| std::sync::Arc::make_mut(&mut d.document)),
+        )
+        .chain(
+            native
+                .calls
+                .iter_mut()
+                .map(|c| std::sync::Arc::make_mut(&mut c.document)),
+        )
+        .chain(
+            native
+                .references
+                .iter_mut()
+                .map(|r| std::sync::Arc::make_mut(&mut r.document)),
+        )
         .chain(
             native
                 .capability_reports

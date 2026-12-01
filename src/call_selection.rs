@@ -230,7 +230,7 @@ fn select_binding<'a>(
         .call_bindings
         .iter()
         .filter(|b| b.call_id.as_deref() == Some(call.id.as_str()))
-        .filter(|b| b.join.anchor.document == call.document)
+        .filter(|b| b.join.anchor.document == *call.document)
         .filter_map(|b| Some((b, semantic.provenance.get(&b.provenance_id)?)))
         .collect();
     // A call has one row per producer fact that joins it (contract-v1: "their separate

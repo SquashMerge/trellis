@@ -61,7 +61,7 @@ fn answer(calls: u64, padding: usize) -> GraphAnswer {
     let declaration = native::Declaration {
         role: native::DeclarationRole::Production,
         syntax_id: sid(1),
-        document: key.clone(),
+        document: key.clone().into(),
         revision_id: REV.into(),
         kind: "function".into(),
         name: Some(name.clone()),
@@ -91,7 +91,7 @@ fn answer(calls: u64, padding: usize) -> GraphAnswer {
             id: format!("occ:v2:{:032x}", 100 + i),
             owner_syntax_id: sid(1),
             ordinal: i as usize,
-            document: key.clone(),
+            document: key.clone().into(),
             revision_id: REV.into(),
             range: native::Range {
                 start: 10 + i as usize,

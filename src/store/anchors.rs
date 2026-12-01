@@ -69,8 +69,8 @@ pub fn capture_anchor(
         .collect::<Result<Vec<_>>>()?;
     let anchor = DurableAnchor {
         syntax_id: focused.syntax_id.clone(),
-        document: focused.document.clone(),
-        captured_revision_id: focused.revision_id.clone(),
+        document: (*focused.document).clone(),
+        captured_revision_id: focused.revision_id.to_string(),
         header_hash: focused_header_hash.clone(),
         sibling_group_hash: sibling_group_hash(&headers)?,
         sibling_count: headers.len(),
@@ -156,7 +156,7 @@ pub fn audit_anchor(
         "invalid current anchor identity"
     );
     ensure!(
-        current.document == anchor.document && current.revision_id == current_revision_id,
+        *current.document == anchor.document && *current.revision_id == *current_revision_id,
         "invalid current anchor document/revision"
     );
     if header_hash(&current.header)? != anchor.header_hash {
@@ -166,7 +166,7 @@ pub fn audit_anchor(
     ensure!(
         group
             .iter()
-            .all(|row| row.document == anchor.document && row.revision_id == current_revision_id),
+            .all(|row| *row.document == anchor.document && *row.revision_id == *current_revision_id),
         "invalid current anchor group association"
     );
     let headers = group

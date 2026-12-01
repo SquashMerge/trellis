@@ -138,3 +138,124 @@ fn declared_inventory_authenticates_captured_components_and_refuses_unproven_reu
         .is_err()
     );
 }
+
+/// #1431: rows hold their document's key, native revision ID and proof ID as one shared
+/// copy, and still serialize each as the plain value in its place: the stored and wire
+/// forms are unchanged, and a decoded row equals the shared one.
+#[test]
+fn shared_row_identity_serializes_as_plain_values() {
+    let identity = RowIdentity::new(
+        DocumentKey {
+            source_set_id: "source-set:v1:root".into(),
+            language: "javascript".into(),
+            path: "a.js".into(),
+        },
+        "revision:v2:r1",
+        "native-proof:v1:p",
+    );
+    let range = Range { start: 0, end: 3 };
+    let call = Call {
+        id: "occ:v2:call".into(),
+        owner_syntax_id: "sid:v1:owner".into(),
+        ordinal: 0,
+        document: identity.document.clone(),
+        revision_id: identity.revision_id.clone(),
+        range: range.clone(),
+        callee_range: None,
+        spelling: Some("f".into()),
+        region_ids: vec![],
+        provenance_id: identity.provenance_id.clone(),
+    };
+    let region = ControlRegion {
+        id: "occ:v2:region".into(),
+        owner_syntax_id: "sid:v1:owner".into(),
+        ordinal: 0,
+        document: identity.document.clone(),
+        revision_id: identity.revision_id.clone(),
+        kind: "if".into(),
+        range: range.clone(),
+        parent_id: None,
+        arm: None,
+        provenance_id: identity.provenance_id.clone(),
+    };
+    let reference = Reference {
+        id: "occ:v2:reference".into(),
+        owner_syntax_id: "sid:v1:owner".into(),
+        ordinal: 0,
+        document: identity.document.clone(),
+        revision_id: identity.revision_id.clone(),
+        range: range.clone(),
+        spelling: "f".into(),
+        lookup_key: "f".into(),
+        provenance_id: identity.provenance_id.clone(),
+    };
+    let declaration = Declaration {
+        role: DeclarationRole::Production,
+        syntax_id: "sid:v1:owner".into(),
+        document: identity.document.clone(),
+        revision_id: identity.revision_id.clone(),
+        kind: "module".into(),
+        name: None,
+        lookup_key: None,
+        ancestors: vec![],
+        key: Key {
+            kind: "module".into(),
+            name: None,
+            signature: None,
+            ordinal: 0,
+        },
+        range,
+        name_range: None,
+        header: Header {
+            kind: "module".into(),
+            name: None,
+            modifiers: vec![],
+            type_parameters: vec![],
+            parameters: vec![],
+            result_type: None,
+            bases: vec![],
+        },
+        provenance_id: identity.provenance_id.clone(),
+    };
+    // Four rows, one copy of each value.
+    assert_eq!(Arc::strong_count(&identity.document), 5);
+    assert_eq!(Arc::strong_count(&identity.revision_id), 5);
+    assert_eq!(Arc::strong_count(&identity.provenance_id), 5);
+    let document = r#""document":{"sourceSetId":"source-set:v1:root","language":"javascript","path":"a.js"},"revisionId":"revision:v2:r1""#;
+    let proof = r#""provenanceId":"native-proof:v1:p""#;
+    assert_eq!(
+        serde_json::to_string(&call).unwrap(),
+        format!(
+            r#"{{"id":"occ:v2:call","ownerSyntaxId":"sid:v1:owner","ordinal":0,{document},"range":{{"start":0,"end":3}},"calleeRange":null,"spelling":"f","regionIds":[],{proof}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::to_string(&region).unwrap(),
+        format!(
+            r#"{{"id":"occ:v2:region","ownerSyntaxId":"sid:v1:owner","ordinal":0,{document},"kind":"if","range":{{"start":0,"end":3}},"parentId":null,"arm":null,{proof}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::to_string(&reference).unwrap(),
+        format!(
+            r#"{{"id":"occ:v2:reference","ownerSyntaxId":"sid:v1:owner","ordinal":0,{document},"range":{{"start":0,"end":3}},"spelling":"f","lookupKey":"f",{proof}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::to_string(&declaration).unwrap(),
+        format!(
+            r#"{{"role":"production","syntaxId":"sid:v1:owner",{document},"kind":"module","name":null,"lookupKey":null,"ancestors":[],"key":{{"kind":"module","name":null,"signature":null,"ordinal":0}},"range":{{"start":0,"end":3}},"nameRange":null,"header":{{"kind":"module","name":null,"modifiers":[],"typeParameters":[],"parameters":[],"resultType":null,"bases":[]}},{proof}}}"#
+        )
+    );
+    let decoded: Call = serde_json::from_str(&serde_json::to_string(&call).unwrap()).unwrap();
+    assert_eq!(decoded, call);
+    let decoded: ControlRegion =
+        serde_json::from_str(&serde_json::to_string(&region).unwrap()).unwrap();
+    assert_eq!(decoded, region);
+    let decoded: Reference =
+        serde_json::from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
+    assert_eq!(decoded, reference);
+    let decoded: Declaration =
+        serde_json::from_str(&serde_json::to_string(&declaration).unwrap()).unwrap();
+    assert_eq!(decoded, declaration);
+}

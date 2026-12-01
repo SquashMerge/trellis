@@ -1978,6 +1978,22 @@ fn assert_same_read_a(kept: &ArchitectureInput, full: &ArchitectureInput) {
         assert_eq!(format!("{:?}", a.semantic), format!("{:?}", b.semantic));
     }
     assert_eq!(kept.regions, full.regions);
+    // #1431: each document's rows share one copy of its key, native revision ID and proof
+    // ID, whether read in full or restored from a kept document, packed or not.
+    for read in [kept, full] {
+        assert_eq!(read.snapshot.documents.len(), read.regions.len());
+        for (document, regions) in read.snapshot.documents.iter().zip(&read.regions) {
+            assert!(
+                crate::architecture_inputs::shares_identity(
+                    &document.declarations,
+                    &document.calls,
+                    regions
+                ),
+                "{:?}",
+                document.key
+            );
+        }
+    }
     assert_eq!(format!("{:?}", a.manifests), format!("{:?}", b.manifests));
     assert_eq!(
         format!("{:?}", a.root_tsconfig),
@@ -2102,8 +2118,9 @@ fn architecture_kept_read_a_equals_a_full_read_a_at_a_new_revision() {
             let kept = kept.lock().unwrap();
             let native = kept.native.as_ref().unwrap();
             assert_eq!(native.documents.len(), all.len());
-            // #1313: kept rows hold no copies of their document's key, revision or proof ID; the
-            // reads below refill them.
+            // Kept rows hold no copies of their document's key, revision or proof ID of their
+            // own: plain rows share one (#1431), packed rows leave them out (#1313). The reads
+            // below give them the values of their revision.
             assert!(
                 native
                     .documents
@@ -2151,7 +2168,7 @@ fn architecture_kept_read_a_equals_a_full_read_a_at_a_new_revision() {
             clean
                 .declarations
                 .iter()
-                .all(|declaration| declaration.revision_id == delta.fingerprints.native_revision)
+                .all(|declaration| *declaration.revision_id == *delta.fingerprints.native_revision)
         );
     }
 }

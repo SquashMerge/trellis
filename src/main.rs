@@ -517,16 +517,23 @@ async fn main() -> Result<()> {
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // A closed stderr must not turn a log line into a panic in a daemon loop.
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "trellis=info".into()),
+                .unwrap_or_else(|_| "trellis=info,opentelemetry=warn".into()),
         )
         .init();
     if let Command::Daemon(args) = &command {
         return match args.command {
             None => {
                 exec_with_requested_allocator()?;
-                run_daemon().await
+                let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Daemon);
+                let result = run_daemon().await;
+                #[cfg(feature = "test-support")]
+                trellis::telemetry::report_for_tests(trellis::telemetry::Process::Daemon);
+                drop(telemetry);
+                result
             }
             Some(DaemonCommand::Stop) => print_json(&stop_existing_daemon()?),
         };
@@ -563,9 +570,15 @@ async fn main() -> Result<()> {
             let socket = socket_path()?;
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
-            client::relay_stdio(stream, &identity, |deadline| {
+            let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Mcp);
+            let relayed = client::relay_stdio(stream, &identity, |deadline| {
                 client::connect_or_start_until(&socket, start_daemon, deadline)
-            })?;
+            });
+            #[cfg(feature = "test-support")]
+            trellis::telemetry::report_for_tests(trellis::telemetry::Process::Mcp);
+            // The last spans flush, bounded, before the process exits.
+            drop(telemetry);
+            relayed?;
         }
         Command::Model(args) => model_command(args).await?,
         Command::Producer(ProducerCommand {
@@ -1188,10 +1201,19 @@ async fn run_daemon() -> Result<()> {
             Ok("econnaborted") => Some(libc::ECONNABORTED),
             _ => None,
         };
+    // The first error of serving and of shutting down. No error skips a later step: on every
+    // path ingress is ended and joined before the single drain of resident servers, so no
+    // admitted work can activate a runtime after the drain's snapshot (#1420).
+    let mut first_error: Option<anyhow::Error> = None;
     let stop = loop {
         tokio::select! {
             stop = stop_receiver.recv() => break stop,
-            result = &mut idle => { result.map_err(|e| anyhow::anyhow!("{}", e.reason()))?; break None; }
+            result = &mut idle => {
+                if let Err(error) = result {
+                    first_error = Some(anyhow::anyhow!("{}", error.reason()));
+                }
+                break None;
+            }
             () = &mut owner_gone => break None,
             completed = connections.join_next_with_id(), if !connections.is_empty() => {
                 if let Some(completed) = completed {
@@ -1229,8 +1251,18 @@ async fn run_daemon() -> Result<()> {
                     }
                 };
                 let accepted_at = Instant::now();
-                let stream = stream.into_std()?;
-                stream.set_nonblocking(false)?;
+                let admitted = stream.into_std().and_then(|stream| {
+                    stream.set_nonblocking(false)?;
+                    let tracked = stream.try_clone()?;
+                    Ok((stream, tracked))
+                });
+                let (stream, tracked) = match admitted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        first_error = Some(error.into());
+                        break None;
+                    }
+                };
                 let registry = registry.clone();
                 let browser = browser.clone();
                 let search = search.clone();
@@ -1239,7 +1271,7 @@ async fn run_daemon() -> Result<()> {
                     browser_shutdown: browser_shutdown.clone(),
                     stop_sender: stop_sender.clone(),
                 };
-                sockets.insert(id, stream.try_clone()?);
+                sockets.insert(id, tracked);
                 let task = connections.spawn_blocking(move || {
                     let _ = dispatch_connection(stream, id, registry, browser, search, control, accepted_at);
                 });
@@ -1279,18 +1311,32 @@ async fn run_daemon() -> Result<()> {
                 let _ = hook.write_all(b"S");
             }
         }
-        registry::CheckoutRegistry::cancel_producers(registry.clone()).await?;
+        if let Err(error) = registry::CheckoutRegistry::cancel_producers(registry.clone()).await {
+            first_error.get_or_insert(error);
+        }
     }
     stop_daemon_connections(&browser_shutdown, &mut connections).await;
-    browser.lock().await.finish_owned().await?;
-    if stop.is_some() {
-        registry::CheckoutRegistry::shutdown(registry.clone()).await?;
+    if let Err(error) = browser.lock().await.finish_owned().await {
+        first_error.get_or_insert(error);
     }
-    drop(browser);
-    drop(registry);
-    stopping.abort();
-    let _ = stopping.await;
-    drop(owner);
+    if stop.is_some()
+        && let Err(error) = registry::CheckoutRegistry::shutdown(registry.clone()).await
+    {
+        first_error.get_or_insert(error);
+    }
+    // Ingress is ended and joined: the drain's snapshot is the last word.
+    daemon_epilogue(
+        first_error.map_or(Ok(()), Err),
+        registry::CheckoutRegistry::wait_resident_servers(registry.clone()),
+        async move {
+            drop(browser);
+            drop(registry);
+            stopping.abort();
+            let _ = stopping.await;
+            drop(owner);
+        },
+    )
+    .await?;
     if let Some(mut stop) = stop {
         // Acknowledgment proves this elected owner released its socket/lock.
         // Another client may already be starting a successor.
@@ -1304,6 +1350,20 @@ async fn run_daemon() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The one exit of an elected daemon once its registry exists (#1420), on the normal path and
+/// on every error path, after ingress is ended and joined: `drain` (every resident server
+/// stopped and its record settled) runs before `release` gives up the socket and election
+/// lock, and the first error, the serving one before the drain's, is returned only after both.
+async fn daemon_epilogue(
+    served: Result<()>,
+    drain: impl std::future::Future<Output = Result<()>>,
+    release: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let drained = drain.await;
+    release.await;
+    served.and(drained)
 }
 
 /// A candidate that lost the election exits 0; say why on stderr (#1293).
@@ -1697,4 +1757,54 @@ fn metrics_test_duration(name: &str) -> Option<Duration> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
+}
+
+#[cfg(test)]
+mod daemon_epilogue_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Run the epilogue with a serving result and a drain result, recording the order of the
+    /// drain and the release.
+    fn run(served: Result<()>, drained: Result<()>) -> (Result<()>, Vec<&'static str>) {
+        let order = Mutex::new(Vec::new());
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(daemon_epilogue(
+                served,
+                async {
+                    order.lock().unwrap().push("drain");
+                    drained
+                },
+                async {
+                    order.lock().unwrap().push("release");
+                },
+            ));
+        (result, order.into_inner().unwrap())
+    }
+
+    /// The normal exit and every error exit drain the resident servers before the socket and
+    /// election lock are released, and the serving error wins (#1420).
+    #[test]
+    fn every_exit_drains_before_release_and_keeps_the_first_error() {
+        let (result, order) = run(Ok(()), Ok(()));
+        assert!(result.is_ok());
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(Err(anyhow::anyhow!("accept failed: EMFILE")), Ok(()));
+        assert_eq!(result.unwrap_err().to_string(), "accept failed: EMFILE");
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(
+            Err(anyhow::anyhow!("finish_owned failed")),
+            Err(anyhow::anyhow!("drain failed")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "finish_owned failed");
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(Ok(()), Err(anyhow::anyhow!("drain failed")));
+        assert_eq!(result.unwrap_err().to_string(), "drain failed");
+        assert_eq!(order, ["drain", "release"]);
+    }
 }

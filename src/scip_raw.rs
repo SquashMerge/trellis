@@ -163,17 +163,25 @@ impl CapturedScipFactV1 {
             _ => None,
         };
         match (text("kind"), text("package"), text("root"), version) {
-            (Some(kind), Some(package), Some(root), Some(version))
-                if cargo_targets::TARGET_KINDS.contains(&kind) && valid_path(root) =>
-            {
-                Ok(Some(CargoTarget {
+            (Some(kind), Some(package), Some(root), Some(version)) => {
+                Self::checked_cargo_target(CargoTarget {
                     kind: kind.to_owned(),
                     root: root.to_owned(),
                     package: package.to_owned(),
                     version,
-                }))
+                })
+                .map(Some)
             }
             _ => Err(invalid("cargo target")),
+        }
+    }
+
+    /// A `cargoTarget` read back from its fields: a known kind and a valid root path.
+    pub fn checked_cargo_target(target: CargoTarget) -> Result<CargoTarget, ScipCaptureError> {
+        if cargo_targets::TARGET_KINDS.contains(&target.kind.as_str()) && valid_path(&target.root) {
+            Ok(target)
+        } else {
+            Err(invalid("cargo target"))
         }
     }
 }

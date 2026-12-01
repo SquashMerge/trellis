@@ -9634,7 +9634,7 @@ fn write_native(
             .context("native call missing document")?
             .0;
         let document = documents_by_key
-            .get(&c.document)
+            .get(&*c.document)
             .copied()
             .context("native call missing validated document")?;
         // These versions were inserted above from the admitted captured files.
@@ -10867,6 +10867,9 @@ pub(crate) struct V8NativeScope {
     pub(crate) key: crate::native_records::DocumentKey,
     pub(crate) native_revision_id: String,
     pub(crate) producer_id: String,
+    /// The identity every row read through this scope shares, made on first use (#1431),
+    /// so a document's declarations, calls, regions and references hold one copy.
+    identity: OnceLock<crate::native_records::RowIdentity>,
 }
 impl V8NativeScope {
     /// A scope built field by field, for the query-layer tests that read through one.
@@ -10886,10 +10889,31 @@ impl V8NativeScope {
             key,
             native_revision_id,
             producer_id,
+            identity: OnceLock::new(),
         }
     }
     pub(crate) fn proof_id(&self) -> String {
         native_proof_id(&self.producer_id, &self.key, &self.native_revision_id)
+    }
+    /// The identity every row read through this scope shares (#1431): the document's key,
+    /// its native revision ID and its proof ID, unless [`Self::sharing`] gave another.
+    pub(crate) fn row_identity(&self) -> crate::native_records::RowIdentity {
+        self.identity
+            .get_or_init(|| {
+                crate::native_records::RowIdentity::new(
+                    self.key.clone(),
+                    &self.native_revision_id,
+                    &self.proof_id(),
+                )
+            })
+            .clone()
+    }
+    /// This scope, with its rows read under `identity` instead of their own.
+    pub(crate) fn sharing(self, identity: crate::native_records::RowIdentity) -> Self {
+        Self {
+            identity: OnceLock::from(identity),
+            ..self
+        }
     }
 }
 
@@ -10983,6 +11007,7 @@ pub(crate) fn v8_native_scope_for(
             key: key.clone(),
             native_revision_id,
             producer_id,
+            identity: OnceLock::new(),
         },
     ))
 }
@@ -11162,6 +11187,22 @@ fn decode_read_a<D: Decode<FetchedDocument>>(
     Ok(Ok(()))
 }
 impl<T, F: FnOnce(Option<&dyn Fn() -> bool>) -> Result<T> + Send> Decode<T> for F {}
+/// A decoder of one document's native rows, which share the identity it is given (#1431).
+trait DecodeRows<T>:
+    FnOnce(Option<&dyn Fn() -> bool>, &crate::native_records::RowIdentity) -> Result<T> + Send
+{
+}
+impl<T, F> DecodeRows<T> for F where
+    F: FnOnce(Option<&dyn Fn() -> bool>, &crate::native_records::RowIdentity) -> Result<T> + Send
+{
+}
+/// Pin a rows decoder's argument lifetimes, as [`decoder`] does.
+fn rows_decoder<T, F>(decode: F) -> F
+where
+    F: FnOnce(Option<&dyn Fn() -> bool>, &crate::native_records::RowIdentity) -> Result<T>,
+{
+    decode
+}
 /// Pin a decoder's argument lifetime: any `progress` borrow, not one inferred.
 fn decoder<T, F>(decode: F) -> F
 where
@@ -11228,7 +11269,7 @@ fn fetch_native_declarations_v8(
     db: &Connection,
     scope: &V8NativeScope,
     progress: Option<&dyn Fn() -> bool>,
-) -> Result<impl Decode<Vec<crate::native_records::Declaration>> + use<>> {
+) -> Result<impl DecodeRows<Vec<crate::native_records::Declaration>> + use<>> {
     optional_hint_check(progress)?;
     let v = &scope.vid;
     let rows0 = db.prepare_cached("SELECT syntax_id,ordinal,type_name FROM native_version_own_signature_types WHERE vid=?1 ORDER BY syntax_id,ordinal")?
@@ -11280,8 +11321,7 @@ fn fetch_native_declarations_v8(
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let scope = scope.clone();
-    Ok(decoder(move |progress| {
+    Ok(rows_decoder(move |progress, identity| {
         use crate::native_records::{Declaration, Header, Key, Parameter, Range};
         optional_hint_check(progress)?;
         let mut own_types: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -11374,7 +11414,6 @@ fn fetch_native_declarations_v8(
                     variadic,
                 });
         }
-        let proof = scope.proof_id();
         // One row per declaration: exact capacity, since an Architecture owner keeps these
         // rows between builds (#1313).
         let mut result = Vec::with_capacity(rows6.len());
@@ -11461,8 +11500,8 @@ fn fetch_native_declarations_v8(
             result.push(Declaration {
                 role,
                 syntax_id: id.clone(),
-                document: scope.key.clone(),
-                revision_id: scope.native_revision_id.clone(),
+                document: identity.document.clone(),
+                revision_id: identity.revision_id.clone(),
                 kind,
                 name,
                 lookup_key: lookup,
@@ -11478,7 +11517,7 @@ fn fetch_native_declarations_v8(
                 header: headers
                     .remove(&id)
                     .ok_or_else(|| SelectedIntegrity("missing native header".into()))?,
-                provenance_id: proof.clone(),
+                provenance_id: identity.provenance_id.clone(),
             });
         }
         selected_ensure!(
@@ -11534,7 +11573,8 @@ fn read_native_declarations_v8_inner(
     all_lookup_keys: bool,
     progress: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<crate::native_records::Declaration>> {
-    let mut result = fetch_native_declarations_v8(db, scope, progress)?(progress)?;
+    let mut result =
+        fetch_native_declarations_v8(db, scope, progress)?(progress, &scope.row_identity())?;
     if !all_lookup_keys {
         result.retain(|d| d.lookup_key.as_deref() == lookup_key);
     }
@@ -11585,7 +11625,7 @@ fn fetch_native_calls_v8(
     db: &Connection,
     scope: &V8NativeScope,
     progress: Option<&dyn Fn() -> bool>,
-) -> Result<impl Decode<Vec<crate::native_records::Call>> + use<>> {
+) -> Result<impl DecodeRows<Vec<crate::native_records::Call>> + use<>> {
     optional_hint_check(progress)?;
     let version = &scope.vid;
     let rows0 = db
@@ -11622,8 +11662,7 @@ fn fetch_native_calls_v8(
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let scope = scope.clone();
-    Ok(decoder(move |progress| {
+    Ok(rows_decoder(move |progress, identity| {
         optional_hint_check(progress)?;
         use crate::native_records::{Call, Range};
         let mut known = BTreeSet::new();
@@ -11637,7 +11676,6 @@ fn fetch_native_calls_v8(
             let (id, owner) = row;
             region_owner.insert(id, owner);
         }
-        let proof = scope.proof_id();
         // One row per call: exact capacity, as for declarations (#1313).
         let mut calls: Vec<Call> = Vec::with_capacity(rows2.len());
         let mut indexes: BTreeMap<String, usize> = BTreeMap::new();
@@ -11657,7 +11695,7 @@ fn fetch_native_calls_v8(
                 callee_lookup_key,
             ) = row;
             selected_ensure!(
-                language == scope.key.language,
+                language == identity.document.language,
                 "native call document mismatch"
             );
             selected_ensure!(
@@ -11692,8 +11730,8 @@ fn fetch_native_calls_v8(
                 owner_syntax_id: call_owner,
                 ordinal: usize::try_from(ordinal)
                     .map_err(|error| SelectedIntegrity(error.to_string()))?,
-                document: scope.key.clone(),
-                revision_id: scope.native_revision_id.clone(),
+                document: identity.document.clone(),
+                revision_id: identity.revision_id.clone(),
                 range: Range {
                     start: usize::try_from(start)
                         .map_err(|error| SelectedIntegrity(error.to_string()))?,
@@ -11703,7 +11741,7 @@ fn fetch_native_calls_v8(
                 callee_range,
                 spelling,
                 region_ids: vec![],
-                provenance_id: proof.clone(),
+                provenance_id: identity.provenance_id.clone(),
             });
         }
         for row in rows3 {
@@ -11728,7 +11766,7 @@ fn read_native_calls_v8_inner(
     owner: Option<&str>,
     progress: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<crate::native_records::Call>> {
-    let calls = fetch_native_calls_v8(db, scope, progress)?(progress)?;
+    let calls = fetch_native_calls_v8(db, scope, progress)?(progress, &scope.row_identity())?;
     if owner.is_none() {
         optional_hint_check(progress)?;
         return Ok(calls);
@@ -11755,7 +11793,7 @@ fn fetch_native_control_regions_v8(
     db: &Connection,
     scope: &V8NativeScope,
     progress: Option<&dyn Fn() -> bool>,
-) -> Result<impl Decode<Vec<crate::native_records::ControlRegion>> + use<>> {
+) -> Result<impl DecodeRows<Vec<crate::native_records::ControlRegion>> + use<>> {
     optional_hint_check(progress)?;
     let rows0 = db
         .prepare_cached("SELECT syntax_id FROM native_version_declarations WHERE vid=?1")?
@@ -11772,8 +11810,7 @@ fn fetch_native_control_regions_v8(
             Ok(row?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let scope = scope.clone();
-    Ok(decoder(move |progress| {
+    Ok(rows_decoder(move |progress, identity| {
         optional_hint_check(progress)?;
         use crate::native_records::{ControlRegion, Range};
         let mut known = BTreeSet::new();
@@ -11781,7 +11818,6 @@ fn fetch_native_control_regions_v8(
             optional_hint_check(progress)?;
             known.insert(row);
         }
-        let proof = scope.proof_id();
         // One row per region: exact capacity, as for declarations (#1313).
         let mut regions = Vec::<ControlRegion>::with_capacity(rows1.len());
         let mut indexes = BTreeMap::<String, usize>::new();
@@ -11802,8 +11838,8 @@ fn fetch_native_control_regions_v8(
                 owner_syntax_id: region_owner,
                 ordinal: usize::try_from(ordinal)
                     .map_err(|error| SelectedIntegrity(error.to_string()))?,
-                document: scope.key.clone(),
-                revision_id: scope.native_revision_id.clone(),
+                document: identity.document.clone(),
+                revision_id: identity.revision_id.clone(),
                 kind,
                 range: Range {
                     start: usize::try_from(start)
@@ -11813,7 +11849,7 @@ fn fetch_native_control_regions_v8(
                 },
                 parent_id,
                 arm,
-                provenance_id: proof.clone(),
+                provenance_id: identity.provenance_id.clone(),
             });
         }
         for region in &regions {
@@ -11839,7 +11875,8 @@ fn read_native_control_regions_v8_inner(
     owner: Option<&str>,
     progress: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<crate::native_records::ControlRegion>> {
-    let regions = fetch_native_control_regions_v8(db, scope, progress)?(progress)?;
+    let regions =
+        fetch_native_control_regions_v8(db, scope, progress)?(progress, &scope.row_identity())?;
     if owner.is_none() {
         optional_hint_check(progress)?;
         return Ok(regions);
@@ -11869,8 +11906,8 @@ fn read_native_references(
     }
     let mut references = vec![];
     let mut ordinals = BTreeMap::<String, usize>::new();
-    // One document's references share one proof: digest it once, not per row.
-    let proof = scope.proof_id();
+    // One document's references share one identity: digest the proof once, not per row.
+    let identity = scope.row_identity();
     for row in db.prepare("SELECT id,owner_syntax_id,ordinal,start_byte,end_byte,spelling,COALESCE(lookup_key,spelling) FROM native_version_references WHERE vid=?1 ORDER BY owner_syntax_id,ordinal")?
         .query_map([scope.vid], |r| Ok((stored_id_row(r, 0, true)?, stored_id_row(r, 1, false)?,
             r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?)))? {
@@ -11882,9 +11919,9 @@ fn read_native_references(
         *n += 1;
         references.push(Reference {
             id, owner_syntax_id: reference_owner, ordinal: ordinal as usize,
-            document: scope.key.clone(), revision_id: scope.native_revision_id.clone(),
+            document: identity.document.clone(), revision_id: identity.revision_id.clone(),
             range: Range { start: start as usize, end: end as usize }, spelling, lookup_key,
-            provenance_id: proof.clone(),
+            provenance_id: identity.provenance_id.clone(),
         });
     }
     if let Some(owner) = owner {
@@ -15718,28 +15755,26 @@ impl Store {
                     let mut coverage = read_native_coverage_v8(db, &scope)?;
                     coverage.revision_id.clone_from(&native.revision.id);
                     native.coverage.push(coverage);
-                    let mut declarations = read_native_declarations_v8(db, &scope, None, true)?;
-                    for declaration in &mut declarations {
-                        declaration.revision_id.clone_from(&native.revision.id);
-                    }
-                    native.declarations.extend(declarations);
-                    let mut calls = read_native_calls_v8(db, &scope, None)?;
-                    for call in &mut calls {
-                        call.revision_id.clone_from(&native.revision.id);
-                    }
-                    native.calls.extend(calls);
-                    let mut regions = read_native_control_regions_v8(db, &scope, None)?;
-                    for region in &mut regions {
-                        region.revision_id.clone_from(&native.revision.id);
-                    }
-                    native.control_regions.extend(regions);
+                    // The document's rows keep their prior proof ID and take the new
+                    // revision ID; every row family shares that one identity (#1431).
+                    let identity = crate::native_records::RowIdentity {
+                        document: Arc::new(scope.key.clone()),
+                        revision_id: native.revision.id.as_str().into(),
+                        provenance_id: scope.proof_id().into(),
+                    };
+                    let scope = scope.sharing(identity);
+                    native
+                        .declarations
+                        .extend(read_native_declarations_v8(db, &scope, None, true)?);
+                    native.calls.extend(read_native_calls_v8(db, &scope, None)?);
+                    native
+                        .control_regions
+                        .extend(read_native_control_regions_v8(db, &scope, None)?);
                     // Native-v9 candidates and reports retain their measured inventory;
                     // only their containing revision changes for semantic validation.
-                    let mut references = read_native_references(db, &scope, None)?;
-                    for reference in &mut references {
-                        reference.revision_id.clone_from(&native.revision.id);
-                    }
-                    native.references.extend(references);
+                    native
+                        .references
+                        .extend(read_native_references(db, &scope, None)?);
                     let mut report = read_native_capability_report(db, &scope)?;
                     report.revision_id.clone_from(&native.revision.id);
                     native.capability_reports.push(report);
@@ -20122,15 +20157,17 @@ impl Store {
         optional_hint_check(progress)?;
         let regions = fetch_native_control_regions_v8(db, &scope, progress)?;
         Ok(decoder(move |progress| {
-            let declarations = declarations(progress)?;
+            // The document's rows share one copy of its identity (#1431).
+            let identity = scope.row_identity();
+            let declarations = declarations(progress, &identity)?;
             optional_hint_check(progress)?;
-            let calls = calls(progress)?;
+            let calls = calls(progress, &identity)?;
             optional_hint_check(progress)?;
             Ok(FetchedDocument {
                 file,
                 declarations,
                 calls,
-                regions: regions(progress)?,
+                regions: regions(progress, &identity)?,
                 stored_bytes,
             })
         }))

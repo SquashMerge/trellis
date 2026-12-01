@@ -387,6 +387,66 @@ fn explicit_hint_during_deferred_attempt_is_preserved() {
     );
 }
 
+/// Declines an evicted (dormant) head as `LocalBackend::prepare` does, and
+/// holds the owner after that check until the test releases it. A head that
+/// is not dormant is built.
+struct PausedDormantBackend {
+    entered: Sender<()>,
+    resume: Mutex<Receiver<()>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl FillBackend for PausedDormantBackend {
+    fn prepare(&self, _: &dyn FillSource, _: &AtomicBool, head: &HeadSlot) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if head.dormant() {
+            self.entered.send(()).unwrap();
+            self.resume.lock().unwrap().recv().unwrap();
+            return Err(MemoryDeclined.into());
+        }
+        publish_empty(head, 1);
+        Ok(())
+    }
+    fn run(
+        &self,
+        _: &dyn FillSource,
+        _: &AtomicBool,
+        _: Option<Completed>,
+        _: &dyn Fn(IndexPin),
+    ) -> Outcome {
+        Outcome {
+            pin: Some(pin(1)),
+            cache_epoch: 0,
+            result: Ok(()),
+        }
+    }
+}
+/// #956: a periodic hint claims an evicted head and the owner declines it as
+/// dormant. A search request that rearms the head while that attempt is still
+/// running must not be lost: the owner's settle requeues the head and the
+/// next attempt builds it.
+#[test]
+fn request_during_a_dormant_attempt_rebuilds_the_rearmed_head() {
+    let (entered, arrived) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let backend = Arc::new(PausedDormantBackend {
+        entered,
+        resume: Mutex::new(release),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let owner = SearchFill::start_with(backend.clone()).unwrap();
+    let (_source, registration) = register(&owner, 1);
+    let head = registration.head_slot();
+    head.clear();
+    registration.notify();
+    // The owner has declined the dormant head and has not settled yet.
+    arrived.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+    head.request();
+    resume.send(()).unwrap();
+    owner.wait_until_idle_for_tests();
+    assert_eq!(backend.calls.load(Ordering::Acquire), 2);
+    assert_eq!(head.declarations(pin(1), "model", 0).unwrap(), Some(0));
+}
+
 #[test]
 fn startup_discovery_runs_on_existing_driver_without_holding_the_inbox() {
     let (owner, _events, _resume) = paused(false);

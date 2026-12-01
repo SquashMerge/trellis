@@ -248,7 +248,7 @@ fn editing_one_document_reidentifies_only_its_own_occurrences() {
         after
             .calls
             .iter()
-            .all(|c| c.revision_id == after.revision.id)
+            .all(|c| *c.revision_id == *after.revision.id)
     );
     // Only the edited document is re-identified.
     let (old_b, new_b) = (ids(&before, "b.js"), ids(&after, "b.js"));
@@ -573,7 +573,7 @@ fn every_nullable_native_field_requires_presence_even_when_null() {
         &Declaration {
             role: trellis::native_evidence::DeclarationRole::Production,
             syntax_id: "id".into(),
-            document: doc.clone(),
+            document: doc.clone().into(),
             revision_id: "r".into(),
             kind: "module".into(),
             name: None,
@@ -592,7 +592,7 @@ fn every_nullable_native_field_requires_presence_even_when_null() {
             id: "id".into(),
             owner_syntax_id: "owner".into(),
             ordinal: 0,
-            document: doc.clone(),
+            document: doc.clone().into(),
             revision_id: "r".into(),
             range: Range { start: 0, end: 1 },
             callee_range: None,
@@ -607,7 +607,7 @@ fn every_nullable_native_field_requires_presence_even_when_null() {
             id: "id".into(),
             owner_syntax_id: "owner".into(),
             ordinal: 0,
-            document: doc,
+            document: doc.into(),
             revision_id: "r".into(),
             kind: "if_statement".into(),
             range: Range { start: 0, end: 1 },
@@ -819,7 +819,7 @@ fn native_validation_rejects_invalid_structure_against_immutable_capture() {
                 let report = a
                     .capability_reports
                     .iter_mut()
-                    .find(|r| r.document == reference.document)
+                    .find(|r| r.document == *reference.document)
                     .unwrap();
                 let family = report
                     .families
@@ -972,37 +972,41 @@ fn native_validation_rejects_cross_document_proof_for_every_fact_family() {
             a.declarations[0].provenance_id = a
                 .provenance
                 .iter()
-                .find(|p| p.document != a.declarations[0].document)
+                .find(|p| p.document != *a.declarations[0].document)
                 .unwrap()
                 .id
-                .clone();
+                .as_str()
+                .into();
         }),
         ("call", |a| {
             a.calls[0].provenance_id = a
                 .provenance
                 .iter()
-                .find(|p| p.document != a.calls[0].document)
+                .find(|p| p.document != *a.calls[0].document)
                 .unwrap()
                 .id
-                .clone();
+                .as_str()
+                .into();
         }),
         ("reference", |a| {
             a.references[0].provenance_id = a
                 .provenance
                 .iter()
-                .find(|p| p.document != a.references[0].document)
+                .find(|p| p.document != *a.references[0].document)
                 .unwrap()
                 .id
-                .clone();
+                .as_str()
+                .into();
         }),
         ("control region", |a| {
             a.control_regions[0].provenance_id = a
                 .provenance
                 .iter()
-                .find(|p| p.document != a.control_regions[0].document)
+                .find(|p| p.document != *a.control_regions[0].document)
                 .unwrap()
                 .id
-                .clone();
+                .as_str()
+                .into();
         }),
     ];
     for (family, mutate) in mutations {

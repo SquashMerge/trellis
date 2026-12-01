@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 use tree_sitter::Node;
 
@@ -23,8 +24,8 @@ use tree_sitter::Node;
 pub use crate::native_records::{
     Artifact, Call, CapabilityReport, ControlRegion, Coverage, Declaration, DeclarationRole,
     Document, DocumentKey, Header, Key, MeasurementGap, MeasurementKind, MeasurementSupport,
-    Parameter, Producer, Provenance, Range, Reference, Revision, Signature, SourceSet, lookup,
-    verified_callee_lookup,
+    Parameter, Producer, Provenance, Range, Reference, Revision, RowIdentity, Signature, SourceSet,
+    lookup, verified_callee_lookup,
 };
 pub(crate) use crate::native_records::{LANGUAGES, NATIVE_VERSION, PRODUCER};
 
@@ -645,9 +646,9 @@ fn encode_spool_facts(mut artifact: Artifact, document: &Document) -> Result<Vec
     let proof = spool_proof(&artifact, document)?;
     ensure!(
         artifact.references.iter().all(|reference| {
-            reference.document == document.key
-                && reference.revision_id == artifact.revision.id
-                && reference.provenance_id == proof
+            *reference.document == document.key
+                && *reference.revision_id == *artifact.revision.id
+                && *reference.provenance_id == *proof
         }),
         "native spool reference context mismatch"
     );
@@ -812,7 +813,47 @@ pub(crate) fn decode_spool_document(
             && artifact.coverage[0].document_path == document.key.path,
         "native spool document/header mismatch"
     );
-    let proof_id = spool_proof(&artifact, document)?.to_owned();
+    // The document's rows share one copy of its key, revision ID and proof ID (#1431).
+    // Each spooled row still carries its own: it must name this document, revision and
+    // proof before it takes the shared copy, so a corrupt row fails instead of being
+    // rebound.
+    let proof_id: Arc<str> = spool_proof(&artifact, document)?.into();
+    let key = Arc::new(document.key.clone());
+    let revision_id: Arc<str> = artifact.revision.id.as_str().into();
+    let shared = |row_document: &mut Arc<DocumentKey>,
+                  row_revision: &mut Arc<str>,
+                  row_proof: &mut Arc<str>|
+     -> Result<()> {
+        ensure!(
+            **row_document == *key && **row_revision == *revision_id && **row_proof == *proof_id,
+            "native spool row identity mismatch"
+        );
+        row_document.clone_from(&key);
+        row_revision.clone_from(&revision_id);
+        row_proof.clone_from(&proof_id);
+        Ok(())
+    };
+    for row in &mut artifact.declarations {
+        shared(
+            &mut row.document,
+            &mut row.revision_id,
+            &mut row.provenance_id,
+        )?;
+    }
+    for row in &mut artifact.calls {
+        shared(
+            &mut row.document,
+            &mut row.revision_id,
+            &mut row.provenance_id,
+        )?;
+    }
+    for row in &mut artifact.control_regions {
+        shared(
+            &mut row.document,
+            &mut row.revision_id,
+            &mut row.provenance_id,
+        )?;
+    }
     artifact.references = references
         .into_iter()
         .map(
@@ -829,8 +870,8 @@ pub(crate) fn decode_spool_document(
                     id,
                     owner_syntax_id,
                     ordinal,
-                    document: document.key.clone(),
-                    revision_id: artifact.revision.id.clone(),
+                    document: key.clone(),
+                    revision_id: revision_id.clone(),
                     range: Range { start, end },
                     lookup_key: lookup_override.unwrap_or_else(|| spelling.clone()),
                     spelling,
@@ -1199,22 +1240,22 @@ pub(crate) fn measure_captured_document(
             && artifact
                 .references
                 .iter()
-                .all(|row| row.document == document.key)
+                .all(|row| *row.document == document.key)
             && artifact.provenance.len() == 1
             && artifact.coverage[0].document_path == path
             && artifact.provenance[0].document == document.key
             && artifact
                 .declarations
                 .iter()
-                .all(|row| row.document == document.key)
+                .all(|row| *row.document == document.key)
             && artifact
                 .calls
                 .iter()
-                .all(|row| row.document == document.key)
+                .all(|row| *row.document == document.key)
             && artifact
                 .control_regions
                 .iter()
-                .all(|row| row.document == document.key),
+                .all(|row| *row.document == document.key),
         "selected native facts escaped the admitted document"
     );
     capture.verify(cancel)?;
@@ -1347,23 +1388,26 @@ pub(crate) fn assemble_selected_revision(
                 && entry.provenance.revision_id == *old_revision
                 && entry.capability_report.document == document.key
                 && entry.capability_report.revision_id == *old_revision
-                && entry.references.iter().all(|r| r.document == document.key
-                    && r.revision_id == *old_revision
-                    && r.provenance_id == *old_proof)
+                && entry.references.iter().all(|r| *r.document == document.key
+                    && *r.revision_id == **old_revision
+                    && *r.provenance_id == **old_proof)
                 && entry.provenance.document == document.key
                 && entry.provenance.content_hash == document.content_hash
-                && entry.declarations.iter().all(|d| d.document == document.key
-                    && d.revision_id == *old_revision
-                    && d.provenance_id == *old_proof)
-                && entry.calls.iter().all(|c| c.document == document.key
-                    && c.revision_id == *old_revision
-                    && c.provenance_id == *old_proof)
+                && entry
+                    .declarations
+                    .iter()
+                    .all(|d| *d.document == document.key
+                        && *d.revision_id == **old_revision
+                        && *d.provenance_id == **old_proof)
+                && entry.calls.iter().all(|c| *c.document == document.key
+                    && *c.revision_id == **old_revision
+                    && *c.provenance_id == **old_proof)
                 && entry
                     .control_regions
                     .iter()
-                    .all(|r| r.document == document.key
-                        && r.revision_id == *old_revision
-                        && r.provenance_id == *old_proof),
+                    .all(|r| *r.document == document.key
+                        && *r.revision_id == **old_revision
+                        && *r.provenance_id == **old_proof),
             "selected native facts escaped prior document"
         );
         let new_revision = &artifact.revision.id;
@@ -1378,23 +1422,26 @@ pub(crate) fn assemble_selected_revision(
         );
         entry.coverage.revision_id.clone_from(new_revision);
         entry.capability_report.revision_id.clone_from(new_revision);
-        for r in &mut entry.references {
-            r.revision_id.clone_from(new_revision);
-            r.provenance_id.clone_from(&proof);
-        }
         entry.provenance.revision_id.clone_from(new_revision);
         entry.provenance.id = proof.clone();
+        // The document's rows share one copy of the new revision ID and proof ID (#1431).
+        let shared_revision: Arc<str> = new_revision.as_str().into();
+        let shared_proof: Arc<str> = proof.into();
+        for r in &mut entry.references {
+            r.revision_id.clone_from(&shared_revision);
+            r.provenance_id.clone_from(&shared_proof);
+        }
         for d in &mut entry.declarations {
-            d.revision_id.clone_from(new_revision);
-            d.provenance_id.clone_from(&proof);
+            d.revision_id.clone_from(&shared_revision);
+            d.provenance_id.clone_from(&shared_proof);
         }
         for c in &mut entry.calls {
-            c.revision_id.clone_from(new_revision);
-            c.provenance_id.clone_from(&proof);
+            c.revision_id.clone_from(&shared_revision);
+            c.provenance_id.clone_from(&shared_proof);
         }
         for r in &mut entry.control_regions {
-            r.revision_id.clone_from(new_revision);
-            r.provenance_id.clone_from(&proof);
+            r.revision_id.clone_from(&shared_revision);
+            r.provenance_id.clone_from(&shared_proof);
         }
         artifact.coverage.push(entry.coverage);
         artifact.provenance.push(entry.provenance);

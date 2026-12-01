@@ -2463,7 +2463,7 @@ fn shapes(reference: bool, relationship: bool) -> Published {
                 id: use_site.id.clone(),
                 owner_syntax_id: use_site.owner_syntax_id.clone(),
                 ordinal: use_site.ordinal,
-                document: use_site.document.clone(),
+                document: (*use_site.document).clone(),
                 revision_id: proof.revision_id.clone(),
                 range: use_site.range.clone(),
                 spelling: use_site.spelling.clone(),

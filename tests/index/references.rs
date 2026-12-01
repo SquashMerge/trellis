@@ -49,13 +49,13 @@ fn snapshot_with(files: &[(&str, Vec<u8>)], max_file_bytes: u64) -> Snapshot {
             let declarations = native
                 .declarations
                 .iter()
-                .filter(|d| d.document == key)
+                .filter(|d| *d.document == key)
                 .cloned()
                 .collect();
             let calls = native
                 .calls
                 .iter()
-                .filter(|c| c.document == key)
+                .filter(|c| *c.document == key)
                 .cloned()
                 .collect();
             DocumentInput {
@@ -975,9 +975,9 @@ fn references_filtered_closure_keeps_selected_sources_and_both_role_destinations
             .iter()
             .find(|d| d.kind == "module" && d.ancestors.is_empty())
             .unwrap();
-        assert_eq!(module["revisionId"], root.revision_id);
+        assert_eq!(module["revisionId"], *root.revision_id);
         assert_eq!(module["contentHash"], doc.file.hash);
-        assert_eq!(module["provenanceId"], root.provenance_id);
+        assert_eq!(module["provenanceId"], *root.provenance_id);
         assert_eq!(module["identity"]["sid"], root.syntax_id);
     }
 }
@@ -3021,8 +3021,8 @@ fn references_rust_clipped_samples_keep_proof_closure_ranges_and_exact_counts() 
             .find(|declaration| declaration.kind == "module" && declaration.ancestors.is_empty())
             .unwrap();
         assert_eq!(module["identity"]["sid"], native.syntax_id);
-        assert_eq!(module["revisionId"], native.revision_id);
-        assert_eq!(module["provenanceId"], native.provenance_id);
+        assert_eq!(module["revisionId"], *native.revision_id);
+        assert_eq!(module["provenanceId"], *native.provenance_id);
         assert_eq!(module["contentHash"], document.file.hash);
     }
 }
@@ -4617,8 +4617,8 @@ fn references_java_source_roles_ranges_and_native_proof_closure_survive_clipping
                 .find(|row| row.kind == "module" && row.ancestors.is_empty())
                 .unwrap();
             assert_eq!(module["identity"]["sid"], native.syntax_id);
-            assert_eq!(module["revisionId"], native.revision_id);
-            assert_eq!(module["provenanceId"], native.provenance_id);
+            assert_eq!(module["revisionId"], *native.revision_id);
+            assert_eq!(module["provenanceId"], *native.provenance_id);
             assert_eq!(module["contentHash"], doc.file.hash);
         }
     }
@@ -5076,8 +5076,8 @@ fn assert_java_review_maven_projection(paths: &[String], all: bool) {
             .find(|row| row.kind == "module" && row.ancestors.is_empty())
             .unwrap();
         assert_eq!(module["identity"]["sid"], native.syntax_id);
-        assert_eq!(module["revisionId"], native.revision_id);
-        assert_eq!(module["provenanceId"], native.provenance_id);
+        assert_eq!(module["revisionId"], *native.revision_id);
+        assert_eq!(module["provenanceId"], *native.provenance_id);
         assert_eq!(module["contentHash"], doc.file.hash);
     }
 }
@@ -5951,8 +5951,8 @@ fn references_python_fanout_clipping_preserves_counts_roles_ranges_and_native_pr
                 .find(|row| row.kind == "module" && row.ancestors.is_empty())
                 .unwrap();
             assert_eq!(module["identity"]["sid"], root.syntax_id);
-            assert_eq!(module["revisionId"], root.revision_id);
-            assert_eq!(module["provenanceId"], root.provenance_id);
+            assert_eq!(module["revisionId"], *root.revision_id);
+            assert_eq!(module["provenanceId"], *root.provenance_id);
             assert_eq!(module["contentHash"], doc.file.hash);
         }
     }
@@ -6800,7 +6800,7 @@ fn references_python_declared_distributions_do_not_prove_import_names() {
         let mut input = snapshot(&[("use.py", &source)]);
         input.manifests.push(ManifestInput {
             source_set_id: input.documents[0].key.source_set_id.clone(),
-            native_revision_id: input.documents[0].declarations[0].revision_id.clone(),
+            native_revision_id: input.documents[0].declarations[0].revision_id.to_string(),
             dependency_hash: "captured-python-dependencies".into(),
             path: path.into(),
             content_hash: Some(hex::encode(Sha256::digest(manifest.as_bytes()))),
@@ -6840,9 +6840,9 @@ fn assert_javascript_native_modules(input: &Snapshot, data: &Value) {
             module["identity"]["sourceSetId"],
             document.key.source_set_id
         );
-        assert_eq!(module["revisionId"], native.revision_id);
+        assert_eq!(module["revisionId"], *native.revision_id);
         assert_eq!(module["contentHash"], document.file.hash);
-        assert_eq!(module["provenanceId"], native.provenance_id);
+        assert_eq!(module["provenanceId"], *native.provenance_id);
     }
 }
 
@@ -7623,13 +7623,13 @@ fn snapshot_javascript_manifest(files: &[(&str, &str)], manifest: &str) -> Snaps
                 declarations: native
                     .declarations
                     .iter()
-                    .filter(|row| row.document == key)
+                    .filter(|row| *row.document == key)
                     .cloned()
                     .collect(),
                 calls: native
                     .calls
                     .iter()
-                    .filter(|row| row.document == key)
+                    .filter(|row| *row.document == key)
                     .cloned()
                     .collect(),
                 key,
