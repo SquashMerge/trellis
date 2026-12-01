@@ -76,15 +76,16 @@ impl RowIdentity {
     /// process: packing and decoding them allocates nothing per row.
     pub(crate) fn empty() -> Self {
         static EMPTY: std::sync::LazyLock<RowIdentity> = std::sync::LazyLock::new(|| {
-            RowIdentity::new(
-                DocumentKey {
+            let text: Arc<str> = Arc::from("");
+            RowIdentity {
+                document: Arc::new(DocumentKey {
                     source_set_id: String::new(),
                     language: String::new(),
                     path: String::new(),
-                },
-                "",
-                "",
-            )
+                }),
+                revision_id: text.clone(),
+                provenance_id: text,
+            }
         });
         EMPTY.clone()
     }

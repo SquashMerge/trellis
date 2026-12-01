@@ -863,6 +863,7 @@ impl EvidenceResponse {
                         key,
                         native_revision_id: row.get(7)?,
                         producer_id: row.get(8)?,
+                        identity: Default::default(),
                     },
                 );
             }

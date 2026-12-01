@@ -924,3 +924,120 @@ fn spooled_document_validator_rejects_corrupt_range_and_owner() {
     changed.text = "def f():\n    return z()\n".into();
     assert!(validate_spooled_document(&mut native, &document, &changed).is_err());
 }
+
+/// A one-file spool whose document has declarations, calls, a control region and references.
+fn python_spool() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Store,
+    FullDocumentSpool,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("a.py"),
+        "def f(x):\n    if x:\n        return f(x - 1)\n    return 0\n",
+    )
+    .unwrap();
+    let store = Store::open_for_tests(state.path(), workspace.path()).unwrap();
+    let options = IndexOptions::new(workspace.path().to_owned());
+    let root = fs::canonicalize(workspace.path()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let capture = Capture::admit(&options, &cancel, &|_| {}).unwrap();
+    let spool = spool_full_capture(
+        &options,
+        &capture,
+        &root,
+        store.root_id(),
+        &cancel,
+        &|_| {},
+        |_, _| {},
+        &store.native_spool_dir().unwrap(),
+    )
+    .unwrap();
+    (state, workspace, store, spool)
+}
+
+/// #1431: a decoded spool document's rows, every family, share one copy of its key,
+/// revision ID and proof ID.
+#[test]
+fn spooled_rows_share_one_identity() {
+    let (_state, _workspace, _store, spool) = python_spool();
+    let (native, _) = spool.read(0).unwrap();
+    assert!(!native.declarations.is_empty() && !native.calls.is_empty());
+    assert!(!native.control_regions.is_empty() && !native.references.is_empty());
+    let first = &native.declarations[0];
+    assert_eq!(*first.document, native.revision.documents[0].key);
+    assert_eq!(*first.revision_id, *native.revision.id);
+    assert_eq!(*first.provenance_id, *native.provenance[0].id);
+    let shared = |document: &Arc<DocumentKey>, revision: &Arc<str>, proof: &Arc<str>| {
+        Arc::ptr_eq(document, &first.document)
+            && Arc::ptr_eq(revision, &first.revision_id)
+            && Arc::ptr_eq(proof, &first.provenance_id)
+    };
+    assert!(native.declarations.iter().all(|r| shared(
+        &r.document,
+        &r.revision_id,
+        &r.provenance_id
+    )));
+    assert!(
+        native
+            .calls
+            .iter()
+            .all(|r| shared(&r.document, &r.revision_id, &r.provenance_id))
+    );
+    assert!(native.control_regions.iter().all(|r| shared(
+        &r.document,
+        &r.revision_id,
+        &r.provenance_id
+    )));
+    assert!(native.references.iter().all(|r| shared(
+        &r.document,
+        &r.revision_id,
+        &r.provenance_id
+    )));
+}
+
+/// #1431: a spooled row whose own key, revision ID or proof ID differs from its document's
+/// fails the decode; it is never rebound to the shared identity.
+#[test]
+fn spool_decode_rejects_a_corrupt_row_identity() {
+    let (_state, _workspace, _store, spool) = python_spool();
+    let encoded: Vec<u8> = spool
+        .conn
+        .query_row("SELECT facts FROM documents WHERE ordinal=0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&encoded).unwrap();
+    let replace_facts = |bytes: &[u8]| {
+        spool
+            .conn
+            .execute(
+                "UPDATE documents SET facts=?1 WHERE ordinal=0",
+                rusqlite::params![bytes],
+            )
+            .unwrap();
+    };
+    for family in ["declarations", "calls", "controlRegions"] {
+        for (field, value) in [
+            ("document/path", json!("wrong.py")),
+            ("document/language", json!("rust")),
+            ("revisionId", json!("revision:v2:wrong")),
+            ("provenanceId", json!("native-proof:v1:wrong")),
+        ] {
+            let mut corrupt = payload.clone();
+            *corrupt
+                .pointer_mut(&format!("/artifact/{family}/0/{field}"))
+                .unwrap() = value;
+            replace_facts(&serde_json::to_vec(&corrupt).unwrap());
+            let error = spool.read(0).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("native spool row identity mismatch"),
+                "{family} {field}: {error:#}"
+            );
+        }
+    }
+    replace_facts(&encoded);
+    assert!(spool.read(0).is_ok());
+}

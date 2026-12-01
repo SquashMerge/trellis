@@ -814,9 +814,46 @@ pub(crate) fn decode_spool_document(
         "native spool document/header mismatch"
     );
     // The document's rows share one copy of its key, revision ID and proof ID (#1431).
+    // Each spooled row still carries its own: it must name this document, revision and
+    // proof before it takes the shared copy, so a corrupt row fails instead of being
+    // rebound.
     let proof_id: Arc<str> = spool_proof(&artifact, document)?.into();
     let key = Arc::new(document.key.clone());
     let revision_id: Arc<str> = artifact.revision.id.as_str().into();
+    let shared = |row_document: &mut Arc<DocumentKey>,
+                  row_revision: &mut Arc<str>,
+                  row_proof: &mut Arc<str>|
+     -> Result<()> {
+        ensure!(
+            **row_document == *key && **row_revision == *revision_id && **row_proof == *proof_id,
+            "native spool row identity mismatch"
+        );
+        row_document.clone_from(&key);
+        row_revision.clone_from(&revision_id);
+        row_proof.clone_from(&proof_id);
+        Ok(())
+    };
+    for row in &mut artifact.declarations {
+        shared(
+            &mut row.document,
+            &mut row.revision_id,
+            &mut row.provenance_id,
+        )?;
+    }
+    for row in &mut artifact.calls {
+        shared(
+            &mut row.document,
+            &mut row.revision_id,
+            &mut row.provenance_id,
+        )?;
+    }
+    for row in &mut artifact.control_regions {
+        shared(
+            &mut row.document,
+            &mut row.revision_id,
+            &mut row.provenance_id,
+        )?;
+    }
     artifact.references = references
         .into_iter()
         .map(

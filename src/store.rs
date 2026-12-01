@@ -10867,6 +10867,9 @@ pub(crate) struct V8NativeScope {
     pub(crate) key: crate::native_records::DocumentKey,
     pub(crate) native_revision_id: String,
     pub(crate) producer_id: String,
+    /// The identity every row read through this scope shares, made on first use (#1431),
+    /// so a document's declarations, calls, regions and references hold one copy.
+    identity: OnceLock<crate::native_records::RowIdentity>,
 }
 impl V8NativeScope {
     /// A scope built field by field, for the query-layer tests that read through one.
@@ -10886,18 +10889,31 @@ impl V8NativeScope {
             key,
             native_revision_id,
             producer_id,
+            identity: OnceLock::new(),
         }
     }
     pub(crate) fn proof_id(&self) -> String {
         native_proof_id(&self.producer_id, &self.key, &self.native_revision_id)
     }
-    /// The identity this document's decoded rows share (#1431).
+    /// The identity every row read through this scope shares (#1431): the document's key,
+    /// its native revision ID and its proof ID, unless [`Self::sharing`] gave another.
     pub(crate) fn row_identity(&self) -> crate::native_records::RowIdentity {
-        crate::native_records::RowIdentity::new(
-            self.key.clone(),
-            &self.native_revision_id,
-            &self.proof_id(),
-        )
+        self.identity
+            .get_or_init(|| {
+                crate::native_records::RowIdentity::new(
+                    self.key.clone(),
+                    &self.native_revision_id,
+                    &self.proof_id(),
+                )
+            })
+            .clone()
+    }
+    /// This scope, with its rows read under `identity` instead of their own.
+    pub(crate) fn sharing(self, identity: crate::native_records::RowIdentity) -> Self {
+        Self {
+            identity: OnceLock::from(identity),
+            ..self
+        }
     }
 }
 
@@ -10991,6 +11007,7 @@ pub(crate) fn v8_native_scope_for(
             key: key.clone(),
             native_revision_id,
             producer_id,
+            identity: OnceLock::new(),
         },
     ))
 }
@@ -15738,30 +15755,26 @@ impl Store {
                     let mut coverage = read_native_coverage_v8(db, &scope)?;
                     coverage.revision_id.clone_from(&native.revision.id);
                     native.coverage.push(coverage);
-                    // The document's rows share one copy of the new revision ID (#1431).
-                    let revision_id: Arc<str> = native.revision.id.as_str().into();
-                    let mut declarations = read_native_declarations_v8(db, &scope, None, true)?;
-                    for declaration in &mut declarations {
-                        declaration.revision_id.clone_from(&revision_id);
-                    }
-                    native.declarations.extend(declarations);
-                    let mut calls = read_native_calls_v8(db, &scope, None)?;
-                    for call in &mut calls {
-                        call.revision_id.clone_from(&revision_id);
-                    }
-                    native.calls.extend(calls);
-                    let mut regions = read_native_control_regions_v8(db, &scope, None)?;
-                    for region in &mut regions {
-                        region.revision_id.clone_from(&revision_id);
-                    }
-                    native.control_regions.extend(regions);
+                    // The document's rows keep their prior proof ID and take the new
+                    // revision ID; every row family shares that one identity (#1431).
+                    let identity = crate::native_records::RowIdentity {
+                        document: Arc::new(scope.key.clone()),
+                        revision_id: native.revision.id.as_str().into(),
+                        provenance_id: scope.proof_id().into(),
+                    };
+                    let scope = scope.sharing(identity);
+                    native
+                        .declarations
+                        .extend(read_native_declarations_v8(db, &scope, None, true)?);
+                    native.calls.extend(read_native_calls_v8(db, &scope, None)?);
+                    native
+                        .control_regions
+                        .extend(read_native_control_regions_v8(db, &scope, None)?);
                     // Native-v9 candidates and reports retain their measured inventory;
                     // only their containing revision changes for semantic validation.
-                    let mut references = read_native_references(db, &scope, None)?;
-                    for reference in &mut references {
-                        reference.revision_id.clone_from(&revision_id);
-                    }
-                    native.references.extend(references);
+                    native
+                        .references
+                        .extend(read_native_references(db, &scope, None)?);
                     let mut report = read_native_capability_report(db, &scope)?;
                     report.revision_id.clone_from(&native.revision.id);
                     native.capability_reports.push(report);

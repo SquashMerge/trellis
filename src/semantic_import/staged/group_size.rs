@@ -986,6 +986,90 @@ mod tests {
         total
     }
 
+    /// #1431: the rows a staged join reads through the store share one identity across
+    /// their families, and the loaded-rows model is exactly what that read keeps.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn rows_read_through_the_store_share_one_identity_and_match_the_model() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("A.java"),
+            "class A { int f(int n) { if (n > 0) { return g(n); } return 0; } int g(int n) { return n; } }\n",
+        )
+        .unwrap();
+        let store = crate::testing::retry_admission(|| {
+            crate::store::Store::open_for_tests(state.path(), root.path())
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (graph, native, capture) = crate::indexer::index_workspace_bundle(
+            &crate::indexer::IndexOptions::new(root.path().into()),
+            store.root_id(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let pin = store
+            .publish_native(
+                &graph,
+                &capture,
+                &native,
+                &store.writer().unwrap(),
+                store.index_baseline().unwrap(),
+                &cancel,
+            )
+            .unwrap();
+        store
+            .with_native_reader(pin, |reader| {
+                let mut cursor = crate::store::CanonicalInventoryCursor::default();
+                let documents = reader.canonical_inventory_page(&mut cursor, 10)?;
+                assert_eq!(documents.len(), 1);
+                // The first read fills the connection's statement cache; measure the second.
+                reader.join_document(&documents[0])?;
+                let (rows, kept) =
+                    crate::test_alloc::measure(|| reader.join_document(&documents[0]).unwrap());
+                assert!(!rows.declarations.is_empty() && !rows.calls.is_empty());
+                assert!(!rows.references.is_empty());
+                let first = &rows.declarations[0];
+                let shared =
+                    |document: &Arc<native::DocumentKey>, revision: &Arc<str>, proof: &Arc<str>| {
+                        Arc::ptr_eq(document, &first.document)
+                            && Arc::ptr_eq(revision, &first.revision_id)
+                            && Arc::ptr_eq(proof, &first.provenance_id)
+                    };
+                assert!(rows.declarations.iter().all(|r| shared(
+                    &r.document,
+                    &r.revision_id,
+                    &r.provenance_id
+                )));
+                assert!(rows.calls.iter().all(|r| shared(
+                    &r.document,
+                    &r.revision_id,
+                    &r.provenance_id
+                )));
+                assert!(rows.references.iter().all(|r| shared(
+                    &r.document,
+                    &r.revision_id,
+                    &r.provenance_id
+                )));
+                assert_eq!(*first.document, documents[0].key);
+                assert_eq!(*first.provenance_id, rows.provenance.id);
+                // Test-support bookkeeping notes each read's document twice; what it keeps is
+                // not the rows'. Its vectors have room, so repeating the notes costs the same.
+                let (_, noted) = crate::test_alloc::measure(|| {
+                    crate::semantic_import::note_selected_original_native_row(&documents[0].key);
+                    crate::semantic_import::note_selected_original_source_bytes(
+                        &documents[0].key,
+                        rows.source.len(),
+                    );
+                });
+                assert_eq!(retained_rows(&rows), Some(kept - noted));
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn normalized_lookup_preflight_covers_output_and_denies_spill_before_iterator() {
         for (language, input) in [

@@ -475,6 +475,92 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #1431: a packed document's rows decode with the one empty identity, every field and
+    /// every row family, also for a document with no declarations; a restore then gives
+    /// all its rows one shared identity for the new revision.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn packed_rows_hold_the_empty_identity_and_restore_shares_one() {
+        use crate::native_records::{ControlRegion, Range};
+        let key = DocumentKey {
+            source_set_id: "source-set:v1:root".into(),
+            language: "javascript".into(),
+            path: "a.js".into(),
+        };
+        let identity = RowIdentity::new(key.clone(), "revision:v2:r1", "native-proof:v1:p1");
+        let call = Call {
+            id: "occ:v2:call".into(),
+            owner_syntax_id: "sid:v1:owner".into(),
+            ordinal: 0,
+            document: identity.document.clone(),
+            revision_id: identity.revision_id.clone(),
+            range: Range { start: 0, end: 3 },
+            callee_range: None,
+            spelling: Some("f".into()),
+            region_ids: vec!["occ:v2:region".into()],
+            provenance_id: identity.provenance_id.clone(),
+        };
+        let region = ControlRegion {
+            id: "occ:v2:region".into(),
+            owner_syntax_id: "sid:v1:owner".into(),
+            ordinal: 0,
+            document: identity.document.clone(),
+            revision_id: identity.revision_id.clone(),
+            kind: "if".into(),
+            range: Range { start: 0, end: 3 },
+            parent_id: None,
+            arm: None,
+            provenance_id: identity.provenance_id.clone(),
+        };
+        let input = DocumentInput {
+            key: key.clone(),
+            file: SourceFile {
+                path: "a.js".into(),
+                hash: "0".repeat(64),
+                language: "javascript".into(),
+                text: "f()".into(),
+            },
+            declarations: vec![],
+            calls: vec![call],
+            semantic: DocumentSemantic::default(),
+        };
+        let table = NativeTable {
+            identity: NativeIdentity {
+                version_id: "version".into(),
+                graph_hash: "graph".into(),
+                class_hash: None,
+                producer_id: "producer".into(),
+            },
+            fingerprint: NativeFingerprint {
+                version_id: "version".into(),
+                coverage_requested: true,
+                coverage_selected: true,
+                coverage_state: "complete".into(),
+                coverage_diagnostic: None,
+            },
+            bytes: 0,
+            stored_bytes: 0,
+            read: true,
+            packed: None,
+        };
+        let kept = KeptNativeDocument::packed(input, vec![region], table);
+        assert!(kept.is_packed());
+        assert!(!kept.holds_row_copies());
+        let (input, regions, packed) = kept
+            .restore("revision:v2:r2", "native-proof:v1:p2")
+            .unwrap();
+        assert!(packed.is_some());
+        assert_eq!((input.calls.len(), regions.len()), (1, 1));
+        assert!(shares_identity(&input.declarations, &input.calls, &regions));
+        let call = &input.calls[0];
+        assert_eq!(*call.document, key);
+        assert_eq!(
+            (&*call.revision_id, &*call.provenance_id),
+            ("revision:v2:r2", "native-proof:v1:p2")
+        );
+        assert_eq!(input.file.text, "f()");
+    }
+
     /// A site's shape: metadata flattened beside the site's own fields.
     #[derive(serde::Serialize)]
     struct Site<M> {
@@ -886,15 +972,24 @@ impl KeptNativeDocument {
                 regions,
             } => !shares_identity(declarations, calls, regions),
             KeptRows::Packed(packed) => {
-                // Packed rows decode with the one shared empty identity.
+                // Every packed row decodes with the one empty identity, field by field.
                 let (_, declarations, calls, regions) = unpack(&packed.0).unwrap();
                 let empty = RowIdentity::empty();
-                !(shares_identity(&declarations, &calls, &regions)
-                    && declarations.first().is_none_or(|row| {
-                        Arc::ptr_eq(&row.document, &empty.document)
-                            && row.revision_id.is_empty()
-                            && row.provenance_id.is_empty()
-                    }))
+                let is_empty =
+                    |document: &Arc<DocumentKey>, revision: &Arc<str>, proof: &Arc<str>| {
+                        Arc::ptr_eq(document, &empty.document)
+                            && Arc::ptr_eq(revision, &empty.revision_id)
+                            && Arc::ptr_eq(proof, &empty.provenance_id)
+                    };
+                !(declarations
+                    .iter()
+                    .all(|row| is_empty(&row.document, &row.revision_id, &row.provenance_id))
+                    && calls
+                        .iter()
+                        .all(|row| is_empty(&row.document, &row.revision_id, &row.provenance_id))
+                    && regions
+                        .iter()
+                        .all(|row| is_empty(&row.document, &row.revision_id, &row.provenance_id)))
             }
         }
     }
