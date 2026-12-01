@@ -193,17 +193,25 @@ fn actual_expansion_uses_accumulated_budget_and_cancellation() {
 }
 
 fn hazards_for(text: &str) -> (Hazards, usize) {
+    hazards_in("javascript", text)
+}
+fn hazards_in(language: &str, text: &str) -> (Hazards, usize) {
+    let path = if language == "typescript" {
+        "use.ts"
+    } else {
+        "use.js"
+    };
     let doc = DocumentInput {
         semantic: Default::default(),
         key: DocumentKey {
             source_set_id: "source".into(),
-            language: "javascript".into(),
-            path: "use.js".into(),
+            language: language.into(),
+            path: path.into(),
         },
         file: crate::model::SourceFile {
-            path: "use.js".into(),
+            path: path.into(),
             hash: "hash".into(),
-            language: "javascript".into(),
+            language: language.into(),
             text: text.into(),
         },
         declarations: Vec::new(),
@@ -230,6 +238,130 @@ fn default_import_bindings_shadow_commonjs_names_and_charge_like_named_imports()
     assert!(nested.dynamic);
     let (write, _) = hazards_for("import value from './m.js'; value = 2;");
     assert_eq!(write.writes, BTreeSet::from(["value".to_string()]));
+}
+
+/// Each literal dynamic import of `text` as `(call, specifier or reason)`, in source order.
+fn dynamic_imports(language: &str, text: &str) -> Vec<(String, Result<String, &'static str>)> {
+    let (hazards, _) = hazards_in(language, text);
+    hazards
+        .imports
+        .into_iter()
+        .map(|import| (text[import.start..import.end].to_owned(), import.specifier))
+        .collect()
+}
+
+/// #1264: a string literal or a template literal without substitutions is literal, as the
+/// one argument of `import(...)` or `require(...)`; nothing else is.
+#[test]
+fn dynamic_import_specifiers_are_literal_only() {
+    for language in ["javascript", "typescript"] {
+        let text = "import('./a');\nimport(\"./b\");\nimport(`./c`);\nrequire('./d');\n\
+                    import(/* webpackChunkName: \"e\" */ './e');\nrequire(`e`,);\n\
+                    import(`./${x}`);\nimport(x);\nrequire(x);\nimport('./a' + x);\n\
+                    require('./a', 2);\nimport('./a', { with: { type: 'json' } });\n\
+                    require`./tag`;\nimport(...xs);\nimport('\\u0041');\nimport(`\\x41`);\n\
+                    require.resolve('./r');\nmodule.require('./m');\nimport();\nrequire();\n";
+        assert_eq!(
+            dynamic_imports(language, text),
+            [
+                ("import('./a')", Ok("./a")),
+                ("import(\"./b\")", Ok("./b")),
+                ("import(`./c`)", Ok("./c")),
+                ("require('./d')", Ok("./d")),
+                ("import(/* webpackChunkName: \"e\" */ './e')", Ok("./e")),
+                ("require(`e`,)", Ok("e")),
+            ]
+            .map(|(call, specifier)| (call.to_owned(), specifier.map(str::to_owned))),
+            "{language}"
+        );
+    }
+}
+
+/// #1264: `require` declared or imported anywhere in the file, in any form, keeps each
+/// literal `require(...)` unknown with a named reason; `import(...)` still resolves.
+#[test]
+fn a_declared_require_keeps_require_calls_unknown() {
+    let calls = "require('./x');\nimport('./y');\n";
+    let declared = |language: &str, declaration: &str| {
+        let text = format!("{declaration}\n{calls}");
+        assert_eq!(
+            dynamic_imports(language, &text),
+            [
+                ("require('./x')".to_owned(), Err(REQUIRE_DECLARED)),
+                ("import('./y')".to_owned(), Ok("./y".to_owned())),
+            ],
+            "{language}: {declaration}"
+        );
+    };
+    for language in ["javascript", "typescript"] {
+        for declaration in [
+            "function require() {}",
+            "function* require() {}",
+            "var require = 1;",
+            "const { require } = globalThis;",
+            "class require {}",
+            "import require from 'r';",
+            "import { require } from 'r';",
+            "import { load as require } from 'r';",
+            "import * as require from 'r';",
+            "function f(require) {}",
+            "const f = (require) => 1;",
+            "function f() { let require = 1; }",
+            "try {} catch (require) {}",
+            "for (const require of []) {}",
+            "const f = function require() {};",
+        ] {
+            declared(language, declaration);
+        }
+    }
+    for declaration in [
+        "declare function require(id: string): unknown;",
+        "declare const require: (id: string) => unknown;",
+        "function f(require: unknown) {}",
+        "import require = Other.load;",
+        "import require = require('r');",
+        "namespace require {}",
+        "enum require { A }",
+        "abstract class require {}",
+        "class require {}",
+    ] {
+        declared("typescript", declaration);
+    }
+    // Uses, members, properties and types bind nothing.
+    for (language, text) in [
+        (
+            "javascript",
+            "require.resolve('./z');\nconst o = { require: 1 };\no.require = 2;\n",
+        ),
+        ("javascript", "class C { require() {} }\n"),
+        (
+            "typescript",
+            "interface require {}\ntype T = { require: 1 };\n",
+        ),
+    ] {
+        let text = format!("{text}{calls}");
+        assert_eq!(
+            dynamic_imports(language, &text),
+            [
+                ("require('./x')".to_owned(), Ok("./x".to_owned())),
+                ("import('./y')".to_owned(), Ok("./y".to_owned())),
+            ],
+            "{language}: {text}"
+        );
+    }
+}
+
+/// #1264: a partial file proves nothing about `require`, so its `require(...)` calls stay
+/// `dynamic_import_unsupported`; `import(...)` is syntax and still resolves.
+#[test]
+fn a_partial_file_keeps_require_unknown() {
+    for language in ["javascript", "typescript"] {
+        assert_eq!(
+            dynamic_imports(language, "require('./x');\nimport('./y');\nconst = ;\n"),
+            [("import('./y')".to_owned(), Ok("./y".to_owned()))],
+            "{language}"
+        );
+    }
 }
 
 /// Index `files` into the catalog's document inputs, in key order.

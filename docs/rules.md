@@ -1264,6 +1264,7 @@ Supported mapping is deliberately narrow:
   members fall through; the identity carries the
   importing file's language (`javascript` or `typescript`). Relative misses never
   fall back to builtin or npm labels.
+  *Amended by [#1264: literal dynamic imports resolve](amendments/rules/1264-literal-dynamic-imports.md).*
 - **Python:** captured `m.py` or `m/__init__.py` layouts at the checkout root or
   a declared source root require unique module ownership and proved `__init__.py`
   package prefixes. Declared source roots (#771, owner-ratified 2026-11-07) are the literal relative

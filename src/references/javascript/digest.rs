@@ -202,6 +202,10 @@ mod tests {
                 vec![("web/util.ts", Some(required.clone()))],
             ),
             (
+                "literal dynamic import (#1264)",
+                vec![("web/main.js", Some(format!("{MAIN}import('./util.js');\n")))],
+            ),
+            (
                 "unresolved specifier",
                 vec![(
                     "web/main.js",
@@ -302,9 +306,9 @@ mod tests {
                 MAIN.replace("\nplain(leftPad);", "\n\n\nconst value = plain(leftPad);\nconsole.log(value);"),
             ),
             (
-                "dynamic import is not cataloged",
+                "non-literal dynamic import is not cataloged",
                 "web/main.js",
-                format!("{MAIN}import('./util.js');\n"),
+                format!("{MAIN}import(`./${{leftPad}}`);\n"),
             ),
             // Targets are documents: a star re-export of `util.ts` still reaches only it.
             (
