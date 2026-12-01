@@ -56,19 +56,19 @@ sequences that include a change of a document's module status, signature and inf
 edits, additions, deletions, renames and reverts. On every step it publishes the delta at N.
 Separately, it imports a full run of the same profile at N. It then compares the two revisions'
 evidence document by document:
-- **Compared exactly.**
-  - Each document's coverage tuple: state, supported and observed roles, diagnostic and reasons.
-  - Its semantic records as read at N: symbols, declaration bindings, references with their
-    resolution and targets, call bindings with their declared targets, dispatch and
-    `staleTarget`, and type relationships.
-  - For each record: its provenance's evidence kind, `revisionId`, `contentHash` and freshness,
-    and the raw proof it rests on, by raw kind and `factDigest`. That proof is the captured
-    envelope of a captured provenance, or the `derivedFrom` link of a minted one. The envelope
-    names no capture or artifact, so equal per-document output gives equal digests.
-  - The `SemanticBasis` fields that name neither a capture nor an artifact: producer, version,
-    hash, language, source set, toolchain, config and dependency.
+- **Compared.** The harness compares every field of the two revisions' evidence except the
+  normalized fields listed below. That includes:
+  - every field of each `Coverage` row, including `requested` and `selected`;
+  - every field of each `SemanticBasis`, including `lookupDependencies`;
+  - every field of each semantic record and of its `Provenance`.
+
+  Each record's raw proof is compared by raw kind and `factDigest`. That proof is the captured
+  envelope of a captured provenance, or the `derivedFrom` link of a minted one. The envelope
+  names no capture or artifact, so equal per-document output gives equal digests.
 - **Normalized.** Only the fields that name a capture or an original artifact are normalized:
   - `Provenance.id`;
+  - every record-level `provenanceId` link, consistently with `Provenance.id`, after the linkage
+    is verified on each side;
   - whether the provenance is captured or minted (`derivedFrom` null or not), and
     `derivedFrom.provenanceId`;
   - the proof's `capturedProofId`;
