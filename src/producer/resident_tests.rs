@@ -85,8 +85,22 @@ struct Ctl {
     rss: AtomicU64,
     stopped: AtomicBool,
     exit_code: AtomicI32,
+    /// What the stop establishes about the group.
+    group: Mutex<GroupStatus>,
+    /// When set, a stop reports on the first channel and waits on the second.
+    hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// The test's end of the socket, kept to end the server's output at a stop.
     peer: UnixStream,
+}
+
+impl Ctl {
+    /// Hold this server's next stop: returns (stop entered, release).
+    fn hold_stop(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *self.hold.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered, release)
+    }
 }
 
 struct FakeProcess {
@@ -115,6 +129,10 @@ impl ServerProcess for FakeProcess {
     }
 
     fn stop(self: Box<Self>) -> Stopped {
+        if let Some((entered, release)) = self.ctl.hold.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            let _ = release.recv();
+        }
         self.ctl.stopped.store(true, Ordering::SeqCst);
         let _ = self.ctl.peer.shutdown(Shutdown::Both);
         Stopped {
@@ -122,7 +140,7 @@ impl ServerProcess for FakeProcess {
                 code: Some(self.ctl.exit_code.load(Ordering::SeqCst)),
                 ..ExitReport::default()
             },
-            group_status: GroupStatus::Empty,
+            group_status: *self.ctl.group.lock().unwrap(),
             stderr_tail: "first\n\nlast\n".to_owned(),
         }
     }
@@ -169,6 +187,8 @@ impl Spawner for FakeSpawner {
             rss: AtomicU64::new(10),
             stopped: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
+            group: Mutex::new(GroupStatus::Empty),
+            hold: Mutex::new(None),
             peer: theirs,
         });
         self.servers.lock().unwrap().push(ctl.clone());
@@ -744,4 +764,225 @@ fn a_failed_prepare_is_a_failed_start_and_leaves_no_directory() {
         fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
         0
     );
+}
+
+// --- Owning transitions (review of #1446) ---
+
+#[test]
+fn a_handshake_that_succeeds_after_the_deadline_never_makes_the_server_ready() {
+    let h = Arc::new(H::new());
+    let (request, entered, release) = held_request("k");
+    let waiter = {
+        let h = h.clone();
+        std::thread::spawn(move || {
+            h.owner
+                .acquire_server(request, &AtomicBool::new(false))
+                .err()
+        })
+    };
+    entered.recv().unwrap();
+    // The deadline passes, and the handshake succeeds before any monitor pass samples it.
+    h.clock.advance(TIMEOUT);
+    release.send(()).unwrap();
+    assert_eq!(
+        waiter.join().unwrap(),
+        Some(Refusal::StartFailed("start failed: timed_out".to_owned()))
+    );
+    assert_ne!(h.status()["state"], "ready");
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["reason"], "start failed: timed_out");
+    assert_eq!(status["consecutiveFailures"], 1);
+    assert!(h.spawner.last().stopped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_use_completed_after_its_deadline_does_not_return_the_server_ready() {
+    let h = H::new();
+    let mut lease = h.acquire("k").unwrap();
+    ping(lease.io()).unwrap();
+    // No monitor pass between the deadline and the completion.
+    h.clock.advance(TIMEOUT);
+    lease.complete();
+    assert_ne!(h.status()["state"], "ready");
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["reason"], "timed_out");
+    assert_eq!(status["consecutiveFailures"], 1);
+}
+
+#[test]
+fn a_cancelled_acquisition_starts_nothing_and_takes_no_ready_server() {
+    let h = H::new();
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        h.owner.acquire_server(request("k"), &cancelled).err(),
+        Some(Refusal::Cancelled)
+    );
+    assert_eq!(h.spawner.count(), 0, "a cancelled run starts no server");
+    assert_eq!(fs::read_dir(h.dirs.base.path()).unwrap().count(), 0);
+
+    let id = h.warm("k");
+    assert_eq!(
+        h.owner.acquire_server(request("k"), &cancelled).err(),
+        Some(Refusal::Cancelled)
+    );
+    let status = h.status();
+    assert_eq!(status["state"], "ready", "the server was not lent");
+    assert_eq!(status["serverId"], id);
+    assert_eq!(h.warm("k"), id);
+}
+
+/// A request whose prepare reports that it started and then waits for the test.
+fn held_prepare(key: &str) -> (AcquireRequest, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let mut request = request(key);
+    request.prepare = Box::new(move |dir| {
+        entered_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        Ok(spec(dir))
+    });
+    (request, entered, release)
+}
+
+#[test]
+fn a_prepare_that_crosses_the_deadline_spawns_nothing() {
+    let h = Arc::new(H::new());
+    let (request, entered, release) = held_prepare("k");
+    let waiter = {
+        let h = h.clone();
+        std::thread::spawn(move || {
+            h.owner
+                .acquire_server(request, &AtomicBool::new(false))
+                .err()
+        })
+    };
+    entered.recv().unwrap();
+    h.clock.advance(TIMEOUT);
+    release.send(()).unwrap();
+    assert_eq!(
+        waiter.join().unwrap(),
+        Some(Refusal::StartFailed("start failed: timed_out".to_owned()))
+    );
+    assert_eq!(h.spawner.count(), 0, "nothing was spawned");
+    let status = h.status();
+    assert_eq!(status["state"], "backoff");
+    assert_eq!(status["consecutiveFailures"], 1);
+    assert_eq!(
+        fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_run_cancelled_while_preparing_spawns_nothing_and_is_not_a_failure() {
+    let h = Arc::new(H::new());
+    let (request, entered, release) = held_prepare("k");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiter = {
+        let (h, cancel) = (h.clone(), cancel.clone());
+        std::thread::spawn(move || h.owner.acquire_server(request, &cancel).err())
+    };
+    entered.recv().unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_eq!(waiter.join().unwrap(), Some(Refusal::Cancelled));
+    assert_eq!(h.spawner.count(), 0);
+    let status = h.status();
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["consecutiveFailures"], 0);
+}
+
+// --- Shutdown waits for cleanup (review of #1446) ---
+
+#[test]
+fn shutdown_waits_for_every_stop_and_its_cleanup() {
+    let h = Arc::new(H::new());
+    let id = h.warm("k");
+    let ctl = h.spawner.last();
+    let (stopping, release) = ctl.hold_stop();
+    let (done_tx, done) = mpsc::channel();
+    let shutdown = {
+        let h = h.clone();
+        std::thread::spawn(move || {
+            h.owner.shutdown();
+            done_tx.send(()).unwrap();
+        })
+    };
+    stopping.recv().unwrap();
+    // The monitor is inside the stop: shutdown has not returned and nothing is cleaned up.
+    assert!(done.try_recv().is_err());
+    assert!(h.dirs.dir(STUB, &id).join("server.json").exists());
+    assert!(!h.owner.monitor_done());
+    release.send(()).unwrap();
+    shutdown.join().unwrap();
+    // Once shutdown returns, the group is stopped, the record settled and the monitor gone.
+    assert!(ctl.stopped.load(Ordering::SeqCst));
+    assert!(!h.dirs.dir(STUB, &id).exists());
+    assert_eq!(h.status()["lastExit"]["reason"], "stopped: runtime closing");
+    assert!(h.owner.monitor_done());
+}
+
+/// The daemon's path: a retired runtime is asked to stop under the registry lock, and the
+/// daemon waits on its drain before it exits.
+#[test]
+fn a_drain_waits_for_a_shutdown_requested_earlier() {
+    let h = H::new();
+    let id = h.warm("k");
+    let ctl = h.spawner.last();
+    let (stopping, release) = ctl.hold_stop();
+    let drain = h.owner.drain().unwrap();
+    h.owner.request_shutdown();
+    stopping.recv().unwrap();
+    assert!(!drain.done(), "request_shutdown does not wait");
+    let waiter = {
+        let drain = drain.clone();
+        std::thread::spawn(move || drain.wait())
+    };
+    assert!(!waiter.is_finished());
+    release.send(()).unwrap();
+    waiter.join().unwrap();
+    assert!(drain.done());
+    assert!(ctl.stopped.load(Ordering::SeqCst));
+    assert!(!h.dirs.dir(STUB, &id).exists());
+}
+
+#[test]
+fn dropping_the_owner_stops_its_servers_and_ends_its_monitor() {
+    let h = H::new();
+    h.warm("k");
+    let ctl = h.spawner.last();
+    let drain = h.owner.drain().unwrap();
+    drop(h);
+    drain.wait();
+    assert!(ctl.stopped.load(Ordering::SeqCst));
+}
+
+// --- A leftover's identity is kept (review of #1446) ---
+
+#[test]
+fn a_group_not_proven_empty_keeps_its_record_for_the_sweep() {
+    for group in [GroupStatus::Survived, GroupStatus::Unknown] {
+        let h = H::new();
+        let id = h.warm("k");
+        let ctl = h.spawner.last();
+        *ctl.group.lock().unwrap() = group;
+        h.owner.retain(policy(Retained::Off));
+        h.owner.settle();
+        assert!(ctl.stopped.load(Ordering::SeqCst));
+        let record: ServerRecord =
+            serde_json::from_slice(&fs::read(h.dirs.dir(STUB, &id).join("server.json")).unwrap())
+                .unwrap();
+        assert_eq!(record.process.pgid, ctl.pgid, "{group:?}");
+        assert!(h.dirs.dir(STUB, &id).join("worktree").exists());
+        let status = h.status();
+        assert_eq!(status["state"], "off");
+        assert_eq!(
+            status["lastExit"]["groupStatus"],
+            serde_json::to_value(group).unwrap()
+        );
+    }
 }

@@ -188,6 +188,9 @@ pub struct CheckoutRegistry {
     search_fill: Option<Arc<super::search_fill::SearchFill>>,
     search: Option<Arc<super::search::SearchService>>,
     runtimes: HashMap<String, Arc<CheckoutRuntime>>,
+    /// Resident-server owners of retired runtimes whose monitors may still be stopping their
+    /// servers (#1420); the daemon waits for them before it exits.
+    resident_drains: Vec<crate::producer::resident::ResidentDrain>,
     idle_exit_at: Option<Instant>,
     serve_sessions: HashSet<u64>,
     clock_override: Option<Instant>,
@@ -228,6 +231,7 @@ impl CheckoutRegistry {
             search_fill: None,
             search: None,
             runtimes: HashMap::new(),
+            resident_drains: Vec::new(),
             idle_exit_at: Some(now + DAEMON_IDLE_DELAY),
             serve_sessions: HashSet::new(),
             clock_override: None,
@@ -491,7 +495,11 @@ impl CheckoutRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             runtime.auto_run.shutdown();
-            runtime.resident.shutdown();
+            // Under the registry lock: ask, never wait. The daemon waits for the drain before
+            // it exits (`wait_resident_servers`).
+            runtime.resident.request_shutdown();
+            self.resident_drains.retain(|drain| !drain.done());
+            self.resident_drains.extend(runtime.resident.drain());
             runtime.pickup.shutdown();
             runtime.resources.lock().unwrap().take();
         }

@@ -1284,6 +1284,9 @@ async fn run_daemon() -> Result<()> {
     if stop.is_some() {
         registry::CheckoutRegistry::shutdown(registry.clone()).await?;
     }
+    // Resident servers are stopped and their records settled before the socket and election
+    // lock are released (#1420).
+    registry::CheckoutRegistry::wait_resident_servers(registry.clone()).await?;
     drop(browser);
     drop(registry);
     stopping.abort();

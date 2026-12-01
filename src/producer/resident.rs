@@ -41,6 +41,11 @@ pub const SAMPLE: Duration = Duration::from_millis(500);
 pub const BACKOFF_BASE: Duration = Duration::from_secs(10);
 /// The longest back-off (owner ruling 2026-11-30, #1420): there is no terminal failed state.
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+/// The stop reason of a server that was not ready within the acquiring run's timeout.
+const START_TIMED_OUT: &str = "start failed: timed_out";
+/// The stop reason of a use that outlived the run's timeout.
+const USE_TIMED_OUT: &str = "timed_out";
+
 /// How often a waiting acquisition re-reads its run's cancel flag. The flag raises no signal
 /// of its own, as in the run owner's monitor loop; every other wake is the owner's signal.
 const CANCEL_TICK: Duration = Duration::from_millis(100);
@@ -313,7 +318,15 @@ impl Drop for ResidentLease {
             // The monitor already stopped it, for its deadline or the runtime's end.
             return;
         };
+        let expired = matches!(server.phase, Phase::Busy { deadline } if now >= deadline);
         match self.end.take() {
+            // A stop already asked for wins; the monitor carries it out.
+            _ if server.stop.is_some() => {}
+            // The owning transition: a use past its deadline never returns the server ready,
+            // even when it ends before the monitor samples it.
+            Some(LeaseEnd::Completed) if expired => {
+                server.stop = Some(StopReason::failure(USE_TIMED_OUT));
+            }
             Some(LeaseEnd::Completed) => {
                 server.phase = Phase::Ready;
                 server.io = self.io.take();
@@ -426,7 +439,7 @@ struct State {
     evaluated: u64,
     policy: ResidentPolicy,
     entries: BTreeMap<String, Entry>,
-    /// The monitor returned: the owner closed and every server is gone.
+    /// The monitor exited (or never started): the owner closed and every server is gone.
     monitor_done: bool,
 }
 
@@ -469,6 +482,56 @@ impl Core {
 
 // --- Owner ---
 
+/// Mark the owner closed and wake the monitor.
+fn close(core: &Core) {
+    let mut st = core.lock();
+    st.closed = true;
+    st.bump();
+    drop(st);
+    core.notify();
+}
+
+/// Set when the monitor thread ends, however it ends, so a drain never waits for a thread
+/// that is gone.
+struct MonitorDone(Arc<Core>);
+
+impl Drop for MonitorDone {
+    fn drop(&mut self) {
+        self.0.lock().monitor_done = true;
+        self.0.notify();
+    }
+}
+
+/// Waits for a closed owner's monitor to stop its servers and exit.
+#[derive(Clone)]
+pub struct ResidentDrain(Arc<Core>);
+
+impl ResidentDrain {
+    /// Close the owner, if it is not already, and wait for its monitor to exit.
+    pub fn wait(&self) {
+        close(&self.0);
+        let mut st = self.0.lock();
+        while !st.monitor_done {
+            st = self
+                .0
+                .changed
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        self.0.lock().monitor_done
+    }
+}
+
+impl Drop for ResidentOwner {
+    /// A runtime dropped without a shutdown still ends its monitor, which stops its servers.
+    fn drop(&mut self) {
+        self.request_shutdown();
+    }
+}
+
 /// The checkout's resident servers. Created with the runtime; `start` arms it at activation.
 #[derive(Default)]
 pub struct ResidentOwner {
@@ -487,13 +550,19 @@ impl ResidentOwner {
         if self.core.set(core.clone()).is_err() {
             return;
         }
+        let monitored = core.clone();
         let started = std::thread::Builder::new()
             .name("trellis-resident".to_owned())
-            .spawn(move || monitor(&core));
+            .spawn(move || {
+                let _done = MonitorDone(monitored.clone());
+                monitor(&monitored);
+            });
         if started.is_err() {
-            if let Some(core) = self.core.get() {
-                core.lock().closed = true;
-            }
+            let mut st = core.lock();
+            st.closed = true;
+            st.monitor_done = true;
+            drop(st);
+            core.notify();
             let _ = writeln!(std::io::stderr(), "trellis: resident servers unavailable");
         }
     }
@@ -513,17 +582,28 @@ impl ResidentOwner {
         }
     }
 
-    /// Stop every server: the runtime is retiring, closing or lost its root. Never blocks: the
-    /// monitor stops them and then exits.
+    /// Ask the monitor to stop every server and exit: the runtime is retiring, closing or lost
+    /// its root. Never blocks; `ResidentDrain::wait` waits for the cleanup to finish.
+    pub fn request_shutdown(&self) {
+        if let Some(core) = self.core.get() {
+            close(core);
+        }
+    }
+
+    /// Stop every server and wait until each group is stopped and its record settled, and the
+    /// monitor has exited. Blocks for at most the servers' grace and kill waits; never call it
+    /// while holding a lock the monitor or a run needs (the registry's, for one).
     pub fn shutdown(&self) {
-        let Some(core) = self.core.get() else {
-            return;
-        };
-        let mut st = core.lock();
-        st.closed = true;
-        st.bump();
-        drop(st);
-        core.notify();
+        self.request_shutdown();
+        if let Some(drain) = self.drain() {
+            drain.wait();
+        }
+    }
+
+    /// A handle that outlives the owner and waits for its monitor to finish, so a retired
+    /// runtime's cleanup can still be waited for at daemon exit.
+    pub fn drain(&self) -> Option<ResidentDrain> {
+        self.core.get().cloned().map(ResidentDrain)
     }
 
     /// Lend `request.producer`'s server to the calling automatic run, starting it if there is
@@ -562,16 +642,42 @@ impl ResidentOwner {
             };
             let now = clock.instant();
             let entry = st.entries.entry(producer.clone()).or_default();
+            // Cancel and the deadline are checked before every transition this call owns: a
+            // cancelled or expired run neither starts a server nor takes a ready one.
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Refusal::Cancelled);
+            }
+            if let Some(id) = &launched
+                && entry.server.as_ref().is_none_or(|server| &server.id != id)
+            {
+                // The server this call started is gone: it failed or its start was abandoned.
+                let reason = entry
+                    .last_exit
+                    .as_ref()
+                    .map_or_else(|| format!("server {id} stopped"), |e| e.reason.clone());
+                return Err(Refusal::StartFailed(reason));
+            }
+            if now >= deadline {
+                // A server this call started that is not ready by the deadline failed to start:
+                // ask for its stop unless the monitor is already stopping it.
+                let ours = entry.server.as_mut().filter(|server| {
+                    launched.as_ref() == Some(&server.id) && !matches!(server.phase, Phase::Ready)
+                });
+                let Some(server) = ours else {
+                    return Err(Refusal::NotReady);
+                };
+                if !matches!(server.phase, Phase::Stopping) {
+                    server
+                        .stop
+                        .get_or_insert(StopReason::failure(START_TIMED_OUT));
+                    st.bump();
+                    drop(st);
+                    core.notify();
+                }
+                return Err(Refusal::StartFailed(START_TIMED_OUT.to_owned()));
+            }
             match entry.server.as_mut() {
                 None => {
-                    if let Some(id) = &launched {
-                        // The server this call started is gone: it failed.
-                        let reason = entry
-                            .last_exit
-                            .as_ref()
-                            .map_or_else(|| format!("server {id} stopped"), |e| e.reason.clone());
-                        return Err(Refusal::StartFailed(reason));
-                    }
                     if let Some((at, at_ms)) = entry.retry_at
                         && now < at
                     {
@@ -603,7 +709,14 @@ impl ResidentOwner {
                     st.bump();
                     drop(st);
                     core.notify();
-                    launch_server(&core, &producer, &id, &key, timeout, prepare, handshake);
+                    let start = Start {
+                        producer: &producer,
+                        id: &id,
+                        key: &key,
+                        deadline,
+                        cancel,
+                    };
+                    launch_server(&core, &start, prepare, handshake);
                     launched = Some(id);
                     st = core.lock();
                     continue;
@@ -639,14 +752,6 @@ impl ResidentOwner {
                     Phase::Busy { .. } => return Err(Refusal::Busy),
                     _ => {}
                 },
-            }
-            if cancel.load(Ordering::SeqCst) {
-                return Err(Refusal::Cancelled);
-            }
-            // A server this call started is bounded by the monitor, which stops it at the same
-            // deadline; the call then answers with its stop reason.
-            if launched.is_none() && clock.instant() >= deadline {
-                return Err(Refusal::NotReady);
             }
             st = core.wait(st, CANCEL_TICK);
         }
@@ -768,75 +873,134 @@ fn status_json(retained: &Retained, entry: Option<&Entry>, backoff_until: Option
     })
 }
 
-/// Prepare, spawn and record the server `id`, then start its handshake. Runs on the acquiring
-/// run's thread without the owner's lock. A failure stops nothing that was not started and
-/// counts toward the back-off.
-#[allow(clippy::too_many_arguments)]
-fn launch_server(
-    core: &Arc<Core>,
-    producer: &str,
-    id: &str,
-    key: &str,
-    timeout: Duration,
-    prepare: Prepare,
-    handshake: Handshake,
-) {
-    let deps = &core.deps;
-    let spawned = (|| -> Result<Box<dyn ServerProcess>> {
-        let dir = deps.dirs.create(producer, id)?;
-        let spec = prepare(&dir)?;
-        let process = deps.spawner.spawn(&spec)?;
-        let record = ServerRecord {
-            server_id: id.to_owned(),
-            producer: producer.to_owned(),
-            key: key.to_owned(),
-            process: process.identity(),
-            started_at: deps.clock.epoch_ms(),
-            state: "running".to_owned(),
-        };
-        if let Err(error) = deps.dirs.write_record(&record) {
-            process.stop();
-            return Err(error);
+/// What one start is for: the acquiring run's producer, server, key, deadline and cancel flag.
+struct Start<'a> {
+    producer: &'a str,
+    id: &'a str,
+    key: &'a str,
+    deadline: Instant,
+    cancel: &'a AtomicBool,
+}
+
+/// Why a prepared start must not spawn: the owner closed, a stop was asked for, the run was
+/// cancelled or its deadline passed. `None` lets it spawn.
+fn start_refused(core: &Core, start: &Start<'_>) -> Option<StopReason> {
+    let mut st = core.lock();
+    let closed = st.closed;
+    let server = st.server_mut(start.producer, start.id)?;
+    if closed {
+        return Some(StopReason::requested("stopped: runtime closing"));
+    }
+    if let Some(stop) = server.stop.take() {
+        return Some(stop);
+    }
+    if start.cancel.load(Ordering::SeqCst) {
+        return Some(StopReason::requested("stopped: start cancelled"));
+    }
+    if core.deps.clock.instant() >= start.deadline {
+        return Some(StopReason::failure(START_TIMED_OUT));
+    }
+    None
+}
+
+/// Record a start that ended before its server could run. Its directory goes when nothing
+/// was spawned, or when what was spawned is proven gone.
+fn abandon_start(core: &Core, start: &Start<'_>, reason: StopReason, spawned: Option<Stopped>) {
+    let stopped = match spawned {
+        Some(stopped) => {
+            release_dir(&core.deps, start.producer, start.id, &stopped);
+            stopped
         }
-        Ok(process)
-    })();
-    let mut process = match spawned {
-        Ok(process) => process,
-        Err(error) => {
-            let _ = deps.dirs.remove(producer, id);
-            let code = super::run::typed_code(&error).0;
-            let mut st = core.lock();
-            record_stop(
-                &mut st,
-                deps,
-                producer,
-                id,
-                StopReason::failure(format!("start failed: {code}")),
-                Stopped::default(),
-            );
-            drop(st);
-            core.notify();
-            return;
+        None => {
+            let _ = core.deps.dirs.remove(start.producer, start.id);
+            Stopped::default()
         }
     };
+    let mut st = core.lock();
+    record_stop(
+        &mut st,
+        &core.deps,
+        start.producer,
+        start.id,
+        reason,
+        stopped,
+    );
+    drop(st);
+    core.notify();
+}
+
+/// Prepare, spawn and record the server, then start its handshake. Runs on the acquiring run's
+/// thread without the owner's lock. Cancel and the deadline are checked again once preparing
+/// is done, before anything is spawned, and the deadline once more when the spawned server is
+/// installed; a run cancelled after the spawn leaves the warm-up running (owner ruling,
+/// 2026-11-30). A failure counts toward the back-off.
+fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshake: Handshake) {
+    let deps = &core.deps;
+    let (producer, id) = (start.producer, start.id);
+    let prepared = deps.dirs.create(producer, id).and_then(|dir| prepare(&dir));
+    let spec = match prepared {
+        Ok(spec) => spec,
+        Err(error) => {
+            let code = super::run::typed_code(&error).0;
+            let reason = StopReason::failure(format!("start failed: {code}"));
+            return abandon_start(core, start, reason, None);
+        }
+    };
+    if let Some(reason) = start_refused(core, start) {
+        return abandon_start(core, start, reason, None);
+    }
+    let mut process = match deps.spawner.spawn(&spec) {
+        Ok(process) => process,
+        Err(error) => {
+            let code = super::run::typed_code(&error).0;
+            let reason = StopReason::failure(format!("start failed: {code}"));
+            return abandon_start(core, start, reason, None);
+        }
+    };
+    let record = ServerRecord {
+        server_id: id.to_owned(),
+        producer: producer.to_owned(),
+        key: start.key.to_owned(),
+        process: process.identity(),
+        started_at: deps.clock.epoch_ms(),
+        state: "running".to_owned(),
+    };
+    if let Err(error) = deps.dirs.write_record(&record) {
+        let code = super::run::typed_code(&error).0;
+        let stopped = process.stop();
+        let reason = StopReason::failure(format!("start failed: {code}"));
+        return abandon_start(core, start, reason, Some(stopped));
+    }
     let io = process.take_io();
     let mut st = core.lock();
     let now = deps.clock.instant();
     let Some(server) = st.server_mut(producer, id) else {
+        // Not reachable while this call owns the launch; stop what was spawned regardless.
         drop(st);
-        process.stop();
-        let _ = deps.dirs.remove(producer, id);
+        let stopped = process.stop();
+        release_dir(deps, producer, id, &stopped);
         return;
     };
     server.identity = Some(process.identity());
     server.process = Some(process);
     server.phase = Phase::Starting {
-        deadline: now + timeout,
+        deadline: start.deadline,
     };
     server.next_sample = now;
+    // The spawn itself may have crossed the deadline: the monitor stops it, and no
+    // handshake makes it ready.
+    let expired = now >= start.deadline;
+    if expired {
+        server
+            .stop
+            .get_or_insert(StopReason::failure(START_TIMED_OUT));
+    }
     st.bump();
     drop(st);
     core.notify();
+    if expired {
+        return;
+    }
 
     let Some(mut io) = io else {
         request_stop(
@@ -858,9 +1022,16 @@ fn launch_server(
             let now = core.deps.clock.instant();
             let now_ms = core.deps.clock.epoch_ms();
             if let Some(server) = st.server_mut(&producer_name, &server_id)
-                && matches!(server.phase, Phase::Starting { .. })
+                && let Phase::Starting { deadline } = server.phase
             {
                 match result {
+                    // A stop already asked for wins; the monitor carries it out.
+                    _ if server.stop.is_some() => {}
+                    // The owning transition: a handshake that ends after the deadline never
+                    // makes the server ready, even before the monitor samples it.
+                    Ok(()) if now >= deadline => {
+                        server.stop = Some(StopReason::failure(START_TIMED_OUT));
+                    }
                     Ok(()) => {
                         server.phase = Phase::Ready;
                         server.io = Some(io);
@@ -868,9 +1039,7 @@ fn launch_server(
                         server.last_used_ms = now_ms;
                     }
                     Err(_) => {
-                        server
-                            .stop
-                            .get_or_insert(StopReason::failure("start failed: handshake"));
+                        server.stop = Some(StopReason::failure("start failed: handshake"));
                     }
                 }
                 st.bump();
@@ -885,6 +1054,15 @@ fn launch_server(
             id,
             StopReason::failure("start failed: handshake thread"),
         );
+    }
+}
+
+/// Remove a stopped server's directory only when its group is proven empty. A group that
+/// `Survived` or is `Unknown` keeps `server.json` and the worktree, so the next activation's
+/// sweep finds the leftover by its recorded group (#624).
+fn release_dir(deps: &Deps, producer: &str, id: &str, stopped: &Stopped) {
+    if stopped.group_status == GroupStatus::Empty {
+        let _ = deps.dirs.remove(producer, id);
     }
 }
 
@@ -1026,7 +1204,7 @@ fn monitor(core: &Arc<Core>) {
             // Stopping takes up to the grace and kill wait: never under the lock.
             for (producer, id, process, reason) in stops {
                 let stopped = process.stop();
-                let _ = deps.dirs.remove(&producer, &id);
+                release_dir(deps, &producer, &id, &stopped);
                 let mut st = core.lock();
                 record_stop(&mut st, deps, &producer, &id, reason, stopped);
                 drop(st);
@@ -1035,8 +1213,7 @@ fn monitor(core: &Arc<Core>) {
             continue;
         }
         if quiet {
-            core.lock().monitor_done = true;
-            core.notify();
+            // `MonitorDone` marks the exit.
             return;
         }
         let mut st = core.lock();

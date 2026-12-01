@@ -14,11 +14,42 @@ impl CheckoutRegistry {
     pub async fn cancel_producers(registry: Arc<tokio::sync::Mutex<Self>>) -> anyhow::Result<()> {
         let runtimes: Vec<_> = registry.lock().await.runtimes.values().cloned().collect();
         tokio::task::spawn_blocking(move || {
-            for runtime in runtimes {
+            for runtime in &runtimes {
                 runtime.auto_run.shutdown();
-                runtime.resident.shutdown();
+                runtime.resident.request_shutdown();
                 runtime.producer.shutdown();
                 runtime.pickup.shutdown();
+            }
+            // Outside the registry lock: every group stopped and its record settled.
+            for runtime in &runtimes {
+                runtime.resident.shutdown();
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Wait until every resident server of this daemon is stopped and its record settled
+    /// (#1420): active runtimes' and those of runtimes retired earlier. Called once, before the
+    /// daemon releases its socket and election lock. The registry lock is held only to collect
+    /// the owners, never while waiting for one.
+    pub async fn wait_resident_servers(
+        registry: Arc<tokio::sync::Mutex<Self>>,
+    ) -> anyhow::Result<()> {
+        let drains: Vec<_> = {
+            let mut checked = registry.lock().await;
+            let mut drains = std::mem::take(&mut checked.resident_drains);
+            drains.extend(
+                checked
+                    .runtimes
+                    .values()
+                    .filter_map(|runtime| runtime.resident.drain()),
+            );
+            drains
+        };
+        tokio::task::spawn_blocking(move || {
+            for drain in &drains {
+                drain.wait();
             }
         })
         .await?;
