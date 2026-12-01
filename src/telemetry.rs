@@ -177,26 +177,73 @@ pub struct Telemetry {
 impl Drop for Telemetry {
     fn drop(&mut self) {
         if let Some(provider) = self.provider.take() {
-            // An unreachable collector costs at most the bound; its error is already logged.
-            // Off the runtime, like every other step that can drop the blocking client.
-            off_runtime(move || {
-                let _ = provider.shutdown_with_timeout(SHUTDOWN_BOUND);
-                drop(provider);
-            });
+            shutdown(provider, spawn_named);
+        }
+    }
+}
+
+/// Flush and drop `provider` off the runtime, like every other step that can drop the
+/// blocking client. Never panics: a refused thread or a panic in it is logged, and the
+/// process goes on. An unreachable collector costs at most [`SHUTDOWN_BOUND`].
+fn shutdown(
+    provider: SdkTracerProvider,
+    spawn: impl FnOnce(
+        std::thread::Builder,
+        Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>,
+) {
+    let flushed = off_runtime(spawn, move || {
+        let _ = provider.shutdown_with_timeout(SHUTDOWN_BOUND);
+        drop(provider);
+    });
+    if let Err(error) = flushed {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "telemetry: shutdown skipped ({error})");
+    }
+}
+
+/// The production spawn: a named plain thread; tests inject a refusal or a panic.
+fn spawn_named<T: Send + 'static>(
+    builder: std::thread::Builder,
+    work: Box<dyn FnOnce() -> T + Send>,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    builder.spawn(work)
+}
+
+/// Why work meant for a plain thread did not finish there.
+#[derive(Debug)]
+enum OffRuntime {
+    /// The OS refused the thread.
+    Spawn(std::io::Error),
+    /// The work panicked; the panic stays on that thread.
+    Panicked,
+}
+
+impl std::fmt::Display for OffRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(error) => write!(f, "no telemetry thread: {error}"),
+            Self::Panicked => f.write_str("the telemetry thread panicked"),
         }
     }
 }
 
 /// Run `work` on a plain thread, outside any async runtime, and return its result. The
 /// daemon's and `trellis mcp`'s main thread runs inside one, and reqwest's blocking client
-/// must be neither built nor dropped there: its own internal runtime would panic.
-fn off_runtime<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(work)
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+/// must be neither built nor dropped there. A refused thread or a panic in `work` is an
+/// error, never a panic here.
+fn off_runtime<T: Send + 'static>(
+    spawn: impl FnOnce(
+        std::thread::Builder,
+        Box<dyn FnOnce() -> T + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<T>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, OffRuntime> {
+    let builder = std::thread::Builder::new().name("trellis-telemetry".to_owned());
+    spawn(builder, Box::new(work))
+        .map_err(OffRuntime::Spawn)?
+        .join()
+        .map_err(|_| OffRuntime::Panicked)
 }
 
 /// Start exporting for `process` if the environment asks for it. Configuration problems
@@ -212,21 +259,39 @@ pub fn init(process: Process) -> Option<Telemetry> {
             if let Some(note) = note {
                 tracing::warn!(target: "trellis::telemetry", "{note}");
             }
-            // The whole construction, and a failure's cleanup of the client it built, runs
-            // off the runtime.
-            match off_runtime(|| build(process, &settings)) {
-                Ok(provider) => Some(Telemetry {
-                    provider: Some(provider),
-                }),
-                Err(error) => {
-                    tracing::warn!(
-                        target: "trellis::telemetry",
-                        "telemetry: exporter not started ({error}); telemetry stays off"
-                    );
+            match start(process, settings, spawn_named) {
+                Ok(telemetry) => Some(telemetry),
+                Err(why) => {
+                    tracing::warn!(target: "trellis::telemetry", "{why}");
                     None
                 }
             }
         }
+    }
+}
+
+/// Build the exporter off the runtime: the whole construction, and a failure's cleanup of
+/// the client it built, runs on its own thread. A refused thread, a construction error or a
+/// panic in construction (the SDK `expect`s its own export thread) is the warning to log.
+fn start(
+    process: Process,
+    settings: Settings,
+    spawn: impl FnOnce(
+        std::thread::Builder,
+        Box<dyn FnOnce() -> anyhow::Result<SdkTracerProvider> + Send>,
+    )
+        -> std::io::Result<std::thread::JoinHandle<anyhow::Result<SdkTracerProvider>>>,
+) -> Result<Telemetry, String> {
+    match off_runtime(spawn, move || build(process, &settings)) {
+        Ok(Ok(provider)) => Ok(Telemetry {
+            provider: Some(provider),
+        }),
+        Ok(Err(error)) => Err(format!(
+            "telemetry: exporter not started ({error}); telemetry stays off"
+        )),
+        Err(error) => Err(format!(
+            "telemetry: exporter not started ({error}); telemetry stays off"
+        )),
     }
 }
 
@@ -908,6 +973,54 @@ mod tests {
         assert_eq!(McpSummary::of(&bare_rpc).outcome, "rpc_error");
         let prompt = json!({"result":{"messages":[]}});
         assert_eq!(McpSummary::of(&prompt).outcome, "ok");
+    }
+
+    fn settings_for_tests() -> Settings {
+        on(&[])
+    }
+
+    #[test]
+    fn a_refused_construction_thread_leaves_telemetry_off_with_a_warning() {
+        let started = start(Process::Mcp, settings_for_tests(), |_, _| {
+            Err(std::io::Error::other("no threads left"))
+        });
+        let why = started.err().expect("telemetry stays off");
+        assert!(
+            why.starts_with("telemetry: exporter not started (no telemetry thread: "),
+            "{why}"
+        );
+        assert!(!enabled());
+    }
+
+    #[test]
+    fn a_panic_during_construction_leaves_telemetry_off_with_a_warning() {
+        let started = start(Process::Mcp, settings_for_tests(), |builder, _| {
+            builder.spawn(|| panic!("injected construction panic"))
+        });
+        let why = started.err().expect("telemetry stays off");
+        assert!(why.contains("the telemetry thread panicked"), "{why}");
+        assert!(!enabled());
+        // The process goes on: the panic stayed on its own thread.
+        assert_eq!(
+            off_runtime(spawn_named, || 7).expect("a later thread runs"),
+            7
+        );
+    }
+
+    #[test]
+    fn a_failed_shutdown_thread_never_panics() {
+        let provider = SdkTracerProvider::builder().build();
+        shutdown(provider, |_, _| {
+            Err(std::io::Error::other("no threads left"))
+        });
+        let provider = SdkTracerProvider::builder().build();
+        shutdown(provider, |builder, _| {
+            builder.spawn(|| panic!("injected shutdown panic"))
+        });
+        // And the real path flushes and drops a provider on its own thread.
+        drop(Telemetry {
+            provider: Some(SdkTracerProvider::builder().build()),
+        });
     }
 
     #[test]
