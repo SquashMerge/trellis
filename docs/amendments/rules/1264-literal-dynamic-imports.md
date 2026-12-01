@@ -8,9 +8,11 @@
 
 A JavaScript or TypeScript `import(...)` or `require(...)` call whose one argument is a
 literal specifier resolves as a static import of that specifier does. Its site is still the
-call, with relation kind `import`. A relative specifier resolves natively, with the same
-extension, `index`, `paths`, `baseUrl`, `rootDirs`, `[[specifiers]]` and workspace rules. A
-bare specifier that no local module matches falls back to the npm label of the nearest
+call, with relation kind `import`. A call inside another call's argument, as in
+`require(require("./x"))`, is a site of its own: the inner literal call resolves, and the
+outer call, whose argument is no literal, stays `dynamic_import_unsupported`. A relative
+specifier resolves natively, with the same extension, `index`, `paths`, `baseUrl`,
+`rootDirs`, `[[specifiers]]` and workspace rules. A bare specifier that no local module matches falls back to the npm label of the nearest
 captured `package.json` or the Node catalog, as in
 [#1088](https://github.com/SquashMerge/trellis/issues/1088). A relative `import("./x")`
 therefore gives the same edge, and the same `$layers` instance, as `import "./x"`.
@@ -25,7 +27,7 @@ therefore gives the same edge, and the same `$layers` instance, as `import "./x"
 - **`require(...)`** resolves only when `require` is not declared or imported anywhere in
   the file, in any scope. A declaration is a `var`, `let`, `const` or `using` binding
   (including destructuring and loop bindings), a function, generator or class declaration,
-  a named function expression, a parameter, a `catch` binding, an import binding
+  a named function or class expression, a parameter, a `catch` binding, an import binding
   (`import require from`, `{ require }`, `{ x as require }`, `* as require`,
   `import require = ...`), or, in TypeScript, a function signature (`declare function`, an
   overload), an abstract class, an enum or a namespace. Otherwise a literal `require(...)`

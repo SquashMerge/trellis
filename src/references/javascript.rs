@@ -1924,7 +1924,7 @@ fn body_hazards(
 ) -> Result<Hazards> {
     let mut scopes = BTreeMap::<usize, BTreeSet<String>>::new();
     let mut hazards = Hazards::default();
-    // TypeScript declarations the scopes do not record still declare `require` (#1264).
+    // Declarations the scopes do not record still declare `require` (#1264).
     let mut declares_require = false;
     // Collect whole lexical scopes first: a later inner let/parameter shadows an outer write too.
     walk(root, check, &mut |node, check| {
@@ -2021,7 +2021,7 @@ fn body_hazards(
                 scopes.entry(node.id()).or_default().insert(name);
             }
         }
-        declares_require |= typescript_declared_name(doc, node).as_deref() == Some("require");
+        declares_require |= unscoped_declared_name(doc, node).as_deref() == Some("require");
         Ok(matches!(
             node.kind(),
             "comment" | "string" | "string_fragment"
@@ -2102,11 +2102,13 @@ fn body_hazards(
     }
     Ok(hazards)
 }
-/// The name a TypeScript declaration binds where the scopes do not record it: a function
-/// signature (ambient or overload), a class, an enum, a namespace or an import alias.
-fn typescript_declared_name(doc: &DocumentInput, node: Node<'_>) -> Option<String> {
+/// The name a declaration binds where the scopes do not record it: a named class expression,
+/// and in TypeScript a function signature (ambient or overload), a class, an enum, a namespace
+/// or an import alias.
+fn unscoped_declared_name(doc: &DocumentInput, node: Node<'_>) -> Option<String> {
     match node.kind() {
-        "function_signature"
+        "class"
+        | "function_signature"
         | "class_declaration"
         | "abstract_class_declaration"
         | "enum_declaration"
@@ -2182,7 +2184,8 @@ pub(super) fn extract(
             charge(node.end_byte() - node.start_byte() + 1, work, check)?;
             ensure!(result.len() < SITES, "bounded_work: reference site count");
             result.push(raw(doc, node, "import", Err("dynamic_import_unsupported")));
-            return Ok(true);
+            // An argument can hold another dynamic import, a site of its own (#1264).
+            return Ok(false);
         }
         Ok(false)
     })?;

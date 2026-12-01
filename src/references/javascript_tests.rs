@@ -310,6 +310,8 @@ fn a_declared_require_keeps_require_calls_unknown() {
             "try {} catch (require) {}",
             "for (const require of []) {}",
             "const f = function require() {};",
+            // A named class expression binds its name inside the class (#1450 review).
+            "const C = class require { static load() { return 1; } };",
         ] {
             declared(language, declaration);
         }

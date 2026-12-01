@@ -113,6 +113,22 @@ fn literal_dynamic_imports_resolve_in_typescript_and_javascript() {
             "function require() {}\nrequire(\"@tauri-apps/plugin-fs\");\nimport(\"./panel.js\");\n",
         ),
         (
+            "web/src/classy.js",
+            "const C = class require {\n  static load() { return require(\"./panel\"); }\n};\nimport(\"./panel\");\n",
+        ),
+        (
+            "web/src/classy.ts",
+            "const C = class require {\n  static load() { return require(\"./panel\"); }\n};\nimport(\"./panel\");\n",
+        ),
+        (
+            "web/src/nested.js",
+            "export async function load() {\n  await import(await import('./panel.js'));\n  require(require('./panel.js'));\n}\n",
+        ),
+        (
+            "web/src/nested.ts",
+            "export async function load() {\n  await import(await import('./panel'));\n  require(require('./panel'));\n}\n",
+        ),
+        (
             "web/src/shadow.ts",
             "declare function require(id: string): unknown;\nrequire(\"@tauri-apps/plugin-fs\");\nrequire(\"./panel\");\n",
         ),
@@ -178,6 +194,50 @@ fn literal_dynamic_imports_resolve_in_typescript_and_javascript() {
         site(&data, "web/src/shadow.js", "import(\"./panel.js\")"),
         Ok("web/src/panel.js".into())
     );
+    // A named class expression declares `require` inside its class (#1450 review).
+    for (source, own) in [
+        ("web/src/classy.js", "web/src/panel.js"),
+        ("web/src/classy.ts", "web/src/panel.ts"),
+    ] {
+        assert_eq!(
+            site(&data, source, "require(\"./panel\")"),
+            Err("javascript_require_declared".into()),
+            "{source}"
+        );
+        assert_eq!(
+            site(&data, source, "import(\"./panel\")"),
+            Ok(own.into()),
+            "{source}"
+        );
+    }
+    // A literal import inside another call's argument is a site of its own; the outer call,
+    // whose argument is no literal, stays unknown.
+    for (source, own, specifier) in [
+        ("web/src/nested.js", "web/src/panel.js", "./panel.js"),
+        ("web/src/nested.ts", "web/src/panel.ts", "./panel"),
+    ] {
+        for (outer, inner) in [
+            (
+                format!("import(await import('{specifier}'))"),
+                format!("import('{specifier}')"),
+            ),
+            (
+                format!("require(require('{specifier}'))"),
+                format!("require('{specifier}')"),
+            ),
+        ] {
+            assert_eq!(
+                site(&data, source, &outer),
+                Err("dynamic_import_unsupported".into()),
+                "{source} {outer}"
+            );
+            assert_eq!(
+                site(&data, source, &inner),
+                Ok(own.into()),
+                "{source} {inner}"
+            );
+        }
+    }
 }
 
 const RULES: &str = r#"version = 1
