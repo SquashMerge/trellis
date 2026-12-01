@@ -913,6 +913,7 @@ single-key objects, exactly `calls`, `extends` or `implements`, naming an existi
 target role. Arrays are conjunctive. Unknown keys/references, duplicate rule IDs,
 invalid identities and malformed input are located errors, never ignored fields.
 No annotations, recursive Boolean DSL or transitive-path syntax is supported here.
+*Amended by [#1263: the `$` prefix is reserved for rule IDs](amendments/rules/1263-reserve-dollar-prefix.md): a rule ID that starts with `$` is reserved for Trellis's own rules.*
 
 **Constraints use only fresh, selected semantic bindings (#523).** Header bases,
 same-name candidates, import spelling and legacy class candidates never become

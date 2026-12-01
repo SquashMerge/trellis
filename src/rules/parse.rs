@@ -518,10 +518,8 @@ fn parse_rule(
 ) -> Result<Rule> {
     let r = raw.get_ref();
     let id = r.id.get_ref();
-    if id.trim().is_empty()
-        || matches!(id.as_str(), "$layers" | "$external")
-        || !ids.insert(id.clone())
-    {
+    // #1263: the whole `$` prefix is reserved for Trellis's own rules.
+    if id.trim().is_empty() || id.starts_with('$') || !ids.insert(id.clone()) {
         return Err(error(
             text,
             r.id.span(),
