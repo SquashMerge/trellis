@@ -15,7 +15,7 @@ use super::exec::{self, ProducerSpec, ResidentProcess};
 use super::failure;
 use super::profiles::Target;
 pub use super::state::ResidentRecord;
-use super::state::StateDir;
+use super::state::{StateDir, StateLocation};
 use super::{ExitReport, GroupStatus, ProcessIdentity};
 use crate::native_ids::canonical;
 use crate::store::Store;
@@ -203,12 +203,15 @@ pub(crate) struct Deps {
 
 impl Deps {
     /// A daemon's: the system clock and probes, real processes and the checkout's producer state.
-    pub(crate) fn system(store: Store) -> Self {
+    /// Only the state's location is kept, never the `Store`: the owner and a drain outlive the
+    /// runtime's resources, and must not keep the checkout's root or index descriptors open.
+    pub(crate) fn system(store: &Store) -> Self {
+        let (roots, identity) = store.state_topology();
         Self {
             clock: Arc::new(SystemClock),
             probes: auto_gate::current(),
             spawner: Arc::new(ProcessSpawner),
-            dirs: Arc::new(StoreDirs(store)),
+            dirs: Arc::new(StateDirs(StateLocation::new(roots, identity))),
             sample: SAMPLE,
         }
     }
@@ -1370,22 +1373,20 @@ impl ServerProcess for ResidentProcess {
     }
 }
 
-/// The checkout's producer state directory.
-struct StoreDirs(Store);
+/// The checkout's producer state directory, by location only.
+struct StateDirs(StateLocation);
 
-impl StoreDirs {
+impl StateDirs {
     fn open(&self) -> Result<StateDir> {
-        let (roots, identity) = self.0.state_topology();
-        StateDir::open(roots, identity)
+        self.0.open()
     }
 
     fn existing(&self) -> Result<Option<StateDir>> {
-        let (roots, identity) = self.0.state_topology();
-        StateDir::existing(roots, identity)
+        self.0.existing()
     }
 }
 
-impl ServerDirs for StoreDirs {
+impl ServerDirs for StateDirs {
     fn create(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
         self.open()?.create_resident_dir(producer, server_id)
     }

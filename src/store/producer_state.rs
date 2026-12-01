@@ -276,6 +276,50 @@ pub enum ResidentRecord {
 /// A resident server directory: `(producer, serverId, server.json)` (#1420).
 pub type ResidentDir = (String, String, ResidentRecord);
 
+/// Where one checkout's producer state lives, as paths only (#1420): it holds no workspace
+/// identity, root handle or other descriptor, so a long-lived owner that keeps it keeps none
+/// of the checkout's files open. Taken from an identity whose root overlap was already checked.
+#[derive(Clone, Debug)]
+pub struct StateLocation {
+    cache: PathBuf,
+    path: PathBuf,
+}
+
+impl StateLocation {
+    pub fn new(roots: &TopologyRoots, identity: &WorkspaceIdentity) -> Self {
+        Self {
+            cache: roots.cache.clone(),
+            path: roots.producer_state_dir(identity),
+        }
+    }
+
+    /// `StateDir::open` at this location.
+    pub fn open(&self) -> Result<StateDir> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.cache)?;
+        ensure_private(&self.cache.join("producers"))?;
+        ensure_private(&self.path)?;
+        Ok(StateDir {
+            path: self.path.clone(),
+        })
+    }
+
+    /// `StateDir::existing` at this location.
+    pub fn existing(&self) -> Result<Option<StateDir>> {
+        if fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        check_private(&self.cache.join("producers"))?;
+        check_private(&self.path)?;
+        Ok(Some(StateDir {
+            path: self.path.clone(),
+        }))
+    }
+}
+
 /// The producer state directory of one checkout.
 #[derive(Clone, Debug)]
 pub struct StateDir {

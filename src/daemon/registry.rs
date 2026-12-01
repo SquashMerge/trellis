@@ -425,7 +425,7 @@ impl CheckoutRegistry {
         runtime
             .resident
             .start(crate::producer::resident::Deps::system(
-                runtime.resources()?.store.clone(),
+                &runtime.resources()?.store,
             ));
         runtime.auto_run.start(
             Arc::new(AutoHost {

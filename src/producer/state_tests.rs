@@ -1,7 +1,7 @@
 use super::process_info;
 use super::state::{
     DaemonIdentity, MAX_APPROVAL_BYTES, PickupConfig, PickupEntry, RETAINED_RUNS, ResidentRecord,
-    RunOrigin, RunRecord, RunState, StateDir,
+    RunOrigin, RunRecord, RunState, StateDir, StateLocation,
 };
 use super::{GroupStatus, ProcessIdentity, TrustProfile};
 use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -826,4 +826,17 @@ fn resident_dirs_are_private_listed_and_removed() {
         !fixture.workspace.join("resident").exists(),
         "never in the workspace"
     );
+}
+
+/// The detached location a resident owner keeps (#1420) opens the same private directory as
+/// the identity-bound constructors, without holding the identity.
+#[test]
+fn state_location_opens_the_same_directory_without_the_identity() {
+    let fixture = fixture();
+    let location = StateLocation::new(&fixture.roots, &fixture.identity);
+    assert!(location.existing().unwrap().is_none());
+    let opened = location.open().unwrap();
+    assert_eq!(opened.path(), state(&fixture).path());
+    assert_eq!(mode(opened.path()), 0o700);
+    assert_eq!(location.existing().unwrap().unwrap().path(), opened.path());
 }
