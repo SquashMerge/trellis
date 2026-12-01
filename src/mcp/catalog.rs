@@ -31,7 +31,8 @@ pub fn entries() -> Vec<Value> {
 }
 pub fn discover(version: &str) -> Value {
     json!({"resultType":"complete","ttlMs":0,"cacheScope":"private",
-        "supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{}},
+        "supportedVersions":["2026-07-28","2025-11-25"],
+        "capabilities":{"tools":{},"prompts":{},"extensions":{super::events::EXTENSION:{}}},
         "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":version}}})
 }
 pub fn initialize(version: &str) -> Value {
@@ -178,7 +179,7 @@ mod tests {
         }
         assert_eq!(
             discover("0.1.0"),
-            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":"0.1.0"}}})
+            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"extensions":{"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":"0.1.0"}}})
         );
         assert_eq!(
             initialize("0.1.0"),

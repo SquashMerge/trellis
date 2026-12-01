@@ -1,6 +1,7 @@
 //! Bounded read-only MCP protocol and single-connection stdio transport.
 pub mod architecture;
 pub mod catalog;
+pub mod events;
 #[cfg(test)]
 mod find_trigram_tests;
 mod projection;
@@ -988,6 +989,86 @@ enum Input {
     Done(u64, std::io::Result<CallOutcome>),
     /// A call's final selected-root check, run off the coordinator (#131).
     FinalChecked(u64, CheckedResult),
+    /// An `events/stream` request's registration, made off the coordinator (#1456).
+    Subscribed(u64, Result<events::Subscription, wire::ProtocolError>),
+    /// Some stream may have events to deliver. Sent at most once per delivery.
+    Events,
+}
+
+/// One open push stream (#1456): its request, its registration and its heartbeat.
+struct Stream {
+    id: serde_json::Value,
+    relay: Option<u64>,
+    subscription: events::Subscription,
+    heartbeat: std::time::Duration,
+    /// The last message written on it.
+    last: std::time::Instant,
+}
+
+/// Register an `events/stream` subscription on its own thread: the selection may run Git and
+/// the registry lock may be held by an activation. The result reaches the coordinator's
+/// inbox; a stream cancelled meanwhile drops it, which unsubscribes.
+fn start_subscription(
+    token: u64,
+    id: &serde_json::Value,
+    request: &events::StreamRequest,
+    workspace: &std::sync::Arc<OpenedWorkspace>,
+    registry: &Registry,
+    inbox: &std::sync::mpsc::Sender<Input>,
+    due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    let (id, request, workspace, registry, inbox, due) = (
+        id.clone(),
+        request.clone(),
+        workspace.clone(),
+        registry.clone(),
+        inbox.clone(),
+        due.clone(),
+    );
+    let scope = crate::testing::inherit_scope();
+    std::thread::Builder::new()
+        .name("mcp-events-subscribe".into())
+        .spawn(move || {
+            let _scope = crate::testing::enter_scope(scope);
+            let subscribed = (|| {
+                let Some((shared, _)) = &registry else {
+                    let mut error = wire::ProtocolError::new(-32603, id.clone());
+                    error.data = Some(serde_json::json!({"code":"daemon_unavailable"}));
+                    return Err(error);
+                };
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let selection = request.workspace.clone().map(serde_json::Value::String);
+                let (key, root) =
+                    match select_checkout(&workspace, &registry, selection.as_ref(), &cancel) {
+                        Ok(Some(selected)) => (selected.root_key.clone(), selected.root.clone()),
+                        Ok(None) => (
+                            workspace.identity().root_key.clone(),
+                            workspace.root().to_path_buf(),
+                        ),
+                        Err(selection) => {
+                            let mut error = wire::ProtocolError::new(-32602, id.clone());
+                            error.data = Some(serde_json::json!({
+                                "code":"workspace_selection_failed","reason":selection.reason(),
+                                "retryable":selection.retryable()}));
+                            return Err(error);
+                        }
+                    };
+                let hub = shared.blocking_lock().event_hub(&key);
+                let waker_inbox = std::sync::Mutex::new(inbox.clone());
+                let waker_due = due.clone();
+                let waker = std::sync::Arc::new(move || {
+                    // A burst of publications wakes the coordinator once.
+                    if !waker_due.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let _ = waker_inbox.lock().unwrap().send(Input::Events);
+                    }
+                });
+                let root = root.to_str().expect("canonical root is UTF-8").to_owned();
+                Ok(hub.subscribe(request.kind, root, waker))
+            })();
+            // The coordinator may have ended: nobody waits for this result.
+            let _ = inbox.send(Input::Subscribed(token, subscribed));
+        })
+        .is_ok()
 }
 
 type CheckedResult = std::io::Result<
@@ -1903,6 +1984,7 @@ fn coordinate(
         connection.send_finished(finished)?;
         connection.expire()?;
         connection.admit(deciding)?;
+        connection.deliver_events()?;
     }
 }
 
@@ -1940,6 +2022,21 @@ struct Connection<W: std::io::Write> {
     _scope: crate::testing::ScopeGuard,
     daemon_handle: Option<tokio::runtime::Handle>,
     registry: Registry,
+    /// Open push streams by admission token (#1456); dropping one unsubscribes it.
+    streams: std::collections::HashMap<u64, Stream>,
+    /// Streams whose registration is running, and registrations not yet taken in.
+    subscribing: std::collections::HashMap<u64, OpeningStream>,
+    subscribed:
+        std::collections::VecDeque<(u64, Result<events::Subscription, wire::ProtocolError>)>,
+    /// Set by a subscription's waker; the delivery phase clears it.
+    events_due: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// An `events/stream` request whose registration is still running.
+struct OpeningStream {
+    id: serde_json::Value,
+    relay: Option<u64>,
+    heartbeat: std::time::Duration,
 }
 
 impl<W: std::io::Write> Connection<W> {
@@ -2060,6 +2157,10 @@ impl<W: std::io::Write> Connection<W> {
             _scope,
             daemon_handle,
             registry,
+            streams: HashMap::new(),
+            subscribing: HashMap::new(),
+            subscribed: VecDeque::new(),
+            events_due: Default::default(),
         })
     }
 
@@ -2084,6 +2185,8 @@ impl<W: std::io::Write> Connection<W> {
                 }
                 Input::Done(token, outcome) => self.completed.push_back((token, outcome)),
                 Input::FinalChecked(token, result) => self.checked.push_back((token, result)),
+                Input::Subscribed(token, result) => self.subscribed.push_back((token, result)),
+                Input::Events => {}
             }
         }
         if self.inbox.ended {
@@ -2108,7 +2211,13 @@ impl<W: std::io::Write> Connection<W> {
     /// Phase A: with nothing to decide, wait for input, a call's deadline or a final
     /// check's retry tick. True at end of input.
     fn wait_idle(&mut self) -> bool {
-        if self.arrivals.is_empty() && self.completed.is_empty() && self.checked.is_empty() {
+        let events_due = self.events_due.load(std::sync::atomic::Ordering::Acquire)
+            || !self.subscribed.is_empty();
+        if self.arrivals.is_empty()
+            && self.completed.is_empty()
+            && self.checked.is_empty()
+            && !events_due
+        {
             let retry = self
                 .checks
                 .values()
@@ -2121,6 +2230,11 @@ impl<W: std::io::Write> Connection<W> {
                 .filter(|_| self.workspace.call_timer_enabled())
                 .map(|call| call.deadline)
                 .chain(retry)
+                .chain(
+                    self.streams
+                        .values()
+                        .map(|stream| stream.last + stream.heartbeat),
+                )
                 .min();
             match self.inbox.wait(next) {
                 Some(Input::Frame(frame, relay, accepted, _)) => {
@@ -2137,6 +2251,10 @@ impl<W: std::io::Write> Connection<W> {
                 }
                 Some(Input::Done(token, outcome)) => self.completed.push_back((token, outcome)),
                 Some(Input::FinalChecked(token, result)) => self.checked.push_back((token, result)),
+                Some(Input::Subscribed(token, result)) => {
+                    self.subscribed.push_back((token, result))
+                }
+                Some(Input::Events) => {}
                 None if self.inbox.ended => {
                     self.session.eof();
                     self.cancel_dropped();
@@ -2609,6 +2727,44 @@ impl<W: std::io::Write> Connection<W> {
                         ))
                     }
                 }
+                // A push stream stays pending until it is cancelled or the connection ends,
+                // so it counts against its own limit, never the request limits (#1456).
+                session::Action::EventsStream(request) => {
+                    if self.streams.len() + self.subscribing.len() >= events::MAX_STREAMS {
+                        let response = events::too_many_streams(&admission.id).response();
+                        if let Some(value) = self
+                            .session
+                            .prepare(admission.token, response)
+                            .and_then(|prepared| self.session.commit(prepared))
+                        {
+                            wire::write_relayed_response(&mut self.writer, relay, &value)?;
+                        }
+                        continue;
+                    }
+                    if start_subscription(
+                        admission.token,
+                        &admission.id,
+                        request,
+                        &self.workspace,
+                        &self.registry,
+                        &self.sender,
+                        &self.events_due,
+                    ) {
+                        self.subscribing.insert(
+                            admission.token,
+                            OpeningStream {
+                                id: admission.id.clone(),
+                                relay,
+                                heartbeat: std::time::Duration::from_millis(request.heartbeat_ms),
+                            },
+                        );
+                        continue;
+                    }
+                    // No thread could start: answer it now, as a refused call would be.
+                    let mut error = wire::ProtocolError::new(-32603, admission.id.clone());
+                    error.data = Some(serde_json::json!({"code":"too_many_requests"}));
+                    Some(serde_json::json!({"_promptError":error.response()["error"]}))
+                }
                 action => {
                     non_calls += 1;
                     if non_calls > MAX_CONNECTION_REQUESTS {
@@ -2632,6 +2788,7 @@ impl<W: std::io::Write> Connection<W> {
                             catalog::initialize(self.workspace.build_version())
                         }
                         session::Action::PromptList => architecture::list(modern),
+                        session::Action::EventsList => events::list(),
                         _ => catalog::list(modern),
                     })
                 }
@@ -2652,6 +2809,82 @@ impl<W: std::io::Write> Connection<W> {
                 .and_then(|prepared| self.session.commit(prepared))
             {
                 wire::write_relayed_capped(&mut self.writer, relay, &value, cap)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write> Connection<W> {
+    /// Phase I (#1456): take in finished registrations, drop streams whose request was
+    /// cancelled, and write each stream's pending events and due heartbeat. It runs after the
+    /// fence, so a cancel the client finished writing first suppresses everything after it.
+    fn deliver_events(&mut self) -> std::io::Result<()> {
+        // A stream taken in now may have missed the one wake its events rang.
+        let mut opened = false;
+        while let Some((token, subscribed)) = self.subscribed.pop_front() {
+            let Some(pending) = self.subscribing.remove(&token) else {
+                continue;
+            };
+            if self.session.pending(token).is_none() {
+                // Cancelled meanwhile: dropping the registration unsubscribes it.
+                continue;
+            }
+            match subscribed {
+                Ok(subscription) => {
+                    let active = events::active(&pending.id, pending.heartbeat.as_millis() as u64);
+                    wire::write_relayed_response(&mut self.writer, pending.relay, &active)?;
+                    self.streams.insert(
+                        token,
+                        Stream {
+                            id: pending.id,
+                            relay: pending.relay,
+                            subscription,
+                            heartbeat: pending.heartbeat,
+                            last: std::time::Instant::now(),
+                        },
+                    );
+                    opened = true;
+                }
+                Err(error) => {
+                    if let Some(value) = self
+                        .session
+                        .prepare(token, error.response())
+                        .and_then(|prepared| self.session.commit(prepared))
+                    {
+                        wire::write_relayed_response(&mut self.writer, pending.relay, &value)?;
+                    }
+                }
+            }
+        }
+        let session = &self.session;
+        self.streams
+            .retain(|token, _| session.pending(*token).is_some());
+        self.subscribing
+            .retain(|token, _| session.pending(*token).is_some());
+        let due = self
+            .events_due
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            || opened;
+        let now = std::time::Instant::now();
+        let mut tokens: Vec<u64> = self.streams.keys().copied().collect();
+        tokens.sort_unstable();
+        for token in tokens {
+            let stream = self.streams.get_mut(&token).expect("open stream");
+            let mut lines = Vec::new();
+            if due {
+                for occurrence in stream.subscription.take() {
+                    lines.push(events::event(&stream.id, occurrence));
+                }
+            }
+            if lines.is_empty() && now >= stream.last + stream.heartbeat {
+                lines.push(events::heartbeat(&stream.id));
+            }
+            for line in &lines {
+                wire::write_relayed_response(&mut self.writer, stream.relay, line)?;
+            }
+            if !lines.is_empty() {
+                stream.last = std::time::Instant::now();
             }
         }
         Ok(())

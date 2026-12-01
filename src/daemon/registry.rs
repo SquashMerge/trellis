@@ -40,6 +40,7 @@ mod probes;
 mod registration;
 mod runtime_architecture;
 mod runtime_cli;
+mod runtime_events;
 mod runtime_mcp;
 mod runtime_search;
 mod selection;
@@ -208,6 +209,10 @@ pub struct CheckoutRegistry {
     test_architecture_on_demand: bool,
     /// `[daemon] compress_kept_documents` (#1430), for every checkout's Architecture owner.
     compress_kept_documents: bool,
+    /// Each checkout's MCP event state and subscriptions (#1456), by root key. A hub outlives
+    /// the checkout's runtimes, so a subscription registers interest whether or not the
+    /// checkout is active, and never activates it.
+    event_hubs: HashMap<String, Arc<crate::mcp::events::EventHub>>,
 }
 
 impl Default for CheckoutRegistry {
@@ -245,7 +250,13 @@ impl CheckoutRegistry {
             #[cfg(feature = "test-support")]
             test_architecture_on_demand: false,
             compress_kept_documents: false,
+            event_hubs: HashMap::new(),
         }
+    }
+
+    /// The checkout's MCP event hub (#1456), created on first use. It opens nothing.
+    pub fn event_hub(&mut self, key: &str) -> Arc<crate::mcp::events::EventHub> {
+        self.event_hubs.entry(key.to_owned()).or_default().clone()
     }
 
     /// Keep each checkout's Architecture Read A documents packed (#1430).
@@ -350,6 +361,7 @@ impl CheckoutRegistry {
             pickup: crate::producer::pickup::PickupOwner::default(),
             producer: crate::producer::run::ProducerOwner::default(),
             auto_run: crate::producer::auto::AutoRunOwner::default(),
+            events: runtime_events::EventOwner::default(),
             view_requests: Default::default(),
             search: self.search.clone(),
             search_coverage: std::sync::Mutex::new(None),
@@ -425,6 +437,8 @@ impl CheckoutRegistry {
                 crate::producer::profiles::Stub::from_env(),
             )),
         );
+        let hub = self.event_hub(key);
+        runtime.events.start(&runtime, hub);
         scheduler.begin_startup_reconciliation();
         Ok(runtime)
     }
@@ -484,6 +498,7 @@ impl CheckoutRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             runtime.auto_run.shutdown();
+            runtime.events.shutdown();
             runtime.pickup.shutdown();
             runtime.resources.lock().unwrap().take();
         }
@@ -813,6 +828,8 @@ pub struct CheckoutRuntime {
     producer: crate::producer::run::ProducerOwner,
     /// The only owner of this checkout's automatic producer re-runs (#660).
     auto_run: crate::producer::auto::AutoRunOwner,
+    /// The only reader of published state for MCP events (#1456).
+    events: runtime_events::EventOwner,
     /// The latest agent `trellis_show` and whether a viewer is open (#818).
     view_requests: super::view_request::ViewRequests,
 }

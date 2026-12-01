@@ -1211,11 +1211,22 @@ impl DaemonState {
 
     /// Bump the state version and wake state waiters (read readiness, close).
     pub(crate) fn note_state_change(&self) {
-        // Under the state lock, so a waiter that checked the version cannot
-        // miss this notification.
-        let _state = self.runtime.lock().unwrap();
-        self.state_version.fetch_add(1, Ordering::AcqRel);
-        self.state_changed.notify_all();
+        {
+            // Under the state lock, so a waiter that checked the version cannot
+            // miss this notification.
+            let _state = self.runtime.lock().unwrap();
+            self.state_version.fetch_add(1, Ordering::AcqRel);
+            self.state_changed.notify_all();
+        }
+        let listener = self.state_listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+
+    /// Tell `listener` after every bump of the state signal (#1456), or nobody.
+    pub(crate) fn set_state_listener(&self, listener: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.state_listener.lock().unwrap() = listener;
     }
 
     /// The runtime state version a waiter records before re-checking.

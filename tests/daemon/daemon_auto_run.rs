@@ -646,3 +646,303 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
         );
     }
 }
+
+// --- MCP events (#1456) ---
+
+/// A request's protocol `_meta`; `declared` adds the Events extension to its capabilities.
+fn meta(declared: bool) -> Value {
+    let extensions = if declared {
+        json!({"io.modelcontextprotocol/events":{}})
+    } else {
+        json!({})
+    };
+    json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{"extensions":extensions}})
+}
+
+impl Mcp {
+    /// Send a request under the next ID and return that ID.
+    fn request(&mut self, method: &str, mut params: Value, declared: bool) -> i64 {
+        use std::io::Write;
+        self.next_id += 1;
+        params["_meta"] = meta(declared);
+        let request = json!({"jsonrpc":"2.0","id":self.next_id,"method":method,"params":params});
+        writeln!(self.client, "{request}").unwrap();
+        self.next_id
+    }
+
+    fn cancel(&mut self, id: i64) {
+        use std::io::Write;
+        let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":id}});
+        writeln!(self.client, "{cancel}").unwrap();
+    }
+
+    /// The next line the session wrote.
+    fn next(&mut self) -> Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not one JSON line: {line:?}"))
+    }
+
+    /// Open a stream of `name` and return its ID once the session confirmed it.
+    fn subscribe(&mut self, name: &str) -> i64 {
+        let id = self.request("events/stream", json!({"name":name}), true);
+        let active = self.next();
+        assert_eq!(active["method"], "notifications/events/active", "{active}");
+        assert_eq!(
+            active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            id
+        );
+        assert_eq!(active["params"]["cursor"], Value::Null);
+        assert_eq!(active["params"]["heartbeatMs"], 30_000);
+        id
+    }
+
+    /// The next event on stream `id`.
+    fn event(&mut self, id: i64) -> Value {
+        let event = self.next();
+        assert_eq!(event["method"], "notifications/events/event", "{event}");
+        assert_eq!(
+            event["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            id
+        );
+        assert_eq!(event["params"]["cursor"], Value::Null);
+        event["params"].clone()
+    }
+
+    /// Nothing was written before a call's own reply: no event is pending.
+    fn quiet(&mut self) {
+        let reply = self.call("trellis_workspace_describe", json!({"schemaVersion":1}));
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+}
+
+impl Auto {
+    fn hub(&self) -> Arc<trellis::mcp::events::EventHub> {
+        self.runtime
+            .event_hub_for_tests()
+            .expect("the runtime's event owner started")
+    }
+
+    /// The read state of the fixture's one language, as the event owner last published it.
+    fn javascript_state(&self) -> Option<&'static str> {
+        self.hub()
+            .language_states_for_tests()
+            .map(|states| states[3])
+    }
+
+    /// An edit to document 0, indexed and settled: a new native head.
+    fn edit(&self, body: &str) -> Value {
+        self.write_javascript(0, body);
+        self.index().join().unwrap().unwrap();
+        self.settle()
+    }
+}
+
+/// #1456: an import that makes a language's evidence fresh again is pushed once to a stream of
+/// `evidence.fresh`; the state at subscribe time is not an event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_fresh_is_pushed_once_when_an_import_makes_evidence_fresh() {
+    if !in_own_process("evidence_fresh_is_pushed_once_when_an_import_makes_evidence_fresh") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    let stream = mcp.subscribe("evidence.fresh");
+    trellis::testing::wait_until("the owner read the fresh evidence", || {
+        auto.javascript_state() == Some("fresh")
+    });
+    // An edit leaves the evidence on an older basis; the owner observes it.
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    trellis::testing::wait_until("the owner read the older basis", || {
+        auto.javascript_state()
+            .is_some_and(|state| state != "fresh")
+    });
+    // A producer import at the new head makes it fresh again.
+    auto.approve(1);
+    let event = mcp.event(stream);
+    assert_eq!(event["name"], "evidence.fresh", "{event}");
+    let data = &event["data"];
+    assert_eq!(data["language"], "javascript", "{event}");
+    assert_eq!(data["producerId"], STUB);
+    assert!(
+        ["possiblyStale", "catchingUp", "needsReimport"]
+            .contains(&data["previous"].as_str().unwrap()),
+        "{event}"
+    );
+    assert_eq!(data["workspace"], auto.root.to_str().unwrap());
+    let head = auto.settle();
+    assert_eq!(data["basis"], head, "{event}");
+    assert_eq!(
+        event["eventId"],
+        format!(
+            "fresh:{}:{}:javascript",
+            head["indexGeneration"].as_str().unwrap(),
+            head["indexRevision"]
+        )
+    );
+    mcp.quiet();
+}
+
+/// #1456: a producer's automatic re-run state needing the owner is pushed per episode:
+/// `needsApproval` once it is enabled without an approval, then `invalidConfig` for a file
+/// that no longer parses. Neither starts anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attention_is_pushed_for_needs_approval_and_invalid_config() {
+    if !in_own_process("attention_is_pushed_for_needs_approval_and_invalid_config") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let requests = auto.accepted_requests();
+    let mut mcp = Mcp::start(&auto);
+    let stream = mcp.subscribe("producer.attention_needed");
+    trellis::testing::wait_until("the owner read the statuses", || {
+        auto.hub()
+            .observed(trellis::mcp::events::Kind::AttentionNeeded)
+    });
+    // The owner re-reads the file at the next pin change.
+    auto.enable();
+    auto.edit("function a() {}\n");
+    let event = mcp.event(stream);
+    assert_eq!(event["name"], "producer.attention_needed", "{event}");
+    let data = &event["data"];
+    assert_eq!(data["producer"], STUB, "{event}");
+    assert_eq!(data["state"], "needsApproval", "{event}");
+    assert_eq!(data["reason"], "no approval record", "{event}");
+    assert_eq!(auto.auto_state(), "needsApproval");
+
+    support::write_producers_toml(&auto.root, "[auto.");
+    auto.edit("function b() {}\n");
+    let event = mcp.event(stream);
+    let data = &event["data"];
+    assert_eq!(data["state"], "invalidConfig", "{event}");
+    assert_eq!(data["producer"], Value::Null, "{event}");
+    assert_eq!(data["reason"], "producers.toml syntax error", "{event}");
+    mcp.quiet();
+    // Read-only: no run started, and only the fixture's own index requests were accepted.
+    assert!(auto.auto_records().is_empty());
+    assert_eq!(auto.accepted_requests(), requests + 2);
+}
+
+/// #1456: a published revision that adds a deviation, then one that fixes it, each push one
+/// `rules.deviations_changed` with the change counted under its rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deviations_are_pushed_as_they_are_introduced_and_fixed() {
+    if !in_own_process("deviations_are_pushed_as_they_are_introduced_and_fixed") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    fs::create_dir_all(auto.root.join(".trellis")).unwrap();
+    fs::write(
+        auto.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.app]\norder = 1\npaths = [\"javascript/u00000.js\"]\n\
+         [layers.lib]\norder = 2\npaths = [\"javascript/u00001.js\"]\n",
+    )
+    .unwrap();
+    auto.edit("export function u00000() { g(); }\n");
+    let mut mcp = Mcp::start(&auto);
+    let stream = mcp.subscribe("rules.deviations_changed");
+    trellis::testing::wait_until("the owner read the deviations", || {
+        auto.hub()
+            .observed(trellis::mcp::events::Kind::DeviationsChanged)
+    });
+    // The lower layer now imports the higher one: upward, so it deviates.
+    auto.write_javascript(1, "import { u00000 } from './u00000.js';\nu00000();\n");
+    auto.index().join().unwrap().unwrap();
+    let introduced = auto.settle();
+    let event = mcp.event(stream);
+    let data = &event["data"];
+    assert_eq!(event["name"], "rules.deviations_changed", "{event}");
+    assert_eq!(data["newCount"], 1, "{event}");
+    assert_eq!(data["fixedCount"], 0, "{event}");
+    assert_eq!(data["complete"], true);
+    assert_eq!(data["coalesced"], 1);
+    assert_eq!(data["basis"], introduced);
+    assert_eq!(
+        data["repositoryData"]["byRule"],
+        json!([{"ruleId":"$layers","new":1,"fixed":0}])
+    );
+    let deviating = data["deviating"].as_u64().unwrap();
+    assert!(deviating >= 1);
+
+    auto.write_javascript(1, "function u00001() { g(); }\n");
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    let event = mcp.event(stream);
+    let data = &event["data"];
+    assert_eq!(data["newCount"], 0, "{event}");
+    assert_eq!(data["fixedCount"], 1, "{event}");
+    assert_eq!(data["fromBasis"], introduced);
+    assert_eq!(data["deviating"], deviating - 1);
+    mcp.quiet();
+}
+
+/// #1456: a session that opens no stream sees no events and makes the owner read nothing; a
+/// stream without the client's declaration is refused, and the list is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_stream_nothing_is_read_or_pushed() {
+    if !in_own_process("without_a_stream_nothing_is_read_or_pushed") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    auto.approve(1);
+    mcp.quiet();
+    assert_eq!(auto.runtime.event_readings_for_tests(), 0);
+
+    let id = mcp.request("events/stream", json!({"name":"evidence.fresh"}), false);
+    let refused = mcp.next();
+    assert_eq!(refused["id"], id);
+    assert_eq!(refused["error"]["code"], -32021, "{refused}");
+    let id = mcp.request("events/list", json!({}), false);
+    let list = mcp.next();
+    assert_eq!(list["id"], id);
+    assert_eq!(
+        list["result"]["events"].as_array().unwrap().len(),
+        3,
+        "{list}"
+    );
+    assert_eq!(auto.runtime.event_readings_for_tests(), 0);
+    assert_eq!(auto.hub().subscribers_for_tests(), 0);
+}
+
+/// #1456: streams are limited to eight per connection, and a cancelled stream unsubscribes
+/// and gets nothing more, even an event it would otherwise have had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_streams_unsubscribe_and_a_ninth_is_refused() {
+    if !in_own_process("cancelled_streams_unsubscribe_and_a_ninth_is_refused") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    let streams: Vec<i64> = (0..8).map(|_| mcp.subscribe("evidence.fresh")).collect();
+    let ninth = mcp.request("events/stream", json!({"name":"evidence.fresh"}), true);
+    let refused = mcp.next();
+    assert_eq!(refused["id"], ninth);
+    assert_eq!(refused["error"]["code"], -32025, "{refused}");
+    assert_eq!(
+        refused["error"]["data"],
+        json!({"limit":"subscriptions","max":8})
+    );
+    let hub = auto.hub();
+    assert_eq!(hub.subscribers_for_tests(), 8);
+    trellis::testing::wait_until("the owner read the fresh evidence", || {
+        auto.javascript_state() == Some("fresh")
+    });
+    for stream in streams {
+        mcp.cancel(stream);
+    }
+    trellis::testing::wait_until("every stream unsubscribed", || {
+        hub.subscribers_for_tests() == 0
+    });
+    assert_eq!(hub.language_states_for_tests(), None, "left unobserved");
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    auto.approve(1);
+    mcp.quiet();
+}

@@ -972,13 +972,18 @@ pub(crate) struct Deps {
     pub spawn: Spawner,
     pub closed: Arc<AtomicBool>,
     pub published: Arc<Mutex<Published>>,
+    pub status_listener: StatusListener,
 }
+
+/// Told when a published status changes its state, reason or run (#1456).
+pub(crate) type StatusListener = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// The one automatic re-run owner of a checkout runtime.
 #[derive(Default)]
 pub struct AutoRunOwner {
     closed: Arc<AtomicBool>,
     published: Arc<Mutex<Published>>,
+    status_listener: StatusListener,
     runtime: Mutex<Option<Arc<dyn AutoRunRuntime>>>,
 }
 
@@ -995,6 +1000,7 @@ impl AutoRunOwner {
             spawn: thread_spawner(),
             closed: self.closed.clone(),
             published: self.published.clone(),
+            status_listener: self.status_listener.clone(),
         };
         let started = std::thread::Builder::new()
             .name("trellis-autorun".to_owned())
@@ -1045,6 +1051,62 @@ impl AutoRunOwner {
         labels
     }
 
+    /// Tell `listener` whenever a published status changes its state, reason or run (#1456).
+    pub(crate) fn set_status_listener(&self, listener: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .status_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = listener;
+    }
+
+    /// What MCP's `producer.attention_needed` reports (#1456), from the same publication cell
+    /// as `status`: every producer whose published state is `failed`, `needsApproval` or
+    /// `invalidConfig`, and, for a configuration file invalid as a whole, one row with no
+    /// producer. Each row carries the producer's languages.
+    pub(crate) fn attention(&self) -> Vec<crate::mcp::events::AttentionRow> {
+        let published = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stub = crate::producer::profiles::Stub::from_env().is_some();
+        let needs = |status: &AutoRunStatus| {
+            matches!(
+                status.state,
+                AutoState::Failed | AutoState::NeedsApproval | AutoState::InvalidConfig
+            )
+        };
+        let row =
+            |producer: Option<&String>, status: &AutoRunStatus| crate::mcp::events::AttentionRow {
+                producer: producer.cloned(),
+                state: status.state.as_str(),
+                reason: status.reason.clone(),
+                last_run_id: status.last_run_id.clone(),
+                due_since: status.due_since,
+                languages: producer
+                    .and_then(|producer| Target::parse(producer, stub))
+                    .map(|target| {
+                        target
+                            .languages()
+                            .iter()
+                            .map(|language| (*language).to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+        let mut rows: Vec<_> = published
+            .statuses
+            .iter()
+            .filter(|(_, status)| needs(status))
+            .map(|(producer, status)| row(Some(producer), status))
+            .collect();
+        if published.fallback.state == AutoState::InvalidConfig
+            && !rows.iter().any(|row| row.state == "invalidConfig")
+        {
+            rows.push(row(None, &published.fallback));
+        }
+        rows
+    }
+
     pub(crate) fn status(&self, producer: &str) -> AutoRunStatus {
         let published = self
             .published
@@ -1078,10 +1140,50 @@ fn publish(deps: &Deps, s: &mut OwnerState, decision: &Decision) {
         .published
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    // A changed state, reason or run is what a reader of the published status reacts to
+    // (#1456): tell the status listener, so MCP events observe it without polling. It is not
+    // the runtime's state signal, which the decider itself reads as a publication's credit.
+    // Times that move on every pass, such as `nextEarliestStart`, never count.
+    let signal = episodes(&published.statuses, &published.fallback)
+        != episodes(&decision.statuses, &decision.fallback);
     if published.statuses != decision.statuses || published.fallback != decision.fallback {
         published.statuses = decision.statuses.clone();
         published.fallback = decision.fallback.clone();
     }
+    drop(published);
+    if signal {
+        let listener = deps
+            .status_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+}
+
+/// One status's producer (none for the fallback), state, reason and last run.
+type Episode<'a> = (Option<&'a str>, AutoState, Option<&'a str>, Option<&'a str>);
+
+/// Each status's state, reason and last run: what changes a published episode (#1456).
+fn episodes<'a>(
+    statuses: &'a BTreeMap<String, AutoRunStatus>,
+    fallback: &'a AutoRunStatus,
+) -> Vec<Episode<'a>> {
+    statuses
+        .iter()
+        .map(|(name, status)| (Some(name.as_str()), status))
+        .chain([(None, fallback)])
+        .map(|(name, status)| {
+            (
+                name,
+                status.state,
+                status.reason.as_deref(),
+                status.last_run_id.as_deref(),
+            )
+        })
+        .collect()
 }
 
 /// `decide` with the host's gates, and the deferrals it made remembered.

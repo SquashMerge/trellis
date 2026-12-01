@@ -1009,6 +1009,9 @@ struct Forwarded {
     selection: Option<crate::store::topology::WorkspaceIdentity>,
     /// Its outcome is waiting for a fence: a late daemon reply is dropped.
     due: bool,
+    /// An `events/stream` push stream (#1456): it has no reply bound, it counts against its
+    /// own limit, and the daemon's notifications for it are written as they come.
+    stream: bool,
 }
 
 type Reconnect<'a> =
@@ -1173,6 +1176,8 @@ enum DueOutcome {
     Response(serde_json::Value),
     /// The relay's own deadline passed without a daemon reply.
     Expired,
+    /// A notification on a push stream (#1456), written only while the stream is open.
+    Notification(Vec<u8>),
 }
 
 /// An ID-bearing outcome waiting for its fence. It keeps only what its
@@ -1257,7 +1262,7 @@ impl<W: std::io::Write> Relay<'_, W> {
     fn next_deadline(&self) -> Option<Instant> {
         self.forwarded
             .values()
-            .filter(|request| !request.due)
+            .filter(|request| !request.due && !request.stream)
             .map(|request| request.deadline)
             .min()
     }
@@ -1459,6 +1464,7 @@ impl<W: std::io::Write> Relay<'_, W> {
             self.legacy_ready = true;
         }
         let call = matches!(method.as_str(), "tools/call" | "prompts/get");
+        let stream = method == "events/stream";
         let deadline = call.then(|| accepted + self.call_deadline);
         if has_id {
             let calls = self
@@ -1466,13 +1472,26 @@ impl<W: std::io::Write> Relay<'_, W> {
                 .values()
                 .filter(|request| request.call)
                 .count();
+            let streams = self
+                .forwarded
+                .values()
+                .filter(|request| request.stream)
+                .count();
+            if stream && streams >= crate::mcp::events::MAX_STREAMS {
+                let response = crate::mcp::events::too_many_streams(&value["id"]).response();
+                self.due_response(value, response, None);
+                return Ok(());
+            }
             if call && calls >= RELAY_OUTSTANDING_CALLS {
                 // Validation precedes capacity (relay_admission_failure).
                 let response = relay_admission_failure(&value, "too_many_requests", self.workspace);
                 self.due_response(value, response, deadline);
                 return Ok(());
             }
-            if !call && self.forwarded.len() - calls >= RELAY_OUTSTANDING_REQUESTS {
+            if !call
+                && !stream
+                && self.forwarded.len() - calls - streams >= RELAY_OUTSTANDING_REQUESTS
+            {
                 let response = serde_json::json!({"jsonrpc":"2.0","id":value["id"],"error":{
                     "code":-32000,"message":format!(
                         "Too many outstanding requests on this connection (limit {RELAY_OUTSTANDING_REQUESTS})"),
@@ -1515,6 +1534,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                     retried: !connected,
                     selection,
                     due: false,
+                    stream,
                 },
             );
         } else {
@@ -1545,6 +1565,17 @@ impl<W: std::io::Write> Relay<'_, W> {
                         continue;
                     }
                     let reply = serde_json::from_slice::<serde_json::Value>(&line).ok();
+                    if request.stream
+                        && reply
+                            .as_ref()
+                            .is_some_and(|reply| reply.get("id").is_none())
+                    {
+                        // A push notification: the stream stays open (#1456).
+                        let value = request.value.clone();
+                        let due = self.due_for(&value, DueOutcome::Notification(line), None, None);
+                        self.due.push_back(due);
+                        continue;
+                    }
                     let id_matches = reply
                         .as_ref()
                         .is_some_and(|reply| reply.get("id") == request.value.get("id"));
@@ -1591,6 +1622,20 @@ impl<W: std::io::Write> Relay<'_, W> {
                         .map(|(relay, _)| *relay)
                         .collect();
                     for relay in waiting {
+                        if self.forwarded[&relay].stream {
+                            // Events published while no daemon was connected are lost: say
+                            // so before the stream is reopened or ended (#1456).
+                            let value = self.forwarded[&relay].value.clone();
+                            let error = crate::mcp::events::error(
+                                &value["id"],
+                                "daemon_unavailable",
+                                serde_json::json!({"retryable":true}),
+                            );
+                            let line = serde_json::to_vec(&error).expect("notification");
+                            let due =
+                                self.due_for(&value, DueOutcome::Notification(line), None, None);
+                            self.due.push_back(due);
+                        }
                         let (line, retried, method_initialize) = {
                             let request = &self.forwarded[&relay];
                             (
@@ -1634,7 +1679,7 @@ impl<W: std::io::Write> Relay<'_, W> {
         let late: Vec<u64> = self
             .forwarded
             .iter()
-            .filter(|(_, request)| !request.due && request.deadline <= now)
+            .filter(|(_, request)| !request.due && !request.stream && request.deadline <= now)
             .map(|(relay, _)| *relay)
             .collect();
         for relay in late {
@@ -1712,6 +1757,30 @@ impl<W: std::io::Write> Relay<'_, W> {
     fn decide(&mut self, fence: Fence) -> io::Result<()> {
         let now = Instant::now();
         for due in std::mem::take(&mut self.due) {
+            if let DueOutcome::Notification(line) = &due.outcome {
+                // A notification is never an outcome: it is written while its stream is open
+                // at the decision, and is otherwise dropped, never answered as unknown.
+                if self.eof {
+                    continue;
+                }
+                if fence == Fence::Unknown {
+                    if due.bound > now {
+                        self.due.push_back(due);
+                    }
+                    continue;
+                }
+                let open = self
+                    .forwarded
+                    .values()
+                    .any(|request| request.stream && request.value.get("id") == Some(&due.id));
+                if open {
+                    let mut out = line.clone();
+                    out.push(b'\n');
+                    self.stdout.write_all(&out)?;
+                    self.stdout.flush()?;
+                }
+                continue;
+            }
             if self.eof {
                 if let Some(relay) = due.relay {
                     self.forwarded.remove(&relay);
@@ -1762,6 +1831,7 @@ impl<W: std::io::Write> Relay<'_, W> {
                         _ => self.write(&response)?,
                     }
                 }
+                DueOutcome::Notification(_) => unreachable!("decided above"),
                 DueOutcome::Expired => {
                     if let Some(expired) = &due.expired {
                         self.write(expired)?;
@@ -2280,6 +2350,7 @@ mod reply_gate_tests {
                     retried: true,
                     selection: None,
                     due: true,
+                    stream: false,
                 },
             );
             let mut due = relay.due_for(
@@ -2503,6 +2574,7 @@ mod reply_gate_tests {
                     retried: false,
                     selection: Some(captured),
                     due: false,
+                    stream: false,
                 },
             );
             let mut envelope = json!({"workspace":identity.root});
@@ -2587,6 +2659,7 @@ mod reply_gate_tests {
                 retried: true,
                 selection: None,
                 due: false,
+                stream: false,
             },
         );
         run_to_quiet(&mut relay);
@@ -2997,6 +3070,151 @@ mod reply_gate_tests {
         producer.join().unwrap();
         assert_eq!(outcome, Ok(true), "later input stalled the reply gate");
         gate.join().unwrap();
+    }
+
+    // --- Push event streams (#1456) ---
+
+    const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/events":{}}}}"#;
+
+    fn stream(id: u64) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"events/stream\",\"params\":{{\"name\":\"evidence.fresh\",{META}}}}}\n"
+        )
+    }
+
+    /// A relay over `frames` whose daemon is the far end of a socket pair, and that end.
+    fn relay_with_daemon<'a>(
+        fixture: &'a Fixture,
+        frames: &'a FrameReceiver,
+    ) -> (Relay<'a, Vec<u8>>, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut relay = fixture.relay_on(frames);
+        relay.daemon = Some(DaemonConnection {
+            stream: ours,
+            generation: 0,
+        });
+        (relay, theirs)
+    }
+
+    fn written(relay: &mut Relay<'_, Vec<u8>>) -> Vec<Value> {
+        String::from_utf8(std::mem::take(&mut relay.stdout))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn notification(method: &str, id: u64) -> Vec<u8> {
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","method":method,
+            "params":{"cursor":null,"_meta":{"io.modelcontextprotocol/subscriptionId":id}}}))
+        .unwrap()
+    }
+
+    /// A stream is forwarded with no reply bound; the daemon's notifications for it are
+    /// written while it is open, and none after the client cancels it.
+    #[test]
+    fn a_stream_relays_notifications_until_it_is_cancelled() {
+        use std::io::BufRead;
+        let fixture = Fixture::new();
+        fixture.write(&stream(5));
+        let (mut relay, daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        run_to_quiet(&mut relay);
+        let mut forwarded = String::new();
+        std::io::BufReader::new(&daemon)
+            .read_line(&mut forwarded)
+            .unwrap();
+        let (relay_id, line) = forwarded.trim_end().split_once(' ').unwrap();
+        let relay_id: u64 = relay_id.parse().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(line).unwrap()["method"],
+            "events/stream"
+        );
+        assert!(relay.forwarded[&relay_id].stream);
+        assert_eq!(relay.next_deadline(), None, "a stream has no reply bound");
+        let (replies_tx, replies) = std::sync::mpsc::channel::<DaemonReply>();
+        for method in ["notifications/events/active", "notifications/events/event"] {
+            replies_tx
+                .send((0, Ok((relay_id, notification(method, 5)))))
+                .unwrap();
+        }
+        relay.collect_replies(&replies).unwrap();
+        run_to_quiet(&mut relay);
+        let lines = written(&mut relay);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1]["method"], "notifications/events/event");
+        assert!(
+            relay.forwarded.contains_key(&relay_id),
+            "the stream stays open"
+        );
+
+        fixture.write(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":5}}\n",
+        );
+        run_to_quiet(&mut relay);
+        replies_tx
+            .send((
+                0,
+                Ok((relay_id, notification("notifications/events/event", 5))),
+            ))
+            .unwrap();
+        relay.collect_replies(&replies).unwrap();
+        run_to_quiet(&mut relay);
+        assert!(
+            written(&mut relay).is_empty(),
+            "an event after the cancel was written"
+        );
+        assert!(relay.forwarded.is_empty());
+    }
+
+    /// Open streams count against their own limit of eight, never the request limits.
+    #[test]
+    fn streams_have_their_own_limit() {
+        let fixture = Fixture::new();
+        let mut input: String = (1..=9).map(stream).collect();
+        input.push_str(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{{{META}}}}}\n"
+        ));
+        fixture.write(&input);
+        let (mut relay, _daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        run_to_quiet(&mut relay);
+        let refused = written(&mut relay);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0]["id"], 9);
+        assert_eq!(refused[0]["error"]["code"], -32025);
+        assert_eq!(
+            refused[0]["error"]["data"],
+            json!({"limit":"subscriptions","max":8})
+        );
+        assert_eq!(relay.forwarded.values().filter(|f| f.stream).count(), 8);
+        assert_eq!(relay.forwarded.values().filter(|f| !f.stream).count(), 1);
+    }
+
+    /// When the daemon connection is lost, each open stream is told events may have been
+    /// missed, and one that cannot be reopened ends with the failed forward's error.
+    #[test]
+    fn a_lost_daemon_reports_a_gap_on_each_stream() {
+        let fixture = Fixture::new();
+        fixture.write(&stream(5));
+        let (mut relay, daemon) = relay_with_daemon(&fixture, &fixture.frames);
+        run_to_quiet(&mut relay);
+        let (replies_tx, replies) = std::sync::mpsc::channel::<DaemonReply>();
+        drop(daemon);
+        replies_tx
+            .send((0, Err(io::Error::from(io::ErrorKind::UnexpectedEof))))
+            .unwrap();
+        relay.collect_replies(&replies).unwrap();
+        run_to_quiet(&mut relay);
+        let lines = written(&mut relay);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["method"], "notifications/events/error");
+        assert_eq!(lines[0]["params"]["error"]["message"], "daemon_unavailable");
+        assert_eq!(
+            lines[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            5
+        );
+        assert_eq!(lines[1]["id"], 5);
+        assert_eq!(lines[1]["error"]["data"]["code"], "daemon_unavailable");
+        assert!(relay.forwarded.is_empty());
     }
 }
 

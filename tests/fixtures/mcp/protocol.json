@@ -408,7 +408,10 @@
           ],
           "capabilities": {
             "tools": {},
-            "prompts": {}
+            "prompts": {},
+            "extensions": {
+              "io.modelcontextprotocol/events": {}
+            }
           },
           "_meta": {
             "io.modelcontextprotocol/serverInfo": {

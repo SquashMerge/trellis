@@ -245,6 +245,10 @@ impl ProtocolError {
             -32602 => "Invalid params",
             -32603 => "Internal error",
             -32022 => "Unsupported protocol version",
+            // The Events extension's names (SEP-3415, #1456).
+            -32021 => "Missing required client capability",
+            -32023 => "NotFound",
+            -32025 => "ResourceExhausted",
             _ => "Internal error",
         };
         Self {

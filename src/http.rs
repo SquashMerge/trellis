@@ -260,6 +260,9 @@ pub struct DaemonState {
     /// Every runtime state transition bumps this and signals `state_changed`.
     state_version: AtomicU64,
     state_changed: std::sync::Condvar,
+    /// Told after every bump of the state signal (#1456): the MCP event owner, which waits on
+    /// its own signal so the automatic re-run owner can wake it too.
+    state_listener: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Pause retirement before its `Closing` linearization point, and after it.
     #[cfg(feature = "test-support")]
     retire_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,

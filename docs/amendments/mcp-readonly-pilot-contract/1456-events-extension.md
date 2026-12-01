@@ -1,0 +1,114 @@
+# Amendment (#1456): push events through the MCP Events extension
+
+- **Issue:** [#1456](https://github.com/SquashMerge/trellis/issues/1456)
+- **Owner ruling:** design approved with rulings on Q1–Q8 (owner, 2026-12-01; recorded on [#1456](https://github.com/SquashMerge/trellis/issues/1456))
+- **Date:** 2026-12-01
+- **Ratification:** Ratified by the owner on 2026-12-01.
+- **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
+
+Trellis implements the MCP Events extension (`io.modelcontextprotocol/events`, Beta,
+[SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension), specification
+`specification/beta/events/events.mdx` in
+[modelcontextprotocol/ext-events](https://github.com/modelcontextprotocol/ext-events)) for
+push delivery only. The rulings in force: three event types, a null cursor (at most once),
+a required client declaration, a silent baseline reset when the rules file changes,
+subscriptions that register interest only, deviation counts summed per publication until
+#1373's diff, and the bounds below.
+
+- **Advertisement.** In modern mode `server/discover` returns
+  `capabilities:{tools:{},prompts:{},extensions:{"io.modelcontextprotocol/events":{}}}`; the
+  rest of its result is unchanged. The empty settings object means no
+  `notifications/events/list_changed`, since the event set is static. Legacy `initialize`
+  is unchanged. Trellis still advertises no subscriptions, sampling, elicitation,
+  resources, tasks or roots.
+- **Methods.** In modern mode only, `events/list` (protocol `_meta` only; no pagination,
+  so a supplied cursor is `-32602`) and `events/stream`. After a legacy initialization
+  every `events/*` request is `-32601`. `events/list` returns `evidence.fresh`,
+  `rules.deviations_changed` and `producer.attention_needed`, each with
+  `delivery:["push"]`, the closed input `{workspace?: string ≤4096}` resolved as a tool's
+  `workspace` (omitted: the launch checkout), and a closed `payloadSchema`.
+- **Admission.** `events/stream` takes `{name, arguments?, cursor?, maxAgeMs?,
+  heartbeatMs?, _meta}`. Errors, in this order:
+  - malformed params: `-32602`;
+  - no `"io.modelcontextprotocol/events"` in that request's client-capability
+    `extensions`: `-32021`, with `data.requiredCapabilities`;
+  - an unknown event name: `-32023` (`NotFound`), with `data:{kind:"event"}`;
+  - other arguments: `-32602`. A workspace that cannot be selected is `-32602` with
+    `data:{code:"workspace_selection_failed",reason,retryable}`;
+  - a ninth open stream on one connection: `-32025` (`ResourceExhausted`), with
+    `data:{limit:"subscriptions",max:8}`.
+
+  `cursor` is accepted and ignored: every type is emit-only, so delivery always starts
+  from now. `maxAgeMs` is ignored. An open stream stays pending until it is cancelled or
+  the connection ends. It doesn't count toward the 16 non-call or 4 call limits, and it
+  has no deadline.
+- **Delivery.** `notifications/events/active {cursor:null, truncated:false, heartbeatMs}`
+  confirms a stream; then `notifications/events/event`, and
+  `notifications/events/heartbeat {cursor:null}` after each granted interval without
+  another message. The grant is the client's `heartbeatMs` clamped to 10–300 s, default
+  30 s. Each message carries `_meta["io.modelcontextprotocol/subscriptionId"]`, the
+  client's `events/stream` ID. Each line is at most 4,096 bytes: a deviations event moves
+  rule rows into `omittedRules` until it fits, and an event that still cannot fit is sent
+  as `notifications/events/error` with message `EventTooLarge`. A cancel settled at the
+  decision point suppresses everything after it for that stream; a cancelled stream gets
+  no final result.
+- **Events.** Each occurrence is `{eventId, name, timestamp, data, cursor:null}`;
+  `timestamp` is when the checkout's event owner observed the change. Every `data` has
+  `workspace` (the verified root) and a `basis`.
+  - `evidence.fresh`: a language's read state at the published head became `fresh`
+    (describe's row is `available` with `freshness:"fresh"`, no document is pending and no
+    automatic re-run label applies) after the subscription's last delivery. `data` adds
+    `language`, `producerId` and `previous` (`catchingUp`, `possiblyStale`, `stale`,
+    `needsReimport` or `unavailable`). `eventId` is `fresh:<generation>:<revision>:<language>`.
+  - `rules.deviations_changed`: the head's published Architecture core, under the same
+    rules file as the previous one, has new or fixed deviating instances (an unfiltered
+    check's `instances`). `data` adds `fromBasis`, `newCount`, `fixedCount`, `deviating`,
+    `coalesced` (the publications summed), `complete`, `repositoryData:{byRule:[{ruleId,
+    new, fixed}]}` (at most 20 rows, IDs over 128 bytes counted, not listed) and
+    `omittedRules`. A rules file change resets the baseline and emits nothing. Each
+    checkout keeps the last 8 changes; a subscription that fell further behind gets
+    `complete:false`, null counts and `fromBasis`, and no rows.
+  - `producer.attention_needed`: a producer's published automatic re-run state entered a
+    new `failed`, `needsApproval` or `invalidConfig` episode (state, reason, last run). A
+    configuration file invalid as a whole is one row with `producer:null`. Failed manual
+    runs never fire it. `data` adds `producer`, `state`, `reason`, `lastRunId` and
+    `languages`.
+- **Coalescing.** Nothing is queued per event. Each subscription derives its pending
+  events from the checkout's published event state against its own baseline when its
+  connection delivers, so a burst of publications is one event per language, one
+  deviations event, and one per attention episode, and a slow client never holds the
+  owner.
+- **Relay.** `trellis mcp` forwards a stream like any other request and writes the
+  daemon's notifications for it while it is open. When the daemon connection is lost it
+  writes `notifications/events/error {message:"daemon_unavailable",
+  data:{retryable:true}}`, since events may have been missed, then reopens the stream once
+  on the next connection. If that fails, the stream ends with the JSON-RPC error a failed
+  forward gets.
+- **Origin.** Each active checkout runtime has one event owner. It sleeps on its own wake,
+  a sticky flag in the pattern of Decision 0009 §8, which three owner-published signals
+  ring: every bump of the runtime's state signal, the automatic re-run owner when a
+  published status changes its state, reason or last run, and a new subscription waiting
+  for its first reading. Its 60 s wait is a liveness backstop only. It never bumps the
+  runtime's state signal itself. On each wake it reads, only for the kinds a subscription
+  wants:
+  - the languages' read states at the head, holding only the background lease automatic
+    re-runs use, for the length of the read;
+  - the head's already published Architecture core, never asking for one;
+  - the automatic re-run owner's published statuses.
+
+  Subscribing registers interest only: it never activates a checkout, and events flow
+  while the checkout's runtime is active.
+- **Content.** Payloads contain no source text. Repository-authored strings appear only
+  under `repositoryData`, which the payload schema labels untrusted data.
+- **Read-only.** Events report published state. Producing or receiving one never starts,
+  approves, retries or cancels a producer, enqueues work, writes the index, takes an
+  admission lease or activates a checkout. T09's "the MCP server never starts a producer"
+  holds unchanged.
+- **Unchanged:** the twelve tools and their catalog, `toolVersion`, every bound, and the
+  output of a session that opens no stream, apart from the `server/discover` capability.
+  The private relay protocol identity changes (`trellis-mcp-relay-v2`, which also hashes
+  the event list), so an older relay gets `mcp_restart_required`.
+
+The protocol error table's `-32021` row ("reserved ... (none here)") is superseded for
+`events/stream`. Claude Code's channels (`claude/channel`) are not part of this
+amendment; they are a separate follow-up, #1460.

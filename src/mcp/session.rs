@@ -20,6 +20,10 @@ pub enum Action {
         name: String,
         arguments: Option<Value>,
     },
+    /// `events/list` (#1456), modern mode only.
+    EventsList,
+    /// `events/stream` (#1456), modern mode only: one push subscription.
+    EventsStream(super::events::StreamRequest),
     Unknown,
 }
 #[derive(Clone, Debug)]
@@ -210,6 +214,13 @@ impl Session {
                 }
             }
             "server/discover" | "tools/list" | "prompts/list" => return Err(bad(-32602)),
+            // The Events extension is defined for 2026-07-28 only; after a legacy
+            // initialization its methods are unknown (#1456).
+            "events/list" if modern && only_meta => Action::EventsList,
+            "events/list" if modern => return Err(bad(-32602)),
+            "events/stream" if modern => {
+                Action::EventsStream(super::events::validate_stream(params, id)?)
+            }
             _ => Action::Unknown,
         };
         Ok((mode, action))
@@ -1057,6 +1068,87 @@ mod tests {
                 -32602,
                 json!(7),
             );
+        }
+    }
+
+    /// #1456: the Events methods exist in modern mode only; a stream is admitted as its own
+    /// action, and every refusal is a protocol error that registers nothing.
+    #[test]
+    fn events_methods_are_modern_only() {
+        let line = |value: Value| {
+            wire::decode(wire::Frame::Line(value.to_string().into_bytes()))
+                .unwrap()
+                .unwrap()
+        };
+        let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities":{"extensions":{
+                "io.modelcontextprotocol/events":{}}}});
+        let mut modern = Session::new();
+        let list = admitted(modern.accept(
+            line(json!({"jsonrpc":"2.0","id":1,"method":"events/list","params":{"_meta":meta}})),
+            |_| false,
+        ));
+        assert_eq!(list.action, Action::EventsList);
+        let stream = admitted(modern.accept(
+            line(json!({"jsonrpc":"2.0","id":2,"method":"events/stream",
+                "params":{"name":"rules.deviations_changed","_meta":meta}})),
+            |_| false,
+        ));
+        assert!(matches!(
+            stream.action,
+            Action::EventsStream(super::super::events::StreamRequest {
+                kind: super::super::events::Kind::DeviationsChanged,
+                workspace: None,
+                heartbeat_ms: 30_000,
+            })
+        ));
+        assert_eq!(modern.pending_count(), 2);
+        for (id, params, code) in [
+            (3, json!({"cursor":"next","_meta":meta}), -32602),
+            (
+                4,
+                json!({"name":"evidence.fresh","_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}),
+                -32021,
+            ),
+        ] {
+            let method = if id == 3 {
+                "events/list"
+            } else {
+                "events/stream"
+            };
+            rejected(
+                modern.accept(
+                    line(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})),
+                    |_| false,
+                ),
+                code,
+                json!(id),
+            );
+        }
+        assert_eq!(modern.pending_count(), 2);
+
+        let mut legacy = Session::new();
+        admitted(legacy.accept(
+            line(
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"x","version":"1"}}}),
+            ),
+            |_| false,
+        ));
+        legacy.accept(
+            line(json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            |_| false,
+        );
+        for (id, method) in [(2, "events/list"), (3, "events/stream")] {
+            let unknown = admitted(legacy.accept(
+                line(json!({"jsonrpc":"2.0","id":id,"method":method,
+                    "params":{"name":"evidence.fresh"}})),
+                |_| false,
+            ));
+            assert_eq!(unknown.action, Action::Unknown, "{method}");
         }
     }
 }
