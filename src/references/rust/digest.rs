@@ -405,13 +405,13 @@ mod tests {
                             declarations: native
                                 .declarations
                                 .iter()
-                                .filter(|declaration| declaration.document == key)
+                                .filter(|declaration| *declaration.document == key)
                                 .cloned()
                                 .collect(),
                             calls: native
                                 .calls
                                 .iter()
-                                .filter(|call| call.document == key)
+                                .filter(|call| *call.document == key)
                                 .cloned()
                                 .collect(),
                             key,

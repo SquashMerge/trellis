@@ -12,7 +12,8 @@ fn declaration(id: &str, revision: &str, ordinal: usize, start: usize, name: &st
             source_set_id: "source-set:v1:test".into(),
             language: "rust".into(),
             path: "src/lib.rs".into(),
-        },
+        }
+        .into(),
         revision_id: revision.into(),
         kind: "function".into(),
         name: Some(name.into()),
@@ -182,8 +183,8 @@ fn generated_semantic_contract_anchors_are_the_rust_golden() {
         let captured: Vec<_> = declarations
             .iter()
             .filter(|row| {
-                row.revision_id == expected.captured_revision_id
-                    && row.document == expected.document
+                *row.revision_id == *expected.captured_revision_id
+                    && *row.document == expected.document
             })
             .cloned()
             .collect();
@@ -219,7 +220,7 @@ fn authored_semantic_contract_cases_execute_through_production_audit() {
         declarations
             .iter()
             .find(|row| {
-                row.revision_id == authored_row["revisionId"].as_str().unwrap()
+                *row.revision_id == *authored_row["revisionId"].as_str().unwrap()
                     && serde_json::to_value(&row.document).unwrap() == authored_row["document"]
                     && row.range.start == authored_row["range"]["start"].as_u64().unwrap() as usize
                     && row.range.end == authored_row["range"]["end"].as_u64().unwrap() as usize
@@ -239,7 +240,9 @@ fn authored_semantic_contract_cases_execute_through_production_audit() {
         let current_revision = case["currentRevisionId"].as_str().unwrap();
         let current_document: Vec<_> = declarations
             .iter()
-            .filter(|row| row.revision_id == current_revision && row.document == captured.document)
+            .filter(|row| {
+                *row.revision_id == *current_revision && row.document == captured.document
+            })
             .cloned()
             .collect();
         let current = current_document
@@ -438,7 +441,7 @@ fn invalid_document_revision_and_continuity_associations_fail_closed() {
     let old = declaration(id, "r1", 0, 0, "run");
     let anchor = capture_anchor(&old, std::slice::from_ref(&old)).unwrap();
     let mut wrong_document = declaration(id, "r2", 0, 0, "run");
-    wrong_document.document.path = "other.rs".into();
+    std::sync::Arc::make_mut(&mut wrong_document.document).path = "other.rs".into();
     assert!(
         audit_anchor(
             &anchor,
@@ -629,8 +632,8 @@ fn native_duplicate_cross_revision_is_never_inferred_unchanged() {
 fn typescript_anchor_validates_and_other_spellings_do_not() {
     let id = "sid:v1:0123456789abcdef0123456789abcdef";
     let mut old = declaration(id, "rev-old", 0, 0, "run");
-    old.document.language = "typescript".into();
-    old.document.path = "src/lib.ts".into();
+    std::sync::Arc::make_mut(&mut old.document).language = "typescript".into();
+    std::sync::Arc::make_mut(&mut old.document).path = "src/lib.ts".into();
     let anchor = capture_anchor(&old, std::slice::from_ref(&old)).unwrap();
     anchor.validate().unwrap();
     let audit = audit_anchor(

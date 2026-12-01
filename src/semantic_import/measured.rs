@@ -77,17 +77,20 @@ impl<'a> MeasuredFacts<'a> {
         let mut declaration_keys: BTreeMap<_, Vec<&native::Declaration>> = BTreeMap::new();
         let mut by_document: BTreeMap<_, Vec<&native::Declaration>> = BTreeMap::new();
         for d in &native.declarations {
-            by_document.entry(d.document.clone()).or_default().push(d);
+            by_document
+                .entry((*d.document).clone())
+                .or_default()
+                .push(d);
             declaration_keys
                 .entry((
-                    d.document.clone(),
+                    (*d.document).clone(),
                     native_ids::canonical(&serde_json::to_value(&d.key)?),
                 ))
                 .or_default()
                 .push(d);
             if let (Some(range), Some(name)) = (&d.name_range, &d.name) {
                 declaration_names
-                    .entry((d.document.clone(), range.start, range.end, name.clone()))
+                    .entry(((*d.document).clone(), range.start, range.end, name.clone()))
                     .or_default()
                     .push(d);
             }
@@ -159,9 +162,9 @@ impl<'a> MeasuredFacts<'a> {
         let named = native
             .declarations
             .iter()
-            .map(|d| &d.document)
-            .chain(native.calls.iter().map(|c| &c.document))
-            .chain(native.references.iter().map(|r| &r.document));
+            .map(|d| &*d.document)
+            .chain(native.calls.iter().map(|c| &*c.document))
+            .chain(native.references.iter().map(|r| &*r.document));
         for document in named {
             if keys.last() != Some(&document) {
                 keys.push(document);
@@ -251,23 +254,23 @@ impl<'a> MeasuredFacts<'a> {
                     semantic::JoinKind::DeclarationName => {
                         declarations.get(id).is_some_and(|rows| {
                             rows.iter()
-                                .any(|d| &d.document == document && d.name.as_deref() == spelling)
+                                .any(|d| *d.document == *document && d.name.as_deref() == spelling)
                         })
                     }
                     semantic::JoinKind::Callee => calls.get(id).is_some_and(|rows| {
                         rows.iter()
-                            .any(|c| &c.document == document && c.spelling.as_deref() == spelling)
+                            .any(|c| *c.document == *document && c.spelling.as_deref() == spelling)
                     }),
                     semantic::JoinKind::Invocation => calls.get(id).is_some_and(|rows| {
                         rows.iter().any(|c| {
-                            &c.document == document
+                            *c.document == *document
                                 && c.range.start == *start
                                 && c.range.end == *end
                         })
                     }),
                     semantic::JoinKind::Reference => references.get(id).is_some_and(|rows| {
                         rows.iter().any(|r| {
-                            &r.document == document
+                            *r.document == *document
                                 && spelling == Some(r.spelling.as_str())
                                 && lookup.as_deref() == Some(r.lookup_key.as_str())
                         })

@@ -316,9 +316,9 @@ impl NativeIndex {
             .documents
             .iter()
             .map(|d| &d.key)
-            .chain(native.declarations.iter().map(|d| &d.document))
-            .chain(native.calls.iter().map(|c| &c.document))
-            .chain(native.references.iter().map(|r| &r.document))
+            .chain(native.declarations.iter().map(|d| &*d.document))
+            .chain(native.calls.iter().map(|c| &*c.document))
+            .chain(native.references.iter().map(|r| &*r.document))
             .filter(|key| previous.replace(*key) != Some(*key))
             .fold((0u64, 0u64), |(documents, strings), key| {
                 let length = key.source_set_id.len() + key.language.len() + key.path.len();
@@ -607,7 +607,7 @@ fn validate_join(
     match family {
         JoinKind::DeclarationName => {
             for d in at(&measured.names, &native.declarations, &a.range) {
-                if d.document == a.document
+                if *d.document == a.document
                     && d.name_range.as_ref() == Some(&a.range)
                     && d.name.as_deref() == Some(slice)
                 {
@@ -634,7 +634,7 @@ fn validate_join(
                 } else {
                     call.callee_range.as_ref()
                 };
-                if call.document == a.document
+                if *call.document == a.document
                     && r == Some(&a.range)
                     && (a.kind == JoinKind::Invocation || call.spelling.as_deref() == Some(slice))
                 {
@@ -644,7 +644,7 @@ fn validate_join(
         }
         JoinKind::Reference => {
             for reference in at(&measured.references, &native.references, &a.range) {
-                if reference.document == a.document
+                if *reference.document == a.document
                     && reference.range == a.range
                     && reference.spelling == slice
                     && native::lookup(&a.document.language, slice)? == reference.lookup_key
@@ -1283,8 +1283,8 @@ fn validate_reference_row<'a>(
         reference(r.id.as_str()).is_some_and(|candidate| {
             candidate.owner_syntax_id == r.owner_syntax_id
                 && candidate.ordinal == r.ordinal
-                && candidate.document == r.document
-                && candidate.revision_id == r.revision_id
+                && *candidate.document == r.document
+                && *candidate.revision_id == *r.revision_id
                 && candidate.range == r.range
                 && candidate.spelling == r.spelling
                 && candidate.lookup_key == r.lookup_key
@@ -1292,7 +1292,7 @@ fn validate_reference_row<'a>(
         "reference differs from native reference candidate"
     );
     ensure!(
-        declaration(&r.owner_syntax_id).is_some_and(|d| d.document == r.document
+        declaration(&r.owner_syntax_id).is_some_and(|d| *d.document == r.document
             && d.range.start <= r.range.start
             && r.range.end <= d.range.end),
         "unmeasured reference owner"
@@ -1318,7 +1318,7 @@ fn validate_reference_row<'a>(
     );
     if r.roles.contains(&Role::Call) {
         let invocation = |call: &native::Call| {
-            call.document == r.document
+            *call.document == r.document
                 && call.owner_syntax_id == r.owner_syntax_id
                 && call.range.start <= r.range.start
                 && r.range.end <= call.range.end
@@ -1352,7 +1352,7 @@ fn validate_reference_row<'a>(
     if r.site == ReferenceSite::Declaration {
         ensure!(
             at(&measured.names, &native.declarations, &r.range).any(|d| {
-                d.document == r.document
+                *d.document == r.document
                     && d.name_range.as_ref() == Some(&r.range)
                     && d.name.as_deref() == Some(&r.spelling)
                     && declaration_name_owner(d, native) == Some(r.owner_syntax_id.as_str())
@@ -1771,7 +1771,7 @@ fn validate_evidence_inner(
     let known = |syntax_id: &str, document: &native::DocumentKey| -> Result<bool> {
         Ok(decls
             .get(syntax_id)
-            .is_some_and(|d| &d.document == document))
+            .is_some_and(|d| *d.document == *document))
     };
     // The whole publication's facts are already materialized; the index adds a range-ordered
     // position per fact, bounded by the artifact the request bounds already admitted.

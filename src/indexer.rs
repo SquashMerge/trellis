@@ -597,19 +597,19 @@ pub fn measure_document_fingerprint(
     let declarations = native
         .declarations
         .iter()
-        .filter(|d| d.document == document.key)
+        .filter(|d| *d.document == document.key)
         .map(stable_fact)
         .collect::<Result<Vec<_>>>()?;
     let calls = native
         .calls
         .iter()
-        .filter(|c| c.document == document.key)
+        .filter(|c| *c.document == document.key)
         .map(stable_fact)
         .collect::<Result<Vec<_>>>()?;
     let regions = native
         .control_regions
         .iter()
-        .filter(|r| r.document == document.key)
+        .filter(|r| *r.document == document.key)
         .map(stable_fact)
         .collect::<Result<Vec<_>>>()?;
     let context = crate::native_records::native_extraction_context(
@@ -1199,7 +1199,8 @@ mod projection_document_tests {
                 source_set_id: "source-set".into(),
                 language: language.into(),
                 path: path.into(),
-            },
+            }
+            .into(),
             revision_id: "revision".into(),
             kind: if child { "function" } else { "module" }.into(),
             name: child.then(|| "nested".into()),

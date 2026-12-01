@@ -578,12 +578,12 @@ fn symbols(
         let mut closure: Vec<&crate::native_evidence::Provenance> = Vec::new();
         for symbol in emitted {
             let id = &symbol.symbol.declaration.provenance_id;
-            if !closure.iter().any(|p| &p.id == id) {
+            if !closure.iter().any(|p| *p.id == **id) {
                 closure.push(
                     result
                         .provenance
                         .iter()
-                        .find(|p| &p.id == id)
+                        .find(|p| *p.id == **id)
                         .ok_or("store_unavailable: missing proof")?,
                 );
             }
@@ -1060,9 +1060,9 @@ pub fn outgoing(
                 .iter()
                 .zip(&item.candidate_documents[..n])
             {
-                if candidate.declaration.document != version.document
-                    || candidate.declaration.revision_id != version.revision_id
-                    || candidate.declaration.provenance_id != version.provenance_id
+                if *candidate.declaration.document != version.document
+                    || *candidate.declaration.revision_id != *version.revision_id
+                    || *candidate.declaration.provenance_id != *version.provenance_id
                     || candidate.provenance.id != version.provenance_id
                     || candidate.provenance.content_hash != version.content_hash
                 {
@@ -1519,12 +1519,12 @@ pub fn incoming(
         for (index, item) in result.calls[..count].iter().enumerate() {
             let call = &item.call;
             let version = &item.source.document;
-            if call.document != version.document
-                || call.revision_id != version.revision_id
-                || call.provenance_id != version.provenance_id
-                || item.caller.document != version.document
-                || item.caller.revision_id != version.revision_id
-                || item.caller.provenance_id != version.provenance_id
+            if *call.document != version.document
+                || *call.revision_id != *version.revision_id
+                || *call.provenance_id != *version.provenance_id
+                || *item.caller.document != version.document
+                || *item.caller.revision_id != *version.revision_id
+                || *item.caller.provenance_id != *version.provenance_id
                 || item.provenance.id != version.provenance_id
                 || item.provenance.content_hash != version.content_hash
                 || item.content_hash != version.content_hash

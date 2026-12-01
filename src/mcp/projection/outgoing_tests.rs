@@ -69,18 +69,18 @@ pub(super) fn syntax_only() -> crate::store::McpSemantic {
 #[test]
 fn javascript_coverage_sorts_before_typescript() {
     let mut typescript = owner();
-    typescript.declaration.document.language = "typescript".into();
-    typescript.declaration.document.path = "src/a.ts".into();
+    std::sync::Arc::make_mut(&mut typescript.declaration.document).language = "typescript".into();
+    std::sync::Arc::make_mut(&mut typescript.declaration.document).path = "src/a.ts".into();
     typescript.coverage[0].language = "typescript".into();
     typescript.coverage[0].document_path = "src/a.ts".into();
-    typescript.provenance[0].document = typescript.declaration.document.clone();
+    typescript.provenance[0].document = (*typescript.declaration.document).clone();
     let mut target = owner();
     target.declaration.syntax_id = "sid:v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
-    target.declaration.document.path = "src/b.js".into();
+    std::sync::Arc::make_mut(&mut target.declaration.document).path = "src/b.js".into();
     target.declaration.provenance_id = "native-proof:v1:target".into();
     target.coverage[0].document_path = "src/b.js".into();
-    target.provenance[0].document = target.declaration.document.clone();
-    target.provenance[0].id = target.declaration.provenance_id.clone();
+    target.provenance[0].document = (*target.declaration.document).clone();
+    target.provenance[0].id = target.declaration.provenance_id.to_string();
     let mut call = required_call(false);
     call.call.document = typescript.declaration.document.clone();
     call.candidates.push(McpOutgoingCandidate {
@@ -126,11 +126,11 @@ fn shown_candidate_uses_its_own_proof_not_another_valid_proof() {
     let make_result = || {
         let mut target = owner();
         target.declaration.syntax_id = "sid:v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
-        target.declaration.document.path = "target.js".into();
+        std::sync::Arc::make_mut(&mut target.declaration.document).path = "target.js".into();
         target.declaration.provenance_id = "native-proof:v1:target".into();
         target.coverage[0].document_path = "target.js".into();
-        target.provenance[0].document = target.declaration.document.clone();
-        target.provenance[0].id = target.declaration.provenance_id.clone();
+        target.provenance[0].document = (*target.declaration.document).clone();
+        target.provenance[0].id = target.declaration.provenance_id.to_string();
         let mut call = required_call(false);
         call.candidates.push(McpOutgoingCandidate {
             declaration: target.declaration,
@@ -350,12 +350,12 @@ fn outgoing_truncation_prioritizes_bytes_over_limit_over_callee_text() {
         // A hint attached only to the excluded last call must never leak
         // a table entry, coverage row, or proof into the selected prefix.
         let mut candidate = owner();
-        candidate.declaration.document.path = "excluded.js".into();
+        std::sync::Arc::make_mut(&mut candidate.declaration.document).path = "excluded.js".into();
         candidate.declaration.revision_id = "revision:v2:excluded".into();
         candidate.declaration.provenance_id = "native-proof:v1:excluded".into();
         candidate.coverage[0].document_path = "excluded.js".into();
         candidate.coverage[0].revision_id = "revision:v2:excluded".into();
-        candidate.provenance[0].document = candidate.declaration.document.clone();
+        candidate.provenance[0].document = (*candidate.declaration.document).clone();
         candidate.provenance[0].revision_id = "revision:v2:excluded".into();
         candidate.provenance[0].id = "native-proof:v1:excluded".into();
         calls[49].candidates.push(McpOutgoingCandidate {

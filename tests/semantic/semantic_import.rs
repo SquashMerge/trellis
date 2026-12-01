@@ -390,7 +390,7 @@ fn four_measured_families_retain_exact_native_identity_and_capability_authority(
     for d in native
         .declarations
         .iter()
-        .filter(|d| d.document == doc && d.name_range.is_some())
+        .filter(|d| *d.document == doc && d.name_range.is_some())
     {
         let join = measured
             .join(
@@ -402,7 +402,7 @@ fn four_measured_families_retain_exact_native_identity_and_capability_authority(
         assert_eq!(join.status, semantic::JoinStatus::Exact);
         assert_eq!(join.candidate_ids, vec![d.syntax_id.clone()]);
     }
-    for call in native.calls.iter().filter(|c| c.document == doc) {
+    for call in native.calls.iter().filter(|c| *c.document == doc) {
         let invocation = measured
             .join(&doc, call.range.clone(), semantic::JoinKind::Invocation)
             .unwrap();
@@ -414,7 +414,7 @@ fn four_measured_families_retain_exact_native_identity_and_capability_authority(
             assert_eq!(join.candidate_ids, vec![call.id.clone()]);
         }
     }
-    for reference in native.references.iter().filter(|r| r.document == doc) {
+    for reference in native.references.iter().filter(|r| *r.document == doc) {
         let join = measured
             .join(&doc, reference.range.clone(), semantic::JoinKind::Reference)
             .unwrap();
