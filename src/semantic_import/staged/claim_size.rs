@@ -292,8 +292,10 @@ pub(super) fn measure(canonical: &[u8], metadata_bytes: u64) -> Result<ClaimSize
         target,
         metadata_bytes,
     ])?;
-    // Current reconstruction parses an envelope Value then moves raw out. Its remaining
-    // fields and object entries overlap the final claim; raw itself is not copied.
+    // The scratch of parsing the whole envelope as a Value and moving raw out, as the
+    // reconstruction did before #1435. Its remaining fields and object entries overlap the
+    // final claim; raw itself is not copied. The typed decode builds none of the envelope's
+    // own entries, so this stays an upper bound and the budget admits what it did.
     let scratch = sizes::sum(&[
         // The parsed envelope has a sixth entry, `cargoTarget`, holding its own object and a
         // copy of the target strings, when the claim has a target.
@@ -503,6 +505,77 @@ mod tests {
     fn malformed_counter_input_returns_errors() {
         for bytes in [b"".as_slice(), b"{}", b"{\"formatVersion\":"] {
             assert!(measure(bytes, 0).is_err());
+        }
+    }
+
+    /// The envelope as the join decoded it before #1435: the whole envelope as a `Value`.
+    fn value_decoded_envelope(canonical: &[u8]) -> crate::scip_raw::CapturedScipFactV1 {
+        let mut value: serde_json::Value = serde_json::from_slice(canonical).unwrap();
+        crate::scip_raw::CapturedScipFactV1 {
+            format_version: 1,
+            record_kind: value["recordKind"].as_str().unwrap().to_owned(),
+            relative_path: value["relativePath"].as_str().unwrap().to_owned(),
+            position_encoding: value["positionEncoding"].as_u64().unwrap() as u8,
+            cargo_target: crate::scip_raw::CapturedScipFactV1::cargo_target_from(&value).unwrap(),
+            raw: value["raw"].take(),
+        }
+    }
+
+    /// The typed decode (#1435) rebuilds exactly the claim the `Value` decode did, for every
+    /// rust-analyzer shape, with and without a Cargo target, and for escaped strings.
+    #[test]
+    fn typed_decode_matches_the_value_decode() {
+        let escaped = serde_json::json!({"cargoTarget":{"kind":"bin","package":"p\"é","root":"src/bin/é.rs","version":"1.0\n"},"formatVersion":1,"positionEncoding":3,"raw":{"displayName":"é\n\"\\🙂","enclosingSymbol":"","kind":17,"symbol":"pkg a."},"recordKind":"symbolInformation","relativePath":"src/é \"x\".rs"});
+        let mut canonicals = rust_analyzer_claims();
+        canonicals.push(crate::native_ids::canonical(&escaped));
+        for canonical in canonicals {
+            measure(&canonical, 0).unwrap();
+            let claim = claim_from_stage(
+                &canonical,
+                "digest".into(),
+                "proof".into(),
+                "rust".into(),
+                "artifact".into(),
+            )
+            .unwrap();
+            assert_eq!(claim.envelope, value_decoded_envelope(&canonical));
+            assert_eq!(
+                (
+                    claim.fact_digest.as_str(),
+                    claim.captured_proof_id.as_str(),
+                    claim.language.as_str(),
+                    claim.artifact_hash.as_str(),
+                    claim.canonical_bytes.len(),
+                ),
+                ("digest", "proof", "rust", "artifact", 0)
+            );
+        }
+    }
+
+    /// A staged Cargo target of an unknown kind or with an invalid root stays the typed
+    /// `cargo target` refusal.
+    #[test]
+    fn typed_decode_refuses_an_invalid_cargo_target() {
+        for (kind, root) in [
+            ("proc-macro", "src/lib.rs"),
+            ("lib", "/src/lib.rs"),
+            ("lib", "a/../b.rs"),
+        ] {
+            let envelope = serde_json::json!({"cargoTarget":{"kind":kind,"package":"p","root":root,"version":null},"formatVersion":1,"positionEncoding":1,"raw":{"displayName":"a","enclosingSymbol":"","kind":17,"symbol":"pkg a."},"recordKind":"symbolInformation","relativePath":"src/lib.rs"});
+            let canonical = crate::native_ids::canonical(&envelope);
+            measure(&canonical, 0).unwrap();
+            let error = claim_from_stage(
+                &canonical,
+                "d".into(),
+                "p".into(),
+                "rust".into(),
+                "a".into(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<ScipCaptureError>(), Some(ScipCaptureError::InvalidArtifact(what)) if what == "cargo target"),
+                "{kind} {root}: {error:#}"
+            );
         }
     }
 }

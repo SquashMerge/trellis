@@ -1135,7 +1135,7 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
             let discover = peer.ask(modern(json!(1), "server/discover", json!({})));
             assert_eq!(
                 discover["result"],
-                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"extensions":{"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
+                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
             );
         }
         let list = if legacy {
@@ -1473,6 +1473,155 @@ fn eof_and_cancellation_are_silent_for_no_pending_request() {
         peer.ask(modern(json!(1), "server/discover", json!({})))["result"]["resultType"],
         "complete"
     );
+    peer.assert_success("trellis mcp");
+}
+
+/// #1437: a modern connection lists, gets and reads the embedded skills through the real
+/// server. Every manifest digest and size matches the bytes `resources/read` serves, which
+/// are the repository's skill files; unknown URIs and stray params are `-32602`.
+#[test]
+fn modern_skills_extension_serves_the_embedded_skills() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    let mut peer = Peer::start(Some(&root));
+    let discover = peer.ask(modern(json!(1), "server/discover", json!({})));
+    assert_eq!(
+        discover["result"]["capabilities"]["extensions"],
+        json!({"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}})
+    );
+    assert_eq!(discover["result"]["capabilities"]["resources"], json!({}));
+    let list = peer.ask(modern(json!(2), "skills/list", json!({})));
+    let result = &list["result"];
+    assert_eq!(
+        (
+            &result["resultType"],
+            &result["ttlMs"],
+            &result["cacheScope"]
+        ),
+        (&json!("complete"), &json!(0), &json!("private"))
+    );
+    assert!(result.get("nextCursor").is_none());
+    let skills = result["skills"].as_array().unwrap();
+    let names: Vec<_> = skills
+        .iter()
+        .map(|skill| skill["frontmatter"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "explore-checkout",
+            "impact-analysis",
+            "evidence-freshness",
+            "propose-rules"
+        ]
+    );
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let mut id = 10;
+    for skill in skills {
+        id += 1;
+        let get = peer.ask(modern(json!(id), "skills/get", json!({"uri":skill["uri"]})));
+        assert_eq!(
+            get["result"],
+            json!({"resultType":"complete","skill":skill,"ttlMs":0,"cacheScope":"private"})
+        );
+        for resource in skill["resources"].as_array().unwrap() {
+            id += 1;
+            let uri = resource["uri"].as_str().unwrap();
+            let read = peer.ask(modern(json!(id), "resources/read", json!({"uri":uri})));
+            assert_eq!(read["result"]["resultType"], "complete");
+            let contents = read["result"]["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 1);
+            assert_eq!(contents[0]["uri"], uri);
+            assert_eq!(contents[0]["mimeType"], "text/markdown");
+            let text = contents[0]["text"].as_str().unwrap();
+            let on_disk = fs::read(repo.join(uri.strip_prefix("skill://").unwrap())).unwrap();
+            assert_eq!(text.as_bytes(), on_disk, "{uri}");
+            assert_eq!(resource["size"], text.len());
+            assert_eq!(
+                resource["digest"],
+                format!(
+                    "sha256:{}",
+                    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+                )
+            );
+        }
+    }
+    let invalid = [
+        ("skills/get", json!({"uri":"skill://nope/SKILL.md"})),
+        (
+            "skills/get",
+            json!({"uri":"skill://propose-rules/references/apps.md"}),
+        ),
+        ("skills/get", json!({})),
+        ("skills/get", json!({"uri":7})),
+        (
+            "skills/get",
+            json!({"uri":"skill://explore-checkout/SKILL.md","extra":1}),
+        ),
+        (
+            "resources/read",
+            json!({"uri":"skill://explore-checkout/missing.md"}),
+        ),
+        (
+            "resources/read",
+            json!({"uri":"skill://propose-rules/references"}),
+        ),
+        ("resources/read", json!({"uri":"file:///etc/passwd"})),
+        ("resources/read", json!({})),
+        ("skills/list", json!({"cursor":"next"})),
+        ("resources/list", json!({"cursor":"next"})),
+    ];
+    for (method, params) in invalid {
+        id += 1;
+        error(
+            &peer.ask(modern(json!(id), method, params)),
+            -32602,
+            json!(id),
+        );
+    }
+    let resources = peer.ask(modern(json!(100), "resources/list", json!({})));
+    assert_eq!(resources["result"]["resources"], json!([]));
+    let templates = peer.ask(modern(json!(101), "resources/templates/list", json!({})));
+    assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+    peer.assert_success("trellis mcp");
+}
+
+/// #1437: a legacy connection, whose initialize declares no skills or resources, keeps
+/// its method set: the skills and resources methods stay unknown.
+#[test]
+fn legacy_connections_do_not_see_the_skills_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path());
+    let mut peer = Peer::start(Some(&root));
+    let init = peer.ask(request(
+        json!(1),
+        "initialize",
+        fixture()["legacyInitialize"].clone(),
+    ));
+    assert_eq!(
+        init["result"]["capabilities"],
+        json!({"tools":{},"prompts":{}})
+    );
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    peer.send_raw(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let uri = json!({"uri":"skill://explore-checkout/SKILL.md"});
+    for (id, method, params) in [
+        (2, "skills/list", json!({})),
+        (3, "skills/get", uri.clone()),
+        (4, "resources/read", uri),
+        (5, "resources/list", json!({})),
+        (6, "resources/templates/list", json!({})),
+    ] {
+        error(
+            &peer.ask(request(json!(id), method, params)),
+            -32601,
+            json!(id),
+        );
+    }
     peer.assert_success("trellis mcp");
 }
 

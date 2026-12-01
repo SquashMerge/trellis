@@ -333,6 +333,7 @@ Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed
 - [Optional LSP bridge: Java-first assessment](docs/lsp-integration-plan.md)
 - [Agent integration architecture diagrams](docs/architecture/agent-integration-context.md)
 - [Daemon usage, data contract, security and limitations](docs/daemon-v1.md)
+- [Opt-in OTLP span export (telemetry)](docs/telemetry.md)
 - [First-pass validation record](docs/daemon-validation.md)
 - [Automatic local libraries and resolution limits](docs/automatic-libraries.md)
 - [Rust indexing and static sequences](docs/rust-support.md)

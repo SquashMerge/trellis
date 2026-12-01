@@ -70,7 +70,9 @@ esac
 
 # User daemon settings must not make tests load local models or change diagnostics.
 # Tests that need these settings set them explicitly on their own child commands.
-unset TRELLIS_SEARCH_MODEL TRELLIS_SEARCH_BACKEND TRELLIS_INDEX_DIAGNOSTICS
+# Nor may a developer's OTLP endpoint receive test spans (#1442).
+unset TRELLIS_SEARCH_MODEL TRELLIS_SEARCH_BACKEND TRELLIS_INDEX_DIAGNOSTICS \
+  OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
 
 # Record the toolchain (pinned by rust-toolchain.toml) in every verify log.
 rustc --version

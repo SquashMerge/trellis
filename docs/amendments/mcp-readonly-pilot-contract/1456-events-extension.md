@@ -16,11 +16,12 @@ subscriptions that register interest only, deviation counts summed per publicati
 #1373's diff, and the bounds below.
 
 - **Advertisement.** In modern mode `server/discover` returns
-  `capabilities:{tools:{},prompts:{},extensions:{"io.modelcontextprotocol/events":{}}}`; the
-  rest of its result is unchanged. The empty settings object means no
-  `notifications/events/list_changed`, since the event set is static. Legacy `initialize`
-  is unchanged. Trellis still advertises no subscriptions, sampling, elicitation,
-  resources, tasks or roots.
+  `capabilities:{tools:{},prompts:{},resources:{},extensions:{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}}`;
+  the rest of its result is unchanged. `resources` and the skills extension are
+  [#1437's](1437-usage-skills.md); both amendments state this one shape. The events
+  extension's empty settings object means no `notifications/events/list_changed`, since the
+  event set is static. Legacy `initialize` is unchanged. Trellis still advertises no
+  subscriptions, sampling, elicitation, tasks or roots.
 - **Methods.** In modern mode only, `events/list` (protocol `_meta` only; no pagination,
   so a supplied cursor is `-32602`) and `events/stream`. After a legacy initialization
   every `events/*` request is `-32601`. `events/list` returns `evidence.fresh`,

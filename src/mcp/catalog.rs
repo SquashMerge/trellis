@@ -29,15 +29,20 @@ pub fn entries() -> Vec<Value> {
     entries.push(super::architecture::endpoints_entry());
     entries
 }
-pub fn discover(version: &str) -> Value {
+/// The server's version is always the binary's package version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Modern discovery also declares the skills extension and the `resources` capability it
+/// requires (#1437); legacy initialize keeps tools and prompts only.
+pub fn discover() -> Value {
     json!({"resultType":"complete","ttlMs":0,"cacheScope":"private",
         "supportedVersions":["2026-07-28","2025-11-25"],
-        "capabilities":{"tools":{},"prompts":{},"extensions":{super::events::EXTENSION:{}}},
-        "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":version}}})
+        "capabilities":{"tools":{},"prompts":{},"resources":{},
+            "extensions":{super::skills::EXTENSION:{},super::events::EXTENSION:{}}},
+        "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":VERSION}}})
 }
-pub fn initialize(version: &str) -> Value {
+pub fn initialize() -> Value {
     json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},
-        "serverInfo":{"name":"trellis","version":version}})
+        "serverInfo":{"name":"trellis","version":VERSION}})
 }
 pub fn list(modern: bool) -> Value {
     if modern {
@@ -177,15 +182,18 @@ mod tests {
                 assert_eq!(wire.last(), Some(&b'\n'));
             }
         }
+        // #1437: the version is the package's, and only modern discovery declares the
+        // skills extension and `resources`.
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
-            discover("0.1.0"),
-            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"extensions":{"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":"0.1.0"}}})
+            discover(),
+            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
         );
         assert_eq!(
-            initialize("0.1.0"),
-            json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},"serverInfo":{"name":"trellis","version":"0.1.0"}})
+            initialize(),
+            json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},"serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}})
         );
-        for value in [discover("0.1.0"), initialize("0.1.0")] {
+        for value in [discover(), initialize()] {
             for id in [
                 json!("\u{0000}".repeat(42) + "aa"),
                 json!(9007199254740991_i64),

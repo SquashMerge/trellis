@@ -1196,6 +1196,8 @@ struct Due {
     bound: Instant,
     /// The forwarded request this decides.
     relay: Option<u64>,
+    /// A call's span, when telemetry is on (#1442).
+    trace: Option<crate::telemetry::McpCall>,
 }
 
 /// Undecided notifications one stream may hold; beyond it they are dropped (#1456).
@@ -1299,6 +1301,9 @@ impl<W: std::io::Write> Relay<'_, W> {
             deadline,
             bound: deadline.unwrap_or_else(|| Instant::now() + RELAY_REPLY_BOUND),
             relay,
+            trace: deadline.and_then(|deadline| {
+                mcp_call_trace(value, deadline.checked_sub(self.call_deadline)?)
+            }),
         }
     }
 
@@ -1465,7 +1470,12 @@ impl<W: std::io::Write> Relay<'_, W> {
             session::Event::Error(error) => {
                 let response = error.response();
                 if has_id {
+                    // A refused call, such as one naming no catalog tool, is traced too.
+                    let trace = mcp_call_trace(&value, accepted);
                     self.due_response(value, response, None);
+                    if let Some(due) = self.due.back_mut() {
+                        due.trace = trace;
+                    }
                     return Ok(());
                 }
                 return self.write(&response);
@@ -1837,7 +1847,7 @@ impl<W: std::io::Write> Relay<'_, W> {
     /// wait for the next fence); otherwise cancelled -> deadline -> written.
     fn decide(&mut self, fence: Fence) -> io::Result<()> {
         let now = Instant::now();
-        for due in std::mem::take(&mut self.due) {
+        for mut due in std::mem::take(&mut self.due) {
             if let DueOutcome::Notification(line) = &due.outcome {
                 // A notification is never an outcome: it is written while its stream is open
                 // at the decision, and is otherwise dropped, never answered as unknown.
@@ -1866,6 +1876,9 @@ impl<W: std::io::Write> Relay<'_, W> {
                 if let Some(relay) = due.relay {
                     self.forwarded.remove(&relay);
                 }
+                if let Some(trace) = due.trace {
+                    trace.cancelled();
+                }
                 continue;
             }
             if fence == Fence::Unknown && due.bound > now {
@@ -1875,6 +1888,8 @@ impl<W: std::io::Write> Relay<'_, W> {
             if let Some(relay) = due.relay {
                 self.forwarded.remove(&relay);
             }
+            // A traced call's span ends with the outcome written for it, after the write.
+            let trace = due.trace.take();
             if fence == Fence::Unknown {
                 let unknown = mcp_failure(
                     &serde_json::json!({"id": due.id}),
@@ -1882,6 +1897,9 @@ impl<W: std::io::Write> Relay<'_, W> {
                     self.workspace,
                 );
                 self.write(&unknown)?;
+                if let Some(trace) = trace {
+                    trace.answered_value(&unknown);
+                }
                 continue;
             }
             match due.outcome {
@@ -1894,6 +1912,9 @@ impl<W: std::io::Write> Relay<'_, W> {
                         .is_some_and(|deadline| Instant::now() >= deadline);
                     if let (true, Some(expired)) = (late, &due.expired) {
                         self.write(expired)?;
+                        if let Some(trace) = trace {
+                            trace.answered_value(expired);
+                        }
                     } else {
                         crate::testing::phase_hook("relay_after_decision")?;
                         // The daemon's exact line, under the client's ID.
@@ -1901,21 +1922,31 @@ impl<W: std::io::Write> Relay<'_, W> {
                         out.push(b'\n');
                         self.stdout.write_all(&out)?;
                         self.stdout.flush()?;
+                        if let Some(trace) = trace {
+                            trace.answered_line(&out[..out.len() - 1]);
+                        }
                     }
                 }
                 DueOutcome::Response(response) => {
                     let late = due
                         .deadline
                         .is_some_and(|deadline| Instant::now() >= deadline);
-                    match (late, &due.expired) {
-                        (true, Some(expired)) => self.write(expired)?,
-                        _ => self.write(&response)?,
+                    let written = match (late, &due.expired) {
+                        (true, Some(expired)) => expired,
+                        _ => &response,
+                    };
+                    self.write(written)?;
+                    if let Some(trace) = trace {
+                        trace.answered_value(written);
                     }
                 }
                 DueOutcome::Notification(_) => unreachable!("decided above"),
                 DueOutcome::Expired => {
                     if let Some(expired) = &due.expired {
                         self.write(expired)?;
+                        if let Some(trace) = trace {
+                            trace.answered_value(expired);
+                        }
                     }
                     // Stop the daemon's worker; its late reply is dropped.
                     let id = due.id.clone();
@@ -2068,6 +2099,28 @@ pub fn relay_stdio(
         let _ = connection.stream.shutdown(std::net::Shutdown::Write);
     }
     Ok(())
+}
+
+/// The span of a `tools/call` or `prompts/get` accepted at `accepted`, named only by the
+/// catalog's own spelling of its tool or prompt (#1442). None when telemetry is off.
+fn mcp_call_trace(
+    request: &serde_json::Value,
+    accepted: Instant,
+) -> Option<crate::telemetry::McpCall> {
+    if !crate::telemetry::enabled() {
+        return None;
+    }
+    let method = match request.get("method").and_then(serde_json::Value::as_str)? {
+        "tools/call" => "tools/call",
+        "prompts/get" => "prompts/get",
+        _ => return None,
+    };
+    let name = request
+        .pointer("/params/name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let target = crate::mcp::tools::known_name(name).unwrap_or("unknown");
+    crate::telemetry::McpCall::start(method, target, accepted)
 }
 
 fn cancellation_id(frame: &crate::mcp::wire::Frame) -> Option<serde_json::Value> {
