@@ -52,13 +52,18 @@ slot (T09) is the only concurrency rule; nothing new.
 - its group was proven `empty`, so no process is left to write to it;
 - the regular files in it total at most 4 GiB, counted by a walk that follows no symbolic link.
 
-The keep discards the directories that producer kept before. It renames `<run>/target` (made
+The walk that counts the files also writes every regular file and directory in it to stable
+storage (`fsync`), followed by one full flush (`sync_all`, which on macOS flushes the drive's
+cache). So the contents are durable before the marker exists. A power loss can never leave
+torn build data under a durable marker. The keep discards the directories that producer kept
+before. It renames `<run>/target` (made
 0700, any marker the producer wrote removed) to `build-data/<producer>-<key>`, unmarked. Then
 it commits under the run's control lock, the lock a cancel takes, as the import's enqueue does.
 If the run was cancelled by then, the directory is discarded. Otherwise the owner writes the
 marker and syncs it. If the marker cannot be written or synced, the marker is removed and the
 directory discarded. So a cancel either lands before the commit and nothing is kept, or after
-it, when the producer's build data is already complete. A fault or a cancel at any point leaves
+it, when the producer's build data is already complete: the run still ends `cancelled`, and
+the kept directory stays reusable. A fault or a cancel at any point leaves
 nothing reusable, and the next run is cold.
 
 Otherwise the directory is in doubt, or too large, and phase cleanup removes it with the

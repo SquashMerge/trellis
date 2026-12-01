@@ -630,9 +630,14 @@ impl StateDir {
             }
             Err(e) => return Err(e).with_context(|| format!("inspect {}", from.display())),
         }
-        if !within_bytes(from, max_bytes)? {
+        if !sync_within_bytes(from, max_bytes)? {
             return Ok(BuildDataStage::TooLarge);
         }
+        // A barrier: the contents reach stable storage before the marker can (a full device
+        // flush on macOS, where `fsync` alone stops at the drive's cache).
+        fs::File::open(from)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("sync {}", from.display()))?;
         let entries = self
             .safe_build_data_entries(producer, true)?
             .unwrap_or_default();
@@ -961,9 +966,26 @@ fn build_data_key(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether the regular files under `dir` total at most `max_bytes`. Symbolic links are not
-/// followed; the walk stops as soon as the total exceeds the bound.
-fn within_bytes(dir: &Path, max_bytes: u64) -> Result<bool> {
+/// Whether the regular files under `dir` total at most `max_bytes`, writing every regular
+/// file and directory under it to stable storage on the way (#1414): a kept directory's
+/// contents must be durable before its marker is, or a power loss could leave torn build data
+/// under a durable marker. Each is `fsync`ed; the caller's `sync_all` (a full flush on macOS)
+/// then flushes the device before the marker is written. Symbolic links are neither followed nor synced; the walk
+/// stops as soon as the total exceeds the bound.
+fn sync_within_bytes(dir: &Path, max_bytes: u64) -> Result<bool> {
+    fn fsync(path: &Path) -> Result<()> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        // `File::sync_all` is a full device flush on macOS; one per file would cost seconds.
+        if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&file)) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("sync {}", path.display()));
+        }
+        Ok(())
+    }
     let mut total = 0_u64;
     let mut pending = vec![dir.to_owned()];
     while let Some(dir) = pending.pop() {
@@ -977,8 +999,10 @@ fn within_bytes(dir: &Path, max_bytes: u64) -> Result<bool> {
                 if total > max_bytes {
                     return Ok(false);
                 }
+                fsync(&entry.path())?;
             }
         }
+        fsync(&dir)?;
     }
     Ok(true)
 }
