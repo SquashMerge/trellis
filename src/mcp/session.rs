@@ -1,4 +1,5 @@
 //! Pure connection reducer. An ID is a lookup key, never the authority to finish work.
+use super::skills::Method;
 use super::wire::{self, IdKey, ProtocolError, Request};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,6 +17,8 @@ pub enum Action {
     Initialize,
     List,
     PromptList,
+    /// A skills-extension request (#1437), modern connections only.
+    Skills(Method),
     Call {
         name: String,
         arguments: Option<Value>,
@@ -176,6 +179,30 @@ impl Session {
             "server/discover" if only_meta => Action::Discover,
             "tools/list" if only_meta => Action::List,
             "prompts/list" if only_meta => Action::PromptList,
+            // The skills extension (#1437) is declared only by modern discovery, so a
+            // legacy connection keeps answering its methods as unknown. No list pages:
+            // a cursor was never issued, so any cursor is invalid.
+            "skills/list" if modern && only_meta => Action::Skills(Method::List),
+            "resources/list" if modern && only_meta => Action::Skills(Method::ListResources),
+            "resources/templates/list" if modern && only_meta => {
+                Action::Skills(Method::ListTemplates)
+            }
+            "skills/get" | "resources/read" if modern => {
+                let uri = obj
+                    .filter(|p| only(p, &["uri", "_meta"]))
+                    .and_then(|p| p.get("uri"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad(-32602))?;
+                let method = if method == "skills/get" {
+                    super::skills::skill(uri).map(Method::Get)
+                } else {
+                    super::skills::file(uri).map(|(skill, file)| Method::Read(skill, file))
+                };
+                Action::Skills(method.ok_or_else(|| bad(-32602))?)
+            }
+            "skills/list" | "resources/list" | "resources/templates/list" if modern => {
+                return Err(bad(-32602));
+            }
             "prompts/get" => {
                 let p = obj.ok_or_else(|| bad(-32602))?;
                 if !only(p, &["name", "arguments", "_meta"])
