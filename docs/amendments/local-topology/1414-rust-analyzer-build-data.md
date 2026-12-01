@@ -3,7 +3,7 @@
 - **Issue:** [#1414](https://github.com/SquashMerge/trellis/issues/1414), from the [#1403](https://github.com/SquashMerge/trellis/issues/1403) investigation
 - **Owner ruling:** keep one rust-analyzer build-data target directory per checkout and producer, keyed by everything that changes its build outputs, discarded for a cold one when its integrity is in doubt, bounded in size and collected by GC ([#1414](https://github.com/SquashMerge/trellis/issues/1414), milestone 0.3)
 - **Date:** 2026-11-30
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-11-30 under the owner's amendment-ratification delegation (2026-11-08); it implements #1414's acceptance as filed with owner approval (2026-11-29).
 - **Amends:** [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities), [T06 — Rebuild and cleanup](../../local-topology.md#t06--rebuild-and-cleanup)
 
 Every rust-analyzer run used to get an empty `CARGO_TARGET_DIR=<run>/target`, so it rebuilt
