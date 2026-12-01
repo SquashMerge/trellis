@@ -19,9 +19,11 @@ Call `trellis_workspace_describe` with `{schemaVersion:1}`.
   `partial`, `failed`). `semantic` says whether an imported producer such as
   rust-analyzer or scip-typescript covers it: `available:true` only when it is `fresh`.
   Without it, call targets are name matches, not resolved bindings.
-- `apps[]`: detected and authored apps (`name`, `kind`, `manifest`, `roots`, `entries`,
-  `languages`, `fileCount`). Pass an app's name or manifest as `app` to the find, search,
-  call graph, references, rules check and endpoints tools to stay inside it.
+- `apps.items[]`: detected and authored apps (`name`, `source`, `kind`, `manifest`,
+  `roots`, `entries`, `languages`, `fileCount`), listed once `apps.state` is `ready`
+  (otherwise `building`, `invalidRules` or `unavailable`). Pass an app's name or manifest
+  as `app` to the find, search, call graph, references, rules check and endpoints tools
+  to stay inside it.
 - `watcherDegraded:true` means recent edits may not be picked up promptly.
 
 Read the evidence-freshness skill before you draw conclusions from a non-`fresh` language.

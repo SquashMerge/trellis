@@ -35,8 +35,10 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch`:
 - `bindingMatches` counts the listed callers per tag.
 - `boundElsewhereOmitted` counts callers left out because a fresh binding proves they call
   another declaration with the same name.
-- Treat `pointsHere` and `noTarget` callers as affected until the source shows otherwise.
-  Read them with `trellis_read_source`.
+- Only `boundHere` is proof. Treat `pointsHere`, `pointsElsewhere` and `noTarget` callers
+  as possibly affected until the source shows otherwise: a stale or ambiguous binding can
+  point elsewhere, so never rule a caller out on `pointsElsewhere` alone. Read them with
+  `trellis_read_source`.
 - `truncated:true`, or a count above your limit, means there are more callers. Narrow the
   question rather than assume the rest look the same.
 
@@ -47,8 +49,8 @@ and their implementations.
 ## 3. References: uses that are not calls
 
 `trellis_references` reads file-to-file reference sites: imports and module paths from
-the syntax, plus semantic call and type bindings where a fresh producer covers the
-language. Production and test sites are separate. It filters by **source**
+the syntax, plus the selected producer's call and type bindings (`fresh` ones, and
+`possiblyStale` ones labelled so; never `stale` ones). Production and test sites are separate. It filters by **source**
 (`paths` globs, `prefix`, `app`), never by destination.
 
 - To see what the declaring file depends on, pass `paths:["<its path>"]`.
@@ -66,7 +68,8 @@ When the checkout has `.trellis/rules.toml`, run `trellis_rules_check` with `pat
 the files you will touch and `status:["deviates"]` to see the deviations already there.
 If the change adds a dependency, check the target's layer: an upward or cross-peer edge
 will deviate. `trellis_rules_explain` takes the `rule`, `target` and `destination` of one
-instance (the check gives a ready-made call) and shows its evidence. `rules_not_found`
+instance (one with `omittedEvidence` carries a ready-made `nextCall`) and shows its
+evidence. `rules_not_found`
 means there is no rules file; skip this step. A `building` failure is retryable after
 `retryAfterMs`.
 
