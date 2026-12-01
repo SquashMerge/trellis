@@ -261,6 +261,7 @@ mod with_store {
                     dir: &dir,
                     generation: batch::pickup_generation(ID),
                     snapshot: false,
+                    delta: None,
                 },
             )
         })?;
@@ -416,6 +417,7 @@ mod with_store {
                         dir: &dir,
                         generation: batch::pickup_generation(ID),
                         snapshot: false,
+                        delta: None,
                     },
                 )
             })
@@ -456,6 +458,7 @@ mod with_store {
                     dir: &dir,
                     generation: batch::pickup_generation(ID),
                     snapshot: false,
+                    delta: None,
                 },
             )
         })?;

@@ -112,6 +112,10 @@ pub struct RunRecord {
     pub failure: Option<crate::producer_records::Failure>,
     #[serde(default)]
     pub origin: RunOrigin,
+    /// The SHA-256 of the run's effective producer settings (#717), so a delta's admission can
+    /// require its base run's settings (#1416 rule 2). `None` on a record written before it.
+    #[serde(default)]
+    pub settings_sha256: Option<String>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

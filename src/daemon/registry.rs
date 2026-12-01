@@ -1028,7 +1028,7 @@ impl CheckoutRuntime {
         }
         let expected = request.expected_revision.clone();
         let stub = crate::producer::profiles::Stub::from_env();
-        let run = match approval::run_request(
+        let mut run = match approval::run_request(
             &resources.store,
             &request.approval,
             stub.as_ref(),
@@ -1040,6 +1040,7 @@ impl CheckoutRuntime {
             Err(Refusal::Template) => return LaunchOutcome::NeedsApproval,
             Err(Refusal::Failed(code)) => return launch_error(&code, &expected),
         };
+        run.full = request.full;
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _finished = RunWatchGuard(done.clone());
         self.watch_run_closing(resources.scheduler.clone(), done);

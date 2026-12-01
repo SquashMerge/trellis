@@ -393,6 +393,17 @@ pub fn template_sha256(prepared: &Prepared, environment: &Environment) -> String
     hex::encode(Sha256::digest(canonical(&template)))
 }
 
+/// The digest of a run's effective settings: each setting's name and value, in plan order
+/// (#1416 rule 2). Where a setting came from does not enter it, so an override equal to the
+/// derived value is the same setting.
+pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
+    let effective: Vec<Value> = settings
+        .iter()
+        .map(|setting| json!({"name": setting.name, "value": setting.value}))
+        .collect();
+    hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
+}
+
 /// The producer's settings, read from the retained root inputs (and, for a scip-typescript
 /// package `extends`, the checkout's `node_modules`), with `overrides` replacing them.
 pub(crate) fn settings_for(

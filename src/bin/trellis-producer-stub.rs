@@ -12,6 +12,9 @@
 //! - `alloc`: MiB to allocate and touch;
 //! - `grow`: bytes to write to the `--output` file;
 //! - `emit`: SCIP file to copy to the `--output` file;
+//! - `delta`: `{"reemitted": [paths]}`, written as `delta.json` beside the `--output` file: the
+//!   documents this emission re-emitted, which makes the run submit a delta batch on the
+//!   producer's selected base (#1416);
 //! - `tree`: pidfile; spawn two sleeping descendants and record every pid;
 //! - `resident`: serve stdin line by line as a resident server (#1420): `ping` answers
 //!   `pong`, `alloc <MiB>` allocates and touches that much more and answers `ok`, `exit <code>`
@@ -105,6 +108,11 @@ fn main() {
             fs::create_dir_all(parent).expect("output directory");
         }
         fs::copy(source, path).expect("emit");
+    }
+    if mode["delta"].is_object() {
+        let path = output.as_deref().expect("--output for delta");
+        let request = path.with_file_name("delta.json");
+        fs::write(request, serde_json::to_vec(&mode["delta"]).expect("delta")).expect("delta");
     }
     if let Some(pidfile) = mode["tree"].as_str() {
         let exe = std::env::current_exe().expect("current_exe");

@@ -33,6 +33,7 @@ fn abandoned_record(id: &str) -> RunRecord {
         group_status: None,
         failure: None,
         origin: RunOrigin::Manual,
+        settings_sha256: None,
     }
 }
 
