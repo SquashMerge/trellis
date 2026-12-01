@@ -155,8 +155,29 @@ fn stage_base_documents(
     // A covered base document whose accelerator row is missing keeps a recoverable
     // assignment, as retained FULL recovers it: the one capture whose stored proofs name it,
     // else the base's only artifact of its language. Decoding that original verifies it.
+    let missing: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM base_documents WHERE artifact IS NULL AND exclusion IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if missing {
+        recover_base_assignments(store, conn, base, producer)?;
+    }
+    conn.execute_batch(crate::store::staging::UNIT_COMMIT)?;
+    Ok(())
+}
+
+/// Recovers the assignment of each base document that has neither an accelerator row nor an
+/// exclusion, from the base's proof inventory, keyed so each lookup is one index search.
+fn recover_base_assignments(
+    store: &Store,
+    conn: &Connection,
+    base: &StagedDeltaBase,
+    producer: &PinnedProducer,
+) -> Result<()> {
     conn.execute_batch(
-        "CREATE TEMP TABLE base_proof_documents(language TEXT NOT NULL, path TEXT NOT NULL, artifact INTEGER NOT NULL)",
+        "CREATE TEMP TABLE base_proof_documents(language TEXT NOT NULL, path TEXT NOT NULL, artifact INTEGER NOT NULL);
+         CREATE INDEX base_proof_document_key ON base_proof_documents(language, path, artifact);",
     )?;
     store.raw_batch_proof_documents(base.batch_id, &mut |language, path, artifact| {
         conn.prepare("INSERT INTO base_proof_documents VALUES(?1,?2,?3)")?
@@ -187,7 +208,6 @@ fn stage_base_documents(
         }
     }
     conn.execute_batch("DROP TABLE base_proof_documents")?;
-    conn.execute_batch(crate::store::staging::UNIT_COMMIT)?;
     Ok(())
 }
 

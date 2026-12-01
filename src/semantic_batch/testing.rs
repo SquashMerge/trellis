@@ -808,22 +808,31 @@ fn normalized_evidence(
             .ok_or_else(|| anyhow!("semantic proof {} is not minted", proof.id))?;
         // Checked per side: the capture, batch and artifact this proof names are its own.
         let key = (proof.document.language.clone(), proof.document.path.clone());
-        let (own, assignments) = match &batch.base {
-            Some(base) if batch.inherited.contains(&key) => (base, &batch.base_assignments),
-            _ => (&batch.descriptor, &batch.assignments),
+        let (own, assignments, exclusions) = match &batch.base {
+            Some(base) if batch.inherited.contains(&key) => {
+                (base, &batch.base_assignments, &batch.base_exclusions)
+            }
+            _ => (&batch.descriptor, &batch.assignments, &batch.exclusions),
         };
-        // The artifact this document's own coverage assigned it, from its batch's retained
-        // per-artifact document rows; an excluded document's basis artifact is the lowest of
-        // its language (§4.4 e).
+        // The artifact this document's own coverage assigned it, resolved as FULL resolves it.
+        // Only an actual exclusion takes the lowest artifact of its language (§4.4 e); a
+        // document whose disposition cannot be resolved fails closed.
         let expected = match assignments.get(&key) {
             Some(hash) => hash.clone(),
-            None => {
+            None if exclusions.contains(&key) => {
                 let ordinal = basis_artifact_ordinal(&own.artifacts, &key.0, None);
                 own.artifacts
                     .iter()
                     .find(|artifact| artifact.ordinal == ordinal)
                     .map(|artifact| artifact.sha256.clone())
                     .unwrap_or_default()
+            }
+            None => {
+                return Err(anyhow!(
+                    "the disposition of {}:{} cannot be resolved",
+                    key.0,
+                    key.1
+                ));
             }
         };
         anyhow::ensure!(

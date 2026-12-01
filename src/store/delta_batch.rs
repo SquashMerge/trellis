@@ -227,10 +227,14 @@ pub struct SelectedBatchForTests {
     pub deltas_on_base: i64,
     pub batch_id: i64,
     pub base_batch_id: Option<i64>,
-    /// Each covered document's artifact hash, from the batch's retained per-artifact document
-    /// rows; for a delta, `base_assignments` holds the base's.
+    /// Each covered document's artifact hash, as FULL resolves it: its retained per-artifact
+    /// document row, else the one capture whose stored proofs name it. For a delta,
+    /// `base_assignments` holds the base's.
     pub assignments: BTreeMap<(String, String), String>,
     pub base_assignments: BTreeMap<(String, String), String>,
+    /// The batch's (and a delta's base's) excluded documents.
+    pub exclusions: BTreeSet<(String, String)>,
+    pub base_exclusions: BTreeSet<(String, String)>,
 }
 
 #[cfg(feature = "test-support")]
@@ -279,6 +283,31 @@ impl Store {
                 while let Some(row) = rows.next()? {
                     out.insert((row.get(0)?, row.get(1)?), row.get(2)?);
                 }
+                // A document without its accelerator row: the captures its stored proofs
+                // name, kept only when they are exactly one.
+                let mut statement = db.prepare(
+                    "SELECT d.language,d.path,min(c.artifact_hash),count(DISTINCT c.capture_id) \
+                     FROM semantic_raw_proof_documents d \
+                     JOIN semantic_raw_captures c ON c.capture_id=d.capture_id \
+                     WHERE c.batch_id=?1 GROUP BY d.language,d.path",
+                )?;
+                let mut rows = statement.query([batch])?;
+                while let Some(row) = rows.next()? {
+                    let key: (String, String) = (row.get(0)?, row.get(1)?);
+                    if row.get::<_, i64>(3)? == 1 && !out.contains_key(&key) {
+                        out.insert(key, row.get(2)?);
+                    }
+                }
+                Ok(out)
+            };
+            let exclusions = |batch: i64| -> Result<BTreeSet<(String, String)>> {
+                let mut statement = db
+                    .prepare("SELECT language,path FROM semantic_raw_exclusions WHERE batch_id=?1")?;
+                let mut rows = statement.query([batch])?;
+                let mut out = BTreeSet::new();
+                while let Some(row) = rows.next()? {
+                    out.insert((row.get(0)?, row.get(1)?));
+                }
                 Ok(out)
             };
             Ok(Some(SelectedBatchForTests {
@@ -291,6 +320,11 @@ impl Store {
                 assignments: assignments(batch_id)?,
                 base_assignments: base_batch_id
                     .map(assignments)
+                    .transpose()?
+                    .unwrap_or_default(),
+                exclusions: exclusions(batch_id)?,
+                base_exclusions: base_batch_id
+                    .map(exclusions)
                     .transpose()?
                     .unwrap_or_default(),
             }))

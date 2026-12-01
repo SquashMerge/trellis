@@ -32,7 +32,7 @@ use trellis::{
     store::Store,
 };
 
-use crate::semantic_batch_support::{DocSpec, edit_descriptor};
+use crate::semantic_batch_support::{DocSpec, edit_descriptor, edit_page, sha256};
 
 const STUB: &str = "trellis-synthetic-scip";
 const SETTINGS: &str = "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
@@ -1046,4 +1046,129 @@ fn the_comparator_checks_each_documents_own_artifact() {
         format!("{error:#}").contains("another capture or artifact"),
         "{error:#}"
     );
+}
+
+/// Rewrites a full run's batch as two artifacts: `second` moves to artifact 1, the rest stay
+/// in artifact 0, and coverage assigns each document its artifact.
+fn split(world: &World, run: Run, second: &[&str]) -> Run {
+    let all = world.sources();
+    let first: Vec<String> = all
+        .iter()
+        .filter(|path| !second.contains(&path.as_str()))
+        .cloned()
+        .collect();
+    let second: Vec<String> = second.iter().map(|path| (*path).to_owned()).collect();
+    let (zero, one) = (world.artifact(&first), world.artifact(&second));
+    fs::write(run.dir.join(batch::ARTIFACT_PATH), &zero).unwrap();
+    fs::write(run.dir.join("out/second.scip"), &one).unwrap();
+    edit_descriptor(&run.descriptor, |value| {
+        let artifacts = value["artifacts"].as_array_mut().unwrap();
+        artifacts[0]["byteLength"] = zero.len().into();
+        artifacts[0]["sha256"] = sha256(&zero).into();
+        let mut entry = artifacts[0].clone();
+        entry["ordinal"] = 1.into();
+        entry["relativePath"] = "out/second.scip".into();
+        entry["byteLength"] = one.len().into();
+        entry["sha256"] = sha256(&one).into();
+        artifacts.push(entry);
+        value["totals"]["artifactBytes"] = (zero.len() + one.len()).into();
+    });
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&fs::read(&run.descriptor).unwrap()).unwrap();
+    let coverage = descriptor["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|page| page["kind"] == "coverage")
+        .unwrap();
+    let (descriptor, sha) = edit_page(&run.descriptor, coverage, &run.dir, |page| {
+        for row in page["rows"].as_array_mut().unwrap() {
+            if second
+                .iter()
+                .any(|path| row["relativePath"] == path.as_str())
+            {
+                row["artifact"] = 1.into();
+            }
+        }
+    });
+    Run {
+        descriptor,
+        sha,
+        ..run
+    }
+}
+
+/// A covered inherited document whose accelerator row is lost in the base's second artifact
+/// of its language: admission and S recover it in artifact 1 from the base's proofs, and the
+/// comparator resolves that same assignment, never the lowest artifact of the language.
+#[test]
+fn a_document_of_the_second_base_artifact_is_recovered_in_it() {
+    let world = world();
+    let run = world.full();
+    let base_pin = world
+        .import(&split(&world, run, &["src/c.js", "src/k.js"]))
+        .unwrap();
+    let base = world
+        .store
+        .selected_batch_for_tests(base_pin, STUB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(base.descriptor.artifacts.len(), 2);
+    let second = base.descriptor.artifacts[1].sha256.clone();
+    drop_accelerator(&world, base.batch_id, "src/c.js");
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    let delta = world.import(&world.delta(&["src/b.js"])).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(delta, STUB)
+        .unwrap()
+        .unwrap();
+    let key = ("javascript".to_owned(), "src/c.js".to_owned());
+    assert_eq!(selected.base_assignments.get(&key), Some(&second));
+    let snapshot = world.store.semantic_at(delta).unwrap();
+    let c = snapshot
+        .provenance
+        .iter()
+        .find(|p| p.producer_id == STUB && p.document.path == "src/c.js")
+        .unwrap();
+    assert_eq!(c.basis.as_ref().unwrap().artifact_hash, second);
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    // A disposition the comparator cannot resolve fails closed.
+    let mut unresolved = selected.clone();
+    unresolved.base_assignments.remove(&key);
+    let error = testing::check_side(&snapshot, STUB, &unresolved).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot be resolved"),
+        "{error:#}"
+    );
+}
+
+/// S over a delta whose base lost the accelerator of a document in its second artifact
+/// recovers it there.
+#[test]
+fn semantic_catch_up_recovers_a_document_of_the_second_base_artifact() {
+    let world = world();
+    let run = world.full();
+    let base_pin = world
+        .import(&split(&world, run, &["src/c.js", "src/k.js"]))
+        .unwrap();
+    let base = world
+        .store
+        .selected_batch_for_tests(base_pin, STUB)
+        .unwrap()
+        .unwrap();
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+    drop_accelerator(&world, base.batch_id, "src/c.js");
+    world.edit(&[("src/a.js", Some("function alpha(){ beta(); gamma(); }\n"))]);
+    let head = world.head();
+    let snapshot = world.store.semantic_at(head).unwrap();
+    let c = snapshot
+        .coverage
+        .iter()
+        .find(|row| row.producer_id == STUB && row.document_path == "src/c.js")
+        .unwrap();
+    assert_eq!(c.state, CoverageState::Complete, "{c:?}");
+    testing::check_own_captures(&world.store, head, STUB).unwrap();
 }
