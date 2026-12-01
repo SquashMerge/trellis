@@ -235,14 +235,14 @@ fn evidence(
     let candidate = native
         .references
         .iter()
-        .find(|r| r.document == document.key && Some(&r.range) == declaration.name_range.as_ref())
+        .find(|r| *r.document == document.key && Some(&r.range) == declaration.name_range.as_ref())
         .unwrap();
     let reference = s::Reference {
         id: candidate.id.clone(),
         owner_syntax_id: candidate.owner_syntax_id.clone(),
         ordinal: candidate.ordinal,
-        document: candidate.document.clone(),
-        revision_id: candidate.revision_id.clone(),
+        document: (*candidate.document).clone(),
+        revision_id: candidate.revision_id.to_string(),
         range: candidate.range.clone(),
         spelling: candidate.spelling.clone(),
         lookup_key: candidate.lookup_key.clone(),
@@ -776,7 +776,7 @@ fn assert_semantic_rejection_keeps_pin(
     let call = native
         .calls
         .iter()
-        .find(|c| c.document == reference.document && c.callee_range.is_some())
+        .find(|c| *c.document == reference.document && c.callee_range.is_some())
         .unwrap();
     let candidate = native
         .references

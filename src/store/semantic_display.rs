@@ -1439,7 +1439,7 @@ impl EvidenceResponse {
         let calls: Vec<_> = calls.into_iter().collect();
         let language = owner_document.language.as_str();
         let mut call_documents: BTreeSet<_> =
-            calls.iter().map(|call| call.document.clone()).collect();
+            calls.iter().map(|call| (*call.document).clone()).collect();
         call_documents.insert(owner_document.clone());
         let mut languages: BTreeSet<&str> = calls
             .iter()

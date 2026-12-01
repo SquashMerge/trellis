@@ -247,25 +247,25 @@ fn the_extraction_charge_covers_what_a_selected_read_charges() {
         let declarations: Vec<_> = native
             .declarations
             .iter()
-            .filter(|row| row.document == *key)
+            .filter(|row| *row.document == *key)
             .cloned()
             .collect();
         let calls: Vec<_> = native
             .calls
             .iter()
-            .filter(|row| row.document == *key)
+            .filter(|row| *row.document == *key)
             .cloned()
             .collect();
         let control_regions: Vec<_> = native
             .control_regions
             .iter()
-            .filter(|row| row.document == *key)
+            .filter(|row| *row.document == *key)
             .cloned()
             .collect();
         let references: Vec<_> = native
             .references
             .iter()
-            .filter(|row| row.document == *key)
+            .filter(|row| *row.document == *key)
             .cloned()
             .collect();
         let report = native

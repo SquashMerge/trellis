@@ -436,6 +436,84 @@ fn auto_run_field_shape() {
     assert!(auto_records(&world).is_empty());
 }
 
+/// `resident` of the stub in the status reply (#1420).
+fn resident(world: &World) -> Value {
+    support::producer_status(&world.checkout)["producers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == STUB)
+        .unwrap()["resident"]
+        .clone()
+}
+
+/// Every producer reports a `resident` object; the opt-in follows the configuration and the
+/// approval, and nothing starts a server without an automatic run (#1420).
+#[test]
+fn resident_status_follows_config_and_approval() {
+    let world = auto_world(&[], (3_600_000, 0, 200));
+    let status = world.status();
+    for producer in status["producers"].as_array().unwrap() {
+        let resident = producer["resident"].as_object().unwrap();
+        let mut keys: Vec<&str> = resident.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "consecutiveFailures",
+                "enabled",
+                "idleStopAt",
+                "lastExit",
+                "lastUsedAt",
+                "memoryLimitBytes",
+                "nextStartAt",
+                "peakRssBytes",
+                "processId",
+                "reason",
+                "rssBytes",
+                "serverId",
+                "startedAt",
+                "state"
+            ]
+        );
+        assert_eq!(resident["state"], "off");
+        assert_eq!(resident["enabled"], false);
+    }
+
+    let wait = |state: &str| {
+        let mut seen = Value::Null;
+        trellis::testing::wait_until(&format!("resident {state}"), || {
+            seen = resident(&world);
+            seen["state"] == state
+        });
+        seen
+    };
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    let needs = wait("needsApproval");
+    assert_eq!(needs["reason"], "no approval record");
+    assert_eq!(needs["enabled"], true);
+
+    approve(&world, &[]);
+    // The next configuration read sees the approval; nothing starts a server yet.
+    support::enable_auto(
+        &world.checkout.root,
+        STUB,
+        "resident = true\nresidentIdleSecs = 60",
+    );
+    let stopped = wait("stopped");
+    assert_eq!(stopped["serverId"], Value::Null);
+    assert_eq!(stopped["consecutiveFailures"], 0);
+
+    // A pinned producer has no resident row yet.
+    support::write_producers_toml(
+        &world.checkout.root,
+        "[auto.scip-typescript]\nenabled = true\nresident = true\n",
+    );
+    let invalid = wait("invalidConfig");
+    assert_eq!(invalid["reason"], "producers.toml resident unsupported");
+    assert_eq!(invalid["enabled"], false);
+}
+
 #[test]
 fn invalid_config_reports_invalid_config_daemon_unaffected() {
     let world = auto_git_world(FAST);

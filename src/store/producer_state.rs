@@ -289,6 +289,15 @@ fn ensure_private(path: &Path) -> Result<()> {
     check_private(path)
 }
 
+/// Whether `path` exists as a private directory; `false` when it is missing. Any other kind
+/// of entry, a symlink included, is unsafe state.
+fn existing_private(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => check_private(path).map(|()| true),
+    }
+}
+
 fn remove_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
@@ -348,6 +357,64 @@ fn stage_owner(name: &str) -> Option<DaemonIdentity> {
 
 fn corrupt(what: &str) -> anyhow::Error {
     anyhow::anyhow!("{PRODUCER_STATE_CORRUPT}: {what}")
+}
+
+/// What a resident server directory's `server.json` read found (#1420).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentRecord {
+    /// No `server.json`: the directory was created and nothing else happened.
+    Absent,
+    /// It exists but cannot be read: an I/O error, a symlink or not a regular file, or over
+    /// 64 KiB. Nothing about the server can be proven from it.
+    Unreadable,
+    Present(Vec<u8>),
+}
+
+/// A resident server directory: `(producer, serverId, server.json)` (#1420).
+pub type ResidentDir = (String, String, ResidentRecord);
+
+/// Where one checkout's producer state lives, as paths only (#1420): it holds no workspace
+/// identity, root handle or other descriptor, so a long-lived owner that keeps it keeps none
+/// of the checkout's files open. Taken from an identity whose root overlap was already checked.
+#[derive(Clone, Debug)]
+pub struct StateLocation {
+    cache: PathBuf,
+    path: PathBuf,
+}
+
+impl StateLocation {
+    pub fn new(roots: &TopologyRoots, identity: &WorkspaceIdentity) -> Self {
+        Self {
+            cache: roots.cache.clone(),
+            path: roots.producer_state_dir(identity),
+        }
+    }
+
+    /// `StateDir::open` at this location.
+    pub fn open(&self) -> Result<StateDir> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.cache)?;
+        ensure_private(&self.cache.join("producers"))?;
+        ensure_private(&self.path)?;
+        Ok(StateDir {
+            path: self.path.clone(),
+        })
+    }
+
+    /// `StateDir::existing` at this location.
+    pub fn existing(&self) -> Result<Option<StateDir>> {
+        if fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        check_private(&self.cache.join("producers"))?;
+        check_private(&self.path)?;
+        Ok(Some(StateDir {
+            path: self.path.clone(),
+        }))
+    }
 }
 
 /// The producer state directory of one checkout.
@@ -818,6 +885,116 @@ impl StateDir {
 
     pub fn clear_pickup_config(&self) -> Result<()> {
         remove_tree(&self.path.join("pickup.json"))
+    }
+
+    /// `resident/<producer>/<serverId>/`: one resident server's private directory (#1420).
+    pub fn resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        self.approval_path(producer)?;
+        Ok(self
+            .path
+            .join("resident")
+            .join(producer)
+            .join(generation_id(server_id)?))
+    }
+
+    /// Create a resident server's directory, 0700 at every level. A level that exists but is
+    /// not a private directory (a symlink included) is refused, never repaired (T02).
+    pub fn create_resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        let dir = self.resident_dir(producer, server_id)?;
+        check_private(&self.path)?;
+        ensure_private(&self.path.join("resident"))?;
+        ensure_private(&self.path.join("resident").join(producer))?;
+        ensure_private(&dir)?;
+        Ok(dir)
+    }
+
+    /// Check every level from the state directory down to `producer`'s resident directory, in
+    /// order, so nothing below an unsafe level is looked at. `false` when a level is missing.
+    fn resident_levels(&self, producer: &str) -> Result<bool> {
+        check_private(&self.path)?;
+        Ok(existing_private(&self.path.join("resident"))?
+            && existing_private(&self.path.join("resident").join(producer))?)
+    }
+
+    /// Replace a resident server's `server.json` atomically. Every level down to the server's
+    /// directory must be an existing private directory.
+    pub fn write_resident_record(
+        &self,
+        producer: &str,
+        server_id: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let dir = self.resident_dir(producer, server_id)?;
+        ensure!(self.resident_levels(producer)?, "{UNSAFE_STATE}");
+        check_private(&dir)?;
+        write_atomic(&dir, "server.json", bytes)
+    }
+
+    /// Remove a resident server's directory. A missing level means nothing to remove; an unsafe
+    /// one is refused and nothing below it is touched.
+    pub fn remove_resident_dir(&self, producer: &str, server_id: &str) -> Result<()> {
+        let dir = self.resident_dir(producer, server_id)?;
+        if !self.resident_levels(producer)? || !existing_private(&dir)? {
+            return Ok(());
+        }
+        remove_tree(&dir)
+    }
+
+    /// Every resident server directory, as `(producer, serverId, server.json)`. A missing
+    /// record is `Absent`; one that cannot be read, is not a regular file or is over 64 KiB is
+    /// `Unreadable`. An entry whose name is not a producer slug or a server ID is skipped and
+    /// never looked into. Any level that is not a private directory (a symlink included)
+    /// refuses the whole listing with `unsafe producer state`, before anything below it is
+    /// read (T02).
+    pub fn resident_dirs(&self) -> Result<Vec<ResidentDir>> {
+        use std::io::Read;
+        let mut found = Vec::new();
+        check_private(&self.path)?;
+        let resident = self.path.join("resident");
+        if !existing_private(&resident)? {
+            return Ok(found);
+        }
+        for producer in fs::read_dir(&resident)? {
+            let producer = producer?;
+            let Some(name) = producer.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if self.approval_path(&name).is_err() {
+                continue;
+            }
+            check_private(&producer.path())?;
+            for server in fs::read_dir(producer.path())? {
+                let server = server?;
+                let Some(id) = server.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if self.resident_dir(&name, &id).is_err() {
+                    continue;
+                }
+                check_private(&server.path())?;
+                let path = server.path().join("server.json");
+                let record = match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ResidentRecord::Absent,
+                    Ok(meta) if meta.is_file() => fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&path)
+                        .ok()
+                        .and_then(|file| {
+                            let mut bytes = Vec::new();
+                            file.take(MAX_APPROVAL_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .ok()?;
+                            (bytes.len() as u64 <= MAX_APPROVAL_BYTES).then_some(bytes)
+                        })
+                        .map_or(ResidentRecord::Unreadable, ResidentRecord::Present),
+                    _ => ResidentRecord::Unreadable,
+                };
+                found.push((name.clone(), id, record));
+            }
+        }
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(found)
     }
 
     /// Recover from a crashed daemon. `keep` holds the generation directories

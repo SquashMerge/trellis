@@ -2,7 +2,7 @@
 //! the references read (S15). Plain data over shared records; re-exported at their old
 //! paths in `references`, `references::external` and `references::tsconfig`.
 use crate::model::{IndexPin, SourceFile};
-use crate::native_records::{Call, Declaration, DocumentKey};
+use crate::native_records::{Call, Declaration, DocumentKey, RowIdentity};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -475,6 +475,92 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #1431: a packed document's rows decode with the one empty identity, every field and
+    /// every row family, also for a document with no declarations; a restore then gives
+    /// all its rows one shared identity for the new revision.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn packed_rows_hold_the_empty_identity_and_restore_shares_one() {
+        use crate::native_records::{ControlRegion, Range};
+        let key = DocumentKey {
+            source_set_id: "source-set:v1:root".into(),
+            language: "javascript".into(),
+            path: "a.js".into(),
+        };
+        let identity = RowIdentity::new(key.clone(), "revision:v2:r1", "native-proof:v1:p1");
+        let call = Call {
+            id: "occ:v2:call".into(),
+            owner_syntax_id: "sid:v1:owner".into(),
+            ordinal: 0,
+            document: identity.document.clone(),
+            revision_id: identity.revision_id.clone(),
+            range: Range { start: 0, end: 3 },
+            callee_range: None,
+            spelling: Some("f".into()),
+            region_ids: vec!["occ:v2:region".into()],
+            provenance_id: identity.provenance_id.clone(),
+        };
+        let region = ControlRegion {
+            id: "occ:v2:region".into(),
+            owner_syntax_id: "sid:v1:owner".into(),
+            ordinal: 0,
+            document: identity.document.clone(),
+            revision_id: identity.revision_id.clone(),
+            kind: "if".into(),
+            range: Range { start: 0, end: 3 },
+            parent_id: None,
+            arm: None,
+            provenance_id: identity.provenance_id.clone(),
+        };
+        let input = DocumentInput {
+            key: key.clone(),
+            file: SourceFile {
+                path: "a.js".into(),
+                hash: "0".repeat(64),
+                language: "javascript".into(),
+                text: "f()".into(),
+            },
+            declarations: vec![],
+            calls: vec![call],
+            semantic: DocumentSemantic::default(),
+        };
+        let table = NativeTable {
+            identity: NativeIdentity {
+                version_id: "version".into(),
+                graph_hash: "graph".into(),
+                class_hash: None,
+                producer_id: "producer".into(),
+            },
+            fingerprint: NativeFingerprint {
+                version_id: "version".into(),
+                coverage_requested: true,
+                coverage_selected: true,
+                coverage_state: "complete".into(),
+                coverage_diagnostic: None,
+            },
+            bytes: 0,
+            stored_bytes: 0,
+            read: true,
+            packed: None,
+        };
+        let kept = KeptNativeDocument::packed(input, vec![region], table);
+        assert!(kept.is_packed());
+        assert!(!kept.holds_row_copies());
+        let (input, regions, packed) = kept
+            .restore("revision:v2:r2", "native-proof:v1:p2")
+            .unwrap();
+        assert!(packed.is_some());
+        assert_eq!((input.calls.len(), regions.len()), (1, 1));
+        assert!(shares_identity(&input.declarations, &input.calls, &regions));
+        let call = &input.calls[0];
+        assert_eq!(*call.document, key);
+        assert_eq!(
+            (&*call.revision_id, &*call.provenance_id),
+            ("revision:v2:r2", "native-proof:v1:p2")
+        );
+        assert_eq!(input.file.text, "f()");
+    }
+
     /// A site's shape: metadata flattened beside the site's own fields.
     #[derive(serde::Serialize)]
     struct Site<M> {
@@ -675,9 +761,9 @@ pub(crate) struct NativeRead {
 
 /// One document an earlier Read A read, kept for the next one (#1315).
 ///
-/// Its rows are kept without their per-row copies of the document's key, native revision ID
-/// and native proof ID (#1313): a read decodes the same three values into every row, so
-/// [`Self::restore`] refills them for the revision that takes the document.
+/// Its rows share one copy of the document's key, native revision ID and native proof ID
+/// (#1431); a packed document's rows are encoded without them (#1313). [`Self::restore`]
+/// gives the rows the values for the revision that takes the document.
 pub(crate) struct KeptNativeDocument {
     pub(crate) table: NativeTable,
     key: DocumentKey,
@@ -747,9 +833,8 @@ impl KeptNative {
                     .into_iter()
                     .zip(regions)
                     .zip(tables)
-                    .map(|((mut input, mut regions), mut table)| {
+                    .map(|((input, regions), mut table)| {
                         table.packed = None;
-                        strip_rows(&mut input, &mut regions);
                         let DocumentInput {
                             key,
                             file,
@@ -809,27 +894,29 @@ impl KeptNative {
     }
 }
 
-/// Drops the per-row copies of the document's key, native revision ID and proof ID.
-fn strip_rows(input: &mut DocumentInput, regions: &mut [crate::native_records::ControlRegion]) {
-    let empty = || DocumentKey {
-        source_set_id: String::new(),
-        language: String::new(),
-        path: String::new(),
-    };
-    for declaration in &mut input.declarations {
-        declaration.document = empty();
-        declaration.revision_id = String::new();
-        declaration.provenance_id = String::new();
+/// Gives every row of the document `identity`.
+fn set_identity(
+    identity: &RowIdentity,
+    declarations: &mut [Declaration],
+    calls: &mut [Call],
+    regions: &mut [crate::native_records::ControlRegion],
+) {
+    for declaration in declarations {
+        declaration.document.clone_from(&identity.document);
+        declaration.revision_id.clone_from(&identity.revision_id);
+        declaration
+            .provenance_id
+            .clone_from(&identity.provenance_id);
     }
-    for call in &mut input.calls {
-        call.document = empty();
-        call.revision_id = String::new();
-        call.provenance_id = String::new();
+    for call in calls {
+        call.document.clone_from(&identity.document);
+        call.revision_id.clone_from(&identity.revision_id);
+        call.provenance_id.clone_from(&identity.provenance_id);
     }
     for region in regions {
-        region.document = empty();
-        region.revision_id = String::new();
-        region.provenance_id = String::new();
+        region.document.clone_from(&identity.document);
+        region.revision_id.clone_from(&identity.revision_id);
+        region.provenance_id.clone_from(&identity.provenance_id);
     }
 }
 
@@ -843,7 +930,14 @@ impl KeptNativeDocument {
     ) -> Self {
         let text = std::mem::take(&mut input.file.text);
         let packed = table.packed.take().unwrap_or_else(|| {
-            strip_rows(&mut input, &mut regions);
+            // The encoding leaves out the document's key, revision ID and proof ID: every
+            // row would repeat them, and restore gives them back.
+            set_identity(
+                &RowIdentity::empty(),
+                &mut input.declarations,
+                &mut input.calls,
+                &mut regions,
+            );
             let rows: (&String, &Vec<Declaration>, &Vec<Call>, &Vec<_>) =
                 (&text, &input.declarations, &input.calls, &regions);
             // Serialized whole, then deflated in one call: the encoder handles one large
@@ -866,37 +960,38 @@ impl KeptNativeDocument {
         }
     }
 
-    /// Whether any kept row still holds a copy of its document's key, native revision ID or
-    /// proof ID.
+    /// Whether any kept row holds a copy of its document's key, native revision ID or proof
+    /// ID of its own: plain rows share one copy of each (#1431), and packed rows are encoded
+    /// without them (#1313).
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn holds_row_copies(&self) -> bool {
-        let empty = |document: &DocumentKey, revision: &str, proof: &str| {
-            document.source_set_id.is_empty()
-                && document.language.is_empty()
-                && document.path.is_empty()
-                && revision.is_empty()
-                && proof.is_empty()
-        };
-        let (declarations, calls, regions) = match &self.rows {
+        match &self.rows {
             KeptRows::Plain {
                 declarations,
                 calls,
                 regions,
-            } => (declarations.clone(), calls.clone(), regions.clone()),
+            } => !shares_identity(declarations, calls, regions),
             KeptRows::Packed(packed) => {
+                // Every packed row decodes with the one empty identity, field by field.
                 let (_, declarations, calls, regions) = unpack(&packed.0).unwrap();
-                (declarations, calls, regions)
+                let empty = RowIdentity::empty();
+                let is_empty =
+                    |document: &Arc<DocumentKey>, revision: &Arc<str>, proof: &Arc<str>| {
+                        Arc::ptr_eq(document, &empty.document)
+                            && Arc::ptr_eq(revision, &empty.revision_id)
+                            && Arc::ptr_eq(proof, &empty.provenance_id)
+                    };
+                !(declarations
+                    .iter()
+                    .all(|row| is_empty(&row.document, &row.revision_id, &row.provenance_id))
+                    && calls
+                        .iter()
+                        .all(|row| is_empty(&row.document, &row.revision_id, &row.provenance_id))
+                    && regions
+                        .iter()
+                        .all(|row| is_empty(&row.document, &row.revision_id, &row.provenance_id)))
             }
-        };
-        !(declarations
-            .iter()
-            .all(|row| empty(&row.document, &row.revision_id, &row.provenance_id))
-            && calls
-                .iter()
-                .all(|row| empty(&row.document, &row.revision_id, &row.provenance_id))
-            && regions
-                .iter()
-                .all(|row| empty(&row.document, &row.revision_id, &row.provenance_id)))
+        }
     }
 
     /// Whether the document is kept in the compact form.
@@ -943,30 +1038,43 @@ impl KeptNativeDocument {
             calls,
             semantic: DocumentSemantic::default(),
         };
-        let DocumentInput {
-            key,
-            file: _,
-            declarations,
-            calls,
-            semantic: _,
-        } = &mut input;
-        for declaration in declarations {
-            declaration.document.clone_from(key);
-            declaration.revision_id = native_revision.to_owned();
-            declaration.provenance_id = proof.to_owned();
-        }
-        for call in calls {
-            call.document.clone_from(key);
-            call.revision_id = native_revision.to_owned();
-            call.provenance_id = proof.to_owned();
-        }
-        for region in &mut regions {
-            region.document.clone_from(key);
-            region.revision_id = native_revision.to_owned();
-            region.provenance_id = proof.to_owned();
-        }
+        // One copy of each value, shared by every row (#1431).
+        let identity = RowIdentity::new(input.key.clone(), native_revision, proof);
+        set_identity(
+            &identity,
+            &mut input.declarations,
+            &mut input.calls,
+            &mut regions,
+        );
         Ok((input, regions, packed))
     }
+}
+
+/// Whether every row shares one copy of the document's key, native revision ID and proof ID.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn shares_identity(
+    declarations: &[Declaration],
+    calls: &[Call],
+    regions: &[crate::native_records::ControlRegion],
+) -> bool {
+    let rows = declarations
+        .iter()
+        .map(|row| (&row.document, &row.revision_id, &row.provenance_id))
+        .chain(
+            calls
+                .iter()
+                .map(|row| (&row.document, &row.revision_id, &row.provenance_id)),
+        )
+        .chain(
+            regions
+                .iter()
+                .map(|row| (&row.document, &row.revision_id, &row.provenance_id)),
+        );
+    let mut first = None;
+    rows.into_iter().all(|(document, revision, proof)| {
+        let (d, r, p) = *first.get_or_insert((document, revision, proof));
+        Arc::ptr_eq(d, document) && Arc::ptr_eq(r, revision) && Arc::ptr_eq(p, proof)
+    })
 }
 
 /// A packed document's text and stripped rows. Trellis wrote them; a failure is a defect,

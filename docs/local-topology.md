@@ -62,6 +62,8 @@ The shared workspace identity is that UUID, or `path-<root-key>` without Git. A 
 
 *Amended by [#1414: rust-analyzer keeps its build data between runs](amendments/local-topology/1414-rust-analyzer-build-data.md).*
 
+*Amended by [#1420: resident producer servers](amendments/local-topology/1420-resident-producer-servers.md).*
+
 An index publication changes generation only on creation/rebuild, advances revision on successful publication, and exposes one coherent validated graph/source snapshot. A failure leaves the prior committed snapshot intact, but cannot make an incompatible or invalid snapshot servable. The fact cache cannot be authoritative: a missing, corrupt, conflicting or unavailable entry falls back to extraction or reports extraction failure, never substitutes fabricated evidence. #10 chooses its tables and indexes to meet [#22](semantic-evidence/contract-v1.md) and its query budgets; no generic record-envelope table or future artifact placeholder is reserved here.
 
 Search-only native card facts and each declaration’s cardHash are stored per document version
@@ -277,6 +279,8 @@ The labels here are fixture placeholders, **not #22 identity vectors**. For each
 
 `trellis producer plan|run|cancel|status|pickup` run or import headless semantic producers for one checkout. The first four are owner commands; nothing in the watcher, the MCP server, the browser server or daemon launch reaches a producer, except the opt-in, approved automatic re-runs below (#660, owner ruling 2026-11-08, D1, D2, D4). `plan` and `status` read and hash files and the retained revision only. `run` recomputes the plan and refuses with `plan_changed` unless its `planSha256` equals `--plan-sha256`. The plan lists the producer's settings, read from the project's own files or replaced by an explicit `--cargo-features`, `--ts-project`, `--python-project-name`, `--python-project-version` or `--java-build-tool` override, with their sources; they are part of `planSha256` (#717, [project settings](semantic-evidence/producer-provisioning.md#project-settings)).
 
+*Amended by [#1420: resident producer servers](amendments/local-topology/1420-resident-producer-servers.md).*
+
 **Trust profiles.** `--trust restricted` (the default) runs no repository code; `--trust trusted` allows the producer to run repository build logic. `rust-analyzer` has no restricted row (`profile_unsupported`): it cannot disable build scripts or proc macros. Policy decisions report an enforcement kind, `structural`, `producerFlag`, `advisory` or `notEnforced`. Structural means Trellis provides nothing the action needs; no policy claims filesystem or network isolation, and a descendant that leaves the process group is not tracked.
 
 **Controlled worktree.** A run generates in its private run directory (T02), never in the workspace. The producer's working directory is `<run>/worktree/`, written once per file from one retained native revision: every document, then the present entries of the retained config component, then those of the dependency component, minus the profile's omissions plus its generated files. The live workspace is never read, so a run has one basis, and the indexed workspace is not modified.
@@ -305,6 +309,8 @@ The labels here are fixture placeholders, **not #22 identity vectors**. For each
 *Status: implemented (owner ruling 2026-11-08 on #660, D1–D11, implementing the owner decisions of 2026-11-05 and 2026-11-07).* The details below (the bounds, reason lists, due criterion, restart rule, preemption wait and signal senders) resolve questions the accepted design left open; they are owner-delegated decisions following the accepted design (approved 2026-11-10 at Gate 2 under the owner's delegation for #660).
 
 **Opt-in (D1).** Automatic re-runs are off by default. A workspace opts in per producer with an `[auto.<producer>]` table in **`.trellis/producers.toml`** at the checkout root (owner-delegated decision following the accepted design, 2026-11-09: #717 introduced no `.trellis/` settings file, since it reads the projects' own files, so this new file carries D1's per-producer opt-in). The file is untrusted repository content like any other: parsing is bounded, and a malformed file means automatic re-runs are off with a typed `invalidConfig` state. It can only enable automatic re-runs of a producer that already has a valid approval record (below); the opt-in alone starts nothing.
+
+*Amended by [#1420: resident producer servers](amendments/local-topology/1420-resident-producer-servers.md).*
 
 The table's key is a producer name as `producer run --producer` spells it. Its keys are closed (an unknown key is a schema error):
 

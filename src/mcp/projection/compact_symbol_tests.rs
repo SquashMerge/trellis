@@ -26,7 +26,8 @@ fn fixture(hits: &[(&str, &str, &str, bool)], has_more: bool) -> McpFindWithLine
         result.symbols.iter_mut().zip(hits).enumerate()
     {
         symbol.symbol.declaration.syntax_id = format!("sid:v1:{i:032x}");
-        symbol.symbol.declaration.document.language = (*language).into();
+        std::sync::Arc::make_mut(&mut symbol.symbol.declaration.document).language =
+            (*language).into();
         symbol.source.document.document.language = (*language).into();
         symbol.symbol.coverage.language = (*language).into();
         if *partial {
@@ -35,7 +36,11 @@ fn fixture(hits: &[(&str, &str, &str, bool)], has_more: bool) -> McpFindWithLine
         }
         symbol.source.stable_lookup_key = Some(format!("{path}::{name}"));
         let proof = &symbol.symbol.declaration.provenance_id;
-        for row in result.provenance.iter_mut().filter(|row| &row.id == proof) {
+        for row in result
+            .provenance
+            .iter_mut()
+            .filter(|row| *row.id == **proof)
+        {
             row.document.language = (*language).into();
         }
     }

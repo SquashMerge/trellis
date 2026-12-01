@@ -5,6 +5,11 @@ fn known(name: &str) -> bool {
     matches!(name, "rust-analyzer" | "scip-python")
 }
 
+/// Only `scip-python` has a resident row in these tests.
+fn resident_row(name: &str) -> bool {
+    name == "scip-python"
+}
+
 fn write(root: &Path, text: &str) {
     fs::create_dir_all(root.join(".trellis")).unwrap();
     fs::write(root.join(".trellis/producers.toml"), text).unwrap();
@@ -13,7 +18,7 @@ fn write(root: &Path, text: &str) {
 fn load_text(text: &str) -> ConfigState {
     let temp = tempfile::tempdir().unwrap();
     write(temp.path(), text);
-    auto_config::load(temp.path(), known)
+    auto_config::load(temp.path(), known, resident_row)
 }
 
 fn invalid(text: &str) -> &'static str {
@@ -76,6 +81,8 @@ fn explicit_values_are_read() {
             min_interval: Duration::from_secs(86_400),
             battery_gate: true,
             load_gate: true,
+            resident: false,
+            resident_idle: Duration::from_secs(600),
         }
     );
     assert_eq!(tables["scip-python"].quiet, Duration::from_secs(1));
@@ -102,9 +109,15 @@ fn no_auto_table_is_valid_and_empty() {
 #[test]
 fn missing_file_and_directory_read_as_missing() {
     let temp = tempfile::tempdir().unwrap();
-    assert_eq!(auto_config::load(temp.path(), known), ConfigState::Missing);
+    assert_eq!(
+        auto_config::load(temp.path(), known, resident_row),
+        ConfigState::Missing
+    );
     fs::create_dir(temp.path().join(".trellis")).unwrap();
-    assert_eq!(auto_config::load(temp.path(), known), ConfigState::Missing);
+    assert_eq!(
+        auto_config::load(temp.path(), known, resident_row),
+        ConfigState::Missing
+    );
 }
 
 #[test]
@@ -124,14 +137,14 @@ fn a_symlink_or_a_non_regular_file_is_unreadable() {
     )
     .unwrap();
     assert_eq!(
-        auto_config::load(temp.path(), known),
+        auto_config::load(temp.path(), known, resident_row),
         ConfigState::Invalid(auto_config::UNREADABLE)
     );
 
     let other = tempfile::tempdir().unwrap();
     fs::create_dir_all(other.path().join(".trellis/producers.toml")).unwrap();
     assert_eq!(
-        auto_config::load(other.path(), known),
+        auto_config::load(other.path(), known, resident_row),
         ConfigState::Invalid(auto_config::UNREADABLE)
     );
 }
@@ -203,5 +216,52 @@ fn one_invalid_table_invalidates_every_producer() {
     assert_eq!(
         invalid("[auto.rust-analyzer]\nenabled = true\n[auto.scip-python]\nquietSecs = 0\n"),
         auto_config::QUIET_RANGE
+    );
+}
+
+#[test]
+fn resident_keys_are_read_for_a_producer_with_a_resident_row() {
+    let ConfigState::Valid(tables) = load_text(
+        "[auto.scip-python]\nenabled = true\nresident = true\nresidentIdleSecs = 60\n\
+         [auto.rust-analyzer]\nenabled = true\n",
+    ) else {
+        panic!("valid");
+    };
+    assert!(tables["scip-python"].resident);
+    assert_eq!(tables["scip-python"].resident_idle, Duration::from_secs(60));
+    assert!(!tables["rust-analyzer"].resident);
+    assert_eq!(
+        tables["rust-analyzer"].resident_idle,
+        Duration::from_secs(600)
+    );
+}
+
+#[test]
+fn resident_needs_enabled_and_a_resident_row() {
+    for text in [
+        // No resident row.
+        "[auto.rust-analyzer]\nenabled = true\nresident = true\n",
+        // Not enabled.
+        "[auto.scip-python]\nresident = true\n",
+        "[auto.scip-python]\nenabled = false\nresident = true\n",
+    ] {
+        assert_eq!(invalid(text), auto_config::RESIDENT_UNSUPPORTED, "{text}");
+    }
+    // `resident = false` needs neither.
+    assert!(matches!(
+        load_text("[auto.rust-analyzer]\nresident = false\n"),
+        ConfigState::Valid(_)
+    ));
+}
+
+#[test]
+fn resident_idle_out_of_range_is_rejected_not_clamped() {
+    for value in [0, 59, 86_401] {
+        let text = format!("[auto.scip-python]\nenabled = true\nresidentIdleSecs = {value}\n");
+        assert_eq!(invalid(&text), auto_config::RESIDENT_IDLE_RANGE, "{value}");
+    }
+    assert_eq!(
+        invalid("[auto.scip-python]\nresidentIdleSecs = \"600\"\n"),
+        auto_config::SCHEMA
     );
 }

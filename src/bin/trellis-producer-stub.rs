@@ -15,6 +15,9 @@
 //! - `tree`: pidfile; spawn two sleeping descendants and record every pid;
 //! - `buildData`: file that receives the number of runs, this one included, recorded in
 //!   `$CARGO_TARGET_DIR/stub-runs`, to which this run appends a line (#1414);
+//! - `resident`: serve stdin line by line as a resident server (#1420): `ping` answers
+//!   `pong`, `alloc <MiB>` allocates and touches that much more and answers `ok`, `exit <code>`
+//!   exits; end of input exits 0, as every resident row must;
 //! - then one of `sleep` (forever), `abort`, or `exit` (code, default 0).
 //!
 //! `--sleep-forever` is the descendant mode used by `tree`.
@@ -144,6 +147,9 @@ fn main() {
             .count();
         fs::write(report, count.to_string()).expect("build data report");
     }
+    if mode["resident"].as_bool() == Some(true) {
+        serve();
+    }
     if mode["sleep"].as_bool() == Some(true) {
         sleep_forever();
     }
@@ -151,6 +157,33 @@ fn main() {
         std::process::abort();
     }
     std::process::exit(mode["exit"].as_i64().unwrap_or(0) as i32);
+}
+
+/// The resident mode's line protocol; returns only by exiting.
+fn serve() -> ! {
+    use std::io::BufRead;
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let mut words = line.split_whitespace();
+        let reply = match (words.next(), words.next()) {
+            (Some("ping"), _) => "pong".to_owned(),
+            (Some("alloc"), Some(mib)) => {
+                let mib: usize = mib.parse().unwrap_or(0);
+                held.push(std::hint::black_box(vec![1_u8; mib * 1024 * 1024]));
+                "ok".to_owned()
+            }
+            (Some("exit"), code) => {
+                std::process::exit(code.and_then(|c| c.parse().ok()).unwrap_or(0))
+            }
+            _ => format!("unknown {line}"),
+        };
+        if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+            break;
+        }
+    }
+    std::process::exit(0);
 }
 
 fn sleep_forever() -> ! {

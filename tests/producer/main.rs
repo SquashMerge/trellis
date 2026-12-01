@@ -30,6 +30,7 @@ mod producer_pickup;
 mod producer_pickup_import;
 mod producer_plan;
 mod producer_profiles;
+mod producer_resident;
 mod producer_run;
 mod producer_spawn_inventory;
 mod producer_triggers;

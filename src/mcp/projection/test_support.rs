@@ -113,14 +113,14 @@ pub(super) fn fixture(
             .map(|symbol| {
                 let proof = provenance
                     .iter()
-                    .find(|p| p.id == symbol.declaration.provenance_id)
+                    .find(|p| *p.id == *symbol.declaration.provenance_id)
                     .unwrap();
                 McpFindSymbolWithLines {
                     source: McpItemSource {
                         stable_lookup_key: None,
                         document: McpDocumentVersion {
-                            document: symbol.declaration.document.clone(),
-                            revision_id: symbol.declaration.revision_id.clone(),
+                            document: (*symbol.declaration.document).clone(),
+                            revision_id: symbol.declaration.revision_id.to_string(),
                             content_hash: symbol.content_hash.clone(),
                             provenance_id: proof.id.clone(),
                         },
@@ -139,10 +139,10 @@ pub(super) fn fixture(
 
 pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
     let owner_doc = McpDocumentVersion {
-        document: result.owner.declaration.document.clone(),
-        revision_id: result.owner.declaration.revision_id.clone(),
+        document: (*result.owner.declaration.document).clone(),
+        revision_id: result.owner.declaration.revision_id.to_string(),
         content_hash: result.owner.content_hash.clone(),
-        provenance_id: result.owner.declaration.provenance_id.clone(),
+        provenance_id: result.owner.declaration.provenance_id.to_string(),
     };
     let calls = result
         .calls
@@ -152,10 +152,10 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
                 .candidates
                 .iter()
                 .map(|candidate| McpDocumentVersion {
-                    document: candidate.declaration.document.clone(),
-                    revision_id: candidate.declaration.revision_id.clone(),
+                    document: (*candidate.declaration.document).clone(),
+                    revision_id: candidate.declaration.revision_id.to_string(),
                     content_hash: candidate.provenance.content_hash.clone(),
-                    provenance_id: candidate.declaration.provenance_id.clone(),
+                    provenance_id: candidate.declaration.provenance_id.to_string(),
                 })
                 .collect();
             McpOutgoingCallWithLines {

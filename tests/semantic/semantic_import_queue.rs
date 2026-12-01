@@ -922,7 +922,7 @@ fn two_document_case(change_b: &str) {
         let a_syntax = native
             .declarations
             .iter()
-            .find(|d| d.document == *a_key && d.name.as_deref() == Some("run"))
+            .find(|d| *d.document == *a_key && d.name.as_deref() == Some("run"))
             .unwrap()
             .syntax_id
             .as_str();
