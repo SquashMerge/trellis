@@ -139,7 +139,7 @@ fn pair_snapshot(index: &std::path::Path) -> PairSnapshot {
     assert_eq!(
         tables.iter().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "exact schema-50 table names: complete paired native, semantic and search evidence"
+        "exact schema-51 table names: complete paired native, semantic and search evidence"
     );
     for required in [
         "document_versions",
