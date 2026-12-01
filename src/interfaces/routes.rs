@@ -821,13 +821,13 @@ mod tests {
                     declarations: native
                         .declarations
                         .iter()
-                        .filter(|d| d.document == key)
+                        .filter(|d| *d.document == key)
                         .cloned()
                         .collect(),
                     calls: native
                         .calls
                         .iter()
-                        .filter(|c| c.document == key)
+                        .filter(|c| *c.document == key)
                         .cloned()
                         .collect(),
                     key,

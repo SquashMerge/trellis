@@ -838,7 +838,9 @@ fn spool_packing_never_hides_corrupt_reference_fields() {
                 assert!(!artifact.references.is_empty());
                 let reference = &mut artifact.references[0];
                 match field {
-                    "document" => reference.document.path = "wrong.py".into(),
+                    "document" => {
+                        std::sync::Arc::make_mut(&mut reference.document).path = "wrong.py".into()
+                    }
                     "revision" => reference.revision_id = "wrong".into(),
                     "proof" => reference.provenance_id = "wrong".into(),
                     "range" => reference.range.end = usize::MAX,
@@ -870,7 +872,10 @@ fn spool_packing_never_hides_corrupt_reference_fields() {
     for field in ["document", "revision", "proof"] {
         let mut corrupt = native.clone();
         match field {
-            "document" => corrupt.references[0].document.path = "wrong.py".into(),
+            "document" => {
+                std::sync::Arc::make_mut(&mut corrupt.references[0].document).path =
+                    "wrong.py".into()
+            }
             "revision" => corrupt.references[0].revision_id = "wrong".into(),
             "proof" => corrupt.references[0].provenance_id = "wrong".into(),
             _ => unreachable!(),

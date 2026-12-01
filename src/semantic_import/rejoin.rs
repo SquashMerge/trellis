@@ -485,7 +485,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             } => {
                 let original = r1.declarations_by_id(syntax_id).iter().any(|d| {
                     d.syntax_id == *syntax_id
-                        && d.document == *document
+                        && *d.document == *document
                         && semantic::retargetable(d)
                 });
                 if !original {
@@ -497,7 +497,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
                     .copied()
                     .filter(|d| {
                         d.syntax_id == *syntax_id
-                            && d.document == *document
+                            && *d.document == *document
                             && semantic::retargetable(d)
                     })
                     .collect();
@@ -725,7 +725,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         Ok(r2
             .declarations_by_id(syntax_id)
             .iter()
-            .any(|d| d.document == *document && d.kind == "method"))
+            .any(|d| *d.document == *document && d.kind == "method"))
     };
     let mut rejoin_failure = None;
     calls.retain_mut(|call| {

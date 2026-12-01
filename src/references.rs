@@ -1566,7 +1566,7 @@ fn file_references<'a>(
             site.target = entry.by_sid.get(sid.as_str()).map(|d| ReferenceTarget {
                 syntax_id: sid.clone(),
                 display_key: display_key(d),
-                document: d.document.clone(),
+                document: (*d.document).clone(),
                 lines: lines_of(&entry.newlines, d.range.start, d.range.end),
             });
         }

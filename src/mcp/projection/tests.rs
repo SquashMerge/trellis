@@ -313,7 +313,7 @@ fn find_variant_hit_satisfies_the_closed_catalog_kind() {
     );
     let declaration = &mut result.symbols[0].symbol.declaration;
     declaration.syntax_id = format!("sid:v1:{}", "c".repeat(32));
-    declaration.document.language = "rust".into();
+    std::sync::Arc::make_mut(&mut declaration.document).language = "rust".into();
     declaration.kind = "variant".into();
     declaration.key.kind = "variant".into();
     declaration.header.kind = "variant".into();

@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 fn required_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
 where
@@ -52,6 +53,67 @@ pub struct DocumentKey {
     pub source_set_id: String,
     pub language: String,
     pub path: String,
+}
+/// One document's key, native revision ID and native proof ID, which every native row of
+/// the document carries (#1431). Rows share these through `Arc`s: a document's rows hold
+/// one copy of each, not one per row. They serialize as the plain values, so stored and
+/// wire forms are unchanged.
+#[derive(Debug, Clone)]
+pub struct RowIdentity {
+    pub document: Arc<DocumentKey>,
+    pub revision_id: Arc<str>,
+    pub provenance_id: Arc<str>,
+}
+impl RowIdentity {
+    pub fn new(document: DocumentKey, revision_id: &str, provenance_id: &str) -> Self {
+        Self {
+            document: Arc::new(document),
+            revision_id: revision_id.into(),
+            provenance_id: provenance_id.into(),
+        }
+    }
+    /// The empty identity a kept document's packed rows hold (#1430), one copy for the
+    /// process: packing and decoding them allocates nothing per row.
+    pub(crate) fn empty() -> Self {
+        static EMPTY: std::sync::LazyLock<RowIdentity> = std::sync::LazyLock::new(|| {
+            RowIdentity::new(
+                DocumentKey {
+                    source_set_id: String::new(),
+                    language: String::new(),
+                    path: String::new(),
+                },
+                "",
+                "",
+            )
+        });
+        EMPTY.clone()
+    }
+}
+
+/// A row's document key; the empty key is [`RowIdentity::empty`]'s copy.
+fn shared_key<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Arc<DocumentKey>, D::Error> {
+    let key = DocumentKey::deserialize(deserializer)?;
+    Ok(
+        if key.source_set_id.is_empty() && key.language.is_empty() && key.path.is_empty() {
+            RowIdentity::empty().document
+        } else {
+            Arc::new(key)
+        },
+    )
+}
+
+/// A row's native revision or proof ID; the empty ID is [`RowIdentity::empty`]'s copy.
+fn shared_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Arc<str>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Ok(if text.is_empty() {
+        RowIdentity::empty().revision_id
+    } else {
+        text.into()
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -176,8 +238,10 @@ impl DeclarationRole {
 pub struct Declaration {
     pub role: DeclarationRole,
     pub syntax_id: String,
-    pub document: DocumentKey,
-    pub revision_id: String,
+    #[serde(deserialize_with = "shared_key")]
+    pub document: Arc<DocumentKey>,
+    #[serde(deserialize_with = "shared_text")]
+    pub revision_id: Arc<str>,
     pub kind: String,
     #[serde(deserialize_with = "required_nullable")]
     pub name: Option<String>,
@@ -189,7 +253,8 @@ pub struct Declaration {
     #[serde(deserialize_with = "required_nullable")]
     pub name_range: Option<Range>,
     pub header: Header,
-    pub provenance_id: String,
+    #[serde(deserialize_with = "shared_text")]
+    pub provenance_id: Arc<str>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -197,15 +262,18 @@ pub struct Call {
     pub id: String,
     pub owner_syntax_id: String,
     pub ordinal: usize,
-    pub document: DocumentKey,
-    pub revision_id: String,
+    #[serde(deserialize_with = "shared_key")]
+    pub document: Arc<DocumentKey>,
+    #[serde(deserialize_with = "shared_text")]
+    pub revision_id: Arc<str>,
     pub range: Range,
     #[serde(deserialize_with = "required_nullable")]
     pub callee_range: Option<Range>,
     #[serde(deserialize_with = "required_nullable")]
     pub spelling: Option<String>,
     pub region_ids: Vec<String>,
-    pub provenance_id: String,
+    #[serde(deserialize_with = "shared_text")]
+    pub provenance_id: Arc<str>,
 }
 impl Declaration {
     /// Gives each of the row's lists its length as capacity (#1406). A decoded list grows
@@ -236,15 +304,18 @@ pub struct ControlRegion {
     pub id: String,
     pub owner_syntax_id: String,
     pub ordinal: usize,
-    pub document: DocumentKey,
-    pub revision_id: String,
+    #[serde(deserialize_with = "shared_key")]
+    pub document: Arc<DocumentKey>,
+    #[serde(deserialize_with = "shared_text")]
+    pub revision_id: Arc<str>,
     pub kind: String,
     pub range: Range,
     #[serde(deserialize_with = "required_nullable")]
     pub parent_id: Option<String>,
     #[serde(deserialize_with = "required_nullable")]
     pub arm: Option<String>,
-    pub provenance_id: String,
+    #[serde(deserialize_with = "shared_text")]
+    pub provenance_id: Arc<str>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -252,12 +323,15 @@ pub struct Reference {
     pub id: String,
     pub owner_syntax_id: String,
     pub ordinal: usize,
-    pub document: DocumentKey,
-    pub revision_id: String,
+    #[serde(deserialize_with = "shared_key")]
+    pub document: Arc<DocumentKey>,
+    #[serde(deserialize_with = "shared_text")]
+    pub revision_id: Arc<str>,
     pub range: Range,
     pub spelling: String,
     pub lookup_key: String,
-    pub provenance_id: String,
+    #[serde(deserialize_with = "shared_text")]
+    pub provenance_id: Arc<str>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]

@@ -253,8 +253,8 @@ fn native_v9_rows_survive_both_full_routes_and_local_reuse() {
             assert_eq!(rows, original.1);
             assert_ne!(report.revision_id, original.3.revision_id);
             for reference in &mut references {
-                assert_eq!(reference.revision_id, report.revision_id);
-                reference.revision_id.clone_from(&original.3.revision_id);
+                assert_eq!(*reference.revision_id, *report.revision_id);
+                reference.revision_id = original.3.revision_id.as_str().into();
                 reference
                     .provenance_id
                     .clone_from(&original.2[0].provenance_id);

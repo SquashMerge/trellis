@@ -193,13 +193,13 @@ pub(super) fn snapshot_in(
                 declarations: native
                     .declarations
                     .iter()
-                    .filter(|row| row.document == key)
+                    .filter(|row| *row.document == key)
                     .cloned()
                     .collect(),
                 calls: native
                     .calls
                     .iter()
-                    .filter(|row| row.document == key)
+                    .filter(|row| *row.document == key)
                     .cloned()
                     .collect(),
                 key,

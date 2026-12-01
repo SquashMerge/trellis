@@ -411,11 +411,11 @@ impl EvidenceResponse {
     ) -> Result<&'a McpCheckedSource> {
         if !cache.contains_key(&declaration.document) {
             let source = self.mcp_document_version(selected, declaration, hash, provenance)?;
-            cache.insert(declaration.document.clone(), source);
+            cache.insert((*declaration.document).clone(), source);
         }
         let source = &cache[&declaration.document];
-        if !(source.document.revision_id == declaration.revision_id
-            && source.document.provenance_id == declaration.provenance_id
+        if !(*source.document.revision_id == *declaration.revision_id
+            && *source.document.provenance_id == *declaration.provenance_id
             && source.document.content_hash == hash
             && provenance.document == source.document.document
             && provenance.revision_id == source.document.revision_id
@@ -443,11 +443,11 @@ impl EvidenceResponse {
             v8_native_scope_for(&self.db, &declaration.document, selected)?.ok_or_else(|| {
                 self.corrupt_evidence("store_unavailable: selected document scope absent")
             })?;
-        if !(declaration.revision_id == scope.native_revision_id
-            && declaration.provenance_id == scope.proof_id()
-            && provenance.document == declaration.document
-            && provenance.revision_id == declaration.revision_id
-            && provenance.id == declaration.provenance_id
+        if !(*declaration.revision_id == *scope.native_revision_id
+            && *declaration.provenance_id == *scope.proof_id()
+            && provenance.document == *declaration.document
+            && *provenance.revision_id == *declaration.revision_id
+            && *provenance.id == *declaration.provenance_id
             && provenance.content_hash == hash)
         {
             return Err(
@@ -503,10 +503,10 @@ impl EvidenceResponse {
         }
         Ok(McpCheckedSource {
             document: McpDocumentVersion {
-                document: declaration.document.clone(),
-                revision_id: declaration.revision_id.clone(),
+                document: (*declaration.document).clone(),
+                revision_id: declaration.revision_id.to_string(),
                 content_hash: stored_hash,
-                provenance_id: declaration.provenance_id.clone(),
+                provenance_id: declaration.provenance_id.to_string(),
             },
             lines: McpSelectedLines::new(bytes),
         })
@@ -980,8 +980,8 @@ impl EvidenceResponse {
                     self.corrupt_evidence("store_unavailable: selected declaration absent")
                 })?
                 .clone();
-            if !(declaration.provenance_id == scope.proof_id()
-                && declaration.revision_id == scope.native_revision_id)
+            if !(*declaration.provenance_id == *scope.proof_id()
+                && *declaration.revision_id == *scope.native_revision_id)
             {
                 return Err(self.corrupt_evidence("store_unavailable: native proof mismatch"));
             }
@@ -1032,7 +1032,7 @@ impl EvidenceResponse {
                 let proof = found
                     .provenance
                     .iter()
-                    .find(|proof| proof.id == symbol.declaration.provenance_id)
+                    .find(|proof| *proof.id == *symbol.declaration.provenance_id)
                     .ok_or_else(|| {
                         self.corrupt_evidence("store_unavailable: find provenance absent")
                     })?;
@@ -1129,9 +1129,9 @@ impl EvidenceResponse {
             .ok_or_else(|| {
                 self.corrupt_evidence("store_unavailable: selected declaration absent")
             })?;
-        if !(declaration.provenance_id == scope.proof_id()
-            && declaration.revision_id == scope.native_revision_id
-            && declaration.document == scope.key)
+        if !(*declaration.provenance_id == *scope.proof_id()
+            && *declaration.revision_id == *scope.native_revision_id
+            && *declaration.document == scope.key)
         {
             return Err(
                 self.corrupt_evidence("store_unavailable: selected declaration proof mismatch")
@@ -1195,7 +1195,7 @@ impl EvidenceResponse {
         let proof = declaration
             .provenance
             .iter()
-            .find(|proof| proof.id == declaration.declaration.provenance_id)
+            .find(|proof| *proof.id == *declaration.declaration.provenance_id)
             .ok_or_else(|| {
                 self.corrupt_evidence("store_unavailable: declaration provenance absent")
             })?;
@@ -1399,9 +1399,9 @@ impl EvidenceResponse {
         let mut measured = read_native_calls_v8(&self.db, &scope, Some(symbol_id))?;
         for call in &measured {
             if !(call.owner_syntax_id == symbol_id
-                && call.document == scope.key
-                && call.revision_id == scope.native_revision_id
-                && call.provenance_id == scope.proof_id())
+                && *call.document == scope.key
+                && *call.revision_id == *scope.native_revision_id
+                && *call.provenance_id == *scope.proof_id())
             {
                 return Err(
                     self.corrupt_evidence("store_unavailable: outgoing call proof mismatch")
@@ -1666,9 +1666,9 @@ impl EvidenceResponse {
                         }
                         if declaration.name.is_none()
                             || declaration.lookup_key.as_deref() != Some(lookup.as_str())
-                            || declaration.provenance_id != candidate_scope.proof_id()
-                            || declaration.revision_id != candidate_scope.native_revision_id
-                            || declaration.document != candidate_scope.key
+                            || *declaration.provenance_id != *candidate_scope.proof_id()
+                            || *declaration.revision_id != *candidate_scope.native_revision_id
+                            || *declaration.document != candidate_scope.key
                             || !mcp_canonical_syntax_id(&id)
                             || coverage.revision_id != candidate_scope.native_revision_id
                             || coverage.producer_id != candidate_scope.producer_id
@@ -1698,9 +1698,9 @@ impl EvidenceResponse {
                         })?;
                     if declaration.name.is_none()
                         || declaration.lookup_key.as_deref() != Some(lookup.as_str())
-                        || declaration.provenance_id != candidate_scope.proof_id()
-                        || declaration.revision_id != candidate_scope.native_revision_id
-                        || declaration.document != candidate_scope.key
+                        || *declaration.provenance_id != *candidate_scope.proof_id()
+                        || *declaration.revision_id != *candidate_scope.native_revision_id
+                        || *declaration.document != candidate_scope.key
                         || !mcp_canonical_syntax_id(&id)
                     {
                         return Err(SelectedIntegrity(
@@ -1720,7 +1720,7 @@ impl EvidenceResponse {
                         .into());
                     }
                     let proof_id = candidate_scope.proof_id();
-                    if !(declaration.provenance_id == proof_id) {
+                    if !(*declaration.provenance_id == *proof_id) {
                         return Err(
                             SelectedIntegrity("optional candidate proof mismatch".into()).into(),
                         );
@@ -1848,7 +1848,7 @@ impl EvidenceResponse {
             .owner
             .provenance
             .iter()
-            .find(|proof| proof.id == outgoing.owner.declaration.provenance_id)
+            .find(|proof| *proof.id == *outgoing.owner.declaration.provenance_id)
             .ok_or_else(|| {
                 self.corrupt_evidence("store_unavailable: outgoing owner provenance absent")
             })?;
@@ -2076,7 +2076,7 @@ impl EvidenceResponse {
         let proof = owner
             .provenance
             .iter()
-            .find(|p| p.id == owner.declaration.provenance_id)
+            .find(|p| *p.id == *owner.declaration.provenance_id)
             .ok_or_else(|| {
                 self.corrupt_evidence("store_unavailable: incoming selected provenance absent")
             })?;
@@ -2239,13 +2239,13 @@ impl EvidenceResponse {
                     self.corrupt_evidence("store_unavailable: incoming call absent")
                 })?;
                 if !(caller.role == role
-                    && caller.document == scope.key
-                    && caller.revision_id == scope.native_revision_id
-                    && caller.provenance_id == scope.proof_id()
+                    && *caller.document == scope.key
+                    && *caller.revision_id == *scope.native_revision_id
+                    && *caller.provenance_id == *scope.proof_id()
                     && call.owner_syntax_id == caller.syntax_id
-                    && call.document == scope.key
-                    && call.revision_id == scope.native_revision_id
-                    && call.provenance_id == scope.proof_id())
+                    && *call.document == scope.key
+                    && *call.revision_id == *scope.native_revision_id
+                    && *call.provenance_id == *scope.proof_id())
                 {
                     return Err(self.corrupt_evidence(
                         "store_unavailable: incoming call or caller proof mismatch",
@@ -2339,9 +2339,9 @@ fn mcp_candidate_proof_matches(
     declaration: &crate::native_records::Declaration,
     provenance: &crate::native_records::Provenance,
 ) -> bool {
-    declaration.document == provenance.document
-        && declaration.revision_id == provenance.revision_id
-        && declaration.provenance_id == provenance.id
+    *declaration.document == provenance.document
+        && *declaration.revision_id == *provenance.revision_id
+        && *declaration.provenance_id == *provenance.id
 }
 
 fn insert_mcp_candidate(
@@ -3037,14 +3037,17 @@ mod enriched_read_tests {
         let document = &call.candidate_documents[0];
         assert_eq!(document.document.path, "target.js");
         assert_ne!(document.document, result.owner.source.document.document);
-        assert_eq!(document.document, candidate.declaration.document);
+        assert_eq!(document.document, *candidate.declaration.document);
         assert_eq!(
             document.document.source_set_id,
             result.owner.source.document.document.source_set_id
         );
         assert_eq!(document.document.language, "javascript");
-        assert_eq!(document.revision_id, candidate.declaration.revision_id);
-        assert_eq!(document.provenance_id, candidate.declaration.provenance_id);
+        assert_eq!(*document.revision_id, *candidate.declaration.revision_id);
+        assert_eq!(
+            *document.provenance_id,
+            *candidate.declaration.provenance_id
+        );
         assert_eq!(document.provenance_id, candidate.provenance.id);
         assert_eq!(
             document.content_hash,
@@ -3195,19 +3198,19 @@ mod enriched_read_tests {
         assert_eq!(lines, McpLines { start: 1, end: 1 });
         assert_eq!(
             symbol.source.document.document,
-            symbol.symbol.declaration.document
+            *symbol.symbol.declaration.document
         );
         assert_eq!(
-            symbol.source.document.revision_id,
-            symbol.symbol.declaration.revision_id
+            *symbol.source.document.revision_id,
+            *symbol.symbol.declaration.revision_id
         );
         assert_eq!(
             symbol.source.document.content_hash,
             symbol.symbol.content_hash
         );
         assert_eq!(
-            symbol.source.document.provenance_id,
-            symbol.symbol.declaration.provenance_id
+            *symbol.source.document.provenance_id,
+            *symbol.symbol.declaration.provenance_id
         );
         let fetched = read
             .mcp_source(
@@ -3259,8 +3262,8 @@ mod enriched_read_tests {
                     && fetched.byte_end >= call.selected.call.range.end
             );
             assert_eq!(
-                call.source.document.provenance_id,
-                call.selected.call.provenance_id
+                *call.source.document.provenance_id,
+                *call.selected.call.provenance_id
             );
             for (candidate, document) in call
                 .selected
@@ -3268,9 +3271,15 @@ mod enriched_read_tests {
                 .iter()
                 .zip(&call.candidate_documents)
             {
-                assert_eq!(candidate.declaration.provenance_id, candidate.provenance.id);
-                assert_eq!(document.provenance_id, candidate.declaration.provenance_id);
-                assert_eq!(document.document, candidate.declaration.document);
+                assert_eq!(
+                    *candidate.declaration.provenance_id,
+                    *candidate.provenance.id
+                );
+                assert_eq!(
+                    *document.provenance_id,
+                    *candidate.declaration.provenance_id
+                );
+                assert_eq!(document.document, *candidate.declaration.document);
             }
             assert_eq!(
                 call.candidate_documents.len(),

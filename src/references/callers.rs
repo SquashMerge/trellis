@@ -41,7 +41,7 @@ impl<'a> Callers<'a> {
                         stable_lookup_key: keys.get(&d.syntax_id)?.clone(),
                         syntax_id: d.syntax_id.clone(),
                         name: d.name.clone()?,
-                        document: d.document.clone(),
+                        document: (*d.document).clone(),
                     },
                 ))
             })
@@ -142,7 +142,7 @@ mod tests {
             id: "call".into(),
             owner_syntax_id: "owner".into(),
             ordinal: 0,
-            document: document.clone(),
+            document: document.clone().into(),
             revision_id: "revision".into(),
             range: Range { start: 10, end: 50 },
             callee_range: Some(Range { start: 20, end: 24 }),
