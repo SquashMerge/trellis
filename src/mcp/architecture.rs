@@ -1253,6 +1253,34 @@ mod tests {
         }
     }
 
+    /// #1454: the role-constraint text states the #936 rule (owner ruling 2026-11-12):
+    /// bindings that are not stale count, `possiblyStale` ones labelled, `stale` ones never,
+    /// and without a binding a constraint stays unknown. The prompt and the skill's grammar
+    /// reference carry the same sentences.
+    #[test]
+    fn prompt_role_constraints_follow_the_936_rule() {
+        let rule = "These constraints are settled only by the semantic bindings of each \
+            language's selected semantic producer that are not stale (see the payload's \
+            semanticProducers and limitations): require conforms on a direct call or type \
+            relationship to the target role, forbid deviates on one and conforms only when \
+            every call of the declaration is bound in a fully covered document. Those bindings \
+            include possiblyStale ones carried forward after an edit, labelled \
+            freshness:\"possiblyStale\" on each evidence row, until a producer re-run replaces \
+            them; stale bindings never count. Without such bindings (no import, stale, \
+            ambiguous, dispatched or unbound calls, missing relationships) they stay unknown, \
+            and absence of a required edge is never a violation, so do not invent positive \
+            constraints from names.";
+        assert_eq!(super::super::skills::RULES_GRAMMAR.matches(rule).count(), 1);
+        for apps in [
+            vec![],
+            vec![app_row("a", "cargo", "a"), app_row("b", "npm", "b")],
+        ] {
+            let text = instructions(&prompt_with_apps(apps));
+            assert_eq!(text.matches(rule).count(), 1);
+            assert!(!text.contains("settled only by fresh bindings"));
+        }
+    }
+
     /// #794: authored and detected apps reach the prompt's data whole, authored first.
     #[test]
     fn prompt_payload_lists_authored_and_detected_apps() {
