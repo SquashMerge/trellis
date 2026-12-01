@@ -505,7 +505,8 @@ impl Workspace {
                         == Some(true)
                     {
                         let shared = inherited?.get(key)?.as_table()?;
-                        package = package.or_else(|| shared.get("package"));
+                        // Cargo ignores a member-side `package` beside `workspace = true`.
+                        package = shared.get("package");
                         join("", shared.get("path")?.as_str()?)?
                     } else {
                         join(dir, declaration.get("path")?.as_str()?)?
@@ -601,12 +602,19 @@ impl Workspace {
         Ok(result)
     }
 
-    /// Each proved member that owns crate roots alone, with its manifest (#1265).
+    /// Each proved member that owns crate roots alone, with its manifest (#1265): roots that
+    /// another retained package manifest also names are left out.
     pub(super) fn crate_manifests(&self) -> Vec<CrateManifest<'_>> {
         let mut result = Vec::new();
         for (source_set, set) in &self.sets {
             let mut roots: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
-            for (path, root) in &set.roots {
+            // A file another retained package manifest, member or not, also names as a target
+            // root has no sole owner, so it binds no package.
+            for (path, root) in set
+                .roots
+                .iter()
+                .filter(|(path, _)| !set.shared.contains(*path))
+            {
                 roots.entry(root.member).or_default().push(path);
             }
             for (member, roots) in roots {
@@ -881,6 +889,51 @@ mod tests {
             ])
         );
         assert!(ws.crate_root("s", "crates/skip/src/lib.rs").is_none());
+    }
+
+    /// `workspace = true` takes the root entry's `package`; a member-side `package` beside
+    /// it is ignored, as Cargo ignores it (#1265).
+    #[test]
+    fn an_inherited_renamed_path_dependency_uses_the_workspace_package() {
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['crates/*']\n[workspace.dependencies]\nwire = { path = 'crates/wire', package = 'real-wire' }\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[dependencies]\nwire = { workspace = true, package = 'ignored' }\n",
+            ),
+            ("crates/wire/Cargo.toml", "[package]\nname = 'real-wire'\n"),
+        ]);
+        let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
+        assert_eq!(
+            ws.externs("s", &app),
+            vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"))]
+        );
+    }
+
+    /// A root another retained package manifest also names, member or not, has no sole
+    /// owner, so no package binds there (#1265).
+    #[test]
+    fn a_shared_root_publishes_no_crate_manifest() {
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'root'\n[workspace]\nexclude = ['tools/probe']\n",
+            ),
+            (
+                "tools/probe/Cargo.toml",
+                "[package]\nname = 'probe'\n[lib]\npath = '../../src/lib.rs'\n",
+            ),
+        ]);
+        assert!(ws.crate_root("s", "src/lib.rs").is_some());
+        let roots: Vec<_> = ws
+            .crate_manifests()
+            .into_iter()
+            .flat_map(|manifest| manifest.roots)
+            .collect();
+        assert_eq!(roots, ["src/main.rs"]);
     }
 
     #[test]

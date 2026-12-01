@@ -25,14 +25,15 @@ before:
 - custom target roots (`[[bin]]`, `[[example]]`, `[[test]]` and `[[bench]]` paths,
   `src/bin/`);
 - `build.rs` (no build-script crate root for now; #1165 has no build-script model);
-- ambiguous ownership.
+- ambiguous ownership, including a root file that another retained package manifest,
+  member or not, also names as a target root.
 
 A crate root that no proved package owns still gets the `std`, `core` and `alloc` labels.
 
 The root package now goes through the same model, so its library root may be a `[lib]
 path` other than `src/lib.rs`. A root package binds nothing when the model doesn't prove
-it: when the root's `[workspace]` can't be read, or when another member claims the same
-root file.
+it: when the root's `[workspace]` can't be read, or when another retained package
+manifest names the same root file.
 
 **Tables.** `[dependencies]` and `[dev-dependencies]`, each also under
 `[target.'<cfg>']`, bind in lib and bin sources. The legacy spelling `[dev_dependencies]`
@@ -55,7 +56,9 @@ version and no git.
 `[workspace.dependencies]` entry of the same key, with that entry's `package`, `version`,
 `git` and `path`. A member-side `package` next to `workspace = true` is ignored, as Cargo
 ignores it, so `js = { workspace = true, package = "plain" }` binds `js` to the package
-its workspace entry names. These prove nothing:
+its workspace entry names. #772's member-to-member bindings read an inherited path
+dependency the same way: before, a member-side `package` took the entry's place.
+These prove nothing:
 
 - a missing entry;
 - a `workspace` value that is not `true`;
@@ -72,8 +75,9 @@ A `[workspace.dependencies]` entry alone binds nothing.
 binding tables: two packages, a package and a path dependency, two path directories, or
 two keys that normalize to one name. It is then unknown with reason
 `rust_dependency_conflict`, not `rust_export_name_set_unknown`. Identical declarations
-merge their evidence. When one of the declarations is unproved, there's no identity to
-compare, so the name stays unknown with the ordinary reason. A build-table entry never
+merge their evidence. Two proved identities conflict wherever an unproved declaration
+sits among them. With only one proved identity, an unproved declaration leaves nothing
+to compare, so the name stays unknown with the ordinary reason. A build-table entry never
 conflicts.
 
 **Proved attribute macros.** The `#[tokio::main]`, `#[tokio::test]` and `#[async_trait]`

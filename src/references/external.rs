@@ -1085,7 +1085,7 @@ pub enum RustBinding {
     Conflict,
 }
 
-/// What a dependency key of one member binds, before its tables are merged.
+/// What one dependency entry of a member declares.
 #[derive(Clone, Debug)]
 enum Declared {
     Package(ExternalPackage),
@@ -1093,7 +1093,54 @@ enum Declared {
     Local(String),
     /// A declaration this parser cannot prove.
     Unproved,
-    Conflict,
+}
+
+/// Every declaration of one binding name across a member's tables.
+#[derive(Default)]
+struct Bound {
+    keys: std::collections::BTreeSet<String>,
+    /// Each proved package, by identity, with its declarations' evidence merged.
+    packages: BTreeMap<ExternalIdentity, ExternalPackage>,
+    /// Each path dependency's directory.
+    locals: std::collections::BTreeSet<String>,
+    unproved: bool,
+}
+impl Bound {
+    fn add(&mut self, key: &str, declared: Declared) {
+        self.keys.insert(key.to_owned());
+        match declared {
+            Declared::Package(package) => {
+                let merged = self
+                    .packages
+                    .entry(package.identity.clone())
+                    .or_insert_with(|| ExternalPackage {
+                        evidence: Vec::new(),
+                        ..package.clone()
+                    });
+                merged.evidence.extend(package.evidence);
+                merged.evidence.sort();
+                merged.evidence.dedup();
+            }
+            Declared::Local(path) => {
+                self.locals.insert(path);
+            }
+            Declared::Unproved => self.unproved = true,
+        }
+    }
+    /// A conflict when two keys or two proved identities declare the name, whatever any
+    /// unproved declaration says; otherwise the package, unless a declaration is unproved
+    /// or a path dependency.
+    fn binding(mut self) -> Option<RustBinding> {
+        if self.keys.len() > 1 || self.packages.len() + self.locals.len() > 1 {
+            return Some(RustBinding::Conflict);
+        }
+        if self.unproved {
+            return None;
+        }
+        self.packages
+            .pop_first()
+            .map(|(_, package)| RustBinding::Package(package))
+    }
 }
 
 /// The external packages each proved Cargo crate root binds, from its own member's
@@ -1102,9 +1149,9 @@ enum Declared {
 pub struct RustPackages {
     /// Each crate root's bindings, by source set and root file: an index into `bindings`.
     roots: BTreeMap<(String, String), usize>,
-    /// Each member's bindings, by extern prelude name: the key that declared it and what
-    /// it binds.
-    bindings: Vec<BTreeMap<String, (String, Declared)>>,
+    /// Each member's bindings, by extern prelude name: what it binds, or `None` when a
+    /// declaration of it is unproved or a path dependency.
+    bindings: Vec<BTreeMap<String, Option<RustBinding>>>,
 }
 impl RustPackages {
     /// The bindings of every crate root the workspace model proves (#772): the root package
@@ -1143,7 +1190,7 @@ impl RustPackages {
                     "store_unavailable: architecture manifest content"
                 );
             }
-            let mut bound = BTreeMap::new();
+            let mut bound: BTreeMap<String, Bound> = BTreeMap::new();
             for (section, dependencies) in super::cargo_workspace::dependency_tables(member.table) {
                 for (key, value) in dependencies {
                     super::owner_step(work, check)?;
@@ -1160,11 +1207,16 @@ impl RustPackages {
                         member.dir,
                         member.inherited,
                     );
-                    merge(&mut bound, name, key, declared);
+                    bound.entry(name).or_default().add(key, declared);
                 }
             }
             let index = result.bindings.len();
-            result.bindings.push(bound);
+            result.bindings.push(
+                bound
+                    .into_iter()
+                    .map(|(name, bound)| (name, bound.binding()))
+                    .collect(),
+            );
             for root in member.roots {
                 result
                     .roots
@@ -1196,13 +1248,9 @@ impl RustPackages {
         if let Some(&index) = self
             .roots
             .get(&(source_set_id.to_owned(), root_path.to_owned()))
-            && let Some((_, declared)) = self.bindings[index].get(import_root)
+            && let Some(binding) = self.bindings[index].get(import_root)
         {
-            return match declared {
-                Declared::Package(package) => Some(RustBinding::Package(package.clone())),
-                Declared::Conflict => Some(RustBinding::Conflict),
-                Declared::Local(_) | Declared::Unproved => None,
-            };
+            return binding.clone();
         }
         if !matches!(import_root, "std" | "core" | "alloc") {
             return None;
@@ -1234,40 +1282,6 @@ impl RustPackages {
             RustBinding::Conflict => None,
         }
     }
-}
-
-/// Merges one declaration of `name` into a member's bindings. The same key with the same
-/// identity merges its evidence; two identities, or two keys, are a conflict, unless an
-/// unproved declaration leaves the second identity unknown.
-fn merge(
-    bound: &mut BTreeMap<String, (String, Declared)>,
-    name: String,
-    key: &str,
-    declared: Declared,
-) {
-    use std::collections::btree_map::Entry;
-    let (original, existing) = match bound.entry(name) {
-        Entry::Vacant(entry) => {
-            entry.insert((key.to_owned(), declared));
-            return;
-        }
-        Entry::Occupied(entry) => entry.into_mut(),
-    };
-    *existing = match (std::mem::replace(existing, Declared::Unproved), declared) {
-        (Declared::Conflict, _) | (_, Declared::Conflict) => Declared::Conflict,
-        _ if original.as_str() != key => Declared::Conflict,
-        (Declared::Unproved, _) | (_, Declared::Unproved) => Declared::Unproved,
-        (Declared::Package(mut package), Declared::Package(other))
-            if package.identity == other.identity =>
-        {
-            package.evidence.extend(other.evidence);
-            package.evidence.sort();
-            package.evidence.dedup();
-            Declared::Package(package)
-        }
-        (Declared::Local(path), Declared::Local(other)) if path == other => Declared::Local(path),
-        _ => Declared::Conflict,
-    };
 }
 
 /// What one dependency entry of a member declares. `workspace = true` takes the root's
@@ -2140,6 +2154,10 @@ target_wire={package='target-upstream',version='4'}",
             "[dependencies]\nwire='1'\n[target.'cfg(unix)'.dependencies]\nwire={package='other',version='1'}",
             "[dependencies]\nwire='1'\n[dev-dependencies]\nwire={path='../wire'}",
             "[dependencies]\nwire={path='../a'}\n[dev_dependencies]\nwire={path='../b'}",
+            // Two proved identities conflict wherever an unproved declaration sits.
+            "[dependencies]\nwire={version=1}\n[dev-dependencies]\nwire='1'\n[target.'cfg(unix)'.dependencies]\nwire={package='other',version='1'}",
+            "[dependencies]\nwire='1'\n[dev-dependencies]\nwire={version=1}\n[target.'cfg(unix)'.dependencies]\nwire={package='other',version='1'}",
+            "[dependencies]\nwire='1'\n[dev-dependencies]\nwire={package='other',version='1'}\n[target.'cfg(unix)'.dependencies]\nwire={version=1}",
         ] {
             assert!(
                 matches!(member(conflict), Some(RustBinding::Conflict)),

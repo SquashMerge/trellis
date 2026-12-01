@@ -158,3 +158,69 @@ fn member_crates_bind_their_own_cargo_dependencies() {
     assert_eq!(insta["status"], "deviates");
     assert!(external("instances", "insta").is_none());
 }
+
+const SHARED_ROOT: &str = r#"[package]
+name = "root"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+axum = "0.7"
+[workspace]
+members = ["crates/*"]
+exclude = ["tools/probe"]
+[workspace.dependencies]
+wire = { path = "crates/wire", package = "real-wire" }
+"#;
+
+/// A crate root that another retained package also names binds no package, and an
+/// inherited renamed path dependency takes the workspace entry's `package` (#1265 review).
+#[test]
+fn shared_roots_bind_nothing_and_inherited_path_renames_use_the_workspace_package() {
+    let (_state, _root, store, pin) = indexed(
+        vec![
+            ("Cargo.toml", SHARED_ROOT),
+            ("src/lib.rs", "use axum::Router;\n"),
+            ("src/main.rs", "use axum::Router;\nfn main() {}\n"),
+            // Excluded, so not a member, but it names `src/lib.rs` as its library root too.
+            (
+                "tools/probe/Cargo.toml",
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n[lib]\npath = \"../../src/lib.rs\"\n",
+            ),
+            // A Rust source below it is what makes the capture retain its manifest.
+            ("tools/probe/src/main.rs", "fn main() {}\n"),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nwire = { workspace = true, package = \"ignored\" }\n",
+            ),
+            ("crates/app/src/lib.rs", "use wire::Thing;\n"),
+            (
+                "crates/wire/Cargo.toml",
+                "[package]\nname = \"real-wire\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("crates/wire/src/lib.rs", "pub struct Thing;\n"),
+        ],
+        &[],
+    );
+    let data = read(&store, "references", pin);
+    assert_eq!(
+        package_of(&data, "production", "src/main.rs", "axum::Router").as_deref(),
+        Some("axum"),
+        "{data}"
+    );
+    assert_eq!(
+        package_of(&data, "production", "src/lib.rs", "axum::Router"),
+        None
+    );
+    assert!(
+        reason(&data, "src/lib.rs", "axum::Router").is_some(),
+        "{data}"
+    );
+    assert!(
+        data["production"].as_array().unwrap().iter().any(|edge| {
+            edge["source"]["path"] == "crates/app/src/lib.rs"
+                && edge["target"]["path"] == "crates/wire/src/lib.rs"
+        }),
+        "{data}"
+    );
+    assert_eq!(reason(&data, "crates/app/src/lib.rs", "wire::Thing"), None);
+}
