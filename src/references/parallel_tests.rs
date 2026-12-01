@@ -286,7 +286,7 @@ fn independent_catalog_jobs_overlap() {
         let mut work = Work::new(5_000_000);
         if language == 0 {
             rx.lock().unwrap().recv().unwrap();
-            let packages = external::RustPackages::new(&[], &mut work, &mut check)?;
+            let packages = external::RustPackages::default();
             let catalog = rust::Catalog::new(
                 &docs,
                 &trees,

@@ -1076,194 +1076,138 @@ fn npm_root(specifier: &str) -> Option<&str> {
     valid_package("javascript", root, false).then_some(root)
 }
 
+/// What one extern prelude name of a crate root is proved to bind (#1265).
+#[derive(Clone, Debug)]
+pub enum RustBinding {
+    /// A declared registry or git package.
+    Package(ExternalPackage),
+    /// The name is bound to two different identities across the member's tables.
+    Conflict,
+}
+
+/// What a dependency key of one member binds, before its tables are merged.
+#[derive(Clone, Debug)]
+enum Declared {
+    Package(ExternalPackage),
+    /// A path dependency: an in-repo crate, never an external package, by its directory.
+    Local(String),
+    /// A declaration this parser cannot prove.
+    Unproved,
+    Conflict,
+}
+
+/// The external packages each proved Cargo crate root binds, from its own member's
+/// captured manifest (#1265). Path dependencies are in-repo crates, not packages.
 #[derive(Default)]
 pub struct RustPackages {
-    bindings: BTreeMap<(String, String), (String, Option<ExternalPackage>)>,
-    roots: BTreeMap<String, (bool, bool)>,
+    /// Each crate root's bindings, by source set and root file: an index into `bindings`.
+    roots: BTreeMap<(String, String), usize>,
+    /// Each member's bindings, by extern prelude name: the key that declared it and what
+    /// it binds.
+    bindings: Vec<BTreeMap<String, (String, Declared)>>,
 }
 impl RustPackages {
-    pub(crate) fn new(
+    /// The bindings of every crate root the workspace model proves (#772): the root package
+    /// and each workspace member, each from its own manifest.
+    pub(super) fn new(
         manifests: &[ManifestInput],
+        workspace: &super::cargo_workspace::Workspace,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut result = Self::default();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut captured: BTreeMap<(&str, &str), &ManifestInput> = BTreeMap::new();
         for manifest in manifests {
             super::owner_step(work, check)?;
             ensure!(
-                seen.insert((&manifest.source_set_id, &manifest.path)),
+                captured
+                    .insert((&manifest.source_set_id, &manifest.path), manifest)
+                    .is_none(),
                 "store_unavailable: duplicate architecture manifest"
             );
-            if manifest.path != "Cargo.toml" {
+        }
+        for member in workspace.crate_manifests() {
+            super::owner_step(work, check)?;
+            let path = if member.dir.is_empty() {
+                "Cargo.toml".to_owned()
+            } else {
+                format!("{}/Cargo.toml", member.dir)
+            };
+            let Some(&manifest) = captured.get(&(member.source_set, path.as_str())) else {
                 continue;
+            };
+            let root = captured.get(&(member.source_set, "Cargo.toml")).copied();
+            for input in std::iter::once(manifest).chain(root) {
+                ensure!(
+                    input.bytes.is_some() == input.content_hash.is_some(),
+                    "store_unavailable: architecture manifest content"
+                );
             }
-            ensure!(
-                manifest.bytes.is_some() == manifest.content_hash.is_some(),
-                "store_unavailable: architecture manifest content"
-            );
-            let Some(bytes) = &manifest.bytes else {
-                continue;
-            };
-            // Parsing cost and all subsequent fan-out share the existing request work budget.
-            ensure!(
-                work.charge(bytes.len()),
-                "bounded_work: reference manifest parsing"
-            );
-            check()?;
-            let Ok(text) = std::str::from_utf8(bytes) else {
-                continue;
-            };
-            let parsed = toml::from_str::<toml::Value>(text);
-            check()?;
-            let Ok(value) = parsed else { continue };
-            let Some(table) = value.as_table() else {
-                continue;
-            };
-            let Some(roots) = conventional_roots(table) else {
-                continue;
-            };
-            result.roots.insert(manifest.source_set_id.clone(), roots);
-            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(dependencies) = table.get(section).and_then(toml::Value::as_table) {
-                    result.section(manifest, section, dependencies, work, check)?;
-                }
-            }
-            if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
-                for (target, value) in targets {
+            let mut bound = BTreeMap::new();
+            for (section, dependencies) in super::cargo_workspace::dependency_tables(member.table) {
+                for (key, value) in dependencies {
                     super::owner_step(work, check)?;
-                    let Some(target_table) = value.as_table() else {
+                    let name = key.replace('-', "_");
+                    if !identifier(&name) {
                         continue;
-                    };
-                    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                        if let Some(dependencies) =
-                            target_table.get(section).and_then(toml::Value::as_table)
-                        {
-                            result.section(
-                                manifest,
-                                &format!("target.{target}.{section}"),
-                                dependencies,
-                                work,
-                                check,
-                            )?;
-                        }
                     }
+                    let declared = declared(
+                        manifest,
+                        root,
+                        &section,
+                        key,
+                        value,
+                        member.dir,
+                        member.inherited,
+                    );
+                    merge(&mut bound, name, key, declared);
                 }
+            }
+            let index = result.bindings.len();
+            result.bindings.push(bound);
+            for root in member.roots {
+                result
+                    .roots
+                    .insert((member.source_set.to_owned(), root.to_owned()), index);
             }
         }
         Ok(result)
     }
-    fn section(
-        &mut self,
-        manifest: &ManifestInput,
-        section: &str,
-        dependencies: &toml::map::Map<String, toml::Value>,
+    /// The bindings of `manifests`, with the workspace model built from them.
+    #[cfg(test)]
+    pub(super) fn from_manifests(
+        manifests: &[ManifestInput],
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
-        for (key, value) in dependencies {
-            super::owner_step(work, check)?;
-            let root = key.replace('-', "_");
-            if !identifier(&root) {
-                continue;
-            }
-            let (package, version, proved) = match value {
-                toml::Value::String(version) => (key.as_str(), Some(version.as_str()), true),
-                toml::Value::Table(declaration) => {
-                    let package = declaration
-                        .get("package")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or(key);
-                    let version = declaration.get("version").and_then(toml::Value::as_str);
-                    let proved = !declaration.contains_key("path")
-                        && !declaration.contains_key("workspace")
-                        && declaration.get("package").is_none_or(toml::Value::is_str)
-                        && declaration.get("version").is_none_or(toml::Value::is_str)
-                        && declaration.get("git").is_none_or(toml::Value::is_str)
-                        && (version.is_some()
-                            || declaration
-                                .get("git")
-                                .and_then(toml::Value::as_str)
-                                .is_some());
-                    (package, version, proved)
-                }
-                _ => (key.as_str(), None, false),
-            };
-            let descriptor =
-                (proved && valid_package("rust", package, false)).then(|| ExternalPackage {
-                    identity: ExternalIdentity {
-                        kind: ExternalKind::ExternalPackage,
-                        source_set_id: manifest.source_set_id.clone(),
-                        language: "rust".into(),
-                        package: package.into(),
-                        standard_library: false,
-                    },
-                    ecosystem: "cargo",
-                    evidence: vec![ExternalEvidence::Manifest {
-                        source_set_id: manifest.source_set_id.clone(),
-                        native_revision_id: manifest.native_revision_id.clone(),
-                        dependency_hash: manifest.dependency_hash.clone(),
-                        path: manifest.path.clone(),
-                        content_hash: manifest
-                            .content_hash
-                            .clone()
-                            .expect("present manifest hash"),
-                        import_root: root.clone(),
-                        section: section.into(),
-                        key: key.clone(),
-                        version_constraint: version.map(str::to_owned),
-                    }],
-                });
-            match self.bindings.entry((manifest.source_set_id.clone(), root)) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert((key.clone(), descriptor));
-                }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let (original_key, binding) = entry.get_mut();
-                    match (binding.as_mut(), descriptor) {
-                        (Some(existing), Some(additional))
-                            if original_key == key && existing.identity == additional.identity =>
-                        {
-                            existing.evidence.extend(additional.evidence);
-                            existing.evidence.sort();
-                            existing.evidence.dedup();
-                        }
-                        _ => *binding = None,
-                    }
-                }
-            }
-        }
-        Ok(())
+    ) -> Result<Self> {
+        let workspace = super::cargo_workspace::Workspace::new(manifests, work, check)?;
+        Self::new(manifests, &workspace, work, check)
     }
-    /// Check captured Cargo root settings only after the resolver proves the module chain.
-    pub fn root_allowed(&self, source_set_id: &str, root_path: &str) -> bool {
-        self.roots
-            .get(source_set_id)
-            .is_some_and(|(lib, bin)| match root_path {
-                "src/lib.rs" => *lib,
-                "src/main.rs" => *bin,
-                _ => false,
-            })
-    }
-    /// The Rust module resolver, not this manifest parser, proves root ownership.
-    /// Call only after applying the language's local binding precedence.
-    pub fn resolve(
+    /// What `import_root` binds in the crate rooted at `root_path`. The Rust module resolver,
+    /// not this manifest parser, proves the root; call only after applying the language's
+    /// local binding precedence. A crate root no proved member owns binds only `std`, `core`
+    /// and `alloc`, and so does a name the crate root's manifest does not declare.
+    pub fn binding(
         &self,
         source_set_id: &str,
+        root_path: &str,
         import_root: &str,
-        root_owned: bool,
-    ) -> Option<ExternalPackage> {
-        if root_owned
-            && let Some(binding) = self
-                .bindings
-                .get(&(source_set_id.into(), import_root.into()))
+    ) -> Option<RustBinding> {
+        if let Some(&index) = self
+            .roots
+            .get(&(source_set_id.to_owned(), root_path.to_owned()))
+            && let Some((_, declared)) = self.bindings[index].get(import_root)
         {
-            return binding.1.clone();
+            return match declared {
+                Declared::Package(package) => Some(RustBinding::Package(package.clone())),
+                Declared::Conflict => Some(RustBinding::Conflict),
+                Declared::Local(_) | Declared::Unproved => None,
+            };
         }
         if !matches!(import_root, "std" | "core" | "alloc") {
             return None;
         }
-        Some(ExternalPackage {
+        Some(RustBinding::Package(ExternalPackage {
             identity: ExternalIdentity {
                 kind: ExternalKind::ExternalPackage,
                 source_set_id: source_set_id.into(),
@@ -1276,28 +1220,173 @@ impl RustPackages {
                 catalog: "rust-standard-library:v1",
                 entry: import_root.into(),
             }],
-        })
+        }))
+    }
+    /// The package `import_root` binds in the crate rooted at `root_path`, as `binding`.
+    pub fn resolve(
+        &self,
+        source_set_id: &str,
+        root_path: &str,
+        import_root: &str,
+    ) -> Option<ExternalPackage> {
+        match self.binding(source_set_id, root_path, import_root)? {
+            RustBinding::Package(package) => Some(package),
+            RustBinding::Conflict => None,
+        }
     }
 }
-fn conventional_roots(table: &toml::map::Map<String, toml::Value>) -> Option<(bool, bool)> {
-    let package = table.get("package")?.as_table()?;
-    let name = package.get("name")?.as_str()?;
-    if !valid_package("rust", name, false) {
-        return None;
-    }
-    let lib = match table.get("lib") {
-        Some(lib) => lib.as_table().is_some_and(|lib| {
-            lib.get("path")
-                .is_none_or(|path| path.as_str() == Some("src/lib.rs"))
-        }),
-        None => package.get("autolib").and_then(toml::Value::as_bool) != Some(false),
+
+/// Merges one declaration of `name` into a member's bindings. The same key with the same
+/// identity merges its evidence; two identities, or two keys, are a conflict, unless an
+/// unproved declaration leaves the second identity unknown.
+fn merge(
+    bound: &mut BTreeMap<String, (String, Declared)>,
+    name: String,
+    key: &str,
+    declared: Declared,
+) {
+    use std::collections::btree_map::Entry;
+    let (original, existing) = match bound.entry(name) {
+        Entry::Vacant(entry) => {
+            entry.insert((key.to_owned(), declared));
+            return;
+        }
+        Entry::Occupied(entry) => entry.into_mut(),
     };
-    // Cargo builds `src/main.rs` beside an explicit `[[bin]]` list unless discovery is off or
-    // a `[[bin]]` takes its name (#1190); the workspace model decides it for both readers.
-    let bin = super::cargo_workspace::main_root("", table, table)
-        .flatten()
-        .is_some();
-    Some((lib, bin))
+    *existing = match (std::mem::replace(existing, Declared::Unproved), declared) {
+        (Declared::Conflict, _) | (_, Declared::Conflict) => Declared::Conflict,
+        _ if original.as_str() != key => Declared::Conflict,
+        (Declared::Unproved, _) | (_, Declared::Unproved) => Declared::Unproved,
+        (Declared::Package(mut package), Declared::Package(other))
+            if package.identity == other.identity =>
+        {
+            package.evidence.extend(other.evidence);
+            package.evidence.sort();
+            package.evidence.dedup();
+            Declared::Package(package)
+        }
+        (Declared::Local(path), Declared::Local(other)) if path == other => Declared::Local(path),
+        _ => Declared::Conflict,
+    };
+}
+
+/// What one dependency entry of a member declares. `workspace = true` takes the root's
+/// `[workspace.dependencies]` entry of the same key, its `package` included; a member-side
+/// `package` beside it is ignored, as Cargo ignores it.
+fn declared(
+    manifest: &ManifestInput,
+    root: Option<&ManifestInput>,
+    section: &str,
+    key: &str,
+    value: &toml::Value,
+    dir: &str,
+    inherited: Option<&toml::Table>,
+) -> Declared {
+    let evidence =
+        |input: &ManifestInput, section: &str, version: Option<&str>| ExternalEvidence::Manifest {
+            source_set_id: input.source_set_id.clone(),
+            native_revision_id: input.native_revision_id.clone(),
+            dependency_hash: input.dependency_hash.clone(),
+            path: input.path.clone(),
+            content_hash: input.content_hash.clone().expect("present manifest hash"),
+            import_root: key.replace('-', "_"),
+            section: section.into(),
+            key: key.into(),
+            version_constraint: version.map(str::to_owned),
+        };
+    let inherits = match value {
+        toml::Value::Table(declaration) => match declaration.get("workspace") {
+            None => false,
+            Some(toml::Value::Boolean(true)) => true,
+            Some(_) => return Declared::Unproved,
+        },
+        _ => false,
+    };
+    let (source, evidence) = if inherits {
+        let (Some(entry), Some(root)) = (inherited.and_then(|deps| deps.get(key)), root) else {
+            return Declared::Unproved;
+        };
+        if entry.get("workspace").is_some() {
+            return Declared::Unproved;
+        }
+        let source = source(entry, "");
+        let version = match source {
+            Source::Package(_, version) => version,
+            _ => None,
+        };
+        let mut evidence = vec![
+            evidence(manifest, section, None),
+            evidence(root, "workspace.dependencies", version),
+        ];
+        evidence.sort();
+        (source, evidence)
+    } else {
+        let source = source(value, dir);
+        let version = match source {
+            Source::Package(_, version) => version,
+            _ => None,
+        };
+        (source, vec![evidence(manifest, section, version)])
+    };
+    match source {
+        Source::Package(package, _) => {
+            let package = package.unwrap_or(key);
+            if !valid_package("rust", package, false) {
+                return Declared::Unproved;
+            }
+            Declared::Package(ExternalPackage {
+                identity: ExternalIdentity {
+                    kind: ExternalKind::ExternalPackage,
+                    source_set_id: manifest.source_set_id.clone(),
+                    language: "rust".into(),
+                    package: package.into(),
+                    standard_library: false,
+                },
+                ecosystem: "cargo",
+                evidence,
+            })
+        }
+        Source::Local(path) => Declared::Local(path),
+        Source::Unproved => Declared::Unproved,
+    }
+}
+
+/// Where one dependency declaration comes from.
+enum Source<'a> {
+    /// A registry or git package: its `package`, when renamed, and its version constraint.
+    Package(Option<&'a str>, Option<&'a str>),
+    /// A path dependency, by its directory joined to `dir`.
+    Local(String),
+    Unproved,
+}
+
+fn source<'a>(value: &'a toml::Value, dir: &str) -> Source<'a> {
+    let declaration = match value {
+        toml::Value::String(version) => return Source::Package(None, Some(version)),
+        toml::Value::Table(declaration) => declaration,
+        _ => return Source::Unproved,
+    };
+    if let Some(path) = declaration.get("path") {
+        return match path
+            .as_str()
+            .and_then(|path| super::cargo_workspace::join(dir, path))
+        {
+            Some(path) => Source::Local(path),
+            None => Source::Unproved,
+        };
+    }
+    let text = |field: &str| match declaration.get(field) {
+        None => Some(None),
+        Some(value) => value.as_str().map(Some),
+    };
+    let (Some(package), Some(version), Some(git)) = (text("package"), text("version"), text("git"))
+    else {
+        return Source::Unproved;
+    };
+    if declaration.contains_key("workspace") || (version.is_none() && git.is_none()) {
+        return Source::Unproved;
+    }
+    Source::Package(package, version)
 }
 
 #[cfg(test)]
@@ -1778,6 +1867,7 @@ mod javascript_package_tests {
 mod rust_package_tests {
     use super::*;
 
+    const SET: &str = "source-set:test";
     const MANIFEST: &str = r#"[package]
 name = "fixture"
 version = "0.1.0"
@@ -1789,19 +1879,36 @@ local = { path = "vendor/local", version = "1" }
 test_wire = { package = "upstream-wire", version = "^3" }
 "#;
 
-    fn manifest(text: &str) -> ManifestInput {
+    fn manifest_at(path: &str, text: &str) -> ManifestInput {
         ManifestInput {
-            source_set_id: "source-set:test".into(),
+            source_set_id: SET.into(),
             native_revision_id: "revision:test".into(),
             dependency_hash: "dependency-hash".into(),
-            path: "Cargo.toml".into(),
-            content_hash: Some("content-hash".into()),
+            path: path.into(),
+            content_hash: Some(format!("content-hash:{path}")),
             bytes: Some(text.as_bytes().to_vec()),
         }
     }
+    fn manifest(text: &str) -> ManifestInput {
+        manifest_at("Cargo.toml", text)
+    }
+    fn packages(manifests: &[ManifestInput]) -> RustPackages {
+        let bytes = manifests
+            .iter()
+            .map(|m| m.bytes.as_ref().map_or(0, Vec::len))
+            .sum();
+        let limit = crate::references::work::reference_limit(1, bytes);
+        RustPackages::from_manifests(manifests, &mut Work::new(limit), &mut || Ok(())).unwrap()
+    }
+    fn package(packages: &RustPackages, root: &str, name: &str) -> Option<String> {
+        packages
+            .resolve(SET, root, name)
+            .map(|package| package.identity.package)
+    }
+
     #[test]
     fn normalized_import_collisions_and_unproved_ownership_never_guess_packages() {
-        let input = manifest(
+        let packages = packages(&[manifest(
             "[package]
 name='fixture'
 version='1.0.0'
@@ -1810,63 +1917,245 @@ wire-core='1'
 wire_core='1'
 plain={package='literal-upstream',version='2'}
 local={path='vendor/local',version='1'}
-[build-dependencies]
-build_wire={package='build-upstream',version='3'}
 [target.'cfg(unix)'.dependencies]
 target_wire={package='target-upstream',version='4'}",
-        );
-        let limit =
-            crate::references::work::reference_limit(1, input.bytes.as_ref().map_or(0, Vec::len));
-        let packages = RustPackages::new(&[input], &mut Work::new(limit), &mut || Ok(())).unwrap();
-        assert!(
-            packages
-                .resolve("source-set:test", "wire_core", true)
-                .is_none()
-        );
-        assert!(
-            packages
-                .resolve("source-set:test", "plain", false)
-                .is_none()
-        );
-        assert!(packages.resolve("source-set:test", "local", true).is_none());
+        )]);
+        assert!(packages.resolve(SET, "src/lib.rs", "wire_core").is_none());
+        assert!(matches!(
+            packages.binding(SET, "src/lib.rs", "wire_core"),
+            Some(RustBinding::Conflict)
+        ));
+        // A file no proved member owns as a crate root binds no declared package.
+        assert!(packages.resolve(SET, "src/other.rs", "plain").is_none());
+        assert!(packages.resolve(SET, "src/lib.rs", "local").is_none());
         for (root, name) in [
             ("plain", "literal-upstream"),
-            ("build_wire", "build-upstream"),
             ("target_wire", "target-upstream"),
         ] {
-            let package = packages.resolve("source-set:test", root, true).unwrap();
+            let package = packages.resolve(SET, "src/lib.rs", root).unwrap();
             assert_eq!(package.identity.package, name);
             assert!(!package.identity.standard_library);
         }
         let limit = crate::references::work::reference_limit(1, MANIFEST.len());
-        let error = RustPackages::new(&[manifest(MANIFEST)], &mut Work::new(limit), &mut || {
-            anyhow::bail!("cancelled")
-        })
-        .err()
-        .unwrap();
+        let error =
+            RustPackages::from_manifests(&[manifest(MANIFEST)], &mut Work::new(limit), &mut || {
+                anyhow::bail!("cancelled")
+            })
+            .err()
+            .unwrap();
         assert_eq!(error.to_string(), "cancelled");
     }
 
     #[test]
     fn repeated_identical_binding_merges_evidence_and_cargo_roots_are_checked_separately() {
-        let input = manifest(
+        let packages = packages(&[manifest(
             "[package]\nname='fixture'\nversion='1.0.0'\nautobins=false\n[dependencies]\nwire={package='upstream-wire',version='1'}\n[dev-dependencies]\nwire={package='upstream-wire',version='2'}\n[target.'cfg(unix)'.dependencies]\nwire={package='upstream-wire',version='3'}",
-        );
-        let limit =
-            crate::references::work::reference_limit(1, input.bytes.as_ref().map_or(0, Vec::len));
-        let packages = RustPackages::new(&[input], &mut Work::new(limit), &mut || Ok(())).unwrap();
-        assert!(packages.root_allowed("source-set:test", "src/lib.rs"));
-        assert!(!packages.root_allowed("source-set:test", "src/main.rs"));
-        let package = packages.resolve("source-set:test", "wire", true).unwrap();
+        )]);
+        assert!(packages.resolve(SET, "src/main.rs", "wire").is_none());
+        let package = packages.resolve(SET, "src/lib.rs", "wire").unwrap();
         assert_eq!(package.evidence.len(), 3);
         assert_eq!(package.identity.package, "upstream-wire");
-        let input = manifest(
+        let packages = self::packages(&[manifest(
             "[package]\nname='fixture'\nversion='1.0.0'\n[dependencies]\nwire={package='one',version='1'}\n[dev-dependencies]\nwire={package='two',version='1'}",
+        )]);
+        assert!(matches!(
+            packages.binding(SET, "src/lib.rs", "wire"),
+            Some(RustBinding::Conflict)
+        ));
+    }
+
+    /// Normal and dev tables bind in lib and bin sources, each also under a target table
+    /// and in the legacy underscore spelling; build tables bind nothing there (#1265).
+    #[test]
+    fn normal_and_dev_tables_bind_and_build_tables_do_not() {
+        let packages = packages(&[manifest(
+            "[package]\nname='fixture'\nversion='1.0.0'\n\
+             [dependencies]\nnormal='1'\n\
+             [dev-dependencies]\ndev='1'\n\
+             [dev_dependencies]\nlegacy_dev='1'\n\
+             [build-dependencies]\nbuild='1'\n\
+             [build_dependencies]\nlegacy_build='1'\n\
+             [target.'cfg(unix)'.dev-dependencies]\ntarget_dev='1'\n\
+             [target.'cfg(unix)'.dev_dependencies]\ntarget_legacy_dev='1'\n\
+             [target.'cfg(unix)'.build-dependencies]\ntarget_build='1'\n\
+             [target.'cfg(unix)'.build_dependencies]\ntarget_legacy_build='1'\n",
+        )]);
+        for root in ["src/lib.rs", "src/main.rs"] {
+            for name in [
+                "normal",
+                "dev",
+                "legacy_dev",
+                "target_dev",
+                "target_legacy_dev",
+            ] {
+                assert_eq!(package(&packages, root, name).as_deref(), Some(name));
+            }
+            for name in [
+                "build",
+                "legacy_build",
+                "target_build",
+                "target_legacy_build",
+            ] {
+                assert!(packages.binding(SET, root, name).is_none(), "{name}");
+            }
+        }
+        let evidence = &packages
+            .resolve(SET, "src/lib.rs", "target_legacy_dev")
+            .unwrap()
+            .evidence;
+        assert!(matches!(
+            &evidence[..],
+            [ExternalEvidence::Manifest { section, .. }]
+                if section == "target.cfg(unix).dev_dependencies"
+        ));
+        // A build dependency that shares a normal dependency's key adds no conflict.
+        let packages = self::packages(&[manifest(
+            "[package]\nname='fixture'\nversion='1.0.0'\n[dependencies]\nwire='1'\n[build-dependencies]\nwire={package='other',version='1'}",
+        )]);
+        assert_eq!(
+            package(&packages, "src/lib.rs", "wire").as_deref(),
+            Some("wire")
         );
-        let limit =
-            crate::references::work::reference_limit(1, input.bytes.as_ref().map_or(0, Vec::len));
-        let packages = RustPackages::new(&[input], &mut Work::new(limit), &mut || Ok(())).unwrap();
-        assert!(packages.resolve("source-set:test", "wire", true).is_none());
+    }
+
+    const WORKSPACE: &str = "[workspace]\nmembers = ['crates/*']\n\
+        [workspace.dependencies]\n\
+        tauri-plugin-shell = '2'\n\
+        js = { package = 'rquickjs', version = '0.6' }\n\
+        local = { path = 'crates/local' }\n\
+        nested = { workspace = true }\n";
+
+    /// Each member's own manifest binds its crate roots, and `workspace = true` inherits the
+    /// root's `[workspace.dependencies]` entry, its `package` included (#1265).
+    #[test]
+    fn members_bind_their_own_and_inherited_dependencies() {
+        let packages = packages(&[
+            manifest(WORKSPACE),
+            manifest_at(
+                "crates/app/Cargo.toml",
+                "[package]\nname='app'\nversion='1.0.0'\n\
+                 [dependencies]\naxum='0.7'\n\
+                 tauri-plugin-shell={ workspace = true, features = ['x'] }\n\
+                 js={ workspace = true, package = 'plain' }\n\
+                 local={ workspace = true }\n\
+                 nested={ workspace = true }\n\
+                 missing={ workspace = true }\n\
+                 off={ workspace = false, version = '1' }\n\
+                 quick={ package = 'rquickjs', version = '0.6' }\n",
+            ),
+            manifest_at(
+                "crates/other/Cargo.toml",
+                "[package]\nname='other'\nversion='1.0.0'\n[dependencies]\nserde='1'\n",
+            ),
+            // Not a member: the root's `members` does not match it.
+            manifest_at(
+                "tools/x/Cargo.toml",
+                "[package]\nname='x'\nversion='1.0.0'\n[dependencies]\nregex='1'\n",
+            ),
+        ]);
+        for root in ["crates/app/src/lib.rs", "crates/app/src/main.rs"] {
+            assert_eq!(package(&packages, root, "axum").as_deref(), Some("axum"));
+            assert_eq!(
+                package(&packages, root, "tauri_plugin_shell").as_deref(),
+                Some("tauri-plugin-shell")
+            );
+            assert_eq!(package(&packages, root, "js").as_deref(), Some("rquickjs"));
+            assert_eq!(
+                package(&packages, root, "quick").as_deref(),
+                Some("rquickjs")
+            );
+            for unproved in ["local", "nested", "missing", "off", "serde"] {
+                assert!(
+                    packages.binding(SET, root, unproved).is_none(),
+                    "{unproved}"
+                );
+            }
+        }
+        let inherited = packages
+            .resolve(SET, "crates/app/src/lib.rs", "js")
+            .unwrap();
+        let evidence: Vec<_> = inherited
+            .evidence
+            .iter()
+            .map(|e| match e {
+                ExternalEvidence::Manifest {
+                    path,
+                    section,
+                    key,
+                    version_constraint,
+                    ..
+                } => (
+                    path.as_str(),
+                    section.as_str(),
+                    key.as_str(),
+                    version_constraint.as_deref(),
+                ),
+                ExternalEvidence::StandardLibraryCatalog { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            evidence,
+            [
+                ("Cargo.toml", "workspace.dependencies", "js", Some("0.6")),
+                ("crates/app/Cargo.toml", "dependencies", "js", None),
+            ]
+        );
+        assert_eq!(
+            package(&packages, "crates/other/src/lib.rs", "serde").as_deref(),
+            Some("serde")
+        );
+        assert!(
+            packages
+                .binding(SET, "crates/other/src/lib.rs", "axum")
+                .is_none()
+        );
+        // A virtual root has no crate of its own, and a non-member binds nothing.
+        assert!(packages.binding(SET, "src/lib.rs", "axum").is_none());
+        assert!(
+            packages
+                .binding(SET, "tools/x/src/lib.rs", "regex")
+                .is_none()
+        );
+        assert_eq!(
+            package(&packages, "crates/app/src/lib.rs", "std").as_deref(),
+            Some("std")
+        );
+    }
+
+    /// One key bound to different identities across a member's tables is a conflict; a path
+    /// dependency is an identity of its own, never an external package (#1265).
+    #[test]
+    fn a_key_bound_to_two_identities_is_a_conflict() {
+        let member = |deps: &str| {
+            packages(&[
+                manifest(WORKSPACE),
+                manifest_at(
+                    "crates/app/Cargo.toml",
+                    &format!("[package]\nname='app'\nversion='1.0.0'\n{deps}"),
+                ),
+            ])
+            .binding(SET, "crates/app/src/lib.rs", "wire")
+        };
+        for conflict in [
+            "[dependencies]\nwire='1'\n[target.'cfg(unix)'.dependencies]\nwire={package='other',version='1'}",
+            "[dependencies]\nwire='1'\n[dev-dependencies]\nwire={path='../wire'}",
+            "[dependencies]\nwire={path='../a'}\n[dev_dependencies]\nwire={path='../b'}",
+        ] {
+            assert!(
+                matches!(member(conflict), Some(RustBinding::Conflict)),
+                "{conflict}"
+            );
+        }
+        for unknown in [
+            "[dependencies]\nwire={path='../a'}\n[dev-dependencies]\nwire={path='../a/'}",
+            "[dependencies]\nwire='1'\n[dev-dependencies]\nwire={version=1}",
+        ] {
+            assert!(member(unknown).is_none(), "{unknown}");
+        }
+        assert!(matches!(
+            member("[dependencies]\nwire='1'\n[target.'cfg(unix)'.dependencies]\nwire='2'"),
+            Some(RustBinding::Package(package)) if package.evidence.len() == 2
+        ));
     }
 
     /// Cargo builds `src/main.rs` beside an explicit `[[bin]]` list unless discovery is off or
@@ -1874,20 +2163,14 @@ target_wire={package='target-upstream',version='4'}",
     #[test]
     fn src_main_keeps_attribution_beside_an_explicit_bin_list() {
         let main_allowed = |targets: &str| {
-            let input = manifest(&format!(
+            let packages = packages(&[manifest(&format!(
                 "[package]\nname='fixture'\nversion='1.0.0'\n{targets}\n[dependencies]\nwire={{package='upstream-wire',version='1'}}"
-            ));
-            let limit = crate::references::work::reference_limit(
-                1,
-                input.bytes.as_ref().map_or(0, Vec::len),
-            );
-            let packages =
-                RustPackages::new(&[input], &mut Work::new(limit), &mut || Ok(())).unwrap();
+            ))]);
             assert!(
-                packages.root_allowed("source-set:test", "src/lib.rs"),
+                packages.resolve(SET, "src/lib.rs", "wire").is_some(),
                 "{targets}"
             );
-            packages.root_allowed("source-set:test", "src/main.rs")
+            packages.resolve(SET, "src/main.rs", "wire").is_some()
         };
         let stub = "[[bin]]\nname='stub'\npath='src/bin/stub.rs'";
         for allowed in [

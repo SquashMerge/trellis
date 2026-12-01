@@ -3692,6 +3692,56 @@ fn rules_check_path_filter_scopes_the_unassigned_list() {
     drop(daemon);
 }
 
+/// #1265: a virtual workspace member's own `Cargo.toml` binds its packages, so a denied
+/// package it uses deviates and `rules check` exits 1.
+#[test]
+fn rules_check_denies_a_workspace_member_package() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\naxum = \"0.7\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app/src/lib.rs"),
+        "use axum::Router;\npub fn app(_: Router) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[external_policy]\ndeny = [{ language = \"rust\", package = \"axum\", stdlib = false }]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let checked = isolated_command(&home)
+        .args(["rules", "check", "--format", "json", "--workspace"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    let checked: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let instances = checked["payload"]["instances"].as_array().unwrap();
+    assert!(
+        instances.iter().any(|row| row["rule"] == "$external"
+            && row["status"] == "deviates"
+            && row["target"]["path"] == "crates/app/src/lib.rs"
+            && row["destination"]["package"] == "axum"),
+        "{checked}"
+    );
+    drop(daemon);
+}
+
 #[test]
 fn architecture_cli_pins_layer_deviations_references_and_exact_exceptions_without_enqueue() {
     let temp = TempDir::new().unwrap();

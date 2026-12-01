@@ -1060,6 +1060,7 @@ Supported mapping is deliberately narrow:
   items are visible through it, not `pub(crate)` ones. Two members with one package name, one root file
   claimed twice, one name bound to two crates, a member manifest that is not valid
   TOML and a path dependency outside the members prove nothing and remain unknown.
+  *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
@@ -1794,6 +1795,7 @@ third-party distribution mappings remain unsupported.
 Maven groups and Python distribution names alone do not prove import prefixes.
 No Python third-party mapping table, installed-distribution lookup or additional
 mapping-metadata capture is part of this slice.
+*Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
 
 
 JavaScript and TypeScript use `ecosystem:"npm"` only for supported declarations in the
