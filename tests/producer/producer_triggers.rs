@@ -401,7 +401,7 @@ fn no_trigger_starts_a_producer() {
     });
     fx.assert_no_producer_started("pickup watcher event");
 
-    // The thirteen MCP tools.
+    // The fourteen MCP tools.
     let mut mcp = Mcp::start(&fx);
     let init = mcp.ask(
         "initialize",
@@ -412,7 +412,7 @@ fn no_trigger_starts_a_producer() {
     mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let listed = mcp.ask("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     fx.assert_no_producer_started("tools/list");
 
     let found = mcp.call(
@@ -423,8 +423,10 @@ fn no_trigger_starts_a_producer() {
         .as_str()
         .map_or_else(fake_symbol, str::to_owned);
     fx.assert_no_producer_started("trellis_find_symbols");
+    // #1373: a rules diff of the head against itself; a diff never starts a producer.
+    let basis = found["result"]["structuredContent"]["evidenceBasis"].clone();
     let by_symbol = json!({"schemaVersion": 1, "symbolId": symbol});
-    let calls: [(&str, Value); 10] = [
+    let calls: [(&str, Value); 11] = [
         ("trellis_workspace_describe", json!({"schemaVersion": 1})),
         (
             "trellis_search_symbols",
@@ -444,6 +446,10 @@ fn no_trigger_starts_a_producer() {
         (
             "trellis_rules_explain",
             json!({"schemaVersion": 1, "rule": "none", "target": "javascript"}),
+        ),
+        (
+            "trellis_rules_diff",
+            json!({"schemaVersion": 1, "base": basis, "expectedBasis": basis}),
         ),
     ];
     for (name, arguments) in calls {

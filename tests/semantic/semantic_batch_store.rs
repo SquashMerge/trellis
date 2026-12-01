@@ -10404,6 +10404,25 @@ forbid = [{{ calls = "helper" }}]
                     let unknown = mcp.call(name, pinned(json!({"app":"absent"})));
                     assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
                 }
+                // #1373: the pinned revision against itself, under the fixture's rules: an
+                // empty diff, at that pin, validated against the catalog on finish.
+                "trellis_rules_diff" => {
+                    let reply = mcp.success(name, pinned(json!({"base":basis})));
+                    assert_eq!(reply["evidenceBasis"], basis, "{reply}");
+                    assert_eq!(reply["data"]["rulesDiffVersion"], "rules-diff:v1");
+                    assert_eq!(reply["data"]["base"], basis);
+                    // A revision against itself changes nothing: its deviations are unchanged.
+                    let counts = &reply["data"]["counts"];
+                    for change in ["new", "fixed", "unconfirmed", "exceptions"] {
+                        assert_eq!(counts[change], 0, "{reply}");
+                    }
+                    let unchanged = reply["data"]["unchanged"].as_array().unwrap();
+                    assert_eq!(counts["unchanged"], unchanged.len(), "{reply}");
+                    assert_eq!(reply["data"]["page"]["total"], unchanged.len());
+                    for row in unchanged {
+                        assert_eq!(row["base"], row["head"], "{row}");
+                    }
+                }
                 "trellis_call_graph" => {
                     // #665: the compact graph keeps the full graph's nodes and edge
                     // identities and drops proofs; both modes validate against the catalog.
