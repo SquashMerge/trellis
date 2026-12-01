@@ -187,3 +187,32 @@ fn a_cancel_during_the_keep_leaves_no_kept_directory() {
     assert_eq!(seen, 1);
     assert_eq!(kept(&world).len(), 1);
 }
+
+/// A cancel that lands after the keep committed (here at the hold point after the producer
+/// phase, which follows the commit) still ends the run cancelled, but the build data was
+/// complete when it was kept: it stays reusable, and the next run is warm.
+#[test]
+fn a_cancel_after_the_keep_commit_keeps_the_build_data() {
+    let world = world_with(
+        &[("TRELLIS_TEST_PRODUCER_EXITED_SOCKET", "exited.sock")],
+        &[],
+    );
+    stub(&world, 0, json!({}));
+    let _ = fs::remove_file(report_path(&world));
+    let child = world.spawn_run(&[]);
+    world.wait_hook("exited.sock");
+    let slots = kept(&world);
+    assert_eq!(slots.len(), 1, "committed before the hold: {slots:?}");
+    let run_id = world.active_run()["runId"].as_str().unwrap().to_owned();
+    let output = world.producer("cancel", &["--run", &run_id]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    world.release_hook("exited.sock");
+    let reply = reply(&child.wait_with_output().unwrap());
+    assert_eq!(reply["outcome"], "cancelled", "{reply}");
+    assert_eq!(kept(&world), slots, "the committed directory stays");
+
+    stub(&world, 1, json!({}));
+    let (next, seen) = run(&world, &[]);
+    assert_eq!(next["outcome"], "imported", "{next}");
+    assert_eq!(seen, 2, "the next run is warm");
+}

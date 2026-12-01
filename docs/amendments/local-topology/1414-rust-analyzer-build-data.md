@@ -65,13 +65,14 @@ If the run was cancelled by then, the directory is discarded. Otherwise the owne
 marker and syncs it. If the marker cannot be written or synced, the marker is removed and the
 directory discarded. So a cancel either lands before the commit and nothing is kept, or after
 it, when the producer's build data is already complete: the run still ends `cancelled`, and
-the kept directory stays reusable. A fault or a cancel at any point leaves
-nothing reusable, and the next run is cold.
+the kept directory stays reusable. A fault at any point before the commit, or a cancel before
+it, leaves nothing reusable, and the next run is cold.
 
-Otherwise the directory is in doubt, or too large, and phase cleanup removes it with the
-other phase directories, as before; the next run is cold. A run that fails, times out, is
-cancelled or crashes holds it in its own run directory, where phase cleanup or the crash sweep
-removes it. A crash between the rename and the commit leaves it unmarked. A fault while taking
+A directory that is not staged is in doubt, or too large, and phase cleanup removes it with
+the other phase directories, as before; the next run is cold. A run whose producer fails, times
+out or is cancelled before the commit, or that crashes, holds it in its own run directory,
+where phase cleanup or the crash sweep removes it. A crash between the rename and the commit
+leaves it unmarked. A fault while taking
 or keeping is written to the daemon's stderr; it never changes the run's outcome, except a
 target that a failed take left and that cannot be removed, above.
 
