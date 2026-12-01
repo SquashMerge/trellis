@@ -59,13 +59,13 @@ pub(super) fn snapshot_in(root: &std::path::Path, files: &[(&str, &str)]) -> Sna
             let declarations = native
                 .declarations
                 .iter()
-                .filter(|declaration| declaration.document == key)
+                .filter(|declaration| *declaration.document == key)
                 .cloned()
                 .collect();
             let calls = native
                 .calls
                 .iter()
-                .filter(|call| call.document == key)
+                .filter(|call| *call.document == key)
                 .cloned()
                 .collect();
             DocumentInput {

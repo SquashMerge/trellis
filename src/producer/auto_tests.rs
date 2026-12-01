@@ -57,6 +57,7 @@ fn config(names: &[&str], quiet: u64, min_interval: u64) -> ConfigState {
                         min_interval: secs(min_interval),
                         battery_gate: true,
                         load_gate: true,
+                        ..AutoConfig::default()
                     },
                 )
             })
@@ -2163,4 +2164,56 @@ fn loop_head_move_after_the_decision_reruns_at_the_new_head_at_once() {
     );
     assert_eq!(rt.state.lock().unwrap().expired, 0);
     assert_eq!(harness.clock.elapsed(), Duration::ZERO);
+}
+
+/// The resident policy (#1420) follows the same configuration and approval reads as a re-run:
+/// only an enabled, `resident` table with an approval that allows an automatic run is kept.
+#[test]
+fn resident_policy_follows_config_and_approval() {
+    use crate::producer::resident::Retained;
+    let base = Instant::now();
+    let mut s = ready(&[ALPHA, BETA], base);
+    if let ConfigState::Valid(tables) = &mut s.config {
+        let alpha = tables.get_mut(ALPHA).unwrap();
+        alpha.resident = true;
+        alpha.resident_idle = secs(90);
+        alpha.load_gate = false;
+    }
+    let policy = s.resident_policy();
+    assert_eq!(policy.fallback, Retained::Off);
+    assert_eq!(
+        policy.producers[ALPHA],
+        Retained::Allowed {
+            idle: secs(90),
+            battery_gate: true,
+            load_gate: false,
+        }
+    );
+    assert_eq!(policy.producers[BETA], Retained::Off);
+
+    s.approvals.insert(ALPHA.into(), ApprovalRead::Absent);
+    assert_eq!(
+        s.resident_policy().producers[ALPHA],
+        Retained::NeedsApproval("no approval record".into())
+    );
+    s.approvals.insert(ALPHA.into(), valid(ALPHA));
+    let refused = approval(ALPHA);
+    s.template_refused.insert(
+        ALPHA.into(),
+        (refused.template_sha256.clone(), refused.approved_at),
+    );
+    assert_eq!(
+        s.resident_policy().producers[ALPHA],
+        Retained::NeedsApproval("approval template changed".into())
+    );
+
+    s.config = ConfigState::Invalid("producers.toml syntax error");
+    let policy = s.resident_policy();
+    assert!(policy.producers.is_empty());
+    assert_eq!(
+        policy.fallback,
+        Retained::InvalidConfig("producers.toml syntax error".into())
+    );
+    s.config = ConfigState::Missing;
+    assert_eq!(s.resident_policy(), Default::default());
 }

@@ -677,7 +677,7 @@ fn reference_is_call<S: JoinStore>(
             .iter()
             .any(|c| {
                 c.id == j.candidate_ids[0]
-                    && c.document == *doc
+                    && *c.document == *doc
                     && c.owner_syntax_id == r.owner_syntax_id
                     && c.range.start <= r.range.start
                     && r.range.end <= c.range.end
@@ -776,7 +776,7 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
             .iter()
             .any(|d| {
                 d.syntax_id == binding.candidate_ids[0]
-                    && d.document == *doc
+                    && *d.document == *doc
                     && d.kind == "alias"
                     && d.name_range.as_ref() == Some(&r.range)
             })
@@ -904,7 +904,7 @@ fn join_call<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             store.references_with_id(doc, &reference.candidate_ids[0], operation)?;
         if let Some(actual) = actual.as_deref().filter(|c| {
             let primary = &reference.anchor.range;
-            c.document == *doc
+            *c.document == *doc
                 && c.range.start <= primary.start
                 && primary.end <= c.range.end
                 && c.callee_range.as_ref().is_none_or(|r| r == primary)

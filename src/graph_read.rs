@@ -509,7 +509,12 @@ pub(super) fn navigation_calls(
         params![basis_key, producer, key.language, key.path], |row| row.get(0),
     ).optional()?;
     let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
-    let proof_id = source.scope(&key)?.proof_id();
+    // The calls share one copy of the document's identity (#1431).
+    let identity = crate::native_records::RowIdentity::new(
+        key.clone(),
+        &revision_id,
+        &source.scope(&key)?.proof_id(),
+    );
     let mut target_documents = BTreeMap::new();
     let local = document.graph_calls.iter().filter(|call| {
         call.path == selector.path
@@ -528,8 +533,8 @@ pub(super) fn navigation_calls(
             id: measured.id.clone(),
             owner_syntax_id: measured.caller.clone(),
             ordinal: measured.ordinal,
-            document: key.clone(),
-            revision_id: revision_id.clone(),
+            document: identity.document.clone(),
+            revision_id: identity.revision_id.clone(),
             range: Range {
                 start: measured.range.start_byte,
                 end: measured.range.end_byte,
@@ -540,7 +545,7 @@ pub(super) fn navigation_calls(
             }),
             spelling: measured.callee_text.clone(),
             region_ids: measured.regions.clone(),
-            provenance_id: proof_id.clone(),
+            provenance_id: identity.provenance_id.clone(),
         };
         let encoded = id_codec::encode_occ(&call.id).context(SelectedIntegrity(
             "invalid selected navigation call ID".into(),

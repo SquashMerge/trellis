@@ -104,10 +104,10 @@ fn graph_answer_is_single_revision_at_head() {
     assert_eq!(result.edges[0].visit, Visit::New);
     assert_eq!(result.edges[0].to, Some(syntax_id(native, "c")));
     for node in &result.nodes {
-        assert_eq!(node.declaration.revision_id, revision);
+        assert_eq!(*node.declaration.revision_id, *revision);
     }
     for edge in &result.edges {
-        assert_eq!(edge.call.revision_id, revision);
+        assert_eq!(*edge.call.revision_id, *revision);
         let binding = edge.binding.as_ref().unwrap();
         assert_eq!(binding.join.anchor.revision_id, revision);
     }
@@ -648,7 +648,7 @@ fn sequence_same_named_targets_keep_exact_declarations_and_constructor_dispatch(
         .filter(|d| d.name.as_deref() == Some("b") && d.name_range.is_some())
         .map(|d| s::Target::Internal {
             syntax_id: d.syntax_id.clone(),
-            document: d.document.clone(),
+            document: (*d.document).clone(),
             revision_id: native.revision.id.clone(),
         })
         .collect();

@@ -1204,8 +1204,8 @@ fn finish(
                 .ok_or_else(|| integrity("projected document has no selected producer"))?;
             semantic_documents.push(crate::model::DocumentSemanticStatus {
                 producer_id,
-                language: key.language,
-                path: key.path,
+                language: key.language.clone(),
+                path: key.path.clone(),
                 projection: projection.clone(),
             });
         }
@@ -1251,12 +1251,12 @@ fn select_evidence(
     let mut returned: BTreeMap<DocumentKey, BTreeSet<&str>> = BTreeMap::new();
     for node in nodes {
         returned
-            .entry(node.declaration.document.clone())
+            .entry((*node.declaration.document).clone())
             .or_default()
             .insert(&node.declaration.syntax_id);
     }
     for edge in edges {
-        returned.entry(edge.call.document.clone()).or_default();
+        returned.entry((*edge.call.document).clone()).or_default();
     }
     let mut coverage: BTreeMap<CoverageKey, sem::Coverage> = BTreeMap::new();
     let mut provenance: BTreeMap<String, sem::Provenance> = BTreeMap::new();
@@ -1303,7 +1303,7 @@ fn select_evidence(
         }
     }
     for (key, ids) in &returned {
-        if !nodes.iter().any(|n| &n.declaration.document == key) {
+        if !nodes.iter().any(|n| *n.declaration.document == *key) {
             continue;
         }
         let Some(semantic) = semantic(scope, &docs[key])? else {

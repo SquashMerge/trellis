@@ -445,10 +445,11 @@ fn caller_supplied_cross_document_proof_does_not_publish_or_change_head() {
     call.provenance_id = native
         .provenance
         .iter()
-        .find(|proof| proof.document != call.document)
+        .find(|proof| proof.document != *call.document)
         .unwrap()
         .id
-        .clone();
+        .as_str()
+        .into();
     assert!(
         store
             .publish_native(&graph, &capture, &native, &leader, pin, &cancel)

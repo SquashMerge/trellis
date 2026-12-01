@@ -253,8 +253,8 @@ fn native_v9_rows_survive_both_full_routes_and_local_reuse() {
             assert_eq!(rows, original.1);
             assert_ne!(report.revision_id, original.3.revision_id);
             for reference in &mut references {
-                assert_eq!(reference.revision_id, report.revision_id);
-                reference.revision_id.clone_from(&original.3.revision_id);
+                assert_eq!(*reference.revision_id, *report.revision_id);
+                reference.revision_id = original.3.revision_id.as_str().into();
                 reference
                     .provenance_id
                     .clone_from(&original.2[0].provenance_id);
@@ -596,4 +596,82 @@ fn first_publication_scratch_reads_fail_typed_without_partial_head() {
             "{fault}"
         );
     }
+}
+
+/// #1431: every row family read through one scope shares one identity. A scope given
+/// another identity, as the reused-row semantic publication gives its prior proof and the new
+/// revision, hands that same allocation to every row.
+#[test]
+fn rows_read_through_one_scope_share_its_identity() {
+    let (_state, _work, store, _options, pin) = fixture();
+    let key = crate::native_records::DocumentKey {
+        source_set_id: format!("source-set:v1:{}", store.root_id()),
+        language: "java".into(),
+        path: "A.java".into(),
+    };
+    let rows = |scope: &V8NativeScope, db: &Connection| -> Result<_> {
+        Ok((
+            read_native_declarations_v8(db, scope, None, true)?,
+            read_native_calls_v8(db, scope, None)?,
+            read_native_control_regions_v8(db, scope, None)?,
+            read_native_references(db, scope, None)?,
+        ))
+    };
+    let check = |(declarations, calls, regions, references): &(
+        Vec<crate::native_records::Declaration>,
+        Vec<crate::native_records::Call>,
+        Vec<crate::native_records::ControlRegion>,
+        Vec<crate::native_records::Reference>,
+    ),
+                 identity: &crate::native_records::RowIdentity| {
+        assert!(!declarations.is_empty() && !calls.is_empty() && !references.is_empty());
+        let shared = |document: &Arc<crate::native_records::DocumentKey>,
+                      revision: &Arc<str>,
+                      proof: &Arc<str>| {
+            Arc::ptr_eq(document, &identity.document)
+                && Arc::ptr_eq(revision, &identity.revision_id)
+                && Arc::ptr_eq(proof, &identity.provenance_id)
+        };
+        assert!(
+            declarations
+                .iter()
+                .all(|r| shared(&r.document, &r.revision_id, &r.provenance_id))
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|r| shared(&r.document, &r.revision_id, &r.provenance_id))
+        );
+        assert!(
+            regions
+                .iter()
+                .all(|r| shared(&r.document, &r.revision_id, &r.provenance_id))
+        );
+        assert!(
+            references
+                .iter()
+                .all(|r| shared(&r.document, &r.revision_id, &r.provenance_id))
+        );
+    };
+    store
+        .native_at(pin, |db, selected| {
+            let scope = v8_native_scope_for(db, &key, selected)?.unwrap();
+            let read = rows(&scope, db)?;
+            let identity = scope.row_identity();
+            check(&read, &identity);
+            assert_eq!(*identity.document, key);
+            assert_eq!(*identity.revision_id, *scope.native_revision_id);
+            assert_eq!(*identity.provenance_id, *scope.proof_id());
+            // The reused-row publication's identity: the prior proof, a new revision.
+            let prior_proof = scope.proof_id();
+            let identity = crate::native_records::RowIdentity {
+                document: Arc::new(scope.key.clone()),
+                revision_id: "revision:v2:next".into(),
+                provenance_id: prior_proof.as_str().into(),
+            };
+            let scope = scope.sharing(identity.clone());
+            check(&rows(&scope, db)?, &identity);
+            Ok(())
+        })
+        .unwrap();
 }

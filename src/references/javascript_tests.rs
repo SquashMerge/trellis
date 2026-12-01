@@ -38,7 +38,7 @@ fn expansion(test: impl FnOnce(&mut Resolver<'_>, usize, &mut Work)) {
                 declarations: native
                     .declarations
                     .iter()
-                    .filter(|row| row.document == key)
+                    .filter(|row| *row.document == key)
                     .cloned()
                     .collect(),
                 calls: Vec::new(),
@@ -267,7 +267,7 @@ fn indexed(files: &[(&str, &str)]) -> Vec<DocumentInput> {
                 declarations: native
                     .declarations
                     .iter()
-                    .filter(|row| row.document == key)
+                    .filter(|row| *row.document == key)
                     .cloned()
                     .collect(),
                 calls: Vec::new(),

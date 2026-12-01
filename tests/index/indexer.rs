@@ -238,8 +238,8 @@ fn root_dependency_drift_changes_native_revision_not_stable_or_occurrence_ids() 
     // document keeps its occ:v2 IDs while its records move to the new containing revision.
     assert_eq!(before.calls[0].id, after.calls[0].id);
     assert_eq!(first.calls[0].id, second.calls[0].id);
-    assert_eq!(first.calls[0].revision_id, first.revision.id);
-    assert_eq!(second.calls[0].revision_id, second.revision.id);
+    assert_eq!(*first.calls[0].revision_id, *first.revision.id);
+    assert_eq!(*second.calls[0].revision_id, *second.revision.id);
     assert_eq!(before.files, after.files);
     assert!(
         after

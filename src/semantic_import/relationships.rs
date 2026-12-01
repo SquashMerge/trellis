@@ -481,7 +481,7 @@ fn direct_base_uses<S: JoinStore, I: DocumentJoinState>(
         .transpose()?;
     let mut owner_declarations = owner_rows.unwrap_or_default();
     owner_declarations.retain(|d| {
-        d.document == *doc
+        *d.document == *doc
             && d.kind == "type"
             && source_owner == Some(&d.key)
             && d.range.start <= source_method.range.start

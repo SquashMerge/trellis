@@ -8601,8 +8601,8 @@ fn mcp_declaration_body_edit_retains_id_but_changes_selected_hash_and_pin() {
         Some("second")
     );
     assert_eq!(
-        original.provenance[0].id,
-        original.declaration.provenance_id
+        *original.provenance[0].id,
+        *original.declaration.provenance_id
     );
     assert_eq!(original.provenance[0].content_hash, original.content_hash);
     assert_eq!(original.coverage[0].document_path, "a.js");

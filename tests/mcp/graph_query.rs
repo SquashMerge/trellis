@@ -189,7 +189,7 @@ impl World {
         let declaration = native::Declaration {
             role: native::DeclarationRole::Production,
             syntax_id: sid(n),
-            document: key.clone(),
+            document: key.clone().into(),
             revision_id: REV.into(),
             kind: "function".into(),
             name: Some(name.into()),
@@ -207,7 +207,7 @@ impl World {
                 result_type: None,
                 bases: vec![],
             },
-            provenance_id,
+            provenance_id: provenance_id.into(),
         };
         self.doc(path).declarations.insert(sid(n), declaration);
         self.decl_doc.insert(n, key);
@@ -229,13 +229,13 @@ impl World {
             id: occ(id),
             owner_syntax_id: sid(owner),
             ordinal: *ordinal,
-            document: key.clone(),
+            document: key.clone().into(),
             revision_id: REV.into(),
             range: native::Range { start, end },
             callee_range: None,
             spelling: Some(format!("c{id}")),
             region_ids: vec![],
-            provenance_id: format!("native:{}", key.path),
+            provenance_id: format!("native:{}", key.path).into(),
         };
         *ordinal += 1;
         self.call_doc.insert(id, key.clone());

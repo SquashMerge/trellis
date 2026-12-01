@@ -1639,7 +1639,8 @@ mod reservation_tests {
                     source_set_id: "source".into(),
                     language: "java".into(),
                     path: "é.java".into(),
-                },
+                }
+                .into(),
                 revision_id: "revision".into(),
                 kind: "method".into(),
                 name: Some("f\n".into()),

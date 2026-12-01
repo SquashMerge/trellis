@@ -12,6 +12,7 @@ use super::approval::{self, Approval, ApprovalRead};
 use super::auto_config::{self, AutoConfig, ConfigState};
 use super::auto_gate::{self, Gate, Probes};
 use super::profiles::{Stub, Target};
+use super::resident::{ResidentPolicy, Retained};
 use super::run::{AutoCancel, SupersedeToken, test_hook};
 use super::state::{RunOrigin, RunRecord, StateDir, now_millis};
 use crate::model::IndexPin;
@@ -53,6 +54,11 @@ pub(crate) trait AutoRunRuntime: Send + Sync + 'static {
     fn wake(&self);
     /// Run `request` to its end. Blocking.
     fn launch(&self, request: LaunchRequest) -> LaunchOutcome;
+    /// Tell the checkout's resident servers which producers they may keep (#1420). Called after
+    /// every configuration and approval read; it never blocks on a server.
+    fn retain_resident(&self, policy: ResidentPolicy) {
+        let _ = policy;
+    }
 }
 
 /// What the owner reads: the published head, the configuration, the approvals and the run
@@ -368,6 +374,57 @@ impl OwnerState {
                 .map(|(name, _)| name.clone())
                 .collect(),
             _ => BTreeSet::new(),
+        }
+    }
+
+    /// Why `producer`'s approval does not allow an automatic run, or `None` when it does.
+    fn approval_refusal(&self, producer: &str) -> Option<String> {
+        match self.approvals.get(producer) {
+            Some(ApprovalRead::Valid(approval)) => self
+                .template_refused
+                .get(producer)
+                .is_some_and(|(sha, at)| {
+                    *sha == approval.template_sha256 && *at == approval.approved_at
+                })
+                .then(|| "approval template changed".to_owned()),
+            Some(other) => other.reason().map(str::to_owned),
+            None => ApprovalRead::Absent.reason().map(str::to_owned),
+        }
+    }
+
+    /// Which producers may keep a resident server (#1420): an enabled `resident` table whose
+    /// approval still allows an automatic run.
+    pub(crate) fn resident_policy(&self) -> ResidentPolicy {
+        let tables = match &self.config {
+            ConfigState::Valid(tables) => tables,
+            ConfigState::Missing => return ResidentPolicy::default(),
+            ConfigState::Invalid(reason) => {
+                return ResidentPolicy {
+                    fallback: Retained::InvalidConfig((*reason).to_owned()),
+                    producers: BTreeMap::new(),
+                };
+            }
+        };
+        let producers = tables
+            .iter()
+            .map(|(name, config)| {
+                let retained = if !config.resident {
+                    Retained::Off
+                } else if let Some(reason) = self.approval_refusal(name) {
+                    Retained::NeedsApproval(reason)
+                } else {
+                    Retained::Allowed {
+                        idle: config.resident_idle,
+                        battery_gate: config.battery_gate,
+                        load_gate: config.load_gate,
+                    }
+                };
+                (name.clone(), retained)
+            })
+            .collect();
+        ResidentPolicy {
+            fallback: Retained::Off,
+            producers,
         }
     }
 
@@ -701,32 +758,8 @@ fn evaluate(
     let Some(config) = config.filter(|config| config.enabled) else {
         return status(AutoState::Off, None);
     };
-    let approval = s.approvals.get(producer);
-    let refused = match approval {
-        Some(ApprovalRead::Valid(approval)) => {
-            s.template_refused.get(producer).is_some_and(|(sha, at)| {
-                *sha == approval.template_sha256 && *at == approval.approved_at
-            })
-        }
-        _ => false,
-    };
-    if refused {
-        return status(
-            AutoState::NeedsApproval,
-            Some("approval template changed".to_owned()),
-        );
-    }
-    match approval {
-        Some(ApprovalRead::Valid(_)) => {}
-        Some(other) => {
-            return status(AutoState::NeedsApproval, other.reason().map(str::to_owned));
-        }
-        None => {
-            return status(
-                AutoState::NeedsApproval,
-                ApprovalRead::Absent.reason().map(str::to_owned),
-            );
-        }
+    if let Some(reason) = s.approval_refusal(producer) {
+        return status(AutoState::NeedsApproval, Some(reason));
     }
     if !live.phase_ready {
         return status(AutoState::Idle, Some("runtime not ready".to_owned()));
@@ -925,9 +958,14 @@ impl AutoRunSources for StoreSources {
     }
 
     fn config(&self) -> ConfigState {
-        auto_config::load(std::path::Path::new(self.store.workspace_root()), |name| {
-            self.target(name).is_some()
-        })
+        auto_config::load(
+            std::path::Path::new(self.store.workspace_root()),
+            |name| self.target(name).is_some(),
+            |name| {
+                self.target(name)
+                    .is_some_and(super::resident::has_resident_row)
+            },
+        )
     }
 
     fn approval(&self, producer: &str) -> ApprovalRead {
@@ -1234,6 +1272,7 @@ pub(crate) fn run_loop(deps: Deps) {
         let pin_changed = armed && matches!(sources.pin(), Ok(pin) if Some(pin) != s.pin);
         if s.first || taken || pin_changed || now >= backstop_at {
             s.reload(&**sources);
+            runtime.retain_resident(s.resident_policy());
             if now >= backstop_at {
                 backstop_at = now + intervals.backstop;
             }
@@ -1261,6 +1300,7 @@ pub(crate) fn run_loop(deps: Deps) {
                 // The owning transition: config and approval are re-read, and what that decides
                 // replaces the first decision.
                 s.reload(&**sources);
+                runtime.retain_resident(s.resident_policy());
                 let recheck = decide_gated(&mut s, probes, &live, now, now_ms);
                 publish(&deps, &mut s, &recheck);
                 if recheck.action != Action::Start(producer.clone()) {

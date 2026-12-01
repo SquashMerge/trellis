@@ -32,6 +32,7 @@ fn standalone_runtime(tmp: &Path) -> (std::path::PathBuf, Arc<ActiveResources>, 
         producer: crate::producer::run::ProducerOwner::default(),
         auto_run: crate::producer::auto::AutoRunOwner::default(),
         events: super::runtime_events::EventOwner::default(),
+        resident: crate::producer::resident::ResidentOwner::default(),
         view_requests: Default::default(),
         mcp_clock_skew_ms: std::sync::atomic::AtomicU64::new(0),
         search_hash_scans: std::sync::atomic::AtomicUsize::new(0),
@@ -605,6 +606,7 @@ mod auto_run_admission {
                     min_interval: Duration::ZERO,
                     battery_gate: false,
                     load_gate: false,
+                    ..AutoConfig::default()
                 },
             )]))
         }

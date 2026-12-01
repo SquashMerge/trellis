@@ -409,7 +409,7 @@ pub(super) fn group_build(
 
 mod retained {
     //! What a built `DocGroup` keeps, from the real capacities of its owners.
-    use super::super::heap::{btree, buffer, optional, string, strings, value};
+    use super::super::heap::{Shared, btree, buffer, optional, string, strings, value};
     use super::*;
 
     fn key(value: &native::DocumentKey) -> u64 {
@@ -426,7 +426,7 @@ mod retained {
                 .as_ref()
                 .map_or(0, |signature| strings(&signature.parameter_types))
     }
-    fn declaration(value: &native::Declaration) -> u64 {
+    fn declaration(value: &native::Declaration, shared: &mut Shared) -> u64 {
         let header = &value.header;
         let parameters = buffer(&header.parameters)
             + header
@@ -435,8 +435,8 @@ mod retained {
                 .map(|p| optional(&p.name) + optional(&p.type_name))
                 .sum::<u64>();
         string(&value.syntax_id)
-            + key(&value.document)
-            + string(&value.revision_id)
+            + shared.document(&value.document)
+            + shared.text(&value.revision_id)
             + string(&value.kind)
             + optional(&value.name)
             + optional(&value.lookup_key)
@@ -450,25 +450,25 @@ mod retained {
             + parameters
             + optional(&header.result_type)
             + strings(&header.bases)
-            + string(&value.provenance_id)
+            + shared.text(&value.provenance_id)
     }
-    fn call(value: &native::Call) -> u64 {
+    fn call(value: &native::Call, shared: &mut Shared) -> u64 {
         string(&value.id)
             + string(&value.owner_syntax_id)
-            + key(&value.document)
-            + string(&value.revision_id)
+            + shared.document(&value.document)
+            + shared.text(&value.revision_id)
             + optional(&value.spelling)
             + strings(&value.region_ids)
-            + string(&value.provenance_id)
+            + shared.text(&value.provenance_id)
     }
-    fn reference(value: &native::Reference) -> u64 {
+    fn reference(value: &native::Reference, shared: &mut Shared) -> u64 {
         string(&value.id)
             + string(&value.owner_syntax_id)
-            + key(&value.document)
-            + string(&value.revision_id)
+            + shared.document(&value.document)
+            + shared.text(&value.revision_id)
             + string(&value.spelling)
             + string(&value.lookup_key)
-            + string(&value.provenance_id)
+            + shared.text(&value.provenance_id)
     }
     fn coverage(value: &native::Coverage) -> u64 {
         string(&value.producer_id)
@@ -491,6 +491,7 @@ mod retained {
                 .sum::<u64>()
     }
     fn artifact(value: &native::Artifact) -> u64 {
+        let shared = &mut Shared::default();
         let producer = &value.producer;
         let source_set = &value.source_set;
         let revision = &value.revision;
@@ -515,12 +516,20 @@ mod retained {
             + value.coverage.iter().map(coverage).sum::<u64>()
             + buffer(&value.provenance)
             + buffer(&value.declarations)
-            + value.declarations.iter().map(declaration).sum::<u64>()
+            + value
+                .declarations
+                .iter()
+                .map(|row| declaration(row, shared))
+                .sum::<u64>()
             + buffer(&value.calls)
-            + value.calls.iter().map(call).sum::<u64>()
+            + value.calls.iter().map(|row| call(row, shared)).sum::<u64>()
             + buffer(&value.control_regions)
             + buffer(&value.references)
-            + value.references.iter().map(reference).sum::<u64>()
+            + value
+                .references
+                .iter()
+                .map(|row| reference(row, shared))
+                .sum::<u64>()
             + buffer(&value.capability_reports)
             + value
                 .capability_reports
@@ -572,18 +581,19 @@ mod retained {
         }
         let provenance = &rows.provenance;
         let report = &rows.capability_report;
+        let shared = &mut Shared::default();
         let regions = rows
             .control_regions
             .iter()
             .map(|region| {
                 string(&region.id)
                     + string(&region.owner_syntax_id)
-                    + key(&region.document)
-                    + string(&region.revision_id)
+                    + shared.document(&region.document)
+                    + shared.text(&region.revision_id)
                     + string(&region.kind)
                     + optional(&region.parent_id)
                     + optional(&region.arm)
-                    + string(&region.provenance_id)
+                    + shared.text(&region.provenance_id)
             })
             .sum::<u64>();
         Some(
@@ -599,13 +609,21 @@ mod retained {
                 + string(&provenance.freshness)
                 + provenance.derived_from.as_ref().map_or(0, value)
                 + buffer(&rows.declarations)
-                + rows.declarations.iter().map(declaration).sum::<u64>()
+                + rows
+                    .declarations
+                    .iter()
+                    .map(|row| declaration(row, shared))
+                    .sum::<u64>()
                 + buffer(&rows.calls)
-                + rows.calls.iter().map(call).sum::<u64>()
+                + rows.calls.iter().map(|row| call(row, shared)).sum::<u64>()
                 + buffer(&rows.control_regions)
                 + regions
                 + buffer(&rows.references)
-                + rows.references.iter().map(reference).sum::<u64>()
+                + rows
+                    .references
+                    .iter()
+                    .map(|row| reference(row, shared))
+                    .sum::<u64>()
                 + key(&report.document)
                 + string(&report.revision_id)
                 + buffer(&report.families)
@@ -793,13 +811,14 @@ mod tests {
         let (header, mut document, mut rows) = empty_group_input();
         let declaration = "function target() {}\n";
         let mut source = declaration.to_owned();
-        let key = document.key.clone();
-        let revision = document.revision_id.clone();
+        // The rows share one identity, as a load's rows do (#1431).
+        let identity =
+            native::RowIdentity::new(document.key.clone(), &document.revision_id, "provenance");
         rows.declarations.push(native::Declaration {
             role: native::DeclarationRole::Production,
             syntax_id: "syntax:v1:declaration-target".into(),
-            document: key.clone(),
-            revision_id: revision.clone(),
+            document: identity.document.clone(),
+            revision_id: identity.revision_id.clone(),
             kind: "function".into(),
             name: Some("target".into()),
             lookup_key: Some("target".into()),
@@ -824,7 +843,7 @@ mod tests {
                 result_type: None,
                 bases: vec![],
             },
-            provenance_id: "provenance".into(),
+            provenance_id: identity.provenance_id.clone(),
         });
         for n in 0..calls {
             let start = source.len();
@@ -837,8 +856,8 @@ mod tests {
                 id: format!("call:v1:{n:08}"),
                 owner_syntax_id: "syntax:v1:declaration-target".into(),
                 ordinal: n,
-                document: key.clone(),
-                revision_id: revision.clone(),
+                document: identity.document.clone(),
+                revision_id: identity.revision_id.clone(),
                 range: native::Range {
                     start,
                     end: start + 8,
@@ -846,18 +865,18 @@ mod tests {
                 callee_range: Some(callee.clone()),
                 spelling: Some("target".into()),
                 region_ids: vec![],
-                provenance_id: "provenance".into(),
+                provenance_id: identity.provenance_id.clone(),
             });
             rows.references.push(native::Reference {
                 id: format!("reference:v1:{n:08}"),
                 owner_syntax_id: "syntax:v1:declaration-target".into(),
                 ordinal: n,
-                document: key.clone(),
-                revision_id: revision.clone(),
+                document: identity.document.clone(),
+                revision_id: identity.revision_id.clone(),
                 range: callee,
                 spelling: "target".into(),
                 lookup_key: "target".into(),
-                provenance_id: "provenance".into(),
+                provenance_id: identity.provenance_id.clone(),
             });
         }
         document.content_hash = crate::native_ids::digest(b"", source.as_bytes());
@@ -888,7 +907,15 @@ mod tests {
                 capability_report: rows.capability_report.clone(),
                 search_cards: vec![],
             });
-            assert_eq!(retained_rows(&copy), Some(copied), "{calls}");
+            // The copy shares the rows' one identity, which the model counts once.
+            let (_, identity_bytes) = crate::test_alloc::measure(|| {
+                native::RowIdentity::new(document.key.clone(), &document.revision_id, "provenance")
+            });
+            assert_eq!(
+                retained_rows(&copy),
+                Some(copied + identity_bytes),
+                "{calls}"
+            );
             let live = LiveBudget::new(BatchLimits::PRODUCTION.unit_expansion_bytes);
             let (group, kept, peak) = crate::test_alloc::measure_peak(|| {
                 Rc::new(
@@ -919,13 +946,21 @@ mod tests {
     fn rows_heap(rows: &crate::store::NativeDocumentRows) -> u64 {
         let strings = |values: &[&String]| values.iter().map(|s| s.capacity() as u64).sum::<u64>();
         let key = |k: &native::DocumentKey| strings(&[&k.source_set_id, &k.language, &k.path]);
+        let identity = rows.declarations.first().map_or(0, |d| {
+            key(&d.document)
+                + (2 * size_of::<usize>() + size_of::<native::DocumentKey>()) as u64
+                + [&d.revision_id, &d.provenance_id]
+                    .iter()
+                    .map(|s| (2 * size_of::<usize>() + s.len()).next_multiple_of(8) as u64)
+                    .sum::<u64>()
+        });
         let mut total = rows.source.capacity() as u64
             + (rows.declarations.capacity() * size_of::<native::Declaration>()) as u64
             + (rows.calls.capacity() * size_of::<native::Call>()) as u64
-            + (rows.references.capacity() * size_of::<native::Reference>()) as u64;
+            + (rows.references.capacity() * size_of::<native::Reference>()) as u64
+            + identity;
         for d in &rows.declarations {
-            total += strings(&[&d.syntax_id, &d.revision_id, &d.kind, &d.provenance_id])
-                + key(&d.document)
+            total += strings(&[&d.syntax_id, &d.kind])
                 + [&d.name, &d.lookup_key, &d.key.name, &d.header.name]
                     .iter()
                     .map(|s| s.as_ref().map_or(0, |s| s.capacity() as u64))
@@ -933,14 +968,11 @@ mod tests {
                 + strings(&[&d.key.kind, &d.header.kind]);
         }
         for c in &rows.calls {
-            total += strings(&[&c.id, &c.owner_syntax_id, &c.revision_id, &c.provenance_id])
-                + key(&c.document)
+            total += strings(&[&c.id, &c.owner_syntax_id])
                 + c.spelling.as_ref().map_or(0, |s| s.capacity() as u64);
         }
         for r in &rows.references {
-            total += strings(&[&r.id, &r.owner_syntax_id, &r.revision_id, &r.spelling])
-                + strings(&[&r.lookup_key, &r.provenance_id])
-                + key(&r.document);
+            total += strings(&[&r.id, &r.owner_syntax_id, &r.spelling]) + strings(&[&r.lookup_key]);
         }
         let c = &rows.coverage;
         total += strings(&[
@@ -952,6 +984,90 @@ mod tests {
         total += key(&rows.capability_report.document)
             + rows.capability_report.revision_id.capacity() as u64;
         total
+    }
+
+    /// #1431: the rows a staged join reads through the store share one identity across
+    /// their families, and the loaded-rows model is exactly what that read keeps.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn rows_read_through_the_store_share_one_identity_and_match_the_model() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("A.java"),
+            "class A { int f(int n) { if (n > 0) { return g(n); } return 0; } int g(int n) { return n; } }\n",
+        )
+        .unwrap();
+        let store = crate::testing::retry_admission(|| {
+            crate::store::Store::open_for_tests(state.path(), root.path())
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (graph, native, capture) = crate::indexer::index_workspace_bundle(
+            &crate::indexer::IndexOptions::new(root.path().into()),
+            store.root_id(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let pin = store
+            .publish_native(
+                &graph,
+                &capture,
+                &native,
+                &store.writer().unwrap(),
+                store.index_baseline().unwrap(),
+                &cancel,
+            )
+            .unwrap();
+        store
+            .with_native_reader(pin, |reader| {
+                let mut cursor = crate::store::CanonicalInventoryCursor::default();
+                let documents = reader.canonical_inventory_page(&mut cursor, 10)?;
+                assert_eq!(documents.len(), 1);
+                // The first read fills the connection's statement cache; measure the second.
+                reader.join_document(&documents[0])?;
+                let (rows, kept) =
+                    crate::test_alloc::measure(|| reader.join_document(&documents[0]).unwrap());
+                assert!(!rows.declarations.is_empty() && !rows.calls.is_empty());
+                assert!(!rows.references.is_empty());
+                let first = &rows.declarations[0];
+                let shared =
+                    |document: &Arc<native::DocumentKey>, revision: &Arc<str>, proof: &Arc<str>| {
+                        Arc::ptr_eq(document, &first.document)
+                            && Arc::ptr_eq(revision, &first.revision_id)
+                            && Arc::ptr_eq(proof, &first.provenance_id)
+                    };
+                assert!(rows.declarations.iter().all(|r| shared(
+                    &r.document,
+                    &r.revision_id,
+                    &r.provenance_id
+                )));
+                assert!(rows.calls.iter().all(|r| shared(
+                    &r.document,
+                    &r.revision_id,
+                    &r.provenance_id
+                )));
+                assert!(rows.references.iter().all(|r| shared(
+                    &r.document,
+                    &r.revision_id,
+                    &r.provenance_id
+                )));
+                assert_eq!(*first.document, documents[0].key);
+                assert_eq!(*first.provenance_id, rows.provenance.id);
+                // Test-support bookkeeping notes each read's document twice; what it keeps is
+                // not the rows'. Its vectors have room, so repeating the notes costs the same.
+                let (_, noted) = crate::test_alloc::measure(|| {
+                    crate::semantic_import::note_selected_original_native_row(&documents[0].key);
+                    crate::semantic_import::note_selected_original_source_bytes(
+                        &documents[0].key,
+                        rows.source.len(),
+                    );
+                });
+                assert_eq!(retained_rows(&rows), Some(kept - noted));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

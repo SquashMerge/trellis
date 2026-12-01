@@ -64,6 +64,44 @@ pub(in crate::semantic_import) fn string(value: &String) -> u64 {
     value.capacity() as u64
 }
 
+/// The row identity allocations a set of native rows share (#1431), each counted once
+/// however many rows hold it: an `Arc`'s counts and value, and a key's own strings.
+#[derive(Default)]
+pub(in crate::semantic_import) struct Shared(std::collections::HashSet<usize>);
+impl Shared {
+    fn first(&mut self, pointer: *const u8) -> bool {
+        self.0.insert(pointer as usize)
+    }
+    pub(in crate::semantic_import) fn document(
+        &mut self,
+        value: &std::sync::Arc<crate::native_records::DocumentKey>,
+    ) -> u64 {
+        if !self.first(std::sync::Arc::as_ptr(value).cast()) {
+            return 0;
+        }
+        arc::<crate::native_records::DocumentKey>(0)
+            + string(&value.source_set_id)
+            + string(&value.language)
+            + string(&value.path)
+    }
+    pub(in crate::semantic_import) fn text(&mut self, value: &std::sync::Arc<str>) -> u64 {
+        if !self.first(std::sync::Arc::as_ptr(value).cast()) {
+            return 0;
+        }
+        arc::<()>(value.len())
+    }
+}
+
+/// One `Arc` allocation: its strong and weak counts, then a `T` and `bytes` more, padded to
+/// the allocation's alignment.
+fn arc<T>(bytes: usize) -> u64 {
+    let align = align_of::<T>().max(align_of::<usize>()) as u64;
+    round_up(
+        (2 * size_of::<usize>() + size_of::<T>() + bytes) as u64,
+        align,
+    )
+}
+
 pub(in crate::semantic_import) fn optional(value: &Option<String>) -> u64 {
     value.as_ref().map_or(0, string)
 }
