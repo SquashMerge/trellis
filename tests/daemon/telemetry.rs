@@ -273,6 +273,35 @@ fn telemetry_off_builds_no_exporter_and_opens_no_network_socket() {
     );
 }
 
+#[test]
+fn a_failed_exporter_construction_leaves_telemetry_off_without_a_panic() {
+    let fixture = Fixture::new();
+    // A set endpoint and valid numbers pass Trellis's own checks, so the HTTP client is
+    // built; the OTLP builder then refuses the endpoint, which is no URI, and drops it.
+    let env = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "-*/*-/*-//-/-/invalid-uri"),
+        ("RUST_LOG", "trellis=info,opentelemetry=warn"),
+    ];
+    let mut mcp = fixture.mcp(&env);
+    exercise(&mut mcp);
+    mcp.finish();
+    fixture.stop_daemon();
+    // Both processes ran normally with telemetry off, warned, and never panicked.
+    for (process, stderr) in [("mcp", "mcp.stderr"), ("daemon", "daemon.stderr")] {
+        assert_eq!(
+            fixture.report(process),
+            json!({"exporter": false, "inetSockets": 0}),
+            "{process}"
+        );
+        let log = fs::read_to_string(fixture.home().join(stderr)).unwrap();
+        assert!(
+            log.contains("telemetry: exporter not started"),
+            "{process}: {log}"
+        );
+        assert!(!log.contains("panicked"), "{process}: {log}");
+    }
+}
+
 fn label_like(value: &str) -> bool {
     let mut bytes = value.bytes();
     value.len() <= 64
@@ -374,6 +403,9 @@ fn telemetry_exports_labelled_spans_with_the_callers_resource_attributes() {
     let mut mcp = fixture.mcp(&env);
     exercise(&mut mcp);
     mcp.finish();
+    // Shutdown flushed and dropped the exporter's client off the runtime, without a panic.
+    let log = fs::read_to_string(fixture.home().join("mcp.stderr")).unwrap();
+    assert!(!log.contains("panicked"), "{log}");
     // The relay flushed at exit; the daemon exports on its schedule.
     let spans = collector.wait_for("MCP, index and Architecture spans", |spans| {
         find(spans, "tools/call trellis_find_symbols", "mcp").is_some()

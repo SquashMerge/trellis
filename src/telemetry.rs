@@ -171,14 +171,32 @@ pub fn config(var: impl Fn(&str) -> Option<String>) -> Config {
 
 /// The running exporter. Dropping it flushes, bounded by [`SHUTDOWN_BOUND`].
 pub struct Telemetry {
-    provider: SdkTracerProvider,
+    provider: Option<SdkTracerProvider>,
 }
 
 impl Drop for Telemetry {
     fn drop(&mut self) {
-        // An unreachable collector costs at most the bound; its error is already logged.
-        let _ = self.provider.shutdown_with_timeout(SHUTDOWN_BOUND);
+        if let Some(provider) = self.provider.take() {
+            // An unreachable collector costs at most the bound; its error is already logged.
+            // Off the runtime, like every other step that can drop the blocking client.
+            off_runtime(move || {
+                let _ = provider.shutdown_with_timeout(SHUTDOWN_BOUND);
+                drop(provider);
+            });
+        }
     }
+}
+
+/// Run `work` on a plain thread, outside any async runtime, and return its result. The
+/// daemon's and `trellis mcp`'s main thread runs inside one, and reqwest's blocking client
+/// must be neither built nor dropped there: its own internal runtime would panic.
+fn off_runtime<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(work)
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// Start exporting for `process` if the environment asks for it. Configuration problems
@@ -194,8 +212,12 @@ pub fn init(process: Process) -> Option<Telemetry> {
             if let Some(note) = note {
                 tracing::warn!(target: "trellis::telemetry", "{note}");
             }
-            match build(process, &settings) {
-                Ok(provider) => Some(Telemetry { provider }),
+            // The whole construction, and a failure's cleanup of the client it built, runs
+            // off the runtime.
+            match off_runtime(|| build(process, &settings)) {
+                Ok(provider) => Some(Telemetry {
+                    provider: Some(provider),
+                }),
                 Err(error) => {
                     tracing::warn!(
                         target: "trellis::telemetry",
@@ -250,21 +272,15 @@ fn build(process: Process, settings: &Settings) -> anyhow::Result<SdkTracerProvi
 struct BlockingClient(reqwest::blocking::Client);
 
 impl BlockingClient {
+    /// Build the client. Call it only off an async runtime ([`off_runtime`]): a blocking
+    /// client can be neither built nor dropped inside one.
     fn new(timeout: Duration) -> anyhow::Result<Self> {
-        // A blocking client cannot be built or dropped inside an async runtime, which the
-        // daemon's and `trellis mcp`'s main thread is: build it on a plain thread.
-        let client = std::thread::Builder::new()
-            .name("trellis-telemetry-client".to_owned())
-            .spawn(move || {
-                // Never follow a redirect: it would repost the spans and the configured
-                // headers, such as an ingest token, to another origin.
-                reqwest::blocking::Client::builder()
-                    .timeout(timeout)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-            })?
-            .join()
-            .map_err(|_| anyhow::anyhow!("telemetry client thread panicked"))??;
+        // Never follow a redirect: it would repost the spans and the configured headers,
+        // such as an ingest token, to another origin.
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self(client))
     }
 
