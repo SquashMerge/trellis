@@ -43,17 +43,23 @@ unchanged, and so is everything an MCP session sees.
   timestamp, message}`, where `name` is the event type and `timestamp` #1456's. One poll prints
   at most 16 items; past that, the 16th says how many more were not shown (the types' own
   bounds keep a poll below it).
-- **Failures.** The command never starts the daemon. It connects once, and one 2 s bound
-  covers the connect, request and reply. No daemon is `daemon_unavailable`; a poll is never
-  sent twice, so a lost reply is `outcome_unknown`. A failure prints nothing on stdout and
+- **Failures.** The command never starts the daemon. One 2 s deadline covers the whole
+  exchange: the connect, which is non-blocking so that a listener with a full accept queue
+  cannot hold it, the request write and every reply read. No daemon, a refused or timed-out
+  connect is `daemon_unavailable`, with nothing sent; once the request may have been delivered,
+  a missing or late reply is `outcome_unknown`. A poll is never sent twice. A failure prints nothing on stdout and
   exits non-zero with the typed error on stderr. The documented hook appends `|| true`, so no
   failure blocks a prompt.
 - **Read-only.** A poll reports published state. It never starts, approves, retries or
   cancels a producer, enqueues work, writes the index, takes an admission lease, or activates
   or attaches a checkout.
 - **Daemon protocol.** The CLI sends `events_pending` with the closed payload
-  `{session, workspace}`; the reply is `{events, registered, ready}`, where `ready` says every
-  type has been read since the session registered.
+  `{session, workspace}`; the reply is `{events, registered, ready}`. `ready` is true when
+  every one of the session's three subscriptions has a baseline. A subscription adopts the
+  hub's current state as its baseline at registration when that type is already observed
+  (another subscription keeps it read), and otherwise takes the event owner's first reading
+  after registration. So a session can be `registered` and `ready` on the same poll, with no
+  reading after it; from `ready` on, every change the owner publishes is pending for it.
 - **Not here.** `trellis install` (#1378) will register the hook later; the other agent
   hooks (#1375, #1379) are separate. This amendment documents the hook snippet only
   ([quickstart](../../quickstart.md#events-in-the-prompt-clients-without-mcp-events)).

@@ -349,8 +349,9 @@ fn cli_api_result(
 /// `trellis events pending` (#1463): one poll of a client prompt hook's session. The payload
 /// is closed: `{session, workspace}`. The checkout is resolved read-only, as an MCP event
 /// stream resolves it: no marker, attachment, activation or Git. The reply lists the pending
-/// events as fixed sentences, now delivered, and whether every kind has been read since the
-/// session registered (`ready`).
+/// events as fixed sentences, now delivered, and `ready`: whether every one of the session's
+/// subscriptions has a baseline (adopted at registration when its kind was already observed,
+/// else from the owner's first reading after it).
 fn events_pending_result(
     request: &protocol::Request,
     registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,

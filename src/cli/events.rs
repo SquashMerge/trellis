@@ -1,7 +1,8 @@
 //! `trellis events pending` (#1463): run by a client's prompt hook, it prints the Trellis
 //! events not yet delivered to that client session, so they reach the agent's next prompt.
-//! It never starts the daemon, and one bound covers its connect, request and reply, so a hook
-//! that runs it stays fast; a hook appends `|| true` so that no failure blocks a prompt.
+//! It never starts the daemon, and one deadline covers its connect, request and reply, so a
+//! hook that runs it returns within that bound; a hook appends `|| true` so that no failure
+//! blocks a prompt.
 use super::transport::{checked_reply, daemon_request, socket_path};
 use crate::EventsPendingArgs;
 use anyhow::{Result, ensure};
@@ -23,13 +24,17 @@ pub(crate) fn events_pending(args: &EventsPendingArgs) -> Result<()> {
         serde_json::json!({"session": args.session, "workspace": identity.root}),
     );
     let socket = socket_path()?;
-    // One connect, no start: an absent daemon is `daemon_unavailable` at once. A poll marks
-    // its events delivered, so it is never sent twice.
+    // One deadline bounds the whole exchange: the connect (non-blocking, so a full accept
+    // queue cannot hold it), the request write and every reply read. No daemon is started. An
+    // absent or unreachable daemon is `daemon_unavailable` before anything is sent; once the
+    // request may have been delivered, a missing reply is `outcome_unknown`. A poll marks its
+    // events delivered, so it is never sent twice.
+    let deadline = Instant::now() + EVENTS_PENDING_BOUND;
     let reply = client::call_until(
         &request,
         false,
-        || std::os::unix::net::UnixStream::connect(&socket),
-        Some(Instant::now() + EVENTS_PENDING_BOUND),
+        || client::connect_until(&socket, deadline),
+        Some(deadline),
     )
     .map_err(|error| anyhow::anyhow!("{}", error.code()))?;
     let value = checked_reply(reply)?;

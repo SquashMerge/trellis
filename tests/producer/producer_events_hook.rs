@@ -254,3 +254,81 @@ fn an_invalid_session_id_is_refused_before_the_daemon() {
     );
     assert!(!home.join("daemon.pid").exists());
 }
+
+/// Where the CLI under `home` connects, with its directory made.
+fn daemon_socket(home: &Path) -> std::path::PathBuf {
+    let socket = trellis::daemon::SocketPaths::new(&support::data_dir(home)).socket;
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    socket
+}
+
+/// `events pending` under `home`. Its own deadline (2 s) covers the connect, the request and
+/// the reply; nothing in these fixtures ever answers or accepts, so the command can only end by
+/// that deadline, and a blocked connect or read would instead reach the hang backstop.
+fn bounded_pending(home: &Path, root: &Path) -> Output {
+    let child = support::cli(home)
+        .args(["events", "pending", "--session", SESSION, "--workspace"])
+        .arg(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    support::output_within_backstop(child, "events pending")
+}
+
+/// #1463: a daemon socket that accepts the connection and never answers ends the poll within
+/// its bound as `outcome_unknown` (the request may have been delivered, so it is not resent);
+/// the hook form still prints nothing and exits 0.
+#[test]
+fn a_silent_daemon_ends_the_poll_within_its_bound() {
+    let (_temp, home, root) = no_daemon();
+    let listener = std::os::unix::net::UnixListener::bind(daemon_socket(&home)).unwrap();
+    let held = std::thread::spawn(move || {
+        // Accept two connections (the command's and the hook's) and answer neither.
+        let streams: Vec<_> = (0..2)
+            .map(|_| trellis::testing::accept_within_backstop(&listener))
+            .collect();
+        streams
+    });
+    let output = bounded_pending(&home, &root);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("outcome_unknown"),
+        "{}",
+        stderr(&output)
+    );
+    let hooked = hook_in(&home, &root, SESSION);
+    assert!(hooked.status.success() && hooked.stdout.is_empty());
+    drop(held.join().unwrap());
+}
+
+/// #1463: a daemon socket whose accept queue is full cannot hold the connect: the poll ends
+/// within its bound as `daemon_unavailable`, with nothing sent. (Linux would block a plain
+/// connect here; macOS refuses it.)
+#[test]
+fn a_full_accept_queue_ends_the_poll_within_its_bound() {
+    use std::os::fd::AsRawFd;
+    let (_temp, home, root) = no_daemon();
+    let socket = daemon_socket(&home);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let mut queued = Vec::new();
+    while queued.len() < 64 {
+        match trellis::daemon::client::connect_until(&socket, std::time::Instant::now()) {
+            Ok(stream) => queued.push(stream),
+            Err(_) => break,
+        }
+    }
+    assert!(queued.len() < 64, "the accept queue never filled");
+    let output = bounded_pending(&home, &root);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("daemon_unavailable"),
+        "{}",
+        stderr(&output)
+    );
+    let hooked = hook_in(&home, &root, SESSION);
+    assert!(hooked.status.success() && hooked.stdout.is_empty());
+}

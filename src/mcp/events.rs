@@ -789,8 +789,9 @@ impl Subscription {
         self.kind
     }
 
-    /// Whether the kind was read since this subscription began, so that a later change is
-    /// pending for it (#1463).
+    /// Whether this subscription has its baseline (#1463): adopted at subscribe when the kind
+    /// was already observed, else taken from the owner's first reading after it. From then on a
+    /// change the owner publishes is pending for it.
     pub fn baselined(&self) -> bool {
         self.hub
             .lock()

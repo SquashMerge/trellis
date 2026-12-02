@@ -53,7 +53,11 @@ pub struct Poll {
     pub events: Vec<Value>,
     /// This poll registered the session: nothing published before it is delivered.
     pub registered: bool,
-    /// Every kind was read since the session registered, so a later change is pending for it.
+    /// Every one of the session's subscriptions has a baseline. A subscription adopts the hub's
+    /// current state at registration when its kind is already observed (another subscription
+    /// keeps it read), so a session can be ready at its first poll with no reading after it;
+    /// otherwise it takes the owner's next reading. From then on, a change the owner publishes
+    /// is pending for the session.
     pub ready: bool,
 }
 
@@ -373,6 +377,24 @@ mod tests {
         read_all(&hub, 4, "stale", &[]);
         read_all(&hub, 5, "fresh", &[]);
         let events = sessions.poll("s", "key", None, now).events;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["name"], "evidence.fresh");
+    }
+
+    /// `ready` means every subscription has a baseline: when other subscriptions keep every
+    /// kind observed, a new session adopts their state at registration and is ready at once,
+    /// with no reading after it; a later change is pending for it.
+    #[test]
+    fn a_session_is_ready_at_registration_when_every_kind_is_already_observed() {
+        let hub = Arc::new(EventHub::default());
+        let now = Instant::now();
+        let mut sessions = HookSessions::default();
+        register(&mut sessions, "earlier", &hub, now);
+        read_all(&hub, 1, "stale", &[]);
+        let first = register(&mut sessions, "later", &hub, now);
+        assert!(first.registered && first.ready && first.events.is_empty());
+        read_all(&hub, 2, "fresh", &[]);
+        let events = sessions.poll("later", "key", None, now).events;
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["name"], "evidence.fresh");
     }
