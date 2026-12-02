@@ -14,7 +14,9 @@
 //!   `[dev-dependencies]` (or `[dev_dependencies]`; also under `[target.*]`) whose `path`, or
 //!   the root `[workspace.dependencies]` entry it inherits with `workspace = true`, is that
 //!   member's directory. A renamed dependency (`package = "..."`) binds its key; otherwise it binds
-//!   the target's crate name. A binary crate binds its own package's library by crate name.
+//!   the target's crate name. With `workspace = true` the inherited entry's `package` decides,
+//!   and a member-side `package` is ignored, as Cargo ignores it (#1458, [`declaration`]). A
+//!   binary crate binds its own package's library by crate name.
 //! - Two members with one package name, two library roots claiming one file, or one name bound
 //!   to two crates prove nothing, so those paths stay unknown.
 //! - Each member's manifest also supplies the external packages its crate roots bind
@@ -407,6 +409,39 @@ pub(super) fn dependency_tables(table: &toml::Table) -> Vec<(String, &toml::Tabl
         .collect()
 }
 
+/// What one dependency entry of a member declares, as Cargo reads it.
+pub(super) enum Declaration<'a> {
+    /// The entry itself; a `path` in it is relative to the member's directory.
+    Own(&'a toml::Value),
+    /// The root `[workspace.dependencies]` entry of the same key, which the member inherits
+    /// with `workspace = true`; a `path` in it is relative to the checkout root. Its `package`
+    /// applies, and a member-side `package` beside `workspace = true` is ignored.
+    Inherited(&'a toml::Value),
+}
+
+/// What the dependency entry `value` of `key` declares, given the root's
+/// `[workspace.dependencies]`. Shared by #772's member-to-member bindings and #1265's
+/// external packages (#1458). Only `workspace = true` inherits, and only from an entry that
+/// does not itself say `workspace`; any other `workspace` value, a missing entry and such an
+/// entry prove nothing (`None`).
+pub(super) fn declaration<'a>(
+    key: &str,
+    value: &'a toml::Value,
+    inherited: Option<&'a toml::Table>,
+) -> Option<Declaration<'a>> {
+    match value.as_table().and_then(|table| table.get("workspace")) {
+        None => Some(Declaration::Own(value)),
+        Some(toml::Value::Boolean(true)) => {
+            let entry = inherited?.get(key)?;
+            match entry.as_table() {
+                Some(entry) if entry.contains_key("workspace") => None,
+                _ => Some(Declaration::Inherited(entry)),
+            }
+        }
+        Some(_) => None,
+    }
+}
+
 impl Workspace {
     pub(super) fn new(
         manifests: &[ManifestInput],
@@ -498,45 +533,33 @@ impl Workspace {
                 .and_then(|w| w.get("dependencies"))
                 .and_then(toml::Value::as_table);
             // The member a dependency declaration names, when it is a unique workspace member.
-            let target =
-                |dir: &str, key: &str, declaration: &toml::Table| -> Option<(usize, bool)> {
-                    let mut package = declaration.get("package");
-                    let path = match declaration.get("workspace") {
-                        None => join(dir, declaration.get("path")?.as_str()?)?,
-                        // Only `workspace = true` inherits, and only from an entry that does
-                        // not itself say `workspace`; any other form proves nothing (#1265).
-                        Some(toml::Value::Boolean(true)) => {
-                            let shared = inherited?.get(key)?.as_table()?;
-                            if shared.contains_key("workspace") {
-                                return None;
-                            }
-                            // Cargo ignores a member-side `package` beside `workspace = true`.
-                            package = shared.get("package");
-                            join("", shared.get("path")?.as_str()?)?
-                        }
-                        Some(_) => return None,
-                    };
-                    let renamed = package.is_some();
-                    let package = match package {
-                        Some(package) => package.as_str()?,
-                        None => key,
-                    };
-                    let index = *by_dir.get(&path)?;
-                    let owners = by_package.get(package)?;
-                    (owners.as_slice() == [index]).then_some((index, renamed))
+            // With `workspace = true`, the inherited entry's `package` and `path` decide (#1458).
+            let target = |dir: &str, key: &str, value: &toml::Value| -> Option<(usize, bool)> {
+                let (declaration, dir) = match declaration(key, value, inherited)? {
+                    Declaration::Own(value) => (value.as_table()?, dir),
+                    Declaration::Inherited(entry) => (entry.as_table()?, ""),
                 };
+                let path = join(dir, declaration.get("path")?.as_str()?)?;
+                let package = declaration.get("package");
+                let renamed = package.is_some();
+                let package = match package {
+                    Some(package) => package.as_str()?,
+                    None => key,
+                };
+                let index = *by_dir.get(&path)?;
+                let owners = by_package.get(package)?;
+                (owners.as_slice() == [index]).then_some((index, renamed))
+            };
             let mut bindings = Vec::with_capacity(tables.len());
             for (member, table) in &tables {
                 let mut bound: BTreeMap<String, BTreeSet<Option<usize>>> = BTreeMap::new();
                 for (_, deps) in dependency_tables(table) {
                     for (key, declaration) in deps {
                         super::owner_step(work, check)?;
-                        let Some(declaration) = declaration.as_table() else {
+                        let Some(entry) = declaration.as_table() else {
                             continue;
                         };
-                        if declaration.get("path").is_none()
-                            && declaration.get("workspace").is_none()
-                        {
+                        if entry.get("path").is_none() && entry.get("workspace").is_none() {
                             continue;
                         }
                         match target(&member.dir, key, declaration) {
@@ -933,6 +956,54 @@ mod tests {
         assert_eq!(
             ws.externs("s", &app),
             vec![("nested".to_owned(), None), ("off".to_owned(), None)]
+        );
+    }
+
+    /// #1458 acceptance: with `workspace = true`, the workspace entry's `package` binds the
+    /// key even when a member named by the member-side `package` exists; that `package` is
+    /// ignored, as in the #1265 external rule.
+    #[test]
+    fn workspace_true_ignores_a_member_side_package_that_names_another_member() {
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['crates/*']\n[workspace.dependencies]\nfoo = { path = 'crates/y', package = 'y' }\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[dependencies]\nfoo = { workspace = true, package = 'x' }\n",
+            ),
+            ("crates/x/Cargo.toml", "[package]\nname = 'x'\n"),
+            ("crates/y/Cargo.toml", "[package]\nname = 'y'\n"),
+        ]);
+        let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
+        assert_eq!(
+            ws.externs("s", &app),
+            vec![("foo".to_owned(), Some("crates/y/src/lib.rs"))]
+        );
+    }
+
+    /// Without `workspace = true`, a member-side `package` still applies: it must name the
+    /// member at the entry's `path`, and it makes the key the bound name (#1458).
+    #[test]
+    fn a_member_side_package_applies_without_workspace_true() {
+        let ws = workspace(&[
+            ("Cargo.toml", "[workspace]\nmembers = ['crates/*']\n"),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[dependencies]\nfoo = { path = '../y', package = 'y' }\nbar = { path = '../y', package = 'x' }\n",
+            ),
+            ("crates/x/Cargo.toml", "[package]\nname = 'x'\n"),
+            ("crates/y/Cargo.toml", "[package]\nname = 'y'\n"),
+        ]);
+        let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
+        assert_eq!(
+            ws.externs("s", &app),
+            vec![
+                // `x` is not the package at `../y`, so `bar` proves nothing.
+                ("bar".to_owned(), None),
+                ("foo".to_owned(), Some("crates/y/src/lib.rs")),
+            ]
         );
     }
 

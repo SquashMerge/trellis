@@ -1,4 +1,5 @@
 //! Package-level evidence only. This does not inspect installed libraries or bind members.
+use super::cargo_workspace::Declaration;
 use super::work::Work;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -1286,7 +1287,8 @@ impl RustPackages {
 
 /// What one dependency entry of a member declares. `workspace = true` takes the root's
 /// `[workspace.dependencies]` entry of the same key, its `package` included; a member-side
-/// `package` beside it is ignored, as Cargo ignores it.
+/// `package` beside it is ignored, as Cargo ignores it. #772's member-to-member bindings
+/// read the entry through the same [`super::cargo_workspace::declaration`] (#1458).
 fn declared(
     manifest: &ManifestInput,
     root: Option<&ManifestInput>,
@@ -1308,21 +1310,13 @@ fn declared(
             key: key.into(),
             version_constraint: version.map(str::to_owned),
         };
-    let inherits = match value {
-        toml::Value::Table(declaration) => match declaration.get("workspace") {
-            None => false,
-            Some(toml::Value::Boolean(true)) => true,
-            Some(_) => return Declared::Unproved,
-        },
-        _ => false,
+    let Some(declaration) = super::cargo_workspace::declaration(key, value, inherited) else {
+        return Declared::Unproved;
     };
-    let (source, evidence) = if inherits {
-        let (Some(entry), Some(root)) = (inherited.and_then(|deps| deps.get(key)), root) else {
+    let (source, evidence) = if let Declaration::Inherited(entry) = declaration {
+        let Some(root) = root else {
             return Declared::Unproved;
         };
-        if entry.get("workspace").is_some() {
-            return Declared::Unproved;
-        }
         let source = source(entry, "");
         let version = match source {
             Source::Package(_, version) => version,

@@ -1061,6 +1061,7 @@ Supported mapping is deliberately narrow:
   claimed twice, one name bound to two crates, a member manifest that is not valid
   TOML and a path dependency outside the members prove nothing and remain unknown.
   *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
+  *Amended by [#1458: #772 ignores a member-side package beside `workspace = true`](amendments/rules/1458-member-package-beside-workspace.md): an inherited entry's `package` and `path` decide the member binding.*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
