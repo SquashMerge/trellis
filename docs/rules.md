@@ -856,6 +856,7 @@ and version constraints are evidence, not identity. Unknown fields and invalid
 identifiers are located `invalid_rules` errors. Repeats within a layer deduplicate;
 two different layers selecting one external identity are a located ambiguity.
 These arrays share existing configuration collection/work bounds.
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `[[access_rules]]` select packages, npm scopes or layers and say which sources may use them; `npm_scope` and `layer` are not accepted in `deny` or `external`.*
 
 `[external_policy]` accepts only optional `deny`. An absent or empty list means no
 external bans. Every positively observed matching external edge emits a reserved
@@ -902,6 +903,7 @@ top-level key, a map of authored `[apps.<name>]` tables; see
 and `implements`. Keys combine with AND; entries within `paths` or `language`
 combine with OR. Languages are `java`, `rust`, `python`, `javascript`, `typescript`. Name patterns
 match the measured nullable name; null never receives an invented name.
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `access_rules` is a twelfth top-level key, whose IDs share one set with `[[rules]]`.*
 
 `extends` and `implements` **selectors** match direct header syntax spelling where
 the grammar distinguishes it, not resolved ancestry. An unavailable or unsupported
@@ -1411,6 +1413,7 @@ source set does not match. Portable targets are invalid for declaration rules. D
 closed-schema violations are located `invalid_rules` errors, not partial results.
 Module exceptions never accept package destinations, and `$external` has no
 exceptions; narrow a ban through a reviewed policy edit.
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): an access-rule ID takes the `$layers` file-pair form.*
 
 An exception keeps the underlying status, constraints, exact reference counts and
 evidence, sets `excepted=true` and records its original reason. It is excluded from
@@ -1911,6 +1914,7 @@ Evidence = {document:DocumentKey,revisionId:string,range:Range,
             owner?:SiteOwner|null,target?:ReferenceTarget|null,targetReason?:TargetReason|null}
 Counts = {comparable:UInt,conforms:UInt,deviates:UInt,unknown:UInt,excepted:UInt}
 ```
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): access-rule instances, in the same shape, beside `$layers` and `$external`.*
 
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the diff of two check evaluations, with new, fixed, unconfirmed and unchanged deviations.*
 

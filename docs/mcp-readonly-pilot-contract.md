@@ -20,6 +20,8 @@ Modern mode has **no** initialize/initialized exchange. Each request has `params
 
 *Amended by [#1437: Trellis usage skills through the MCP skills extension](amendments/mcp-readonly-pilot-contract/1437-usage-skills.md).*
 
+*Amended by [#1456: push events through the MCP Events extension](amendments/mcp-readonly-pilot-contract/1456-events-extension.md).*
+
 In modern mode, `tools/list` takes only protocol metadata and returns `{resultType:"complete",ttlMs:0,cacheScope:"private",tools:[<twelve catalog entries>]}`; after legacy initialization it takes no parameters other than an optional `_meta` and returns `{tools:[<twelve catalog entries>]}`. Both list twelve entries in catalog order without pagination or next cursor; supplied cursor is a protocol parameter error. Each entry has its closed input schema below and an output schema that is the success/error envelope union. Each advertises `readOnlyHint:true`, `destructiveHint:false`, `idempotentHint:true`, `openWorldHint:false`. These are hints, not permissions or a promise that repeat reads have the same basis. `tools/call` takes `{name,arguments,_meta}` in modern mode and `{name,arguments,_meta?}` in legacy mode. Both success and failure tool results contain `{resultType:"complete",isError:<boolean>,structuredContent:<full envelope>,content:[{type:"text",text:<summary>}]}` in modern mode; legacy results omit only `resultType`. `structuredContent` alone conforms to the tool’s closed output schema. The text is a deterministic UTF-8 summary of at most 512 bytes, **not** a JSON copy. Success uses `<tool>: <count> <items>[, truncated: <reason>]; full result in structuredContent.`; failure uses `<tool> failed: <code>: <message>`. For the original six tools, counts are one workspace for describe, the emitted number of symbols for find, one declaration for declaration, the emitted number of calls for outgoing and incoming, and the selected number of lines for read_source. Thus the item words are `workspace`, `symbols`, `declaration`, `calls`, and `lines`, respectively. Call graph counts the emitted `edges`. Search counts emitted `hits` and uses the item word `hits` in that summary template. The optional truncation clause appears only when `truncated:true`, and uses the exact `truncationReason`. Keep the full envelope, its evidence and all omission counts in `structuredContent`. Count the complete result, including both structured content and summary text plus LF, toward the 65536-byte frame cap.
 
 Legacy mode starts with MCP `initialize` carrying `protocolVersion`, `capabilities`, `clientInfo`; respond with `protocolVersion:"2025-11-25"`, `capabilities:{tools:{},prompts:{}}`, `serverInfo:{name:"trellis",version:<build-version>}`. A different requested revision receives this supported revision per legacy negotiation; an incompatible client must disconnect. Wait for `notifications/initialized` before tools or prompt list/call/get; then use negotiated connection state, not modern required metadata. Repeated initialize and premature tool requests fail `-32600`.
@@ -459,6 +461,7 @@ unchanged, as are the CLI and the browser.
   verbatim from the instance, and so is `destination` when the instance's rule is
   `$layers` or `$external` and its destination is non-null. `limit` is the
   instance's evidence count, `1 + omittedEvidence`, at most 50.
+  *Amended by [#1266: explain takes any instance's destination](amendments/mcp-readonly-pilot-contract/1266-access-rule-destinations.md): a non-null destination is copied for any rule.*
   - Sent back as given, these arguments validate. The explain answer lists that
     instance with up to `limit` evidence entries, all of them when the count is 50
     or less. A caller that chose a `workspace` for check adds the same one. It may
@@ -1111,6 +1114,7 @@ instance keeps exact `referenceCount`, status and constraints, and adds
 `omittedEvidence` (the number of evidence entries not shown). It is never a cap on
 edges, instances or counts. An out-of-range integer fails `range_too_large`. The
 `trellis rules check` CLI keeps every evidence entry.
+*Amended by [#1266: explain takes any instance's destination](amendments/mcp-readonly-pilot-contract/1266-access-rule-destinations.md): `destination` is valid with any rule.*
 
 **Paging (#448).** `paths` selects sources before anything is measured, so unrelated
 modules never consume response bytes. Each tool's arrays form one ordered sequence:

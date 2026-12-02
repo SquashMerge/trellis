@@ -204,14 +204,25 @@ pub fn parse(text: &str) -> Result<Config> {
     let test_features = test_features(text, raw.test_features)?;
     let specifiers = specifiers(text, raw.specifiers)?;
     let roles = parse_roles(text, raw.roles, &mut patterns)?;
-    let (rules, ids) = parse_rules(text, raw.rules, &roles)?;
-    let exceptions = parse_exceptions(text, raw.exceptions, &ids)?;
+    let (rules, mut ids) = parse_rules(text, raw.rules, &roles)?;
+    // #1266: access rules follow `[[rules]]` and share its one ID set.
+    let access_rules = super::access::parse_access_rules(
+        text,
+        raw.access_rules,
+        &layers,
+        &mut ids,
+        &mut patterns,
+    )?;
+    let access_ids: BTreeSet<String> = access_rules.iter().map(|rule| rule.id.clone()).collect();
+    let exceptions = parse_exceptions(text, raw.exceptions, &ids, &access_ids)?;
     Ok(Config {
         text: text.into(),
         content_hash: hex::encode(Sha256::digest(text.as_bytes())),
         layers,
         roles,
         rules,
+        access_index: super::access::AccessIndex::new(&access_rules),
+        access_rules,
         exceptions,
         peers,
         shared_outbound,
@@ -258,6 +269,7 @@ fn decode(text: &str) -> Result<Raw> {
         raw.layers.len(),
         raw.roles.len(),
         raw.rules.len(),
+        raw.access_rules.len(),
         raw.exceptions.len(),
         raw.apps.len(),
     ]
@@ -601,16 +613,24 @@ fn parse_constraint(
 }
 /// What makes an exception a duplicate: its rule, target and destination.
 type ExceptionKey = (String, ExceptionTarget, Option<ExceptionTarget>);
-/// The `[[exceptions]]` entries, each naming `$layers` or one of the rule `ids`.
+/// The `[[exceptions]]` entries, each naming `$layers` or one of the rule `ids`, of which
+/// `access` are access-rule IDs (#1266).
 fn parse_exceptions(
     text: &str,
     raw: Vec<Spanned<RawException>>,
     ids: &BTreeSet<String>,
+    access: &BTreeSet<String>,
 ) -> Result<Vec<Exception>> {
     let mut exceptions = Vec::new();
     let mut exception_keys = BTreeSet::new();
     for raw in raw {
-        exceptions.push(parse_exception(text, &raw, ids, &mut exception_keys)?);
+        exceptions.push(parse_exception(
+            text,
+            &raw,
+            ids,
+            access,
+            &mut exception_keys,
+        )?);
     }
     Ok(exceptions)
 }
@@ -618,6 +638,7 @@ fn parse_exception(
     text: &str,
     raw: &Spanned<RawException>,
     ids: &BTreeSet<String>,
+    access: &BTreeSet<String>,
     exception_keys: &mut BTreeSet<ExceptionKey>,
 ) -> Result<Exception> {
     let e = raw.get_ref();
@@ -630,13 +651,15 @@ fn parse_exception(
             "unknown exception rule",
         ));
     }
+    // `$layers` and access rules (#1266) take a file pair; declaration rules a declaration.
+    let pair = e.rule.get_ref() == "$layers" || access.contains(e.rule.get_ref());
     let kind = match (
-        e.rule.get_ref().as_str(),
+        pair,
         e.target.get_ref(),
         e.destination.as_ref().map(Spanned::get_ref),
     ) {
         (
-            "$layers",
+            true,
             ExceptionTarget::ModulePath(source),
             Some(ExceptionTarget::ModulePath(destination)),
         ) if source.valid() && destination.valid() => ExceptionKind::ModulePair {
@@ -644,9 +667,7 @@ fn parse_exception(
             destination: destination.clone(),
             span: raw.span(),
         },
-        (rule, ExceptionTarget::Native(target), None)
-            if rule != "$layers" && target_valid(target) =>
-        {
+        (false, ExceptionTarget::Native(target), None) if target_valid(target) => {
             ExceptionKind::Declaration(target.wire())
         }
         _ => {
@@ -655,7 +676,7 @@ fn parse_exception(
                 raw.span(),
                 "reference",
                 "token",
-                "layer exceptions require two literal language/path endpoints; declaration exceptions require one native identity",
+                "layer and access-rule exceptions require two literal language/path endpoints; declaration exceptions require one native identity",
             ));
         }
     };

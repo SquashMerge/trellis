@@ -560,7 +560,8 @@ impl EvidenceResponse {
             }
             None => None,
         };
-        let references = crate::references::project_where(
+        let references = crate::rules::project_for_rules(
+            &config.into_iter().collect::<Vec<_>>(),
             &snapshot,
             &parsed.paths,
             parsed.prefix.as_deref(),
@@ -1079,7 +1080,8 @@ impl EvidenceResponse {
         let snapshot = self
             .architecture_snapshot(Some(pin), check)
             .map_err(|error| self.store.report_index_failure(error))?;
-        let references = crate::references::project_where(
+        let references = crate::rules::project_for_rules(
+            &[base, proposed],
             &snapshot,
             &[],
             None,

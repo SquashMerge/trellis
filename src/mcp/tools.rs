@@ -501,8 +501,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         (_, "destination") => {
             "`destination` must be the destination object from a trellis_rules_check \
              instance: {sourceSetId, language, path, sid} or {kind:\"externalPackage\", \
-             sourceSetId, language, package, standardLibrary}, and only for $layers or \
-             $external"
+             sourceSetId, language, package, standardLibrary}"
         }
         ("trellis_search_symbols", "query") => {
             "`query` must be a nonempty string of at most 1024 bytes"
@@ -804,10 +803,11 @@ fn explain_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     {
         return Err(r.object("target", "target:string"));
     }
+    // #1266: any rule's instance may carry a destination; one that no instance of the rule
+    // has is `not_found`.
     if !o
         .get("destination")
         .is_none_or(super::architecture::valid_destination)
-        || (!matches!(rule, "$layers" | "$external") && o.contains_key("destination"))
     {
         return Err(r.object("destination", "destination:string"));
     }

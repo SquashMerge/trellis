@@ -319,8 +319,23 @@ impl ArchitectureCore {
         sample_limit: usize,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
-        self.references
-            .select_where(paths, None, None, test_features, sample_limit, check)
+        self.references.select_classified(
+            paths,
+            None,
+            None,
+            test_features,
+            sample_limit,
+            self.call_classifier(),
+            check,
+        )
+    }
+    /// The classifier of the rules part's `within` access rules (#1266), when it has one:
+    /// a projection for rules evaluation classifies every call site with it.
+    fn call_classifier(&self) -> Option<&dyn crate::references::CallClassifier> {
+        self.rules
+            .as_ref()
+            .and_then(|part| part.base.as_ref().ok())
+            .and_then(RulesBase::call_classifier)
     }
     /// The references of one read's sources: its `paths` under its `prefix` (#837), and in
     /// `files` when given (#851).
@@ -331,12 +346,13 @@ impl ArchitectureCore {
         test_features: &[String],
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
-        self.references.select_where(
+        self.references.select_classified(
             &parsed.paths,
             parsed.prefix.as_deref(),
             files,
             test_features,
             parsed.sample_limit,
+            self.call_classifier(),
             check,
         )
     }

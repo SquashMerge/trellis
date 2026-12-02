@@ -1057,6 +1057,7 @@ fn architecture_inputs_are_closed_and_prompt_is_private() {
         ),
         Ok(())
     );
+    // #1266: any rule's instance may carry a destination.
     assert_eq!(
         validate(
             "trellis_rules_explain",
@@ -1064,7 +1065,7 @@ fn architecture_inputs_are_closed_and_prompt_is_private() {
                 &json!({"schemaVersion":1,"rule":"named","target":identity,"destination":identity})
             )
         ),
-        Err("invalid_request")
+        Ok(())
     );
     assert_eq!(
         validate(

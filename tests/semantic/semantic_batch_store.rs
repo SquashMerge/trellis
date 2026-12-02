@@ -15325,3 +15325,135 @@ fn corrupt_retained_proof_takes_the_typed_path() {
         }
     }
 }
+
+/// The rules file of the #1266 real-producer cases: every file of `root` is one layer
+/// whose files may not call each other.
+const QUIET_RULES: &str = "version = 1\n[layers.l]\norder = 1\npaths = [\"src/**\"]\n[[access_rules]]\nid = \"quiet\"\nselect = [{ layer = \"l\" }]\nwithin = \"forbid_calls\"\n";
+
+/// The call sites of the production edge from `source` to `destination` at `pin`.
+fn edge_calls(world: &World, pin: IndexPin, source: &str, destination: &str) -> u64 {
+    let response = world.store.evidence_response().unwrap();
+    let references = response
+        .architecture_response("references", &json!({"expectedBasis":pin}), &mut || Ok(()))
+        .unwrap();
+    let references = response.finish(references).unwrap();
+    references["production"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["source"]["path"] == source && edge["target"]["path"] == destination)
+        .map_or(0, |edge| edge["kindCounts"]["call"].as_u64().unwrap())
+}
+
+/// `rules check` at `pin`: the `quiet` instances as (source, destination, status), and the
+/// number of calls the access limitation says were not judged.
+fn quiet_check(world: &World, pin: IndexPin) -> (Vec<(String, String, String)>, String) {
+    let response = world.store.evidence_response().unwrap();
+    let check = response
+        .architecture_response("check", &json!({"expectedBasis":pin}), &mut || Ok(()))
+        .unwrap();
+    let check = response.finish(check).unwrap();
+    let mut rows: Vec<_> = check["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["rule"] == "quiet")
+        .map(|row| {
+            (
+                row["target"]["path"].as_str().unwrap().to_owned(),
+                row["destination"]["path"].as_str().unwrap().to_owned(),
+                row["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    rows.sort();
+    let limitation = check["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.starts_with("Access rules:"))
+        .unwrap()
+        .to_owned();
+    (rows, limitation)
+}
+
+// Real rust-analyzer 1.99.1 output for `tests/fixtures/scip-rust-analyzer-inheritance/workspace`,
+// metadata dropped as for `RUST_ANALYZER` (#1266): `impl T for X` in its own file, and an
+// inherent `impl X` method calling T's provided method and a free function.
+const RUST_ANALYZER_INHERITANCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/scip-rust-analyzer-inheritance"
+);
+
+/// #1266 with real rust-analyzer bindings: the call to the provided method of a trait that
+/// `impl T for X` gives the caller's type is exempt, and the call to a free function in
+/// another file of the layer deviates.
+#[test]
+fn real_rust_analyzer_inherited_trait_method_is_exempt_within_a_layer() {
+    let world = world(|root| {
+        copy_tree(
+            &Path::new(RUST_ANALYZER_INHERITANCE).join("workspace"),
+            root,
+        );
+        fs::create_dir_all(root.join(".trellis")).unwrap();
+        fs::write(root.join(".trellis/rules.toml"), QUIET_RULES).unwrap();
+    });
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    let docs = fixture.paths("rust");
+    let ordinal = fixture.artifact("rust", docs);
+    fixture.override_artifact_raw(
+        ordinal,
+        rust_analyzer_artifact_of(&world, RUST_ANALYZER_INHERITANCE),
+    );
+    let (pin, admitted, _) = world.publish(&world.write(&fixture)).unwrap();
+    drop(admitted);
+    // The bound call to the provided method is an edge's call, and it is exempt.
+    assert_eq!(edge_calls(&world, pin, "src/l/y.rs", "src/l/t.rs"), 1);
+    let (rows, limitation) = quiet_check(&world, pin);
+    assert_eq!(
+        rows,
+        [(
+            "src/l/y.rs".to_owned(),
+            "src/l/f.rs".to_owned(),
+            "deviates".to_owned()
+        )],
+        "{limitation}"
+    );
+    assert!(
+        limitation.starts_with("Access rules: 0 unresolved references and 0 calls"),
+        "{limitation}"
+    );
+}
+
+/// #1266 with real scip-typescript 0.4.0 bindings: `this.m()` inherited from the base class
+/// is exempt, and the call to a free function in another file of the layer deviates.
+#[test]
+fn real_scip_typescript_inherited_method_is_exempt_within_a_layer() {
+    let files = ["src/base.ts", "src/util.ts", "src/a.ts"];
+    let (world, _) = real_fixture_world("issue1266-typescript-inheritance", &files);
+    fs::create_dir_all(world.root.join(".trellis")).unwrap();
+    fs::write(world.root.join(".trellis/rules.toml"), QUIET_RULES).unwrap();
+    let (pin, _) = publish_real_fixture_as(
+        &world,
+        "issue1266-typescript-inheritance",
+        &files,
+        "typescript",
+    );
+    // The bound `this.m()` is an edge's call, and it is exempt.
+    assert_eq!(edge_calls(&world, pin, "src/a.ts", "src/base.ts"), 1);
+    let (rows, limitation) = quiet_check(&world, pin);
+    assert_eq!(
+        rows,
+        [(
+            "src/a.ts".to_owned(),
+            "src/util.ts".to_owned(),
+            "deviates".to_owned()
+        )],
+        "{limitation}"
+    );
+    assert!(
+        limitation.starts_with("Access rules: 0 unresolved references and 0 calls"),
+        "{limitation}"
+    );
+}

@@ -41,6 +41,7 @@ portable exception key, so a change of source set or module SID is not a change.
 declaration-rule instance is identified by its rule, source `{language,path}` and
 declaration SID. Renames are not detected: a moved file's deviations are fixed under the
 old path and new under the new one.
+*Amended by [#1266: access rules](1266-access-rules.md): an access-rule instance is a pair, identified as `$layers` is.*
 
 ## Classification
 
