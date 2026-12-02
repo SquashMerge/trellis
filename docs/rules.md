@@ -17,6 +17,9 @@ for transport, attribution and limits.
 
 ## Start with reviewed layers
 
+For copyable, validated starting points for seven common stacks, see
+[Starter architecture templates](rules-starter-templates.md).
+
 ```toml
 version = 1
 
