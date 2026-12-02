@@ -4,7 +4,7 @@
 - **Owner ruling:** `[layer_policy] unassigned = "forbid"` makes each unassigned production file a deviating instance of the reserved rule `$unassigned`, with the file's module as its target and a null destination. A file counts unless its stored file-module role is test, across the whole checkout, not only under app roots. `--path` narrows it as usual. Files in `production = false` layers are assigned, so they don't count. There is no wire change and no `unassignedFiles` array (owner ruling 2026-11-20, item 6, on the Combine rules-language request; recorded on [#1267](https://github.com/SquashMerge/trellis/issues/1267))
 - **Date:** 2026-11-20
 - **Supervisor ruling:** within owner item 6, a `$unassigned` instance is definite, so the rules diff classifies it new or fixed unconditionally (2026-12-02, on the review of [PR #1488](https://github.com/SquashMerge/trellis/pull/1488))
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-20 ruling item 6 on #1267 and the supervisor's narrow rulings within it ($unassigned takes no exceptions; it is definite in the #1373 diff).
 - **Amends:** [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Check and explain data](../../rules.md#check-and-explain-data), [Identity](1373-rules-diff.md#identity), [Classification](1373-rules-diff.md#classification), [Ratchet](1266-access-rules.md#ratchet)
 
 `[layer_policy]` gains a third key, `unassigned`, whose value is `"allow"` or `"forbid"`.
