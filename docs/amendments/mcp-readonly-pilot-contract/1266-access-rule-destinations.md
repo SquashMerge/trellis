@@ -3,7 +3,7 @@
 - **Issue:** [#1266](https://github.com/SquashMerge/trellis/issues/1266)
 - **Owner ruling:** access-rule instances carry their destination on explain, as `$layers` and `$external` do (owner ruling 2026-11-20, item 2; recorded on [#1266](https://github.com/SquashMerge/trellis/issues/1266))
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1266 rulings (2026-11-20 items 2 and 7; 2026-12-01 on design revs. 1–2, including Rust inheritance exemptions).
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [Amendment (#769)](../../mcp-readonly-pilot-contract.md#amendment-769-rules-tools-point-to-the-next-call)
 
 `trellis_rules_explain` accepts `destination` with any `rule`; the input schema no longer

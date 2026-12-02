@@ -3,7 +3,7 @@
 - **Issue:** [#1266](https://github.com/SquashMerge/trellis/issues/1266)
 - **Owner ruling:** F2 becomes `[[access_rules]]`: `select` names external identities (including `npm_scope`) or native destination layers; sources use `allow_only_from` / `forbid_from` as layer names or path globs; each observed production edge into a selected destination is one instance, deviating when its source isn't allowed; no order, so it is app-independent; an unproved destination stays unknown, test sites go to `testOnly`; the `$` prefix is reserved for its IDs (owner rulings 2026-11-20, items 2 and 7, on the Combine rules-language request). On 2026-12-01 the owner ruled: plain-string sources; one counted limitation for what is not judged; apps deferred; the ratchet change inside this issue; calls within a layer can be forbidden, with calls to inherited members exempt and not judged when inheritance can't be proved; the file is the unit; file-pair exceptions are allowed; functions passed as values are not calls (recorded on [#1266](https://github.com/SquashMerge/trellis/issues/1266))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1266 rulings (2026-11-20 items 2 and 7; 2026-12-01 on design revs. 1–2, including Rust inheritance exemptions).
 - **Amends:** [Roles and constraints](../../rules.md#roles-and-constraints), [External package policy](../../rules.md#external-package-policy), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Check and explain data](../../rules.md#check-and-explain-data), [Identity](1373-rules-diff.md#identity)
 
 `access_rules` is a twelfth optional top-level key: an array of at most 1,024 tables. It
@@ -88,8 +88,11 @@ count. Each call is judged, exempt, or not judged:
     (`impl<A> T for X<A>`). `impl T for X<u8>`, a bounded parameter, a where clause, or a
     bare `X` whose declaration has a defaulted parameter (`struct X<T = u8>`) cover only some
     instantiations: such a trait impl leaves X's closure incomplete, and the members and
-    callers of such an inherent impl belong to no proved type, so a call to or from them
-    is not judged and never exempt as the caller's own type's.
+    callers of such an inherent impl belong to no proved type. Only a call whose class
+    depends on that owner type is affected: a call from such a method to another type's
+    member, or from a method of a type to such a member, is not judged, and never exempt
+    as the caller's own type's. A call from such a method to a target that is not a
+    member of a type, and a call from a free function, are judged as before.
   - A Rust trait's default or declared method is a member of the trait. A method of
     `impl T for Y` is a member of `Y`.
 - **Not judged:** the caller is inside a type, and either the call has no bound internal
