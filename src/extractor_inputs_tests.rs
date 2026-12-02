@@ -177,6 +177,10 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
     ),
     ("src/rules.rs", "read-time architecture rules"),
     (
+        "src/rules/inheritance.rs",
+        "read-time Rust impl and trait headers of access rules' inheritance exemption",
+    ),
+    (
         "src/syntax_bounds.rs",
         "read-time traversal bounds of parsed trees",
     ),
