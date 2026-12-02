@@ -582,6 +582,11 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     let path_apps = envelope["data"]
         .as_object_mut()
         .and_then(|data| data.remove(crate::rules::PATH_APPS));
+    // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
+    // tools answer only the limitation's total.
+    if let Some(data) = envelope["data"].as_object_mut() {
+        data.remove(crate::rules::UNJUDGED_CALLS);
+    }
     if name == "trellis_references" {
         envelope["data"]["groupBy"] = json!(match &group {
             None => "file",
@@ -2158,7 +2163,9 @@ mod tests {
                 "counts":counts,"testCounts":counts,
                 "apps":[{"name":"a","source":"manifest","manifest":"Cargo.toml","counts":counts}],"noApp":{"counts":counts},
                 "unassigned":[{"path":"loose.rs"}],
-                "unassignedFileCount":1,"partialFiles":[],"limitations":[]}),
+                "unassignedFileCount":1,"partialFiles":[],"limitations":[],
+                "unjudgedCalls":[{"target":{"sourceSetId":"app","language":"rust",
+                    "path":"src/m000.rs","sid":format!("sid:v1:{:032x}", 0)},"calls":2}]}),
         );
         whole["workspace"] = json!("/checkout");
         whole["catchingUp"] = json!(false);
@@ -2597,6 +2604,21 @@ mod tests {
             explain[0]["instances"].as_array().unwrap()[..],
             instances[..]
         );
+    }
+
+    /// #1475: the per-source unjudged calls are the CLI's; no check or explain page has them.
+    #[test]
+    fn rules_pages_leave_out_the_unjudged_calls() {
+        let (instances, test_only) = buried_deviations();
+        let whole = rules_envelope(instances, test_only);
+        assert!(whole["data"][crate::rules::UNJUDGED_CALLS].is_array());
+        for name in ["trellis_rules_check", "trellis_rules_explain"] {
+            let pages = rules_pages(name, &whole, json!({"schemaVersion":1}));
+            assert!(pages.len() > 1, "{name}");
+            for data in pages {
+                assert!(data.get(crate::rules::UNJUDGED_CALLS).is_none(), "{name}");
+            }
+        }
     }
 
     /// #714: pages of the status-ordered check concatenate to every instance and
