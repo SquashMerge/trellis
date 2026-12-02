@@ -397,14 +397,18 @@ impl<'w> Document<'w, '_> {
             stack.extend(super::js::children(part));
         }
         let (_, method) = self.read(&form, &requested, budget)?;
-        let text = match &form {
-            Form::Wrapper(wrapper) => match &wrapper.prefix {
-                Some(prefix) => join(prefix, &text),
-                None => text,
+        // A configured prefix cannot turn a foreign or unknown argument into a path.
+        let path = match rooted(&text, ClientPrefix::Joined) {
+            Path::Read(text, prefix) => match &form {
+                Form::Wrapper(wrapper) => match &wrapper.prefix {
+                    Some(added) => Path::Read(join(added, &text), prefix),
+                    None => Path::Read(text, prefix),
+                },
+                _ => Path::Read(text, prefix),
             },
-            _ => text,
+            path => path,
         };
-        Ok(Some((rooted(&text, ClientPrefix::Joined), method)))
+        Ok(Some((path, method)))
     }
 
     /// Only literal strings and exact parameter bindings contribute concrete text.
@@ -1053,6 +1057,41 @@ fn router() -> Router {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn local_wrapper_prefix_does_not_manufacture_rooted_paths() {
+        let client = r#"
+const call = (p) => apiFetch(p);
+call(dynamic);
+call("items");
+call("https://elsewhere.example/x");
+call("/health");
+"#;
+        let server = r#"
+async fn h() {}
+fn router() -> Router { Router::new().route("/api/{*rest}", get(h)) }
+"#;
+        let found = extract_all(
+            &snapshot(&[("src/http.rs", server), ("web/app.js", client)]),
+            &[crate::rules::InterfaceWrapper {
+                callee: "apiFetch".into(),
+                method: crate::rules::WrapperMethod::Options(1),
+                prefix: Some("/api".into()),
+                root: ".".into(),
+                app: None,
+            }],
+            &Default::default(),
+            &mut Work::new(usize::MAX),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        // The body remains unreadable; only the rooted positive control adds a row.
+        assert_eq!(found.calls.len(), 2);
+        assert_eq!(found.calls[0].path_template, None);
+        assert!(found.matched[0].is_none());
+        assert_eq!(found.calls[1].path_template.as_deref(), Some("/api/health"));
+        assert!(found.matched[1].is_some());
     }
 
     #[test]
