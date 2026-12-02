@@ -31,6 +31,7 @@ fn standalone_runtime(tmp: &Path) -> (std::path::PathBuf, Arc<ActiveResources>, 
         pickup: crate::producer::pickup::PickupOwner::default(),
         producer: crate::producer::run::ProducerOwner::default(),
         auto_run: crate::producer::auto::AutoRunOwner::default(),
+        events: super::runtime_events::EventOwner::default(),
         resident: crate::producer::resident::ResidentOwner::default(),
         view_requests: Default::default(),
         mcp_clock_skew_ms: std::sync::atomic::AtomicU64::new(0),
@@ -746,6 +747,7 @@ mod auto_run_admission {
             spawn: auto::thread_spawner(),
             closed: closed.clone(),
             published: Default::default(),
+            status_listener: Default::default(),
         };
         let decider = std::thread::spawn(move || auto::run_loop(deps));
         launch_reached

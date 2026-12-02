@@ -148,12 +148,14 @@ impl<'a> SideView<'a> {
             let (language, path) = path_of(target)?;
             let rule = text(instance, "rule")?.to_owned();
             let destination = &instance["destination"];
-            let layer_rule = matches!(rule.as_str(), "$layers" | "$external");
+            // A pair: a `$` rule's instance, or any with a destination, such as an access
+            // rule's (#1266). A declaration rule's instance is its declaration.
+            let pair = rule.starts_with('$') || !destination.is_null();
             let key = Key {
                 source_path: path.clone(),
                 source_language: language.clone(),
                 destination: portable_destination(destination)?.to_string(),
-                sid: if layer_rule {
+                sid: if pair {
                     String::new()
                 } else {
                     text(target, "sid")?.to_owned()
@@ -302,9 +304,8 @@ fn sample(instance: &Value) -> Value {
 fn next_call(instance: &Value, pin: &Value) -> Value {
     let mut arguments = json!({"schemaVersion":1,"expectedBasis":pin,
         "rule":instance["rule"],"target":instance["target"]});
-    if matches!(instance["rule"].as_str(), Some("$layers" | "$external"))
-        && !instance["destination"].is_null()
-    {
+    // #1266: any rule's instance with a destination is selected by it.
+    if !instance["destination"].is_null() {
         arguments["destination"] = instance["destination"].clone();
     }
     json!({"tool":"trellis_rules_explain","arguments":arguments})

@@ -17,10 +17,12 @@ pub fn mcp_identity() -> &'static str {
     IDENTITY.get_or_init(|| {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"trellis-mcp-relay-v1\0");
+        // v2: the relay forwards push event streams (#1456).
+        hash.update(b"trellis-mcp-relay-v2\0");
         hash.update(
             serde_json::to_vec(&crate::mcp::catalog::entries()).expect("static MCP catalog"),
         );
+        hash.update(serde_json::to_vec(&crate::mcp::events::list()).expect("static event list"));
         hex::encode(hash.finalize())
     })
 }

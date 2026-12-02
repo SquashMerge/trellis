@@ -60,7 +60,7 @@
         },
         "watcherDegraded": false,
         "languages": [],
-        "toolVersion": 39,
+        "toolVersion": 40,
         "schemaVersion": 1,
         "apps": {
           "state": "unavailable",
@@ -411,7 +411,8 @@
             "prompts": {},
             "resources": {},
             "extensions": {
-              "io.modelcontextprotocol/skills": {}
+              "io.modelcontextprotocol/skills": {},
+              "io.modelcontextprotocol/events": {}
             }
           },
           "_meta": {

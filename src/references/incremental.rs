@@ -691,10 +691,12 @@ pub(super) fn patch_source_targets<'a>(
     targets: &mut BTreeMap<usize, TargetDocument<'a>>,
 ) -> Result<SourceReferences> {
     let mut found = retained.clone();
-    let sampled = found
-        .edges
-        .values_mut()
-        .flat_map(|edge| edge.calls.iter_mut().chain(&mut edge.others));
+    let sampled = found.edges.values_mut().flat_map(|edge| {
+        edge.calls
+            .iter_mut()
+            .chain(&mut edge.others)
+            .chain(&mut edge.witnesses)
+    });
     for site in sampled.chain(found.unresolved.iter_mut().map(|(site, _)| site)) {
         if let Some(target) = &mut site.target {
             let document = *read
@@ -754,10 +756,12 @@ pub(super) fn rebase_source(
         Arc<BTreeMap<String, Value>>,
     > = std::collections::HashMap::new();
     let projection = semantic.projection.as_ref();
-    let sampled = found
-        .edges
-        .values_mut()
-        .flat_map(|edge| edge.calls.iter_mut().chain(&mut edge.others));
+    let sampled = found.edges.values_mut().flat_map(|edge| {
+        edge.calls
+            .iter_mut()
+            .chain(&mut edge.others)
+            .chain(&mut edge.witnesses)
+    });
     for site in sampled.chain(found.unresolved.iter_mut().map(|(site, _)| site)) {
         if let Some(proof) = site.semantic_metadata.derived_proof()? {
             site.provenance_id = Some(proof.provenance_id(&reading.native));

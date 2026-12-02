@@ -3,7 +3,7 @@
 - **Issue:** [#1459](https://github.com/SquashMerge/trellis/issues/1459)
 - **Owner ruling:** `trellis rules diff --base-workspace <path>` makes the base side another Git worktree, indexed by the same daemon at its own commit; each side is evaluated under its own `.trellis/rules.toml`, read once per side; each worktree is a normal checkout to the daemon, with no special retention; an MCP argument only if useful (owner, 2026-12-01; recorded on [#1459](https://github.com/SquashMerge/trellis/issues/1459))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements #1459 as filed (the owner's 2026-12-01 follow-up to #1373) and follows #1373's ratified diff rules.
 - **Amends:** [Inputs](1373-rules-diff.md#inputs), [Answer](1373-rules-diff.md#answer)
 
 The [#1373 rules diff](1373-rules-diff.md) compares two retained revisions of one checkout.

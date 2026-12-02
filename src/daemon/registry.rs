@@ -41,9 +41,11 @@ mod registration;
 mod runtime_architecture;
 pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
+mod runtime_events;
 mod runtime_mcp;
 mod runtime_search;
 mod selection;
+pub use selection::event_checkout;
 #[cfg(feature = "test-support")]
 mod test_support;
 
@@ -212,6 +214,11 @@ pub struct CheckoutRegistry {
     test_architecture_on_demand: bool,
     /// `[daemon] compress_kept_documents` (#1430), for every checkout's Architecture owner.
     compress_kept_documents: bool,
+    /// Each checkout's MCP event state and subscriptions (#1456), by root key. The registry
+    /// holds a hub only weakly: the checkout's active runtime and each live subscription keep
+    /// it, so a subscription registers interest whether or not the checkout is active, never
+    /// activates it, and leaves nothing behind once its interest and the runtime are gone.
+    event_hubs: HashMap<String, std::sync::Weak<crate::mcp::events::EventHub>>,
 }
 
 impl Default for CheckoutRegistry {
@@ -250,7 +257,30 @@ impl CheckoutRegistry {
             #[cfg(feature = "test-support")]
             test_architecture_on_demand: false,
             compress_kept_documents: false,
+            event_hubs: HashMap::new(),
         }
+    }
+
+    /// The checkout's MCP event hub (#1456), created on first use. It opens nothing. Entries
+    /// whose hub nobody holds any more are forgotten here.
+    pub fn event_hub(&mut self, key: &str) -> Arc<crate::mcp::events::EventHub> {
+        self.event_hubs.retain(|_, hub| hub.strong_count() > 0);
+        if let Some(hub) = self.event_hubs.get(key).and_then(std::sync::Weak::upgrade) {
+            return hub;
+        }
+        let hub = Arc::new(crate::mcp::events::EventHub::default());
+        self.event_hubs.insert(key.to_owned(), Arc::downgrade(&hub));
+        hub
+    }
+
+    /// The event hubs something still holds (#1456).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn event_hubs_for_tests(&mut self) -> Vec<String> {
+        self.event_hubs.retain(|_, hub| hub.strong_count() > 0);
+        let mut keys: Vec<String> = self.event_hubs.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     /// Keep each checkout's Architecture Read A documents packed (#1430).
@@ -355,6 +385,7 @@ impl CheckoutRegistry {
             pickup: crate::producer::pickup::PickupOwner::default(),
             producer: crate::producer::run::ProducerOwner::default(),
             auto_run: crate::producer::auto::AutoRunOwner::default(),
+            events: runtime_events::EventOwner::default(),
             resident: crate::producer::resident::ResidentOwner::default(),
             view_requests: Default::default(),
             search: self.search.clone(),
@@ -437,6 +468,8 @@ impl CheckoutRegistry {
                 crate::producer::profiles::Stub::from_env(),
             )),
         );
+        let hub = self.event_hub(key);
+        runtime.events.start(&runtime, hub);
         scheduler.begin_startup_reconciliation();
         Ok(runtime)
     }
@@ -496,6 +529,7 @@ impl CheckoutRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             runtime.auto_run.shutdown();
+            runtime.events.shutdown();
             // Under the registry lock: ask, never wait. The daemon waits for the drain before
             // it exits (`wait_resident_servers`).
             runtime.resident.request_shutdown();
@@ -830,6 +864,8 @@ pub struct CheckoutRuntime {
     producer: crate::producer::run::ProducerOwner,
     /// The only owner of this checkout's automatic producer re-runs (#660).
     auto_run: crate::producer::auto::AutoRunOwner,
+    /// The only reader of published state for MCP events (#1456).
+    events: runtime_events::EventOwner,
     /// The only owner of this checkout's resident producer servers (#1420).
     resident: crate::producer::resident::ResidentOwner,
     /// The latest agent `trellis_show` and whether a viewer is open (#818).
