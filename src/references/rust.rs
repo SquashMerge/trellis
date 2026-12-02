@@ -2920,6 +2920,27 @@ impl RustResolver<'_> {
         strict: bool,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Option<external::ExternalPackage>> {
+        Ok(
+            match self.external_binding(scope, path, packages, docs, excluding, strict, check)? {
+                Some(external::RustBinding::Package(package)) => Some(package),
+                Some(external::RustBinding::Conflict) | None => None,
+            },
+        )
+    }
+    /// What the first segment of `path` binds in the extern prelude from `scope`, as
+    /// `external_target` reads it: a package, or a name its crate's manifest binds to two
+    /// identities (#1265).
+    #[allow(clippy::too_many_arguments)] // As `external_target`.
+    fn external_binding(
+        &mut self,
+        scope: usize,
+        path: &[String],
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        excluding: Option<(usize, usize)>,
+        strict: bool,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<external::RustBinding>> {
         self.step(check)?;
         let Some(first) = path.first() else {
             return Ok(None);
@@ -2943,11 +2964,7 @@ impl RustResolver<'_> {
         let root = self.root(scope).expect("proved root");
         let root_path = &docs[self.scopes[root].document].key.path;
         let source_set = &docs[document].key.source_set_id;
-        Ok(packages.resolve(
-            source_set,
-            first,
-            packages.root_allowed(source_set, root_path),
-        ))
+        Ok(packages.binding(source_set, root_path, first))
     }
     /// Whether a scope from `scope` up to its module binds `first`, or could, before the
     /// extern prelude, as `external_target` reads it. A walk with no import excluded reads
@@ -3062,13 +3079,7 @@ impl RustResolver<'_> {
                     let declared_external = !import.uncertain
                         && import.path.first().is_some_and(|name| {
                             !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
-                                && packages
-                                    .resolve(
-                                        source_set,
-                                        name,
-                                        packages.root_allowed(source_set, root_path),
-                                    )
-                                    .is_some()
+                                && packages.resolve(source_set, root_path, name).is_some()
                         });
                     if !declared_external {
                         return Ok(true);
@@ -3211,7 +3222,8 @@ impl RustResolver<'_> {
             .or_else(|| parts(&site.spelling));
         if let Some(path) = &path
             && !import.as_ref().is_some_and(|i| i.uncertain)
-            && let Some(package) = self.external_target(
+        {
+            match self.external_binding(
                 scope,
                 path,
                 packages,
@@ -3219,9 +3231,15 @@ impl RustResolver<'_> {
                 import.as_ref().map(|i| (i.start, i.end)),
                 false,
                 check,
-            )?
-        {
-            return self.record_external(package, external_packages, check);
+            )? {
+                Some(external::RustBinding::Package(package)) => {
+                    return self.record_external(package, external_packages, check);
+                }
+                Some(external::RustBinding::Conflict) => {
+                    return Ok(SiteResolution::unknown("rust_dependency_conflict"));
+                }
+                None => {}
+            }
         }
         let context = ResolveContext {
             packages,
@@ -4704,10 +4722,13 @@ mod cache_tests {
             content_hash: Some("hash".into()),
             bytes: Some(b"[package]\nname='fixture'\nversion='0.1.0'\n[dependencies]\nserde='1'\n[dev-dependencies]\nserde='1'\n".to_vec()),
         };
-        let packages =
-            external::RustPackages::new(&[manifest], &mut Work::new(1_000_000), &mut || Ok(()))
-                .unwrap();
-        let descriptor = packages.resolve("fixture", "serde", true).unwrap();
+        let packages = external::RustPackages::from_manifests(
+            &[manifest],
+            &mut Work::new(1_000_000),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let descriptor = packages.resolve("fixture", "src/lib.rs", "serde").unwrap();
         assert_eq!(descriptor.evidence.len(), 2);
         let (mut catalog, mut execution) = catalog(Vec::new());
         let mut resolver = catalog.resolver(&mut execution);
@@ -4852,14 +4873,15 @@ mod memo_tests {
             .map(|(index, doc)| (doc.key.clone(), index))
             .collect();
         let mut work = Work::new(work::reference_limit(0, 0));
-        let packages =
-            external::RustPackages::new(&snapshot.manifests, &mut work, &mut check).unwrap();
         let workspace = super::super::cargo_workspace::Workspace::new(
             &snapshot.manifests,
             &mut work,
             &mut check,
         )
         .unwrap();
+        let packages =
+            external::RustPackages::new(&snapshot.manifests, &workspace, &mut work, &mut check)
+                .unwrap();
         let catalog = Catalog::new(
             &docs, &trees, &documents, &workspace, &packages, work, &mut check,
         )

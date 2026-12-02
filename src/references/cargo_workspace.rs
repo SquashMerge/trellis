@@ -11,12 +11,15 @@
 //!   builds it as a binary target, which [`main_root`] decides by Cargo's target
 //!   auto-discovery (#1190).
 //! - A member binds another member's library by a dependency in `[dependencies]` or
-//!   `[dev-dependencies]` (also under `[target.*]`) whose `path`, or the root
-//!   `[workspace.dependencies]` entry it inherits with `workspace = true`, is that member's
-//!   directory. A renamed dependency (`package = "..."`) binds its key; otherwise it binds
+//!   `[dev-dependencies]` (or `[dev_dependencies]`; also under `[target.*]`) whose `path`, or
+//!   the root `[workspace.dependencies]` entry it inherits with `workspace = true`, is that
+//!   member's directory. A renamed dependency (`package = "..."`) binds its key; otherwise it binds
 //!   the target's crate name. A binary crate binds its own package's library by crate name.
 //! - Two members with one package name, two library roots claiming one file, or one name bound
 //!   to two crates prove nothing, so those paths stay unknown.
+//! - Each member's manifest also supplies the external packages its crate roots bind
+//!   (#1265), which [`super::external::RustPackages`] reads through
+//!   [`Workspace::crate_manifests`].
 use super::external::ManifestInput;
 use super::work::Work;
 use anyhow::{Result, ensure};
@@ -47,6 +50,8 @@ struct Member {
     /// Dependency bindings: extern crate name to the member it names, or `None` when the
     /// name is bound to more than one crate or to an unproved one.
     bindings: BTreeMap<String, Option<usize>>,
+    /// The member's parsed manifest, which also supplies its external packages (#1265).
+    table: toml::Table,
 }
 
 #[derive(Default, Debug)]
@@ -63,6 +68,20 @@ struct SourceSet {
     /// A retained package manifest names a target root by an absolute path. Nothing relates
     /// that path to a file of the checkout, so no crate root of the checkout is proved.
     absolute: bool,
+    /// The root manifest's `[workspace.dependencies]`, which `workspace = true` inherits.
+    inherited: Option<toml::Table>,
+}
+
+/// A proved member that owns crate roots alone, as [`Workspace::crate_manifests`] lists it.
+pub(super) struct CrateManifest<'a> {
+    pub source_set: &'a str,
+    /// The member's directory, `""` for the root package.
+    pub dir: &'a str,
+    pub table: &'a toml::Table,
+    /// The root manifest's `[workspace.dependencies]`.
+    pub inherited: Option<&'a toml::Table>,
+    /// The crate root files the member owns alone.
+    pub roots: Vec<&'a str>,
 }
 
 /// The proved Cargo workspace members of each source set.
@@ -86,7 +105,7 @@ fn parse(manifest: &ManifestInput, work: &mut Work) -> Result<Option<toml::Table
 
 /// `path` joined to `dir` and normalized, or `None` when it leaves the checkout or is
 /// absolute.
-fn join(dir: &str, path: &str) -> Option<String> {
+pub(super) fn join(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') {
         return None;
     }
@@ -190,6 +209,7 @@ fn member(dir: &str, table: &toml::Table, root: &toml::Table) -> Option<Member> 
         binary,
         uniform_paths: false,
         bindings: BTreeMap::new(),
+        table: toml::Table::new(),
     })
 }
 
@@ -202,11 +222,7 @@ fn member(dir: &str, table: &toml::Table, root: &toml::Table) -> Option<Member> 
 /// 2015 (or one not proved later) that lists `[[bin]]` at all. Cargo's edition 2015 legacy
 /// fallback paths for a `[[bin]]` with no `path` are not modelled, and the shortcut that a
 /// `[[bin]]` with no `path` and the package's name is `src/main.rs` is inherited unchanged.
-pub(super) fn main_root(
-    dir: &str,
-    table: &toml::Table,
-    root: &toml::Table,
-) -> Option<Option<String>> {
+fn main_root(dir: &str, table: &toml::Table, root: &toml::Table) -> Option<Option<String>> {
     let package = table.get("package")?.as_table()?;
     let name = package.get("name")?.as_str()?;
     let main = join(dir, "src/main.rs")?;
@@ -365,20 +381,28 @@ fn target_roots(dir: &str, table: &toml::Table) -> BTreeSet<String> {
     roots
 }
 
-/// Each dependency table of a manifest that crate sources can name: `[dependencies]` and
-/// `[dev-dependencies]`, also under `[target.<cfg>]`. Build dependencies serve `build.rs`.
-fn dependency_tables(table: &toml::Table) -> Vec<&toml::Table> {
+/// Each dependency table of a manifest that crate sources can name, with its section as
+/// written: `[dependencies]` and `[dev-dependencies]` (or the legacy `[dev_dependencies]`),
+/// also under `[target.<cfg>]`. Build dependencies, in either spelling, serve `build.rs`.
+pub(super) fn dependency_tables(table: &toml::Table) -> Vec<(String, &toml::Table)> {
     let targets = table
         .get("target")
         .and_then(toml::Value::as_table)
         .into_iter()
-        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
-    std::iter::once(table)
+        .flat_map(|targets| {
+            targets
+                .iter()
+                .filter_map(|(cfg, target)| Some((format!("target.{cfg}."), target.as_table()?)))
+        });
+    std::iter::once((String::new(), table))
         .chain(targets)
-        .flat_map(|parent| {
-            ["dependencies", "dev-dependencies"]
+        .flat_map(|(prefix, parent)| {
+            ["dependencies", "dev-dependencies", "dev_dependencies"]
                 .into_iter()
-                .filter_map(|section| parent.get(section).and_then(toml::Value::as_table))
+                .filter_map(move |section| {
+                    let deps = parent.get(section)?.as_table()?;
+                    Some((format!("{prefix}{section}"), deps))
+                })
         })
         .collect()
 }
@@ -477,14 +501,20 @@ impl Workspace {
             let target =
                 |dir: &str, key: &str, declaration: &toml::Table| -> Option<(usize, bool)> {
                     let mut package = declaration.get("package");
-                    let path = if declaration.get("workspace").and_then(toml::Value::as_bool)
-                        == Some(true)
-                    {
-                        let shared = inherited?.get(key)?.as_table()?;
-                        package = package.or_else(|| shared.get("package"));
-                        join("", shared.get("path")?.as_str()?)?
-                    } else {
-                        join(dir, declaration.get("path")?.as_str()?)?
+                    let path = match declaration.get("workspace") {
+                        None => join(dir, declaration.get("path")?.as_str()?)?,
+                        // Only `workspace = true` inherits, and only from an entry that does
+                        // not itself say `workspace`; any other form proves nothing (#1265).
+                        Some(toml::Value::Boolean(true)) => {
+                            let shared = inherited?.get(key)?.as_table()?;
+                            if shared.contains_key("workspace") {
+                                return None;
+                            }
+                            // Cargo ignores a member-side `package` beside `workspace = true`.
+                            package = shared.get("package");
+                            join("", shared.get("path")?.as_str()?)?
+                        }
+                        Some(_) => return None,
                     };
                     let renamed = package.is_some();
                     let package = match package {
@@ -498,7 +528,7 @@ impl Workspace {
             let mut bindings = Vec::with_capacity(tables.len());
             for (member, table) in &tables {
                 let mut bound: BTreeMap<String, BTreeSet<Option<usize>>> = BTreeMap::new();
-                for deps in dependency_tables(table) {
+                for (_, deps) in dependency_tables(table) {
                     for (key, declaration) in deps {
                         super::owner_step(work, check)?;
                         let Some(declaration) = declaration.as_table() else {
@@ -544,12 +574,15 @@ impl Workspace {
                     .collect(),
                 discovered,
                 absolute,
+                inherited: inherited.cloned(),
                 ..SourceSet::default()
             };
             let mut claimed: BTreeMap<String, Vec<CrateRoot>> = BTreeMap::new();
-            for (index, ((mut member, _), bindings)) in tables.into_iter().zip(bindings).enumerate()
+            for (index, ((mut member, table), bindings)) in
+                tables.into_iter().zip(bindings).enumerate()
             {
                 member.bindings = bindings;
+                member.table = table;
                 if let Some(library) = &member.library {
                     claimed.entry(library.clone()).or_default().push(CrateRoot {
                         member: index,
@@ -572,6 +605,35 @@ impl Workspace {
             result.sets.insert(source_set.to_owned(), set);
         }
         Ok(result)
+    }
+
+    /// Each proved member that owns crate roots alone, with its manifest (#1265): roots that
+    /// another retained package manifest also names are left out.
+    pub(super) fn crate_manifests(&self) -> Vec<CrateManifest<'_>> {
+        let mut result = Vec::new();
+        for (source_set, set) in &self.sets {
+            let mut roots: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+            // A file another retained package manifest, member or not, also names as a target
+            // root has no sole owner, so it binds no package.
+            for (path, root) in set
+                .roots
+                .iter()
+                .filter(|(path, _)| !set.shared.contains(*path))
+            {
+                roots.entry(root.member).or_default().push(path);
+            }
+            for (member, roots) in roots {
+                let member = &set.members[member];
+                result.push(CrateManifest {
+                    source_set,
+                    dir: &member.dir,
+                    table: &member.table,
+                    inherited: set.inherited.as_ref(),
+                    roots,
+                });
+            }
+        }
+        result
     }
 
     /// The crate root at `path`, when a proved member owns it alone.
@@ -832,6 +894,69 @@ mod tests {
             ])
         );
         assert!(ws.crate_root("s", "crates/skip/src/lib.rs").is_none());
+    }
+
+    /// `workspace = true` takes the root entry's `package`; a member-side `package` beside
+    /// it is ignored, as Cargo ignores it (#1265).
+    #[test]
+    fn an_inherited_renamed_path_dependency_uses_the_workspace_package() {
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['crates/*']\n[workspace.dependencies]\nwire = { path = 'crates/wire', package = 'real-wire' }\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[dependencies]\nwire = { workspace = true, package = 'ignored' }\n",
+            ),
+            ("crates/wire/Cargo.toml", "[package]\nname = 'real-wire'\n"),
+        ]);
+        let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
+        assert_eq!(
+            ws.externs("s", &app),
+            vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"))]
+        );
+        // `workspace = false`, which Cargo rejects, and an entry that itself says
+        // `workspace` prove nothing, whatever path they name.
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = ['crates/*']\n[workspace.dependencies]\nnested = { workspace = true, path = 'crates/wire', package = 'real-wire' }\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[dependencies]\noff = { workspace = false, path = '../wire', package = 'real-wire' }\nnested = { workspace = true }\n",
+            ),
+            ("crates/wire/Cargo.toml", "[package]\nname = 'real-wire'\n"),
+        ]);
+        let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
+        assert_eq!(
+            ws.externs("s", &app),
+            vec![("nested".to_owned(), None), ("off".to_owned(), None)]
+        );
+    }
+
+    /// A root another retained package manifest also names, member or not, has no sole
+    /// owner, so no package binds there (#1265).
+    #[test]
+    fn a_shared_root_publishes_no_crate_manifest() {
+        let ws = workspace(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = 'root'\n[workspace]\nexclude = ['tools/probe']\n",
+            ),
+            (
+                "tools/probe/Cargo.toml",
+                "[package]\nname = 'probe'\n[lib]\npath = '../../src/lib.rs'\n",
+            ),
+        ]);
+        assert!(ws.crate_root("s", "src/lib.rs").is_some());
+        let roots: Vec<_> = ws
+            .crate_manifests()
+            .into_iter()
+            .flat_map(|manifest| manifest.roots)
+            .collect();
+        assert_eq!(roots, ["src/main.rs"]);
     }
 
     #[test]

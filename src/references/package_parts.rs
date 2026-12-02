@@ -147,9 +147,12 @@ mod tests {
         let snapshot = fixture();
         let mut work = Work::new(1_000_000);
         let packages =
-            external::RustPackages::new(&snapshot.manifests, &mut work, &mut || Ok(())).unwrap();
+            external::RustPackages::from_manifests(&snapshot.manifests, &mut work, &mut || Ok(()))
+                .unwrap();
         let source_set = &snapshot.documents[0].key.source_set_id;
-        let descriptor = packages.resolve(source_set, "renamed", true).unwrap();
+        let descriptor = packages
+            .resolve(source_set, "src/lib.rs", "renamed")
+            .unwrap();
         let expected = ["dependencies", "dev-dependencies"].map(|section| {
             json!({
                 "kind":"manifest", "sourceSetId":source_set, "nativeRevisionId":"native",
@@ -172,8 +175,13 @@ mod tests {
                 )
                 .into_bytes(),
         );
-        let packages = external::RustPackages::new(&[conflict], &mut work, &mut || Ok(())).unwrap();
-        assert!(packages.resolve(source_set, "renamed", true).is_none());
+        let packages =
+            external::RustPackages::from_manifests(&[conflict], &mut work, &mut || Ok(())).unwrap();
+        assert!(
+            packages
+                .resolve(source_set, "src/lib.rs", "renamed")
+                .is_none()
+        );
     }
 
     #[test]
