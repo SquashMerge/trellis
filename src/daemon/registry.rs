@@ -1286,16 +1286,35 @@ fn common_identity_unattached_with_executable(
 }
 
 /// One finished `git -C root rev-parse ARGS`: its exit status, its stdout of at most 4096
-/// bytes and, when asked for, the start of its stderr.
+/// bytes and, when asked for, its stderr of at most 4096 bytes.
 struct RevParse {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
-/// Runs `git -C root rev-parse ARGS` outside any inherited Git environment, waiting at most
-/// until `deadline`; `None` when it cannot start, finish or be read by then. Its stdout is read
-/// as Git writes it; its stderr, if `stderr`, after it exits (Git's error is one short line).
+/// A bounded read of one child pipe on its own thread: at most 4096 bytes, sent when the pipe
+/// closes. A pipe a descendant keeps open never blocks the caller past its deadline.
+fn bounded_pipe_reader(
+    pipe: impl std::io::Read + Send + 'static,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut output = Vec::new();
+        let result = pipe.take(4097).read_to_end(&mut output);
+        let _ = sender.send(result.map(|_| output));
+    });
+    (reader, receiver)
+}
+
+/// Runs `git -C root rev-parse ARGS` outside any inherited Git environment; `None` when it
+/// cannot start, or its exit and every pipe it is read through (stdout, and stderr if
+/// `stderr`) are not done by `deadline`. Nothing waits past the deadline: a pipe a descendant
+/// still holds is left to its detached reader.
 fn rev_parse(
     executable: &Path,
     root: &Path,
@@ -1321,27 +1340,33 @@ fn rev_parse(
         })
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut output = Vec::new();
-        let result = stdout.take(4097).read_to_end(&mut output);
-        let _ = sender.send(result.map(|_| output));
-    });
-    let output = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(output)) if output.len() <= 4096 => output,
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // A descendant may keep stdout open after Git exits. Never join
-            // its reader past the same lookup deadline.
-            // At this scale, the detached reader may live until descendant stdout closes.
-            drop(reader);
-            return None;
+    let readers: Vec<_> = [
+        child.stdout.take().map(bounded_pipe_reader),
+        child.stderr.take().map(bounded_pipe_reader),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut outputs = Vec::with_capacity(readers.len());
+    for (_, receiver) in &readers {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(output)) if output.len() <= 4096 => outputs.push(output),
+            _ => break,
         }
-    };
-    reader.join().ok()?;
+    }
+    if outputs.len() < readers.len() {
+        let _ = child.kill();
+        let _ = child.wait();
+        // A descendant may keep a pipe open after Git exits. Never join its reader past
+        // the lookup deadline: at this scale, the detached reader may live until that
+        // descendant's pipe closes.
+        drop(readers);
+        return None;
+    }
+    // Every reader has sent its last message, so each join is immediate.
+    for (reader, _) in readers {
+        reader.join().ok()?;
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -1358,15 +1383,11 @@ fn rev_parse(
             }
         }
     };
-    let mut error = Vec::new();
-    if let Some(pipe) = child.stderr.take() {
-        use std::io::Read;
-        let _ = pipe.take(4096).read_to_end(&mut error);
-    }
+    let mut outputs = outputs.into_iter();
     Some(RevParse {
         status,
-        stdout: output,
-        stderr: error,
+        stdout: outputs.next()?,
+        stderr: outputs.next().unwrap_or_default(),
     })
 }
 
@@ -1383,16 +1404,31 @@ pub enum WorktreeProbe {
 }
 
 /// #1459: whether `root`, a canonical directory, is a Git worktree root, by Git's own answer
-/// within at most 750 ms and never past `by`. Only "not a git repository", or a top level
-/// other than `root`, is a proven non-worktree; any other failure is `Unavailable`.
+/// within at most 750 ms and never past `by`. A proven non-worktree is Git's own refusal, its
+/// whole stderr the one line `fatal: not a git repository…`, or a top level other than
+/// `root`. Any other failure, such as a bad config line, is `Unavailable`.
 pub fn probe_worktree_root(root: &Path, by: Instant) -> WorktreeProbe {
+    probe_worktree_root_with_executable(root, by, &crate::testing::git_executable())
+}
+
+fn probe_worktree_root_with_executable(
+    root: &Path,
+    by: Instant,
+    executable: &Path,
+) -> WorktreeProbe {
     let deadline = by.min(Instant::now() + Duration::from_millis(750));
-    let executable = crate::testing::git_executable();
-    let Some(answer) = rev_parse(&executable, root, &["--show-toplevel"], deadline, true) else {
+    let Some(answer) = rev_parse(executable, root, &["--show-toplevel"], deadline, true) else {
         return WorktreeProbe::Unavailable;
     };
     if !answer.status.success() {
-        return if String::from_utf8_lossy(&answer.stderr).contains("not a git repository") {
+        let refused = std::str::from_utf8(&answer.stderr).is_ok_and(|text| {
+            let mut lines = text.lines();
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("fatal: not a git repository"))
+                && lines.next().is_none()
+        });
+        return if refused {
             WorktreeProbe::NotWorktree
         } else {
             WorktreeProbe::Unavailable

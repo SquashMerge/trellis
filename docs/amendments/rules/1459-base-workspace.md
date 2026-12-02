@@ -36,12 +36,14 @@ Refusals are typed, and none returns a partial answer:
 - `base_workspace_not_found`: nothing exists at the path.
 - `base_workspace_not_checkout`: the path is not a directory; its final component is a
   symlink, however it is spelled (`alias`, `alias/` or `alias/.`, both in the CLI and in the
-  daemon); it has a `..` component; or Git proves it is not the root of a worktree (Git says
-  it is not a repository, or its top level is another directory).
+  daemon); it has a `..` component; or Git proves it is not the root of a worktree: its whole
+  error is the one line `fatal: not a git repository…`, or its top level is another
+  directory.
 - `base_workspace_is_head`: the path resolves to the checkout being diffed.
 - `base_workspace_unavailable`: its index cannot answer, with the cause: its first index did
   not publish within the wait (`index_not_ready`), its recovery is blocked, the Git probe did
-  not finish or failed without proving a non-worktree, or it could not be selected within the
+  not finish (with every output it is read through) within its 750 ms, or failed any other
+  way, such as on a bad config line, or it could not be selected within the
   request's wait (the selection's reason, such as `checkout_capacity`).
   Activation contention that outlasts the wait stays the typed `storage_busy`.
 
