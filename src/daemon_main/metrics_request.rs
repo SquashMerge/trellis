@@ -212,6 +212,17 @@ mod metrics_request_tests {
 
     #[test]
     fn metrics_ranked_decoder_closed_fields_and_exact_numbers() {
+        let pin = json!({
+            "indexGeneration": "6f1f0a52-0d0c-4d6e-9a43-0c1a3e3a8b11",
+            "indexRevision": 1
+        });
+        for offset in [1, 9007199254740991_u64] {
+            let error = metrics_request_from_args(&json!({"rankBy": "loc", "offset": offset}))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid_argument"), "{error}");
+            assert!(error.contains("expectedBasis/--pin"), "{error}");
+        }
         for key in [
             "scope",
             "role",
@@ -270,10 +281,11 @@ mod metrics_request_tests {
             }
         }
         for spelling in ["1", "1.0", "1e0", "10e-1"] {
-            let args = serde_json::from_str(&format!(
+            let mut args: serde_json::Value = serde_json::from_str(&format!(
                 r#"{{"rankBy":"loc","min":{spelling},"limit":{spelling},"offset":{spelling}}}"#
             ))
             .unwrap();
+            args["pin"] = pin.clone();
             let MetricsRequest::Ranked(options) = metrics_request_from_args(&args).unwrap() else {
                 panic!("expected ranked");
             };
@@ -297,7 +309,7 @@ mod metrics_request_tests {
         ] {
             assert!(metrics_request_from_args(&args).is_err(), "{args}");
         }
-        let args = json!({"rankBy": "parameters", "min": 9007199254740991_u64, "offset": 9007199254740991_u64});
+        let args = json!({"rankBy": "parameters", "pin": pin, "min": 9007199254740991_u64, "offset": 9007199254740991_u64});
         assert!(metrics_request_from_args(&args).is_ok());
         let directory = json!({
             "rankBy":"parameters", "scope":"directory",
