@@ -329,7 +329,11 @@ fn rules_starter_templates_validate_documented_toml_and_observed_edges() {
         assert_eq!(DOC.matches(&heading).count(), 1, "{name}: unique heading");
         let section = DOC.split_once(&heading).unwrap().1;
         let section = section.split("\n## ").next().unwrap();
-        assert_eq!(section.matches("```toml\n").count(), 1, "{name}: one template");
+        assert_eq!(
+            section.matches("```toml\n").count(),
+            1,
+            "{name}: one template"
+        );
         let config = section.split_once("```toml\n").unwrap().1;
         let config = config.split_once("```").expect("closed TOML fence").0;
         trellis::rules::parse(config).unwrap();
