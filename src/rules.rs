@@ -427,6 +427,12 @@ impl Config {
         self.access_rules.iter().any(|rule| rule.within)
     }
 
+    /// Whether `[layer_policy] unassigned = "forbid"` makes each production file in no layer
+    /// a `$unassigned` deviation (#1267).
+    pub(crate) fn forbids_unassigned(&self) -> bool {
+        self.forbid_unassigned
+    }
+
     /// Authored `[[exceptions]]` entries, as the rules inventory lists them.
     pub fn exception_count(&self) -> usize {
         self.exceptions.len()

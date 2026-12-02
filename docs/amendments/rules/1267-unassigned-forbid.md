@@ -3,8 +3,9 @@
 - **Issue:** [#1267](https://github.com/SquashMerge/trellis/issues/1267)
 - **Owner ruling:** `[layer_policy] unassigned = "forbid"` makes each unassigned production file a deviating instance of the reserved rule `$unassigned`, with the file's module as its target and a null destination. A file counts unless its stored file-module role is test, across the whole checkout, not only under app roots. `--path` narrows it as usual. Files in `production = false` layers are assigned, so they don't count. There is no wire change and no `unassignedFiles` array (owner ruling 2026-11-20, item 6, on the Combine rules-language request; recorded on [#1267](https://github.com/SquashMerge/trellis/issues/1267))
 - **Date:** 2026-11-20
+- **Supervisor ruling:** within owner item 6, a `$unassigned` instance is definite, so the rules diff classifies it new or fixed unconditionally (2026-12-02, on the review of [PR #1488](https://github.com/SquashMerge/trellis/pull/1488))
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Check and explain data](../../rules.md#check-and-explain-data), [Identity](1373-rules-diff.md#identity), [Ratchet](1266-access-rules.md#ratchet)
+- **Amends:** [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Check and explain data](../../rules.md#check-and-explain-data), [Identity](1373-rules-diff.md#identity), [Classification](1373-rules-diff.md#classification), [Ratchet](1266-access-rules.md#ratchet)
 
 `[layer_policy]` gains a third key, `unassigned`, whose value is `"allow"` or `"forbid"`.
 Omitting it is `"allow"`: an unassigned file is listed in `unassigned` and fails nothing, as
@@ -44,7 +45,10 @@ a file outside every app root counts under `noApp`.
 **A real deviation.** `$unassigned` instances are in `counts.deviates`, so they fail
 `trellis rules check`, which exits 1. They page, filter by `status` and point to explain
 like any other instance, over MCP and in the browser's detail reads, and they count in the
-Architecture summary's deviations. `trellis_rules_explain` selects one by its rule and
+Architecture summary's deviations. A `"forbid"` file with no layers therefore has
+deviations too: the Architecture summary evaluates it, as `rules check` does, and is
+`ready` with an empty layer list rather than `no_layers`. Without `"forbid"`, a file with no
+layers stays `no_layers`. `trellis_rules_explain` selects one by its rule and
 target, with no destination. The `rules:v2` shape is unchanged: there is no new field and no
 `unassignedFiles` array. The informational `unassigned` list and `unassignedFileCount` are
 unchanged and still list test files and external packages.
@@ -60,6 +64,16 @@ no destination ([#1373](1373-rules-diff.md#identity)): its rule, its source
 unassigned is `new`, and one that gains a layer or is removed is `fixed`; a renamed
 unassigned file is fixed under the old path and new under the new one. Its `nextCall`
 carries no destination.
+
+A `$unassigned` change is never unconfirmed (supervisor ruling, 2026-12-02, within owner
+item 6). The instance is definite: whether a file is assigned depends only on the layer path
+globs and the file's stored module role, never on its references or on semantic evidence.
+The guards that hold back an evidence-derived pair (`partialFile`, `unknownRise`, and with
+them `unknown` and `semanticEvidence`, which a `$unassigned` instance cannot meet) ask
+whether the other side's evidence could have hidden a deviation; nothing they measure can
+hide this one. So a `$unassigned` instance that appears is `new` and one that disappears is
+`fixed`, even when the same file is partial or has more unknown references on the other
+side. Every other instance keeps those guards.
 
 **Ratchet.** `tools/rules-ratchet.py` records a deviating `$unassigned` instance in
 `deviatingReferencesByRule`, under `$unassigned`, its file's path and the destination JSON

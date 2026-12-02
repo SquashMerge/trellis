@@ -757,7 +757,13 @@ impl EvidenceResponse {
         let payload = serde_json::json!({
             "indexGeneration": selected.pin.index_generation.to_string(),
             "indexRevision": selected.pin.index_revision,
-            "state": if config.is_none() { "missing_rules" } else if layers.is_empty() { "no_layers" } else { "ready" },
+            // #1267: under `unassigned = "forbid"` a file with no layers still has deviations,
+            // so the summary is evaluated as `rules check` is.
+            "state": match config {
+                None => "missing_rules",
+                Some(config) if layers.is_empty() && !config.forbids_unassigned() => "no_layers",
+                Some(_) => "ready",
+            },
             "rulesFile": config.map(crate::rules::descriptor),
             "exceptionCount": config.map(crate::rules::Config::exception_count),
             "aggregate": options.aggregate, "metricsVersion": "metrics:v1",

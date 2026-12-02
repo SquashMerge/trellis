@@ -154,3 +154,46 @@ fn an_unassigned_production_file_is_a_deviation_everywhere_the_check_is_read() {
     );
     assert_eq!(page["items"], json!([]), "{page}");
 }
+
+/// Prime's #1488 review: a valid `forbid` file with no layers has real deviations, so the
+/// browser evaluates it as `rules check` does instead of stopping at `no_layers`. Without
+/// `forbid`, a file with no layers still stops there.
+#[test]
+fn the_browser_evaluates_a_forbid_file_with_no_layers() {
+    let (_state, root, store, pin) = fixture(&[
+        ("src/a.py", "def a():\n    pass\n"),
+        ("src/b.py", "def b():\n    pass\n"),
+        ("tests/test_a.py", "def test_a():\n    pass\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layer_policy]\nunassigned = \"forbid\"\n",
+        ),
+    ]);
+    let check = read(&store, "check", json!({"expectedBasis":pin}));
+    assert_eq!(check["counts"]["deviates"], 2, "{check}");
+    let data = view(&store, pin);
+    assert_eq!(data["state"], "ready", "{data}");
+    assert_eq!(data["layers"], json!([]));
+    assert_eq!(
+        data["rules"]["counts"], check["counts"],
+        "{}",
+        data["rules"]
+    );
+    let page = details(
+        &store,
+        &data,
+        &[("rule", "$unassigned"), ("status", "deviates")],
+    );
+    let mut paths: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["instance"]["target"]["path"].as_str().unwrap())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["src/a.py", "src/b.py"], "{page}");
+    fs::write(root.path().join(".trellis/rules.toml"), "version = 1\n").unwrap();
+    let data = view(&store, pin);
+    assert_eq!(data["state"], "no_layers", "{data}");
+    assert!(data["rules"].is_null(), "{data}");
+}

@@ -219,3 +219,72 @@ fn the_diff_identifies_an_unassigned_instance_by_rule_and_source() {
     assert_eq!(answer["counts"]["unchanged"], 1, "{answer}");
     assert_eq!(answer["counts"]["new"], 0, "{answer}");
 }
+
+/// Supervisor ruling within owner item 6: a `$unassigned` instance is definite, since it
+/// follows only from layer globs and the stored module role. A partial file or more unknown
+/// references from the same file on the other side, which leave an evidence-derived pair
+/// unconfirmed, never suppress its `new` or `fixed`.
+#[test]
+fn weaker_evidence_on_the_other_side_never_suppresses_an_unassigned_change() {
+    let snapshot = snapshot(&[
+        ("src/app/main.py", "def main():\n    pass\n"),
+        ("x.py", "def x():\n    pass\n"),
+    ]);
+    // `x.py` has a layer at one revision and none at the other.
+    let assigned = check(
+        &LAYERED.replace("\"src/app/**\"", "\"src/app/**\", \"x.py\""),
+        &snapshot,
+    );
+    let mut unassigned = check(LAYERED, &snapshot);
+    let row = unassigned["instances"][0].clone();
+    assert_eq!(row["rule"], "$unassigned", "{unassigned}");
+    // A control: an evidence-derived pair from the same file, only on this side.
+    let main = snapshot
+        .documents
+        .iter()
+        .find(|doc| doc.key.path == "src/app/main.py")
+        .unwrap()
+        .declarations
+        .iter()
+        .find(|d| d.kind == "module" && d.ancestors.is_empty())
+        .unwrap();
+    let mut layers = row.clone();
+    layers["rule"] = json!("$layers");
+    layers["destination"] = identity(main);
+    layers["referenceCount"] = json!(1);
+    unassigned["instances"].as_array_mut().unwrap().push(layers);
+    // The side without them reads `x.py` as partial, with more unknown references from it.
+    let mut weaker = assigned.clone();
+    weaker["partialFiles"] = json!([{"sourceSetId":row["target"]["sourceSetId"],
+        "language":"python","path":"x.py","reason":"syntax_error",
+        "range":{"start":0,"end":1},"subtrees":1}]);
+    let mut unknown = row.clone();
+    unknown["rule"] = json!("$layers");
+    unknown["status"] = json!("unknown");
+    unknown["referenceCount"] = json!(3);
+    weaker["instances"].as_array_mut().unwrap().push(unknown);
+    let standing = BTreeMap::new();
+    let side = |check| DiffSide {
+        check,
+        standing: &standing,
+        workspace: None,
+    };
+    for (base, head, field, direction) in [
+        (&weaker, &unassigned, "new", "appeared"),
+        (&unassigned, &weaker, "fixed", "disappeared"),
+    ] {
+        let answer = diff(side(base), side(head), &mut || Ok(())).unwrap();
+        assert_eq!(answer[field].as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(answer[field][0]["rule"], "$unassigned", "{answer}");
+        assert_eq!(answer[field][0]["source"]["path"], "x.py");
+        let unconfirmed = answer["unconfirmed"].as_array().unwrap();
+        assert_eq!(unconfirmed.len(), 1, "{answer}");
+        assert_eq!(unconfirmed[0]["rule"], "$layers");
+        assert_eq!(unconfirmed[0]["direction"], direction);
+        assert_eq!(
+            unconfirmed[0]["reasons"],
+            json!(["partialFile", "unknownRise"]),
+            "{answer}"
+        );
+    }
+}
