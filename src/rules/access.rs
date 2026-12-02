@@ -53,22 +53,9 @@ pub(super) struct AccessRule {
     pub(super) mode: Option<AccessMode>,
     /// `within = "forbid_calls"`: calls between different files of a selected layer deviate.
     pub(super) within: bool,
-    /// The reserved `$non_production` rule (#1268): a source in a layer it selects is not
-    /// evaluated, so it has no instance.
+    /// The reserved `$non_production` rule (#1268): a source in a `production = false`
+    /// layer, which is a layer it selects, is not evaluated, so it has no instance.
     pub(super) non_production: bool,
-}
-
-impl AccessRule {
-    /// Whether the edge from a source in `layer` is evaluated: not when the rule is
-    /// `$non_production` and the source is itself in a `production = false` layer (#1268).
-    pub(super) fn evaluates(&self, layer: Option<&str>) -> bool {
-        !self.non_production
-            || layer.is_none_or(|layer| {
-                !self.select.iter().any(
-                    |selector| matches!(selector, AccessSelector::Layer(name) if name == layer),
-                )
-            })
-    }
 }
 
 /// The reserved rule of the `production = false` layers (#1268).

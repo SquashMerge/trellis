@@ -871,8 +871,12 @@ impl PolicyJoin<'_, '_> {
                     continue;
                 };
                 // #1268: `$non_production` does not evaluate a source that is itself in a
-                // `production = false` layer.
-                if !rule.evaluates(source_layer) {
+                // `production = false` layer: one map lookup of the source's layer.
+                if rule.non_production
+                    && source_layer
+                        .and_then(|layer| config.layers.get(layer))
+                        .is_some_and(|layer| !layer.production)
+                {
                     continue;
                 }
                 let status = if mode.deviates(path, source_layer) {
