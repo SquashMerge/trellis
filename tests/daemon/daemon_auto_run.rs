@@ -1168,3 +1168,118 @@ async fn cancelled_registrations_hold_their_slots_until_their_workers_exit() {
     );
     assert_eq!(hub.subscribers_for_tests(), 1);
 }
+
+/// A gate a test opens: the owner's next passes stop at it after sampling interest.
+struct ReadGate {
+    state: Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>,
+}
+
+impl ReadGate {
+    /// Arm `auto`'s event owner: each pass with interest waits here until `release`.
+    fn arm(auto: &Auto) -> Self {
+        let state = Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
+        let held = state.clone();
+        auto.runtime
+            .set_event_read_hook_for_tests(Some(Arc::new(move || {
+                let (state, changed) = &*held;
+                let mut state = state.lock().unwrap();
+                state.0 += 1;
+                changed.notify_all();
+                while !state.1 {
+                    state = changed.wait(state).unwrap();
+                }
+            })));
+        Self { state }
+    }
+
+    /// Wait until a pass is held, sampled and not yet read.
+    fn held(&self) {
+        let (state, changed) = &*self.state;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, trellis::testing::HANG_BACKSTOP, |state| state.0 == 0)
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "no pass was held");
+    }
+
+    /// Disarm the hook, then let the held pass go on.
+    fn release(self, auto: &Auto) {
+        auto.runtime.set_event_read_hook_for_tests(None);
+        let (state, changed) = &*self.state;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+}
+
+/// #1456 (qualifier d4c30098): a pass that sampled interest, then was held while the last
+/// stream was cancelled, commits nothing when it resumes: the kind stays unobserved. Held
+/// again while a new stream replaced the cancelled one, its reading is refused too, and the
+/// new stream starts from a reading of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_reading_is_not_committed_after_the_last_stream_is_cancelled() {
+    if !in_own_process("a_held_reading_is_not_committed_after_the_last_stream_is_cancelled") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    let hub = auto.hub();
+    let stream = mcp.subscribe("evidence.fresh");
+    trellis::testing::wait_until("the owner read the fresh evidence", || {
+        auto.javascript_state() == Some("fresh")
+    });
+
+    // Cancelled while held.
+    let gate = ReadGate::arm(&auto);
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    gate.held();
+    let paused_at = auto.runtime.event_readings_for_tests();
+    mcp.cancel(stream);
+    mcp.quiet();
+    assert_eq!(hub.subscribers_for_tests(), 0);
+    assert_eq!(hub.language_states_for_tests(), None);
+    let refused = hub.refused_for_tests();
+    gate.release(&auto);
+    trellis::testing::wait_until("the held pass finished", || {
+        auto.runtime.event_readings_for_tests() > paused_at
+    });
+    assert_eq!(
+        hub.refused_for_tests(),
+        refused + 1,
+        "the held reading was not refused"
+    );
+    assert_eq!(
+        hub.language_states_for_tests(),
+        None,
+        "a late reading restored an unobserved kind"
+    );
+
+    // Replaced while held: a new stream opens before the held pass resumes.
+    let stream = mcp.subscribe("evidence.fresh");
+    trellis::testing::wait_until("the new stream's own reading", || {
+        auto.javascript_state().is_some()
+    });
+    let gate = ReadGate::arm(&auto);
+    auto.edit("function edited() { h(); }\nfunction h() {}\n");
+    gate.held();
+    let paused_at = auto.runtime.event_readings_for_tests();
+    mcp.cancel(stream);
+    mcp.subscribe("evidence.fresh");
+    let refused = hub.refused_for_tests();
+    gate.release(&auto);
+    trellis::testing::wait_until("the held pass finished", || {
+        auto.runtime.event_readings_for_tests() > paused_at
+    });
+    assert_eq!(
+        hub.refused_for_tests(),
+        refused + 1,
+        "the held reading was not refused"
+    );
+    trellis::testing::wait_until("the replacement's own reading", || {
+        auto.javascript_state().is_some()
+    });
+    assert_eq!(hub.subscribers_for_tests(), 1);
+    // The replacement's baseline is its own reading: nothing is owed to it.
+    mcp.quiet();
+}

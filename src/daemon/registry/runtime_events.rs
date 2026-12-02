@@ -74,7 +74,13 @@ pub(crate) struct EventOwner {
     /// Readings of published state, for tests that count them.
     #[cfg(feature = "test-support")]
     readings: Arc<AtomicU64>,
+    /// Run once a pass has sampled interest, before it reads anything (#1456).
+    #[cfg(feature = "test-support")]
+    read_hook: ReadHook,
 }
+
+#[cfg(feature = "test-support")]
+type ReadHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 impl EventOwner {
     /// Start the owner thread, publishing into `hub`. Called once, when the runtime activates.
@@ -95,6 +101,8 @@ impl EventOwner {
         let weak = Arc::downgrade(runtime);
         #[cfg(feature = "test-support")]
         let readings = self.readings.clone();
+        #[cfg(feature = "test-support")]
+        let read_hook = self.read_hook.clone();
         let started = std::thread::Builder::new()
             .name("trellis-events".to_owned())
             .spawn(move || {
@@ -110,7 +118,20 @@ impl EventOwner {
                         return;
                     };
                     if resources.scheduler.runtime_phase() == RuntimePhase::Ready {
-                        let _read = owner.read(&runtime, &resources, &owner_hub);
+                        // Interest is sampled with each kind's span; what is read in it is
+                        // committed only while that span lasts (#1456).
+                        let interest = owner_hub.interest();
+                        #[cfg(feature = "test-support")]
+                        if interest.iter().any(Option::is_some) {
+                            let hook = read_hook
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .clone();
+                            if let Some(hook) = hook {
+                                hook();
+                            }
+                        }
+                        let _read = owner.read(&runtime, &resources, &owner_hub, interest);
                         #[cfg(feature = "test-support")]
                         if _read {
                             readings.fetch_add(1, Ordering::AcqRel);
@@ -146,6 +167,14 @@ impl EventOwner {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn set_read_hook_for_tests(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .read_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn readings_for_tests(&self) -> u64 {
         self.readings.load(Ordering::Acquire)
     }
@@ -177,9 +206,9 @@ impl Readings {
         runtime: &CheckoutRuntime,
         resources: &ActiveResources,
         hub: &EventHub,
+        interest: crate::mcp::events::Interest,
     ) -> bool {
-        let wanted = hub.wanted();
-        if wanted == [false; 3] {
+        if interest == [None; 3] {
             // No interest: nothing is read, not even the head.
             *self = Self::default();
             return false;
@@ -187,20 +216,17 @@ impl Readings {
         let pin = resources.store.index_baseline().ok();
         // Every pass that gets here read the store, at least the head.
         let read = true;
-        if wanted[0] {
-            self.languages(runtime, resources, hub, pin);
-        } else {
-            self.languages = None;
+        match interest[0] {
+            Some(span) => self.languages(runtime, resources, hub, pin, span),
+            None => self.languages = None,
         }
-        if wanted[1] {
-            self.deviations(resources, hub, pin);
-        } else {
-            (self.core, self.deviations) = (None, None);
+        match interest[1] {
+            Some(span) => self.deviations(resources, hub, pin, span),
+            None => (self.core, self.deviations) = (None, None),
         }
-        if wanted[2] {
-            self.attention(runtime, hub, pin);
-        } else {
-            self.attention = None;
+        match interest[2] {
+            Some(span) => self.attention(runtime, hub, pin, span),
+            None => self.attention = None,
         }
         read
     }
@@ -211,15 +237,16 @@ impl Readings {
         resources: &ActiveResources,
         hub: &EventHub,
         pin: Option<IndexPin>,
-    ) -> bool {
-        let Some(pin) = pin else { return false };
+        span: u64,
+    ) {
+        let Some(pin) = pin else { return };
         let labels = runtime.auto_run.labels();
         let key = (pin, labels.clone());
         if hub.observed(Kind::EvidenceFresh) && self.languages.as_ref() == Some(&key) {
-            return false;
+            return;
         }
         let Some(_lease) = resources.scheduler.background_lease() else {
-            return false;
+            return;
         };
         // Contention or a head not yet readable is retried at the next signal.
         let Ok((pin, tiers)) = resources
@@ -231,7 +258,7 @@ impl Readings {
                 Ok((pin, response.mcp_language_tiers()?))
             })
         else {
-            return false;
+            return;
         };
         let rows = std::array::from_fn(|index| LanguageRow {
             state: language_state(
@@ -241,9 +268,11 @@ impl Readings {
             ),
             producer: tiers[index].producer_id.clone(),
         });
-        hub.publish_languages(pin, rows, crate::mcp::events::now_ms());
-        self.languages = Some((key.0, labels));
-        true
+        // A reading from an ended span is dropped, and so is the cache that would skip the
+        // next span's first reading.
+        self.languages = hub
+            .publish_languages(span, pin, rows, crate::mcp::events::now_ms())
+            .then_some((key.0, labels));
     }
 
     fn deviations(
@@ -251,8 +280,9 @@ impl Readings {
         resources: &ActiveResources,
         hub: &EventHub,
         pin: Option<IndexPin>,
-    ) -> bool {
-        let Some(pin) = pin else { return false };
+        span: u64,
+    ) {
+        let Some(pin) = pin else { return };
         let observed = hub.observed(Kind::DeviationsChanged);
         // Only a core the Architecture owner already published; this never asks for one.
         let Some(core) =
@@ -260,11 +290,11 @@ impl Readings {
                 .scheduler
                 .architecture_core_if_available(pin, Duration::ZERO, &mut || Ok(()))
         else {
-            return false;
+            return;
         };
         let key = (core.pin, core.rules_hash().map(str::to_owned));
         if observed && self.core.as_ref() == Some(&key) {
-            return false;
+            return;
         }
         let deviating = match &key.1 {
             // No rules file: nothing deviates.
@@ -272,14 +302,14 @@ impl Readings {
             Some(hash) => {
                 let root = std::path::Path::new(resources.store.workspace_root());
                 let Ok(Some(config)) = crate::rules::load(root) else {
-                    return false;
+                    return;
                 };
                 // The file changed since this core was built: wait for the current one's core.
                 if config.content_hash != *hash {
-                    return false;
+                    return;
                 }
                 let Ok(deviating) = deviating_instances(&config, &core) else {
-                    return false;
+                    return;
                 };
                 deviating
             }
@@ -299,12 +329,16 @@ impl Readings {
                 difference(*from, core.pin, before, &deviating).map(DeviationReading::Change)
             }
         };
-        self.deviations = Some((core.pin, key.1.clone(), deviating));
-        self.core = Some(key);
-        if let Some(reading) = reading {
-            hub.publish_deviations(reading, crate::mcp::events::now_ms());
-        }
-        true
+        let committed = match reading {
+            Some(reading) => hub.publish_deviations(span, reading, crate::mcp::events::now_ms()),
+            None => true,
+        };
+        // A reading from an ended span leaves no baseline behind for the next span.
+        (self.deviations, self.core) = if committed {
+            (Some((core.pin, key.1.clone(), deviating)), Some(key))
+        } else {
+            (None, None)
+        };
     }
 
     fn attention(
@@ -312,14 +346,15 @@ impl Readings {
         runtime: &CheckoutRuntime,
         hub: &EventHub,
         pin: Option<IndexPin>,
-    ) -> bool {
+        span: u64,
+    ) {
         let rows = runtime.auto_run.attention();
         if hub.observed(Kind::AttentionNeeded) && self.attention.as_ref() == Some(&rows) {
-            return false;
+            return;
         }
-        self.attention = Some(rows.clone());
-        hub.publish_attention(pin, rows, crate::mcp::events::now_ms());
-        true
+        self.attention = hub
+            .publish_attention(span, pin, rows.clone(), crate::mcp::events::now_ms())
+            .then_some(rows);
     }
 }
 
@@ -448,6 +483,13 @@ impl CheckoutRuntime {
     #[doc(hidden)]
     pub fn event_hub_for_tests(&self) -> Option<Arc<EventHub>> {
         self.events.hub_for_tests()
+    }
+
+    /// Run `hook` on the event owner once each pass has sampled interest, before it reads
+    /// (#1456), or no hook.
+    #[doc(hidden)]
+    pub fn set_event_read_hook_for_tests(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.events.set_read_hook_for_tests(hook);
     }
 }
 

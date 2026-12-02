@@ -112,7 +112,11 @@ subscriptions that register interest only, deviation counts summed per publicati
 
   Subscribing registers interest only: it never activates a checkout, and events flow
   while the checkout's runtime is active. A checkout's event state is kept only while its
-  runtime is active or a stream on it is open.
+  runtime is active or a stream on it is open. Each event type's interest lasts from its
+  first open stream to its last cancel. A reading is committed only within the span of
+  interest it was sampled in, so a reading that finishes after the last stream was
+  cancelled, or after a new stream replaced it, restores nothing and is no new stream's
+  baseline.
 - **Content.** Payloads contain no source text. Repository-authored strings appear only
   under `repositoryData`, which the payload schema labels untrusted data.
 - **Read-only.** Events report published state. Producing or receiving one never starts,

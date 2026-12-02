@@ -413,9 +413,28 @@ struct Hub {
     deviations: Option<VecDeque<Change>>,
     last_seq: u64,
     attention: Option<BTreeMap<Option<String>, AttentionSlot>>,
+    /// Per kind, the current span of interest: raised when the kind's last subscription
+    /// leaves. A reading sampled in one span is never committed in another (#1456).
+    spans: [u64; 3],
+    /// Readings refused because their span had ended, for tests that count them.
+    refused: u64,
 }
 
+/// The kinds a subscription wants read, each with its current span of interest. An owner
+/// samples it before reading and hands the span back with what it read.
+pub type Interest = [Option<u64>; 3];
+
 impl Hub {
+    /// Whether a reading of `kind` sampled in `span` may still be committed: the same span of
+    /// interest is current, uninterrupted by a last unsubscribe, and still wanted.
+    fn admits(&self, kind: Kind, span: u64) -> bool {
+        self.spans[kind.index()] == span
+            && self
+                .subscribers
+                .values()
+                .any(|subscriber| subscriber.kind == kind)
+    }
+
     fn observed(&self, kind: Kind) -> bool {
         match kind {
             Kind::EvidenceFresh => self.languages.is_some(),
@@ -537,6 +556,16 @@ impl EventHub {
         wanted
     }
 
+    /// The kinds some subscription wants read now, with each one's span of interest.
+    pub fn interest(&self) -> Interest {
+        let hub = self.lock();
+        let mut interest = [None; 3];
+        for subscriber in hub.subscribers.values() {
+            interest[subscriber.kind.index()] = Some(hub.spans[subscriber.kind.index()]);
+        }
+        interest
+    }
+
     /// Whether `kind` was read since some subscription wanted it.
     pub fn observed(&self, kind: Kind) -> bool {
         self.lock().observed(kind)
@@ -563,10 +592,21 @@ impl EventHub {
         }
     }
 
-    /// The languages' read states at `basis`.
-    pub fn publish_languages(&self, basis: IndexPin, rows: [LanguageRow; 5], at: u64) {
+    /// The languages' read states at `basis`, read in interest `span`. False, and nothing
+    /// changes, when that span has ended since: the reading belongs to no current interest.
+    pub fn publish_languages(
+        &self,
+        span: u64,
+        basis: IndexPin,
+        rows: [LanguageRow; 5],
+        at: u64,
+    ) -> bool {
         let wakers = {
             let mut hub = self.lock();
+            if !hub.admits(Kind::EvidenceFresh, span) {
+                hub.refused += 1;
+                return false;
+            }
             let mut changed = false;
             let mut slots = match hub.languages.take() {
                 None => rows
@@ -595,12 +635,18 @@ impl EventHub {
             hub.observed_now(Kind::EvidenceFresh, changed)
         };
         wake_all(wakers);
+        true
     }
 
-    /// One reading of the deviations (see [`DeviationReading`]).
-    pub fn publish_deviations(&self, reading: DeviationReading, at: u64) {
+    /// One reading of the deviations (see [`DeviationReading`]), read in interest `span`.
+    /// False, and nothing changes, when that span has ended since.
+    pub fn publish_deviations(&self, span: u64, reading: DeviationReading, at: u64) -> bool {
         let wakers = {
             let mut hub = self.lock();
+            if !hub.admits(Kind::DeviationsChanged, span) {
+                hub.refused += 1;
+                return false;
+            }
             match reading {
                 DeviationReading::Observed => {
                     if hub.deviations.is_none() {
@@ -635,12 +681,24 @@ impl EventHub {
             }
         };
         wake_all(wakers);
+        true
     }
 
-    /// The producers whose published state needs attention now, at `basis`.
-    pub fn publish_attention(&self, basis: Option<IndexPin>, rows: Vec<AttentionRow>, at: u64) {
+    /// The producers whose published state needs attention now, at `basis`, read in interest
+    /// `span`. False, and nothing changes, when that span has ended since.
+    pub fn publish_attention(
+        &self,
+        span: u64,
+        basis: Option<IndexPin>,
+        rows: Vec<AttentionRow>,
+        at: u64,
+    ) -> bool {
         let wakers = {
             let mut hub = self.lock();
+            if !hub.admits(Kind::AttentionNeeded, span) {
+                hub.refused += 1;
+                return false;
+            }
             let first = hub.attention.is_none();
             let previous = hub.attention.take().unwrap_or_default();
             let mut slots = BTreeMap::new();
@@ -666,6 +724,7 @@ impl EventHub {
             hub.observed_now(Kind::AttentionNeeded, changed)
         };
         wake_all(wakers);
+        true
     }
 
     fn unsubscribe(&self, id: u64) {
@@ -685,7 +744,15 @@ impl EventHub {
                 Kind::DeviationsChanged => hub.deviations = None,
                 Kind::AttentionNeeded => hub.attention = None,
             }
+            // The span of interest ends: a reading already in flight is never committed.
+            hub.spans[gone.kind.index()] += 1;
         }
+    }
+
+    /// Readings refused because their span of interest had ended.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refused_for_tests(&self) -> u64 {
+        self.lock().refused
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -855,6 +922,11 @@ impl Subscription {
 mod tests {
     use super::*;
 
+    /// The current span of interest in `kind`, as an owner samples it before reading.
+    fn span(hub: &EventHub, kind: Kind) -> u64 {
+        hub.interest()[kind.index()].expect("some subscription wants the kind")
+    }
+
     fn pin(revision: u64) -> IndexPin {
         IndexPin {
             index_generation: uuid::Uuid::from_u128(0x1234_5678_9abc_4def_8123_4567_89ab_cdef),
@@ -904,12 +976,12 @@ mod tests {
         let sub = hub.subscribe(Kind::EvidenceFresh, "/w".into(), waker);
         // Unobserved: the subscription asks the owner for a reading.
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
-        hub.publish_languages(pin(1), rows(STALE), 1_000);
+        hub.publish_languages(span(&hub, Kind::EvidenceFresh), pin(1), rows(STALE), 1_000);
         assert!(
             sub.take().is_empty(),
             "the state at subscribe is the baseline"
         );
-        hub.publish_languages(pin(2), rows(FRESH), 2_000);
+        hub.publish_languages(span(&hub, Kind::EvidenceFresh), pin(2), rows(FRESH), 2_000);
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         let events = sub.take();
         assert_eq!(events.len(), 2, "{events:?}");
@@ -933,17 +1005,22 @@ mod tests {
     #[test]
     fn a_burst_coalesces_per_language() {
         let hub = Arc::new(EventHub::default());
-        hub.publish_languages(pin(1), rows(FRESH), 0);
         let sub = hub.subscribe(Kind::EvidenceFresh, "/w".into(), counter().1);
+        hub.publish_languages(span(&hub, Kind::EvidenceFresh), pin(1), rows(FRESH), 0);
         for revision in 2..6 {
             let states = if revision % 2 == 0 { STALE } else { FRESH };
-            hub.publish_languages(pin(revision), rows(states), revision);
+            hub.publish_languages(
+                span(&hub, Kind::EvidenceFresh),
+                pin(revision),
+                rows(states),
+                revision,
+            );
         }
         let events = sub.take();
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(events[0]["data"]["basis"]["indexRevision"], 5);
         // Not fresh at delivery: nothing to report, and nothing is owed later.
-        hub.publish_languages(pin(7), rows(STALE), 7);
+        hub.publish_languages(span(&hub, Kind::EvidenceFresh), pin(7), rows(STALE), 7);
         assert!(sub.take().is_empty());
     }
 
@@ -951,7 +1028,7 @@ mod tests {
     fn the_last_subscription_leaves_its_kind_unobserved() {
         let hub = Arc::new(EventHub::default());
         let sub = hub.subscribe(Kind::EvidenceFresh, "/w".into(), counter().1);
-        hub.publish_languages(pin(1), rows(STALE), 0);
+        hub.publish_languages(span(&hub, Kind::EvidenceFresh), pin(1), rows(STALE), 0);
         assert!(hub.observed(Kind::EvidenceFresh));
         assert_eq!(hub.wanted(), [true, false, false]);
         drop(sub);
@@ -960,8 +1037,73 @@ mod tests {
         assert_eq!(hub.subscribers_for_tests(), 0);
         // A new subscription starts from the next reading, not the stale one.
         let sub = hub.subscribe(Kind::EvidenceFresh, "/w".into(), counter().1);
-        hub.publish_languages(pin(2), rows(FRESH), 0);
+        hub.publish_languages(span(&hub, Kind::EvidenceFresh), pin(2), rows(FRESH), 0);
         assert!(sub.take().is_empty());
+    }
+
+    /// #1456 (qualifier d4c30098): a reading sampled before the kind's last stream was
+    /// cancelled is never committed, not even after a new stream replaced it. The new stream
+    /// starts from a reading of its own span. One path, `Hub::admits`, gates all three kinds.
+    #[test]
+    fn a_reading_from_an_ended_span_is_never_committed() {
+        let publish = |hub: &EventHub, kind: Kind, span: u64| match kind {
+            Kind::EvidenceFresh => hub.publish_languages(span, pin(9), rows(FRESH), 0),
+            Kind::DeviationsChanged => hub.publish_deviations(
+                span,
+                DeviationReading::Change(delta(8, 9, "$layers", 1, 0)),
+                0,
+            ),
+            Kind::AttentionNeeded => hub.publish_attention(
+                span,
+                Some(pin(9)),
+                vec![AttentionRow {
+                    producer: Some("rust-analyzer".into()),
+                    state: "failed",
+                    reason: None,
+                    last_run_id: Some("late".into()),
+                    due_since: None,
+                    languages: vec![],
+                }],
+                0,
+            ),
+        };
+        let observe = |hub: &EventHub, kind: Kind, span: u64| match kind {
+            Kind::EvidenceFresh => hub.publish_languages(span, pin(1), rows(STALE), 0),
+            Kind::DeviationsChanged => hub.publish_deviations(span, DeviationReading::Observed, 0),
+            Kind::AttentionNeeded => hub.publish_attention(span, Some(pin(1)), vec![], 0),
+        };
+        for kind in Kind::ALL {
+            let hub = Arc::new(EventHub::default());
+            let first = hub.subscribe(kind, "/w".into(), counter().1);
+            assert!(observe(&hub, kind, span(&hub, kind)));
+            // The owner samples interest, then its read is paused before it publishes.
+            let sampled = span(&hub, kind);
+            // The last stream is cancelled meanwhile: the kind is unobserved.
+            drop(first);
+            assert!(!hub.observed(kind), "{kind:?}");
+            assert!(
+                !publish(&hub, kind, sampled),
+                "{kind:?}: committed after the cancel"
+            );
+            assert!(
+                !hub.observed(kind),
+                "{kind:?}: a late reading restored the state"
+            );
+            // A new stream replaces it before the paused read resumes.
+            let (woken, waker) = counter();
+            let second = hub.subscribe(kind, "/w".into(), waker);
+            assert!(
+                !publish(&hub, kind, sampled),
+                "{kind:?}: committed into a new span"
+            );
+            assert!(!hub.observed(kind), "{kind:?}");
+            // Its own span's first reading is its baseline: the stale change is no event.
+            assert!(observe(&hub, kind, span(&hub, kind)));
+            assert!(second.take().is_empty(), "{kind:?}");
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(publish(&hub, kind, span(&hub, kind)), "{kind:?}");
+            assert!(!second.take().is_empty(), "{kind:?}");
+        }
     }
 
     fn delta(from: u64, to: u64, rule: &str, new: u64, fixed: u64) -> DeviationDelta {
@@ -977,10 +1119,26 @@ mod tests {
     fn deviation_changes_are_summed_until_delivered() {
         let hub = Arc::new(EventHub::default());
         let sub = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
-        hub.publish_deviations(DeviationReading::Observed, 0);
-        hub.publish_deviations(DeviationReading::Change(delta(1, 2, "$layers", 2, 0)), 10);
-        hub.publish_deviations(DeviationReading::Change(delta(2, 3, "$layers", 0, 1)), 20);
-        hub.publish_deviations(DeviationReading::Change(delta(3, 4, "custom", 1, 0)), 30);
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Observed,
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(1, 2, "$layers", 2, 0)),
+            10,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(2, 3, "$layers", 0, 1)),
+            20,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(3, 4, "custom", 1, 0)),
+            30,
+        );
         let events = sub.take();
         assert_eq!(events.len(), 1);
         let data = &events[0]["data"];
@@ -1003,10 +1161,15 @@ mod tests {
     fn a_subscriber_past_the_ring_gets_an_incomplete_event() {
         let hub = Arc::new(EventHub::default());
         let sub = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
-        hub.publish_deviations(DeviationReading::Observed, 0);
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Observed,
+            0,
+        );
         let changes = DEVIATION_RING as u64 + 2;
         for revision in 1..=changes {
             hub.publish_deviations(
+                span(&hub, Kind::DeviationsChanged),
                 DeviationReading::Change(delta(revision, revision + 1, "$layers", 1, 0)),
                 0,
             );
@@ -1026,14 +1189,42 @@ mod tests {
     fn a_rules_reset_cuts_the_sum() {
         let hub = Arc::new(EventHub::default());
         let sub = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
-        hub.publish_deviations(DeviationReading::Observed, 0);
-        hub.publish_deviations(DeviationReading::Change(delta(1, 2, "$layers", 3, 0)), 0);
-        hub.publish_deviations(DeviationReading::Reset, 0);
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Observed,
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(1, 2, "$layers", 3, 0)),
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Reset,
+            0,
+        );
         assert!(sub.take().is_empty(), "a reset alone is no event");
-        hub.publish_deviations(DeviationReading::Change(delta(2, 3, "$layers", 0, 1)), 0);
-        hub.publish_deviations(DeviationReading::Change(delta(3, 4, "$layers", 2, 0)), 0);
-        hub.publish_deviations(DeviationReading::Reset, 0);
-        hub.publish_deviations(DeviationReading::Change(delta(4, 5, "$layers", 1, 0)), 0);
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(2, 3, "$layers", 0, 1)),
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(3, 4, "$layers", 2, 0)),
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Reset,
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(4, 5, "$layers", 1, 0)),
+            0,
+        );
         let events = sub.take();
         assert_eq!(events.len(), 1);
         let data = &events[0]["data"];
@@ -1046,8 +1237,16 @@ mod tests {
         assert_eq!(data["fromBasis"]["indexRevision"], 4);
         // A subscription that joins after a reset starts from it too.
         let late = hub.subscribe(Kind::DeviationsChanged, "/w".into(), counter().1);
-        hub.publish_deviations(DeviationReading::Reset, 0);
-        hub.publish_deviations(DeviationReading::Change(delta(5, 6, "$layers", 1, 0)), 0);
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Reset,
+            0,
+        );
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Change(delta(5, 6, "$layers", 1, 0)),
+            0,
+        );
         assert_eq!(late.take()[0]["data"]["fromBasis"]["indexRevision"], 5);
     }
 
@@ -1063,21 +1262,36 @@ mod tests {
             due_since: Some(5),
             languages: vec!["rust".into()],
         };
-        hub.publish_attention(Some(pin(1)), vec![row("needsApproval", None)], 0);
+        hub.publish_attention(
+            span(&hub, Kind::AttentionNeeded),
+            Some(pin(1)),
+            vec![row("needsApproval", None)],
+            0,
+        );
         assert!(
             sub.take().is_empty(),
             "the state at subscribe is the baseline"
         );
         // Unchanged: nothing new.
-        hub.publish_attention(Some(pin(2)), vec![row("needsApproval", None)], 0);
+        hub.publish_attention(
+            span(&hub, Kind::AttentionNeeded),
+            Some(pin(2)),
+            vec![row("needsApproval", None)],
+            0,
+        );
         assert!(sub.take().is_empty());
-        hub.publish_attention(Some(pin(2)), vec![row("failed", Some("r1"))], 0);
+        hub.publish_attention(
+            span(&hub, Kind::AttentionNeeded),
+            Some(pin(2)),
+            vec![row("failed", Some("r1"))],
+            0,
+        );
         let events = sub.take();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["data"]["state"], "failed");
         assert_eq!(events[0]["data"]["lastRunId"], "r1");
         // Recovered, then a whole-file invalid configuration.
-        hub.publish_attention(Some(pin(3)), vec![], 0);
+        hub.publish_attention(span(&hub, Kind::AttentionNeeded), Some(pin(3)), vec![], 0);
         let invalid = AttentionRow {
             producer: None,
             state: "invalidConfig",
@@ -1086,7 +1300,7 @@ mod tests {
             due_since: None,
             languages: vec![],
         };
-        hub.publish_attention(None, vec![invalid], 0);
+        hub.publish_attention(span(&hub, Kind::AttentionNeeded), None, vec![invalid], 0);
         let events = sub.take();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["data"]["producer"], Value::Null);
@@ -1102,12 +1316,17 @@ mod tests {
         let hub = Arc::new(EventHub::default());
         let workspace = format!("/{}", "w".repeat(1000));
         let sub = hub.subscribe(Kind::DeviationsChanged, workspace, counter().1);
-        hub.publish_deviations(DeviationReading::Observed, 0);
+        hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
+            DeviationReading::Observed,
+            0,
+        );
         let by_rule = (0..MAX_RULES + 5)
             .map(|n| (format!("{n:0>120}"), (1, 0)))
             .chain([("x".repeat(MAX_RULE_ID_BYTES + 1), (1, 0))])
             .collect();
         hub.publish_deviations(
+            span(&hub, Kind::DeviationsChanged),
             DeviationReading::Change(DeviationDelta {
                 from: pin(1),
                 to: pin(2),
