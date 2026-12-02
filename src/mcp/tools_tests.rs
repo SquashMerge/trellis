@@ -122,7 +122,18 @@ fn metrics_ranked_validation() {
         let mut args = good(name);
         args["min"] = serde_json::from_str(spelling).unwrap();
         args["offset"] = args["min"].clone();
+        args["expectedBasis"] = pin();
         assert_eq!(validate(name, Some(&args)), Ok(()));
+    }
+    // The first page may be unpinned; every nonzero continuation needs a basis.
+    for (offset, expected) in [
+        (0, Ok(())),
+        (1, Err("invalid_request")),
+        (9007199254740991_u64, Err("invalid_request")),
+    ] {
+        let mut args = good(name);
+        args["offset"] = json!(offset);
+        assert_eq!(validate(name, Some(&args)), expected, "{args}");
     }
     let mut app_directory = directory.clone();
     app_directory["app"] = json!("web");
