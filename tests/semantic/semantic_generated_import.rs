@@ -216,6 +216,7 @@ impl Inproc {
                     dir: &dir,
                     generation: batch::run_generation(&table, GenerationOrigin::TrellisRun, id),
                     snapshot: false,
+                    delta: None,
                 },
             )
         })?;
@@ -664,6 +665,7 @@ fn batch_trellis_did_not_run_still_binds_the_tool_version_to_the_pin() {
                     dir: &dir,
                     generation: batch::pickup_generation(RUN_ID),
                     snapshot: false,
+                    delta: None,
                 },
             )
         })

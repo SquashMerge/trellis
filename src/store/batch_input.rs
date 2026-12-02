@@ -209,6 +209,7 @@ impl AdmittedBatch {
             descriptor_sha256: &self.descriptor_sha256,
             producer: &self.producer,
             reimport_destination: self.reimport_destination.as_deref(),
+            delta: crate::store::staging::StagedDeltaBase::read(conn)?,
         })
     }
 }
@@ -219,6 +220,8 @@ pub(crate) struct JoinParts<'a> {
     pub descriptor_sha256: &'a str,
     pub producer: &'a PinnedProducer,
     pub reimport_destination: Option<&'a str>,
+    /// A delta's base, whose artifacts the stage holds beside the delta's (#1416).
+    pub delta: Option<crate::store::staging::StagedDeltaBase>,
 }
 
 /// Only Trellis's own executable identity is exempt during validated retained admission.

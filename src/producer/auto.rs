@@ -94,6 +94,8 @@ pub(crate) struct LaunchRequest {
     /// The native revision id the decision was made at; the run is refused if the head moved.
     pub expected_revision: String,
     pub token: SupersedeToken,
+    /// The run must emit a full batch: its selected delta's base is due reconciliation (#1416).
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -265,6 +267,24 @@ struct Head {
     /// When the owner first observed this native revision id (SD13).
     seen_at: Instant,
     due: BTreeMap<String, bool>,
+    /// Producers whose selection names a delta, for full reconciliation (#1416).
+    deltas: BTreeMap<String, crate::store::DeltaReconcile>,
+}
+
+impl Head {
+    /// Whether `producer` is due a run at `now_ms`: a changed head (D4), or a full
+    /// reconciliation of its selected delta's base (#1416 delta runs), which applies only while
+    /// the selection names a delta.
+    fn due(&self, producer: &str, now_ms: u64) -> bool {
+        self.due.get(producer) == Some(&true) || self.full_due(producer, now_ms)
+    }
+
+    /// Whether the run `producer` is due must emit a full batch (#1416 reconciliation).
+    pub(crate) fn full_due(&self, producer: &str, now_ms: u64) -> bool {
+        self.deltas
+            .get(producer)
+            .is_some_and(|delta| delta.full_due(now_ms))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -463,6 +483,7 @@ impl OwnerState {
             native: head.native_revision_id,
             seen_at,
             due: head.due,
+            deltas: head.deltas,
         });
     }
 
@@ -673,6 +694,16 @@ pub(crate) fn decide(
     {
         soonest(hold.until);
     }
+    // A selected delta's base comes due by age with no head change (#1416): wake then.
+    if let Some(head) = &s.head {
+        for delta in head.deltas.values() {
+            if let Some(deadline) = delta.base_deadline_ms()
+                && deadline > now_ms
+            {
+                soonest(instant_of(deadline, now, now_ms));
+            }
+        }
+    }
 
     let can_start = s.active.is_none()
         && live.phase_ready
@@ -764,11 +795,7 @@ fn evaluate(
     if !live.phase_ready {
         return status(AutoState::Idle, Some("runtime not ready".to_owned()));
     }
-    let Some(head) = s
-        .head
-        .as_ref()
-        .filter(|head| head.due.get(producer) == Some(&true))
-    else {
+    let Some(head) = s.head.as_ref().filter(|head| head.due(producer, now_ms)) else {
         return status(AutoState::Idle, None);
     };
     let since = kept.unwrap_or(now_ms);
@@ -954,7 +981,23 @@ impl AutoRunSources for StoreSources {
             .iter()
             .filter_map(|name| Some((*name, self.target(name)?.languages())))
             .collect();
-        self.store.auto_run_due(&named)
+        let mut head = self.store.auto_run_due(&named)?;
+        // The base run's end, from the record the #632 hold keeps; unreadable is unknown.
+        if !head.deltas.is_empty() {
+            let (roots, identity) = self.store.state_topology();
+            let state = StateDir::existing(roots, identity).ok().flatten();
+            for delta in head.deltas.values_mut() {
+                delta.base_finished_at_ms = match (&state, &delta.base_run) {
+                    (Some(state), Some(run)) => state
+                        .read_run_record(run)
+                        .ok()
+                        .flatten()
+                        .and_then(|record| record.finished_at),
+                    _ => None,
+                };
+            }
+        }
+        Ok(head)
     }
 
     fn config(&self) -> ConfigState {
@@ -1257,6 +1300,7 @@ fn spawn_run(
         approval: (**approval).clone(),
         expected_revision: basis.clone(),
         token: token.clone(),
+        full: head.full_due(producer, now_ms),
     };
     let prev_start = s.last_start.insert(producer.to_owned(), now_ms);
     s.deferred.remove(producer);

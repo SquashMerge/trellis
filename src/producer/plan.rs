@@ -393,6 +393,17 @@ pub fn template_sha256(prepared: &Prepared, environment: &Environment) -> String
     hex::encode(Sha256::digest(canonical(&template)))
 }
 
+/// The digest of a run's effective settings: each setting's name and value, in plan order
+/// (#1416 rule 2). Where a setting came from does not enter it, so an override equal to the
+/// derived value is the same setting.
+pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
+    let effective: Vec<Value> = settings
+        .iter()
+        .map(|setting| json!({"name": setting.name, "value": setting.value}))
+        .collect();
+    hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
+}
+
 /// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the
 /// SHA-256 of everything that changes its build outputs. That is the producer pin and its
 /// verified launcher, the toolchain, the trust profile, the runtime executables, the declared

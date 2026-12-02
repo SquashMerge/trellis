@@ -1116,6 +1116,8 @@ async fn run_daemon() -> Result<()> {
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_PID_FILE") {
         trellis::testing::write_daemon_marker(std::path::Path::new(&path))?;
     }
+    // Room for every native watcher's FSEvents stream root (#1387).
+    trellis::watch::raise_open_file_limit();
     spawn_private_socket_sweep(&paths);
     let search = Arc::new(daemon::search::SearchService::from_environment(
         TopologyRoots::production()?,

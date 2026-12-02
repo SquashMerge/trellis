@@ -23,7 +23,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{
     borrow::Cow,
@@ -57,6 +57,43 @@ pub(crate) trait BatchInputs {
         limits: &BatchLimits,
         progress: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<CopiedInput>;
+}
+
+/// Which artifact a decode reads and the capture it authenticates against: the batch's own
+/// artifact, or a delta's base artifact, whose proofs keep the base's identity and capture C
+/// and whose documents the delta does not inherit are skipped (#1416).
+#[derive(Clone, Copy)]
+pub(crate) struct ArtifactSide<'a> {
+    /// The artifact's ordinal in the stage.
+    pub ordinal: u32,
+    pub entry: &'a ArtifactEntry,
+    pub source_revision: &'a str,
+    pub project_root: &'a str,
+    pub skip_unassigned: bool,
+}
+
+impl<'a> ArtifactSide<'a> {
+    /// One of the batch's own artifacts.
+    pub fn own(entry: &'a ArtifactEntry, descriptor: &'a Descriptor) -> Self {
+        Self {
+            ordinal: entry.ordinal,
+            entry,
+            source_revision: &descriptor.source_revision,
+            project_root: &descriptor.metadata.project_root,
+            skip_unassigned: false,
+        }
+    }
+
+    /// Base artifact `entry` of a delta whose base descriptor is `base`.
+    pub fn base(entry: &'a ArtifactEntry, base: &'a Descriptor) -> Self {
+        Self {
+            ordinal: crate::store::staging::BASE_ARTIFACT_OFFSET + entry.ordinal,
+            entry,
+            source_revision: &base.source_revision,
+            project_root: &base.metadata.project_root,
+            skip_unassigned: true,
+        }
+    }
 }
 
 /// Everything a pass needs besides the stage and the sources of bytes.
@@ -96,6 +133,61 @@ fn read_page<R: DeserializeOwned>(
     drop(bytes);
     counters.page_buffer_end();
     Ok(parsed?)
+}
+
+/// Every source a coverage row assigns to an artifact was decoded from it.
+fn check_assigned_documents(conn: &Connection) -> Result<()> {
+    let unseen: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM coverage c WHERE c.artifact IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.source_ord=c.source_ord)",
+        [],
+        |r| r.get(0),
+    )?;
+    if unseen != 0 {
+        return Err(ScipCaptureError::InvalidArtifact("missing artifact document".into()).into());
+    }
+    Ok(())
+}
+
+/// The base disposition an inherited source keeps (#1416 rule 4): the staged base document at
+/// the same key must have one, and its captured content hash and byte length must equal the
+/// delta's. A base artifact is staged at `BASE_ARTIFACT_OFFSET` plus its base ordinal.
+fn inherited_disposition(conn: &Connection, source: i64) -> Result<(Option<u32>, Option<String>)> {
+    type Row = (
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        String,
+        i64,
+    );
+    let row: Option<Row> = conn
+        .prepare_cached(
+            "SELECT b.content_hash,b.byte_length,b.artifact,b.exclusion,s.content_hash,s.byte_length \
+             FROM sources s JOIN base_documents b ON b.language=s.language AND b.path=s.path \
+             WHERE s.ord=?1",
+        )?
+        .query_row([source], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+        })
+        .optional()?;
+    let Some((base_hash, base_length, artifact, exclusion, hash, length)) = row else {
+        return Err(admission("delta base").into());
+    };
+    if base_hash.as_deref() != Some(hash.as_str()) || base_length != Some(length) {
+        return Err(admission("delta base").into());
+    }
+    match (artifact, exclusion) {
+        (Some(artifact), None) => {
+            let artifact = u32::try_from(artifact).map_err(|_| admission("delta base"))?;
+            Ok((
+                Some(crate::store::staging::BASE_ARTIFACT_OFFSET + artifact),
+                None,
+            ))
+        }
+        (None, Some(exclusion)) => Ok((None, Some(exclusion))),
+        _ => Err(admission("delta base").into()),
+    }
 }
 
 fn key(language: &str, path: &str) -> (usize, Vec<u8>) {
@@ -264,7 +356,10 @@ impl Passes<'_> {
     }
 
     /// Coverage pages: strictly ordered rows, each bound to a staged source and either an
-    /// artifact of its language or a closed exclusion reason.
+    /// artifact of its language, a closed exclusion reason, or, in a delta, its base
+    /// disposition (#1416). An inherited document must have a base disposition and the same
+    /// content hash and byte length at the delta's capture as at the base's (rule 4); it is
+    /// staged with that disposition, its base artifact at `BASE_ARTIFACT_OFFSET + k`.
     pub fn coverage_pass(
         &self,
         conn: &Connection,
@@ -273,7 +368,7 @@ impl Passes<'_> {
     ) -> Result<()> {
         let descriptor = self.descriptor;
         let mut rows_order = RowOrder::coverage();
-        let (mut covered, mut excluded) = (0u64, 0u64);
+        let (mut covered, mut excluded, mut inherited) = (0u64, 0u64, 0u64);
         for entry in descriptor
             .pages
             .iter()
@@ -297,7 +392,7 @@ impl Passes<'_> {
                 if !self.producer.languages.contains(&row.language) {
                     return Err(admission("unbound coverage path").into());
                 }
-                let (artifact, exclusion) = match disposition {
+                let (artifact, exclusion, from_base) = match disposition {
                     Disposition::Covered { artifact } => {
                         let bound = descriptor
                             .artifacts
@@ -307,17 +402,25 @@ impl Passes<'_> {
                             return Err(admission("coverage artifact").into());
                         }
                         covered += 1;
-                        (Some(artifact), None)
+                        (Some(artifact), None, false)
                     }
                     Disposition::Excluded(reason) => {
                         excluded += 1;
-                        (None, Some(reason.as_str()))
+                        (None, Some(reason.as_str().to_owned()), false)
+                    }
+                    Disposition::Inherited => {
+                        if descriptor.delta.is_none() {
+                            return Err(admission("delta base").into());
+                        }
+                        let (artifact, exclusion) = inherited_disposition(conn, source)?;
+                        inherited += 1;
+                        (artifact, exclusion, true)
                     }
                 };
                 conn.prepare_cached(
-                    "INSERT INTO coverage(source_ord, artifact, exclusion) VALUES(?1,?2,?3)",
+                    "INSERT INTO coverage(source_ord, artifact, exclusion, inherited) VALUES(?1,?2,?3,?4)",
                 )?
-                .execute(params![source, artifact, exclusion])?;
+                .execute(params![source, artifact, exclusion, from_base])?;
             }
             conn.execute_batch(crate::store::staging::UNIT_COMMIT)?;
             self.budget.check()?;
@@ -331,11 +434,12 @@ impl Passes<'_> {
             )?;
             requested += count as u64;
         }
-        if covered + excluded != requested {
+        if covered + excluded + inherited != requested {
             return Err(admission("coverage completion").into());
         }
         if covered != descriptor.totals.covered_documents
             || excluded != descriptor.totals.excluded_documents
+            || inherited != descriptor.totals.inherited_documents
         {
             return Err(admission("page totals").into());
         }
@@ -373,29 +477,28 @@ impl Passes<'_> {
             if copied.sha256 != entry.sha256 {
                 return Err(admission("artifact digest").into());
             }
-            self.decode(entry, &dest, conn, native, cargo_targets, counters)?;
+            self.decode(
+                ArtifactSide::own(entry, descriptor),
+                &dest,
+                conn,
+                native,
+                cargo_targets,
+                counters,
+            )?;
             #[cfg(all(feature = "test-support", unix))]
             if entry.ordinal == 0 {
                 pause_after_first_artifact()?;
             }
         }
-        let unseen: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM coverage c WHERE c.artifact IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.source_ord=c.source_ord)",
-            [],
-            |r| r.get(0),
-        )?;
-        if unseen != 0 {
-            return Err(
-                ScipCaptureError::InvalidArtifact("missing artifact document".into()).into(),
-            );
+        if self.descriptor.delta.is_none() {
+            check_assigned_documents(conn)?;
         }
         Ok(())
     }
 
     pub(crate) fn decode(
         &self,
-        entry: &ArtifactEntry,
+        side: ArtifactSide<'_>,
         staged: &Path,
         conn: &Connection,
         native: &mut dyn NativeSource,
@@ -404,18 +507,18 @@ impl Passes<'_> {
     ) -> Result<()> {
         let mut decoder = scip_raw::ScipDecodeContinuation::new(
             std::fs::File::open(staged).context("staged artifact")?,
-            entry.byte_length,
+            side.entry.byte_length,
             self.limits,
         )?;
         let assigned: i64 = conn.query_row(
             "SELECT COUNT(*) FROM coverage WHERE artifact=?1",
-            [entry.ordinal],
+            [side.ordinal],
             |row| row.get(0),
         )?;
         let assigned =
             u64::try_from(assigned).map_err(|_| admission("invalid assigned document count"))?;
         while !self.decode_advance(
-            entry,
+            side,
             &mut decoder,
             conn,
             native,
@@ -430,7 +533,7 @@ impl Passes<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_advance(
         &self,
-        entry: &ArtifactEntry,
+        side: ArtifactSide<'_>,
         decoder: &mut scip_raw::ScipDecodeContinuation<std::fs::File>,
         conn: &Connection,
         native: &mut dyn NativeSource,
@@ -440,25 +543,26 @@ impl Passes<'_> {
     ) -> Result<bool> {
         let descriptor = self.descriptor;
         let context = AuthenticatedArtifact {
-            artifact_hash: &entry.sha256,
+            artifact_hash: &side.entry.sha256,
             producer_id: &self.producer.name,
             producer_version: &self.producer.version,
             source_set_id: &descriptor.source_set.id,
-            source_revision: &descriptor.source_revision,
+            source_revision: side.source_revision,
             position_encoding: self.producer.position_encoding,
             protocol_version: descriptor.metadata.protocol_version,
             text_document_encoding: descriptor.metadata.text_document_encoding,
-            project_root_uri: &descriptor.metadata.project_root,
+            project_root_uri: side.project_root,
             module_roots: self.module_roots,
             cargo_targets,
             assigned_documents,
         };
-        let mut sink = StageClaimSink::new(conn, &self.budget, entry.ordinal);
+        let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
         let mut fault: Option<anyhow::Error> = None;
         let mut resolve = |path: &str, language: &str| {
-            let found = lookup_assigned(conn, entry.ordinal, path);
+            let found = lookup_assigned(conn, side.ordinal, path);
             let assigned = match found {
                 Ok(Some(assigned)) => assigned,
+                Ok(None) if side.skip_unassigned => return Err(ScipCaptureError::Skip),
                 Ok(None) => {
                     return Err(ScipCaptureError::InvalidArtifact(
                         "unlisted document".into(),
@@ -503,7 +607,7 @@ impl Passes<'_> {
         };
         let previous: (i64, i64) = conn.query_row(
             "SELECT documents,claims FROM artifacts WHERE ordinal=?1",
-            [entry.ordinal],
+            [side.ordinal],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let decoded = decoder.advance(
@@ -528,7 +632,7 @@ impl Passes<'_> {
         conn.execute(
             "UPDATE artifacts SET documents=?2,claims=?3 WHERE ordinal=?1",
             params![
-                entry.ordinal,
+                side.ordinal,
                 previous.0 + totals.documents as i64,
                 previous.1 + totals.claims as i64
             ],
@@ -712,6 +816,16 @@ pub fn stage_batch(
     };
     let mut inputs = FileInputs { root };
     passes.begin(stage.conn()?, &bytes, descriptor_sha256)?;
+    let delta = match descriptor.delta {
+        Some(_) => Some(super::delta::admit_base(
+            store,
+            &descriptor,
+            &producer,
+            stage.conn()?,
+            cancel,
+        )?),
+        None => None,
+    };
     let cargo_targets = store.with_native_reader(captured, |reader| {
         let mut native = ReaderSource {
             reader,
@@ -733,7 +847,21 @@ pub fn stage_batch(
             &mut native,
             &cargo_targets,
             counters,
-        )
+        )?;
+        if let Some(base) = &delta {
+            super::delta::base_artifact_pass(
+                &passes,
+                store,
+                base,
+                &dir,
+                stage.conn()?,
+                &mut native,
+                &cargo_targets,
+                counters,
+            )?;
+            check_assigned_documents(stage.conn()?)?;
+        }
+        Ok(())
     })?;
     Ok(AdmittedBatch::new(
         AdmissionProof::admitted(),

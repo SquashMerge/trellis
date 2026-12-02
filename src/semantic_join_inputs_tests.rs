@@ -18,6 +18,10 @@ const NON_OUTPUT_ITEMS: &[(&str, &str)] = &[
         "the handle commits are issued through; it carries no row content",
     ),
     (
+        "store::producer_state::StateDir",
+        "reads a run record's settings digest for delta admission (#1416); it writes no row",
+    ),
+    (
         "store::SemanticPublicationStage",
         "a test observer's stage names",
     ),
@@ -312,11 +316,15 @@ fn crate_paths(code: &str) -> BTreeSet<String> {
 /// bumps.
 const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
     (
+        "PayloadBatch",
+        "which raw batch keys a payload (D4, #1416 R1); equal keys still mean an equal settled row",
+    ),
+    (
         "AttestedProfileProducer",
         "the test oracle's re-authenticated producer descriptor",
     ),
     (
-        "CACHE_SCHEMA_V50",
+        "CACHE_SCHEMA_V51",
         "the schema text; a change bumps the schema version",
     ),
     (

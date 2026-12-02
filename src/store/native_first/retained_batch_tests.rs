@@ -21,10 +21,10 @@ fn p(n: u8) -> String {
 /// five-byte binary) and ordinal 1 (capture 11: nothing), and one excluded document.
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V50).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V51).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     db.execute(
-        "INSERT INTO semantic_raw_batches VALUES(1,'producer','1','profile','set','native-1',?1,?2,x'7b7d','decoder')",
+        "INSERT INTO semantic_raw_batches VALUES(1,'producer','1','profile','set','native-1',?1,?2,x'7b7d','decoder',NULL)",
         params![h("m"), h("d")],
     )
     .unwrap();
@@ -103,7 +103,7 @@ fn original_authority_is_a_selection_at_the_captured_pin_or_a_witness() {
     let key = semantic_pin_key(pin(1));
     db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,'native-1','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", params![key, h("c")]).unwrap();
     db.execute(
-        "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1)",
+        "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1,NULL,NULL,0)",
         [&key],
     )
     .unwrap();

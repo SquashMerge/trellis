@@ -546,6 +546,7 @@ mod omitted_python_context {
                             run_id,
                         ),
                         snapshot: true,
+                        delta: None,
                     },
                 )
             })

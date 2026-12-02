@@ -97,6 +97,8 @@ pub struct RunRequest {
     pub plan_sha256: String,
     pub origin: RunOrigin,
     pub supersede: Option<SupersedeToken>,
+    /// The run must emit a full batch, never a delta: a periodic full reconciliation (#1416).
+    pub full: bool,
 }
 
 impl RunRequest {
@@ -115,6 +117,7 @@ impl RunRequest {
             plan_sha256: hash,
             origin: RunOrigin::Manual,
             supersede: None,
+            full: false,
         })
     }
 
@@ -125,6 +128,7 @@ impl RunRequest {
             plan_sha256,
             origin: RunOrigin::Auto,
             supersede: Some(token),
+            full: false,
         }
     }
 }
@@ -187,6 +191,10 @@ struct ActiveRun {
     created_at: u64,
     origin: RunOrigin,
     supersede: Option<SupersedeToken>,
+    /// The run emits a full batch, never a delta (#1416 reconciliation). Only the test-support
+    /// stand-in forms deltas until a delta producer exists (#1417).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    full: bool,
     /// Read by the worktree writer, the monitor loop and the snapshot preflight.
     cancel: Arc<AtomicBool>,
     control: Mutex<Control>,
@@ -796,6 +804,15 @@ impl Run<'_> {
             GenerationOrigin::TrellisRun,
             &run_id,
         );
+        // No producer emits deltas yet (#1416); the test-support stand-in can ask for one.
+        #[cfg(feature = "test-support")]
+        let delta = if self.active.full || row.target != profiles::Target::Stub {
+            None
+        } else {
+            stub_delta(store, &self.dir, &self.active.producer)
+        };
+        #[cfg(not(feature = "test-support"))]
+        let delta = None;
         let written = store.with_native_reader(store.index_baseline()?, |reader| {
             // The head must still be the revision the worktree was written from.
             ensure!(
@@ -811,6 +828,7 @@ impl Run<'_> {
                     dir: &self.dir,
                     generation,
                     snapshot: frozen,
+                    delta,
                 },
             )
         });
@@ -1059,6 +1077,7 @@ impl ProducerOwner {
             created_at: now_millis(),
             origin: request.origin,
             supersede: request.supersede.clone(),
+            full: request.full,
             cancel: Arc::new(AtomicBool::new(false)),
             control: Mutex::new(Control {
                 phase: RunState::Materializing,
@@ -1113,6 +1132,7 @@ impl ProducerOwner {
             group_status: None,
             failure: None,
             origin: active.origin,
+            settings_sha256: Some(plan::settings_sha256(&prepared.settings)),
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
         // activation) never takes it for a crash leftover (#1239).
@@ -1210,6 +1230,28 @@ impl ProducerOwner {
     }
 }
 
+/// The test-support stand-in's delta request (#1416): when its mode file asked for one, it
+/// wrote `out/delta.json` (`{"reemitted": [paths]}`) beside its artifact, and the run forms a
+/// delta on the base of the producer's selection at the head. With no selected base the run
+/// is full.
+#[cfg(feature = "test-support")]
+fn stub_delta(store: &Store, dir: &Path, producer: &str) -> Option<batch::DeltaSpec> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        reemitted: std::collections::BTreeSet<String>,
+    }
+    let bytes = fs::read(dir.join("out/delta.json")).ok()?;
+    let request: Request = serde_json::from_slice(&bytes).ok()?;
+    let (sha, revision) = store.head_selection_base_identity(producer).ok()??;
+    Some(batch::DeltaSpec {
+        base: crate::batch_descriptor::DeltaBase {
+            base_descriptor_sha256: sha,
+            base_source_revision: revision,
+        },
+        reemitted: request.reemitted,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,6 +1278,7 @@ mod tests {
             created_at: 1,
             origin,
             supersede,
+            full: false,
             cancel: Arc::new(AtomicBool::new(false)),
             control: Mutex::new(Control {
                 phase: RunState::Materializing,

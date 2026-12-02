@@ -13,7 +13,10 @@ response or catalog caps, scoring, topology, or CI failure policy.
 ## Query and population
 
 Append `trellis_metrics` after `trellis_rules_diff` ([#1373](1373-rules-diff.md)), making
-fifteen tools and `toolVersion:39`. It is read-only, nondestructive, idempotent and closed-world.
+fifteen tools and `toolVersion:40` (after [#1455](1455-catalog-budget.md)). It is read-only,
+nondestructive, idempotent and closed-world. Its entry follows the #1455 exact
+cleanups, and its description says that, with `app`, `building` (retryable) means
+the architecture is still being computed: call again after `error.retryAfterMs`.
 It is app-capable, **not** an Architecture-group tool.
 
 Input is closed: required `schemaVersion:1` and

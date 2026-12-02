@@ -592,6 +592,7 @@ impl PickupOwner {
                         dir: &dir,
                         generation: batch::pickup_generation(&generation_id),
                         snapshot: false,
+                        delta: None,
                     },
                 );
                 Ok((revision, Step::Write(written)))

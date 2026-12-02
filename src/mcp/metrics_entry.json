@@ -1,6 +1,6 @@
 {
   "name": "trellis_metrics",
-  "description": "Rank measured callable declarations by cognitive or cyclomatic complexity, physical line count (loc), or parameter count. Scope is revision (default), app within revision, or recursive directory; role defaults to all. min is inclusive; omitted min includes all measured callables. eligibleCount is before threshold, crossingCount and page.total after threshold, all before paging. Descending value, then sourceSetId/language/path/range/sid ascending. limit defaults to 20 (max 50). Continue with page.nextOffset; counts and whole-scope partialFiles remain intact. Structural evidence, not a CI failure policy.",
+  "description": "Rank measured callable declarations by cognitive or cyclomatic complexity, physical line count (loc), or parameter count. Scope is revision (default), app within revision, or recursive directory; role defaults to all. min is inclusive; omitted min includes all measured callables. eligibleCount is before threshold, crossingCount and page.total after threshold, all before paging. Descending value, then sourceSetId/language/path/range/sid ascending. limit defaults to 20 (max 50). Continue with page.nextOffset; counts and whole-scope partialFiles remain intact. Structural evidence, not a CI failure policy. With `app`, `building` (retryable) means the revision's architecture is still being computed: call again after `error.retryAfterMs`.",
   "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
   "inputSchema": {
     "type": "object", "additionalProperties": false,
@@ -27,7 +27,7 @@
     "$defs": {
       "UInt": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
       "Basis": {"type": "object", "additionalProperties": false, "required": ["indexGeneration", "indexRevision"], "properties": {
-        "indexGeneration": {"type": "string", "pattern": "^(?!0{8}-0{4}-0{4}-0{4}-0{12}$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"},
+        "indexGeneration": {"type": "string", "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"},
         "indexRevision": {"$ref": "#/$defs/UInt"}
       }}
     }
@@ -36,7 +36,7 @@
     "type": "object",
     "$defs": {
       "UInt": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
-      "Generation": {"type": "string", "pattern": "^(?!0{8}-0{4}-0{4}-0{4}-0{12}$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"},
+      "Generation": {"type": "string", "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"},
       "Basis": {"type": "object", "additionalProperties": false, "required": ["indexGeneration", "indexRevision"], "properties": {
         "indexGeneration": {"$ref": "#/$defs/Generation"}, "indexRevision": {"$ref": "#/$defs/UInt"}
       }},
@@ -44,7 +44,7 @@
       "Hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
       "RequestId": {"oneOf": [{"type": "string"}, {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}]},
       "Language": {"enum": ["rust", "typescript", "javascript", "python", "java"]},
-      "Path": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?![\\s\\S]*[\\\\\\u0000])[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])"},
+      "Path": {"type": "string", "minLength": 1, "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])"},
       "Range": {"type": "object", "additionalProperties": false, "required": ["start", "end"], "properties": {"start": {"$ref": "#/$defs/UInt"}, "end": {"$ref": "#/$defs/UInt"}}},
       "Role": {"enum": ["production", "test"]},
       "NullableText": {"type": ["string", "null"]},
@@ -124,7 +124,7 @@
       }
     },
     "oneOf": [
-      {"type": "object", "additionalProperties": false,
+      {"additionalProperties": false,
         "required": ["schemaVersion", "requestId", "workspace", "catchingUp", "evidenceBasis", "data", "warnings", "partial", "truncated", "truncationReason"],
         "properties": {
           "schemaVersion": {"const": 1}, "requestId": {"$ref": "#/$defs/RequestId"},
