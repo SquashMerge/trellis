@@ -138,6 +138,8 @@ pub(super) fn extract(
             }
         }
         let axios = axios_anywhere;
+        // Local wrappers are same-document only, so their direct request must
+        // itself be a candidate before any call-site propagation is possible.
         if !doc
             .calls
             .iter()
@@ -211,12 +213,10 @@ impl<'w> Document<'w, '_> {
     fn collect(&self, found: &mut Vec<ClientCall>, budget: &mut Budget<'_>) -> Result<()> {
         let lines = LineIndex::new(&self.doc.file.text);
         let callers = Callers::new(self.doc, budget.check)?;
-        let mut sites: Vec<(&Call, Node<'w>, Form)> = Vec::new();
+        let mut sites = Vec::new();
         for call in &self.doc.calls {
             budget.step(1)?;
-            if !candidate(self.doc, call, self.wrappers, self.axios)
-                || test_span(self.doc, &call.range)
-            {
+            if test_span(self.doc, &call.range) {
                 continue;
             }
             let Some(node) = self.call_node(&call.range).filter(|node| !node.has_error()) else {
@@ -225,17 +225,23 @@ impl<'w> Document<'w, '_> {
             let Some(function) = node.child_by_field_name("function") else {
                 continue;
             };
-            if let Some(form) = self.form(function, budget)? {
+            let form = if candidate(self.doc, call, self.wrappers, self.axios) {
+                self.form(function, budget)?
+            } else {
+                None
+            };
+            if let Some(form) = form {
                 if !matches!(form, Form::Wrapper(_)) && self.inside_wrapper(&call.range) {
                     continue;
                 }
-                sites.push((call, node, form));
+                let read = self.read(&form, &arguments(node), budget)?;
+                sites.push((call, read));
+            } else if let Some(read) = self.local_wrapper(node, function, budget)? {
+                sites.push((call, read));
             }
         }
         sites.sort_by_key(|(call, ..)| (call.range.start, call.range.end));
-        for (call, node, form) in sites {
-            let arguments = arguments(node);
-            let (path, method) = self.read(&form, &arguments, budget)?;
+        for (call, (path, method)) in sites {
             let (template, segments, prefix) = match path {
                 Path::Foreign => continue,
                 Path::Unreadable => (None, None, ClientPrefix::Written),
@@ -257,6 +263,211 @@ impl<'w> Document<'w, '_> {
             });
         }
         Ok(())
+    }
+
+    /// Exactly one local `const` arrow wrapper level. The callee must resolve to its
+    /// source declaration; no name-based wrapper inference or recursive expansion.
+    fn local_wrapper(
+        &self,
+        site: Node<'w>,
+        callee: Node<'w>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<(Path, Option<&'static str>)>> {
+        if callee.kind() != "identifier" {
+            return Ok(None);
+        }
+        let Value::Function {
+            doc,
+            node,
+            declaration: Some(declaration),
+        } = self.world.eval(self.at, callee, budget)?
+        else {
+            return Ok(None);
+        };
+        if doc != self.at
+            || node.kind() != "arrow_function"
+            || declaration.kind() != "variable_declarator"
+            || declaration.child_by_field_name("value").map(unwrap) != Some(node)
+            || declaration.end_byte() > site.start_byte()
+            || !declaration
+                .parent()
+                .and_then(|parent| parent.child(0))
+                .is_some_and(|keyword| keyword.kind() == "const")
+        {
+            return Ok(None);
+        }
+        let Some(name) = declaration.child_by_field_name("name") else {
+            return Ok(None);
+        };
+        if name.kind() != "identifier" || self.text(name) != self.text(callee) {
+            return Ok(None);
+        }
+        let Some(parameters) = node.child_by_field_name("parameters") else {
+            return Ok(None);
+        };
+        let parameters = super::js::children(parameters);
+        if parameters.iter().any(|p| p.kind() != "identifier") {
+            return Ok(None);
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return Ok(None);
+        };
+        let (request, returned) = if body.kind() == "statement_block" {
+            let statements = super::js::children(body);
+            let Some(last) = statements.last().filter(|n| n.kind() == "return_statement") else {
+                return Ok(None);
+            };
+            let Some(request) = super::js::children(*last).first().copied() else {
+                return Ok(None);
+            };
+            (request, Some(*last))
+        } else {
+            (body, None)
+        };
+        // Other returns, nested callables and writes make the bindings or the
+        // returned request ambiguous. Check expression bodies too: a substitution
+        // could rewrite a parameter used later in the same template.
+        let mut stack = vec![body];
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if (part.kind() == "return_statement" && Some(part) != returned)
+                || super::js::function_like(part)
+                || matches!(
+                    part.kind(),
+                    "assignment_expression"
+                        | "augmented_assignment_expression"
+                        | "update_expression"
+                        | "for_in_statement"
+                        | "variable_declaration"
+                        | "lexical_declaration"
+                        | "catch_clause"
+                        | "with_statement"
+                )
+                || (part.kind() == "call_expression"
+                    && part
+                        .child_by_field_name("function")
+                        .is_some_and(|f| self.text(unwrap(f)) == "eval"))
+            {
+                return Ok(None);
+            }
+            stack.extend(super::js::children(part));
+        }
+        if request.kind() != "call_expression" || request.has_error() {
+            return Ok(None);
+        }
+        let Some(function) = request.child_by_field_name("function") else {
+            return Ok(None);
+        };
+        let Some(form) = self.form(function, budget)? else {
+            return Ok(None);
+        };
+        // Deliberately do not call local_wrapper here: a wrapper of a wrapper is
+        // outside the supported boundary. Axios config propagation is also not read.
+        if !matches!(form, Form::Wrapper(_) | Form::Fetch) {
+            return Ok(None);
+        }
+        let actual = arguments(site);
+        if actual.iter().any(|arg| arg.kind() == "spread_element") {
+            return Ok(None);
+        }
+        let requested = arguments(request);
+        let Some(path) = requested.first() else {
+            return Ok(None);
+        };
+        let Some(text) = self.bound_path(*path, &parameters, &actual, budget)? else {
+            return Ok(None);
+        };
+        // Reject aliases, shadowing, duplicate bindings and writes conservatively.
+        // Only this binding and direct calls of its name may occur in the document.
+        let mut stack = vec![self.root];
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if matches!(
+                part.kind(),
+                "identifier" | "shorthand_property_identifier_pattern"
+            ) && self.text(part) == self.text(name)
+                && part != name
+                && !part.parent().is_some_and(|parent| {
+                    parent.kind() == "call_expression"
+                        && parent.child_by_field_name("function") == Some(part)
+                })
+            {
+                return Ok(None);
+            }
+            stack.extend(super::js::children(part));
+        }
+        let (_, method) = self.read(&form, &requested, budget)?;
+        let text = match &form {
+            Form::Wrapper(wrapper) => match &wrapper.prefix {
+                Some(prefix) => join(prefix, &text),
+                None => text,
+            },
+            _ => text,
+        };
+        Ok(Some((rooted(&text, ClientPrefix::Joined), method)))
+    }
+
+    /// Only literal strings and exact parameter bindings contribute concrete text.
+    /// Each invocation carries its own argument vector; unknowns stay substitutions.
+    fn bound_path(
+        &self,
+        node: Node<'w>,
+        parameters: &[Node<'w>],
+        actual: &[Node<'w>],
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<String>> {
+        budget.step(1)?;
+        let node = unwrap(node);
+        Ok(match node.kind() {
+            "string" => self.world.string(self.at, node),
+            "identifier" => self.bound_argument(node, parameters, actual, budget)?,
+            "template_string" => {
+                let mut text = String::new();
+                for child in super::js::children(node) {
+                    match child.kind() {
+                        "string_fragment" => text.push_str(self.text(child)),
+                        "template_substitution" => {
+                            let inner = super::js::children(child);
+                            let part = match inner.first() {
+                                Some(inner) => {
+                                    self.bound_argument(unwrap(*inner), parameters, actual, budget)?
+                                }
+                                None => None,
+                            };
+                            text.push_str(part.as_deref().unwrap_or("{}"));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Some(text)
+            }
+            _ => None,
+        })
+    }
+
+    fn bound_argument(
+        &self,
+        node: Node<'w>,
+        parameters: &[Node<'w>],
+        actual: &[Node<'w>],
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<String>> {
+        budget.step(1)?;
+        if node.kind() != "identifier" {
+            return Ok(self.world.string(self.at, node));
+        }
+        let Value::Param(binding) = self.world.eval(self.at, node, budget)? else {
+            return Ok(None);
+        };
+        Ok(parameters
+            .iter()
+            .position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
+            .map(|at| {
+                actual
+                    .get(at)
+                    .and_then(|arg| self.world.string(self.at, *arg))
+                    .unwrap_or_else(|| "{}".into())
+            }))
     }
 
     /// Whether the span lies inside a named callable that is itself a wrapper: its own
@@ -842,6 +1053,200 @@ fn router() -> Router {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn herdr_mod_checkout_sequence_uses_the_literal_suffix() {
+        let client = include_str!("../../herdr-mod/src/client.js");
+        let found = run(&[
+            (
+                "src/http.rs",
+                r#"async fn h() {}
+fn router() -> Router {
+    Router::new().route("/api/checkouts/{root}/sequence", post(h))
+}"#,
+            ),
+            ("herdr-mod/src/client.js", client),
+        ]);
+        let (call, matched) = found
+            .calls
+            .iter()
+            .zip(&found.matched)
+            .find(|(call, _)| {
+                client[call.range.start..call.range.end]
+                    .starts_with("checkout(rootKey, \"sequence\",")
+            })
+            .expect("source-proven checkout call site");
+        assert_eq!(
+            call.path_template.as_deref(),
+            Some("/api/checkouts/{}/sequence")
+        );
+        // Path propagation must not guess the transport's body-dependent method.
+        // Keep the existing built-in request convention rather than fabricate a
+        // match to the POST handler by following additional transport wrappers.
+        assert_eq!(call.method.as_deref(), Some("GET"));
+        assert!(matched.is_none());
+    }
+
+    #[test]
+    fn checkout_wrapper_literals_are_bound_per_call_and_by_position() {
+        let client = r#"
+function client() {
+  const checkout = (rootKey, suffix, body) => {
+    if (!validRootKey(rootKey)) throw new Error("invalid checkout");
+    return request(`/api/checkouts/${rootKey}/${suffix}`, body);
+  };
+  checkout("alpha", "status");
+  checkout("beta", "jobs/current");
+  checkout(rootKey, "sequence", { seed });
+  checkout("gamma", suffix);
+  checkout("delta");
+  request("/health");
+}
+"#;
+        let server = format!(
+            "{SERVER}\nfn sequence_router() -> Router {{ Router::new().route(\"/api/checkouts/{{root}}/sequence\", get(h)) }}"
+        );
+        let found = run(&[("src/http.rs", &server), ("web/client.js", client)]);
+        let paths: Vec<_> = found
+            .calls
+            .iter()
+            .map(|call| call.path_template.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Some("/api/checkouts/{}/{}"), // Existing body evidence is retained.
+                Some("/api/checkouts/alpha/status"),
+                Some("/api/checkouts/beta/jobs/current"),
+                Some("/api/checkouts/{}/sequence"),
+                Some("/api/checkouts/gamma/{}"),
+                Some("/api/checkouts/delta/{}"),
+                Some("/health"),
+            ]
+        );
+        let reached: Vec<_> = found
+            .matched
+            .iter()
+            .map(|matched| {
+                matched.map(|m| (found.routes[m.route].path_template.as_str(), m.confidence))
+            })
+            .collect();
+        assert_eq!(
+            reached,
+            [
+                None,
+                Some(("/api/checkouts/{root}/status", Confidence::WrapperInferred)),
+                Some((
+                    "/api/checkouts/{root}/jobs/current",
+                    Confidence::WrapperInferred
+                )),
+                Some((
+                    "/api/checkouts/{root}/sequence",
+                    Confidence::WrapperInferred
+                )),
+                None,
+                None,
+                Some(("/health", Confidence::Exact)),
+            ]
+        );
+        let inferred = &found.calls[3];
+        assert_eq!(
+            &client[inferred.range.start..inferred.range.end],
+            "checkout(rootKey, \"sequence\", { seed })"
+        );
+        assert!(inferred.call_id.is_some());
+        assert!(inferred.caller.is_some());
+        // The body uses suffix first, despite it being argument 1.
+        assert_eq!(
+            outcomes(
+                r#"
+const checkout = (suffix, rootKey) => request(`/api/checkouts/${rootKey}/${suffix}`);
+checkout("status", "omega");
+"#
+            ),
+            [
+                "GET /api/checkouts/{}/{} -> unresolved",
+                "GET /api/checkouts/omega/status -> /api/checkouts/{root}/status WrapperInferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn checkout_wrapper_resolution_is_one_level_and_fails_conservatively() {
+        assert_eq!(
+            outcomes(
+                r#"
+const checkout = (rootKey, suffix) => request(`/api/checkouts/${rootKey}/${suffix}`);
+const outer = (rootKey, suffix) => checkout(rootKey, suffix);
+outer("fabricated", "status");
+unrelated("fabricated", "status");
+"#
+            ),
+            [
+                "GET /api/checkouts/{}/{} -> unresolved",
+                "GET /api/checkouts/{}/{} -> unresolved",
+            ]
+        );
+        for client in [
+            // No source-proven request.
+            r#"const checkout = (r, s) => other(`/api/checkouts/${r}/${s}`);
+checkout("fake", "status");"#,
+            // Positional evidence is invalid after a spread.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+checkout(...args, "status");"#,
+            // A parameter is rewritten before the request.
+            r#"const checkout = (r, s) => { s = dynamic; return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            // Loop targets and hoisted var declarations can also rewrite parameters.
+            r#"const checkout = (r, s) => { for (s of values) {} return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { if (flag) { var s = dynamic; } return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => request(`/api/checkouts/${s = dynamic}/${s}`);
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { eval("s = dynamic"); return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            // A different return may be taken.
+            r#"const checkout = (r, s) => { if (flag) return other(); return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            // The same spelling is not sufficient: a nearer parameter shadows it.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+function go(checkout) { checkout("fake", "status"); }"#,
+            // Mutable wrapper identity.
+            r#"let checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+checkout = other;
+checkout("fake", "status");"#,
+            // Aliases are intentionally unsupported.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+const alias = checkout;
+alias("fake", "status");"#,
+            // A destructured binding is also ambiguous, not just an identifier.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+function go({ checkout }) { checkout("fake", "status"); }"#,
+        ] {
+            let found = run(&[("src/http.rs", SERVER), ("web/client.js", client)]);
+            assert!(found.matched.iter().all(Option::is_none), "{client}");
+            assert!(
+                found
+                    .calls
+                    .iter()
+                    .all(|call| call.prefix != ClientPrefix::Joined),
+                "{client}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkout_wrapper_does_not_expand_nested_path_expressions() {
+        let mut path = "`/api/checkouts/${r}/${s}`".to_owned();
+        for _ in 0..2 {
+            path = format!("`${{{path}}}`");
+        }
+        let client =
+            format!("const checkout = (r, s) => request({path});\ncheckout(\"fake\", \"status\");");
+        let found = run(&[("src/http.rs", SERVER), ("web/client.js", &client)]);
+        assert!(found.matched.iter().all(Option::is_none));
     }
 
     #[test]
