@@ -1,7 +1,8 @@
 use super::process_info;
 use super::state::{
-    DaemonIdentity, MAX_APPROVAL_BYTES, PickupConfig, PickupEntry, RETAINED_RUNS, ResidentRecord,
-    RunOrigin, RunRecord, RunState, StateDir, StateLocation,
+    BuildDataKept, BuildDataStage, BuildDataStep, DaemonIdentity, MAX_APPROVAL_BYTES, PickupConfig,
+    PickupEntry, RETAINED_RUNS, ResidentRecord, RunOrigin, RunRecord, RunState, StateDir,
+    StateLocation, no_build_data_fault,
 };
 use super::{GroupStatus, ProcessIdentity, TrustProfile};
 use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
@@ -752,6 +753,470 @@ fn approval_bytes_are_private_bounded_and_named_safely() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(state.read_approval_bytes("rust-analyzer").is_err());
     assert!(state.write_approval_bytes("rust-analyzer", b"x").is_err());
+}
+
+const RA: &str = "rust-analyzer";
+
+fn key(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+/// A run directory holding a producer-written `target/` with one file of `bytes` bytes.
+fn run_with_target(state: &StateDir, n: u32, bytes: usize) -> PathBuf {
+    let dir = state.create_run_dir(&run_id(n)).unwrap();
+    let target = dir.join("target");
+    fs::create_dir_all(target.join("debug/build")).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(target.join("debug/build/output"), vec![b'x'; bytes]).unwrap();
+    fs::write(target.join("run"), run_id(n)).unwrap();
+    target
+}
+
+fn kept_slots(state: &StateDir) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(state.path().join("build-data"))
+        .map(|dir| {
+            dir.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// #1414: a kept target directory is private, named by its key, and the next run of the same
+/// key takes it as its own `target/`, with what the earlier run wrote.
+#[test]
+fn build_data_is_kept_and_taken_by_the_next_run_of_its_key() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    assert_eq!(
+        state
+            .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+            .unwrap(),
+        BuildDataKept::Kept
+    );
+    assert!(!first.exists());
+    assert_eq!(kept_slots(&state), [format!("{RA}-{}", key(1))]);
+    let slot = state
+        .path()
+        .join("build-data")
+        .join(format!("{RA}-{}", key(1)));
+    assert_eq!(mode(&state.path().join("build-data")), 0o700);
+    assert_eq!(mode(&slot), 0o700);
+
+    let second = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        state
+            .take_build_data(RA, &key(1), &second, &no_build_data_fault)
+            .unwrap()
+    );
+    assert_eq!(fs::read_to_string(second.join("run")).unwrap(), run_id(1));
+    assert!(
+        kept_slots(&state).is_empty(),
+        "the run owns it while it runs"
+    );
+}
+
+/// A changed key (toolchain, features or pin) never reuses another key's directory: the run
+/// is cold and the stale directory is removed.
+#[test]
+fn a_changed_key_starts_cold_and_drops_the_stale_directory() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    // Another producer's directory is not this producer's to drop.
+    let other = run_with_target(&state, 3, 10);
+    state
+        .keep_build_data("scip-java", &key(1), &other, 1024, &no_build_data_fault)
+        .unwrap();
+
+    let second = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(2), &second, &no_build_data_fault)
+            .unwrap()
+    );
+    assert!(!second.exists());
+    assert_eq!(kept_slots(&state), [format!("scip-java-{}", key(1))]);
+
+    // Keeping under the new key replaces whatever this producer kept before.
+    let third = run_with_target(&state, 4, 10);
+    state
+        .keep_build_data(RA, &key(1), &third, 1024, &no_build_data_fault)
+        .unwrap();
+    let fourth = run_with_target(&state, 5, 10);
+    state
+        .keep_build_data(RA, &key(2), &fourth, 1024, &no_build_data_fault)
+        .unwrap();
+    assert_eq!(
+        kept_slots(&state),
+        [format!("{RA}-{}", key(2)), format!("scip-java-{}", key(1))]
+    );
+}
+
+/// Nothing is kept unless a run keeps it, so a run that crashes holding the directory leaves
+/// it in its run directory: the sweep removes it there, and the next run is cold.
+#[test]
+fn a_crashed_run_leaves_no_build_data_and_the_next_run_is_cold() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    // A run of another daemon takes it, writes into it and crashes.
+    state.create_run_dir(&run_id(2)).unwrap();
+    let mut running = record(2, RunState::Running, other_daemon());
+    running.producer = RA.into();
+    state.write_run_record(&running).unwrap();
+    let taken = state.run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        state
+            .take_build_data(RA, &key(1), &taken, &no_build_data_fault)
+            .unwrap()
+    );
+    fs::write(taken.join("half-written"), b"x").unwrap();
+
+    state
+        .sweep(&DaemonIdentity::current(), &BTreeSet::new())
+        .unwrap();
+    assert!(
+        !taken.exists(),
+        "the sweep strips the abandoned run's target"
+    );
+    let third = state.create_run_dir(&run_id(3)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &third, &no_build_data_fault)
+            .unwrap()
+    );
+}
+
+/// A directory over the bound is not kept; it stays for the run's phase cleanup.
+#[test]
+fn build_data_over_the_size_bound_is_not_kept() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    let second = run_with_target(&state, 2, 2000);
+    assert_eq!(
+        state
+            .keep_build_data(RA, &key(1), &second, 1024, &no_build_data_fault)
+            .unwrap(),
+        BuildDataKept::TooLarge
+    );
+    assert!(second.exists());
+    state.end_producer_phase(&run_id(2)).unwrap();
+    assert!(!second.exists());
+    assert_eq!(
+        kept_slots(&state),
+        [format!("{RA}-{}", key(1))],
+        "an oversized run leaves the earlier directory alone"
+    );
+    // A symbolic link is not followed into what it names, and is not counted.
+    let third = run_with_target(&state, 3, 10);
+    std::os::unix::fs::symlink(&fixture.workspace, third.join("link")).unwrap();
+    fs::write(fixture.workspace.join("big"), vec![b'x'; 4096]).unwrap();
+    assert_eq!(
+        state
+            .keep_build_data(RA, &key(1), &third, 1024, &no_build_data_fault)
+            .unwrap(),
+        BuildDataKept::Kept
+    );
+    // A run that left no target directory keeps nothing.
+    let none = state.create_run_dir(&run_id(4)).unwrap().join("target");
+    assert_eq!(
+        state
+            .keep_build_data(RA, &key(1), &none, 1024, &no_build_data_fault)
+            .unwrap(),
+        BuildDataKept::Absent
+    );
+}
+
+/// The sweep and run retention scan `runs/` and `pickups/`: kept build data is neither.
+#[test]
+fn build_data_is_untouched_by_the_sweep_and_by_prune_runs() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    for n in 2..=(RETAINED_RUNS as u32 + 3) {
+        state.create_run_dir(&run_id(n)).unwrap();
+        state
+            .write_run_record(&record(n, RunState::Done, DaemonIdentity::current()))
+            .unwrap();
+    }
+    state.prune_runs(&BTreeSet::new()).unwrap();
+    state
+        .sweep(&DaemonIdentity::current(), &BTreeSet::new())
+        .unwrap();
+    assert_eq!(kept_slots(&state), [format!("{RA}-{}", key(1))]);
+}
+
+/// Unsafe build-data state is refused, never repaired; a malformed key is refused.
+#[test]
+fn unsafe_build_data_state_is_refused() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    let dir = state.path().join("build-data");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let second = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        state
+            .take_build_data(RA, &key(1), &second, &no_build_data_fault)
+            .is_err()
+    );
+    assert_eq!(mode(&dir), 0o755);
+    assert_eq!(kept_slots(&state), [format!("{RA}-{}", key(1))]);
+    for bad in ["", "AB", &"g".repeat(64), &"a".repeat(63)] {
+        assert!(
+            state
+                .take_build_data(RA, bad, &second, &no_build_data_fault)
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(
+        state
+            .take_build_data("../x", &key(1), &second, &no_build_data_fault)
+            .is_err()
+    );
+}
+
+/// An unsafe kept directory itself, of this key or another, is refused by the take and by the
+/// keep: nothing is used, removed or repaired, and the run stays cold.
+#[test]
+fn an_unsafe_kept_directory_is_refused_not_removed() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    let slot = state
+        .path()
+        .join("build-data")
+        .join(format!("{RA}-{}", key(1)));
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o755)).unwrap();
+    for wanted in [key(1), key(2)] {
+        let into = state.create_run_dir(&run_id(2)).unwrap().join("target");
+        assert!(
+            state
+                .take_build_data(RA, &wanted, &into, &no_build_data_fault)
+                .is_err()
+        );
+        assert!(!into.exists());
+    }
+    let second = run_with_target(&state, 3, 10);
+    assert!(
+        state
+            .keep_build_data(RA, &key(2), &second, 1024, &no_build_data_fault)
+            .is_err()
+    );
+    assert_eq!(mode(&slot), 0o755);
+    assert_eq!(fs::read_to_string(slot.join("run")).unwrap(), run_id(1));
+    assert_eq!(kept_slots(&state), [format!("{RA}-{}", key(1))]);
+}
+
+fn fail(at: BuildDataStep) -> impl Fn(BuildDataStep) -> std::io::Result<()> {
+    move |step| {
+        if step == at {
+            Err(std::io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A take whose marker removal cannot be synced does not move the directory: the run gets no
+/// `target/` and is cold, and the directory, no longer marked, is never taken afterwards.
+#[test]
+fn a_failed_take_sync_moves_nothing_and_leaves_nothing_reusable() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    state
+        .keep_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap();
+    let second = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        state
+            .take_build_data(RA, &key(1), &second, &fail(BuildDataStep::TakeSync))
+            .is_err()
+    );
+    assert!(
+        !second.exists(),
+        "the run never gets the uncertain directory"
+    );
+    let third = state.create_run_dir(&run_id(3)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &third, &no_build_data_fault)
+            .unwrap()
+    );
+    assert!(!third.exists());
+    assert!(
+        kept_slots(&state).is_empty(),
+        "the unmarked directory is discarded"
+    );
+}
+
+/// A keep whose marker cannot be synced leaves nothing under the kept name.
+#[test]
+fn a_failed_keep_sync_leaves_nothing_reusable() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    assert!(
+        state
+            .keep_build_data(RA, &key(1), &first, 1024, &fail(BuildDataStep::KeepSync))
+            .is_err()
+    );
+    assert!(kept_slots(&state).is_empty());
+    let second = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &second, &no_build_data_fault)
+            .unwrap()
+    );
+}
+
+/// A stage that is not committed (the run was cancelled, or failed between the two) is
+/// discarded when dropped; one that a crash abandons stays unmarked and is never taken.
+#[test]
+fn an_uncommitted_stage_is_never_reusable() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let first = run_with_target(&state, 1, 10);
+    let BuildDataStage::Staged(staged) = state
+        .stage_build_data(RA, &key(1), &first, 1024, &no_build_data_fault)
+        .unwrap()
+    else {
+        panic!("staged");
+    };
+    assert_eq!(kept_slots(&state), [format!("{RA}-{}", key(1))]);
+    drop(staged);
+    assert!(kept_slots(&state).is_empty());
+
+    let second = run_with_target(&state, 2, 10);
+    let BuildDataStage::Staged(staged) = state
+        .stage_build_data(RA, &key(1), &second, 1024, &no_build_data_fault)
+        .unwrap()
+    else {
+        panic!("staged");
+    };
+    std::mem::forget(staged);
+    let third = state.create_run_dir(&run_id(3)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &third, &no_build_data_fault)
+            .unwrap()
+    );
+    assert!(kept_slots(&state).is_empty());
+
+    // A marker the producer wrote into its own target does not make it reusable.
+    let fourth = run_with_target(&state, 4, 10);
+    fs::write(fourth.join(".trellis-kept"), b"").unwrap();
+    let BuildDataStage::Staged(staged) = state
+        .stage_build_data(RA, &key(1), &fourth, 1024, &no_build_data_fault)
+        .unwrap()
+    else {
+        panic!("staged");
+    };
+    std::mem::forget(staged);
+    let fifth = state.create_run_dir(&run_id(5)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &fifth, &no_build_data_fault)
+            .unwrap()
+    );
+}
+
+/// A marker the producer wrote into its own target is removed, and that removal synced, before
+/// anything else of the stage: before the walk syncs the contents and before the rename. The
+/// staged directory never holds an inherited marker.
+#[test]
+fn an_inherited_marker_is_removed_durably_before_the_walk_and_the_rename() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let target = run_with_target(&state, 1, 10);
+    fs::write(target.join(".trellis-kept"), b"").unwrap();
+    let slot = state
+        .path()
+        .join("build-data")
+        .join(format!("{RA}-{}", key(1)));
+    let steps = std::cell::RefCell::new(Vec::new());
+    let observe = |step: BuildDataStep| {
+        if step == BuildDataStep::StageSync {
+            assert!(
+                !target.join(".trellis-kept").exists(),
+                "removed before its sync"
+            );
+            assert!(
+                target.exists() && !slot.exists(),
+                "synced before the rename"
+            );
+        }
+        steps.borrow_mut().push(step);
+        Ok(())
+    };
+    let BuildDataStage::Staged(mut staged) = state
+        .stage_build_data(RA, &key(1), &target, 1024, &observe)
+        .unwrap()
+    else {
+        panic!("staged");
+    };
+    assert!(
+        !slot.join(".trellis-kept").exists(),
+        "the stage is unmarked"
+    );
+    staged.commit(&observe).unwrap();
+    assert_eq!(
+        *steps.borrow(),
+        [BuildDataStep::StageSync, BuildDataStep::KeepSync]
+    );
+    assert!(
+        slot.join(".trellis-kept").exists(),
+        "only the owner's commit marks it"
+    );
+}
+
+/// If the removal of an inherited marker cannot be synced, nothing is staged: the directory
+/// stays in the run for phase cleanup, and no kept name exists to take.
+#[test]
+fn a_failed_stage_sync_stages_nothing() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let target = run_with_target(&state, 1, 10);
+    fs::write(target.join(".trellis-kept"), b"").unwrap();
+    assert!(
+        state
+            .stage_build_data(RA, &key(1), &target, 1024, &fail(BuildDataStep::StageSync))
+            .is_err()
+    );
+    assert!(target.exists());
+    assert!(!target.join(".trellis-kept").exists());
+    assert!(kept_slots(&state).is_empty());
+    state.end_producer_phase(&run_id(1)).unwrap();
+    let next = state.create_run_dir(&run_id(2)).unwrap().join("target");
+    assert!(
+        !state
+            .take_build_data(RA, &key(1), &next, &no_build_data_fault)
+            .unwrap()
+    );
 }
 
 /// Resident server directories (#1420): private at every level, listed with their record, and

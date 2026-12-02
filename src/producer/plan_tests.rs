@@ -552,3 +552,78 @@ fn a_real_capture_retains_the_new_inputs_a_plan_reads() {
         .unwrap();
     assert_eq!(references.value, json!(["packages/a/tsconfig.json"]));
 }
+
+fn build_data_key(prepared: &Prepared) -> String {
+    plan::build_data_key(prepared).expect("rust-analyzer keeps build data")
+}
+
+/// #1414: the kept build data is keyed by what changes rust-analyzer's build outputs (the pin,
+/// launcher, toolchain, runtime, caches and Cargo features), and not by the checkout's
+/// revision, the run directory or the limits.
+#[test]
+fn build_data_key_covers_what_changes_build_outputs() {
+    let base = build_data_key(&prepared(PLAIN, |_| {}));
+    assert_eq!(base.len(), 64);
+    let same = [
+        (
+            "revision",
+            prepared(PLAIN, |p| p.basis.source_revision = "revision:v2:b".into()),
+        ),
+        ("limits", prepared(PLAIN, |p| p.limits.timeout_secs = 60)),
+    ];
+    for (what, prepared) in &same {
+        assert_eq!(base, build_data_key(prepared), "{what} is not in the key");
+    }
+    let featured = |p: &mut Prepared| {
+        let features = vec!["x".to_owned()];
+        p.settings = super::settings::rust(&mut p.rules, &p.basis.inputs, Some(&features)).unwrap();
+    };
+    let changed = [
+        (
+            "pin",
+            prepared(PLAIN, |p| p.pin.executable_hash = "9".repeat(64)),
+        ),
+        (
+            "toolchain",
+            prepared(PLAIN, |p| p.pin.version = "1.98.1 (x)".into()),
+        ),
+        (
+            "launcher",
+            prepared(PLAIN, |p| p.resolution.launcher = PathBuf::from("/r/other")),
+        ),
+        (
+            "runtime",
+            prepared(PLAIN, |p| {
+                p.resolution.rustup = Some(exe("/r", "rustup", '8'))
+            }),
+        ),
+        (
+            "cargo home",
+            prepared(PLAIN, |p| {
+                p.declared.cargo_home = PathBuf::from("/other/cargo")
+            }),
+        ),
+        ("features", prepared(PLAIN, featured)),
+    ];
+    for (what, prepared) in &changed {
+        assert_ne!(base, build_data_key(prepared), "{what} is in the key");
+    }
+}
+
+/// Only rust-analyzer keeps build data.
+#[test]
+fn only_rust_analyzer_keeps_build_data() {
+    for producer in [
+        ProducerName::ScipTypescript,
+        ProducerName::ScipPython,
+        ProducerName::ScipJava,
+        ProducerName::RustAnalyzer,
+    ] {
+        let row = profiles::row(Target::Real(producer), TrustProfile::Trusted).unwrap();
+        assert_eq!(
+            profiles::keeps_build_data(&row),
+            producer == ProducerName::RustAnalyzer,
+            "{producer:?}"
+        );
+    }
+}
