@@ -36,7 +36,8 @@ fn package(availability: Availability) -> Option<PathBuf> {
                 .skip(1)
                 .take(4)
                 .find(|dir| {
-                    fs::read_to_string(dir.join("package.json"))
+                    dir.join("dist/src/main.js").is_file()
+                        && fs::read_to_string(dir.join("package.json"))
                         .is_ok_and(|text| text.contains("\"@sourcegraph/scip-typescript\""))
                 })
                 .map(Path::to_path_buf)

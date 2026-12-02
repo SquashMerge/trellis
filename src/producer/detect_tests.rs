@@ -400,3 +400,20 @@ fn environment_is_bounded_and_defaults_come_from_home() {
     };
     assert!(relative_cache.validate().is_err());
 }
+
+/// The package root the resident driver loads from is the one holding `dist/src/main.js`, not
+/// the published `dist/package.json` of the same name (#1417).
+#[test]
+fn the_scip_typescript_package_root_skips_the_dist_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("node_modules/@sourcegraph/scip-typescript");
+    let manifest = r#"{"name":"@sourcegraph/scip-typescript","version":"0.4.0"}"#;
+    std::fs::create_dir_all(root.join("dist/src")).unwrap();
+    std::fs::write(root.join("dist/src/main.js"), "//").unwrap();
+    std::fs::write(root.join("package.json"), manifest).unwrap();
+    std::fs::write(root.join("dist/package.json"), manifest).unwrap();
+    assert_eq!(
+        super::detect::scip_typescript_package(&root.join("dist/src/main.js")),
+        Some(root)
+    );
+}

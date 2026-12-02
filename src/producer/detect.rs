@@ -380,15 +380,20 @@ fn read_package(dir: &Path) -> Option<Package> {
 }
 
 /// The installed scip-typescript package directory a verified launcher belongs to: the nearest
-/// ancestor whose `package.json` names `@sourcegraph/scip-typescript` (#1417). The resident
-/// driver loads the package's own modules from it.
+/// ancestor whose `package.json` names `@sourcegraph/scip-typescript` and that holds
+/// `dist/src/main.js` (#1417). The published package also ships a `dist/package.json` of the
+/// same name, which is not the package root. The resident driver loads the package's own
+/// modules from it.
 pub fn scip_typescript_package(launcher: &Path) -> Option<PathBuf> {
     let wanted = npm_package(ProducerName::ScipTypescript);
     launcher
         .ancestors()
         .skip(1)
         .take(PACKAGE_ANCESTORS)
-        .find(|dir| read_package(dir).is_some_and(|package| package.name == wanted))
+        .find(|dir| {
+            dir.join("dist/src/main.js").is_file()
+                && read_package(dir).is_some_and(|package| package.name == wanted)
+        })
         .map(Path::to_path_buf)
 }
 
