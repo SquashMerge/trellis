@@ -15,6 +15,10 @@ use crate::support;
 
 const USE: &str = "use.sock";
 const PRESLOT: &str = "preslot.sock";
+/// After a use produced its artifact, before the batch is written and published.
+const USED: &str = "used.sock";
+/// The automatic owner, just before it supersedes a run for a newer head.
+const PRESUPERSEDE: &str = "presupersede.sock";
 /// Quiet, minimum interval and backstop, in milliseconds.
 const FAST: (u64, u64, u64) = (50, 0, 200);
 
@@ -28,6 +32,8 @@ fn world_with(hooks: &[&'static str], faults: &[&str]) -> World {
         .iter()
         .map(|hook| match *hook {
             USE => ("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET", USE),
+            USED => ("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET", USED),
+            PRESUPERSEDE => ("TRELLIS_TEST_AUTORUN_PRESUPERSEDE_SOCKET", PRESUPERSEDE),
             _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
         })
         .collect();
@@ -155,7 +161,7 @@ fn delta_artifact(world: &World, path: &str) -> PathBuf {
 fn opted_in(world: &World) {
     // The manual run passes every hook point the daemon holds; arm them again for the
     // automatic runs.
-    approve(world, &[PRESLOT, USE]);
+    approve(world, &[PRESLOT, USE, USED]);
     mode(world, None, json!({}));
     support::enable_auto(&world.checkout.root, STUB, "resident = true");
 }
@@ -328,8 +334,11 @@ fn a_failed_use_falls_back_and_counts_a_server_failure() {
     assert_eq!(requests(&world).len(), 1);
 }
 
+/// (b) An owner-initiated supersession: a newer head arrives while the use is in flight, the
+/// owner cancels the run, and the run ends `cancelled: superseded` with no fallback; the server
+/// is discarded, not as a failure.
 #[test]
-fn a_cancel_mid_use_stops_the_server_without_a_failure() {
+fn a_supersession_mid_use_cancels_the_run_and_discards_the_server() {
     let world = world(&[]);
     opted_in(&world);
     let hung = world.stub_dir.path().join("hung");
@@ -427,5 +436,97 @@ fn a_typed_run_failure_mid_use_discards_the_server_without_a_fallback() {
         status = resident(&world);
         status["lastExit"]["reason"] == "stopped: run failed (stale_basis)"
     });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}
+
+/// (a) A head move the run itself detects at its publish boundary: the use completed, the head
+/// moves before the batch is written, and the owner has not superseded the run yet. The run ends
+/// `stale_basis` with no fallback, and the server, whose emission never published, is discarded
+/// rather than kept, not as a failure.
+#[test]
+fn a_head_move_at_the_publish_boundary_is_a_typed_failure_that_discards_the_server() {
+    let world = world(&[USE, USED, PRESUPERSEDE]);
+    opted_in(&world);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    mode(
+        &world,
+        None,
+        json!({"full": {"emit": world.artifact(|_| {})}}),
+    );
+    world.release_hook(USE);
+    world.wait_hook(USED);
+    // The newer head is published; the owner stops just before it would supersede the run.
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function second() { g(); }\n",
+    );
+    world.wait_hook(PRESUPERSEDE);
+    world.release_hook(USED);
+    let records = ended(&world, 1);
+    // The next run's use hangs, so nothing else ends a server meanwhile.
+    mode(
+        &world,
+        None,
+        json!({"hang": world.stub_dir.path().join("hung")}),
+    );
+    world.release_hook(PRESUPERSEDE);
+    assert_eq!(records[0]["outcome"], "stale_basis", "{}", records[0]);
+    assert_eq!(
+        records[0]["errorCode"],
+        "stale_basis: head revision changed"
+    );
+    assert_eq!(records[0]["resident"], "resident: full (first use)");
+    // No batch-command fallback ran.
+    assert_eq!(requests(&world).len(), 1);
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server was discarded", || {
+        status = resident(&world);
+        status["lastExit"]["reason"] == "stopped: run failed (stale_basis)"
+    });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}
+
+/// The reply won and the use completed, but the publish boundary found a busy store: the server
+/// is not kept for a basis that never published. It is discarded, not as a failure, and the run
+/// ends with the typed failure and no fallback.
+#[test]
+fn a_typed_publish_failure_after_a_completed_use_discards_the_server() {
+    let world = world_with(&[USE], &["TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH"]);
+    opted_in(&world);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    mode(
+        &world,
+        None,
+        json!({"full": {"emit": world.artifact(|_| {})}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 1);
+    assert_eq!(
+        records[0]["errorCode"],
+        "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH",
+        "{}",
+        records[0]
+    );
+    // No batch-command fallback: the stub's batch mode emits nothing here, and only driver
+    // requests were made.
+    assert!(!requests(&world).is_empty());
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server was discarded", || {
+        status = resident(&world);
+        status["lastExit"]["reason"] == "stopped: run failed (storage_busy)"
+    });
+    // Storage contention holds the producer for a retry; each retry fails the same way, so the
+    // reason stays and no failure is ever counted.
     assert_eq!(status["consecutiveFailures"], 0, "{status}");
 }

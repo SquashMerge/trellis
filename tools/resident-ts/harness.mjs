@@ -12,7 +12,8 @@
 //   presentation fields out: documentation, signature and override documentation, diagnostics);
 // - a re-emitted document the delta does not emit is absent from the CLI's output;
 // - every other document's CLI output at this revision equals the CLI's at the base (closed).
-// A full emission (asked for or escalated) must equal the CLI byte for byte and becomes the base.
+// A full emission (asked for or escalated) must equal the CLI's output file byte for byte, so in
+// document order too, and becomes the base.
 // Steps come from a JSON file or, without one, are generated from the corpus (`genericSteps`),
 // and always include order-coupling probes. The result names no host path.
 import fs from 'node:fs';
@@ -23,7 +24,7 @@ import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-export const HARNESS_VERSION = 1;
+export const HARNESS_VERSION = 2;
 const DRIVER = fileURLToPath(new URL('../../src/producer/drivers/scip-typescript-resident.cjs', import.meta.url));
 const TSCONFIG = '{"compilerOptions":{"allowJs":true,"jsx":"preserve","target":"es2022","module":"commonjs"}}';
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
@@ -167,9 +168,8 @@ async function runCorpus(args, corpus, scip) {
   const result = { corpus: corpus.name, typescript: ready.typescript, scipTypescript: ready.scipTypescript, steps: [], failures: [] };
   const full0 = await call({ op: 'full', revision: 'r0' });
   const cli0 = cli('cli-r0');
-  const ours = fs.readFileSync(full0.file).subarray(0);
+  const ours = fs.readFileSync(full0.file);
   const theirs = fs.readFileSync(cli0);
-  // The full emission is the CLI's byte for byte but for the metadata's project root.
   const resident0 = evidenceDocs(scip, full0.file, false);
   const cliDocs0 = evidenceDocs(scip, cli0, false);
   result.full = {
@@ -179,9 +179,10 @@ async function runCorpus(args, corpus, scip) {
     ms: Math.round(full0.ms),
     rssBytes: rss(),
     bytes: [ours.length, theirs.length],
+    identical: ours.equals(theirs),
   };
-  if (result.full.equal !== cliDocs0.size || resident0.size !== cliDocs0.size || !result.full.sameOrder) {
-    result.failures.push('full emission differs from the CLI');
+  if (!result.full.identical || result.full.equal !== cliDocs0.size || resident0.size !== cliDocs0.size || !result.full.sameOrder) {
+    result.failures.push('full emission is not the CLI output byte for byte');
   }
   let base = { revision: 'r0', evidence: evidenceDocs(scip, cli0, true) };
   let current = 'r0';
@@ -225,9 +226,9 @@ async function runCorpus(args, corpus, scip) {
         if (!reemitted.has(p) && now.get(p) !== base.evidence.get(p)) entry.failures.push(`open: ${p} changed since the base but was not re-emitted`);
       }
     } else {
-      const out = evidenceDocs(scip, reply.file, false);
-      const now = evidenceDocs(scip, cliN, false);
-      if (out.size !== now.size || [...now].some(([p, b]) => out.get(p) !== b)) entry.failures.push('full emission differs from the CLI');
+      // Raw bytes: every document, and their order, as the CLI writes them.
+      entry.identical = fs.readFileSync(reply.file).equals(fs.readFileSync(cliN));
+      if (!entry.identical) entry.failures.push('full emission is not the CLI output byte for byte');
       base = { revision: rev, evidence: evidenceDocs(scip, cliN, true) };
     }
     result.steps.push(entry);

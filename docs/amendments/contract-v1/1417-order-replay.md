@@ -34,6 +34,18 @@ resident scip-typescript driver as follows. It adds to the attestation; it relax
   run reproduces that. A full resident emission stays byte-identical to the CLI's. The
   equality harness qualifies this against the CLI, with order-coupling probes among its steps.
 
-A use whose run fails on its own state while it holds the server (a moved head, a busy or
-rebuilding store) ends the run with that typed failure, with no batch-command fallback; the next
-run retries. The server is discarded, but not as a failure.
+How a run ends with its server:
+
+- **Kept.** The run holds the server's lease until its batch has published, and returns the
+  server only then. A server is never kept for an emission whose basis did not publish.
+- **A typed failure at the run's own boundary** (a head move or a busy store found while it syncs
+  the worktree or writes and publishes the batch) ends the run with that failure, with no
+  batch-command fallback; the next run retries. The server is discarded, not as a failure.
+- **A supersession** (the automatic owner cancels the run for a newer head) ends it
+  `cancelled: superseded`, with no fallback. The server is discarded, not as a failure. A run whose
+  import is already accepted is no longer cancellable; it keeps the server if that import
+  publishes.
+- **Any other failed use** (a refused start, a driver error, a failed artifact handoff) fails the
+  server and falls back to the batch command in the same run. The handoff stages the artifact and
+  moves it into the run's `out/` last, and a fallback clears what a failed handoff left, so the
+  batch command always starts from a fresh `out/`.

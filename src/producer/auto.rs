@@ -1361,6 +1361,7 @@ pub(crate) fn run_loop(deps: Deps) {
             }
             Action::Supersede => {
                 if let Some(active) = s.active.as_mut() {
+                    test_hook("TRELLIS_TEST_AUTORUN_PRESUPERSEDE_SOCKET");
                     let result = runtime.supersede(&active.token);
                     if matches!(result, AutoCancel::Requested | AutoCancel::NotCancellable) {
                         active.supersede_requested = true;

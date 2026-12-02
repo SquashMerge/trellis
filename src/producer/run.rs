@@ -459,7 +459,9 @@ struct Produced {
 
 /// How a resident attempt ended.
 enum Used {
-    Produced(Box<Produced>),
+    /// The use produced an artifact. The lease is held until the batch is published: the server
+    /// is kept only when what it emitted actually published.
+    Produced(Box<(Produced, ResidentLease)>),
     /// The producer may not keep a server: the run is an ordinary batch run, with no note.
     NotRetained,
     /// The run falls back to the batch command (#1417 ruling 7), with this note.
@@ -693,7 +695,12 @@ impl Run<'_> {
         {
             let note = if resident_use::serves(&row, &prepared.settings) {
                 match self.use_resident(owner) {
-                    Used::Produced(produced) => return self.publish(*produced),
+                    Used::Produced(used) => {
+                        let (produced, lease) = *used;
+                        let published = self.publish(produced);
+                        self.settle_lease(lease, &published);
+                        return published;
+                    }
                     Used::Cancelled => return Ok(self.cancel_finish(None)),
                     Used::Error(error) => return Ok(self.finish_from_error(&error, None)),
                     Used::NotRetained => None,
@@ -1001,8 +1008,8 @@ impl Run<'_> {
         }
         match self.drive(&mut lease) {
             Ok(Some(produced)) => {
-                lease.complete();
-                Used::Produced(Box::new(produced))
+                test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET");
+                Used::Produced(Box::new((produced, lease)))
             }
             // Cancelled mid-use: the server is stopped, and that stop is not a failure (#1420).
             Ok(None) => {
@@ -1028,6 +1035,24 @@ impl Run<'_> {
                     return Used::Error(cleanup);
                 }
                 Used::Fallback(note)
+            }
+        }
+    }
+
+    /// Return the server once its batch published, or discard it, not as a failure: a cancel
+    /// (a supersession, say) or a typed failure at the publish boundary, such as a moved head or
+    /// a busy store, leaves it with state for a basis that never published.
+    fn settle_lease(&self, lease: ResidentLease, published: &Result<Finish>) {
+        match published {
+            Ok(finish) if finish.state == RunState::Done => lease.complete(),
+            _ if self.cancelled() => lease.discard("stopped: use cancelled"),
+            Ok(finish) => {
+                let code = finish.error_code.as_deref().unwrap_or(finish.outcome);
+                let class = code.split(':').next().unwrap_or(code);
+                lease.discard(&format!("stopped: run failed ({class})"));
+            }
+            Err(error) => {
+                lease.discard(&format!("stopped: run failed ({})", typed_code(error).0));
             }
         }
     }
@@ -1278,6 +1303,12 @@ impl Run<'_> {
         };
         if !self.transition(RunState::WritingBatch)? {
             return Ok(self.cancel_finish(diagnostics.as_ref()));
+        }
+        if driver && test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH") {
+            let error = anyhow::anyhow!(
+                "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH"
+            );
+            return Ok(self.finish_from_error(&error, None));
         }
         let mut table = profiles::run_generation(&row, &prepared.resolution);
         if driver {
