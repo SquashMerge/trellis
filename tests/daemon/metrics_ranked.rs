@@ -253,6 +253,7 @@ fn metrics_ranked_cli_output() {
     ]);
     crate::child::assert_cli_success(&text, "ranked text");
     let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.starts_with(&format!("metrics {pin} metric=")));
     assert!(text.contains("metric=\"parameters\" scope=\"revision\""));
     assert!(text.contains("eligibleCount=3 crossingCount=2"));
     assert!(text.contains("page offset=0 returned=1 next=1 total=2"));

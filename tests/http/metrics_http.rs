@@ -189,6 +189,98 @@ async fn metrics_ranked_runtime_apps_pins_and_rules() {
 }
 
 #[tokio::test]
+async fn metrics_ranked_pages_keep_the_original_basis_after_publication() {
+    use trellis::metrics_ranked::{RankedMetric, RankedMetricsOptions};
+    let (base, runtime, _browser, _) = fixture().await;
+    let read = |options: &RankedMetricsOptions| {
+        let (response, _) = runtime.evidence_response()?;
+        let payload = runtime.ranked_metrics_read(&response, options, &mut || Ok(()))?;
+        response.finish(payload)
+    };
+    let mut options = RankedMetricsOptions::new(RankedMetric::Parameters);
+    let original = read(&options).unwrap();
+    assert!(original.declarations.len() >= 2);
+    let pin = trellis::model::IndexPin {
+        index_generation: original.index_generation.parse().unwrap(),
+        index_revision: original.index_revision,
+    };
+    options.pin = Some(pin);
+    options.limit = 1;
+    let first = read(&options).unwrap();
+    assert_eq!(first.declarations[0].sid, original.declarations[0].sid);
+    let root = base.path().join("checkout");
+    fs::write(
+        root.join("new_ranked.js"),
+        "function newRanked(a,b,c,d,e,f) {}\n",
+    )
+    .unwrap();
+    let index = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        index.cli_index(&trellis::indexer::IndexOptions::new(root))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let mut live = options.clone();
+    live.pin = None;
+    assert_ne!(read(&live).unwrap().index_revision, pin.index_revision);
+    options.offset = first.page.next_offset.unwrap();
+    let second = read(&options).unwrap();
+    assert_eq!(second.index_generation, original.index_generation);
+    assert_eq!(second.index_revision, original.index_revision);
+    assert_eq!(second.declarations[0].sid, original.declarations[1].sid);
+    assert_eq!(second.crossing_count, original.crossing_count);
+}
+
+#[tokio::test]
+async fn metrics_ranked_app_pages_restart_after_live_rules_change() {
+    use trellis::metrics_ranked::{RankedMetric, RankedMetricsOptions};
+    let (base, runtime, _browser, _) = fixture_with_identity(
+        None, true, false, false, false,
+        &[("ranked/a.js", "function a() {}"),
+          ("ranked/b.js", "function b() {}"),
+          ("inserted/c.js", "function c(a,b,c) {}")],
+    ).await;
+    let root = base.path().join("checkout");
+    fs::create_dir_all(root.join(".trellis")).unwrap();
+    let rules = root.join(".trellis/rules.toml");
+    fs::write(&rules, "version = 1\n[apps.ranked]\nroots = [\"ranked\"]\n").unwrap();
+    let wait = runtime.clone();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests()).await.unwrap();
+    let read = |options: &RankedMetricsOptions| {
+        let (response, _) = runtime.evidence_response()?;
+        let payload = runtime.ranked_metrics_read(&response, options, &mut || Ok(()))?;
+        response.finish(payload)
+    };
+    let mut options = RankedMetricsOptions::new(RankedMetric::Parameters);
+    options.app = Some("ranked".into());
+    options.limit = 1;
+    let first = read(&options).unwrap();
+    assert_eq!(first.crossing_count, 2);
+    options.pin = Some(trellis::model::IndexPin {
+        index_generation: first.index_generation.parse().unwrap(),
+        index_revision: first.index_revision,
+    });
+    fs::write(&rules, "version = 1\n[apps.ranked]\nroots = [\"ranked\", \"inserted\"]\n").unwrap();
+    let wait = runtime.clone();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests()).await.unwrap();
+    // A code pin does not bind rules: continuing repeats the old first row.
+    options.offset = first.page.next_offset.unwrap();
+    let unsafe_second = read(&options).unwrap();
+    assert_eq!(unsafe_second.declarations[0].sid, first.declarations[0].sid);
+    // The contract requires discarding the old page and restarting at zero.
+    options.offset = 0;
+    let restarted = read(&options).unwrap();
+    assert_eq!(restarted.index_revision, first.index_revision);
+    assert_eq!(restarted.index_generation, first.index_generation);
+    assert_eq!(restarted.crossing_count, 3);
+    assert_eq!(restarted.declarations[0].name.as_deref(), Some("c"));
+    options.offset = restarted.page.next_offset.unwrap();
+    let second = read(&options).unwrap();
+    assert_eq!(second.declarations[0].sid, first.declarations[0].sid);
+}
+
+#[tokio::test]
 async fn metrics_ranked_runtime_fences_and_failures() {
     use trellis::{
         daemon::registry::MetricsResponseHooks,

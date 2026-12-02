@@ -13,7 +13,7 @@ response or catalog caps, scoring, topology, or CI failure policy.
 ## Query and population
 
 Append `trellis_metrics` after `trellis_rules_diff` ([#1373](1373-rules-diff.md)), making
-fifteen tools and `toolVersion:40` (after [#1455](1455-catalog-budget.md)). It is read-only,
+fifteen tools and `toolVersion:41` (after #1474 took version 40 and [#1455](1455-catalog-budget.md) took 39). It is read-only,
 nondestructive, idempotent and closed-world. Its entry follows the #1455 exact
 cleanups, and its description says that, with `app`, `building` (retryable) means
 the architecture is still being computed: call again after `error.retryAfterMs`.
@@ -81,6 +81,15 @@ Data's pin equals evidenceBasis. Page total equals crossingCount; nextOffset
 counts every actually emitted row. Whole-scope partialFiles remain outside the
 page, unaffected by role, threshold or offset.
 
+Continue with the same arguments, `expectedBasis: evidenceBasis` from the first
+page, and `offset: nextOffset`. Keep that basis for every continuation; never
+combine pages from different bases. The server resolves that retained pin or
+returns the existing typed `revision_conflict` / `store_unavailable` failure.
+The basis pins code, not live rules. For app scope, any rules edit invalidates
+accumulated pages: discard them and restart at offset zero using the new rules.
+The server does not detect rules changes between calls or reject them; callers
+must not continue an app scan across a rules edit.
+
 One native admitted read uses the shared ranked runtime query, with the existing
 workspace selection, admission, capacity, cancellation, five-second deadline,
 root/generation fences and atomic finish. It never invokes the CLI, a socket
@@ -110,9 +119,10 @@ full partialFiles are never clipped: fixed metadata overflow fails even with no
 crossing rows or an empty terminal page. Fixed metadata over the target but
 under the hard cap may succeed empty or with a fitting single row.
 
-Request 16,384, response 65,536, catalog transport 262,144 and compacted catalog
-235,520-byte gates are unchanged. Compact local schema definitions keep the
-addition inside the existing catalog headroom.
+Request 16,384, response 65,536 and catalog transport 262,144-byte caps
+are unchanged. The catalog test budget is 245,760 bytes after #1455 (#1472),
+not the historical 235,520-byte compacted-frame gate. The complete modern and
+legacy tools/list frames must fit that budget.
 
 CLI uses `trellis metrics --rank-by cognitive|cyclomatic|loc|parameters`, with
 optional --min/--limit/--offset/--app and existing --pin/--role/--json. Ranked-only

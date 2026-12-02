@@ -419,7 +419,7 @@ fn print_metrics_text(value: &serde_json::Value) {
     if payload.get("metric").is_some() {
         println!(
             "metrics {}:{} metric={} scope={} app={} sourceSetId={} path={} role={} min={} catchingUp={}",
-            payload["indexGeneration"],
+            payload["indexGeneration"].as_str().unwrap_or("?"),
             payload["indexRevision"],
             payload["metric"],
             payload["scope"],
