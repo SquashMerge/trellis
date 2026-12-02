@@ -301,6 +301,7 @@ fn metrics_ranked_cli_validation() {
         &["--rank-by", "loc", "--pin", "bad:1e0"],
         &["--rank-by", "loc", "--limit", "0"],
         &["--rank-by", "loc", "--limit", "51"],
+        &["--rank-by", "loc", "--offset", "1"],
     ];
     for args in cases {
         assert_failure(fixture.metrics(args), "invalid_argument");
@@ -421,7 +422,7 @@ fn metrics_ranked_fences_and_failures() {
         payload["indexRevision"]
     );
     assert_failure(
-        fixture.metrics(&["--rank-by", "parameters", "--offset", "4"]),
+        fixture.metrics(&["--rank-by", "parameters", "--pin", &pin, "--offset", "4"]),
         "range_too_large",
     );
     let missing = fixture.metrics(&["--rank-by", "parameters", "--app", "not-an-app"]);

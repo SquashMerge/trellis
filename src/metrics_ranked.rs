@@ -99,6 +99,10 @@ impl RankedMetricsOptions {
         );
         ensure!(self.min.is_none_or(|min| min <= MAX_UINT), "invalid min");
         ensure!(self.offset <= MAX_UINT, "invalid offset");
+        ensure!(
+            self.offset == 0 || self.pin.is_some(),
+            "invalid continuation: expectedBasis/--pin is required for a nonzero offset"
+        );
         ensure!((1..=50).contains(&self.limit), "invalid limit");
         Ok(())
     }

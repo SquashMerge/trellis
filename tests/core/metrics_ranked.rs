@@ -43,7 +43,7 @@ fn fixture(sources: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, S
 
 #[test]
 fn metrics_ranked_threshold_counts_pages() {
-    let (_state, _root, store, _) = fixture(&[(
+    let (_state, _root, store, pin) = fixture(&[(
         "a.js",
         "function zero() {}\nfunction one(a) {}\nfunction two(a,b) {}\n",
     )]);
@@ -59,6 +59,8 @@ fn metrics_ranked_threshold_counts_pages() {
     assert_eq!(first.declarations[0].value, 2);
     assert_eq!(first.page.next_offset, Some(1));
     options.offset = 1;
+    assert!(options.validate().is_err(), "continuation requires a pin");
+    options.pin = Some(pin);
     let second = response
         .ranked_metrics_at(&options, &mut || Ok(()))
         .unwrap();

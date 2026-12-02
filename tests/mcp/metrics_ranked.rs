@@ -194,6 +194,14 @@ async fn metrics_ranked_validation() {
     assert_eq!(first["data"]["declarations"][0]["value"], 1);
     let mut terminal = args.clone();
     terminal["offset"] = json!(1);
+    ask(
+        &mut client,
+        &mut reader,
+        4,
+        terminal.clone(),
+        Some("invalid_request"),
+    );
+    terminal["expectedBasis"] = first["evidenceBasis"].clone();
     let last = ask(&mut client, &mut reader, 2, terminal.clone(), None);
     assert_eq!(last["data"]["declarations"], json!([]));
     assert_eq!(
