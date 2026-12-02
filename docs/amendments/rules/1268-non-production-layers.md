@@ -3,7 +3,7 @@
 - **Issue:** [#1268](https://github.com/SquashMerge/trellis/issues/1268), [#1266](https://github.com/SquashMerge/trellis/issues/1266)
 - **Owner ruling:** F4a roles, option A: `$non_production` doesn't evaluate sources that are themselves in a `production = false` layer, with no role change and no Decision 0011 amendment. #783 ruling 4 governs `$layers` order only, so `$non_production` may deviate on a cross-app pair while `$layers` stays `unknown` with `cross_app`. `production = false` is a short key on the access-rule machinery (owner rulings 2026-11-20, items 1 and 2, on the Combine rules-language request; recorded on [#1268](https://github.com/SquashMerge/trellis/issues/1268))
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-20 ruling items 1–2 on #1268 (option A) and the supervisor's acceptance of file-pair exceptions, the access-rule limitation line and path-only scope.
 - **Amends:** [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Layer display hint](../../rules.md#layer-display-hint), [Amendment (#783): apps and per-app layers](../../rules.md#amendment-783-apps-and-per-app-layers), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines)
 
 `display = "hidden"` is presentation only. `production = false` is policy: no production site
