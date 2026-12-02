@@ -469,6 +469,15 @@ enum Used {
     Cancelled,
 }
 
+/// Where a resident use stages its artifact before it becomes the run's `out/`.
+const RESIDENT_STAGING: &str = "out.resident";
+
+/// Test-support fault in the resident handoff: an untyped failure, so the run falls back.
+fn resident_fault(variable: &str) -> Result<()> {
+    ensure!(!test_flag(variable), "resident: injected {variable}");
+    Ok(())
+}
+
 /// Typed errors of the run's own state that end a resident use without blaming the server.
 const RUN_ERRORS: [&str; 6] = [
     "stale_basis",
@@ -995,28 +1004,46 @@ impl Run<'_> {
                 lease.complete();
                 Used::Produced(Box::new(produced))
             }
-            // Dropped mid-use: the server is stopped, and that stop is not a failure (#1420).
+            // Cancelled mid-use: the server is stopped, and that stop is not a failure (#1420).
             Ok(None) => {
-                drop(lease);
+                lease.discard("stopped: use cancelled");
                 Used::Cancelled
             }
             Err(error) => {
                 if self.cancelled() {
-                    drop(lease);
+                    lease.discard("stopped: use cancelled");
                     return Used::Cancelled;
                 }
                 // The run's own state, not the server, failed: a moved head or a busy store. The
                 // worktree may be half synced, so the server goes, but not as a failure.
                 let class = typed_code(&error).0;
                 if RUN_ERRORS.contains(&class.as_str()) {
-                    drop(lease);
+                    lease.discard(&format!("stopped: run failed ({class})"));
                     return Used::Error(error);
                 }
                 let note = resident_failed(&error);
                 lease.fail(&note);
+                // The batch command needs a fresh `out/`.
+                if let Err(cleanup) = self.discard_handoff() {
+                    return Used::Error(cleanup);
+                }
                 Used::Fallback(note)
             }
         }
+    }
+
+    /// Remove what a failed artifact handoff left in the run directory, so the batch command
+    /// starts from a fresh `out/`.
+    fn discard_handoff(&self) -> Result<()> {
+        for name in [RESIDENT_STAGING, "out"] {
+            let path = self.dir.join(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_dir_all(&path).with_context(|| {
+                    format!("producer_failed: resident handoff cleanup of {name}")
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// The leased part of a use. `Ok(None)`: the run was cancelled mid-use.
@@ -1031,6 +1058,9 @@ impl Run<'_> {
         let previous = resident_use::read_manifest(&server)?
             .ok_or_else(|| anyhow::anyhow!("producer_state_corrupt: no worktree.json"))?;
         let languages = row.target.languages();
+        if test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC") {
+            anyhow::bail!("stale_basis: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC");
+        }
         let synced = if previous.revision == revision {
             worktree::Synced {
                 manifest: previous.clone(),
@@ -1161,11 +1191,18 @@ impl Run<'_> {
             bytes <= limits.artifact_bytes,
             "limit_exceeded: producer artifact bytes"
         );
-        private_dir(&self.dir.join("out"))?;
-        fs::rename(&artifact, self.dir.join(ARTIFACT_PATH)).context("resident: move artifact")?;
         let mut manifest = synced.manifest;
         manifest.emitted = Some(revision);
         resident_use::write_manifest(&server, &manifest)?;
+        // The handoff stages the artifact in a sibling and renames it into place last, so a
+        // failure leaves no `out/` behind; `discard_handoff` clears what a failure left before
+        // the batch command runs.
+        let staging = self.dir.join(RESIDENT_STAGING);
+        private_dir(&staging)?;
+        resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_STAGED")?;
+        fs::rename(&artifact, staging.join("index.scip")).context("resident: move artifact")?;
+        fs::rename(&staging, self.dir.join("out")).context("resident: move artifact")?;
+        resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_HANDED_OFF")?;
         let note = resident_use::note(&reply, &mode);
         self.recorder
             .update(|record| record.resident = Some(note))?;

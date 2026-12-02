@@ -634,6 +634,21 @@ fn a_dropped_lease_stops_the_server_but_a_failed_one_counts() {
     assert_eq!(status["consecutiveFailures"], 1);
 }
 
+/// A run that fails on its own state discards the server (#1417): it is stopped, and that stop
+/// is not a failure.
+#[test]
+fn a_discarded_lease_stops_the_server_without_a_failure() {
+    let h = H::new();
+    h.acquire("k")
+        .unwrap()
+        .discard("stopped: run failed (stale_basis)");
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["reason"], "stopped: run failed (stale_basis)");
+    assert_eq!(status["consecutiveFailures"], 0);
+}
+
 #[test]
 fn a_warm_up_outlives_the_cancelled_acquisition_that_started_it() {
     let h = Arc::new(H::new());

@@ -301,6 +301,8 @@ pub struct ResidentLease {
 enum LeaseEnd {
     Completed,
     Failed(String),
+    /// Stopped, not as a failure: the run cancelled or failed on its own state.
+    Discarded(String),
 }
 
 impl ResidentLease {
@@ -318,6 +320,13 @@ impl ResidentLease {
 
     pub fn fail(mut self, reason: &str) {
         self.end = Some(LeaseEnd::Failed(reason.to_owned()));
+    }
+
+    /// Stop the server, not as a failure, for `reason`: its protocol or worktree state is not
+    /// known to be clean, but the server did nothing wrong. The stop is asked for before this
+    /// returns, so no later acquisition is lent the server.
+    pub fn discard(mut self, reason: &str) {
+        self.end = Some(LeaseEnd::Discarded(reason.to_owned()));
     }
 
     /// A handle that asks the monitor to stop this lease's server while the lease is still
@@ -386,6 +395,9 @@ impl Drop for ResidentLease {
                 entry.retry_at = None;
             }
             Some(LeaseEnd::Failed(reason)) => server.stop = Some(StopReason::failure(reason)),
+            Some(LeaseEnd::Discarded(reason)) => {
+                server.stop = Some(StopReason::requested(&reason));
+            }
             None => server.stop = Some(StopReason::requested("stopped: use cancelled")),
         }
         st.bump();

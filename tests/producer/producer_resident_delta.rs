@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
-use crate::producer_auto::{approve, auto_records, auto_world};
+use crate::producer_auto::{approve, auto_records};
 use crate::producer_run::{STUB, World};
 use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
 use crate::support;
@@ -19,6 +19,11 @@ const PRESLOT: &str = "preslot.sock";
 const FAST: (u64, u64, u64) = (50, 0, 200);
 
 fn world(hooks: &[&'static str]) -> World {
+    world_with(hooks, &[])
+}
+
+/// `world` with `faults` set in the daemon's environment.
+fn world_with(hooks: &[&'static str], faults: &[&str]) -> World {
     let hooks: Vec<(&str, &str)> = hooks
         .iter()
         .map(|hook| match *hook {
@@ -26,7 +31,13 @@ fn world(hooks: &[&'static str]) -> World {
             _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
         })
         .collect();
-    auto_world(&hooks, FAST)
+    let (name, value) = support::auto_intervals(FAST.0, FAST.1, FAST.2);
+    let mut env = vec![
+        (trellis::testing::NATIVE_WATCHER_ENV, "on"),
+        (name.as_str(), value.as_str()),
+    ];
+    env.extend(faults.iter().map(|fault| (*fault, "1")));
+    World::with_env(&hooks, &env)
 }
 
 fn log(world: &World) -> PathBuf {
@@ -348,6 +359,73 @@ fn a_cancel_mid_use_stops_the_server_without_a_failure() {
     trellis::testing::wait_until("the server stopped", || {
         status = resident(&world);
         status["lastExit"]["reason"] == "stopped: use cancelled"
+    });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}
+
+/// A handoff that fails after its staging directory exists, or after the artifact became the
+/// run's `out/`, leaves a fresh `out/` for the batch command: the fallback runs and imports.
+fn a_failed_handoff_falls_back(fault: &str) {
+    let world = world_with(&[PRESLOT], &[fault]);
+    opted_in(&world);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(PRESLOT);
+    let artifact = world.artifact(|_| {});
+    mode(
+        &world,
+        Some(artifact.clone()),
+        json!({"full": {"emit": artifact}}),
+    );
+    world.release_hook(PRESLOT);
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0]["resident"],
+        format!("resident: failed (injected {fault})")
+    );
+    // The driver served the use, and the batch command's batch is what imported.
+    assert_eq!(requests(&world).len(), 1);
+    assert!(base_runtime(&world).is_empty());
+}
+
+#[test]
+fn a_handoff_that_fails_after_staging_falls_back_to_the_batch_command() {
+    a_failed_handoff_falls_back("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_STAGED");
+}
+
+#[test]
+fn a_handoff_that_fails_after_the_artifact_moved_falls_back_to_the_batch_command() {
+    a_failed_handoff_falls_back("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_HANDED_OFF");
+}
+
+/// A run that fails on its own state while it holds the server, here a head that moved before
+/// the worktree sync, ends with that typed failure and no fallback; the server is discarded,
+/// not as a failure.
+#[test]
+fn a_typed_run_failure_mid_use_discards_the_server_without_a_fallback() {
+    let world = world_with(&[], &["TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC"]);
+    opted_in(&world);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "stale_basis", "{}", records[0]);
+    assert_eq!(
+        records[0]["errorCode"],
+        "stale_basis: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC"
+    );
+    assert_eq!(records[0]["resident"], Value::Null);
+    assert!(requests(&world).is_empty());
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server was discarded", || {
+        status = resident(&world);
+        status["lastExit"]["reason"] == "stopped: run failed (stale_basis)"
     });
     assert_eq!(status["consecutiveFailures"], 0, "{status}");
 }
