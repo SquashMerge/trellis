@@ -870,6 +870,11 @@ impl PolicyJoin<'_, '_> {
                 let Some(mode) = &rule.mode else {
                     continue;
                 };
+                // #1268: `$non_production` does not evaluate a source that is itself in a
+                // `production = false` layer.
+                if !rule.evaluates(source_layer) {
+                    continue;
+                }
                 let status = if mode.deviates(path, source_layer) {
                     "deviates"
                 } else {

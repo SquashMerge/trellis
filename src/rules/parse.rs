@@ -206,13 +206,15 @@ pub fn parse(text: &str) -> Result<Config> {
     let roles = parse_roles(text, raw.roles, &mut patterns)?;
     let (rules, mut ids) = parse_rules(text, raw.rules, &roles)?;
     // #1266: access rules follow `[[rules]]` and share its one ID set.
-    let access_rules = super::access::parse_access_rules(
+    let mut access_rules = super::access::parse_access_rules(
         text,
         raw.access_rules,
         &layers,
         &mut ids,
         &mut patterns,
     )?;
+    // #1268: the `production = false` layers are one more access rule, `$non_production`.
+    access_rules.extend(super::access::non_production(&layers));
     let access_ids: BTreeSet<String> = access_rules.iter().map(|rule| rule.id.clone()).collect();
     let exceptions = parse_exceptions(text, raw.exceptions, &ids, &access_ids)?;
     Ok(Config {
@@ -373,6 +375,24 @@ fn parse_layer(
             }
         })
         .transpose()?;
+    // #1268: `production = false` names native modules that no production source may reach,
+    // so it needs paths, and a shared layer is one every app it serves may use.
+    let production = match &layer.production {
+        Some(value) if !*value.get_ref() => {
+            let message = if layer.shared == Some(true) {
+                Some("production = false is not allowed on a shared layer")
+            } else if layer.paths.is_empty() {
+                Some("production = false needs a layer with paths, not only external")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Err(error(text, value.span(), "schema", "token", message));
+            }
+            false
+        }
+        _ => true,
+    };
     let app = layer.app.map(|v| app_name(text, v)).transpose()?;
     if let (Some((_, span)), None) = (&app, layer.order) {
         return Err(error(
@@ -409,6 +429,7 @@ fn parse_layer(
     Ok(Layer {
         order: layer.order,
         display,
+        production,
         app,
         apps,
         patterns: globs,
@@ -642,7 +663,11 @@ fn parse_exception(
     exception_keys: &mut BTreeSet<ExceptionKey>,
 ) -> Result<Exception> {
     let e = raw.get_ref();
-    if !(ids.contains(e.rule.get_ref()) || e.rule.get_ref() == "$layers") {
+    // `access` also holds `$non_production` when a layer has `production = false` (#1268).
+    if !(ids.contains(e.rule.get_ref())
+        || e.rule.get_ref() == "$layers"
+        || access.contains(e.rule.get_ref()))
+    {
         return Err(error(
             text,
             e.rule.span(),

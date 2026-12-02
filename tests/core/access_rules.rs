@@ -298,3 +298,72 @@ fn a_judged_call_after_fifty_unjudged_ones_keeps_its_witness() {
     assert_eq!(sampled["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(sampled["omittedEvidence"], 0);
 }
+
+#[test]
+fn a_production_false_layer_of_one_app_may_not_be_reached_from_another() {
+    // #1268 acceptance 1, 4 and 5 through a published index, with apps detected from their
+    // manifests: app/web is `combine-web`, the checkout root `combined`.
+    let import =
+        "import { helper } from '../../../spike/helper';\nexport function main() { helper(); }\n";
+    let (_state, _root, store, pin) = fixture(&[
+        ("package.json", r#"{"name":"combined"}"#),
+        ("app/web/package.json", r#"{"name":"combine-web"}"#),
+        ("spike/helper.ts", "export function helper() {}\n"),
+        (
+            "spike/a.ts",
+            "import { helper } from './helper';\nexport const a = helper;\n",
+        ),
+        ("app/web/src/main.ts", import),
+        ("app/web/src/main.test.ts", import),
+        (
+            ".trellis/rules.toml",
+            r#"version = 1
+[layers.web]
+app = "combine-web"
+order = 1
+paths = ["app/web/**"]
+[layers.spike]
+app = "combined"
+display = "hidden"
+production = false
+order = 0
+paths = ["spike/**"]
+"#,
+        ),
+    ]);
+    let check = read(&store, "check", json!({"expectedBasis":pin}));
+    assert_eq!(
+        instances(&check, "$non_production"),
+        owned(&[("app/web/src/main.ts", "spike/helper.ts", "deviates")]),
+        "{check}"
+    );
+    assert_eq!(
+        instances(&check, "$layers")
+            .into_iter()
+            .find(|(source, _, _)| source == "app/web/src/main.ts"),
+        Some((
+            "app/web/src/main.ts".to_owned(),
+            "spike/helper.ts".to_owned(),
+            "unknown".to_owned()
+        ))
+    );
+    let tests: Vec<_> = check["testOnly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["rule"] == "$non_production")
+        .collect();
+    assert_eq!(tests.len(), 1, "{check}");
+    assert_eq!(tests[0]["target"]["path"], "app/web/src/main.test.ts");
+    let explained = explain(
+        &store,
+        pin,
+        &check,
+        "$non_production",
+        "app/web/src/main.ts",
+    );
+    let rows = explained["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{explained}");
+    assert_eq!(rows[0]["destination"]["path"], "spike/helper.ts");
+    assert_eq!(rows[0]["status"], "deviates");
+}
