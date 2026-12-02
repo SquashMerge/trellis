@@ -12,7 +12,7 @@ fn seeded(parent: &std::path::Path, incarnation: &str) -> Stage {
     let conn = stage.conn().unwrap();
     conn.execute_batch(
         "INSERT INTO sources VALUES(0,'java','a.java','h',1),(1,'java','b.java','h',1);
-         INSERT INTO coverage VALUES(0,0,NULL),(1,NULL,'failed');
+         INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(0,0,NULL),(1,NULL,'failed');
          INSERT INTO artifacts(ordinal,path,languages,sha256,byte_length) VALUES(0,'p','[\"java\"]','s',1);",
     )
     .unwrap();
@@ -250,15 +250,18 @@ fn an_assigned_path_resolves_to_its_source_language_and_a_shared_path_is_ambiguo
     let conn = stage.conn().unwrap();
     conn.execute_batch(
         "INSERT INTO sources VALUES(2,'javascript','src/a.js','hj',1),(3,'typescript','src/b.ts','ht',1),(4,'typescript','src/a.js','hx',1);
-         INSERT INTO coverage VALUES(2,0,NULL),(3,0,NULL);",
+         INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(2,0,NULL),(3,0,NULL);",
     )
     .unwrap();
     let ts = lookup_assigned(conn, 0, "src/b.ts").unwrap().unwrap();
     assert_eq!((ts.ord, ts.language.as_str()), (3, "typescript"));
     let js = lookup_assigned(conn, 0, "src/a.js").unwrap().unwrap();
     assert_eq!((js.ord, js.language.as_str()), (2, "javascript"));
-    conn.execute("INSERT INTO coverage VALUES(4,0,NULL)", [])
-        .unwrap();
+    conn.execute(
+        "INSERT INTO coverage(source_ord,artifact,exclusion) VALUES(4,0,NULL)",
+        [],
+    )
+    .unwrap();
     assert!(matches!(
         lookup_assigned(conn, 0, "src/a.js"),
         Err(StageLookupError::Ambiguous)

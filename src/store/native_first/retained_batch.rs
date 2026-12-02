@@ -8,10 +8,13 @@ use crate::native_records::DocumentKey;
 use std::io::{Read, Seek, SeekFrom};
 
 /// The rows of one selected retained batch in one snapshot of the main index.
+#[derive(Clone)]
 pub(crate) struct RetainedBatchRows<'a> {
     db: &'a Connection,
     batch_id: i64,
     captured_pin: IndexPin,
+    /// A selected delta's base raw batch and its captured pin C (#1416).
+    base: Option<(i64, IndexPin)>,
 }
 
 /// The batch metadata a parsed descriptor must agree with.
@@ -75,7 +78,20 @@ impl<'a> RetainedBatchRows<'a> {
             db,
             batch_id,
             captured_pin,
+            base: None,
         }
+    }
+
+    /// The selection is a delta whose base is `base` (#1416).
+    pub(super) fn with_base(mut self, base: Option<(i64, IndexPin)>) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// The rows of a selected delta's base batch, at its own captured pin.
+    pub(crate) fn base_rows(&self) -> Option<RetainedBatchRows<'a>> {
+        self.base
+            .map(|(batch_id, captured_pin)| Self::new(self.db, batch_id, captured_pin))
     }
 
     /// [`Self::new`] over a test's own connection.
@@ -88,6 +104,21 @@ impl<'a> RetainedBatchRows<'a> {
 impl RetainedBatchRows<'_> {
     pub(crate) fn batch_id(&self) -> i64 {
         self.batch_id
+    }
+
+    /// The captured pin of this batch.
+    pub(crate) fn captured_pin(&self) -> IndexPin {
+        self.captured_pin
+    }
+
+    /// Whether this delta batch inherits `(language, path)` from its base (#1416).
+    pub(crate) fn inherited(&self, language: &str, path: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1 AND language=?2 AND path=?3)",
+            )?
+            .query_row(params![self.batch_id, language, path], |row| row.get(0))?)
     }
 
     /// The stored descriptor's length, read before its bytes are.

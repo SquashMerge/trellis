@@ -277,7 +277,7 @@ class SchemaParity(unittest.TestCase):
         descriptor, sha = RUNNER.write_import_batch(root, header, b"\x01", covered)
         descriptor_bytes = descriptor.read_bytes()
         artifact = RUNNER.hashlib.sha256(b"\x01").hexdigest()
-        db.execute("INSERT INTO semantic_raw_batches VALUES(1,'scip-typescript','1','profile',?,?,?,?,?,?)",
+        db.execute("INSERT INTO semantic_raw_batches VALUES(1,'scip-typescript','1','profile',?,?,?,?,?,?,NULL)",
                    (source_set, natives["r1"], header["manifest_hash"], sha, descriptor_bytes,
                     RUNNER.DECODER_VERSION))
         db.execute("INSERT INTO semantic_raw_captures VALUES(1,1,0,'[\"javascript\"]','scip-typescript',?,?,?,x'01',?)",
@@ -289,7 +289,7 @@ class SchemaParity(unittest.TestCase):
         db.execute("INSERT INTO semantic_raw_proofs VALUES(1,?,'occurrence',?,1)",
                    (bytes.fromhex(PROOF), bytes.fromhex(HEX)))
         for name in ("import", "r2"):
-            db.execute("INSERT INTO semantic_revision_raw_selections VALUES(?,'scip-typescript',1,?)",
+            db.execute("INSERT INTO semantic_revision_raw_selections VALUES(?,'scip-typescript',1,?,NULL,NULL,0)",
                        (pins[name], pins["r1"]))
         payload_id = tuple_id
         db.execute("INSERT INTO semantic_payloads VALUES(?,?,'scip-typescript','1','javascript','js/a.js','version-a',1,NULL,?)",

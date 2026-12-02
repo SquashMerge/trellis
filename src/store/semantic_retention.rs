@@ -3,6 +3,7 @@ use super::*;
 use super::{producer_retention, producer_state::StateDir};
 
 // Only an exact retained selection on the same native executable belongs to ordinary S work.
+// The hold is on a selected delta's base (#1416), so a delta selection matches it by its base.
 const ORDINARY_RETAINED_PENDING: &str = "WITH ordinary_retained_pending AS (
     SELECT p.producer_id
     FROM semantic_pending_target t
@@ -16,7 +17,7 @@ const ORDINARY_RETAINED_PENDING: &str = "WITH ordinary_retained_pending AS (
       ON o.revision_id=p.revision_id AND o.producer_id=p.producer_id
      AND o.basis_pin=p.basis_pin
     JOIN semantic_raw_batches b
-      ON b.batch_id=r.batch_id AND b.producer_id=r.producer_id
+      ON b.batch_id=coalesce(r.base_batch_id,r.batch_id) AND b.producer_id=r.producer_id
     JOIN retained.retained_runs held
       ON held.producer=r.producer_id
      AND held.descriptor_sha256=b.descriptor_sha256
@@ -104,7 +105,50 @@ pub struct AutoRunHead {
     pub native_revision_id: String,
     /// Producer ID to whether a re-run is due.
     pub due: BTreeMap<String, bool>,
+    /// The producers whose selection names a delta, with what decides whether a full
+    /// reconciliation run is due (#1416 delta runs).
+    pub deltas: BTreeMap<String, DeltaReconcile>,
 }
+
+/// A selected delta's base, for periodic full reconciliation (#1416 delta runs): a full run is
+/// due once [`RECONCILE_DELTAS`] deltas have published on the base, or once
+/// [`RECONCILE_BASE_AGE`] has passed since the base run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaReconcile {
+    pub deltas_on_base: i64,
+    /// The base run's `generationId`, whose run record the #632 hold keeps.
+    pub base_run: Option<String>,
+    /// When the base run ended (epoch ms), from its record; `None` when it is unreadable.
+    pub base_finished_at_ms: Option<u64>,
+}
+
+/// Deltas on one base after which a full run is due (fixed; no configuration key).
+pub const RECONCILE_DELTAS: i64 = 50;
+/// Base age after which a full run is due (fixed; no configuration key).
+pub const RECONCILE_BASE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+impl DeltaReconcile {
+    /// When the base-age trigger fires (epoch ms); `None` when the base's end is unknown.
+    pub fn base_deadline_ms(&self) -> Option<u64> {
+        self.base_finished_at_ms
+            .map(|finished| finished.saturating_add(RECONCILE_BASE_AGE.as_millis() as u64))
+    }
+
+    /// Whether a full reconciliation run is due at `now_ms`. A base whose end cannot be read
+    /// is treated as old: the conservative answer is a full run.
+    pub fn full_due(&self, now_ms: u64) -> bool {
+        self.deltas_on_base >= RECONCILE_DELTAS
+            || self
+                .base_deadline_ms()
+                .is_none_or(|deadline| now_ms >= deadline)
+    }
+}
+
+// The selected delta's count and its base batch's descriptor, for reconciliation.
+const SELECTED_DELTA: &str = "SELECT s.deltas_on_base,b.descriptor_bytes
+    FROM semantic_revision_raw_selections s
+    JOIN semantic_raw_batches b ON b.batch_id=s.base_batch_id
+    WHERE s.revision_id=?1 AND s.producer_id=?2 AND s.base_batch_id IS NOT NULL";
 
 // A re-import row of this producer, or a producer-less legacy row (#632), for one language.
 // Any producer's import of the language clears a legacy row, so it is due for each of them.
@@ -152,7 +196,26 @@ impl Store {
                 |row| row.get(0),
             )?;
             let mut due = BTreeMap::new();
+            let mut deltas = BTreeMap::new();
             for (producer, languages) in producers {
+                let delta: Option<(i64, Vec<u8>)> = db
+                    .prepare_cached(SELECTED_DELTA)?
+                    .query_row(params![key, producer], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                if let Some((deltas_on_base, descriptor)) = delta {
+                    let base_run = crate::batch_descriptor::Descriptor::parse(&descriptor)
+                        .ok()
+                        .and_then(|descriptor| descriptor.generation)
+                        .map(|generation| generation.generation_id);
+                    deltas.insert(
+                        (*producer).to_string(),
+                        DeltaReconcile {
+                            deltas_on_base,
+                            base_run,
+                            base_finished_at_ms: None,
+                        },
+                    );
+                }
                 let mut is_due = false;
                 for language in languages.iter() {
                     is_due = db
@@ -190,6 +253,7 @@ impl Store {
                 pin,
                 native_revision_id,
                 due,
+                deltas,
             })
         })
     }
