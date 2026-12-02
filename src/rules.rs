@@ -566,13 +566,16 @@ fn parse_bases(
     })?;
     Ok(result)
 }
+/// What [`visit_typed`] calls: a declaration, its syntax node when known, and the source.
+type TypedVisit<'v> =
+    dyn FnMut(&Declaration, Option<tree_sitter::Node<'_>>, &str) -> Result<()> + 'v;
 /// Calls `visit` with each type or impl declaration of `doc` and its syntax node, or `None`
 /// when its syntax is unknown: inside a parser error, or not found. A document with no type
 /// or impl is not parsed.
 fn visit_typed(
     doc: &crate::references::DocumentInput,
     check: &mut (impl FnMut() -> Result<()> + Send),
-    visit: &mut dyn FnMut(&Declaration, Option<tree_sitter::Node<'_>>, &str) -> Result<()>,
+    visit: &mut TypedVisit<'_>,
 ) -> Result<()> {
     check()?;
     // Only a type or an impl reads its syntax. A document without one, such as one published
