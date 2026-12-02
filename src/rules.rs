@@ -32,8 +32,8 @@ use declarations::evaluate_document;
 pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
+pub(crate) use evaluate::{UNJUDGED_CALLS, evaluate_prepared, evaluate_with_layers, prepare};
 pub use evaluate::{evaluate, explain, project_for_rules};
-pub(crate) use evaluate::{evaluate_prepared, evaluate_with_layers, prepare};
 #[cfg(test)]
 use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};

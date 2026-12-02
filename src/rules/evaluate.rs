@@ -501,8 +501,8 @@ pub(crate) fn evaluate_prepared<'a>(
     };
     let mut instances = Vec::new();
     let mut test_only = Vec::new();
-    // Production calls a `within` rule could not judge (#1266).
-    let mut unproven = 0usize;
+    // Production calls a `within` rule could not judge (#1266), by source module (#1475).
+    let mut unjudged = BTreeMap::new();
     for (field, test) in [("production", false), ("tests", true)] {
         for (index, edge) in refs.data[field]
             .as_array()
@@ -519,7 +519,7 @@ pub(crate) fn evaluate_prepared<'a>(
             join.edge_rows(
                 EdgeInput { edge, test, calls },
                 rows,
-                &mut unproven,
+                &mut unjudged,
                 &mut work,
                 check,
             )?;
@@ -564,8 +564,15 @@ pub(crate) fn evaluate_prepared<'a>(
         limitations.push(crate::syntax_bounds::limitation(partial));
     }
     if !config.access_rules.is_empty() {
+        let unproven = unjudged.values().map(|(_, calls)| calls).sum();
         limitations.push(access_limitation(refs, &filter, unproven, check)?);
     }
+    // #1475: the per-source figures behind the limitation's call count, for the CLI;
+    // MCP leaves the field out.
+    let unjudged_calls: Vec<Value> = unjudged
+        .into_values()
+        .map(|(target, calls)| json!({"target":target,"calls":calls}))
+        .collect();
     let app_counts: Vec<Value> = base
         .apps()
         .iter()
@@ -585,7 +592,7 @@ pub(crate) fn evaluate_prepared<'a>(
     Ok(Evaluation {
         data: json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
         "counts":counts(&instances),"apps":app_counts,"noApp":{"counts":no_app},"testCounts":counts(&test_only),"instances":instances,"testOnly":test_only,"unassigned":unassigned,"unassignedFileCount":unassigned_files,"externalPackages":external_packages,
-        "partialFiles":partial_files,"limitations":limitations,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
+        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
         layers: assignments,
     })
 }
@@ -668,6 +675,12 @@ fn assign_external<'a>(
     Ok(external_assignments)
 }
 
+/// The check payload's per-source count of production calls a `within` access rule did not
+/// judge (#1475): `[{target, calls}]`, the source module's identity and its count, for every
+/// source with one, in identity order. Their sum is the access limitation's call count.
+/// Only the CLI prints it; MCP leaves it out.
+pub(crate) const UNJUDGED_CALLS: &str = "unjudgedCalls";
+
 /// The one limitation of access rules (#1266): what they did not judge.
 fn access_limitation(
     refs: &Projection,
@@ -717,12 +730,13 @@ struct PolicyJoin<'a, 'e> {
 
 impl PolicyJoin<'_, '_> {
     /// The `$layers`, `$external` and access-rule rows of one reference edge, pushed to
-    /// `rows`. A `within` rule's unproven production calls are added to `unproven`.
+    /// `rows`. A `within` rule's unproven production calls are added to `unjudged`, under
+    /// the edge's source module (#1475).
     fn edge_rows(
         &self,
         input: EdgeInput<'_>,
         rows: &mut Vec<Value>,
-        unproven: &mut usize,
+        unjudged: &mut BTreeMap<String, (Value, usize)>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
@@ -833,7 +847,12 @@ impl PolicyJoin<'_, '_> {
                     "bounded_work: rules reference evidence budget"
                 );
                 if !test && !counted {
-                    *unproven += calls.unproven;
+                    if calls.unproven > 0 {
+                        unjudged
+                            .entry(source.to_string())
+                            .or_insert_with(|| (source.clone(), 0))
+                            .1 += calls.unproven;
+                    }
                     counted = true;
                 }
                 if calls.judged == 0 {

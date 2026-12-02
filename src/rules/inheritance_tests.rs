@@ -147,7 +147,8 @@ fn rules(paths: &str) -> String {
     format!("version=1\n[layers.listeners]\norder=1\npaths=[{paths}]\n{QUIET}")
 }
 
-/// The number of calls the one access limitation says were not judged.
+/// The number of calls the one access limitation says were not judged. It is always the sum
+/// of the per-source figures (#1475).
 fn unproven(data: &Value) -> usize {
     let line = data["limitations"]
         .as_array()
@@ -158,7 +159,24 @@ fn unproven(data: &Value) -> usize {
         .unwrap();
     let words: Vec<&str> = line.split(' ').collect();
     let at = words.iter().position(|word| *word == "and").unwrap();
-    words[at + 1].parse().unwrap()
+    let total = words[at + 1].parse().unwrap();
+    let by_source: usize = unjudged(data).iter().map(|(_, calls)| calls).sum();
+    assert_eq!(by_source, total, "{}", data["unjudgedCalls"]);
+    total
+}
+
+/// The per-source unjudged calls (#1475), as (source path, calls).
+fn unjudged(data: &Value) -> Vec<(String, usize)> {
+    data["unjudgedCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let calls = entry["calls"].as_u64().unwrap() as usize;
+            assert!(calls > 0, "{entry}");
+            (entry["target"]["path"].as_str().unwrap().to_owned(), calls)
+        })
+        .collect()
 }
 
 fn quiet(data: &Value) -> Vec<(String, String, String)> {
@@ -264,6 +282,47 @@ fn a_native_base_with_no_relationship_leaves_the_call_unproven() {
     );
     let data = check(&rules(TS_LAYER), &snapshot);
     assert_eq!(quiet(&data), deviates("src/a.ts", "src/s.ts"));
+}
+
+#[test]
+fn a_judged_call_that_loses_its_binding_is_counted_under_its_source() {
+    // #1475: a deviating `within` pair whose call becomes unproven, here because its
+    // binding is gone (as a stale one is), disappears from the instances; the call is
+    // counted under its source module, which the rules ratchet compares per source.
+    let mut snapshot = snapshot(&[
+        ("src/lib.rs", "pub mod l;"),
+        ("src/l/mod.rs", "pub mod x; pub mod y; pub mod f;"),
+        ("src/l/x.rs", "pub struct X;\n"),
+        ("src/l/f.rs", "pub fn free() {}\n"),
+        (
+            "src/l/y.rs",
+            "use super::x::X;\nimpl X {\n    pub fn run(&self) { super::f::free(); }\n}\n",
+        ),
+    ]);
+    produce(&mut snapshot);
+    bind_type(&mut snapshot, "src/l/y.rs", "X", 1, ("src/l/x.rs", "X"));
+    bind_call(&mut snapshot, "src/l/y.rs", "free", ("src/l/f.rs", "free"));
+    let data = check(&rules(RUST_LAYER), &snapshot);
+    assert!(
+        quiet(&data).contains(&("src/l/y.rs".into(), "src/l/f.rs".into(), "deviates".into())),
+        "{data}"
+    );
+    assert!(unjudged(&data).is_empty(), "{data}");
+    let y = document(&snapshot, "src/l/y.rs");
+    snapshot.documents[y]
+        .semantic
+        .anchors
+        .retain(|anchor| anchor.call_id.is_none());
+    let data = check(&rules(RUST_LAYER), &snapshot);
+    assert!(
+        !quiet(&data)
+            .iter()
+            .any(|(source, _, _)| source == "src/l/y.rs"),
+        "{data}"
+    );
+    assert_eq!(unjudged(&data), vec![("src/l/y.rs".to_owned(), 1)]);
+    assert_eq!(data["unjudgedCalls"][0]["target"]["language"], "rust");
+    assert_eq!(unproven(&data), 1);
 }
 
 #[test]
