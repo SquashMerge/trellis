@@ -13,6 +13,8 @@
 //! - `grow`: bytes to write to the `--output` file;
 //! - `emit`: SCIP file to copy to the `--output` file;
 //! - `tree`: pidfile; spawn two sleeping descendants and record every pid;
+//! - `buildData`: file that receives the number of runs, this one included, recorded in
+//!   `$CARGO_TARGET_DIR/stub-runs`, to which this run appends a line (#1414);
 //! - `resident`: serve stdin line by line as a resident server (#1420): `ping` answers
 //!   `pong`, `alloc <MiB>` allocates and touches that much more and answers `ok`, `exit <code>`
 //!   exits; end of input exits 0, as every resident row must;
@@ -128,6 +130,22 @@ fn main() {
         .expect("identity file");
         let text: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
         fs::write(pidfile, text).expect("pidfile");
+    }
+    if let Some(report) = mode["buildData"].as_str() {
+        let target = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR"));
+        fs::create_dir_all(&target).expect("target directory");
+        let runs = target.join("stub-runs");
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&runs)
+            .expect("stub-runs");
+        writeln!(file, "run").expect("stub-runs");
+        let count = fs::read_to_string(&runs)
+            .expect("stub-runs")
+            .lines()
+            .count();
+        fs::write(report, count.to_string()).expect("build data report");
     }
     if mode["resident"].as_bool() == Some(true) {
         serve();

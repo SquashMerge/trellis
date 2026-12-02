@@ -982,9 +982,14 @@ fn build_catalog(
     let mut work = Work::new(limit);
     let catalog = match language {
         0 => {
-            let packages = external::RustPackages::new(&snapshot.manifests, &mut work, &mut check)?;
             let workspace =
                 cargo_workspace::Workspace::new(&snapshot.manifests, &mut work, &mut check)?;
+            let packages = external::RustPackages::new(
+                &snapshot.manifests,
+                &workspace,
+                &mut work,
+                &mut check,
+            )?;
             let (prepared, execution) = match rust_source {
                 RustSource::Fresh { .. } => {
                     rust::kept::Prepared::build(docs, trees, &workspace, work, &mut check)?

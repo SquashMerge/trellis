@@ -1060,6 +1060,7 @@ Supported mapping is deliberately narrow:
   items are visible through it, not `pub(crate)` ones. Two members with one package name, one root file
   claimed twice, one name bound to two crates, a member manifest that is not valid
   TOML and a path dependency outside the members prove nothing and remain unknown.
+  *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
@@ -1157,7 +1158,9 @@ Supported mapping is deliberately narrow:
   `async-trait` without a rename, and the crate root binds that name by nothing but an
   `extern crate` of the same name (`extern crate other as tokio;` would take its place;
   with `extern crate tokio;` only an item outside the crate root's own module is
-  proved). A bare `#[async_trait]` is proved only
+  proved).
+  *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): the dependency must be in the manifest of the site's own crate, not the root manifest.*
+  A bare `#[async_trait]` is proved only
   through exactly one `use async_trait::async_trait;` in the nearest scope binding
   `async_trait`, with no item, glob or opaque scope before it: a re-export such as
   `use axum::async_trait;` is not read. A leading `::` in a crate not proved to be of
@@ -1265,6 +1268,7 @@ Supported mapping is deliberately narrow:
   members fall through; the identity carries the
   importing file's language (`javascript` or `typescript`). Relative misses never
   fall back to builtin or npm labels.
+  *Amended by [#1264: literal dynamic imports resolve](amendments/rules/1264-literal-dynamic-imports.md).*
 - **Python:** captured `m.py` or `m/__init__.py` layouts at the checkout root or
   a declared source root require unique module ownership and proved `__init__.py`
   package prefixes. Declared source roots (#771, owner-ratified 2026-11-07) are the literal relative
@@ -1467,6 +1471,7 @@ sources. Use `--pin GENERATION:REVISION` for a complete generation UUID and nume
 revision, never a bare revision. MCP uses the object pair instead. CLI references
 defaults to 5 sample sites per edge; MCP references and the prompt use the same default. Both accept
 1–50; neither sample limit changes exact site counts or rule results.
+*Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
 
 ## Work bounds and located failures
 
@@ -1785,7 +1790,9 @@ not prove installation/activation or change site roles. In particular,
 `build-dependencies` and `dev-dependencies` are retained declaration evidence,
 not a claim that Cargo exposes them to a production lib/bin target. Conflicting
 identities across sections stay unknown; target-applicable Cargo bindings would
-require a separate contract change. `std/core/alloc` are reviewed root labels,
+require a separate contract change.
+*Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
+`std/core/alloc` are reviewed root labels,
 not member/API inventories. Java's `java`/`javax` labels share this external
 identity shape; the javax package gate does not change that identity. Non-JDK javax
 packages require independent captured mapping evidence or remain unknown; no
@@ -1904,6 +1911,8 @@ Evidence = {document:DocumentKey,revisionId:string,range:Range,
             owner?:SiteOwner|null,target?:ReferenceTarget|null,targetReason?:TargetReason|null}
 Counts = {comparable:UInt,conforms:UInt,deviates:UInt,unknown:UInt,excepted:UInt}
 ```
+
+*Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the diff of two check evaluations, with new, fixed, unconfirmed and unchanged deviations.*
 
 `ConstraintResult.status` follows the [constraint rules](#roles-and-constraints):
 `unknown` unless a fresh selected binding settles it. A `semanticBinding` evidence

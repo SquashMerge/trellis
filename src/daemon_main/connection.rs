@@ -745,6 +745,7 @@ impl SelectedRead<'_> {
             Operation::RulesCheck => {
                 cli_architecture_read(checkout, "check", args, request_deadline)
             }
+            Operation::RulesDiff => cli_architecture_read(checkout, "diff", args, request_deadline),
             Operation::References => {
                 cli_architecture_read(checkout, "references", args, request_deadline)
             }

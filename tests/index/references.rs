@@ -1020,7 +1020,7 @@ fn references_relative_imports_and_java_unresolved_are_honest() {
     let input = snapshot(&[
         (
             "web/a.js",
-            "import './b.js'; export { x } from './b.js'; import('dynamic');",
+            "import './b.js'; export { x } from './b.js'; import(dynamic);",
         ),
         ("web/b.js", "export const x = 1;"),
         (
@@ -7407,13 +7407,20 @@ fn references_javascript_followed_hazards_do_not_poison_unrelated_modules() {
         ("decoy.js", "export function hidden() {}"),
     ]);
     let data = project_javascript_source(&input, 20);
-    assert!(data["production"].as_array().unwrap().is_empty(), "{data}");
-    assert_eq!(data["counts"]["unresolvedSites"], 2);
-    let spellings: Vec<_> = data["unresolved"]
+    // Only the two literal dynamic calls reach decoy.js (#1264): the commented and quoted
+    // star re-exports are no sources.
+    assert_eq!(
+        edge(&data, "production", "use.js", "decoy.js")["count"],
+        2,
+        "{data}"
+    );
+    assert_eq!(data["counts"]["unresolvedSites"], 0);
+    let decoy = edge(&data, "production", "use.js", "decoy.js");
+    let spellings: Vec<_> = decoy["sites"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|row| row["site"]["spelling"].as_str().unwrap())
+        .map(|site| site["spelling"].as_str().unwrap())
         .collect();
     assert!(
         spellings

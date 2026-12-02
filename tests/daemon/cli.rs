@@ -3692,6 +3692,56 @@ fn rules_check_path_filter_scopes_the_unassigned_list() {
     drop(daemon);
 }
 
+/// #1265: a virtual workspace member's own `Cargo.toml` binds its packages, so a denied
+/// package it uses deviates and `rules check` exits 1.
+#[test]
+fn rules_check_denies_a_workspace_member_package() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\naxum = \"0.7\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app/src/lib.rs"),
+        "use axum::Router;\npub fn app(_: Router) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[external_policy]\ndeny = [{ language = \"rust\", package = \"axum\", stdlib = false }]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let checked = isolated_command(&home)
+        .args(["rules", "check", "--format", "json", "--workspace"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    let checked: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let instances = checked["payload"]["instances"].as_array().unwrap();
+    assert!(
+        instances.iter().any(|row| row["rule"] == "$external"
+            && row["status"] == "deviates"
+            && row["target"]["path"] == "crates/app/src/lib.rs"
+            && row["destination"]["package"] == "axum"),
+        "{checked}"
+    );
+    drop(daemon);
+}
+
 #[test]
 fn architecture_cli_pins_layer_deviations_references_and_exact_exceptions_without_enqueue() {
     let temp = TempDir::new().unwrap();
@@ -4576,4 +4626,109 @@ fn metrics_language_filter_accepts_typescript_and_rejects_other_spellings() {
     let rejected = selected("TypeScript");
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid_argument: language"));
+}
+
+/// #1373: `rules diff` between two retained revisions under the current rules file. An added
+/// upward reference is the one new deviation, and fails the command; its removal is fixed;
+/// a removal behind a file with a syntax error is unconfirmed, never fixed; and a revision
+/// the index does not hold fails typed, with no payload.
+#[test]
+fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod high; mod low;\n").unwrap();
+    fs::write(root.join("src/high.rs"), "pub fn target() {}\n").unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n\
+         [layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n",
+    )
+    .unwrap();
+    let publish = |low: &str| -> String {
+        fs::write(root.join("src/low.rs"), low).unwrap();
+        let indexed = command(&root, &home, "index").output().unwrap();
+        crate::child::assert_cli_success(&indexed, "indexed");
+        let indexed: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+        let basis = &indexed["publishedRevision"];
+        format!(
+            "{}:{}",
+            basis["indexGeneration"].as_str().unwrap(),
+            basis["indexRevision"].as_u64().unwrap()
+        )
+    };
+    let diff = |base: &str, pin: &str| -> (bool, Value) {
+        let output = isolated_command(&home)
+            .args(["rules", "diff", "--format", "json", "--workspace"])
+            .arg(&root)
+            .args(["--base", base, "--pin", pin])
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.success(), value["payload"].clone())
+    };
+    let clean = publish("pub fn run() {}\n");
+    let upward = publish("pub fn run() { crate::high::target(); }\n");
+    let (passed, added) = diff(&clean, &upward);
+    assert!(!passed, "a new deviation fails the command");
+    assert_eq!(
+        added["counts"],
+        serde_json::json!({"new":1,"fixed":0,"unconfirmed":0,"unchanged":0,"exceptions":0})
+    );
+    let new = &added["new"][0];
+    assert_eq!(new["rule"], "$layers");
+    assert_eq!(new["source"]["path"], "src/low.rs");
+    assert_eq!(new["destination"]["path"], "src/high.rs");
+    assert_eq!(new["sourceLayer"], "low");
+    assert_eq!(new["destinationLayer"], "high");
+    assert_eq!(new["sample"]["path"], "src/low.rs");
+    assert_eq!(new["sample"]["lines"]["start"], 1);
+    assert_eq!(
+        added["base"]["indexRevision"],
+        clean.rsplit_once(':').unwrap().1.parse::<u64>().unwrap()
+    );
+    assert_eq!(added["rulesDiffVersion"], "rules-diff:v1");
+
+    let removed = publish("pub fn run() {}\n");
+    let (passed, fixed) = diff(&upward, &removed);
+    assert!(passed, "a fix passes");
+    assert_eq!(fixed["counts"]["fixed"], 1);
+    assert_eq!(fixed["fixed"][0]["source"]["path"], "src/low.rs");
+    assert_eq!(fixed["counts"]["new"], 0);
+    let (passed, same) = diff(&clean, &removed);
+    assert!(passed);
+    assert_eq!(
+        same["counts"],
+        serde_json::json!({"new":0,"fixed":0,"unconfirmed":0,"unchanged":0,"exceptions":0})
+    );
+
+    let broken = publish("pub fn run() { let x = ; }\n");
+    let (passed, unconfirmed) = diff(&upward, &broken);
+    assert!(passed);
+    assert_eq!(unconfirmed["counts"]["fixed"], 0, "{unconfirmed}");
+    assert_eq!(unconfirmed["counts"]["unconfirmed"], 1, "{unconfirmed}");
+    assert_eq!(unconfirmed["unconfirmed"][0]["direction"], "disappeared");
+    assert_eq!(
+        unconfirmed["unconfirmed"][0]["reasons"],
+        serde_json::json!(["partialFile"])
+    );
+
+    let generation = clean.rsplit_once(':').unwrap().0;
+    let missing = isolated_command(&home)
+        .args(["rules", "diff", "--format", "json", "--workspace"])
+        .arg(&root)
+        .args(["--base", &format!("{generation}:999")])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty(), "no partial result");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("revision conflict"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    drop(daemon);
 }

@@ -393,6 +393,39 @@ pub fn template_sha256(prepared: &Prepared, environment: &Environment) -> String
     hex::encode(Sha256::digest(canonical(&template)))
 }
 
+/// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the
+/// SHA-256 of everything that changes its build outputs. That is the producer pin and its
+/// verified launcher, the toolchain, the trust profile, the runtime executables, the declared
+/// caches (`RUSTUP_HOME`, `CARGO_HOME`) and the settings: the generated config (Cargo
+/// features) and the settings' arguments. Limits, the workspace and the revision are not in it.
+pub fn build_data_key(prepared: &Prepared) -> Option<String> {
+    let row = prepared.row;
+    if !profiles::keeps_build_data(&row) {
+        return None;
+    }
+    let caches: Vec<Value> = profiles::declared_caches(&row, &prepared.declared)
+        .into_iter()
+        .map(|(name, path)| json!([name, path.to_string_lossy()]))
+        .collect();
+    let generated: Vec<Value> = prepared
+        .rules
+        .generated
+        .iter()
+        .map(|file| json!([file.path, hex::encode(Sha256::digest(&file.bytes))]))
+        .collect();
+    let key = json!({
+        "keyVersion": 1,
+        "producer": producer_json(row, &prepared.pin, &prepared.resolution),
+        "toolchain": detect::rustup_toolchain(&prepared.pin),
+        "trustProfile": row.trust,
+        "runtimeExecutables": prepared.resolution.runtime_executables(),
+        "caches": caches,
+        "generated": generated,
+        "args": prepared.rules.args,
+    });
+    Some(hex::encode(Sha256::digest(canonical(&key))))
+}
+
 /// The producer's settings, read from the retained root inputs (and, for a scip-typescript
 /// package `extends`, the checkout's `node_modules`), with `overrides` replacing them.
 pub(crate) fn settings_for(
