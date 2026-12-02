@@ -1021,7 +1021,8 @@ fn javascript_require_inside_a_function_keeps_its_caller() {
         &[
             (
                 "web/a.js",
-                "export function load() {\n  return require(\"./b.js\");\n}\n",
+                // A literal `require` of an indexed file resolves (#1264): this one names none.
+                "export function load() {\n  return require(\"./missing.js\");\n}\n",
             ),
             ("web/b.js", "export const b = 1;\n"),
         ],
