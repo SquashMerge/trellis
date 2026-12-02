@@ -107,6 +107,7 @@ pub fn new_with_config(
         root_lost: AtomicBool::new(false),
         state_version: AtomicU64::new(0),
         state_changed: std::sync::Condvar::new(),
+        state_listener: std::sync::Mutex::new(None),
         #[cfg(feature = "test-support")]
         retire_hook: Mutex::new(None),
         #[cfg(feature = "test-support")]

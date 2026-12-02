@@ -39,7 +39,7 @@ pub fn discover() -> Value {
     json!({"resultType":"complete","ttlMs":0,"cacheScope":"private",
         "supportedVersions":["2026-07-28","2025-11-25"],
         "capabilities":{"tools":{},"prompts":{},"resources":{},
-            "extensions":{super::skills::EXTENSION:{}}},
+            "extensions":{super::skills::EXTENSION:{},super::events::EXTENSION:{}}},
         "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":VERSION}}})
 }
 pub fn initialize() -> Value {
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             discover(),
-            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
+            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
         );
         assert_eq!(
             initialize(),

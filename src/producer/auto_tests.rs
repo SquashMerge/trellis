@@ -1623,6 +1623,7 @@ impl Harness {
             spawn,
             closed: closed.clone(),
             published: published.clone(),
+            status_listener: Default::default(),
         };
         let thread = std::thread::spawn(move || run_loop(deps));
         Self {
