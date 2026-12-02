@@ -19,12 +19,13 @@ fn main() {
         .iter()
         .map(|(path, bytes)| (*path, bytes.as_slice()))
         .collect();
+    let manifest = String::from_utf8(read("Cargo.toml")).expect("Cargo.toml is UTF-8");
     let lock = String::from_utf8(read("Cargo.lock")).expect("Cargo.lock is UTF-8");
     println!("cargo:rerun-if-changed=build/extractor_inputs.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!(
         "cargo:rustc-env=TRELLIS_EXTRACTOR_HASH={}",
-        extractor_hash(&modules, &lock, test_support)
+        extractor_hash(&modules, &manifest, &lock, test_support)
     );
     semantic_join_inputs();
 }
