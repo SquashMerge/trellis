@@ -2792,10 +2792,12 @@ mod tests {
             crate::rules::DiffSide {
                 check: &base,
                 standing: &standing,
+                workspace: None,
             },
             crate::rules::DiffSide {
                 check: &head,
                 standing: &standing,
+                workspace: None,
             },
             &mut || Ok(()),
         )

@@ -7,6 +7,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// #1459: the context of a rules diff's failure that comes from its base worktree's rules
+/// file, so the reply can say which worktree's file it is.
+#[derive(Debug)]
+pub struct BaseRulesSide;
+impl std::fmt::Display for BaseRulesSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("base workspace")
+    }
+}
+
 /// How an Architecture read that waits for the owner depends on the rules file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArchitectureRules {
@@ -545,6 +555,8 @@ impl CheckoutRuntime {
         if let Some(base) = parsed.base {
             return self.rules_diff_tool(response, &parsed, config.as_ref(), base, pin, check);
         }
+        // #1459: a diff whose base is another worktree is `rules_diff_across`.
+        anyhow::ensure!(kind != "diff", "invalid_request: base");
         let needs = CoreNeeds {
             // #837: app groups evaluate the rules as check does.
             rules: matches!(kind, "check" | "explain") || parsed.apps(),
@@ -610,6 +622,71 @@ impl CheckoutRuntime {
         let base_core = core(base, false, &mut *check)?;
         let head_core = core(head, true, &mut *check)?;
         let mut payload = response.rules_diff_at(parsed, config, &base_core, &head_core, check)?;
+        crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+        Ok(payload)
+    }
+
+    /// #1459: the rules diff whose base is another worktree's admitted head. Each side is read
+    /// in its own checkout's admitted `response`, under its own worktree's rules file, read once,
+    /// and evaluated as `rules check` evaluates its revision; the later side is this checkout's
+    /// head, or its `expectedBasis`. Each side's hints name its worktree root. A failure of
+    /// the base's rules file is `rules_not_found: base workspace`, or the located `invalid_rules`
+    /// with [`BaseRulesSide`] as its context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rules_diff_across(
+        &self,
+        response: &CheckoutEvidence,
+        root: &str,
+        base: &CheckoutRuntime,
+        base_response: &CheckoutEvidence,
+        base_root: &str,
+        arguments: &serde_json::Value,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        let parsed = crate::store::EvidenceResponse::architecture_arguments("diff", arguments)?;
+        anyhow::ensure!(parsed.base.is_none(), "invalid_request: base");
+        check()?;
+        let config = response
+            .architecture_config("diff", &parsed)?
+            .ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        let base_config = base_response
+            .architecture_config("diff", &parsed)
+            .map_err(|error| match crate::rules::diagnostic(&error) {
+                Some(_) => error.context(BaseRulesSide),
+                None if error.to_string() == "rules_not_found" => {
+                    anyhow::anyhow!("rules_not_found: base workspace")
+                }
+                None => error,
+            })?
+            .ok_or_else(|| anyhow::anyhow!("rules_not_found: base workspace"))?;
+        let head_pin = response.selected_pin(parsed.pin())?;
+        let base_pin = base_response.selected_pin(None)?;
+        let needs = CoreNeeds {
+            rules: true,
+            metrics: false,
+            compute_older_pin: true,
+        };
+        let base_core = base.architecture_core_for_read(
+            base_response,
+            base_pin,
+            Some(&base_config),
+            needs,
+            &mut *check,
+        )?;
+        let head_core =
+            self.architecture_core_for_read(response, head_pin, Some(&config), needs, &mut *check)?;
+        let side = |response, config, core, workspace| crate::architecture_read::DiffInput {
+            response,
+            config,
+            core,
+            workspace: Some(workspace),
+        };
+        let mut payload = crate::store::EvidenceResponse::rules_diff_of(
+            &parsed,
+            side(base_response, &base_config, &base_core, base_root),
+            side(response, &config, &head_core, root),
+            check,
+        )?;
         crate::mcp::architecture::retain_valid_next_calls(&mut payload);
         Ok(payload)
     }

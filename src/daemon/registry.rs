@@ -39,6 +39,7 @@ mod lifecycle;
 mod probes;
 mod registration;
 mod runtime_architecture;
+pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
 mod runtime_mcp;
 mod runtime_search;

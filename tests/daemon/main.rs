@@ -37,5 +37,6 @@ mod git_status;
 mod index_coordinator;
 mod pre_startup_read;
 mod requests;
+mod rules_diff_workspace;
 mod telemetry;
 mod watch;

@@ -487,6 +487,10 @@ fn run_read(
     let checkout = in_read_scope(policy.read_scope, activation_deadline, || {
         activate_checkout(ctx, &identity, activation_deadline)
     })?;
+    let args = request.payload.get("args").context("missing args")?;
+    // #1459: a rules diff's base worktree is selected and activated beside the head's, so the
+    // first index of each runs at once.
+    let base = select_base_checkout(ctx, &identity, args, activation_deadline)?;
     // The activation above is the one MCP and serve use: it starts startup
     // reconciliation, the first index and the watcher. A read with no head
     // to answer from waits for that first head, then gets its own budget.
@@ -496,8 +500,13 @@ fn run_read(
         } else {
             request_deadline
         };
+    let request_deadline = match &base {
+        Some(base) if await_base_first_head(&base.runtime, progress)? => {
+            Instant::now() + read_budget
+        }
+        _ => request_deadline,
+    };
     *answered_deadline = request_deadline;
-    let args = request.payload.get("args").context("missing args")?;
     // Pauses a read-only request after activation, so a fixture can take
     // index-use contention before the selected read (#687).
     #[cfg(all(feature = "test-support", unix))]
@@ -521,6 +530,7 @@ fn run_read(
     let read = SelectedRead {
         ctx,
         checkout: &checkout,
+        base: base.as_ref(),
         identity: &identity,
         args,
         metrics_options: metrics_options.as_ref(),
@@ -617,6 +627,8 @@ fn activate_checkout(
 struct SelectedRead<'a> {
     ctx: &'a ReadCtx<'a>,
     checkout: &'a registry::CheckoutRuntime,
+    /// #1459: a rules diff's base worktree, when it names one.
+    base: Option<&'a BaseCheckout>,
     identity: &'a WorkspaceIdentity,
     args: &'a serde_json::Value,
     metrics_options: Option<&'a trellis::metrics_read::MetricsOptions>,
@@ -704,6 +716,7 @@ impl SelectedRead<'_> {
         let Self {
             ctx,
             checkout,
+            base,
             identity,
             args,
             metrics_options,
@@ -743,11 +756,14 @@ impl SelectedRead<'_> {
                 .context("invalid_argument: semanticProducerId must be a string")?,
             }),
             Operation::RulesCheck => {
-                cli_architecture_read(checkout, "check", args, request_deadline)
+                cli_architecture_read(checkout, None, "check", args, request_deadline)
             }
-            Operation::RulesDiff => cli_architecture_read(checkout, "diff", args, request_deadline),
+            Operation::RulesDiff => {
+                let base = base.map(|base| (base, identity));
+                cli_architecture_read(checkout, base, "diff", args, request_deadline)
+            }
             Operation::References => {
-                cli_architecture_read(checkout, "references", args, request_deadline)
+                cli_architecture_read(checkout, None, "references", args, request_deadline)
             }
             Operation::Metrics => {
                 let options = metrics_options.expect("metrics options validated");
@@ -766,8 +782,11 @@ impl SelectedRead<'_> {
     }
 }
 
+/// One CLI architecture read. A rules diff across worktrees (#1459) also names its base
+/// worktree and the head's identity: it waits for both owners, then reads both checkouts.
 fn cli_architecture_read(
     checkout: &registry::CheckoutRuntime,
+    base: Option<(&BaseCheckout, &WorkspaceIdentity)>,
     kind: &str,
     args: &serde_json::Value,
     request_deadline: Instant,
@@ -784,8 +803,38 @@ fn cli_architecture_read(
             .saturating_duration_since(Instant::now())
             .saturating_sub(Duration::from_secs(1));
         checkout.await_architecture_tool(kind, args, wait, &mut check);
+        if let Some((base, _)) = base {
+            let wait = request_deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(Duration::from_secs(1));
+            let head = serde_json::json!({});
+            base.runtime
+                .await_architecture_tool("check", &head, wait, &mut check);
+        }
         let (response, catching_up) = checkout.evidence_response()?;
-        let result = checkout.architecture_tool(&response, kind, args, &mut check);
+        let (catching_up, result) = match base {
+            None => (
+                catching_up,
+                checkout.architecture_tool(&response, kind, args, &mut check),
+            ),
+            Some((base, head)) => {
+                let (base_response, base_catching_up) =
+                    base.runtime.evidence_for_selected(&base.selected)?;
+                let root = head.root.to_str().context("non-UTF8 workspace")?;
+                let result = checkout
+                    .rules_diff_across(
+                        &response,
+                        root,
+                        &base.runtime,
+                        &base_response,
+                        &base.root,
+                        args,
+                        &mut check,
+                    )
+                    .and_then(|payload| base_response.finish(payload));
+                (catching_up || base_catching_up, result)
+            }
+        };
         let building = result.as_ref().err().is_some_and(|error| {
             error
                 .downcast_ref::<trellis::http::ArchitectureBuilding>()
@@ -810,7 +859,14 @@ fn cli_architecture_read(
         }
         Err(error) => {
             if let Some(diagnostic) = trellis::rules::diagnostic(&error) {
-                response.finish(serde_json::json!({"catchingUp":catching_up,"error":diagnostic}))
+                let mut reply = serde_json::json!({"catchingUp":catching_up,"error":diagnostic});
+                // #1459: the located error is the base worktree's rules file.
+                if let Some((base, _)) = base
+                    && error.downcast_ref::<registry::BaseRulesSide>().is_some()
+                {
+                    reply["baseWorkspace"] = serde_json::json!(base.root);
+                }
+                response.finish(reply)
             } else {
                 Err(error)
             }
@@ -1017,6 +1073,128 @@ fn reply_to_read(
         write_daemon_reply(stream, &reply)?;
     }
     Ok(())
+}
+
+/// #1459: the base worktree of `rules diff --base-workspace`, selected for this session and
+/// activated as any selected checkout is: a normal checkout to the daemon.
+struct BaseCheckout {
+    runtime: Arc<registry::CheckoutRuntime>,
+    selected: registry::SelectedCheckout,
+    /// The worktree's root, as its hints name it.
+    root: String,
+}
+
+/// #1459: the base worktree a rules diff names in `baseWorkspace`, or `None` for any other read.
+/// It must be an existing Git worktree other than the head's; it is resolved, attached and
+/// activated as an MCP selection is, and nothing outside it is followed. Each refusal is typed:
+/// `base_workspace_not_found`, `base_workspace_not_checkout`, `base_workspace_is_head`, or
+/// `base_workspace_unavailable` when it cannot be selected by `deadline`.
+fn select_base_checkout(
+    ctx: &ReadCtx,
+    launch: &WorkspaceIdentity,
+    args: &serde_json::Value,
+    deadline: Instant,
+) -> Result<Option<BaseCheckout>> {
+    let ReadCtx {
+        operation,
+        session,
+        registry,
+        runtime,
+        ..
+    } = *ctx;
+    let Some(path) = args
+        .get("baseWorkspace")
+        .filter(|_| operation == Operation::RulesDiff)
+    else {
+        return Ok(None);
+    };
+    let path = path
+        .as_str()
+        .filter(|path| !path.is_empty() && path.len() <= 4096)
+        .map(std::path::Path::new)
+        .filter(|path| path.is_absolute())
+        .context("invalid_argument: baseWorkspace must be an absolute path")?;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("base_workspace_not_found: no directory at the base workspace path")
+        }
+        Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
+        Ok(metadata) if !metadata.is_dir() => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace is not a directory")
+        }
+        Ok(_) => {}
+    }
+    let unattached = WorkspaceIdentity::discover_unattached(Some(path), path)
+        .map_err(|error| anyhow::anyhow!("base_workspace_not_checkout: {error}"))?;
+    match std::fs::symlink_metadata(unattached.root.join(".git")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace is not a Git worktree")
+        }
+        Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
+    }
+    ensure!(
+        unattached.root_key != launch.root_key,
+        "base_workspace_is_head: the base workspace is the head's worktree"
+    );
+    TopologyRoots::production()?.reject_root_overlap(&unattached)?;
+    let root = unattached
+        .root
+        .to_str()
+        .context("base_workspace_not_checkout: non-UTF8 path")?
+        .to_owned();
+    // Git runs while the selection is prepared, with no registry guard held.
+    let selected = loop {
+        let probe = runtime.block_on(async { registry.lock().await.selection_probe() });
+        let selected = probe
+            .prepare(launch, &unattached.root)
+            .and_then(|prepared| {
+                runtime.block_on(async { registry.lock().await.select_prepared(session, prepared) })
+            });
+        match selected {
+            Ok(selected) => break selected,
+            Err(error) if error.retryable() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => anyhow::bail!("base_workspace_unavailable: {}", error.reason()),
+        }
+    };
+    loop {
+        let key = &selected.identity.root_key;
+        let activated = runtime.block_on(async { registry.lock().await.activate(key) });
+        match activated {
+            Ok(runtime) => {
+                return Ok(Some(BaseCheckout {
+                    runtime,
+                    selected,
+                    root,
+                }));
+            }
+            Err(error) if trellis::store::cli_read_retryable_contention(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(trellis::store::cli_read_busy_expired());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => anyhow::bail!("base_workspace_unavailable: {error:#}"),
+        }
+    }
+}
+
+/// #1459: the base worktree's first head, waited for as the head's is. A base whose index
+/// cannot answer is `base_workspace_unavailable`, with the cause.
+fn await_base_first_head(
+    base: &registry::CheckoutRuntime,
+    progress: &mut dyn FnMut(String),
+) -> Result<bool> {
+    let mut progress = |message: String| progress(format!("{message} (base workspace)"));
+    await_first_head(base, CLI_READ_WAIT, &mut progress).map_err(|error| {
+        if error.to_string() == trellis::daemon::protocol::DAEMON_STOPPING_MESSAGE {
+            error
+        } else {
+            anyhow::anyhow!("base_workspace_unavailable: {error:#}")
+        }
+    })
 }
 
 /// Run `read` under one read deadline (#142) when `scoped`.
