@@ -241,13 +241,24 @@ impl World {
         delta: Option<BTreeSet<String>>,
         settings: Option<&str>,
     ) -> Run {
+        self.run_artifact(trust, self.artifact(emitted), delta, settings)
+    }
+
+    /// `run` with the given artifact bytes, for example a real producer's.
+    fn run_artifact(
+        &self,
+        trust: TrustProfile,
+        artifact: Vec<u8>,
+        delta: Option<BTreeSet<String>>,
+        settings: Option<&str>,
+    ) -> Run {
         self.runs.set(self.runs.get() + 1);
         let id = format!("{:032x}", self.runs.get());
         let row = profiles::row(Target::Stub, trust).unwrap();
         let state = self.state();
         let dir = fs::canonicalize(state.create_run_dir(&id).unwrap()).unwrap();
         fs::create_dir(dir.join("out")).unwrap();
-        fs::write(dir.join(batch::ARTIFACT_PATH), self.artifact(emitted)).unwrap();
+        fs::write(dir.join(batch::ARTIFACT_PATH), artifact).unwrap();
         state
             .write_run_record(&record(&id, trust, settings))
             .unwrap();
@@ -1172,4 +1183,87 @@ fn semantic_catch_up_recovers_a_document_of_the_second_base_artifact() {
         .unwrap();
     assert_eq!(c.state, CoverageState::Complete, "{c:?}");
     testing::check_own_captures(&world.store, head, STUB).unwrap();
+}
+
+/// scip-typescript's union-member occurrences (#1417 review): at `union.value`, a read through a
+/// union of two object-literal types, it emits one occurrence per member declaration, in the
+/// checker's type-creation order. A resident delta that re-emits the reader after the union's
+/// arms swap orders them the other way from a full run at the same revision. These are the real
+/// scip-typescript 0.4.0 outputs (full at C, the resident driver's delta at N, full at N; only
+/// the metadata's project root and tool are cleared), imported as the stand-in's batches.
+#[test]
+#[ignore = "#1417 review: a merged reference cites its smallest captured proof ID, which names the artifact; awaits the owner's ruling"]
+fn union_member_occurrence_order_does_not_reach_admitted_evidence() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident-ts");
+    let scip = |name: &str| fs::read(fixtures.join("union-order-scip").join(name)).unwrap();
+    let world = world_of(
+        &[
+            (
+                "src/a.js",
+                include_str!("../fixtures/resident-ts/union-order/src/a.js"),
+            ),
+            (
+                "src/b.js",
+                include_str!("../fixtures/resident-ts/union-order/src/b.js"),
+            ),
+            (
+                "src/c.js",
+                include_str!("../fixtures/resident-ts/union-order/src/c.js"),
+            ),
+            (
+                "src/z.js",
+                include_str!("../fixtures/resident-ts/union-order/src/z.js"),
+            ),
+        ],
+        "javascript",
+    );
+    let full = |world: &World, artifact: &str| {
+        world
+            .import(&world.run_artifact(
+                TrustProfile::Restricted,
+                scip(artifact),
+                None,
+                Some(SETTINGS),
+            ))
+            .unwrap()
+    };
+    full(&world, "full-c.scip");
+    let swapped = include_str!("../fixtures/resident-ts/union-order/src/b.js")
+        .replace("? left : right", "? right : left");
+    world.edit(&[("src/b.js", Some(swapped.as_str()))]);
+    let reemitted: BTreeSet<String> = ["src/b.js", "src/c.js"].map(str::to_owned).into();
+    let delta = world
+        .import(&world.run_artifact(
+            TrustProfile::Restricted,
+            scip("delta-n.scip"),
+            Some(reemitted),
+            Some(SETTINGS),
+        ))
+        .unwrap();
+    let at_full = full(&world, "full-n.scip");
+    // The raw artifacts order the two occurrences differently ...
+    let occurrences = |name: &str| -> Vec<String> {
+        use protobuf::Message;
+        let index = scip::types::Index::parse_from_bytes(&scip(name)).unwrap();
+        let document = index
+            .documents
+            .iter()
+            .find(|d| d.relative_path == "src/c.js")
+            .unwrap();
+        document
+            .occurrences
+            .iter()
+            .map(|o| o.symbol.clone())
+            .filter(|symbol| symbol.contains("/value"))
+            .collect()
+    };
+    let (delta_order, full_order) = (occurrences("delta-n.scip"), occurrences("full-n.scip"));
+    assert_ne!(delta_order, full_order);
+    let mut sorted = delta_order.clone();
+    sorted.sort();
+    let mut full_sorted = full_order.clone();
+    full_sorted.sort();
+    assert_eq!(sorted, full_sorted);
+    // ... and the admitted evidence is the same.
+    testing::delta_equals_full((&world.store, delta), (&world.store, at_full), STUB).unwrap();
 }
