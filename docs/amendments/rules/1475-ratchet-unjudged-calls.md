@@ -3,7 +3,7 @@
 - **Issue:** [#1475](https://github.com/SquashMerge/trellis/issues/1475), [#1266](https://github.com/SquashMerge/trellis/issues/1266)
 - **Owner ruling:** the ratchet change belongs to the owner's #1266 rulings (2026-12-01, "the ratchet change inside this issue"); on 2026-12-01 the supervisor ruled OQ-F of the #1266 design within them: the ratchet records each `within` pair's source's unproven-call count, and a rise is lost coverage, as #1140 does for unknown references (recorded on [#1475](https://github.com/SquashMerge/trellis/issues/1475))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the supervisor's OQ-F decision within the owner's #1266 rulings (2026-12-01), with the figure CLI-only.
 - **Amends:** [Ratchet](1266-access-rules.md#ratchet), [CLI JSON](../../rules.md#cli-json)
 
 A call that a `within = "forbid_calls"` access rule judged drops out of its pair when it
