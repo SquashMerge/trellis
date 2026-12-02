@@ -4,7 +4,7 @@
 //! reports how many runs its `target/` has seen.
 #![cfg(feature = "test-support")]
 use crate::producer_run::{World, entries, reply, stderr};
-use crate::support::state_dir;
+use crate::support::{self, state_dir};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -160,32 +160,124 @@ fn a_failed_keep_sync_leaves_no_kept_directory() {
     }
 }
 
-/// A cancel that lands while the keep is pending discards the directory: the run ends
-/// cancelled with nothing kept, and the next run is cold.
+/// A cancel that lands while the keep is pending (#1445) does not stop it: the stage still
+/// commits, the run ends cancelled, and the next run is warm.
 #[test]
-fn a_cancel_during_the_keep_leaves_no_kept_directory() {
+fn a_cancel_during_the_keep_still_commits() {
     let world = world_with(
         &[("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET", "keep.sock")],
         &[],
     );
-    stub(&world, 0, json!({}));
-    let _ = fs::remove_file(report_path(&world));
+    assert_eq!(cancel_at_the_keep(&world)["outcome"], "cancelled");
+    assert_eq!(kept(&world).len(), 1, "committed despite the cancel");
+    stub(&world, 1, json!({}));
+    let (next, seen) = run(&world, &[]);
+    assert_eq!(next["outcome"], "imported", "{next}");
+    assert_eq!(seen, 2, "the next run is warm");
+}
+
+/// A cancel during the keep keeps the directory only through a successful commit: when the
+/// commit's sync fails, nothing is kept and the next run is cold.
+#[test]
+fn a_cancel_during_a_failing_keep_keeps_nothing() {
+    let world = world_with(
+        &[("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET", "keep.sock")],
+        &[("TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_KEEP_SYNC", "1")],
+    );
+    assert_eq!(cancel_at_the_keep(&world)["outcome"], "cancelled");
+    assert!(kept(&world).is_empty(), "{:?}", kept(&world));
+    stub(&world, 1, json!({}));
+    assert_eq!(run(&world, &[]).1, 1, "the next run is cold");
+}
+
+/// Run the stub, hold it at the keep, cancel it there and release it; the run's reply.
+fn cancel_at_the_keep(world: &World) -> Value {
+    stub(world, 0, json!({}));
+    let _ = fs::remove_file(report_path(world));
     let child = world.spawn_run(&[]);
     world.wait_hook("keep.sock");
     let run_id = world.active_run()["runId"].as_str().unwrap().to_owned();
     let output = world.producer("cancel", &["--run", &run_id]);
     assert!(output.status.success(), "{}", stderr(&output));
     world.release_hook("keep.sock");
-    let reply = reply(&child.wait_with_output().unwrap());
-    assert_eq!(reply["outcome"], "cancelled", "{reply}");
-    assert!(kept(&world).is_empty(), "{:?}", kept(&world));
+    reply(&child.wait_with_output().unwrap())
+}
 
-    // The hook holds once; the next run is cold and keeps.
-    stub(&world, 1, json!({}));
+/// Start a stub that records its run in its target and then sleeps, and cancel it while it
+/// runs; the run's reply.
+fn cancel_while_running(world: &World, variant: u32) -> Value {
+    stub(world, variant, json!({"sleep": true}));
+    let _ = fs::remove_file(report_path(world));
+    let child = world.spawn_run(&[]);
+    trellis::testing::wait_until("the stub to record its run", || report_path(world).exists());
+    let run_id = world.active_run()["runId"].as_str().unwrap().to_owned();
+    let output = world.producer("cancel", &["--run", &run_id]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    reply(&child.wait_with_output().unwrap())
+}
+
+/// #1445: a run cancelled while its producer runs keeps its build data when its group is proven
+/// empty: Cargo rebuilds whatever the interrupted build left unfinished. The next run is warm.
+#[test]
+fn a_cancelled_run_with_an_empty_group_keeps_its_build_data() {
+    let world = world();
+    stub(&world, 0, json!({}));
+    assert_eq!(run(&world, &[]).1, 1);
+    let cancelled = cancel_while_running(&world, 1);
+    assert_eq!(cancelled["outcome"], "cancelled", "{cancelled}");
+    assert_eq!(
+        cancelled["diagnostics"]["groupStatus"], "empty",
+        "{cancelled}"
+    );
+    assert_eq!(kept(&world).len(), 1, "kept after the cancel");
+    stub(&world, 2, json!({}));
     let (next, seen) = run(&world, &[]);
     assert_eq!(next["outcome"], "imported", "{next}");
-    assert_eq!(seen, 1);
-    assert_eq!(kept(&world).len(), 1);
+    assert_eq!(seen, 3, "the next run takes the cancelled run's target");
+}
+
+/// Replace the daemon with one started with the world's environment and `extra`, and wait until
+/// its startup reconciliation has committed.
+fn restart(world: &World, extra: &[(&str, &str)]) {
+    support::stop_daemon(&world.checkout.home);
+    let mut command = world.checkout.cli();
+    command.envs(world.env.iter().map(|(name, value)| (name, value)));
+    command.envs(extra.iter().copied());
+    crate::child::settled(command, &world.checkout.root, None);
+}
+
+/// A cancelled run whose group is not proven empty may still have a process writing to its
+/// target. A clean run keeps a directory first; the cancelled run, under a daemon that reports
+/// its group `unknown`, takes that directory and discards it rather than keeping or refreshing
+/// it, so the next run is cold.
+#[test]
+fn a_cancelled_run_with_an_unproven_group_discards_its_build_data() {
+    let world = world();
+    stub(&world, 0, json!({}));
+    assert_eq!(run(&world, &[]).1, 1);
+    let slots = kept(&world);
+    assert_eq!(slots.len(), 1, "{slots:?}");
+
+    // Only the cancelled run's daemon reports its group unknown.
+    restart(&world, &[("TRELLIS_TEST_PRODUCER_GROUP_UNKNOWN", "1")]);
+    let cancelled = cancel_while_running(&world, 1);
+    assert_eq!(cancelled["outcome"], "cancelled", "{cancelled}");
+    assert_eq!(
+        cancelled["diagnostics"]["groupStatus"], "unknown",
+        "{cancelled}"
+    );
+    assert_eq!(
+        fs::read_to_string(report_path(&world)).unwrap(),
+        "2",
+        "the cancelled run took the kept directory"
+    );
+    assert!(kept(&world).is_empty(), "{:?}", kept(&world));
+
+    restart(&world, &[]);
+    stub(&world, 2, json!({}));
+    let (next, seen) = run(&world, &[]);
+    assert_eq!(next["outcome"], "imported", "{next}");
+    assert_eq!(seen, 1, "the next run is cold");
 }
 
 /// A cancel that lands after the keep committed (here at the hold point after the producer
