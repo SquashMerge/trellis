@@ -73,11 +73,18 @@ def stdlib(package, language="python"):
 
 
 def row(status, references, excepted=False, destination=NATIVE, source="src/http.rs",
-        layer="query"):
-    """An instance from `source`, whose layer is `layer`; None when no layer covers it."""
-    return {"status": status, "referenceCount": references, "excepted": excepted,
-            "target": {**NATIVE, "path": source}, "destination": destination,
-            "sourceLayer": layer}
+        layer="query", rule="$layers"):
+    """An instance of `rule` from `source`, whose layer is `layer`; None when no layer
+    covers it."""
+    return {"rule": rule, "status": status, "referenceCount": references,
+            "excepted": excepted, "target": {**NATIVE, "path": source},
+            "destination": destination, "sourceLayer": layer}
+
+
+def npm(package, language="typescript"):
+    """An npm package destination, as `rules check` emits it."""
+    return {"kind": "externalPackage", "sourceSetId": "source-set:v1:0",
+            "language": language, "package": package, "standardLibrary": False}
 
 
 def payload(*instances, unassigned=()):
@@ -442,6 +449,56 @@ class Ratchet(unittest.TestCase):
             "src/http.rs": {"src/storage.rs": 4, "src/capture.rs": 6},
             "src/store.rs": {"src/storage.rs": 3}})
         self.assertEqual(measured["unknownReferencesBySource"], {"src/http.rs": 2, "src/cli.rs": 7})
+
+    def test_a_rule_other_than_layers_is_keyed_by_its_rule(self):
+        # #1266: an access-rule deviation on the same file pair as a `$layers` one is a
+        # second pair, and a `within` pair of one layer is keyed by its rule too.
+        measured, _ = RR.summarize(payload(
+            row("deviates", 4),
+            row("deviates", 2, rule="db-only-from-storage"),
+            row("deviates", 1, rule="listeners", source="src/a.rs",
+                destination={**NATIVE, "path": "src/b.rs"})))
+        self.assertEqual(measured["deviatingReferencesByPair"], {
+            "src/http.rs": {"src/storage.rs": 4, "[db-only-from-storage] src/storage.rs": 2},
+            "src/a.rs": {"[listeners] src/b.rs": 1}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 7))
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(record, RR.summarize(payload(
+            *TREE, row("deviates", 4, rule="db-only-from-storage")))[0])
+        self.assertEqual(verdict, "fail")
+        self.assertIn("  new deviating pair: src/http.rs -> [db-only-from-storage] "
+                      "src/storage.rs (4 references)", lines)
+
+    def test_an_access_rule_row_with_a_package_destination_is_counted(self):
+        # #1266: an access rule judges which sources may use a package, so its rows are
+        # counted with the package; a `$external` or `$layers` package row still is not.
+        measured, (external, _) = RR.summarize(payload(
+            row("deviates", 3, rule="tauri-only-in-ipc", destination=npm("@tauri-apps/api"),
+                source="app/web/src/main.ts"),
+            row("conforms", 1, rule="tauri-only-in-ipc", destination=npm("@tauri-apps/api"),
+                source="app/web/src/ipc/client.ts"),
+            row("deviates", 5, rule="$external", destination=npm("left-pad")),
+            row("conforms", 2, destination=npm("left-pad"))))
+        self.assertEqual(external, 2)
+        self.assertEqual(measured["deviatingReferencesByPair"], {
+            "app/web/src/main.ts": {"[tauri-only-in-ipc] typescript:@tauri-apps/api": 3}})
+        self.assertEqual((measured["comparablePairs"], measured["conformingPairs"]), (2, 1))
+
+    def test_an_excepted_access_pair_joins_the_excepted_map(self):
+        # #1266: an excepted access-rule pair is checked for lost coverage like a
+        # `$layers` one.
+        tree = (*TREE, row("deviates", 2, excepted=True, rule="listeners",
+                           source="src/testing.rs"))
+        record, _ = RR.summarize(payload(*tree))
+        self.assertEqual(record["exceptedReferencesByPair"],
+                         {"src/testing.rs": {"[listeners] src/storage.rs": 2}})
+        measured, _ = RR.summarize(payload(
+            *TREE, row("unknown", 2, destination=None, source="src/testing.rs")))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertEqual(lines[1], "  src/testing.rs -> [listeners] src/storage.rs (excepted): "
+                         "excepted references recorded 2, measured 0; unknown references "
+                         "from src/testing.rs: recorded 0, measured 2 (+2)")
 
     def test_counts_that_disagree_with_the_instances_are_refused(self):
         measured = payload(*TREE)

@@ -13,7 +13,14 @@ Only first-party references are counted. `rules check` gives every instance a
 `destination`: a native module, null when the reference is unresolved, or
 `{kind: "externalPackage", ...}` for a standard-library or external package. Instances
 with an `externalPackage` destination are left out of every figure, so a new
-`import json` in a tool changes nothing here.
+`import json` in a tool changes nothing here. The exception is an access rule's instance
+(#1266): it judges which sources may use a package, so it is counted with its package.
+
+A pair of `$layers` is its source path and its destination path. A pair of any other rule
+is also keyed by its rule (#1266): its destination key is `[rule] destination`, where the
+destination is a module path, `language:package` for a package, or nothing for a
+declaration rule. So a `$layers` deviation and an access-rule deviation on one file pair are
+two pairs.
 
 The run fails when deviating pairs, deviating references, partial files or unlayered
 files rise above the record, and when a deviating pair is measured that the record does
@@ -117,7 +124,7 @@ UNLAYERED = "unlayeredPaths"
 # The pair maps the per-pair lost-coverage rule reads, each with how a line names it.
 PAIR_MAPS = ((BY_PAIR, "deviating references", ""),
              (EXCEPTED, "excepted references", " (excepted)"))
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # What the record's figures count and how they were measured, written into the record
 # so it can be read without this script.
 DESCRIPTION = {
@@ -125,7 +132,8 @@ DESCRIPTION = {
                   "not an externalPackage: first-party sources to first-party or "
                   "unresolved destinations. Standard-library and external packages are "
                   "not counted, including bare JavaScript imports of Node builtins "
-                  "and of packages the nearest package.json declares (#1088). Nor are "
+                  "and of packages the nearest package.json declares (#1088), except "
+                  "in an access rule's instance (#1266), which is counted. Nor are "
                   "the instances whose source is one of the twelve synthetic cohort "
                   "templates, tools/synthetic-cohorts/templates/{small,medium,large}/"
                   "{java.java,javascript.js,python.py,rust.rs}: they are fixtures, not "
@@ -134,7 +142,9 @@ DESCRIPTION = {
             "unlayeredFiles is above this record, or when it measures a deviating pair "
             "that is not in deviatingReferencesByPair. It also fails as lost coverage, decided per "
             "pair: a pair in deviatingReferencesByPair or exceptedReferencesByPair "
-            "(source path, then destination path) has fewer references than that map "
+            "(source path, then destination path; for a rule other than $layers, the "
+            "destination key is \"[rule] destination\", the destination a module path, "
+            "language:package or empty, #1266) has fewer references than that map "
             "records for it, or is gone from it, while its source file has more "
             "unknown references than unknownReferencesBySource records for it. Any "
             "other rise in unknown references is a notice, and so is any other change "
@@ -232,9 +242,27 @@ def run(argv, timeout=None, **options):
 
 def is_external(row):
     """Whether the instance's destination is a standard-library or external package,
-    by the tool's own typed destination (the closed union in docs/rules.md)."""
+    by the tool's own typed destination (the closed union in docs/rules.md), and it is not
+    an access rule's instance, which is counted with its package (#1266)."""
     destination = row["destination"]
-    return destination is not None and destination.get("kind") == "externalPackage"
+    return (destination is not None and destination.get("kind") == "externalPackage"
+            and row["rule"].startswith("$"))
+
+
+def destination_key(row):
+    """The key of an instance's destination in a pair map: the destination path for
+    `$layers`, and for any other rule `[rule] destination` (#1266), whose destination is a
+    module path, `language:package` for a package, or empty for a declaration rule."""
+    destination = row["destination"]
+    if row["rule"] == "$layers":
+        return destination["path"]
+    if destination is None:
+        portable = ""
+    elif destination.get("kind") == "externalPackage":
+        portable = f"{destination['language']}:{destination['package']}"
+    else:
+        portable = destination["path"]
+    return f"[{row['rule']}] {portable}".rstrip()
 
 
 # The synthetic cohort templates (owner ruling 2026-11-19, #1236): fixtures the cohort
@@ -277,7 +305,7 @@ def summarize(payload):
     for rows, into in ((deviating, by_pair), (excepted, by_excepted)):
         for row in rows:
             destinations = into.setdefault(row["target"]["path"], {})
-            destination = row["destination"]["path"]
+            destination = destination_key(row)
             destinations[destination] = destinations.get(destination, 0) + row["referenceCount"]
     for row in unknown:
         source = row["target"]["path"]

@@ -724,7 +724,7 @@
                   "const": 1
                 },
                 "toolVersion": {
-                  "const": 38
+                  "const": 39
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -16238,26 +16238,7 @@
             }
           ]
         }
-      },
-      "allOf": [
-        {
-          "if": {
-            "required": [
-              "destination"
-            ]
-          },
-          "then": {
-            "properties": {
-              "rule": {
-                "enum": [
-                  "$layers",
-                  "$external"
-                ]
-              }
-            }
-          }
-        }
-      ]
+      }
     },
     "name": "trellis_rules_explain",
     "outputSchema": {
