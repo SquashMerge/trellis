@@ -834,7 +834,7 @@ mod access_tests;
 pub(crate) mod inheritance_tests;
 
 /// The `within` call classifier of `snapshot`, as a rules part builds it (#1266).
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn call_oracle_for_tests(
     snapshot: &crate::references::Snapshot,
 ) -> Box<dyn crate::references::CallClassifier> {
