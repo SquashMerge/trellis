@@ -310,6 +310,45 @@ fn a_renamed_grammar_package_stays_in_the_producer_hash() {
 }
 
 #[test]
+fn a_dependency_renamed_differently_per_target_hashes_every_package() {
+    let (manifest, lock) = (cargo_toml(), cargo_lock());
+    let test_support = cfg!(feature = "test-support");
+    let manifest = manifest.replacen("tree-sitter-typescript = \"0.23\"\n", "", 1)
+        + "\n[target.'cfg(unix)'.dependencies]\n\
+           tree-sitter-typescript = { version = \"0.23\", package = \"fork-a\" }\n\
+           \n[target.'cfg(windows)'.dependencies]\n\
+           tree-sitter-typescript = { version = \"0.23\", package = \"fork-b\" }\n";
+    let fork_b = "[[package]]\nname = \"fork-b\"\nversion = \"0.23.2\"\n\
+                  dependencies = [\n \"cc\",\n \"tree-sitter-language\",\n]\n\n";
+    let lock = lock
+        .replacen(
+            "name = \"tree-sitter-typescript\"\n",
+            "name = \"fork-a\"\n",
+            1,
+        )
+        .replacen("[[package]]\n", &format!("{fork_b}[[package]]\n"), 1);
+    let lines = extraction_crate_lines(&manifest, &lock);
+    for fork in ["fork-a 0.23.2 ", "fork-b 0.23.2 "] {
+        assert!(lines.iter().any(|line| line.starts_with(fork)), "{fork}");
+    }
+    // A new version of either target's package forces re-extraction.
+    let base = hash_with_mode(None, &manifest, &lock, test_support);
+    for fork in ["fork-a", "fork-b"] {
+        let bumped = lock.replacen(
+            &format!("name = \"{fork}\"\nversion = \""),
+            &format!("name = \"{fork}\"\nversion = \"9"),
+            1,
+        );
+        assert_ne!(bumped, lock, "{fork}");
+        assert_ne!(
+            hash_with_mode(None, &manifest, &bumped, test_support),
+            base,
+            "{fork}"
+        );
+    }
+}
+
+#[test]
 fn a_listed_dependency_missing_from_the_lockfile_fails_the_build() {
     let (manifest, lock) = (cargo_toml(), cargo_lock());
     let renamed = renamed_typescript_grammar(&manifest);
@@ -343,17 +382,23 @@ fn an_unlisted_grammar_dependency_fails_the_build() {
             "{dependency}"
         );
     }
-    // Named otherwise, but built on the grammars' language crate.
-    let grammar = "[[package]]\nname = \"go-grammar\"\nversion = \"1.0.0\"\n\
-                   dependencies = [\n \"cc\",\n \"tree-sitter-language\",\n]\n\n";
-    let lock_with = lock.replacen("[[package]]\n", &format!("{grammar}[[package]]\n"), 1);
-    assert_eq!(
-        crate_selection_failure(
-            &with("go = { version = \"1\", package = \"go-grammar\" }"),
-            &lock_with
-        ),
-        "tree-sitter dependency go is not listed in EXTRACTION_DEPENDENCIES"
-    );
+    // Named otherwise, but built on the grammars' language crate or, in the older
+    // grammar shape, directly on the runtime.
+    for base in ["tree-sitter-language", "tree-sitter"] {
+        let grammar = format!(
+            "[[package]]\nname = \"go-grammar\"\nversion = \"1.0.0\"\n\
+             dependencies = [\n \"cc\",\n \"{base}\",\n]\n\n"
+        );
+        let lock_with = lock.replacen("[[package]]\n", &format!("{grammar}[[package]]\n"), 1);
+        assert_eq!(
+            crate_selection_failure(
+                &with("go = { version = \"1\", package = \"go-grammar\" }"),
+                &lock_with
+            ),
+            "tree-sitter dependency go is not listed in EXTRACTION_DEPENDENCIES",
+            "{base}"
+        );
+    }
     // A dependency that is not a grammar needs no listing.
     let unrelated = with("unrelated = \"1\"");
     assert_eq!(
