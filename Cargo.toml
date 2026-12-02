@@ -68,8 +68,10 @@ path = "src/bin/trellis-producer-stub.rs"
 required-features = ["test-support"]
 
 [build-dependencies]
-# build.rs hashes the native extraction inputs (build/extractor_inputs.rs).
+# build.rs hashes the native extraction inputs (build/extractor_inputs.rs),
+# resolving the extraction dependencies through Cargo.toml and Cargo.lock.
 sha2 = "0.11"
+toml = "1.1"
 
 [dev-dependencies]
 proptest = "1"

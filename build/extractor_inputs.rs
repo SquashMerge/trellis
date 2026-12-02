@@ -69,24 +69,42 @@ pub fn extraction_modules(test_support: bool) -> impl Iterator<Item = &'static s
         .copied()
 }
 
-/// `Cargo.lock` packages whose code runs during extraction and reaches stored
-/// facts: the tree-sitter runtime and grammars, Unicode normalization of
-/// lookup keys, the JSON writer behind payloads and canonical bytes, and the
-/// SCIP presentation decoder used by graph projection. An entry ending in `*`
-/// is a name prefix.
-pub const EXTRACTION_CRATES: &[&str] = &[
-    "tree-sitter*",
+/// `Cargo.toml` dependencies whose code runs during extraction and reaches
+/// stored facts, by the dependency names Trellis uses: the tree-sitter runtime
+/// and grammars, Unicode normalization of lookup keys, the JSON writer behind
+/// payloads and canonical bytes, and the SCIP presentation decoder used by
+/// graph projection. Each name is resolved through its `package = "…"` rename
+/// to the `Cargo.lock` package that is hashed, so a renamed grammar stays in
+/// the hash (#1471). Every tree-sitter dependency must be listed here; see
+/// `extraction_crate_lines`.
+pub const EXTRACTION_DEPENDENCIES: &[&str] = &[
+    "tree-sitter",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
     "icu_normalizer",
-    "icu_normalizer_data",
     "serde_json",
     "protobuf",
     "scip",
 ];
 
+/// `Cargo.lock` packages hashed by package name, which covers indirect
+/// dependencies: every `tree-sitter*` package (Decision 0005), including the
+/// grammars' `tree-sitter-language`, and the normalization data
+/// `icu_normalizer_data`. An entry ending in `*` is a name prefix.
+pub const EXTRACTION_CRATES: &[&str] = &["tree-sitter*", "icu_normalizer_data"];
+
 /// The build-time producer hash: SHA-256 over a domain tag, each listed module
 /// path and its exact bytes, the selected `Cargo.lock` package lines and the
 /// `test-support` feature flag. `modules` must follow `extraction_modules(test_support)`.
-pub fn extractor_hash(modules: &[(&str, &[u8])], cargo_lock: &str, test_support: bool) -> String {
+pub fn extractor_hash(
+    modules: &[(&str, &[u8])],
+    cargo_toml: &str,
+    cargo_lock: &str,
+    test_support: bool,
+) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(b"trellis.native-extractor-build.v1\0");
@@ -99,7 +117,7 @@ pub fn extractor_hash(modules: &[(&str, &[u8])], cargo_lock: &str, test_support:
         hasher.update(b"\0");
     }
     hasher.update(b"crates\0");
-    for line in extraction_crate_lines(cargo_lock) {
+    for line in extraction_crate_lines(cargo_toml, cargo_lock) {
         hasher.update(line.as_bytes());
         hasher.update(b"\n");
     }
@@ -115,44 +133,114 @@ pub fn extractor_hash(modules: &[(&str, &[u8])], cargo_lock: &str, test_support:
         .collect()
 }
 
-/// `name version checksum` for each selected `Cargo.lock` package, sorted.
-/// Panics if a listed crate is absent, so a renamed dependency cannot drop
-/// out of the hash unnoticed.
-pub fn extraction_crate_lines(cargo_lock: &str) -> Vec<String> {
-    let selected = |name: &str| {
-        EXTRACTION_CRATES.iter().any(|entry| match entry.strip_suffix('*') {
-            Some(prefix) => name.starts_with(prefix),
-            None => name == *entry,
-        })
-    };
-    let field = |block: &str, key: &str| -> String {
-        block
-            .lines()
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix(" = \""))
-            .and_then(|value| value.strip_suffix('"'))
+/// `name version checksum` for each selected `Cargo.lock` package, sorted:
+/// the package each `EXTRACTION_DEPENDENCIES` name resolves to, and the
+/// packages `EXTRACTION_CRATES` names.
+///
+/// Panics, failing the build, when a listed dependency is not a `Cargo.toml`
+/// dependency, when its package or a listed crate is absent from `Cargo.lock`,
+/// and when a tree-sitter dependency is unlisted. A normal dependency, target
+/// specific ones included, is a tree-sitter dependency when its name or
+/// package names `tree-sitter`, or when its locked package depends on
+/// `tree-sitter-language`, as the runtime and every grammar do.
+pub fn extraction_crate_lines(cargo_toml: &str, cargo_lock: &str) -> Vec<String> {
+    let manifest: toml::Table = cargo_toml.parse().expect("Cargo.toml is TOML");
+    let lock: toml::Table = cargo_lock.parse().expect("Cargo.lock is TOML");
+    let packages = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .expect("Cargo.lock lists packages");
+    let field = |package: &toml::Value, key: &str| -> String {
+        package
+            .get(key)
+            .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_owned()
     };
-    let mut lines = Vec::new();
-    let mut found = Vec::new();
-    for block in cargo_lock.split("[[package]]").skip(1) {
-        let name = field(block, "name");
-        if selected(&name) {
-            lines.push(format!(
-                "{name} {} {}",
-                field(block, "version"),
-                field(block, "checksum")
-            ));
-            found.push(name);
+    let target_dependencies = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values())
+        .filter_map(|target| target.get("dependencies"));
+    let mut dependencies = std::collections::BTreeMap::new();
+    for table in manifest
+        .get("dependencies")
+        .into_iter()
+        .chain(target_dependencies)
+        .filter_map(toml::Value::as_table)
+    {
+        for (name, spec) in table {
+            let package = spec.get("package").and_then(toml::Value::as_str);
+            dependencies.insert(name.as_str(), package.unwrap_or(name));
         }
     }
-    for entry in EXTRACTION_CRATES {
-        let present = match entry.strip_suffix('*') {
-            Some(prefix) => found.iter().any(|name| name.starts_with(prefix)),
-            None => found.iter().any(|name| name == entry),
-        };
-        assert!(present, "extraction crate {entry} is missing from Cargo.lock");
+    let on_tree_sitter_language = |package: &str| {
+        packages.iter().any(|locked| {
+            field(locked, "name") == package
+                && locked
+                    .get("dependencies")
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|uses| {
+                        uses.iter().any(|used| {
+                            used.as_str().and_then(|used| used.split(' ').next())
+                                == Some("tree-sitter-language")
+                        })
+                    })
+        })
+    };
+    for (name, package) in &dependencies {
+        let named = [name, package]
+            .iter()
+            .any(|name| name.replace('_', "-").contains("tree-sitter"));
+        if named || on_tree_sitter_language(package) {
+            assert!(
+                EXTRACTION_DEPENDENCIES.contains(name),
+                "tree-sitter dependency {name} is not listed in EXTRACTION_DEPENDENCIES"
+            );
+        }
     }
+    let mut selected = Vec::new();
+    for name in EXTRACTION_DEPENDENCIES {
+        let package = *dependencies.get(name).unwrap_or_else(|| {
+            panic!("extraction dependency {name} is not a Cargo.toml dependency")
+        });
+        assert!(
+            packages
+                .iter()
+                .any(|locked| field(locked, "name") == package),
+            "extraction dependency {name} (package {package}) is missing from Cargo.lock"
+        );
+        selected.push(package);
+    }
+    let listed = |entry: &str, name: &str| match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == entry,
+    };
+    for entry in EXTRACTION_CRATES {
+        assert!(
+            packages
+                .iter()
+                .any(|locked| listed(entry, &field(locked, "name"))),
+            "extraction crate {entry} is missing from Cargo.lock"
+        );
+    }
+    let mut lines: Vec<String> = packages
+        .iter()
+        .filter(|locked| {
+            let name = field(locked, "name");
+            selected.contains(&name.as_str())
+                || EXTRACTION_CRATES.iter().any(|entry| listed(entry, &name))
+        })
+        .map(|locked| {
+            format!(
+                "{} {} {}",
+                field(locked, "name"),
+                field(locked, "version"),
+                field(locked, "checksum")
+            )
+        })
+        .collect();
     lines.sort();
     lines
 }

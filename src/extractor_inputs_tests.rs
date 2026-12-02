@@ -191,10 +191,15 @@ fn read(path: &str) -> Vec<u8> {
 }
 
 fn hash_with(replace: Option<(&str, &[u8])>, lock: &str) -> String {
-    hash_with_mode(replace, lock, cfg!(feature = "test-support"))
+    hash_with_mode(replace, &cargo_toml(), lock, cfg!(feature = "test-support"))
 }
 
-fn hash_with_mode(replace: Option<(&str, &[u8])>, lock: &str, test_support: bool) -> String {
+fn hash_with_mode(
+    replace: Option<(&str, &[u8])>,
+    manifest: &str,
+    lock: &str,
+    test_support: bool,
+) -> String {
     let files: Vec<(&str, Vec<u8>)> = extraction_modules(test_support)
         .map(|path| match replace {
             Some((replaced, bytes)) if replaced == path => (path, bytes.to_vec()),
@@ -205,11 +210,36 @@ fn hash_with_mode(replace: Option<(&str, &[u8])>, lock: &str, test_support: bool
         .iter()
         .map(|(path, bytes)| (*path, bytes.as_slice()))
         .collect();
-    extractor_hash(&modules, lock, test_support)
+    extractor_hash(&modules, manifest, lock, test_support)
+}
+
+fn cargo_toml() -> String {
+    String::from_utf8(read("Cargo.toml")).unwrap()
 }
 
 fn cargo_lock() -> String {
     String::from_utf8(read("Cargo.lock")).unwrap()
+}
+
+/// `Cargo.toml` with `tree-sitter-typescript` taken from the package `other-name`.
+fn renamed_typescript_grammar(manifest: &str) -> String {
+    let renamed = manifest.replacen(
+        "tree-sitter-typescript = \"0.23\"\n",
+        "tree-sitter-typescript = { version = \"0.23\", package = \"other-name\" }\n",
+        1,
+    );
+    assert_ne!(
+        renamed, manifest,
+        "Cargo.toml depends on tree-sitter-typescript"
+    );
+    renamed
+}
+
+/// The panic message of `extraction_crate_lines`, which fails the build in `build.rs`.
+fn crate_selection_failure(manifest: &str, lock: &str) -> String {
+    let error = std::panic::catch_unwind(|| extraction_crate_lines(manifest, lock))
+        .expect_err("crate selection must fail");
+    error.downcast_ref::<String>().cloned().unwrap_or_default()
 }
 
 #[test]
@@ -249,6 +279,90 @@ fn a_listed_module_or_crate_change_changes_the_producer_hash() {
 }
 
 #[test]
+fn a_renamed_grammar_package_stays_in_the_producer_hash() {
+    let (manifest, lock) = (cargo_toml(), cargo_lock());
+    let test_support = cfg!(feature = "test-support");
+    let base = hash_with_mode(None, &manifest, &lock, test_support);
+    let manifest = renamed_typescript_grammar(&manifest);
+    let lock = lock.replacen(
+        "name = \"tree-sitter-typescript\"\n",
+        "name = \"other-name\"\n",
+        1,
+    );
+    let lines = extraction_crate_lines(&manifest, &lock);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("other-name 0.23.2 "))
+    );
+    let renamed = hash_with_mode(None, &manifest, &lock, test_support);
+    assert_ne!(renamed, base);
+    // A later version of the renamed package must still force re-extraction.
+    let bumped = lock.replacen(
+        "name = \"other-name\"\nversion = \"",
+        "name = \"other-name\"\nversion = \"9",
+        1,
+    );
+    assert_ne!(
+        hash_with_mode(None, &manifest, &bumped, test_support),
+        renamed
+    );
+}
+
+#[test]
+fn a_listed_dependency_missing_from_the_lockfile_fails_the_build() {
+    let (manifest, lock) = (cargo_toml(), cargo_lock());
+    let renamed = renamed_typescript_grammar(&manifest);
+    assert_eq!(
+        crate_selection_failure(&renamed, &lock),
+        "extraction dependency tree-sitter-typescript (package other-name) is missing from Cargo.lock"
+    );
+    let dropped = manifest.replacen("scip = \"0.10\"\n", "", 1);
+    assert_ne!(dropped, manifest, "Cargo.toml depends on scip");
+    assert_eq!(
+        crate_selection_failure(&dropped, &lock),
+        "extraction dependency scip is not a Cargo.toml dependency"
+    );
+}
+
+#[test]
+fn an_unlisted_grammar_dependency_fails_the_build() {
+    let (manifest, lock) = (cargo_toml(), cargo_lock());
+    let anchor = "tree-sitter-typescript = \"0.23\"\n";
+    let with = |dependency: &str| manifest.replacen(anchor, &format!("{anchor}{dependency}\n"), 1);
+    // Named as a grammar, directly or through a renamed package.
+    for dependency in [
+        "tree-sitter-go = \"0.23\"",
+        "go = { version = \"0.23\", package = \"brokk-tree-sitter-go\" }",
+        "tree_sitter_go = \"0.23\"",
+    ] {
+        let name = dependency.split(' ').next().unwrap();
+        assert_eq!(
+            crate_selection_failure(&with(dependency), &lock),
+            format!("tree-sitter dependency {name} is not listed in EXTRACTION_DEPENDENCIES"),
+            "{dependency}"
+        );
+    }
+    // Named otherwise, but built on the grammars' language crate.
+    let grammar = "[[package]]\nname = \"go-grammar\"\nversion = \"1.0.0\"\n\
+                   dependencies = [\n \"cc\",\n \"tree-sitter-language\",\n]\n\n";
+    let lock_with = lock.replacen("[[package]]\n", &format!("{grammar}[[package]]\n"), 1);
+    assert_eq!(
+        crate_selection_failure(
+            &with("go = { version = \"1\", package = \"go-grammar\" }"),
+            &lock_with
+        ),
+        "tree-sitter dependency go is not listed in EXTRACTION_DEPENDENCIES"
+    );
+    // A dependency that is not a grammar needs no listing.
+    let unrelated = with("unrelated = \"1\"");
+    assert_eq!(
+        extraction_crate_lines(&unrelated, &lock),
+        extraction_crate_lines(&manifest, &lock)
+    );
+}
+
+#[test]
 fn capture_adapter_affects_only_the_test_support_hash() {
     assert_eq!(
         extraction_modules(false).collect::<Vec<_>>(),
@@ -256,13 +370,14 @@ fn capture_adapter_affects_only_the_test_support_hash() {
     );
     assert!(!extraction_modules(false).any(|path| path == "src/native_capture.rs"));
     assert!(extraction_modules(true).any(|path| path == "src/native_capture.rs"));
-    let lock = cargo_lock();
+    let (manifest, lock) = (cargo_toml(), cargo_lock());
     let mut adapter = read("src/native_capture.rs");
     adapter.extend_from_slice(b"\n// capture adapter edit\n");
     for test_support in [false, true] {
-        let base = hash_with_mode(None, &lock, test_support);
+        let base = hash_with_mode(None, &manifest, &lock, test_support);
         let edited = hash_with_mode(
             Some(("src/native_capture.rs", &adapter)),
+            &manifest,
             &lock,
             test_support,
         );
