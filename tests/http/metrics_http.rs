@@ -236,17 +236,26 @@ async fn metrics_ranked_pages_keep_the_original_basis_after_publication() {
 async fn metrics_ranked_app_pages_restart_after_live_rules_change() {
     use trellis::metrics_ranked::{RankedMetric, RankedMetricsOptions};
     let (base, runtime, _browser, _) = fixture_with_identity(
-        None, true, false, false, false,
-        &[("ranked/a.js", "function a() {}"),
-          ("ranked/b.js", "function b() {}"),
-          ("inserted/c.js", "function c(a,b,c) {}")],
-    ).await;
+        None,
+        true,
+        false,
+        false,
+        false,
+        &[
+            ("ranked/a.js", "function a() {}"),
+            ("ranked/b.js", "function b() {}"),
+            ("inserted/c.js", "function c(a,b,c) {}"),
+        ],
+    )
+    .await;
     let root = base.path().join("checkout");
     fs::create_dir_all(root.join(".trellis")).unwrap();
     let rules = root.join(".trellis/rules.toml");
     fs::write(&rules, "version = 1\n[apps.ranked]\nroots = [\"ranked\"]\n").unwrap();
     let wait = runtime.clone();
-    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests()).await.unwrap();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests())
+        .await
+        .unwrap();
     let read = |options: &RankedMetricsOptions| {
         let (response, _) = runtime.evidence_response()?;
         let payload = runtime.ranked_metrics_read(&response, options, &mut || Ok(()))?;
@@ -261,9 +270,15 @@ async fn metrics_ranked_app_pages_restart_after_live_rules_change() {
         index_generation: first.index_generation.parse().unwrap(),
         index_revision: first.index_revision,
     });
-    fs::write(&rules, "version = 1\n[apps.ranked]\nroots = [\"ranked\", \"inserted\"]\n").unwrap();
+    fs::write(
+        &rules,
+        "version = 1\n[apps.ranked]\nroots = [\"ranked\", \"inserted\"]\n",
+    )
+    .unwrap();
     let wait = runtime.clone();
-    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests()).await.unwrap();
+    tokio::task::spawn_blocking(move || wait.await_architecture_for_tests())
+        .await
+        .unwrap();
     // A code pin does not bind rules: continuing repeats the old first row.
     options.offset = first.page.next_offset.unwrap();
     let unsafe_second = read(&options).unwrap();
