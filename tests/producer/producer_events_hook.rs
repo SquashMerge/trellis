@@ -303,23 +303,42 @@ fn a_silent_daemon_ends_the_poll_within_its_bound() {
     drop(held.join().unwrap());
 }
 
-/// #1463: a daemon socket whose accept queue is full cannot hold the connect: the poll ends
-/// within its bound as `daemon_unavailable`, with nothing sent. (Linux would block a plain
+/// One raw non-blocking connect to `path`, independent of the code under test: `None` once it
+/// does not land at once (the accept queue is full).
+fn queue_one(path: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let socket = unsafe { OwnedFd::from_raw_fd(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0)) };
+    let fd = socket.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            (&raw const address).cast::<libc::sockaddr>(),
+            length as libc::socklen_t,
+        )
+    };
+    (connected == 0).then_some(socket)
+}
+
+/// #1463: a daemon socket whose accept queue is full fails the poll's one connect at once as
+/// `daemon_unavailable`, with nothing sent and no second attempt. (Linux would block a plain
 /// connect here; macOS refuses it.)
 #[test]
-fn a_full_accept_queue_ends_the_poll_within_its_bound() {
+fn a_full_accept_queue_fails_the_poll_at_once() {
     use std::os::fd::AsRawFd;
     let (_temp, home, root) = no_daemon();
     let socket = daemon_socket(&home);
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
-    let mut queued = Vec::new();
-    while queued.len() < 64 {
-        match trellis::daemon::client::connect_until(&socket, std::time::Instant::now()) {
-            Ok(stream) => queued.push(stream),
-            Err(_) => break,
-        }
-    }
+    let queued: Vec<_> = std::iter::from_fn(|| queue_one(&socket)).take(64).collect();
     assert!(queued.len() < 64, "the accept queue never filled");
     let output = bounded_pending(&home, &root);
     assert!(!output.status.success());

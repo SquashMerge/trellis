@@ -123,14 +123,19 @@ pub enum StartOutcome {
     ElectionInProgress,
 }
 
-/// Connect to the daemon socket at `path` by `deadline`, never starting one (#1463). The
-/// connect is non-blocking, as the socket sweep's is, so a listener whose accept queue is full
-/// cannot hold the caller past the deadline: Linux reports that as `EAGAIN` (or a connect in
-/// progress), and the attempt is repeated until it lands or the deadline passes, which is
-/// `TimedOut`. Any other failure, such as no listener, is returned at once. The stream comes
-/// back blocking; its I/O is bounded by the caller.
+/// One connect to the daemon socket at `path` within `deadline`, never starting one (#1463).
+/// Nothing is attempted once the deadline has passed (`TimedOut`). The connect is a single
+/// non-blocking attempt, as the socket sweep's is, so a listener whose accept queue is full
+/// cannot hold the caller: Linux reports that as `EAGAIN` (`WouldBlock`), returned at once
+/// like every other failure, such as no listener. Only a connect still in progress is waited
+/// on, for writability, until the deadline. The stream comes back blocking; its I/O is
+/// bounded by the caller.
 pub fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "daemon socket connect timed out");
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
     let bytes = path.as_os_str().as_encoded_bytes();
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
@@ -158,28 +163,58 @@ pub fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     {
         return Err(io::Error::last_os_error());
     }
-    loop {
-        let connected = unsafe {
-            libc::connect(
-                fd,
-                (&raw const address).cast::<libc::sockaddr>(),
-                length as libc::socklen_t,
-            )
-        };
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            (&raw const address).cast::<libc::sockaddr>(),
+            length as libc::socklen_t,
+        )
+    };
+    if connected != 0 {
         let error = io::Error::last_os_error();
-        match (connected, error.raw_os_error()) {
-            (0, _) | (_, Some(libc::EISCONN)) => break,
-            (_, Some(libc::EAGAIN | libc::EINPROGRESS | libc::EALREADY | libc::EINTR)) => {}
-            _ => return Err(error),
+        if !matches!(error.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) {
+            return Err(error);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "daemon socket connect timed out",
-            ));
+        // In progress: wait for it to complete, within the deadline, without connecting again.
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timed_out());
+            }
+            let mut ready = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let millis = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            match unsafe { libc::poll(&mut ready, 1, millis) } {
+                1.. => break,
+                0 => return Err(timed_out()),
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
         }
-        thread::sleep(left.min(Duration::from_millis(10)));
+        let mut pending: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut pending).cast(),
+                &mut size,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if pending != 0 {
+            return Err(io::Error::from_raw_os_error(pending));
+        }
     }
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
         return Err(io::Error::last_os_error());
@@ -3708,53 +3743,84 @@ mod relay_failure_tests {
 #[cfg(test)]
 mod connect_until_tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// One raw non-blocking connect, independent of `connect_until`: `None` once it does not
+    /// land at once.
+    fn queue_one(path: &Path) -> Option<OwnedFd> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+            *slot = *byte as libc::c_char;
+        }
+        let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        let socket =
+            unsafe { OwnedFd::from_raw_fd(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0)) };
+        let fd = socket.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+        let connected = unsafe {
+            libc::connect(
+                fd,
+                (&raw const address).cast::<libc::sockaddr>(),
+                length as libc::socklen_t,
+            )
+        };
+        (connected == 0).then_some(socket)
+    }
 
     /// A listener that never accepts, its accept queue shrunk to one and then filled.
-    fn full_listener(path: &Path) -> (std::os::unix::net::UnixListener, Vec<UnixStream>) {
+    fn full_listener(path: &Path) -> (std::os::unix::net::UnixListener, Vec<OwnedFd>) {
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
-        let mut queued = Vec::new();
-        // Fill the queue until a connect no longer lands at once.
-        while queued.len() < 64 {
-            match connect_until(path, Instant::now()) {
-                Ok(stream) => queued.push(stream),
-                Err(_) => break,
-            }
-        }
+        let queued: Vec<OwnedFd> = std::iter::from_fn(|| queue_one(path)).take(64).collect();
         assert!(queued.len() < 64, "the accept queue never filled");
         (listener, queued)
     }
 
-    /// #1463: a listener whose accept queue is full never holds a connect past its deadline:
-    /// it times out (Linux, where a blocking connect would wait for an accept that never
-    /// comes) or is refused (macOS). Nothing here ever accepts, so returning at all is the
-    /// deadline's doing.
-    #[test]
-    fn a_full_accept_queue_cannot_hold_a_connect_past_its_deadline() {
-        let temp = tempfile::Builder::new()
+    fn socket_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
             .prefix("connect-")
             .tempdir_in("/tmp")
-            .unwrap();
+            .unwrap()
+    }
+
+    /// #1463: a listener whose accept queue is full fails the one connect at once, as
+    /// `WouldBlock` (Linux `EAGAIN`) or refused (macOS), however far off the deadline is:
+    /// there is no second attempt.
+    #[test]
+    fn a_full_accept_queue_fails_the_one_connect_at_once() {
+        let temp = socket_dir();
         let path = temp.path().join("d.sock");
         let (_listener, _queued) = full_listener(&path);
-        let error = connect_until(&path, Instant::now() + Duration::from_millis(300)).unwrap_err();
+        let error =
+            connect_until(&path, Instant::now() + crate::testing::HANG_BACKSTOP).unwrap_err();
         assert!(
             matches!(
                 error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
+                io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused
             ),
             "{error:?}"
         );
     }
 
+    /// #1463: past its deadline nothing is attempted, even with a listener ready to accept.
+    #[test]
+    fn nothing_is_attempted_past_the_deadline() {
+        let temp = socket_dir();
+        let path = temp.path().join("d.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let error = connect_until(&path, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        assert!(listener.accept().is_err(), "a connection was made");
+    }
+
     /// No listener is refused at once; a listening one connects, and the stream blocks again.
     #[test]
     fn a_missing_socket_fails_at_once_and_a_listener_connects() {
-        let temp = tempfile::Builder::new()
-            .prefix("connect-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let temp = socket_dir();
         let path = temp.path().join("d.sock");
         let deadline = Instant::now() + crate::testing::HANG_BACKSTOP;
         let missing = connect_until(&path, deadline).unwrap_err();

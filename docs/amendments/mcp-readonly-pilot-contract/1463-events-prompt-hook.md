@@ -3,7 +3,7 @@
 - **Issue:** [#1463](https://github.com/SquashMerge/trellis/issues/1463)
 - **Owner ruling:** keep the hook-plus-CLI design as filed; Trellis does not push into a terminal (owner, 2026-12-01, on [#1463](https://github.com/SquashMerge/trellis/issues/1463)). The supervisor decided the open design points below under that ruling.
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-01 ruling on #1463 (hook plus CLI, not push-into-terminal) and the supervisor's decisions on its open points (explicit client session ID, registration on first poll, 60-minute in-memory expiry, 32-session cap).
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 This extends [#1456's events](1456-events-extension.md) to clients without MCP Events. It
@@ -43,9 +43,11 @@ unchanged, and so is everything an MCP session sees.
   timestamp, message}`, where `name` is the event type and `timestamp` #1456's. One poll prints
   at most 16 items; past that, the 16th says how many more were not shown (the types' own
   bounds keep a poll below it).
-- **Failures.** The command never starts the daemon. One 2 s deadline covers the whole
-  exchange: the connect, which is non-blocking so that a listener with a full accept queue
-  cannot hold it, the request write and every reply read. No daemon, a refused or timed-out
+- **Failures.** The command never starts the daemon. It connects once, and one 2 s deadline
+  covers the whole exchange: the connect, the request write and every reply read. The connect
+  is a single non-blocking attempt, so a listener with a full accept queue fails it at once;
+  only a connect still in progress is waited on, within the deadline. Nothing is connected or
+  sent once the deadline has passed. No daemon, a full accept queue, or a refused or timed-out
   connect is `daemon_unavailable`, with nothing sent; once the request may have been delivered,
   a missing or late reply is `outcome_unknown`. A poll is never sent twice. A failure prints nothing on stdout and
   exits non-zero with the typed error on stderr. The documented hook appends `|| true`, so no
@@ -59,7 +61,9 @@ unchanged, and so is everything an MCP session sees.
   hub's current state as its baseline at registration when that type is already observed
   (another subscription keeps it read), and otherwise takes the event owner's first reading
   after registration. So a session can be `registered` and `ready` on the same poll, with no
-  reading after it; from `ready` on, every change the owner publishes is pending for it.
+  reading after it. From `ready` on, the changes the owner publishes are pending for it, subject
+  to #1456's coalescing and reset rules: a rules reset is silent, and an attention episode that
+  ended before the next poll is not reported.
 - **Not here.** `trellis install` (#1378) will register the hook later; the other agent
   hooks (#1375, #1379) are separate. This amendment documents the hook snippet only
   ([quickstart](../../quickstart.md#events-in-the-prompt-clients-without-mcp-events)).

@@ -24,9 +24,10 @@ pub(crate) fn events_pending(args: &EventsPendingArgs) -> Result<()> {
         serde_json::json!({"session": args.session, "workspace": identity.root}),
     );
     let socket = socket_path()?;
-    // One deadline bounds the whole exchange: the connect (non-blocking, so a full accept
-    // queue cannot hold it), the request write and every reply read. No daemon is started. An
-    // absent or unreachable daemon is `daemon_unavailable` before anything is sent; once the
+    // One deadline bounds the whole exchange: the one connect (a single non-blocking attempt,
+    // so a full accept queue fails it at once), the request write and every reply read. No
+    // daemon is started, and nothing is sent past the deadline. An absent or unreachable
+    // daemon is `daemon_unavailable` before anything is sent; once the
     // request may have been delivered, a missing reply is `outcome_unknown`. A poll marks its
     // events delivered, so it is never sent twice.
     let deadline = Instant::now() + EVENTS_PENDING_BOUND;
