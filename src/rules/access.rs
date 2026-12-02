@@ -1,0 +1,392 @@
+//! Access rules (#1266): which sources may use an external package or the modules of a
+//! layer, and whether the files of a layer may call each other.
+use super::{
+    COLLECTION_LIMIT, ExternalSelector, Layer, PATTERN_LIMIT, RawAccessRule, RawAccessSelector,
+    error, parse::pattern,
+};
+use anyhow::Result;
+use globset::GlobSet;
+use std::collections::{BTreeMap, BTreeSet};
+use toml::Spanned;
+
+/// What an access rule selects as a destination.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum AccessSelector {
+    /// One literal external package identity.
+    Package(ExternalSelector),
+    /// Every proved non-standard-library package of one npm scope, such as `@tauri-apps`.
+    Scope { language: String, scope: String },
+    /// The native modules assigned to a layer.
+    Layer(String),
+}
+
+/// One source entry of a mode: a layer name or a source path glob.
+pub(super) enum AccessSource {
+    Layer(String),
+    Glob(GlobSet),
+}
+
+/// `allow_only_from` or `forbid_from`.
+pub(super) struct AccessMode {
+    /// `allow_only_from`: a source outside the list deviates. Otherwise `forbid_from`: a
+    /// source inside it deviates.
+    pub(super) allow_only: bool,
+    pub(super) sources: Vec<AccessSource>,
+}
+
+impl AccessMode {
+    /// Whether the edge from the source at `path` with layer `layer` deviates.
+    pub(super) fn deviates(&self, path: &str, layer: Option<&str>) -> bool {
+        let listed = self.sources.iter().any(|source| match source {
+            AccessSource::Layer(name) => layer == Some(name.as_str()),
+            AccessSource::Glob(glob) => glob.is_match(path),
+        });
+        listed != self.allow_only
+    }
+}
+
+/// One authored `[[access_rules]]` table.
+pub(super) struct AccessRule {
+    pub(super) id: String,
+    /// Distinct selectors, sorted.
+    pub(super) select: Vec<AccessSelector>,
+    pub(super) mode: Option<AccessMode>,
+    /// `within = "forbid_calls"`: calls between different files of a selected layer deviate.
+    pub(super) within: bool,
+}
+
+/// The access rules by what they select, so that one edge costs one lookup.
+#[derive(Default)]
+pub(super) struct AccessIndex {
+    layers: BTreeMap<String, Vec<usize>>,
+    packages: BTreeMap<ExternalSelector, Vec<usize>>,
+    scopes: BTreeMap<(String, String), Vec<usize>>,
+}
+
+impl AccessIndex {
+    pub(super) fn new(rules: &[AccessRule]) -> Self {
+        let mut index = Self::default();
+        for (position, rule) in rules.iter().enumerate() {
+            for selector in &rule.select {
+                let list = match selector {
+                    AccessSelector::Layer(layer) => index.layers.entry(layer.clone()),
+                    AccessSelector::Package(package) => {
+                        index
+                            .packages
+                            .entry(package.clone())
+                            .or_default()
+                            .push(position);
+                        continue;
+                    }
+                    AccessSelector::Scope { language, scope } => {
+                        index
+                            .scopes
+                            .entry((language.clone(), scope.clone()))
+                            .or_default()
+                            .push(position);
+                        continue;
+                    }
+                };
+                list.or_default().push(position);
+            }
+        }
+        index
+    }
+
+    /// The positions of the rules that select a destination: an external package `external`,
+    /// else a module of the layer `layer`.
+    pub(super) fn matching(
+        &self,
+        external: Option<&ExternalSelector>,
+        layer: Option<&str>,
+    ) -> BTreeSet<usize> {
+        let mut matched = BTreeSet::new();
+        match external {
+            Some(package) => {
+                matched.extend(self.packages.get(package).into_iter().flatten());
+                if !package.stdlib
+                    && let Some((scope, _)) = package.package.split_once('/')
+                    && scope.starts_with('@')
+                {
+                    matched.extend(
+                        self.scopes
+                            .get(&(package.language.clone(), scope.to_owned()))
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+            }
+            None => {
+                if let Some(layer) = layer {
+                    matched.extend(self.layers.get(layer).into_iter().flatten());
+                }
+            }
+        }
+        matched
+    }
+}
+
+/// Whether an npm scope is `@` and one valid scope name, with no `/`.
+fn valid_scope(scope: &str) -> bool {
+    scope.starts_with('@')
+        && !scope.contains('/')
+        && crate::references::external::valid_package(
+            "javascript",
+            &format!("{scope}/package"),
+            false,
+        )
+}
+
+/// Whether a source entry is a path glob: it has `/`, `*` or `?`. Any other entry names a
+/// layer.
+fn is_glob(entry: &str) -> bool {
+    entry.contains(['/', '*', '?'])
+}
+
+/// The `[[access_rules]]` entries, after `[[rules]]`: their IDs join `ids`, the one ID set.
+pub(super) fn parse_access_rules(
+    text: &str,
+    raw: Vec<Spanned<RawAccessRule>>,
+    layers: &BTreeMap<String, Layer>,
+    ids: &mut BTreeSet<String>,
+    patterns: &mut usize,
+) -> Result<Vec<AccessRule>> {
+    raw.into_iter()
+        .map(|rule| parse_access_rule(text, rule, layers, ids, patterns))
+        .collect()
+}
+
+fn parse_access_rule(
+    text: &str,
+    raw: Spanned<RawAccessRule>,
+    layers: &BTreeMap<String, Layer>,
+    ids: &mut BTreeSet<String>,
+    patterns: &mut usize,
+) -> Result<AccessRule> {
+    let span = raw.span();
+    let RawAccessRule {
+        id,
+        select,
+        allow_only_from,
+        forbid_from,
+        within,
+        reason,
+    } = raw.into_inner();
+    let schema =
+        |span: std::ops::Range<usize>, message: &str| error(text, span, "schema", "token", message);
+    // #1263: one ID set covers `[[rules]]` and `[[access_rules]]`.
+    if id.get_ref().trim().is_empty()
+        || id.get_ref().starts_with('$')
+        || !ids.insert(id.get_ref().clone())
+    {
+        return Err(error(
+            text,
+            id.span(),
+            "reference",
+            "token",
+            "duplicate, reserved or blank rule id",
+        ));
+    }
+    let Some(select) = select else {
+        return Err(schema(span, "an access rule requires select"));
+    };
+    let select_span = select.span();
+    let select = select.into_inner();
+    if select.is_empty() {
+        return Err(schema(select_span, "access rule select must not be empty"));
+    }
+    if select.len() > COLLECTION_LIMIT {
+        return Err(error(
+            text,
+            select[COLLECTION_LIMIT].span(),
+            "too_large",
+            "token",
+            "access rule select exceeds 1024 entries",
+        ));
+    }
+    let mut selected = BTreeSet::new();
+    for selector in &select {
+        selected.insert(parse_selector(text, selector, layers, patterns)?);
+    }
+    if let (Some(_), Some(forbid)) = (&allow_only_from, &forbid_from) {
+        return Err(schema(
+            forbid.span(),
+            "an access rule has at most one of allow_only_from and forbid_from",
+        ));
+    }
+    if let Some(within) = &within
+        && within.get_ref() != "forbid_calls"
+    {
+        return Err(schema(within.span(), "within must be \"forbid_calls\""));
+    }
+    let (mode, allow_only) = match (allow_only_from, forbid_from) {
+        (Some(list), None) => (Some(list), true),
+        (None, Some(list)) => (Some(list), false),
+        _ => (None, false),
+    };
+    if mode.is_none() && within.is_none() {
+        return Err(schema(
+            span,
+            "an access rule requires allow_only_from, forbid_from or within",
+        ));
+    }
+    if let Some(within) = &within
+        && selected
+            .iter()
+            .any(|selector| !matches!(selector, AccessSelector::Layer(_)))
+    {
+        return Err(error(
+            text,
+            within.span(),
+            "selector",
+            "token",
+            "within needs every select entry to be a {layer} selector",
+        ));
+    }
+    let mode = match mode {
+        None => None,
+        Some(list) => {
+            let list_span = list.span();
+            let list = list.into_inner();
+            if list.is_empty() {
+                return Err(schema(
+                    list_span,
+                    "an access rule's source list must not be empty",
+                ));
+            }
+            if list.len() > COLLECTION_LIMIT {
+                return Err(error(
+                    text,
+                    list[COLLECTION_LIMIT].span(),
+                    "too_large",
+                    "token",
+                    "access rule sources exceed 1024 entries",
+                ));
+            }
+            let mut sources = Vec::with_capacity(list.len());
+            for entry in &list {
+                let name = entry.get_ref();
+                if is_glob(name) {
+                    sources.push(AccessSource::Glob(pattern(text, entry, true, patterns)?));
+                    continue;
+                }
+                if !layers.contains_key(name) {
+                    return Err(error(
+                        text,
+                        entry.span(),
+                        "reference",
+                        "token",
+                        format!("unknown source layer {name:?}"),
+                    ));
+                }
+                if selected.contains(&AccessSelector::Layer(name.clone())) {
+                    return Err(error(
+                        text,
+                        entry.span(),
+                        "reference",
+                        "token",
+                        format!("source layer {name:?} is one the rule selects"),
+                    ));
+                }
+                sources.push(AccessSource::Layer(name.clone()));
+            }
+            Some(AccessMode {
+                allow_only,
+                sources,
+            })
+        }
+    };
+    if let Some(reason) = &reason
+        && reason.get_ref().trim().is_empty()
+    {
+        return Err(schema(
+            reason.span(),
+            "access rule reason must not be blank",
+        ));
+    }
+    Ok(AccessRule {
+        id: id.into_inner(),
+        select: selected.into_iter().collect(),
+        mode,
+        within: within.is_some(),
+    })
+}
+
+/// One selector: exactly one of `package`, `npm_scope` and `layer`.
+fn parse_selector(
+    text: &str,
+    selector: &Spanned<RawAccessSelector>,
+    layers: &BTreeMap<String, Layer>,
+    patterns: &mut usize,
+) -> Result<AccessSelector> {
+    *patterns += 1;
+    if *patterns > PATTERN_LIMIT {
+        return Err(error(
+            text,
+            selector.span(),
+            "too_large",
+            "token",
+            "aggregate selector and glob pattern limit exceeded",
+        ));
+    }
+    let invalid = |message: &str| error(text, selector.span(), "selector", "token", message);
+    let RawAccessSelector {
+        language,
+        package,
+        npm_scope,
+        stdlib,
+        layer,
+    } = selector.get_ref();
+    match (package, npm_scope, layer) {
+        (None, None, Some(layer)) => {
+            if language.is_some() || stdlib.is_some() {
+                return Err(invalid("a layer selector has no other keys"));
+            }
+            let Some(found) = layers.get(layer) else {
+                return Err(error(
+                    text,
+                    selector.span(),
+                    "reference",
+                    "token",
+                    format!("unknown layer {layer:?}"),
+                ));
+            };
+            if found.patterns.is_empty() {
+                return Err(invalid("a layer selector names a layer with paths"));
+            }
+            Ok(AccessSelector::Layer(layer.clone()))
+        }
+        (Some(package), None, None) => {
+            let (Some(language), Some(stdlib)) = (language, stdlib) else {
+                return Err(invalid(
+                    "a package selector is exactly {language,package,stdlib}",
+                ));
+            };
+            if !crate::references::external::valid_package(language, package, *stdlib) {
+                return Err(invalid("invalid canonical external package identity"));
+            }
+            Ok(AccessSelector::Package(ExternalSelector {
+                language: language.clone(),
+                package: package.clone(),
+                stdlib: *stdlib,
+            }))
+        }
+        (None, Some(scope), None) => {
+            let script = language
+                .as_deref()
+                .is_some_and(|language| matches!(language, "javascript" | "typescript"));
+            if !script || *stdlib != Some(false) || !valid_scope(scope) {
+                return Err(invalid(
+                    "an npm_scope selector is {language,npm_scope,stdlib} with language javascript or typescript, stdlib = false and npm_scope @ and one scope name",
+                ));
+            }
+            Ok(AccessSelector::Scope {
+                language: language.clone().expect("checked language"),
+                scope: scope.clone(),
+            })
+        }
+        _ => Err(invalid(
+            "an access selector has exactly one of package, npm_scope and layer",
+        )),
+    }
+}

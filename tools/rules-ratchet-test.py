@@ -64,6 +64,8 @@ RETRY = ("src/testing.rs", "src/store.rs")  # excepted
 
 NATIVE = {"sourceSetId": "source-set:v1:0", "language": "rust", "path": "src/storage.rs",
           "sid": "sid:v1:0"}
+# NATIVE as a rule other than `$layers` keys it (#1266).
+STORAGE_JSON = '{"language":"rust","path":"src/storage.rs"}'
 
 
 def stdlib(package, language="python"):
@@ -73,11 +75,18 @@ def stdlib(package, language="python"):
 
 
 def row(status, references, excepted=False, destination=NATIVE, source="src/http.rs",
-        layer="query"):
-    """An instance from `source`, whose layer is `layer`; None when no layer covers it."""
-    return {"status": status, "referenceCount": references, "excepted": excepted,
-            "target": {**NATIVE, "path": source}, "destination": destination,
-            "sourceLayer": layer}
+        layer="query", rule="$layers"):
+    """An instance of `rule` from `source`, whose layer is `layer`; None when no layer
+    covers it."""
+    return {"rule": rule, "status": status, "referenceCount": references,
+            "excepted": excepted, "target": {**NATIVE, "path": source},
+            "destination": destination, "sourceLayer": layer}
+
+
+def npm(package, language="typescript"):
+    """An npm package destination, as `rules check` emits it."""
+    return {"kind": "externalPackage", "sourceSetId": "source-set:v1:0",
+            "language": language, "package": package, "standardLibrary": False}
 
 
 def payload(*instances, unassigned=()):
@@ -337,6 +346,7 @@ class Ratchet(unittest.TestCase):
             "unknownPairs": 1,
             "deviatingReferencesByPair": {"src/http.rs": {"src/storage.rs": 10}},
             "exceptedReferencesByPair": {"src/http.rs": {"src/storage.rs": 5}},
+            "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
             "unknownReferencesBySource": {"src/http.rs": 2}, "unlayeredPaths": []}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
@@ -443,6 +453,95 @@ class Ratchet(unittest.TestCase):
             "src/store.rs": {"src/storage.rs": 3}})
         self.assertEqual(measured["unknownReferencesBySource"], {"src/http.rs": 2, "src/cli.rs": 7})
 
+    def test_a_rule_other_than_layers_is_keyed_by_its_rule(self):
+        # #1266: an access-rule deviation on the same file pair as a `$layers` one is a
+        # second pair, kept under its rule, and a `within` pair of one layer too.
+        measured, _ = RR.summarize(payload(
+            row("deviates", 4),
+            row("deviates", 2, rule="db-only-from-storage"),
+            row("deviates", 1, rule="listeners", source="src/a.rs",
+                destination={**NATIVE, "path": "src/b.rs"})))
+        self.assertEqual(measured["deviatingReferencesByPair"],
+                         {"src/http.rs": {"src/storage.rs": 4}})
+        self.assertEqual(measured["deviatingReferencesByRule"], {
+            "db-only-from-storage": {"src/http.rs": {STORAGE_JSON: 2}},
+            "listeners": {"src/a.rs": {'{"language":"rust","path":"src/b.rs"}': 1}}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 7))
+        self.assertEqual(RR.recorded(measured)["unknownReferencesBySource"],
+                         {"src/a.rs": 0, "src/http.rs": 0})
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(record, RR.summarize(payload(
+            *TREE, row("deviates", 4, rule="db-only-from-storage")))[0])
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  new deviating pair: src/http.rs -> {STORAGE_JSON} "
+                      "[rule db-only-from-storage] (4 references)", lines)
+
+    def test_a_layers_pair_replaced_by_a_rule_pair_with_a_look_alike_path_fails(self):
+        # Prime2's #1474 review: a `$layers` deviation to a file named `[a] c.rs` replaced by
+        # rule `a`'s deviation to `c.rs` is a new pair, never the same one.
+        record, _ = RR.summarize(payload(
+            row("deviates", 1, destination={**NATIVE, "path": "[a] c.rs"})))
+        measured, _ = RR.summarize(payload(
+            row("deviates", 1, rule="a", destination={**NATIVE, "path": "c.rs"})))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("  new deviating pair: src/http.rs -> "
+                      '{"language":"rust","path":"c.rs"} [rule a] (1 references)', lines)
+
+    def test_two_named_rules_on_look_alike_paths_are_two_pairs(self):
+        first = row("deviates", 1, rule="a", destination={**NATIVE, "path": "b] c.rs"})
+        second = row("deviates", 1, rule="a] b", destination={**NATIVE, "path": "c.rs"})
+        record, _ = RR.summarize(payload(first))
+        measured, _ = RR.summarize(payload(second))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "fail")
+        both, _ = RR.summarize(payload(first, second))
+        self.assertEqual(len(RR.pairs(both)), 2)
+
+    def test_an_access_rule_row_with_a_package_destination_is_counted(self):
+        # #1266: an access rule judges which sources may use a package, so its rows are
+        # counted with the package; a `$external` or `$layers` package row still is not.
+        measured, (external, _) = RR.summarize(payload(
+            row("deviates", 3, rule="tauri-only-in-ipc", destination=npm("@tauri-apps/api"),
+                source="app/web/src/main.ts"),
+            row("conforms", 1, rule="tauri-only-in-ipc", destination=npm("@tauri-apps/api"),
+                source="app/web/src/ipc/client.ts"),
+            row("deviates", 5, rule="$external", destination=npm("left-pad")),
+            row("conforms", 2, destination=npm("left-pad"))))
+        self.assertEqual(external, 2)
+        self.assertEqual(measured["deviatingReferencesByRule"], {"tauri-only-in-ipc": {
+            "app/web/src/main.ts": {
+                '{"kind":"externalPackage","language":"typescript",'
+                '"package":"@tauri-apps/api","standardLibrary":false}': 3}}})
+        self.assertEqual((measured["comparablePairs"], measured["conformingPairs"]), (2, 1))
+
+    def test_an_excepted_access_pair_joins_the_excepted_map(self):
+        # #1266: an excepted access-rule pair is checked for lost coverage like a
+        # `$layers` one.
+        tree = (*TREE, row("deviates", 2, excepted=True, rule="listeners",
+                           source="src/testing.rs"))
+        record, _ = RR.summarize(payload(*tree))
+        self.assertEqual(record["exceptedReferencesByRule"],
+                         {"listeners": {"src/testing.rs": {STORAGE_JSON: 2}}})
+        self.assertEqual(RR.recorded(record)["unknownReferencesBySource"],
+                         {"src/http.rs": 2, "src/testing.rs": 0})
+        measured, _ = RR.summarize(payload(
+            *TREE, row("unknown", 2, destination=None, source="src/testing.rs")))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertEqual(lines[1], f"  src/testing.rs -> {STORAGE_JSON} [rule listeners] "
+                         "(excepted): excepted references recorded 2, measured 0; unknown "
+                         "references from src/testing.rs: recorded 0, measured 2 (+2)")
+
+    def test_the_record_with_rule_pairs_round_trips(self):
+        measured, _ = RR.summarize(payload(
+            *TREE, row("deviates", 2, rule="db-only-from-storage"),
+            row("deviates", 1, excepted=True, rule="listeners", source="src/testing.rs")))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, measured)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(measured))
+            self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
+
     def test_counts_that_disagree_with_the_instances_are_refused(self):
         measured = payload(*TREE)
         measured["counts"]["comparable"] += 1
@@ -546,6 +645,7 @@ class Ratchet(unittest.TestCase):
             written = json.loads(path.read_text())
             self.assertEqual(list(written), ["schemaVersion", "population", "rule", "measurement", *RR.KEYS,
                                              "deviatingReferencesByPair", "exceptedReferencesByPair",
+                                             "deviatingReferencesByRule", "exceptedReferencesByRule",
                                              "unknownReferencesBySource"])
             self.assertIn("externalPackage", written["population"])
             self.assertIn("synthetic cohort templates", written["population"])
@@ -570,7 +670,11 @@ class Ratchet(unittest.TestCase):
                          if key != "unknownReferencesBySource"},
                         {**written, "unknownReferencesBySource": {"src/store.rs": 20,
                                                                   "src/http.rs": 5}},
-                        {**written, "exceptedReferencesByPair": {"src/testing.rs": {"src/store.rs": -1}}}):
+                        {**written, "exceptedReferencesByPair": {"src/testing.rs": {"src/store.rs": -1}}},
+                        # #1266: the rule maps are required and nested by rule.
+                        {key: value for key, value in written.items()
+                         if key != "deviatingReferencesByRule"},
+                        {**written, "deviatingReferencesByRule": {"src/a.rs": {"x": 1}}}):
                 path.write_text(json.dumps(old))
                 with self.assertRaisesRegex(RR.Failed, "--update"):
                     RR.read_record(path)

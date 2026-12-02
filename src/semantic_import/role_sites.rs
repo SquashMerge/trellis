@@ -337,6 +337,31 @@ pub(super) fn source_role_sites_parsed(
                 }
             }
         }
+        // #1266: a trait's `where Self: A + B` bounds are supertraits, as its `bounds` are.
+        if language == "rust" && kind == "trait_item" {
+            let mut cursor = node.walk();
+            for clause in node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "where_clause")
+            {
+                let mut predicates = clause.walk();
+                for predicate in clause.named_children(&mut predicates) {
+                    let on_self = predicate
+                        .child_by_field_name("left")
+                        .and_then(|left| source.get(left.byte_range()))
+                        == Some(b"Self".as_slice());
+                    if let (true, Some(bounds)) = (on_self, predicate.child_by_field_name("bounds"))
+                    {
+                        collect_role_leaf_spans_reserved(
+                            bounds,
+                            language,
+                            &mut sites.types,
+                            reserve,
+                        )?;
+                    }
+                }
+            }
+        }
         if language == "java"
             && matches!(
                 kind,
@@ -853,6 +878,25 @@ mod typescript_tests {
             );
         }
         assert!(!sites.contains(&"a".to_owned()), "{sites:?}");
+    }
+
+    /// #1266: a trait's `where Self: ...` bounds are type sites, as its `bounds` are; a
+    /// predicate on another parameter is not.
+    #[test]
+    fn rust_trait_where_self_bounds_are_type_sites() {
+        let source = "trait Child<T>: Base where Self: Parent + a::Other<u8>, T: Clone {}";
+        let sites =
+            source_role_sites_parsed("rust", "a.rs", source.as_bytes(), None, &mut |_| Ok(()))
+                .unwrap()
+                .0;
+        let sites = spelled(source, &sites.types);
+        for expected in ["Base", "Parent", "Other"] {
+            assert!(
+                sites.contains(&expected.to_owned()),
+                "{expected}: {sites:?}"
+            );
+        }
+        assert!(!sites.contains(&"Clone".to_owned()), "{sites:?}");
     }
 
     #[test]

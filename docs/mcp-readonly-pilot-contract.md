@@ -455,6 +455,7 @@ unchanged, as are the CLI and the browser.
   verbatim from the instance, and so is `destination` when the instance's rule is
   `$layers` or `$external` and its destination is non-null. `limit` is the
   instance's evidence count, `1 + omittedEvidence`, at most 50.
+  *Amended by [#1266: explain takes any instance's destination](amendments/mcp-readonly-pilot-contract/1266-access-rule-destinations.md): a non-null destination is copied for any rule.*
   - Sent back as given, these arguments validate. The explain answer lists that
     instance with up to `limit` evidence entries, all of them when the count is 50
     or less. A caller that chose a `workspace` for check adds the same one. It may
@@ -1105,6 +1106,7 @@ instance keeps exact `referenceCount`, status and constraints, and adds
 `omittedEvidence` (the number of evidence entries not shown). It is never a cap on
 edges, instances or counts. An out-of-range integer fails `range_too_large`. The
 `trellis rules check` CLI keeps every evidence entry.
+*Amended by [#1266: explain takes any instance's destination](amendments/mcp-readonly-pilot-contract/1266-access-rule-destinations.md): `destination` is valid with any rule.*
 
 **Paging (#448).** `paths` selects sources before anything is measured, so unrelated
 modules never consume response bytes. Each tool's arrays form one ordered sequence:
