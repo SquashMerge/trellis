@@ -5,6 +5,13 @@ Copy one TOML block into `.trellis/rules.toml` in your checkout, adapting the
 paths and roles. The [rules contract](rules.md#start-with-reviewed-layers) defines
 the supported `version = 1` language.
 
+There is no ASP.NET Core / EF Core template: Trellis does not index C#, so its
+references cannot be checked. To tighten these path-only starters, see the
+[access-rules amendment](amendments/rules/1266-access-rules.md): layer selectors
+can restrict who uses data, and `within = "forbid_calls"` can forbid calls
+between files in a feature layer. Custom rule IDs must follow the
+[reserved `$` prefix amendment](amendments/rules/1263-reserve-dollar-prefix.md).
+
 ## Read before copying
 
 - Paths select checkout-relative indexed files, not namespaces, class names or
@@ -83,11 +90,13 @@ and models. `lib/server/` is the data layer, not shared utility code.
 `lib/*.ts` deliberately excludes nested `lib/server/`; add explicit directories
 for nested helpers. Adapt for `src/app`, colocated components, your data access
 strategy and feature boundaries. All features here share one layer.
+`@/` aliases resolve through the root `tsconfig.json` `paths`; `extends` is not
+followed. See the [JS/TS reference rules](rules.md#what-a-reference-means).
 
 **Not a server-only guard:** this ordering permits features and even UI to
 reference data. Trellis does not interpret `"use client"`, React Server
 Components or the `server-only` package as an execution boundary. Use Next.js
-build checks and dedicated lint rules for that boundary; do not expose secrets.
+build checks and dedicated lint rules for that boundary.
 
 ```toml
 version = 1
@@ -271,8 +280,10 @@ outer storage adapters instead of copying this implementation-layer direction.
 Include `__init__.py` in `src/shop/`, `services/`, `storage/` and `models/`.
 For native import resolution the root `pyproject.toml` declares `src` as a
 source root, here with `[tool.setuptools.packages.find]` and `where = ["src"]`.
-Trellis does not inspect an installed distribution or runtime `sys.path`;
-do not assume namespace packages or arbitrary packaging configuration resolve.
+See the [Python reference rules](rules.md#what-a-reference-means) for all
+accepted source-root declarations; Poetry's `packages` entries with `from`
+are not recognised. Trellis does not inspect an installed distribution or runtime
+`sys.path`; do not assume namespace packages or arbitrary packaging configuration resolve.
 
 ```toml
 version = 1
@@ -294,46 +305,10 @@ shared = true
 paths = ["src/shop/models/**", "src/shop/dto/**", "src/shop/utils/**"]
 ```
 
-## Reproduce validation
+## Validation
 
-The integration test `tests/core/rules_starter_templates.rs` materializes the
-source files/layouts above in temporary checkouts, copies these **exact seven
-TOML blocks** into `.trellis/rules.toml`, indexes each project and runs the CLI:
-
-```sh
-cargo test --locked --features test-support --test core rules_starter_templates -- --nocapture
-```
-
-For each generated project the CLI operations are:
-
-```sh
-trellis index --workspace /path/to/project
-trellis rules check --workspace /path/to/project --format json
-```
-
-The test source defines all representative files and manifests. These are small
-native-indexing fixtures, not runnable framework apps: no framework installation,
-compiler, package download or semantic producer is required. Explicit local
-imports/calls exercise the documented directions, not framework DI or rendering.
-The test checks exact layer assignments on expected production pairs, coverage
-of every populated layer, no unassigned files and no unintended deviations.
-Reversing the ordered layers must fail on the same graph: an empty or unmatched
-project cannot silently pass.
-
-Validation record (2026-12-02):
-
-| Template | Source files | Observed production pairs | Result |
-| --- | ---: | --- | --- |
-| Rust workspace | 4 | CLI → application → storage → model | Valid rules; no violations |
-| Next.js App Router | 6 | route → feature → UI → helper; route → data → model | Valid rules; no violations |
-| React / Vite | 7 | main → App → feature → UI → helper; feature → API → model | Valid rules; no violations |
-| NestJS | 6 | bootstrap → module → controller → service → repository → DTO | Valid rules; no violations |
-| Spring Boot | 5 | composition → controller → service → repository → model | Valid rules; no violations |
-| FastAPI | 10 (5 package markers) | bootstrap → router → service → repository → model | Valid rules; no violations |
-| Python package | 8 (4 package markers) | entry → service → storage → model | Valid rules; no violations |
-
-Optional selectors (configuration, database, DTO/helper alternatives) show where
-to extend the layout. Fixtures populate every layer, not every optional
-directory. Results apply to these fixture graphs only, not arbitrary applications
-using a framework. The test also verifies the link from `rules.md` and parses
-every documented TOML block with the current rules parser.
+The blocks are checked by [`tests/core/rules_starter_templates.rs`](../tests/core/rules_starter_templates.rs)
+against small native-indexing fixture projects using the real `trellis index`
+and `trellis rules check` CLI, including reversed-order negative controls.
+These fixtures validate the documented directions, not arbitrary framework
+applications, runtime wiring or every optional directory.

@@ -10,7 +10,7 @@ type Source = (&'static str, &'static str, &'static str);
 struct Fixture {
     name: &'static str,
     sources: Vec<Source>,
-    manifests: Vec<(&'static str, &'static str)>,
+    support_files: Vec<(&'static str, &'static str)>,
     edges: Vec<(usize, usize)>,
 }
 
@@ -36,7 +36,7 @@ fn fixtures() -> Vec<Fixture> {
                 ),
                 ("crates/model/src/lib.rs", "models", "pub fn item() {}"),
             ],
-            manifests: vec![
+            support_files: vec![
                 (
                     "Cargo.toml",
                     "[workspace]\nmembers = ['crates/*']\nresolver = '2'\n",
@@ -94,7 +94,7 @@ fn fixtures() -> Vec<Fixture> {
                     "export function item() { return 'item'; }",
                 ),
             ],
-            manifests: vec![("package.json", r#"{"name":"starter-next","private":true}"#)],
+            support_files: vec![("package.json", r#"{"name":"starter-next","private":true}"#)],
             edges: vec![(0, 1), (1, 2), (2, 3), (0, 4), (4, 5)],
         },
         Fixture {
@@ -136,7 +136,7 @@ fn fixtures() -> Vec<Fixture> {
                     "export function item() { return 'item'; }",
                 ),
             ],
-            manifests: vec![("package.json", r#"{"name":"starter-vite","private":true}"#)],
+            support_files: vec![("package.json", r#"{"name":"starter-vite","private":true}"#)],
             edges: vec![(0, 1), (1, 2), (2, 3), (3, 4), (2, 5), (5, 6)],
         },
         Fixture {
@@ -173,7 +173,7 @@ fn fixtures() -> Vec<Fixture> {
                     "export function item() { return 'item'; }",
                 ),
             ],
-            manifests: vec![("package.json", r#"{"name":"starter-nest","private":true}"#)],
+            support_files: vec![("package.json", r#"{"name":"starter-nest","private":true}"#)],
             edges: vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)],
         },
         Fixture {
@@ -205,7 +205,7 @@ fn fixtures() -> Vec<Fixture> {
                     "package com.example.model; public class Item { public static void make() {} }",
                 ),
             ],
-            manifests: vec![(
+            support_files: vec![(
                 "pom.xml",
                 "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId><artifactId>starter</artifactId><version>1</version><build><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build></project>",
             )],
@@ -239,16 +239,20 @@ fn fixtures() -> Vec<Fixture> {
                     "shared",
                     "def item():\n    return 'item'\n",
                 ),
-                ("app/__init__.py", "bootstrap", ""),
-                ("app/routers/__init__.py", "routers", ""),
-                ("app/services/__init__.py", "services", ""),
-                ("app/repositories/__init__.py", "persistence", ""),
-                ("app/models/__init__.py", "shared", ""),
             ],
-            manifests: vec![(
-                "pyproject.toml",
-                "[project]\nname='starter-fastapi'\nversion='0.1.0'\n",
-            )],
+            support_files: vec![
+                (
+                    "pyproject.toml",
+                    "[project]\nname='starter-fastapi'\nversion='0.1.0'\n",
+                ),
+                // Empty package markers have no observed edges: only assignment
+                // coverage, not their specific layer, is checked by the CLI.
+                ("app/__init__.py", ""),
+                ("app/routers/__init__.py", ""),
+                ("app/services/__init__.py", ""),
+                ("app/repositories/__init__.py", ""),
+                ("app/models/__init__.py", ""),
+            ],
             edges: vec![(0, 1), (1, 2), (2, 3), (3, 4)],
         },
         Fixture {
@@ -274,15 +278,17 @@ fn fixtures() -> Vec<Fixture> {
                     "shared",
                     "def item():\n    return 'item'\n",
                 ),
-                ("src/shop/__init__.py", "entry", ""),
-                ("src/shop/services/__init__.py", "services", ""),
-                ("src/shop/storage/__init__.py", "storage", ""),
-                ("src/shop/models/__init__.py", "shared", ""),
             ],
-            manifests: vec![(
-                "pyproject.toml",
-                "[project]\nname='starter-shop'\nversion='0.1.0'\n[tool.setuptools.packages.find]\nwhere=['src']\n",
-            )],
+            support_files: vec![
+                (
+                    "pyproject.toml",
+                    "[project]\nname='starter-shop'\nversion='0.1.0'\n[tool.setuptools.packages.find]\nwhere=['src']\n",
+                ),
+                ("src/shop/__init__.py", ""),
+                ("src/shop/services/__init__.py", ""),
+                ("src/shop/storage/__init__.py", ""),
+                ("src/shop/models/__init__.py", ""),
+            ],
             edges: vec![(0, 1), (1, 2), (2, 3)],
         },
     ]
@@ -312,25 +318,26 @@ fn rules_starter_templates_validate_documented_toml_and_observed_edges() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     fs::create_dir(&home).unwrap();
-    let blocks: Vec<_> = DOC
-        .split("```toml\n")
-        .skip(1)
-        .map(|part| part.split("```").next().unwrap())
-        .collect();
     let fixtures = fixtures();
-    assert_eq!(blocks.len(), 7);
-    assert_eq!(fixtures.len(), blocks.len());
+    assert_eq!(fixtures.len(), 7);
+    assert_eq!(DOC.matches("```toml\n").count(), fixtures.len());
     assert!(include_str!("../../docs/rules.md").contains("(rules-starter-templates.md)"));
 
-    for (index, (fixture, config)) in fixtures.iter().zip(blocks).enumerate() {
+    for (index, fixture) in fixtures.iter().enumerate() {
         let name = fixture.name;
-        assert!(DOC.contains(&format!("## {name}\n")));
+        let heading = format!("\n## {name}\n");
+        assert_eq!(DOC.matches(&heading).count(), 1, "{name}: unique heading");
+        let section = DOC.split_once(&heading).unwrap().1;
+        let section = section.split("\n## ").next().unwrap();
+        assert_eq!(section.matches("```toml\n").count(), 1, "{name}: one template");
+        let config = section.split_once("```toml\n").unwrap().1;
+        let config = config.split_once("```").expect("closed TOML fence").0;
         trellis::rules::parse(config).unwrap();
         let root = temp.path().join(format!("project-{index}"));
         for (path, _, text) in &fixture.sources {
             write(&root, path, text);
         }
-        for (path, text) in &fixture.manifests {
+        for (path, text) in &fixture.support_files {
             write(&root, path, text);
         }
         write(&root, ".trellis/rules.toml", config);
