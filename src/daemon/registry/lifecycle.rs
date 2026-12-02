@@ -261,6 +261,8 @@ impl CheckoutRegistry {
         // Expired clients disconnect at their deadline, not at this tick.
         let expired_at = self.expire_browsers(now);
         self.update_exit_deadline(expired_at.unwrap_or(now));
+        // Hook sessions not polled for an hour end here, at their deadline (#1463).
+        self.hook_sessions.expire(now);
         let due: Vec<_> = self
             .entries
             .iter()
@@ -353,7 +355,7 @@ impl CheckoutRegistry {
         self.entries
             .values()
             .flat_map(|entry| [entry.release_at, entry.browser_until])
-            .chain([self.idle_exit_at])
+            .chain([self.idle_exit_at, self.hook_sessions.next_expiry()])
             .flatten()
             .filter(|at| *at > now)
             .min()

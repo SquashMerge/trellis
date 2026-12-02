@@ -1,6 +1,7 @@
 //! Bounded read-only MCP protocol and single-connection stdio transport.
 pub mod architecture;
 pub mod catalog;
+pub mod event_prompt;
 pub mod events;
 #[cfg(test)]
 mod find_trigram_tests;

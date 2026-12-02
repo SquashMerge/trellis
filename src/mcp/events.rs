@@ -789,6 +789,16 @@ impl Subscription {
         self.kind
     }
 
+    /// Whether the kind was read since this subscription began, so that a later change is
+    /// pending for it (#1463).
+    pub fn baselined(&self) -> bool {
+        self.hub
+            .lock()
+            .subscribers
+            .get(&self.id)
+            .is_some_and(|subscriber| subscriber.baseline.is_some())
+    }
+
     /// The occurrences pending since this subscription's baseline, which advances to now.
     pub fn take(&self) -> Vec<Value> {
         let mut hub = self.hub.lock();
