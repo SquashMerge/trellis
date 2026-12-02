@@ -1237,48 +1237,6 @@ fn base_workspace_path(raw: &str) -> Result<PathBuf> {
     }
 }
 
-#[cfg(test)]
-mod base_workspace_path_tests {
-    use super::base_workspace_path;
-
-    /// #1459 review: a symlinked final component is refused under every spelling, and a
-    /// directory's spellings all name the directory.
-    #[test]
-    fn a_final_symlink_is_refused_however_it_is_spelled() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().canonicalize().unwrap().join("worktree");
-        std::fs::create_dir(&dir).unwrap();
-        let alias = dir.with_file_name("alias");
-        std::os::unix::fs::symlink(&dir, &alias).unwrap();
-        let alias = alias.to_str().unwrap();
-        for spelling in [alias.to_owned(), format!("{alias}/"), format!("{alias}/.")] {
-            let error = base_workspace_path(&spelling).unwrap_err().to_string();
-            assert!(
-                error.starts_with("base_workspace_not_checkout: "),
-                "{spelling}: {error}"
-            );
-        }
-        let plain = dir.to_str().unwrap();
-        for spelling in [plain.to_owned(), format!("{plain}/"), format!("{plain}/./")] {
-            assert_eq!(base_workspace_path(&spelling).unwrap(), dir, "{spelling}");
-        }
-        let parent = format!("{plain}/../worktree");
-        assert!(base_workspace_path(&parent).is_err());
-        assert!(
-            base_workspace_path("relative/path")
-                .unwrap_err()
-                .to_string()
-                .starts_with("invalid_argument: ")
-        );
-        assert!(
-            base_workspace_path(&format!("{plain}/missing"))
-                .unwrap_err()
-                .to_string()
-                .starts_with("base_workspace_not_found: ")
-        );
-    }
-}
-
 /// #1459: the base worktree's first head, waited for as the head's is. A base whose index
 /// cannot answer is `base_workspace_unavailable`, with the cause.
 fn await_base_first_head(
@@ -1396,6 +1354,48 @@ fn await_first_head(
             deadline
                 .min(last + CLI_FIRST_INDEX_PROGRESS)
                 .saturating_duration_since(now),
+        );
+    }
+}
+
+#[cfg(test)]
+mod base_workspace_path_tests {
+    use super::base_workspace_path;
+
+    /// #1459 review: a symlinked final component is refused under every spelling, and a
+    /// directory's spellings all name the directory.
+    #[test]
+    fn a_final_symlink_is_refused_however_it_is_spelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap().join("worktree");
+        std::fs::create_dir(&dir).unwrap();
+        let alias = dir.with_file_name("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let alias = alias.to_str().unwrap();
+        for spelling in [alias.to_owned(), format!("{alias}/"), format!("{alias}/.")] {
+            let error = base_workspace_path(&spelling).unwrap_err().to_string();
+            assert!(
+                error.starts_with("base_workspace_not_checkout: "),
+                "{spelling}: {error}"
+            );
+        }
+        let plain = dir.to_str().unwrap();
+        for spelling in [plain.to_owned(), format!("{plain}/"), format!("{plain}/./")] {
+            assert_eq!(base_workspace_path(&spelling).unwrap(), dir, "{spelling}");
+        }
+        let parent = format!("{plain}/../worktree");
+        assert!(base_workspace_path(&parent).is_err());
+        assert!(
+            base_workspace_path("relative/path")
+                .unwrap_err()
+                .to_string()
+                .starts_with("invalid_argument: ")
+        );
+        assert!(
+            base_workspace_path(&format!("{plain}/missing"))
+                .unwrap_err()
+                .to_string()
+                .starts_with("base_workspace_not_found: ")
         );
     }
 }
