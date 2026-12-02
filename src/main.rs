@@ -214,7 +214,8 @@ struct RulesArgs {
 enum RulesCommand {
     Check(RulesCheckArgs),
     /// New and fixed deviations between two retained revisions (#1373), under the
-    /// checkout's current rules file. Fails when the later revision adds a deviation.
+    /// checkout's current rules file, or (#1459) between another worktree's head and this
+    /// checkout, each under its own rules file. Fails when the later revision adds a deviation.
     Diff(RulesDiffArgs),
 }
 #[derive(Args)]
@@ -237,8 +238,12 @@ struct RulesDiffArgs {
     #[arg(long, default_value = "json", value_parser = ["json"])]
     format: String,
     /// The earlier revision, a full index generation:revision pair the index still retains.
-    #[arg(long)]
-    base: String,
+    #[arg(long, required_unless_present = "base_workspace")]
+    base: Option<String>,
+    /// Another Git worktree whose head is the earlier side (#1459), evaluated under its own
+    /// .trellis/rules.toml. The daemon indexes it as any checkout.
+    #[arg(long, conflicts_with = "base")]
+    base_workspace: Option<PathBuf>,
     /// The later revision, generation:revision; omitted means the admitted head.
     #[arg(long)]
     pin: Option<String>,

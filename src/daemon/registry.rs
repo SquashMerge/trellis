@@ -39,6 +39,7 @@ mod lifecycle;
 mod probes;
 mod registration;
 mod runtime_architecture;
+pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
 mod runtime_events;
 mod runtime_mcp;
@@ -1319,55 +1320,19 @@ fn common_identity_unattached_with_executable(
     {
         return Err(SelectionError::IdentityChanged);
     }
-    let mut child = std::process::Command::new(executable)
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| SelectionError::Unavailable)?;
-    let stdout = child.stdout.take().ok_or(SelectionError::Unavailable)?;
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut output = Vec::new();
-        let result = stdout.take(4097).read_to_end(&mut output);
-        let _ = sender.send(result.map(|_| output));
-    });
     let deadline = Instant::now() + Duration::from_millis(750);
-    let output = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(output)) if output.len() <= 4096 => output,
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // A descendant may keep stdout open after Git exits. Never join
-            // its reader past the same lookup deadline.
-            // At this scale, the detached reader may live until descendant stdout closes.
-            drop(reader);
-            return Err(SelectionError::Unavailable);
-        }
-    };
-    reader.join().map_err(|_| SelectionError::Unavailable)?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(
-                    Duration::from_millis(5)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SelectionError::Unavailable);
-            }
-        }
-    };
+    let RevParse {
+        status,
+        stdout: output,
+        ..
+    } = rev_parse(
+        executable,
+        root,
+        &["--path-format=absolute", "--git-common-dir"],
+        deadline,
+        false,
+    )
+    .ok_or(SelectionError::Unavailable)?;
     if !status.success() {
         return Err(SelectionError::Unavailable);
     }
@@ -1390,6 +1355,165 @@ fn common_identity_unattached_with_executable(
         return Err(SelectionError::Unavailable);
     }
     Ok((common.dev(), common.ino()))
+}
+
+/// One finished `git -C root rev-parse ARGS`: its exit status, its stdout of at most 4096
+/// bytes and, when asked for, its stderr of at most 4096 bytes.
+struct RevParse {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// A bounded read of one child pipe on its own thread: at most 4096 bytes, sent when the pipe
+/// closes. A pipe a descendant keeps open never blocks the caller past its deadline.
+fn bounded_pipe_reader(
+    pipe: impl std::io::Read + Send + 'static,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut output = Vec::new();
+        let result = pipe.take(4097).read_to_end(&mut output);
+        let _ = sender.send(result.map(|_| output));
+    });
+    (reader, receiver)
+}
+
+/// Runs `git -C root rev-parse ARGS` outside any inherited Git environment; `None` when it
+/// cannot start, or its exit and every pipe it is read through (stdout, and stderr if
+/// `stderr`) are not done by `deadline`. Nothing waits past the deadline: a pipe a descendant
+/// still holds is left to its detached reader.
+fn rev_parse(
+    executable: &Path,
+    root: &Path,
+    args: &[&str],
+    deadline: Instant,
+    stderr: bool,
+) -> Option<RevParse> {
+    let mut child = std::process::Command::new(executable)
+        .arg("-C")
+        .arg(root)
+        .arg("rev-parse")
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(if stderr {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .spawn()
+        .ok()?;
+    let readers: Vec<_> = [
+        child.stdout.take().map(bounded_pipe_reader),
+        child.stderr.take().map(bounded_pipe_reader),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut outputs = Vec::with_capacity(readers.len());
+    for (_, receiver) in &readers {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(output)) if output.len() <= 4096 => outputs.push(output),
+            _ => break,
+        }
+    }
+    if outputs.len() < readers.len() {
+        let _ = child.kill();
+        let _ = child.wait();
+        // A descendant may keep a pipe open after Git exits. Never join its reader past
+        // the lookup deadline: at this scale, the detached reader may live until that
+        // descendant's pipe closes.
+        drop(readers);
+        return None;
+    }
+    // Every reader has sent its last message, so each join is immediate.
+    for (reader, _) in readers {
+        reader.join().ok()?;
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut outputs = outputs.into_iter();
+    Some(RevParse {
+        status,
+        stdout: outputs.next()?,
+        stderr: outputs.next().unwrap_or_default(),
+    })
+}
+
+/// What Git says of a directory that has a `.git` entry (#1459).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeProbe {
+    /// Git takes the directory as the root of a worktree.
+    Root,
+    /// Git refuses it as a repository, or finds the worktree of an ancestor instead: proven.
+    NotWorktree,
+    /// The probe could not start or finish by its deadline, or failed some other way: it
+    /// proves nothing, and the caller may try again.
+    Unavailable,
+}
+
+/// #1459: whether `root`, a canonical directory, is a Git worktree root, by Git's own answer
+/// within at most 750 ms and never past `by`. A proven non-worktree is Git's own refusal, its
+/// whole stderr the one line `fatal: not a git repository…`, or a top level other than
+/// `root`. Any other failure, such as a bad config line, is `Unavailable`.
+pub fn probe_worktree_root(root: &Path, by: Instant) -> WorktreeProbe {
+    probe_worktree_root_with_executable(root, by, &crate::testing::git_executable())
+}
+
+fn probe_worktree_root_with_executable(
+    root: &Path,
+    by: Instant,
+    executable: &Path,
+) -> WorktreeProbe {
+    let deadline = by.min(Instant::now() + Duration::from_millis(750));
+    let Some(answer) = rev_parse(executable, root, &["--show-toplevel"], deadline, true) else {
+        return WorktreeProbe::Unavailable;
+    };
+    if !answer.status.success() {
+        let refused = std::str::from_utf8(&answer.stderr).is_ok_and(|text| {
+            let mut lines = text.lines();
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("fatal: not a git repository"))
+                && lines.next().is_none()
+        });
+        return if refused {
+            WorktreeProbe::NotWorktree
+        } else {
+            WorktreeProbe::Unavailable
+        };
+    }
+    let Ok(text) = std::str::from_utf8(&answer.stdout) else {
+        return WorktreeProbe::Unavailable;
+    };
+    match fs::canonicalize(text.trim_end_matches('\n')) {
+        Ok(top) if top == root => WorktreeProbe::Root,
+        Ok(_) => WorktreeProbe::NotWorktree,
+        Err(_) => WorktreeProbe::Unavailable,
+    }
 }
 
 #[cfg(test)]

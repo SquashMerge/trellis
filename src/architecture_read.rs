@@ -28,6 +28,15 @@ const ENDPOINTS_LIMITATION: &str = "Endpoints are structural matches of register
 /// The note of a checkout whose interfaces were not extracted (#851).
 const ENDPOINTS_NOT_EXTRACTED: &str = "not extracted: fewer than two apps";
 
+/// One side of a rules diff: the read it is evaluated in, its rules file and its core, and
+/// (#1459) its worktree root when the two sides are different worktrees.
+pub(crate) struct DiffInput<'a> {
+    pub(crate) response: &'a EvidenceResponse,
+    pub(crate) config: &'a crate::rules::Config,
+    pub(crate) core: &'a ArchitectureCore,
+    pub(crate) workspace: Option<&'a str>,
+}
+
 impl EvidenceResponse {
     /// The checked arguments of one architecture operation.
     pub(crate) fn architecture_arguments(
@@ -51,8 +60,13 @@ impl EvidenceResponse {
                 .transpose()
         };
         let pin = pin_field("expectedBasis")?;
-        // #1373: a diff compares the pinned revision with `base`, which it requires.
+        // #1373: a diff compares the pinned revision with `base`, which it requires, unless
+        // (#1459) its base is another worktree's head, named by `baseWorkspace`.
         let base = match kind {
+            "diff" if arguments.get("baseWorkspace").is_some() => {
+                ensure!(arguments.get("base").is_none(), "invalid_request: base");
+                None
+            }
             "diff" => Some(pin_field("base")?.context("invalid_request: base")?),
             _ => None,
         };
@@ -172,18 +186,36 @@ impl EvidenceResponse {
         head: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
+        let side = |core| DiffInput {
+            response: self,
+            config,
+            core,
+            workspace: None,
+        };
+        Self::rules_diff_of(parsed, side(base), side(head), check)
+    }
+
+    /// A rules diff of two sides, each evaluated as `rules check` evaluates it in its own
+    /// read, under its own rules file, then compared. Across two worktrees (#1459) each side
+    /// is its worktree's read.
+    pub(crate) fn rules_diff_of(
+        parsed: &ArchitectureArguments,
+        base: DiffInput<'_>,
+        head: DiffInput<'_>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
         let mut evaluated = Vec::with_capacity(2);
-        for core in [base, head] {
+        for input in [&base, &head] {
             let mut side = parsed.clone();
-            side.pin = Some(core.pin);
+            side.pin = Some(input.core.pin);
             side.base = None;
             side.sample_limit = crate::rules::DIFF_EVIDENCE;
-            evaluated.push(self.architecture_response_at(
+            evaluated.push(input.response.architecture_response_at(
                 "check",
                 &serde_json::Value::Null,
                 &side,
-                Some(config),
-                core,
+                Some(input.config),
+                input.core,
                 check,
             )?);
         }
@@ -192,11 +224,13 @@ impl EvidenceResponse {
         crate::rules::diff(
             crate::rules::DiffSide {
                 check: &before,
-                standing: base.semantic_standing(),
+                standing: base.core.semantic_standing(),
+                workspace: base.workspace,
             },
             crate::rules::DiffSide {
                 check: &after,
-                standing: head.semantic_standing(),
+                standing: head.core.semantic_standing(),
+                workspace: head.workspace,
             },
             check,
         )

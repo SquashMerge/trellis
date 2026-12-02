@@ -810,3 +810,89 @@ mod auto_run_admission {
         );
     }
 }
+
+/// #1459 review: the worktree probe reads stdout and stderr under one deadline. A Git that
+/// answers and exits while a descendant keeps only its stderr open proves nothing: the probe
+/// is `Unavailable` at its deadline, not `Root` once the descendant lets go.
+#[test]
+fn worktree_probe_bounds_a_stderr_a_descendant_keeps_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    git(temp.path(), &["init", "--quiet", root.to_str().unwrap()]);
+    let root = root.canonicalize().unwrap();
+    let executable = temp.path().join("stderr-held-git");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\n/bin/sleep 5 >/dev/null </dev/null &\nprintf '%s\\n' '{}'\nexit 0\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        probe_worktree_root_with_executable(
+            &root,
+            start + crate::testing::HANG_BACKSTOP,
+            &executable
+        ),
+        WorktreeProbe::Unavailable
+    );
+    assert!(start.elapsed() < crate::testing::HANG_BACKSTOP);
+    // The same answer with every pipe closed is the root.
+    fs::write(
+        &executable,
+        format!("#!/bin/sh\nprintf '%s\\n' '{}'\nexit 0\n", root.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        probe_worktree_root_with_executable(
+            &root,
+            Instant::now() + crate::testing::HANG_BACKSTOP,
+            &executable
+        ),
+        WorktreeProbe::Root
+    );
+}
+
+/// #1459 review: only Git's own refusal, `fatal: not a git repository`, proves a
+/// non-worktree. A real checkout whose included config is malformed, under a directory named
+/// `not a git repository`, fails with a bad-config line naming that path: `Unavailable`.
+#[test]
+fn worktree_probe_proves_a_non_worktree_only_by_gits_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let by = || Instant::now() + crate::testing::HANG_BACKSTOP;
+    let root = temp.path().join("checkout");
+    git(temp.path(), &["init", "--quiet", root.to_str().unwrap()]);
+    let root = root.canonicalize().unwrap();
+    assert_eq!(probe_worktree_root(&root, by()), WorktreeProbe::Root);
+    let nested = root.join("src");
+    fs::create_dir(&nested).unwrap();
+    assert_eq!(
+        probe_worktree_root(&nested, by()),
+        WorktreeProbe::NotWorktree
+    );
+    let empty = temp.path().join("empty-git");
+    fs::create_dir_all(empty.join(".git")).unwrap();
+    let empty = empty.canonicalize().unwrap();
+    assert_eq!(
+        probe_worktree_root(&empty, by()),
+        WorktreeProbe::NotWorktree
+    );
+
+    let misleading = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("not a git repository");
+    fs::create_dir(&misleading).unwrap();
+    let included = misleading.join("invalid.config");
+    fs::write(&included, "[core\n").unwrap();
+    git(
+        &root,
+        &["config", "include.path", included.to_str().unwrap()],
+    );
+    assert_eq!(probe_worktree_root(&root, by()), WorktreeProbe::Unavailable);
+}

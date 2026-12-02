@@ -24,6 +24,7 @@ published fails as any stale pin does: `revision_conflict` or `pin_expired`. It 
 back to another revision, and no partial result is returned. Optional source `paths`
 globs select the same sources on both sides. A missing rules file is `rules_not_found`,
 and an invalid one is the located `invalid_rules`.
+*Amended by [#1459: the rules diff against another worktree](1459-base-workspace.md): `--base-workspace` takes the base from another worktree's head, each side under its own rules file.*
 
 ```sh
 trellis rules diff --format json --workspace /absolute/checkout --base GENERATION:REVISION [--pin GENERATION:REVISION] [--path GLOB]...
@@ -117,6 +118,7 @@ Side = {status:"conforms"|"deviates"|"unknown",excepted:boolean,referenceCount:U
   revisions and rules file always give the same answer.
 - Before the evidence conditions split off `unconfirmed`, the identities of `new`, `fixed`
   and `unchanged` are exactly the deviating sets of the two `rules check` answers, compared.
+*Amended by [#1459: the rules diff against another worktree](1459-base-workspace.md): across worktrees the answer adds `baseWorkspace`, and each hint names its side's worktree.*
 
 ## Computation and limits
 
