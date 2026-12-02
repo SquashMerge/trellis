@@ -831,4 +831,12 @@ mod app_scope_tests;
 mod access_tests;
 
 #[cfg(test)]
-mod inheritance_tests;
+pub(crate) mod inheritance_tests;
+
+/// The `within` call classifier of `snapshot`, as a rules part builds it (#1266).
+#[cfg(test)]
+pub(crate) fn call_oracle_for_tests(
+    snapshot: &crate::references::Snapshot,
+) -> Box<dyn crate::references::CallClassifier> {
+    Box::new(inheritance::build(snapshot, &mut Work::new(usize::MAX), 2, &mut || Ok(())).unwrap())
+}

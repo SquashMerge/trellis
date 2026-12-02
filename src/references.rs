@@ -180,7 +180,7 @@ impl ReferenceBase {
                     + source
                         .edges
                         .values()
-                        .map(|edge| edge.calls.len() + edge.others.len())
+                        .map(|edge| edge.calls.len() + edge.others.len() + edge.witnesses.len())
                         .sum::<usize>();
                 (sites + held, spare + source.spare_capacity())
             })
@@ -196,6 +196,8 @@ impl SourceReferences {
             edge.calls.shrink_to_fit();
             edge.others.shrink_to_fit();
             edge.call_facts.shrink_to_fit();
+            edge.witnesses.shrink_to_fit();
+            edge.witness_counts = BTreeMap::new();
         }
     }
 
@@ -210,6 +212,8 @@ impl SourceReferences {
                         - edge.others.len()
                         + edge.call_facts.capacity()
                         - edge.call_facts.len()
+                        + edge.witnesses.capacity()
+                        - edge.witnesses.len()
                 })
                 .sum::<usize>()
     }
@@ -225,7 +229,19 @@ struct EdgeSites {
     others: Vec<Site>,
     /// Every call site of an edge to a module, unsampled (#1266).
     call_facts: Vec<CallFact>,
+    /// Call sites to a module past the call sample, kept as evidence a `within` access rule
+    /// can show (#1266): for each distinct owner, target and anonymous flag, the first
+    /// sites up to the sample limit, counting those in `calls`. A call's class depends on
+    /// those three alone, so the first judged calls of the edge, up to the sample limit, are
+    /// always kept here or in `calls`.
+    witnesses: Vec<Site>,
+    /// How many calls of each key the edge has seen while its source resolves.
+    witness_counts: BTreeMap<WitnessKey, usize>,
 }
+
+/// What a call's class depends on (#1266): its owner, its bound target and whether it is in
+/// a Java anonymous class body.
+type WitnessKey = (Option<u32>, Option<(Arc<DocumentKey>, Arc<str>)>, bool);
 /// What a site is: the closed `relationKind` vocabulary.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1810,13 +1826,31 @@ fn record_site(
                 ordinal: u32::try_from(site.ordinal).unwrap_or(u32::MAX),
             });
         }
-        let sample = if site.relation_kind == RelationKind::Call {
+        let call = site.relation_kind == RelationKind::Call;
+        // #1266: the first calls of each class key past the sample stay as witnesses.
+        let key_seen = if native && call {
+            let seen = edge
+                .witness_counts
+                .entry((
+                    site.owner_index,
+                    site.target_declaration.clone(),
+                    site.anonymous,
+                ))
+                .or_insert(0);
+            *seen += 1;
+            Some(*seen)
+        } else {
+            None
+        };
+        let sample = if call {
             &mut edge.calls
         } else {
             &mut edge.others
         };
         if sample.len() < sample_limit {
             sample.push(site.clone());
+        } else if key_seen.is_some_and(|seen| seen <= sample_limit) {
+            edge.witnesses.push(site.clone());
         }
     }
     if let Some(reason) = resolution.residual {
@@ -2051,7 +2085,11 @@ impl ReferenceBase {
                             }
                         }
                     }
-                    calls.sites = in_order(|part| &part.calls)
+                    // Judged first, from the sampled calls and the witnesses of each key.
+                    let mut candidates: Vec<&Site> = in_order(|part| &part.calls);
+                    candidates.extend(in_order(|part| &part.witnesses));
+                    candidates.sort_by_key(|site| site.ordinal);
+                    calls.sites = candidates
                         .into_iter()
                         .filter(|site| judged.contains(&site.ordinal))
                         .take(sample_limit)

@@ -141,8 +141,10 @@ impl CallOracle {
 /// The self type of a Rust impl, as its syntax spells it.
 #[derive(Debug)]
 enum SelfType {
-    /// The name leaf of a path or generic type.
-    Leaf(Leaf),
+    /// The name leaf of a path or generic type, and whether the impl applies to every type
+    /// of that name: true unless its type arguments are not all unbounded type parameters of
+    /// the impl (`impl T for X<u8>`, or `impl<U: Clone> T for X<U>`).
+    Leaf(Leaf, bool),
     /// A primitive: no checkout type.
     Primitive,
     /// A type parameter of the impl, or a shape whose type is not one name.
@@ -216,7 +218,59 @@ fn self_type(impl_node: tree_sitter::Node<'_>, source: &str) -> SelfType {
     {
         return SelfType::Open;
     }
-    name_leaf(node).map_or(SelfType::Open, SelfType::Leaf)
+    name_leaf(node).map_or(SelfType::Open, |leaf| {
+        SelfType::Leaf(leaf, universal(impl_node, node, source))
+    })
+}
+
+/// Whether an impl whose self type is `node` applies to every type of that name: the self
+/// type has no type arguments, or each is a distinct type or lifetime parameter of the impl
+/// with no bound, and the impl has no where clause.
+fn universal(impl_node: tree_sitter::Node<'_>, node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let arguments = match node.kind() {
+        "type_identifier" | "scoped_type_identifier" => return true,
+        "generic_type" => match node.child_by_field_name("type_arguments") {
+            Some(arguments) => arguments,
+            None => return true,
+        },
+        _ => return false,
+    };
+    let mut cursor = impl_node.walk();
+    if impl_node
+        .named_children(&mut cursor)
+        .any(|child| child.kind() == "where_clause")
+    {
+        return false;
+    }
+    // The impl's parameters with no bound: type names and lifetimes.
+    let mut free = BTreeSet::new();
+    if let Some(parameters) = impl_node.child_by_field_name("type_parameters") {
+        let mut cursor = parameters.walk();
+        for parameter in parameters.named_children(&mut cursor) {
+            let name = match parameter.kind() {
+                "type_identifier" | "lifetime" => Some(parameter),
+                "type_parameter" | "lifetime_parameter"
+                    if parameter.child_by_field_name("bounds").is_none() =>
+                {
+                    parameter
+                        .child_by_field_name("name")
+                        .or_else(|| parameter.named_child(0))
+                }
+                _ => None,
+            };
+            if let Some(text) = name.and_then(|name| source.get(name.byte_range())) {
+                free.insert(text);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut cursor = arguments.walk();
+    arguments.named_children(&mut cursor).all(|argument| {
+        matches!(argument.kind(), "type_identifier" | "lifetime")
+            && source
+                .get(argument.byte_range())
+                .is_some_and(|name| free.contains(name) && seen.insert(name))
+    })
 }
 
 fn headers(
@@ -272,17 +326,7 @@ fn headers(
             )),
             ("implementation", None) => impls.push((i, SelfType::Open, Some(None))),
             ("type", Some(node)) if node.kind() == "trait_item" => {
-                let mut bounds = Vec::new();
-                if let Some(list) = node.child_by_field_name("bounds") {
-                    let mut cursor = list.walk();
-                    for bound in list.named_children(&mut cursor) {
-                        if matches!(bound.kind(), "lifetime" | "removed_trait_bound") {
-                            continue;
-                        }
-                        bounds.push(name_leaf(bound));
-                    }
-                }
-                traits.push((i, Some(bounds)));
+                traits.push((i, Some(trait_bounds(node, source))));
             }
             // A Rust type whose syntax is unknown may be a trait with unknown bounds.
             ("type", None) => traits.push((i, None)),
@@ -291,6 +335,45 @@ fn headers(
         Ok(())
     })?;
     Ok(Headers::Rust { impls, traits })
+}
+
+/// The name leaves of a Rust trait's supertraits: its `bounds`, and the bounds of each
+/// `where Self: ...` predicate. A `None` is a supertrait whose name this read cannot find: a
+/// bound of an unsupported shape, or a where predicate on a type that only mentions `Self`
+/// (such as `&'a Self` or `Box<Self>`), which leaves the trait incomplete.
+fn trait_bounds(node: tree_sitter::Node<'_>, source: &str) -> Vec<Option<Leaf>> {
+    fn add(leaves: &mut Vec<Option<Leaf>>, list: tree_sitter::Node<'_>) {
+        let mut cursor = list.walk();
+        for bound in list.named_children(&mut cursor) {
+            if matches!(bound.kind(), "lifetime" | "removed_trait_bound") {
+                continue;
+            }
+            leaves.push(name_leaf(bound));
+        }
+    }
+    let mut leaves = Vec::new();
+    if let Some(list) = node.child_by_field_name("bounds") {
+        add(&mut leaves, list);
+    }
+    let mut cursor = node.walk();
+    for clause in node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "where_clause")
+    {
+        let mut predicates = clause.walk();
+        for predicate in clause.named_children(&mut predicates) {
+            let left = predicate
+                .child_by_field_name("left")
+                .and_then(|left| source.get(left.byte_range()));
+            match (left, predicate.child_by_field_name("bounds")) {
+                (Some("Self"), Some(list)) => add(&mut leaves, list),
+                // A predicate on another parameter bounds no supertrait.
+                (Some(left), _) if !left.contains("Self") => {}
+                _ => leaves.push(None),
+            }
+        }
+    }
+    leaves
 }
 
 /// A resolved Rust header leaf.
@@ -429,7 +512,7 @@ pub(super) fn build(
                 };
                 for (decl, self_type, trait_leaf) in impls {
                     let self_id = match self_type {
-                        SelfType::Leaf(leaf) => match resolve(*leaf) {
+                        SelfType::Leaf(leaf, _) => match resolve(*leaf) {
                             Resolved::Type(t) => Ok(Some(t)),
                             Resolved::External => Ok(None),
                             Resolved::Missing => Err(()),
@@ -437,6 +520,7 @@ pub(super) fn build(
                         SelfType::Primitive => Ok(None),
                         SelfType::Open => Err(()),
                     };
+                    let applies_to_all = matches!(self_type, SelfType::Leaf(_, true));
                     impl_selves.insert((doc_id, *decl), self_id.ok().flatten());
                     let Some(trait_leaf) = trait_leaf else {
                         continue;
@@ -448,6 +532,11 @@ pub(super) fn build(
                     };
                     match (self_id, trait_id) {
                         (_, None) | (Ok(None), _) => {}
+                        // An impl for only some types of that name (`X<u8>`) proves nothing
+                        // about a caller's `X<String>`: X's closure is incomplete.
+                        (Ok(Some(x)), Some(Some(_))) if !applies_to_all => {
+                            incomplete.insert(x);
+                        }
                         (Ok(Some(x)), Some(Some(t))) => supers.entry(x).or_default().push(t),
                         (Ok(Some(x)), Some(None)) => {
                             incomplete.insert(x);

@@ -59,7 +59,9 @@ layers aren't judged.
 **Calls within a layer.** With `within = "forbid_calls"`, an edge between two different
 files of the same selected layer is one instance when it has at least one judged call. It
 `deviates`. Its `referenceCount` and `kindCounts.call` count only its judged calls (the
-other `kindCounts` are 0), and its evidence is a sample of those call sites. In a rule
+other `kindCounts` are 0), and its evidence is those call sites, in site order: the first
+judged calls of the pair, whatever calls that are not judged come before them, so a
+deviation always has its witness and `omittedEvidence` stays exact. In a rule
 that selects several layers, an edge within one of them is judged by `within`, and an edge
 between two of them by the mode.
 
@@ -78,12 +80,18 @@ count. Each call is judged, exempt, or not judged:
   - For Java, JavaScript, TypeScript and Python these are the selected producer's
     `extends`/`implements` relationships.
   - For Rust they are the trait of every `impl Trait for X`, and the supertraits of each such
-    trait, proved by the producer's bindings of the impl and trait headers.
+    trait (its bounds, and the bounds of each `where Self: ...` predicate), proved by the
+    producer's bindings of the impl and trait headers. An impl counts only when it applies to
+    every type of its self type's name: `impl T for X` or `impl<A> T for X<A>`, not
+    `impl T for X<u8>`, a bounded parameter or a where clause, which leave X's closure
+    incomplete.
   - A Rust trait's default or declared method is a member of the trait. A method of
     `impl T for Y` is a member of `Y`.
 - **Not judged:** the caller is inside a type, and either the call has no bound internal
   target, or the closure is incomplete: a type in it has a base clause with no relationship
-  or binding, or its document has no current selected producer evidence. A Rust trait that
+  or binding, or its document has no current selected producer evidence, or a Rust trait
+  has a where predicate on a type that only mentions `Self` (such as `Box<Self>`). A Rust
+  trait that
   some impl implements for a type no binding proves (such as a blanket `impl<T> Trait for
   T`) may be inherited by any type, so a call to its members is not judged unless the
   caller's closure holds it. A caller inside a Java anonymous class body, whose type no
@@ -121,6 +129,7 @@ The `rules:v2` shape is unchanged.
 source `{language,path}` and portable destination, as for `$layers`
 ([#1373](1373-rules-diff.md#identity)): any instance with a destination is a pair.
 
-**Ratchet.** `tools/rules-ratchet.py` keys every deviating or excepted pair of a rule other
-than `$layers` by its rule as well as its source and destination, and counts an access-rule
+**Ratchet.** `tools/rules-ratchet.py` records every deviating or excepted pair of a rule
+other than `$layers` apart from the `$layers` pairs, keyed by its rule, its source path and
+its destination as JSON, so no two pairs share an identity. It counts an access-rule
 instance with an external package destination; `$external` rows stay uncounted.

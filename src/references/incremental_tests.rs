@@ -1152,3 +1152,76 @@ fn kept_rust_catalog_holds_no_spare_capacity() {
     let spliced = kept_prepare(&after, &kept_syntax, &dirty);
     assert_eq!(spliced.kept.as_ref().unwrap().spare_capacity_for_tests(), 0);
 }
+
+/// #1266 (Prime2's #1474 review): a source reused while only its caller's supertype's
+/// document changes is classified as a full build classifies it, because the classes come
+/// from the current snapshot, never from the reused source.
+#[test]
+fn a_reused_callers_classes_follow_a_changed_supertype_document() {
+    use crate::rules::inheritance_tests::{bind_call, produce, relate};
+    let root = tempfile::tempdir().unwrap();
+    let b_extends = "import { C } from './c';\nexport class B extends C {}\n";
+    let files = [
+        ("src/c.ts", "export class C {\n  m() {}\n}\n"),
+        ("src/b.ts", b_extends),
+        (
+            "src/a.ts",
+            "import { B } from './b';\nexport class A extends B {\n  run() { this.m(); }\n}\n",
+        ),
+    ];
+    let semantics = |snapshot: &mut Snapshot, b_relates: bool| {
+        produce(snapshot);
+        bind_call(snapshot, "src/a.ts", "m", ("src/c.ts", "m"));
+        relate(snapshot, "src/a.ts", "A", "extends", ("src/b.ts", "B"));
+        if b_relates {
+            relate(snapshot, "src/b.ts", "B", "extends", ("src/c.ts", "C"));
+        }
+    };
+    let classes = |base: &ReferenceBase, snapshot: &Snapshot| {
+        let oracle = crate::rules::call_oracle_for_tests(snapshot);
+        let projection = base
+            .select_classified(&[], None, None, &[], 5, Some(oracle.as_ref()), &mut || {
+                Ok(())
+            })
+            .unwrap();
+        let calls = projection.calls.unwrap();
+        let (index, _) = projection.data["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .find(|(_, edge)| {
+                edge["source"]["path"] == "src/a.ts" && edge["target"]["path"] == "src/c.ts"
+            })
+            .unwrap();
+        let edge = &calls[&(false, index)];
+        (edge.judged, edge.inherited, edge.unproven, edge.sites.len())
+    };
+    let mut before = parallel_tests::snapshot_in(root.path(), &files);
+    semantics(&mut before, true);
+    let base = full(&before, 2);
+    assert_eq!(classes(&base, &before), (0, 1, 0, 0));
+    // B no longer extends C: only b.ts changes.
+    let mut after =
+        parallel_tests::snapshot_in(root.path(), &[("src/b.ts", "export class B {}\n")]);
+    semantics(&mut after, false);
+    let b = document(&after, "src/b.ts");
+    let dirty = BTreeSet::from([after.documents[b].key.clone()]);
+    let result = replay(&after, &base, dirty, BTreeSet::new(), 2);
+    let a = result
+        .references
+        .identities
+        .iter()
+        .position(|identity| identity.path == "src/a.ts")
+        .unwrap();
+    assert!(
+        result.references.source_shared(a, &base, a),
+        "a.ts is reused"
+    );
+    let oracle = full(&after, 2);
+    assert_eq!(classes(&result.references, &after), (1, 0, 0, 1));
+    assert_eq!(
+        classes(&result.references, &after),
+        classes(&oracle, &after)
+    );
+}

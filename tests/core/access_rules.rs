@@ -105,6 +105,8 @@ fn a_scoped_npm_package_may_be_used_only_from_its_layer() {
         ),
         ("app/web/src/main.ts", import),
         ("app/web/src/ipc/client.ts", import),
+        // Acceptance 4: a test file is judged apart and never fails.
+        ("app/web/src/main.test.ts", import),
         (
             ".trellis/rules.toml",
             r#"version = 1
@@ -133,6 +135,16 @@ allow_only_from = ["ipc"]
         ]),
         "{check}"
     );
+    let tests: Vec<_> = check["testOnly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["rule"] == "tauri-only-in-ipc")
+        .collect();
+    assert_eq!(tests.len(), 1, "{check}");
+    assert_eq!(tests[0]["target"]["path"], "app/web/src/main.test.ts");
+    assert_eq!(tests[0]["status"], "deviates");
+    assert_eq!(tests[0]["unresolved"], json!(["test_only"]));
     let explained = explain(
         &store,
         pin,
@@ -222,4 +234,67 @@ within = "forbid_calls"
             .unwrap()
             .starts_with("Access rules: 0 unresolved references and 0 calls")
     }));
+}
+
+#[test]
+fn a_judged_call_after_fifty_unjudged_ones_keeps_its_witness() {
+    // Prime2's #1474 review: 50 calls that are not judged fill the edge's call sample
+    // before its one judged call; check, explain and the MCP sample still show it.
+    let mut a = String::from("pub struct X;\nimpl X {\n    pub fn run(&self) {\n");
+    for _ in 0..50 {
+        a.push_str("        crate::b::f();\n");
+    }
+    a.push_str("    }\n}\npub fn h() {\n    crate::b::g();\n}\n");
+    let (_state, _root, store, pin) = fixture(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", &a),
+        ("src/b.rs", "pub fn f() {}\npub fn g() {}\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.l]\norder = 1\npaths = [\"src/**\"]\n[[access_rules]]\nid = \"quiet\"\nselect = [{ layer = \"l\" }]\nwithin = \"forbid_calls\"\n",
+        ),
+    ]);
+    let check = read(&store, "check", json!({"expectedBasis":pin}));
+    assert_eq!(
+        instances(&check, "quiet"),
+        owned(&[("src/a.rs", "src/b.rs", "deviates")])
+    );
+    // Without producer evidence, the method's calls have no proved caller type.
+    assert!(
+        check["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line
+                .as_str()
+                .unwrap()
+                .starts_with("Access rules: 0 unresolved references and 50 calls")),
+        "{check}"
+    );
+    let row = check["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "quiet")
+        .unwrap()
+        .clone();
+    assert_eq!(row["referenceCount"], 1);
+    let evidence = row["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 1, "{row}");
+    assert_eq!(evidence[0]["spelling"], "crate::b::g");
+    let explained = explain(&store, pin, &check, "quiet", "src/a.rs");
+    assert_eq!(explained["instances"][0]["evidence"], row["evidence"]);
+    let mut payload = check.clone();
+    trellis::mcp::architecture::sample_evidence(
+        &mut payload,
+        trellis::mcp::architecture::CHECK_EVIDENCE_SAMPLE,
+    );
+    let sampled = payload["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "quiet")
+        .unwrap();
+    assert_eq!(sampled["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(sampled["omittedEvidence"], 0);
 }

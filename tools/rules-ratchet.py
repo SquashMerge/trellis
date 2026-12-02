@@ -17,10 +17,10 @@ with an `externalPackage` destination are left out of every figure, so a new
 (#1266): it judges which sources may use a package, so it is counted with its package.
 
 A pair of `$layers` is its source path and its destination path. A pair of any other rule
-is also keyed by its rule (#1266): its destination key is `[rule] destination`, where the
-destination is a module path, `language:package` for a package, or nothing for a
-declaration rule. So a `$layers` deviation and an access-rule deviation on one file pair are
-two pairs.
+(#1266) is kept apart, in maps keyed by its rule, then its source path, then its
+destination as JSON (`null` for a declaration rule): no `$layers` pair and no other rule's
+pair can share its identity. So a `$layers` deviation and an access-rule deviation on one
+file pair are two pairs.
 
 The run fails when deviating pairs, deviating references, partial files or unlayered
 files rise above the record, and when a deviating pair is measured that the record does
@@ -117,6 +117,10 @@ KEYS = (*RATCHETED, "comparablePairs", "conformingPairs", "unknownPairs")
 # and the unknown references from each source file, as {source path: references}. The
 # record keeps the last only for the sources of its deviating and excepted pairs.
 BY_PAIR, EXCEPTED = "deviatingReferencesByPair", "exceptedReferencesByPair"
+# The same for every rule other than `$layers` (#1266), as
+# {rule: {source path: {destination JSON: references}}}.
+BY_RULE, EXCEPTED_RULE = "deviatingReferencesByRule", "exceptedReferencesByRule"
+RULE_MAPS = {BY_PAIR: BY_RULE, EXCEPTED: EXCEPTED_RULE}
 BY_SOURCE = "unknownReferencesBySource"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
@@ -142,9 +146,9 @@ DESCRIPTION = {
             "unlayeredFiles is above this record, or when it measures a deviating pair "
             "that is not in deviatingReferencesByPair. It also fails as lost coverage, decided per "
             "pair: a pair in deviatingReferencesByPair or exceptedReferencesByPair "
-            "(source path, then destination path; for a rule other than $layers, the "
-            "destination key is \"[rule] destination\", the destination a module path, "
-            "language:package or empty, #1266) has fewer references than that map "
+            "(source path, then destination path), or a pair of another rule in "
+            "deviatingReferencesByRule or exceptedReferencesByRule (rule, then source "
+            "path, then the destination as JSON, #1266), has fewer references than that map "
             "records for it, or is gone from it, while its source file has more "
             "unknown references than unknownReferencesBySource records for it. Any "
             "other rise in unknown references is a notice, and so is any other change "
@@ -249,20 +253,33 @@ def is_external(row):
             and row["rule"].startswith("$"))
 
 
-def destination_key(row):
-    """The key of an instance's destination in a pair map: the destination path for
-    `$layers`, and for any other rule `[rule] destination` (#1266), whose destination is a
-    module path, `language:package` for a package, or empty for a declaration rule."""
+def destination_json(row):
+    """A rule other than `$layers`'s destination key (#1266): its portable destination as
+    JSON with sorted keys, `{language, path}` for a module, the package tuple for a package
+    and `null` for a declaration rule."""
     destination = row["destination"]
-    if row["rule"] == "$layers":
-        return destination["path"]
     if destination is None:
-        portable = ""
+        portable = None
     elif destination.get("kind") == "externalPackage":
-        portable = f"{destination['language']}:{destination['package']}"
+        portable = {key: destination[key]
+                    for key in ("kind", "language", "package", "standardLibrary")}
     else:
-        portable = destination["path"]
-    return f"[{row['rule']}] {portable}".rstrip()
+        portable = {"language": destination["language"], "path": destination["path"]}
+    return json.dumps(portable, sort_keys=True, separators=(",", ":"))
+
+
+def source_of(pair):
+    """A pair's source path: `(source, destination)` for `$layers`, and
+    `(rule, source, destination)` for any other rule."""
+    return pair[0] if len(pair) == 2 else pair[1]
+
+
+def label(pair):
+    """How a line names a pair."""
+    if len(pair) == 2:
+        return f"{pair[0]} -> {pair[1]}"
+    rule, source, destination = pair
+    return f"{source} -> {destination} [rule {rule}]"
 
 
 # The synthetic cohort templates (owner ruling 2026-11-19, #1236): fixtures the cohort
@@ -302,10 +319,17 @@ def summarize(payload):
                   if each.get("kind") != "externalPackage"}
     unlayered = sorted({row["target"]["path"] for row in first_party} & unassigned)
     by_pair, by_excepted, by_source = {}, {}, {}
-    for rows, into in ((deviating, by_pair), (excepted, by_excepted)):
+    by_rule, by_excepted_rule = {}, {}
+    for rows, into, into_rule in ((deviating, by_pair, by_rule),
+                                  (excepted, by_excepted, by_excepted_rule)):
         for row in rows:
-            destinations = into.setdefault(row["target"]["path"], {})
-            destination = destination_key(row)
+            if row["rule"] == "$layers":
+                destinations = into.setdefault(row["target"]["path"], {})
+                destination = row["destination"]["path"]
+            else:
+                destinations = into_rule.setdefault(row["rule"], {}).setdefault(
+                    row["target"]["path"], {})
+                destination = destination_json(row)
             destinations[destination] = destinations.get(destination, 0) + row["referenceCount"]
     for row in unknown:
         source = row["target"]["path"]
@@ -321,6 +345,8 @@ def summarize(payload):
         "unknownPairs": len(unknown),
         BY_PAIR: by_pair,
         EXCEPTED: by_excepted,
+        BY_RULE: by_rule,
+        EXCEPTED_RULE: by_excepted_rule,
         BY_SOURCE: by_source,
         UNLAYERED: unlayered,
     }, (len(instances) - len(internal), len(internal) - len(first_party))
@@ -331,10 +357,21 @@ DEVIATIONS = ("deviatingPairs", "deviatingReferences")
 
 def pairs(figures, key=BY_PAIR):
     """The deviating pairs, or with `key` EXCEPTED the excepted ones, as
-    {(source, destination): references}."""
-    return {(source, destination): references
-            for source, destinations in figures[key].items()
-            for destination, references in destinations.items()}
+    {(source, destination): references} for `$layers` and
+    {(rule, source, destination): references} for any other rule (#1266)."""
+    found = {(source, destination): references
+             for source, destinations in figures[key].items()
+             for destination, references in destinations.items()}
+    found.update({(rule, source, destination): references
+                  for rule, sources in figures.get(RULE_MAPS[key], {}).items()
+                  for source, destinations in sources.items()
+                  for destination, references in destinations.items()})
+    return found
+
+
+def pair_sources(figures):
+    """The source paths of every deviating and excepted pair."""
+    return {source_of(pair) for key in (BY_PAIR, EXCEPTED) for pair in pairs(figures, key)}
 
 
 def recorded(figures):
@@ -344,7 +381,11 @@ def recorded(figures):
     maps = {key: {source: dict(sorted(destinations.items()))
                   for source, destinations in sorted(figures[key].items())}
             for key in (BY_PAIR, EXCEPTED)}
-    sources = sorted({*maps[BY_PAIR], *maps[EXCEPTED]})
+    for key in (BY_RULE, EXCEPTED_RULE):
+        maps[key] = {rule: {source: dict(sorted(destinations.items()))
+                            for source, destinations in sorted(sources.items())}
+                     for rule, sources in sorted(figures.get(key, {}).items())}
+    sources = sorted(pair_sources(figures))
     return {**{key: figures[key] for key in KEYS}, **maps,
             BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources}}
 
@@ -358,11 +399,12 @@ def lost_coverage(record, measured):
     lines = []
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
-        for (source, destination), references in pairs(record, key).items():
+        for pair, references in pairs(record, key).items():
+            source = source_of(pair)
             before, after = record[BY_SOURCE][source], measured[BY_SOURCE].get(source, 0)
-            if now.get((source, destination), 0) < references and after > before:
-                lines.append(f"{source} -> {destination}{mark}: {what} recorded "
-                             f"{references}, measured {now.get((source, destination), 0)}; "
+            if now.get(pair, 0) < references and after > before:
+                lines.append(f"{label(pair)}{mark}: {what} recorded "
+                             f"{references}, measured {now.get(pair, 0)}; "
                              f"unknown references from {source}: recorded {before}, "
                              f"measured {after} ({after - before:+d})")
     return lines
@@ -390,9 +432,9 @@ def compare(record, measured):
 
     before, now = pairs(record), pairs(measured)
     rises = [change(key) for key in DEVIATIONS if measured[key] > record[key]]
-    rises += [f"new deviating pair: {source} -> {destination} ({references} references)"
-              for (source, destination), references in sorted(now.items())
-              if (source, destination) not in before]
+    rises += [f"new deviating pair: {label(pair)} ({references} references)"
+              for pair, references in sorted(now.items())
+              if pair not in before]
     partial = measured["partialFiles"] > record["partialFiles"]
     unlayered = measured["unlayeredFiles"] > record["unlayeredFiles"]
     lost = lost_coverage(record, measured)
@@ -423,11 +465,11 @@ def compare(record, measured):
         lines += [f"  {change(key)}" for key in KEYS if measured[key] != record[key]]
         for key, what, mark in PAIR_MAPS:
             was, measured_pairs = pairs(record, key), pairs(measured, key)
-            lines += [f"  {source} -> {destination}{mark}: {what} recorded "
-                      f"{was.get((source, destination), 0)}, measured {references}"
-                      for (source, destination), references in sorted(
+            lines += [f"  {label(pair)}{mark}: {what} recorded "
+                      f"{was.get(pair, 0)}, measured {references}"
+                      for pair, references in sorted(
                           {**{pair: 0 for pair in was}, **measured_pairs}.items())
-                      if was.get((source, destination), 0) != references]
+                      if was.get(pair, 0) != references]
         lines += [f"  unknown references from {source}: recorded {references}, measured "
                   f"{measured[BY_SOURCE].get(source, 0)}"
                   for source, references in record[BY_SOURCE].items()
@@ -475,8 +517,13 @@ def read_record(path):
             or any(not isinstance(record.get(key), dict)
                    or not all(counts(destinations) for destinations in record[key].values())
                    for key in (BY_PAIR, EXCEPTED))
+            or any(not isinstance(record.get(key), dict)
+                   or not all(isinstance(sources, dict)
+                              and all(counts(destinations) for destinations in sources.values())
+                              for sources in record[key].values())
+                   for key in (BY_RULE, EXCEPTED_RULE))
             or not counts(record.get(BY_SOURCE))
-            or set(record[BY_SOURCE]) != {*record[BY_PAIR], *record[EXCEPTED]}):
+            or set(record[BY_SOURCE]) != pair_sources(record)):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")
     return record

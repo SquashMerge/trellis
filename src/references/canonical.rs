@@ -92,6 +92,8 @@ impl SourceReferences {
                     calls,
                     others,
                     call_facts,
+                    witnesses,
+                    witness_counts: _,
                 } = sites;
                 json!({
                     "target": match target {
@@ -105,6 +107,7 @@ impl SourceReferences {
                     "kinds": kinds,
                     "calls": calls.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "others": others.iter().map(Site::canonical).collect::<Vec<_>>(),
+                    "witnesses": witnesses.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "callFacts": call_facts.iter().map(|fact| {
                         json!([fact.owner, fact.target.as_ref().map(|(key, sid)| json!([key, sid.as_ref()])),
                             fact.anonymous, fact.ordinal])

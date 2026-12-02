@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-fn document(snapshot: &Snapshot, path: &str) -> usize {
+pub(crate) fn document(snapshot: &Snapshot, path: &str) -> usize {
     snapshot
         .documents
         .iter()
@@ -18,7 +18,7 @@ fn document(snapshot: &Snapshot, path: &str) -> usize {
 }
 
 /// The internal target `name` of `path`, the first declaration with that name.
-fn target(snapshot: &Snapshot, path: &str, name: &str) -> SemanticOutcome {
+pub(crate) fn target(snapshot: &Snapshot, path: &str, name: &str) -> SemanticOutcome {
     let index = document(snapshot, path);
     let declaration = snapshot.documents[index]
         .declarations
@@ -36,7 +36,7 @@ fn sid(snapshot: &Snapshot, path: &str, name: &str) -> String {
 }
 
 /// Every document has current selected producer evidence.
-fn produce(snapshot: &mut Snapshot) {
+pub(crate) fn produce(snapshot: &mut Snapshot) {
     for doc in &mut snapshot.documents {
         doc.semantic.producer_id = Some("producer".into());
         doc.semantic.complete = true;
@@ -89,7 +89,7 @@ fn bind_call_with(
     snapshot.documents[index].semantic.anchors.push(bound);
 }
 
-fn bind_call(snapshot: &mut Snapshot, path: &str, callee: &str, to: (&str, &str)) {
+pub(crate) fn bind_call(snapshot: &mut Snapshot, path: &str, callee: &str, to: (&str, &str)) {
     let outcome = target(snapshot, to.0, to.1);
     bind_call_with(snapshot, path, callee, outcome, SemanticMetadata::default());
 }
@@ -115,7 +115,13 @@ fn bind_type(snapshot: &mut Snapshot, path: &str, leaf: &str, nth: usize, to: (&
 }
 
 /// An `extends`/`implements` relationship of `source` in `path` to `to`.
-fn relate(snapshot: &mut Snapshot, path: &str, source: &str, kind: &str, to: (&str, &str)) {
+pub(crate) fn relate(
+    snapshot: &mut Snapshot,
+    path: &str,
+    source: &str,
+    kind: &str,
+    to: (&str, &str),
+) {
     let SemanticOutcome::Internal(document_index, target_sid) = target(snapshot, to.0, to.1) else {
         unreachable!()
     };
@@ -597,4 +603,184 @@ fn a_rust_impl_with_an_unbound_trait_leaves_its_type_unproven() {
         "{data}"
     );
     assert_eq!(unproven(&data), 1);
+}
+
+/// Binds every call of `path` whose callee text ends with `callee` to `to`.
+fn bind_every_call(snapshot: &mut Snapshot, path: &str, callee: &str, to: (&str, &str)) {
+    let outcome = target(snapshot, to.0, to.1);
+    let index = document(snapshot, path);
+    let doc = &snapshot.documents[index];
+    let anchors: Vec<SemanticAnchor> = doc
+        .calls
+        .iter()
+        .filter(|call| {
+            let range = call.callee_range.clone().unwrap_or(call.range.clone());
+            doc.file.text[range.start..range.end].ends_with(callee)
+        })
+        .map(|call| {
+            anchor(
+                call.callee_range.clone().unwrap_or(call.range.clone()),
+                Some(call.id.clone()),
+                outcome.clone(),
+            )
+        })
+        .collect();
+    snapshot.documents[index].semantic.anchors.extend(anchors);
+}
+
+#[test]
+fn a_judged_call_after_fifty_inherited_ones_keeps_its_witness() {
+    // Prime2's #1474 review: 50 exempt calls fill the edge's call sample before the one
+    // judged call of the same edge; it still has its evidence, through check, explain and
+    // the MCP sample.
+    let mut caller =
+        String::from("import { B, g } from './base';\nexport class A extends B {\n  run() {\n");
+    for _ in 0..50 {
+        caller.push_str("    this.m();\n");
+    }
+    caller.push_str("  }\n}\nexport function h() { g(); }\n");
+    let mut snapshot = typescript(&[
+        (
+            "src/base.ts",
+            "export class B {\n  m() {}\n}\nexport function g() {}\n",
+        ),
+        ("src/a.ts", &caller),
+    ]);
+    bind_every_call(&mut snapshot, "src/a.ts", "m", ("src/base.ts", "m"));
+    bind_call(&mut snapshot, "src/a.ts", "g", ("src/base.ts", "g"));
+    relate(
+        &mut snapshot,
+        "src/a.ts",
+        "A",
+        "extends",
+        ("src/base.ts", "B"),
+    );
+    let data = check(&rules(TS_LAYER), &snapshot);
+    assert_eq!(quiet(&data), deviates("src/a.ts", "src/base.ts"));
+    let row = data["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "quiet")
+        .unwrap()
+        .clone();
+    assert_eq!(row["referenceCount"], 1);
+    assert_eq!(row["evidence"].as_array().unwrap().len(), 1, "{row}");
+    assert_eq!(row["evidence"][0]["spelling"], "g");
+    let explained = super::explain(
+        data.clone(),
+        "quiet",
+        &row["target"],
+        Some(&row["destination"]),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(explained["instances"][0]["evidence"], row["evidence"]);
+    // The MCP check keeps one witness and omits none.
+    let mut payload = data;
+    crate::mcp::architecture::sample_evidence(
+        &mut payload,
+        crate::mcp::architecture::CHECK_EVIDENCE_SAMPLE,
+    );
+    let sampled = payload["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "quiet")
+        .unwrap();
+    assert_eq!(sampled["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(sampled["omittedEvidence"], 0);
+}
+
+/// A trait `T` (with `header` as its declaration line) whose default method calls the
+/// default method of a trait `U`.
+fn where_clause(header: &str, bind_bound: bool) -> Snapshot {
+    let t = format!("{header} {{\n    fn d(&self) {{\n        self.u();\n    }}\n}}\n");
+    let mut snapshot = snapshot(&[
+        ("src/lib.rs", "pub mod l;"),
+        ("src/l/mod.rs", "pub mod t; pub mod u; pub mod v;"),
+        ("src/l/u.rs", "pub trait U {\n    fn u(&self) {}\n}\n"),
+        ("src/l/v.rs", "pub trait V {}\n"),
+        ("src/l/t.rs", &t),
+    ]);
+    produce(&mut snapshot);
+    if bind_bound {
+        bind_type(&mut snapshot, "src/l/t.rs", "U", 0, ("src/l/u.rs", "U"));
+        if header.contains('V') {
+            bind_type(&mut snapshot, "src/l/t.rs", "V", 0, ("src/l/v.rs", "V"));
+        }
+    }
+    bind_call(&mut snapshot, "src/l/t.rs", "u", ("src/l/u.rs", "u"));
+    snapshot
+}
+
+#[test]
+fn a_rust_supertrait_in_a_where_clause_is_exempt() {
+    for header in [
+        "pub trait T where Self: super::u::U",
+        "pub trait T where Self: super::v::V + super::u::U",
+    ] {
+        let data = check(&rules(RUST_LAYER), &where_clause(header, true));
+        assert!(quiet(&data).is_empty(), "{header}: {data}");
+        assert_eq!(unproven(&data), 0, "{header}");
+    }
+}
+
+#[test]
+fn a_where_clause_this_read_cannot_prove_leaves_the_trait_unproven() {
+    // A predicate on a type that only mentions `Self`, and a `Self` bound with no binding:
+    // neither proves the supertrait, so the call is not judged either way.
+    for (header, bind_bound) in [
+        ("pub trait T where Box<Self>: super::u::U", true),
+        ("pub trait T where Self: super::u::U", false),
+    ] {
+        let data = check(&rules(RUST_LAYER), &where_clause(header, bind_bound));
+        assert!(quiet(&data).is_empty(), "{header}: {data}");
+        assert_eq!(unproven(&data), 1, "{header}");
+    }
+}
+
+/// `impl T for <impl_self>` in i.rs, and a caller in `impl X<String>` calling `T`'s default
+/// method on another `X<u8>`.
+fn generic_impl(impl_line: &str) -> Snapshot {
+    let i = format!("use super::t::T;\nuse super::x::X;\n{impl_line}\n");
+    let mut snapshot = snapshot(&[
+        ("src/lib.rs", "pub mod l;"),
+        (
+            "src/l/mod.rs",
+            "pub mod t; pub mod x; pub mod i; pub mod y;",
+        ),
+        ("src/l/t.rs", "pub trait T {\n    fn d(&self) {}\n}\n"),
+        ("src/l/x.rs", "pub struct X<A>(pub A);\n"),
+        ("src/l/i.rs", &i),
+        (
+            "src/l/y.rs",
+            "use super::x::X;\nimpl X<String> {\n    pub fn run(&self, other: &X<u8>) { other.d(); }\n}\n",
+        ),
+    ]);
+    produce(&mut snapshot);
+    bind_type(&mut snapshot, "src/l/i.rs", "T", 1, ("src/l/t.rs", "T"));
+    bind_type(&mut snapshot, "src/l/i.rs", "X", 1, ("src/l/x.rs", "X"));
+    bind_type(&mut snapshot, "src/l/y.rs", "X", 1, ("src/l/x.rs", "X"));
+    bind_call(&mut snapshot, "src/l/y.rs", "d", ("src/l/t.rs", "d"));
+    snapshot
+}
+
+#[test]
+fn an_impl_for_some_instances_of_a_generic_type_proves_nothing_for_others() {
+    // `impl T for X<u8>` (or a bounded parameter) does not make `T` a supertype of the
+    // caller's `X<String>`: the call is not exempt, and not judged.
+    for impl_line in [
+        "impl T for X<u8> {}",
+        "impl<A: Clone> T for X<A> {}",
+        "impl<A> T for X<A> where A: Clone {}",
+    ] {
+        let data = check(&rules(RUST_LAYER), &generic_impl(impl_line));
+        assert!(quiet(&data).is_empty(), "{impl_line}: {data}");
+        assert_eq!(unproven(&data), 1, "{impl_line}");
+    }
+    // An impl for every `X<A>` is inherited.
+    let data = check(&rules(RUST_LAYER), &generic_impl("impl<A> T for X<A> {}"));
+    assert!(quiet(&data).is_empty(), "{data}");
+    assert_eq!(unproven(&data), 0);
 }
