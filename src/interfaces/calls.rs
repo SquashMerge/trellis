@@ -396,7 +396,28 @@ impl<'w> Document<'w, '_> {
             }
             stack.extend(super::js::children(part));
         }
-        let (_, method) = self.read(&form, &requested, budget)?;
+        let (_, mut method) = self.read(&form, &requested, budget)?;
+        // Spreads can shift the options position. Supplied forwarded parameters
+        // outside the path may also select a method in the transport implementation.
+        // Preserve the refined path, but never turn that uncertainty into a GET edge.
+        let mut stack: Vec<_> = requested.iter().skip(1).copied().collect();
+        if requested.iter().any(|arg| arg.kind() == "spread_element") {
+            method = None;
+        }
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if part.kind() == "identifier"
+                && let Value::Param(binding) = self.world.eval(self.at, part, budget)?
+                && parameters.iter().enumerate().any(|(at, parameter)| {
+                    binding.id.doc == self.at
+                        && binding.id.at == parameter.start_byte()
+                        && actual.get(at).is_some()
+                })
+            {
+                method = None;
+            }
+            stack.extend(super::js::children(part));
+        }
         // A configured prefix cannot turn a foreign or unknown argument into a path.
         let path = match rooted(&text, ClientPrefix::Joined) {
             Path::Read(text, prefix) => match &form {
@@ -1102,7 +1123,7 @@ fn router() -> Router { Router::new().route("/api/{*rest}", get(h)) }
                 "src/http.rs",
                 r#"async fn h() {}
 fn router() -> Router {
-    Router::new().route("/api/checkouts/{root}/sequence", post(h))
+    Router::new().route("/api/checkouts/{root}/sequence", get(h).post(h))
 }"#,
             ),
             ("herdr-mod/src/client.js", client),
@@ -1120,10 +1141,9 @@ fn router() -> Router {
             call.path_template.as_deref(),
             Some("/api/checkouts/{}/sequence")
         );
-        // Path propagation must not guess the transport's body-dependent method.
-        // Keep the existing built-in request convention rather than fabricate a
-        // match to the POST handler by following additional transport wrappers.
-        assert_eq!(call.method.as_deref(), Some("GET"));
+        // A supplied body selects POST in the real transport. Neither handler
+        // may be attributed without proving that method through the wrapper.
+        assert_eq!(call.method, None);
         assert!(matched.is_none());
     }
 
@@ -1180,10 +1200,7 @@ function client() {
                     "/api/checkouts/{root}/jobs/current",
                     Confidence::WrapperInferred
                 )),
-                Some((
-                    "/api/checkouts/{root}/sequence",
-                    Confidence::WrapperInferred
-                )),
+                None, // Supplied forwarded body leaves the method unreadable.
                 None,
                 None,
                 Some(("/health", Confidence::Exact)),
@@ -1274,6 +1291,46 @@ function go({ checkout }) { checkout("fake", "status"); }"#,
                 "{client}"
             );
         }
+    }
+
+    #[test]
+    fn local_wrapper_uncertain_methods_do_not_match_either_verb() {
+        let server = r#"async fn h() {}
+fn router() -> Router { Router::new().route("/health", get(h).post(h)) }
+"#;
+        for client in [
+            r#"const call = (p) => request(p, ...args); call("/health");"#,
+            r#"const call = (p, options) => fetch(p, options);
+call("/health", { method: "POST" });"#,
+            r#"const call = (p) => fetch(p, dynamicOptions); call("/health");"#,
+            r#"const call = (p, body) => request(p, body);
+call("/health", payload);"#,
+        ] {
+            let found = run(&[("src/http.rs", server), ("web/client.js", client)]);
+            let propagated: Vec<_> = found
+                .calls
+                .iter()
+                .zip(&found.matched)
+                .filter(|(call, _)| call.prefix == ClientPrefix::Joined)
+                .collect();
+            assert_eq!(propagated.len(), 1, "{client}");
+            let (call, matched) = propagated[0];
+            assert_eq!(call.path_template.as_deref(), Some("/health"));
+            assert_eq!(call.method, None, "{client}");
+            assert!(matched.is_none(), "{client}");
+            assert!(found.matched.iter().all(Option::is_none), "{client}");
+        }
+        // Omitting a forwarded argument preserves the established GET convention.
+        let found = run(&[
+            ("src/http.rs", server),
+            (
+                "web/client.js",
+                r#"const call = (p, body) => request(p, body); call("/health");"#,
+            ),
+        ]);
+        let call = found.calls.last().unwrap();
+        assert_eq!(call.method.as_deref(), Some("GET"));
+        assert!(found.matched.last().unwrap().is_some());
     }
 
     #[test]
