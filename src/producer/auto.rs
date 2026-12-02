@@ -242,6 +242,19 @@ impl AutoRunStatus {
     }
 }
 
+/// A producer whose published state needs the owner, as `attention()` reports it (#1456).
+/// `producer` is `None` for a configuration file that is invalid as a whole. The daemon's
+/// event wiring turns it into MCP's `producer.attention_needed` row (#1482).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AttentionNeed {
+    pub producer: Option<String>,
+    pub state: &'static str,
+    pub reason: Option<String>,
+    pub last_run_id: Option<String>,
+    pub due_since: Option<u64>,
+    pub languages: Vec<String>,
+}
+
 /// The statuses the last pass published.
 #[derive(Clone, Debug)]
 pub(crate) struct Published {
@@ -1144,7 +1157,7 @@ impl AutoRunOwner {
     /// as `status`: every producer whose published state is `failed`, `needsApproval` or
     /// `invalidConfig`, and, for a configuration file invalid as a whole, one row with no
     /// producer. Each row carries the producer's languages.
-    pub(crate) fn attention(&self) -> Vec<crate::mcp::events::AttentionRow> {
+    pub(crate) fn attention(&self) -> Vec<AttentionNeed> {
         let published = self
             .published
             .lock()
@@ -1156,24 +1169,23 @@ impl AutoRunOwner {
                 AutoState::Failed | AutoState::NeedsApproval | AutoState::InvalidConfig
             )
         };
-        let row =
-            |producer: Option<&String>, status: &AutoRunStatus| crate::mcp::events::AttentionRow {
-                producer: producer.cloned(),
-                state: status.state.as_str(),
-                reason: status.reason.clone(),
-                last_run_id: status.last_run_id.clone(),
-                due_since: status.due_since,
-                languages: producer
-                    .and_then(|producer| Target::parse(producer, stub))
-                    .map(|target| {
-                        target
-                            .languages()
-                            .iter()
-                            .map(|language| (*language).to_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            };
+        let row = |producer: Option<&String>, status: &AutoRunStatus| AttentionNeed {
+            producer: producer.cloned(),
+            state: status.state.as_str(),
+            reason: status.reason.clone(),
+            last_run_id: status.last_run_id.clone(),
+            due_since: status.due_since,
+            languages: producer
+                .and_then(|producer| Target::parse(producer, stub))
+                .map(|target| {
+                    target
+                        .languages()
+                        .iter()
+                        .map(|language| (*language).to_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
         let mut rows: Vec<_> = published
             .statuses
             .iter()

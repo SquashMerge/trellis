@@ -24,6 +24,7 @@ use crate::mcp::events::{
     AttentionRow, DeviationDelta, DeviationReading, EventHub, Kind, LanguageRow,
 };
 use crate::model::IndexPin;
+use crate::producer::auto::AttentionNeed;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -348,13 +349,40 @@ impl Readings {
         pin: Option<IndexPin>,
         span: u64,
     ) {
-        let rows = runtime.auto_run.attention();
+        let rows: Vec<AttentionRow> = runtime
+            .auto_run
+            .attention()
+            .into_iter()
+            .map(attention_row)
+            .collect();
         if hub.observed(Kind::AttentionNeeded) && self.attention.as_ref() == Some(&rows) {
             return;
         }
         self.attention = hub
             .publish_attention(span, pin, rows.clone(), crate::mcp::events::now_ms())
             .then_some(rows);
+    }
+}
+
+/// The automatic re-run owner's attention row as MCP's `producer.attention_needed` carries it
+/// (#1482): the producer layer reports its own type, and this wiring, which uses both layers,
+/// converts it field for field.
+fn attention_row(need: AttentionNeed) -> AttentionRow {
+    let AttentionNeed {
+        producer,
+        state,
+        reason,
+        last_run_id,
+        due_since,
+        languages,
+    } = need;
+    AttentionRow {
+        producer,
+        state,
+        reason,
+        last_run_id,
+        due_since,
+        languages,
     }
 }
 
