@@ -1,0 +1,39 @@
+# Amendment (#1417): scip-typescript deltas replay emission order
+
+- **Issue:** [#1417](https://github.com/SquashMerge/trellis/issues/1417)
+- **Owner ruling:** option 2, exact order replay; the resident emitter stays byte-identical to the scip-typescript CLI, a delta is closed only when replay proves it, and the replay set is capped; module augmentations escalate to a full run; a head move or busy store mid-use is a typed failure (owner, 2026-12-02; side rulings by the supervisor, 2026-12-02, recorded on [#1417](https://github.com/SquashMerge/trellis/issues/1417))
+- **Date:** 2026-12-02
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [Batch admission (#61)](../../semantic-evidence/contract-v1.md#batch-admission-61-amendment-owner-ruling-2026-10-26)
+
+scip-typescript 0.4.0 names an anonymous type-literal member, or an object-literal property, with
+the counter of whichever document first reaches it in program order, and keeps that name for the
+rest of the run. A document's full-run output therefore depends on emission order and on edits to
+documents it does not reference. The "Dependents" paragraph of [#1416: delta batches and inherited documents](1416-delta-batches.md) is extended for the
+resident scip-typescript driver as follows. It adds to the attestation; it relaxes nothing.
+
+- **Records.** For every document of its last emission, the driver keeps the reads and fills of
+  the run's shared symbol table, in order.
+- **Replay.** A delta step re-emits its dependents set (Δ and both reverse-reference closures),
+  then replays the project in program order against a table rebuilt as the CLI builds it. A
+  document outside the dependents set keeps its output only when its recorded reads see the same
+  values and it reaches no node of a changed or deleted file; it then contributes its recorded
+  fills. Every other document is indexed again at its position, with the table so far, and the
+  cascade continues. The documents indexed again join the step set.
+- **Cap.** A step that would index more than a quarter of the project's documents, and at least
+  64, escalates to a full emission (`replay cap`).
+- **Escalations.** As in the design: a change that affects global scope (except a global script
+  whose shape is unchanged), an unknown base, an empty delta and a step that affects every
+  document. In addition, a step that adds, removes or edits a module augmentation escalates.
+- **Exactness.** A re-emitted document equals the scip-typescript CLI's output at the same
+  revision in every field Trellis admits as evidence: occurrences, symbol information and
+  relationships. The presentation fields that [Decision 0002](../../semantic-evidence/decisions/0002-publication-rejoin.md)
+  keeps out of every fact digest (documentation, signature documentation, override
+  documentation and diagnostics) may differ. Their text depends on the TypeScript checker's
+  type-creation order, such as the member order of a union of literal types, and only a full
+  run reproduces that. A full resident emission stays byte-identical to the CLI's. The
+  equality harness qualifies this against the CLI, with order-coupling probes among its steps.
+
+A use whose run fails on its own state while it holds the server (a moved head, a busy or
+rebuilding store) ends the run with that typed failure, with no batch-command fallback; the next
+run retries. The server is discarded, but not as a failure.

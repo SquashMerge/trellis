@@ -1,0 +1,353 @@
+//! Resident runs end to end (#1417) against the test stub's driver mode, which speaks the
+//! resident scip-typescript driver's NDJSON protocol. An automatic run of an opted-in producer
+//! leases its server: the first use is a full emission, a later one a delta on the selected
+//! base, a refused or failed use falls back to the batch command, and a cancel mid-use stops the
+//! server without counting a failure. The runs are ordered by hook points, never by sleeping.
+#![cfg(feature = "test-support")]
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+
+use crate::producer_auto::{approve, auto_records, auto_world};
+use crate::producer_run::{STUB, World};
+use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
+use crate::support;
+
+const USE: &str = "use.sock";
+const PRESLOT: &str = "preslot.sock";
+/// Quiet, minimum interval and backstop, in milliseconds.
+const FAST: (u64, u64, u64) = (50, 0, 200);
+
+fn world(hooks: &[&'static str]) -> World {
+    let hooks: Vec<(&str, &str)> = hooks
+        .iter()
+        .map(|hook| match *hook {
+            USE => ("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET", USE),
+            _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
+        })
+        .collect();
+    auto_world(&hooks, FAST)
+}
+
+fn log(world: &World) -> PathBuf {
+    world.stub_dir.path().join("driver.log")
+}
+
+/// The stub's mode: the batch command emits `emit`, the driver behaves as `driver`.
+fn mode(world: &World, emit: Option<PathBuf>, mut driver: Value) {
+    driver["log"] = json!(log(world));
+    let mut mode = json!({"driver": driver});
+    if let Some(emit) = emit {
+        mode["emit"] = json!(emit);
+    }
+    world.mode(mode);
+}
+
+/// Every request the driver received, in order.
+fn requests(world: &World) -> Vec<Value> {
+    fs::read_to_string(log(world))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn rearm(world: &World, hook: &str) {
+    let socket = world.hook(hook);
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_file(socket.with_extension("ready"));
+}
+
+/// Edit `path` and wait until the daemon's watcher publishes the new head.
+fn edit(world: &World, path: &str, text: &str) {
+    let before = world.status()["head"]["sourceRevision"].clone();
+    fs::write(world.checkout.root.join(path), text).unwrap();
+    trellis::testing::wait_until("head moved", || {
+        world.status()["head"]["sourceRevision"] != before
+    });
+}
+
+/// The automatic run records once `count` have ended.
+fn ended(world: &World, count: usize) -> Vec<Value> {
+    let mut seen = Vec::new();
+    trellis::testing::wait_until(&format!("{count} automatic runs ended"), || {
+        seen = auto_records(world)
+            .into_iter()
+            .filter(|record| record["finishedAt"].is_u64())
+            .collect();
+        seen.len() >= count
+    });
+    seen
+}
+
+/// `resident` of the stub in `producer status`.
+fn resident(world: &World) -> Value {
+    support::producer_status(&world.checkout)["producers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == STUB)
+        .unwrap()["resident"]
+        .clone()
+}
+
+/// The selection of the stub at the head: `(batch_id, base_batch_id, deltas_on_base)`.
+fn head_selection(world: &World) -> (i64, Option<i64>, i64) {
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    db.query_row(
+        "SELECT s.batch_id,s.base_batch_id,s.deltas_on_base FROM semantic_revision_raw_selections s \
+         JOIN index_metadata m ON m.singleton=1 \
+         WHERE s.revision_id='pin:v1:'||m.index_generation||':'||m.index_revision AND s.producer_id=?1",
+        [STUB],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// The runtime names of the descriptor the selection's base batch was admitted with.
+fn base_runtime(world: &World) -> Vec<String> {
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (batch, base, _) = head_selection(world);
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT descriptor_bytes FROM semantic_raw_batches WHERE batch_id=?1",
+            [base.unwrap_or(batch)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let descriptor: Value = serde_json::from_slice(&bytes).unwrap();
+    descriptor["generation"]["runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A delta artifact for the published head that re-emits only `path`.
+fn delta_artifact(world: &World, path: &str) -> PathBuf {
+    let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
+    let doc = DocSpec::new(path)
+        .occurrence(&[0, 9, 15], &[], "pkg edited.", 1)
+        .symbol("pkg edited.", 17, &[]);
+    let artifact = edit_scip(&fixture.scip_bytes("javascript", &[doc]), |index| {
+        index.metadata.as_mut().unwrap().project_root = String::new();
+    });
+    let file = world.stub_dir.path().join("delta.scip");
+    fs::write(&file, artifact).unwrap();
+    file
+}
+
+/// Opt in, with the driver's first behavior, and approve with one manual run.
+fn opted_in(world: &World) {
+    // The manual run passes every hook point the daemon holds; arm them again for the
+    // automatic runs.
+    approve(world, &[PRESLOT, USE]);
+    mode(world, None, json!({}));
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+}
+
+#[test]
+fn the_first_use_is_full_and_the_next_a_delta_on_the_resident_base() {
+    let world = world(&[USE]);
+    opted_in(&world);
+
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    let full = world.artifact(|_| {});
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: full (first use)");
+    assert_eq!(head_selection(&world).1, None);
+    // The resident emitter's identity: its driver entry is in the base's runtime.
+    assert_eq!(base_runtime(&world), ["trellis-scip-typescript-driver"]);
+    let (base, _, _) = head_selection(&world);
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    mode(
+        &world,
+        None,
+        json!({"delta": {"emit": artifact, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: delta");
+    let (delta, delta_base, deltas) = head_selection(&world);
+    assert_ne!(delta, base);
+    assert_eq!((delta_base, deltas), (Some(base), 1));
+
+    let requests = requests(&world);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0]["op"], "full");
+    assert_eq!(requests[1]["op"], "delta");
+    assert_eq!(requests[1]["changed"], json!([path]));
+    assert_eq!(requests[1]["from"], requests[0]["revision"]);
+    assert_eq!(requests[1]["base"], requests[0]["revision"]);
+    // One server served both uses.
+    assert_eq!(resident(&world)["consecutiveFailures"], 0);
+    assert_eq!(resident(&world)["state"], "ready");
+}
+
+#[test]
+fn a_state_mismatch_makes_the_same_use_full() {
+    let world = world(&[USE]);
+    opted_in(&world);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    mode(
+        &world,
+        None,
+        json!({"full": {"emit": world.artifact(|_| {})}}),
+    );
+    world.release_hook(USE);
+    assert_eq!(ended(&world, 1)[0]["outcome"], "imported");
+
+    rearm(&world, USE);
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function edited() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    let marker = world.stub_dir.path().join("mismatch");
+    let full = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("second".into());
+    });
+    mode(
+        &world,
+        None,
+        json!({"mismatchOnce": marker, "full": {"emit": full}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full");
+    let ops: Vec<Value> = requests(&world).iter().map(|r| r["op"].clone()).collect();
+    assert_eq!(ops, [json!("full"), json!("delta"), json!("full")]);
+    assert_eq!(head_selection(&world).1, None);
+}
+
+#[test]
+fn a_refused_start_falls_back_to_the_batch_command() {
+    let world = world(&[PRESLOT]);
+    opted_in(&world);
+    // A ready line from another driver: the handshake fails, so the server never starts.
+    mode(
+        &world,
+        None,
+        json!({"ready": {"v": 1, "type": "ready", "driverSha256": "0".repeat(64), "scipTypescript": "1", "typescript": "stub", "node": "stub"}}),
+    );
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(PRESLOT);
+    mode(
+        &world,
+        Some(world.artifact(|_| {})),
+        json!({"ready": {"v": 1, "type": "ready", "driverSha256": "0".repeat(64), "scipTypescript": "1", "typescript": "stub", "node": "stub"}}),
+    );
+    world.release_hook(PRESLOT);
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0]["resident"],
+        "resident: start failed (start failed: handshake)"
+    );
+    // The batch command's batch: no driver entry.
+    assert!(base_runtime(&world).is_empty());
+    trellis::testing::wait_until("the failure is counted", || {
+        resident(&world)["consecutiveFailures"] == 1
+    });
+    assert!(requests(&world).is_empty());
+}
+
+#[test]
+fn a_failed_use_falls_back_and_counts_a_server_failure() {
+    let world = world(&[PRESLOT]);
+    opted_in(&world);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(PRESLOT);
+    mode(
+        &world,
+        Some(world.artifact(|_| {})),
+        json!({"error": "boom"}),
+    );
+    world.release_hook(PRESLOT);
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0]["resident"],
+        "resident: failed (driver error (boom))"
+    );
+    assert!(base_runtime(&world).is_empty());
+    trellis::testing::wait_until("the failure is counted", || {
+        resident(&world)["consecutiveFailures"] == 1
+    });
+    assert_eq!(requests(&world).len(), 1);
+}
+
+#[test]
+fn a_cancel_mid_use_stops_the_server_without_a_failure() {
+    let world = world(&[]);
+    opted_in(&world);
+    let hung = world.stub_dir.path().join("hung");
+    mode(&world, None, json!({"hang": hung}));
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    trellis::testing::wait_until("the driver received its request", || hung.exists());
+    // A newer head supersedes the automatic run while its use is in flight; the next run's use
+    // hangs too, so nothing else ends a server meanwhile.
+    mode(
+        &world,
+        None,
+        json!({"hang": world.stub_dir.path().join("hung-again")}),
+    );
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function second() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "cancelled", "{}", records[0]);
+    assert_eq!(records[0]["errorCode"], "cancelled: superseded");
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server stopped", || {
+        status = resident(&world);
+        status["lastExit"]["reason"] == "stopped: use cancelled"
+    });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}

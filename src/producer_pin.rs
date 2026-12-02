@@ -495,6 +495,24 @@ mod tests {
         assert_eq!(pinned_producer_by_id("scip-unknown"), None);
         assert_eq!(producer_languages("scip-unknown"), None);
     }
+    /// A driver change ships only with a new harness record (#1417 A3): the scip-typescript pin's
+    /// delta mode names the driver compiled into this build, with a passed qualification.
+    #[test]
+    fn the_scip_typescript_delta_mode_names_the_compiled_driver() {
+        let pin = pinned_producer_by_id("scip-typescript").unwrap();
+        let mode = delta_mode(&pin).expect("scip-typescript records a delta mode");
+        assert_eq!(
+            mode.driver_sha256, SCIP_TYPESCRIPT_DRIVER_SHA256,
+            "the resident driver changed: re-run tools/resident-ts/harness.mjs and record its result"
+        );
+        assert_eq!(mode.qualification.result, "passed");
+        assert!(delta_qualified(&pin));
+        // Another reference pin records none.
+        assert!(!delta_qualified(
+            &pinned_producer_by_id("scip-python").unwrap()
+        ));
+    }
+
     #[test]
     fn rust_analyzer_pin_selects_the_hash_of_each_target() {
         let profile: Hardware = serde_json::from_str(include_str!(

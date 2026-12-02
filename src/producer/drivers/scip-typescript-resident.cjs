@@ -12,7 +12,18 @@
 // - ready: written once the modules are loaded.
 // - full: emit every document of the project at `revision`, as `scip-typescript index` does.
 // - delta: move from `from` to `revision` and re-emit only the documents whose output can differ
-//   from the base revision's full output (the dependents rule), or escalate to a full emission.
+//   from the base revision's full output (the dependents rule, extended by order replay), or
+//   escalate to a full emission.
+//
+// Order replay. scip-typescript names an anonymous type-literal member or an object-literal
+// property with the counter of the document that first reaches it, and caches that name for the
+// rest of the run (FileIndexer's shared symbol table). A document's output therefore depends on
+// what earlier documents, in program order, read and filled in that cache. The driver records,
+// per document, every read and fill of the shared table. A step replays those records in program
+// order against a cache rebuilt as the CLI would build it: a document outside the dependents set
+// whose recorded reads still see the same values keeps its output and contributes its recorded
+// fills; any other document is indexed again at its position, and the cascade continues. Past
+// the replay cap the step escalates to a full emission.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -22,6 +33,8 @@ const { createRequire } = require('node:module');
 const PROTOCOL = 1;
 const MAX_LINE = 1024 * 1024;
 const MAX_HISTORY = 64;
+// The replay cap is a quarter of the project's documents, and never below this (order replay).
+const REPLAY_CAP_FLOOR = 64;
 const OUTPUT = /^out\/[A-Za-z0-9_-]{1,64}\.scip$/;
 
 // Only protocol lines reach stdout.
@@ -162,6 +175,11 @@ function newState(revision) {
     // revision X -> A_X, the union of the step sets from X to `revision` (at most MAX_HISTORY).
     history: new Map([[revision, new Set()]]),
     packages: new Packages(cwd),
+    // file -> its record at `revision`: the shared-table reads and fills a full run makes for it.
+    records: new Map(),
+    // file -> the bytes a full run at `revision` writes for it, for every file indexed since the
+    // last full emission (null: no occurrence).
+    outputs: new Map(),
   };
   const host = {
     getScriptFileNames: () => s.fileNames,
@@ -202,15 +220,84 @@ function outputPath(request) {
   return path.join(serverDir, request.output);
 }
 
-/** Write what the CLI writes: the metadata Index, then one Index per document with occurrences,
- * in program order, restricted to `only` when given. Returns the emitted relative paths. */
-function emit(program, only, request) {
-  const checker = program.getTypeChecker();
+/** The run's shared symbol table, as FileIndexer uses it (`get` and `set` only), recording every
+ * read and fill into `events` while a document is indexed: a flat list of [fill?, node, value]. */
+function sharedTable() {
+  const map = new Map();
+  let events = null;
+  return {
+    map,
+    record(into) {
+      events = into;
+    },
+    get(node) {
+      const value = map.get(node);
+      if (events) events.push(false, node, value);
+      return value;
+    },
+    set(node, value) {
+      map.set(node, value);
+      if (events) events.push(true, node, value);
+      return this;
+    },
+  };
+}
+
+/** Index one document as the CLI does, against `table`. Returns its record and the bytes the
+ * CLI writes for it (an Index holding the document), or `null` bytes when it has no occurrence. */
+function indexDocument(checker, sourceFile, table, constructors) {
   const options = { cwd, projectRoot: cwd, maxFileByteSizeNumber: maxFileByteSize };
-  const symbolCache = new Map();
-  const hasConstructor = new Map();
+  const document = new scip.scip.Document({ relative_path: relative(sourceFile.fileName), occurrences: [] });
+  const input = new Input(sourceFile.fileName, sourceFile.getText());
+  const events = [];
+  table.record(events);
+  const visitor = new FileIndexer(checker, options, input, document, table, constructors, state.packages, sourceFile);
+  try {
+    visitor.index();
+  } catch (error) {
+    console.error(`unexpected error indexing project root '${cwd}'`, error);
+  } finally {
+    table.record(null);
+  }
+  const files = new Set();
+  for (let at = 1; at < events.length; at += 3) {
+    const file = ts.getSourceFileOfNode(events[at]);
+    if (file) files.add(file.fileName);
+  }
+  const bytes = visitor.document.occurrences.length > 0 ? new scip.scip.Index({ documents: [visitor.document] }).serializeBinary() : null;
+  return { record: { events, files }, bytes };
+}
+
+/** Whether `record`'s reads see the same values in `table` now, its own fills included. */
+function sameView(record, table) {
+  const own = new Map();
+  const { events } = record;
+  for (let at = 0; at < events.length; at += 3) {
+    const node = events[at + 1];
+    const value = events[at + 2];
+    if (events[at]) {
+      own.set(node, value);
+      continue;
+    }
+    const now = own.has(node) ? own.get(node) : table.map.get(node);
+    if (value === undefined ? now !== undefined : now === undefined || now.value !== value.value) return false;
+  }
+  return true;
+}
+
+function applyFills(record, table) {
+  const { events } = record;
+  for (let at = 0; at < events.length; at += 3) if (events[at]) table.map.set(events[at + 1], events[at + 2]);
+}
+
+/** The project's documents in program order, as the CLI visits them. */
+function documents(program) {
+  return program.getSourceFiles().filter((sourceFile) => state.fileSet.has(sourceFile.fileName));
+}
+
+/** Write the metadata Index, then the given per-document bytes in order. */
+function writeOutput(request, parts) {
   const fd = fs.openSync(outputPath(request), 'w', 0o600);
-  const emitted = [];
   try {
     const metadata = new scip.scip.Index({
       metadata: new scip.scip.Metadata({
@@ -220,26 +307,10 @@ function emit(program, only, request) {
       }),
     });
     fs.writeSync(fd, metadata.serializeBinary());
-    for (const sourceFile of program.getSourceFiles()) {
-      if (!state.fileSet.has(sourceFile.fileName)) continue;
-      if (only && !only.has(sourceFile.fileName)) continue;
-      const document = new scip.scip.Document({ relative_path: relative(sourceFile.fileName), occurrences: [] });
-      const input = new Input(sourceFile.fileName, sourceFile.getText());
-      const visitor = new FileIndexer(checker, options, input, document, symbolCache, hasConstructor, state.packages, sourceFile);
-      try {
-        visitor.index();
-      } catch (error) {
-        console.error(`unexpected error indexing project root '${cwd}'`, error);
-      }
-      if (visitor.document.occurrences.length > 0) {
-        fs.writeSync(fd, new scip.scip.Index({ documents: [visitor.document] }).serializeBinary());
-        emitted.push(document.relative_path);
-      }
-    }
+    for (const bytes of parts) fs.writeSync(fd, bytes);
   } finally {
     fs.closeSync(fd);
   }
-  return emitted;
 }
 
 function full(request, reason) {
@@ -247,11 +318,25 @@ function full(request, reason) {
   state = null;
   const next = newState(request.revision);
   state = next;
-  const emitted = emit(state.ls.getProgram(), null, request);
+  const program = state.ls.getProgram();
+  const checker = program.getTypeChecker();
+  const table = sharedTable();
+  const constructors = new Map();
+  const parts = [];
+  const emitted = [];
+  for (const sourceFile of documents(program)) {
+    const { record, bytes } = indexDocument(checker, sourceFile, table, constructors);
+    state.records.set(sourceFile.fileName, record);
+    if (bytes) {
+      parts.push(bytes);
+      emitted.push(relative(sourceFile.fileName));
+    }
+  }
   if (emitted.length === 0) {
     state = null;
     throw new ProtocolError('noFiles', 'no files got indexed');
   }
+  writeOutput(request, parts);
   const reply = { id: request.id, type: 'done', mode: 'full', typescript: ts.version, emitted };
   if (reason) reply.reason = reason;
   send(reply);
@@ -409,18 +494,71 @@ function step(request) {
     reverseClosure(referenceGraph(oldProgram), roots, stepSet);
     reverseClosure(referenceGraph(program), roots, stepSet);
   }
+  const replayed = replay(program, stepSet, new Set([...changed, ...deleted]));
+  for (const file of replayed) stepSet.add(file);
   for (const affected of state.history.values()) for (const file of stepSet) affected.add(file);
   state.history.delete(request.revision);
   state.history.set(request.revision, new Set());
   while (state.history.size > MAX_HISTORY) state.history.delete(state.history.keys().next().value);
   const base = state.history.get(request.base);
   if (base === undefined) throw new Escalation('unknown base');
-  const present = [...base].filter((file) => ts.sys.fileExists(file));
   if (state.fileNames.every((file) => base.has(file))) throw new Escalation('everything affected');
-  const only = new Set(present.filter((file) => state.fileSet.has(file)));
-  const emitted = only.size > 0 ? emit(program, only, request) : [];
+  const present = [...base].filter((file) => ts.sys.fileExists(file));
+  const parts = [];
+  const emitted = [];
+  for (const sourceFile of documents(program)) {
+    if (!base.has(sourceFile.fileName)) continue;
+    // Every file of a step set was indexed at that step; a missing output is a driver bug.
+    if (!state.outputs.has(sourceFile.fileName)) throw new Escalation('replay state');
+    const bytes = state.outputs.get(sourceFile.fileName);
+    if (bytes) {
+      parts.push(bytes);
+      emitted.push(relative(sourceFile.fileName));
+    }
+  }
   if (emitted.length === 0) throw new Escalation('empty delta');
+  writeOutput(request, parts);
   return { reemitted: present.map(relative).sort(), emitted };
+}
+
+/** The most documents one step may index again before it escalates to a full emission. */
+function replayCap() {
+  return Math.max(REPLAY_CAP_FLOOR, Math.ceil(state.fileNames.length / 4));
+}
+
+/** Replay the step in program order (see the header). `dependents`: the step's dependents set;
+ * `stale`: files whose nodes changed identity. Returns the files indexed again, after updating
+ * their records and outputs. */
+function replay(program, dependents, stale) {
+  const checker = program.getTypeChecker();
+  const table = sharedTable();
+  const constructors = new Map();
+  const cap = replayCap();
+  const records = new Map();
+  const outputs = new Map();
+  const indexed = [];
+  for (const sourceFile of documents(program)) {
+    const file = sourceFile.fileName;
+    const record = state.records.get(file);
+    const keep =
+      record !== undefined &&
+      !dependents.has(file) &&
+      ![...record.files].some((touched) => stale.has(touched)) &&
+      sameView(record, table);
+    if (keep) {
+      applyFills(record, table);
+      records.set(file, record);
+      continue;
+    }
+    if (indexed.length >= cap) throw new Escalation('replay cap');
+    const { record: next, bytes } = indexDocument(checker, sourceFile, table, constructors);
+    records.set(file, next);
+    outputs.set(file, bytes);
+    indexed.push(file);
+  }
+  state.records = records;
+  for (const [file, bytes] of outputs) state.outputs.set(file, bytes);
+  return indexed;
 }
 
 // --- Requests ---
