@@ -199,6 +199,32 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 
 **Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
 
+### Events in the prompt (clients without MCP Events)
+
+Clients with MCP Events get Trellis's events pushed: evidence that became fresh, rules deviations that changed, and producers that need your attention. For a client without them, a prompt hook can add the same events to the agent's next prompt. `trellis events pending --session <id>` prints the events that session hasn't seen yet as short sentences, one per line, and then marks them delivered. With nothing new it prints nothing. Its first run for a session only registers it, so events from before then aren't reported. Sessions are kept in memory for an hour after their last poll. The command never starts the daemon and never starts a producer.
+
+**Claude Code.** Add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. The hook reads `session_id` from its JSON input with `jq`, and `|| true` makes sure a missing daemon never blocks your prompt:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis events pending --session \"$(jq -r .session_id)\" --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The agent then sees lines such as `Trellis: JavaScript semantic evidence is fresh at index revision 42 (it was possibly stale). trellis_workspace_describe has the details.` with your next prompt. `--format json` prints a JSON array of `{name, timestamp, message}` instead. Events arrive while Trellis has the checkout active, for example while the MCP server or the web app uses it.
+
 ## 5. Add semantic evidence
 
 Out of the box, Trellis knows what your code *says*: which functions exist and which calls are written where. That's **syntax evidence**. It doesn't know which function a call really reaches.

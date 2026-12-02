@@ -1283,3 +1283,144 @@ async fn a_held_reading_is_not_committed_after_the_last_stream_is_cancelled() {
     // The replacement's baseline is its own reading: nothing is owed to it.
     mcp.quiet();
 }
+
+// --- Hook sessions: events for clients without MCP Events (#1463) ---
+
+impl Auto {
+    /// One `trellis events pending` poll of `session` on this checkout, as the daemon serves it.
+    async fn poll(&self, session: &str) -> trellis::mcp::event_prompt::Poll {
+        self.registry
+            .lock()
+            .await
+            .hook_events_pending(session, &self.identity)
+    }
+
+    /// Poll until every kind has been read since `session` registered; nothing is pending.
+    async fn poll_until_ready(&self, session: &str) {
+        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+        loop {
+            let poll = self.poll(session).await;
+            assert!(poll.events.is_empty(), "{:?}", poll.events);
+            if poll.ready {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the owner never read");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Poll until something is pending, and return it.
+    async fn poll_until_events(&self, session: &str) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+        loop {
+            let poll = self.poll(session).await;
+            if !poll.events.is_empty() {
+                return poll.events;
+            }
+            assert!(std::time::Instant::now() < deadline, "no event arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// #1463: a hook session gets a producer's attention episode once, at the poll after the owner
+/// read it, and its poll starts nothing: no run, no request, no approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_session_gets_attention_once_and_starts_nothing() {
+    if !in_own_process("a_hook_session_gets_attention_once_and_starts_nothing") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let requests = auto.accepted_requests();
+    let first = auto.poll("session-a").await;
+    assert!(first.registered && first.events.is_empty());
+    assert_eq!(auto.hub().subscribers_for_tests(), 3, "one per kind");
+    auto.poll_until_ready("session-a").await;
+    auto.enable();
+    auto.edit("function a() {}\n");
+    let events = auto.poll_until_events("session-a").await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["name"], "producer.attention_needed");
+    assert_eq!(events[0]["data"]["state"], "needsApproval");
+    let printed = trellis::mcp::event_prompt::render(&events);
+    let message = printed[0]["message"].as_str().unwrap();
+    assert!(message.contains("need the owner's approval"), "{message}");
+    assert!(!message.contains(STUB), "{message}");
+    assert!(
+        auto.poll("session-a").await.events.is_empty(),
+        "delivered once"
+    );
+    assert_eq!(auto.auto_state(), "needsApproval");
+    assert!(auto.auto_records().is_empty(), "a poll started a run");
+    assert_eq!(
+        auto.accepted_requests(),
+        requests + 1,
+        "only the edit's index"
+    );
+}
+
+/// #1463: a session registers interest only: polling a checkout that no runtime serves
+/// activates and attaches nothing. Sessions are kept per client and checkout, and the
+/// daemon's lifecycle owner drops one an hour after its last poll, with its interest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_sessions_register_interest_only_and_expire_at_the_lifecycle_tick() {
+    if !in_own_process("hook_sessions_register_interest_only_and_expire_at_the_lifecycle_tick") {
+        return;
+    }
+    use trellis::mcp::event_prompt::SESSION_IDLE;
+    let auto = Auto::start((50, 0, 200));
+    let other_root = unmarked_checkout(&auto);
+    let other = WorkspaceIdentity::discover_unattached(Some(&other_root), &other_root).unwrap();
+    let start = std::time::Instant::now();
+    let mut registry = auto.registry.lock().await;
+    registry.set_clock_override_for_tests(start);
+    assert!(registry.hook_events_pending("s", &auto.identity).registered);
+    assert!(registry.hook_events_pending("s", &other).registered);
+    assert!(!registry.hook_events_pending("s", &other).registered);
+    assert_eq!(registry.hook_sessions_for_tests(), 2);
+    assert!(
+        registry.runtime(&other.root_key).is_none(),
+        "a poll activated"
+    );
+    assert!(registry.event_hubs_for_tests().contains(&other.root_key));
+    drop(registry);
+    assert_untouched(&auto, &other_root);
+
+    // Thirty minutes on, the launch checkout's session polls again; the other does not.
+    let later = start + std::time::Duration::from_secs(30 * 60);
+    let tick = |at: std::time::Instant| {
+        let registry = auto.registry.clone();
+        async move {
+            let mut registry = registry.lock().await;
+            registry.set_clock_override_for_tests(at);
+            registry.advance(at).unwrap();
+            registry.hook_sessions_for_tests()
+        }
+    };
+    tick(later).await;
+    auto.registry
+        .lock()
+        .await
+        .hook_events_pending("s", &auto.identity);
+    assert_eq!(tick(start + SESSION_IDLE).await, 1, "the idle one expired");
+    assert!(
+        !auto
+            .registry
+            .lock()
+            .await
+            .event_hubs_for_tests()
+            .contains(&other.root_key),
+        "its interest outlived it"
+    );
+    assert_eq!(auto.hub().subscribers_for_tests(), 3);
+    // Polled past its expiry before any tick swept it, a session registers again at once.
+    let expired = later + SESSION_IDLE;
+    let mut registry = auto.registry.lock().await;
+    registry.set_clock_override_for_tests(expired);
+    let again = registry.hook_events_pending("s", &auto.identity);
+    assert!(again.registered && again.events.is_empty());
+    drop(registry);
+    assert_eq!(auto.hub().subscribers_for_tests(), 3);
+    assert_eq!(tick(expired + SESSION_IDLE).await, 0);
+    assert_eq!(auto.hub().subscribers_for_tests(), 0);
+}

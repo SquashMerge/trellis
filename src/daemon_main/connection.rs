@@ -105,6 +105,10 @@ pub(crate) fn dispatch_connection(
             let result = search.gc_report();
             write_daemon_reply(&mut stream, &result_reply(request.id, result))
         }
+        Route::EventsPending => {
+            let result = events_pending_result(&request, &registry, &runtime);
+            write_daemon_reply(&mut stream, &result_reply(request.id, result))
+        }
         Route::Read(kind, policy) => read_connection(
             stream,
             &ReadCtx {
@@ -340,6 +344,50 @@ fn cli_api_result(
         field("body"),
     ))?;
     Ok(serde_json::json!({"status": status, "body": body}))
+}
+
+/// `trellis events pending` (#1463): one poll of a client prompt hook's session. The payload
+/// is closed: `{session, workspace}`. The checkout is resolved read-only, as an MCP event
+/// stream resolves it: no marker, attachment, activation or Git. The reply lists the pending
+/// events as fixed sentences, now delivered, and `ready`: whether every one of the session's
+/// subscriptions has a baseline (adopted at registration when its kind was already observed,
+/// else from the owner's first reading after it).
+fn events_pending_result(
+    request: &protocol::Request,
+    registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<serde_json::Value> {
+    let payload = request
+        .payload
+        .as_object()
+        .filter(|payload| {
+            payload
+                .keys()
+                .all(|key| key == "session" || key == "workspace")
+        })
+        .context("invalid_request: events_pending takes only session and workspace")?;
+    let session = payload
+        .get("session")
+        .and_then(serde_json::Value::as_str)
+        .filter(|session| mcp::event_prompt::valid_session_id(session))
+        .context(mcp::event_prompt::SESSION_INVALID)?;
+    let workspace = payload
+        .get("workspace")
+        .and_then(serde_json::Value::as_str)
+        .context("invalid_request: missing workspace")?;
+    let identity = registry::event_checkout(std::path::Path::new(workspace))
+        .map_err(|error| anyhow::anyhow!("workspace_selection_failed: {}", error.reason()))?;
+    let poll = runtime.block_on(async {
+        registry
+            .lock()
+            .await
+            .hook_events_pending(session, &identity)
+    });
+    Ok(serde_json::json!({
+        "events": mcp::event_prompt::render(&poll.events),
+        "registered": poll.registered,
+        "ready": poll.ready,
+    }))
 }
 
 fn result_reply<T: Serialize>(id: u64, result: Result<T>) -> protocol::Reply {

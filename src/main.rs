@@ -23,6 +23,7 @@ use cli::serve::serve_control_failure;
 use cli::{
     api::api_command,
     dispatch::{cli_call, report_cli_result},
+    events::events_pending,
     serve::{serve_via_daemon, stop_existing_daemon},
     transport::{daemon_request, send_daemon, socket_path},
 };
@@ -88,6 +89,32 @@ enum Command {
     Gc(GcArgs),
     /// Read one allowlisted browser API route through the local daemon, as the Herdr mod does.
     Api(ApiArgs),
+    /// Report Trellis events to clients without MCP Events, through their prompt hook.
+    Events(EventsArgs),
+}
+#[derive(Args)]
+struct EventsArgs {
+    #[command(subcommand)]
+    command: EventsCommand,
+}
+#[derive(Subcommand)]
+enum EventsCommand {
+    /// Print the events not yet delivered to a client session as short sentences, then mark
+    /// them delivered (#1463). Prints nothing when none are pending. The first call for a
+    /// session registers it. Does not start the daemon; read-only.
+    Pending(EventsPendingArgs),
+}
+#[derive(Args)]
+struct EventsPendingArgs {
+    /// The client's session ID, such as Claude Code's `session_id`: 1 to 128 bytes of
+    /// printable ASCII.
+    #[arg(long, allow_hyphen_values = true)]
+    session: String,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// `text`: one sentence per line; `json`: a JSON array of `{name, timestamp, message}`.
+    #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    format: String,
 }
 /// `trellis api` (#817). Prints the daemon's JSON answer on stdout. Exit 0 for a 2xx answer,
 /// 1 for a daemon error answer (printed unchanged), 2 for a typed failure with no answer
@@ -607,6 +634,9 @@ async fn main() -> Result<()> {
             action: ProducerAction::Install(args),
         }) => producer_install(&args)?,
         Command::Api(args) => std::process::exit(api_command(&args)),
+        Command::Events(EventsArgs {
+            command: EventsCommand::Pending(args),
+        }) => events_pending(&args)?,
         Command::Gc(args) if !args.run => {
             ensure!(
                 args.workspace.workspace.is_none(),

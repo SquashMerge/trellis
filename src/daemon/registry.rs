@@ -218,6 +218,9 @@ pub struct CheckoutRegistry {
     /// it, so a subscription registers interest whether or not the checkout is active, never
     /// activates it, and leaves nothing behind once its interest and the runtime are gone.
     event_hubs: HashMap<String, std::sync::Weak<crate::mcp::events::EventHub>>,
+    /// Client sessions polled through `trellis events pending` (#1463): interest in the
+    /// checkouts' hubs, in memory only, swept by the lifecycle owner at their expiry.
+    hook_sessions: crate::mcp::event_prompt::HookSessions,
 }
 
 impl Default for CheckoutRegistry {
@@ -257,6 +260,7 @@ impl CheckoutRegistry {
             test_architecture_on_demand: false,
             compress_kept_documents: false,
             event_hubs: HashMap::new(),
+            hook_sessions: Default::default(),
         }
     }
 
@@ -270,6 +274,38 @@ impl CheckoutRegistry {
         let hub = Arc::new(crate::mcp::events::EventHub::default());
         self.event_hubs.insert(key.to_owned(), Arc::downgrade(&hub));
         hub
+    }
+
+    /// `trellis events pending` (#1463): poll the client `session` on the checkout `identity`
+    /// names, resolved read-only by the caller. The first poll registers interest in the
+    /// checkout's hub and prints nothing; later ones take what is pending, which marks it
+    /// delivered. Nothing is activated, attached, written or started.
+    pub fn hook_events_pending(
+        &mut self,
+        session: &str,
+        identity: &WorkspaceIdentity,
+    ) -> crate::mcp::event_prompt::Poll {
+        let now = self.clock_override.unwrap_or_else(Instant::now);
+        let key = &identity.root_key;
+        // An expired session registers again at once.
+        self.hook_sessions.expire(now);
+        let hub = (!self.hook_sessions.knows(session, key)).then(|| {
+            let root = identity.root.to_string_lossy().into_owned();
+            (self.event_hub(key), root)
+        });
+        let poll = self.hook_sessions.poll(session, key, hub, now);
+        if poll.registered {
+            // A new expiry deadline for the lifecycle owner.
+            self.lifecycle.notify_one();
+        }
+        poll
+    }
+
+    /// The hook sessions registered (#1463).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hook_sessions_for_tests(&self) -> usize {
+        self.hook_sessions.len()
     }
 
     /// The event hubs something still holds (#1456).

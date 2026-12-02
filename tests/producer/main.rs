@@ -28,6 +28,7 @@ mod producer_doctor;
 mod producer_e2e;
 mod producer_e2e_java;
 mod producer_e2e_rust;
+mod producer_events_hook;
 mod producer_exec;
 mod producer_gc;
 mod producer_pickup;
