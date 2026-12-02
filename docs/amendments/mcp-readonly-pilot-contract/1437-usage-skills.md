@@ -12,8 +12,9 @@ Modern connections can load four Trellis usage skills on demand through the
 the tools of the server that serves them. Legacy connections are unchanged.
 
 **Discovery.** Modern `server/discover` now returns exactly
-`{resultType:"complete",ttlMs:0,cacheScope:"private",supportedVersions:["2026-07-28","2025-11-25"],capabilities:{tools:{},prompts:{},resources:{},extensions:{"io.modelcontextprotocol/skills":{}}},_meta:{"io.modelcontextprotocol/serverInfo":{name:"trellis",version:<build-version>}}}`.
-The extension requires `resources`. `directoryRead` is left out, so it is false. This
+`{resultType:"complete",ttlMs:0,cacheScope:"private",supportedVersions:["2026-07-28","2025-11-25"],capabilities:{tools:{},prompts:{},resources:{},extensions:{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}},_meta:{"io.modelcontextprotocol/serverInfo":{name:"trellis",version:<build-version>}}}`.
+The events extension is [#1456's](1456-events-extension.md); both amendments state this one
+shape. The skills extension requires `resources`. `directoryRead` is left out, so it is false. This
 supersedes "Advertise tools and prompts only" for resources in modern mode: the only
 resources are the skill files, with no subscriptions and no list-changed notifications.
 Legacy `initialize` still advertises `capabilities:{tools:{},prompts:{}}`.

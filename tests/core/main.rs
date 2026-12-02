@@ -21,6 +21,7 @@ mod semantic_batch_support;
 #[path = "../support/producer.rs"]
 mod support;
 
+mod access_rules;
 mod apps;
 mod architecture_external;
 mod architecture_semantic;

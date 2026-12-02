@@ -442,7 +442,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":38,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":40,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -958,6 +958,7 @@ fn architecture_inputs_are_closed_and_prompt_is_private() {
         ),
         Ok(())
     );
+    // #1266: any rule's instance may carry a destination.
     assert_eq!(
         validate(
             "trellis_rules_explain",
@@ -965,7 +966,7 @@ fn architecture_inputs_are_closed_and_prompt_is_private() {
                 &json!({"schemaVersion":1,"rule":"named","target":identity,"destination":identity})
             )
         ),
-        Err("invalid_request")
+        Ok(())
     );
     assert_eq!(
         validate(

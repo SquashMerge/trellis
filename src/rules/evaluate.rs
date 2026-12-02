@@ -8,7 +8,7 @@ use super::{
     parse::{descriptor, pattern},
 };
 use crate::references::{
-    Projection, SemanticMetadata, Snapshot,
+    EdgeCalls, Projection, SemanticMetadata, Snapshot,
     work::{self, Work},
 };
 use anyhow::{Context, Result, ensure};
@@ -275,6 +275,53 @@ fn evaluate_with_layers_workers<'a>(
     evaluate_prepared(config, &base, refs, paths, check)
 }
 
+/// The references of `snapshot` that the evaluation of each of `configs` can use: with every
+/// call site classified when one has a `within` access rule (#1266), else as
+/// [`crate::references::project_where`] projects them.
+#[allow(clippy::too_many_arguments)]
+pub fn project_for_rules(
+    configs: &[&Config],
+    snapshot: &Snapshot,
+    paths: &[String],
+    prefix: Option<&str>,
+    files: Option<&BTreeSet<String>>,
+    test_features: &[String],
+    sample_limit: usize,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Projection> {
+    if !configs.iter().any(|config| config.has_within()) {
+        return crate::references::project_where(
+            snapshot,
+            paths,
+            prefix,
+            files,
+            test_features,
+            sample_limit,
+            check,
+        );
+    }
+    let mut work = Work::new(work::rules_limit(
+        snapshot.documents.len(),
+        work::snapshot_bytes(snapshot, check)?,
+    ));
+    let oracle = super::inheritance::build(
+        snapshot,
+        &mut work,
+        crate::parallel::default_workers(),
+        check,
+    )?;
+    crate::references::project_classified(
+        snapshot,
+        paths,
+        prefix,
+        files,
+        test_features,
+        sample_limit,
+        &oracle,
+        check,
+    )
+}
+
 /// Evaluate every document's declaration rules once; `evaluate_prepared` selects from them.
 pub(crate) fn prepare(
     config: &Config,
@@ -356,6 +403,14 @@ fn prepare_with_workers(
         )
     };
     validate_apps(config, &apps.0)?;
+    // #1266: `within` classifies every call site by its caller's supertype closure.
+    let call_oracle = if config.has_within() {
+        Some(super::inheritance::build(
+            snapshot, &mut work, workers, check,
+        )?)
+    } else {
+        None
+    };
     let mut targets: Targets<'_> = BTreeMap::new();
     let semantic = snapshot
         .documents
@@ -387,6 +442,7 @@ fn prepare_with_workers(
         work_used: work.used,
         apps: apps.0,
         unread_manifests: apps.1,
+        call_oracle,
     })
 }
 
@@ -400,6 +456,11 @@ pub(crate) fn evaluate_prepared<'a>(
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
     let filter = path_filter(config, paths)?;
+    // #1266: `within` judges every call site, so it needs the projection's call classes.
+    ensure!(
+        !config.has_within() || refs.calls.is_some(),
+        "store_unavailable: access rule call classes absent"
+    );
     let source_set = base.source_set.as_deref();
     let semantic = base.semantic;
     let modules = &refs.modules;
@@ -440,14 +501,28 @@ pub(crate) fn evaluate_prepared<'a>(
     };
     let mut instances = Vec::new();
     let mut test_only = Vec::new();
+    // Production calls a `within` rule could not judge (#1266).
+    let mut unproven = 0usize;
     for (field, test) in [("production", false), ("tests", true)] {
-        for edge in refs.data[field]
+        for (index, edge) in refs.data[field]
             .as_array()
             .context("store_unavailable: references edges absent")?
+            .iter()
+            .enumerate()
         {
             check()?;
             let rows = if test { &mut test_only } else { &mut instances };
-            join.edge_rows(edge, test, rows, &mut work, check)?;
+            let calls = refs
+                .calls
+                .as_ref()
+                .and_then(|calls| calls.get(&(test, index)));
+            join.edge_rows(
+                EdgeInput { edge, test, calls },
+                rows,
+                &mut unproven,
+                &mut work,
+                check,
+            )?;
         }
     }
     if !config.layers.is_empty() {
@@ -487,6 +562,9 @@ pub(crate) fn evaluate_prepared<'a>(
     let partial = partial_files.as_array().map_or(0, Vec::len);
     if partial > 0 {
         limitations.push(crate::syntax_bounds::limitation(partial));
+    }
+    if !config.access_rules.is_empty() {
+        limitations.push(access_limitation(refs, &filter, unproven, check)?);
     }
     let app_counts: Vec<Value> = base
         .apps()
@@ -590,6 +668,41 @@ fn assign_external<'a>(
     Ok(external_assignments)
 }
 
+/// The one limitation of access rules (#1266): what they did not judge.
+fn access_limitation(
+    refs: &Projection,
+    filter: &[GlobSet],
+    unproven: usize,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<String> {
+    let mut unresolved = 0usize;
+    for row in refs.data["unresolved"]
+        .as_array()
+        .context("store_unavailable: unresolved references absent")?
+    {
+        check()?;
+        let path = row["source"]["path"]
+            .as_str()
+            .context("store_unavailable: unresolved source path absent")?;
+        if row["site"]["role"] != "test" && glob_matches(filter, path) {
+            unresolved += 1;
+        }
+    }
+    Ok(format!(
+        "Access rules: {unresolved} unresolved reference{} and {unproven} call{} whose inheritance could not be proved, from the selected sources, were not judged.",
+        if unresolved == 1 { "" } else { "s" },
+        if unproven == 1 { "" } else { "s" },
+    ))
+}
+
+/// One reference edge as the policy join reads it: its role, and its call classes when the
+/// projection has them (#1266).
+struct EdgeInput<'v> {
+    edge: &'v Value,
+    test: bool,
+    calls: Option<&'v EdgeCalls>,
+}
+
 /// What the reference passes of `evaluate_prepared` read: the source filter and the layer of
 /// every module and external package.
 struct PolicyJoin<'a, 'e> {
@@ -603,15 +716,17 @@ struct PolicyJoin<'a, 'e> {
 }
 
 impl PolicyJoin<'_, '_> {
-    /// The `$layers` and `$external` rows of one reference edge, pushed to `rows`.
+    /// The `$layers`, `$external` and access-rule rows of one reference edge, pushed to
+    /// `rows`. A `within` rule's unproven production calls are added to `unproven`.
     fn edge_rows(
         &self,
-        edge: &Value,
-        test: bool,
+        input: EdgeInput<'_>,
         rows: &mut Vec<Value>,
+        unproven: &mut usize,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        let EdgeInput { edge, test, calls } = input;
         let Self {
             config,
             filter,
@@ -648,7 +763,16 @@ impl PolicyJoin<'_, '_> {
         let denied = external
             .as_ref()
             .is_some_and(|s| config.external_deny.contains(s));
-        if config.layers.is_empty() && !denied {
+        // #1266: the access rules that select the destination, by one lookup.
+        let access = if config.access_rules.is_empty() {
+            BTreeSet::new()
+        } else {
+            ensure!(work.charge(1), "bounded_work: access rule lookup budget");
+            config
+                .access_index
+                .matching(external.as_ref(), target_layer)
+        };
+        if config.layers.is_empty() && !denied && access.is_empty() {
             return Ok(());
         }
         let module = module_by_id
@@ -672,7 +796,7 @@ impl PolicyJoin<'_, '_> {
                 unresolved.push("test_only".into());
             }
             let mut row = json!({"rule":"$layers","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
-                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
+                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
             ensure!(
                 work.charge(config.exceptions.len()),
                 "bounded_work: exception match budget"
@@ -683,7 +807,65 @@ impl PolicyJoin<'_, '_> {
         if denied {
             let unresolved = if test { vec!["test_only"] } else { vec![] };
             rows.push(json!({"rule":"$external","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
-                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]}));
+                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]}));
+        }
+        let same_layer = target_layer.is_some() && source_layer == target_layer;
+        let other_file = external.is_none() && target["path"] != source["path"];
+        // Whether this edge's calls were already counted as not judged.
+        let mut counted = false;
+        for position in access {
+            let rule = &config.access_rules[position];
+            let unresolved = if test { vec!["test_only"] } else { vec![] };
+            let row = if same_layer {
+                // Calls within a layer: between different files, only judged calls count.
+                if !rule.within || !other_file {
+                    continue;
+                }
+                let calls =
+                    calls.filter(|calls| calls.judged + calls.inherited + calls.unproven > 0);
+                let Some(calls) = calls else {
+                    continue;
+                };
+                ensure!(
+                    work.charge(
+                        calls.judged + calls.inherited + calls.unproven + calls.sites.len()
+                    ),
+                    "bounded_work: rules reference evidence budget"
+                );
+                if !test && !counted {
+                    *unproven += calls.unproven;
+                    counted = true;
+                }
+                if calls.judged == 0 {
+                    continue;
+                }
+                let evidence: Vec<Value> = calls
+                    .sites
+                    .iter()
+                    .map(|site| reference_evidence(module, site))
+                    .collect();
+                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":calls.judged,
+                    "kindCounts":{"call":calls.judged,"type":0,"import":0,"reference":0},"projection":edge["projection"]})
+            } else {
+                let Some(mode) = &rule.mode else {
+                    continue;
+                };
+                let status = if mode.deviates(path, source_layer) {
+                    "deviates"
+                } else {
+                    "conforms"
+                };
+                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]})
+            };
+            ensure!(
+                work.charge(1 + config.exceptions.len()),
+                "bounded_work: exception match budget"
+            );
+            let mut row = row;
+            decorate(config, source_set, &mut row);
+            rows.push(row);
         }
         Ok(())
     }

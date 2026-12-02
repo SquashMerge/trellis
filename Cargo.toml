@@ -26,7 +26,7 @@ ignore = "0.4"
 globset = "0.4"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 libc = "0.2"
-notify = "8"
+notify = "9"
 # Opt-in OTLP span export (#1442): HTTP/protobuf only, sent through the reqwest
 # client below (src/telemetry.rs), so no second HTTP or TLS stack is linked.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "internal-logs"] }
@@ -68,8 +68,10 @@ path = "src/bin/trellis-producer-stub.rs"
 required-features = ["test-support"]
 
 [build-dependencies]
-# build.rs hashes the native extraction inputs (build/extractor_inputs.rs).
+# build.rs hashes the native extraction inputs (build/extractor_inputs.rs),
+# resolving the extraction dependencies through Cargo.toml and Cargo.lock.
 sha2 = "0.11"
+toml = "1.1"
 
 [dev-dependencies]
 proptest = "1"

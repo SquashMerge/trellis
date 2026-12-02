@@ -1151,7 +1151,7 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
             let discover = peer.ask(modern(json!(1), "server/discover", json!({})));
             assert_eq!(
                 discover["result"],
-                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
+                json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{},"prompts":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":env!("CARGO_PKG_VERSION")}}})
             );
         }
         let list = if legacy {
@@ -1504,7 +1504,7 @@ fn modern_skills_extension_serves_the_embedded_skills() {
     let discover = peer.ask(modern(json!(1), "server/discover", json!({})));
     assert_eq!(
         discover["result"]["capabilities"]["extensions"],
-        json!({"io.modelcontextprotocol/skills":{}})
+        json!({"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}})
     );
     assert_eq!(discover["result"]["capabilities"]["resources"], json!({}));
     let list = peer.ask(modern(json!(2), "skills/list", json!({})));
@@ -6584,7 +6584,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 38,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 40,
             "{reply}"
         );
     }
@@ -14113,8 +14113,7 @@ fn invalid_tool_arguments_name_the_failing_field_and_its_shape() {
                 "destination":{"language":"rust","path":"src/b.rs"}}),
             "`destination` must be the destination object from a trellis_rules_check \
                 instance: {sourceSetId, language, path, sid} or {kind:\"externalPackage\", \
-                sourceSetId, language, package, standardLibrary}, and only for $layers or \
-                $external",
+                sourceSetId, language, package, standardLibrary}",
         ),
         (
             "trellis_rules_check",

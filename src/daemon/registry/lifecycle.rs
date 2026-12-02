@@ -16,6 +16,7 @@ impl CheckoutRegistry {
         tokio::task::spawn_blocking(move || {
             for runtime in &runtimes {
                 runtime.auto_run.shutdown();
+                runtime.events.shutdown();
                 runtime.resident.request_shutdown();
                 runtime.producer.shutdown();
                 runtime.pickup.shutdown();

@@ -4493,3 +4493,73 @@ async fn browser_listing_leaves_out_dead_roots_and_sorts_active_first_then_by_na
         keys["gone"]
     );
 }
+
+/// #1387: a checkout moved or deleted while it is watched. With timed work
+/// out of reach and the worker asleep, notify 9's root-change event (FSEvents
+/// `info = "root changed"` at the root) alone wakes the worker, which settles
+/// the loss as `root_changed` and retires the runtime.
+#[cfg(feature = "test-support")]
+async fn root_change_event_retires_the_runtime(change: impl FnOnce(&Path) -> notify::Event) {
+    let base = tempfile::tempdir().unwrap();
+    let checkout = fs::canonicalize(base.path()).unwrap().join("work");
+    fs::create_dir(&checkout).unwrap();
+    fs::write(checkout.join("a.js"), "function watched() {}\n").unwrap();
+    let id = identity(&checkout);
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    registry.attach_launch(1, &id).unwrap();
+    let runtime = registry.activate(&id.root_key).unwrap();
+    ready(&runtime).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    assert!(scheduler.delay_timed_work_for_tests());
+    let far = std::time::Instant::now() + Duration::from_secs(1800);
+    let asleep_past_timed_work = || match scheduler.worker_asleep_until_for_tests() {
+        Some(deadline) => deadline.is_none_or(|deadline| deadline > far),
+        None => false,
+    };
+    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
+        while !asleep_past_timed_work() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker never slept past its timed work");
+    let event = change(&checkout);
+    assert_eq!(
+        scheduler.runtime_phase(),
+        trellis::http::RuntimePhase::Ready,
+        "only the event may wake the worker"
+    );
+    assert!(scheduler.submit_watch_event_for_tests(Ok(event)));
+    retired(&scheduler).await;
+    let refused = runtime
+        .evidence_response()
+        .err()
+        .expect("a lost root serves nothing");
+    assert!(refused.to_string().contains("root_changed"), "{refused:#}");
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_deleted_watched_checkout_is_root_changed() {
+    root_change_event_retires_the_runtime(|root| {
+        fs::remove_dir_all(root).unwrap();
+        notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::Folder))
+            .set_info("root changed")
+            .add_path(root.to_path_buf())
+    })
+    .await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_moved_watched_checkout_is_root_changed() {
+    root_change_event_retires_the_runtime(|root| {
+        fs::rename(root, root.with_file_name("moved")).unwrap();
+        notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::From,
+        )))
+        .set_info("root changed")
+        .add_path(root.to_path_buf())
+    })
+    .await;
+}
