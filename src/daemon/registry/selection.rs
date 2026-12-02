@@ -345,3 +345,77 @@ fn checkout_root(selected: &Path) -> Result<PathBuf, SelectionError> {
     }
     Err(SelectionError::NotCheckout)
 }
+
+/// What Git says of a directory that has a `.git` entry (#1459).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeProbe {
+    /// Git takes the directory as the root of a worktree.
+    Root,
+    /// Git refuses it as a repository, or finds the worktree of an ancestor instead: proven.
+    NotWorktree,
+    /// The probe could not start or finish by its deadline, or failed some other way: it
+    /// proves nothing, and the caller may try again.
+    Unavailable,
+}
+
+/// #1459: whether `root`, a canonical directory, is a Git worktree root, by Git's own answer
+/// within at most 750 ms and never past `by`. Only "not a git repository", or a top level
+/// other than `root`, is a proven non-worktree; any other failure is `Unavailable`.
+pub fn probe_worktree_root(root: &Path, by: Instant) -> WorktreeProbe {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let deadline = by.min(Instant::now() + std::time::Duration::from_millis(750));
+    let child = Command::new(crate::testing::git_executable())
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        return WorktreeProbe::Unavailable;
+    };
+    // Both answers are one short line, well within a pipe's buffer, so they are read after exit.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return WorktreeProbe::Unavailable;
+            }
+        }
+    };
+    fn drain(pipe: Option<impl Read>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(4097).read_to_end(&mut bytes);
+        }
+        bytes
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    if !status.success() {
+        return if String::from_utf8_lossy(&stderr).contains("not a git repository") {
+            WorktreeProbe::NotWorktree
+        } else {
+            WorktreeProbe::Unavailable
+        };
+    }
+    let Ok(text) = std::str::from_utf8(&stdout) else {
+        return WorktreeProbe::Unavailable;
+    };
+    match fs::canonicalize(text.trim_end_matches('\n')) {
+        Ok(top) if top == root => WorktreeProbe::Root,
+        Ok(_) => WorktreeProbe::NotWorktree,
+        Err(_) => WorktreeProbe::Unavailable,
+    }
+}

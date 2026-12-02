@@ -798,7 +798,7 @@ fn cli_architecture_read(
     // The owner finishes the first read after a publication; leave time to
     // answer. The wait comes before read admission, and again if the head
     // moved meanwhile.
-    let (response, catching_up, result) = loop {
+    let (response, base_response, catching_up, result) = loop {
         let wait = request_deadline
             .saturating_duration_since(Instant::now())
             .saturating_sub(Duration::from_secs(1));
@@ -812,8 +812,9 @@ fn cli_architecture_read(
                 .await_architecture_tool("check", &head, wait, &mut check);
         }
         let (response, catching_up) = checkout.evidence_response()?;
-        let (catching_up, result) = match base {
+        let (base_response, catching_up, result) = match base {
             None => (
+                None,
                 catching_up,
                 checkout.architecture_tool(&response, kind, args, &mut check),
             ),
@@ -821,18 +822,16 @@ fn cli_architecture_read(
                 let (base_response, base_catching_up) =
                     base.runtime.evidence_for_selected(&base.selected)?;
                 let root = head.root.to_str().context("non-UTF8 workspace")?;
-                let result = checkout
-                    .rules_diff_across(
-                        &response,
-                        root,
-                        &base.runtime,
-                        &base_response,
-                        &base.root,
-                        args,
-                        &mut check,
-                    )
-                    .and_then(|payload| base_response.finish(payload));
-                (catching_up || base_catching_up, result)
+                let result = checkout.rules_diff_across(
+                    &response,
+                    root,
+                    &base.runtime,
+                    &base_response,
+                    &base.root,
+                    args,
+                    &mut check,
+                );
+                (Some(base_response), catching_up || base_catching_up, result)
             }
         };
         let building = result.as_ref().err().is_some_and(|error| {
@@ -841,10 +840,36 @@ fn cli_architecture_read(
                 .is_some()
         });
         if !building || wait.is_zero() {
-            break (response, catching_up, result);
+            break (response, base_response, catching_up, result);
         }
-        drop(response);
+        drop((response, base_response));
         std::thread::sleep(Duration::from_millis(1));
+    };
+    // #1459: both admitted reads stay held until the reply is built, and each is fenced by its
+    // final checks before it is sent, a located diagnostic as much as a payload.
+    #[cfg(all(feature = "test-support", unix))]
+    if base_response.is_some()
+        && let Some(path) = std::env::var_os("TRELLIS_TEST_RULES_DIFF_BASE_SOCKET")
+    {
+        use std::io::{Read, Write};
+        let mut fixture =
+            std::os::unix::net::UnixStream::connect(path).expect("connect rules diff base fixture");
+        fixture
+            .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+            .unwrap();
+        fixture
+            .write_all(b"B")
+            .expect("report rules diff base admitted");
+        fixture
+            .read_exact(&mut [0])
+            .expect("release rules diff base fixture");
+    }
+    let finish = |value: serde_json::Value| {
+        let value = match &base_response {
+            Some(base_response) => base_response.finish(value)?,
+            None => value,
+        };
+        response.finish(value)
     };
     match result {
         Ok(payload) => {
@@ -855,7 +880,7 @@ fn cli_architecture_read(
                 "response_too_large"
             );
             check()?;
-            response.finish(value)
+            finish(value)
         }
         Err(error) => {
             if let Some(diagnostic) = trellis::rules::diagnostic(&error) {
@@ -866,7 +891,7 @@ fn cli_architecture_read(
                 {
                     reply["baseWorkspace"] = serde_json::json!(base.root);
                 }
-                response.finish(reply)
+                finish(reply)
             } else {
                 Err(error)
             }
@@ -1108,22 +1133,8 @@ fn select_base_checkout(
     else {
         return Ok(None);
     };
-    let path = path
-        .as_str()
-        .filter(|path| !path.is_empty() && path.len() <= 4096)
-        .map(std::path::Path::new)
-        .filter(|path| path.is_absolute())
-        .context("invalid_argument: baseWorkspace must be an absolute path")?;
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!("base_workspace_not_found: no directory at the base workspace path")
-        }
-        Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
-        Ok(metadata) if !metadata.is_dir() => {
-            anyhow::bail!("base_workspace_not_checkout: the base workspace is not a directory")
-        }
-        Ok(_) => {}
-    }
+    let path = base_workspace_path(path.as_str().unwrap_or_default())?;
+    let path = path.as_path();
     let unattached = WorkspaceIdentity::discover_unattached(Some(path), path)
         .map_err(|error| anyhow::anyhow!("base_workspace_not_checkout: {error}"))?;
     match std::fs::symlink_metadata(unattached.root.join(".git")) {
@@ -1132,6 +1143,16 @@ fn select_base_checkout(
             anyhow::bail!("base_workspace_not_checkout: the base workspace is not a Git worktree")
         }
         Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
+    }
+    // Only Git's own answer proves a non-worktree; a probe that cannot finish proves nothing.
+    match registry::probe_worktree_root(&unattached.root, deadline) {
+        registry::WorktreeProbe::Root => {}
+        registry::WorktreeProbe::NotWorktree => anyhow::bail!(
+            "base_workspace_not_checkout: Git does not take the base workspace as a worktree root"
+        ),
+        registry::WorktreeProbe::Unavailable => {
+            anyhow::bail!("base_workspace_unavailable: the Git worktree probe did not finish")
+        }
     }
     ensure!(
         unattached.root_key != launch.root_key,
@@ -1178,6 +1199,83 @@ fn select_base_checkout(
             }
             Err(error) => anyhow::bail!("base_workspace_unavailable: {error:#}"),
         }
+    }
+}
+
+/// #1459: the `baseWorkspace` path a caller sent, checked before anything resolves it: an
+/// absolute path, spelled without `.`, `..` or trailing separators (so `alias/` and `alias/.`
+/// are `alias`), whose final component exists and is a directory, not a symlink. #839's
+/// selection never follows a final symlink into another root, whatever its spelling.
+fn base_workspace_path(raw: &str) -> Result<PathBuf> {
+    let path = std::path::Path::new(raw);
+    ensure!(
+        !raw.is_empty() && raw.len() <= 4096 && path.is_absolute(),
+        "invalid_argument: baseWorkspace must be an absolute path"
+    );
+    // `components` drops `.` and repeated or trailing separators; `..` is refused, since a
+    // lexical parent of a symlinked directory is not its parent.
+    ensure!(
+        path.components().all(|component| matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )),
+        "base_workspace_not_checkout: the base workspace path has a `..` component"
+    );
+    let path: PathBuf = path.components().collect();
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("base_workspace_not_found: no directory at the base workspace path")
+        }
+        Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace path is a symlink")
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace is not a directory")
+        }
+        Ok(_) => Ok(path),
+    }
+}
+
+#[cfg(test)]
+mod base_workspace_path_tests {
+    use super::base_workspace_path;
+
+    /// #1459 review: a symlinked final component is refused under every spelling, and a
+    /// directory's spellings all name the directory.
+    #[test]
+    fn a_final_symlink_is_refused_however_it_is_spelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap().join("worktree");
+        std::fs::create_dir(&dir).unwrap();
+        let alias = dir.with_file_name("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let alias = alias.to_str().unwrap();
+        for spelling in [alias.to_owned(), format!("{alias}/"), format!("{alias}/.")] {
+            let error = base_workspace_path(&spelling).unwrap_err().to_string();
+            assert!(
+                error.starts_with("base_workspace_not_checkout: "),
+                "{spelling}: {error}"
+            );
+        }
+        let plain = dir.to_str().unwrap();
+        for spelling in [plain.to_owned(), format!("{plain}/"), format!("{plain}/./")] {
+            assert_eq!(base_workspace_path(&spelling).unwrap(), dir, "{spelling}");
+        }
+        let parent = format!("{plain}/../worktree");
+        assert!(base_workspace_path(&parent).is_err());
+        assert!(
+            base_workspace_path("relative/path")
+                .unwrap_err()
+                .to_string()
+                .starts_with("invalid_argument: ")
+        );
+        assert!(
+            base_workspace_path(&format!("{plain}/missing"))
+                .unwrap_err()
+                .to_string()
+                .starts_with("base_workspace_not_found: ")
+        );
     }
 }
 

@@ -44,6 +44,7 @@ mod runtime_cli;
 mod runtime_mcp;
 mod runtime_search;
 mod selection;
+pub use selection::{WorktreeProbe, probe_worktree_root};
 #[cfg(feature = "test-support")]
 mod test_support;
 

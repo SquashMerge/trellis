@@ -34,17 +34,25 @@ CLI resolves a relative one against its directory, without following a final sym
 Refusals are typed, and none returns a partial answer:
 
 - `base_workspace_not_found`: nothing exists at the path.
-- `base_workspace_not_checkout`: the path is not a directory, is a final symlink, or is not
-  the root of a Git worktree.
+- `base_workspace_not_checkout`: the path is not a directory; its final component is a
+  symlink, however it is spelled (`alias`, `alias/` or `alias/.`, both in the CLI and in the
+  daemon); it has a `..` component; or Git proves it is not the root of a worktree (Git says
+  it is not a repository, or its top level is another directory).
 - `base_workspace_is_head`: the path resolves to the checkout being diffed.
 - `base_workspace_unavailable`: its index cannot answer, with the cause: its first index did
-  not publish within the wait (`index_not_ready`), its recovery is blocked, or it could not be
-  selected within the request's wait (the selection's reason, such as `checkout_capacity`).
+  not publish within the wait (`index_not_ready`), its recovery is blocked, the Git probe did
+  not finish or failed without proving a non-worktree, or it could not be selected within the
+  request's wait (the selection's reason, such as `checkout_capacity`).
   Activation contention that outlasts the wait stays the typed `storage_busy`.
 
 The base's rules file fails as the head's does: a missing file is
 `rules_not_found: base workspace`, and an invalid one is the located `invalid_rules`
 diagnostic, whose reply also carries `baseWorkspace`, the base worktree's root.
+
+Both sides' admitted reads are held until the reply is built, and each is fenced by its
+final checks before it is sent, a located diagnostic as much as an answer. A base worktree
+replaced or moved after its read was admitted fails the diff with the typed selection
+error, such as `identity_changed`, and nothing from that read is returned.
 
 There is no MCP argument: `trellis_rules_diff`, its schema and `toolVersion` are unchanged.
 

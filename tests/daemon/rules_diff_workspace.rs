@@ -252,6 +252,23 @@ fn rules_diff_base_workspace_refusals_are_typed() {
     let plain = temp.path().join("plain");
     fs::create_dir(&plain).unwrap();
     refused(&diff(&home, &root, &plain), "base_workspace_not_checkout");
+    // A directory with an empty `.git` is proven no worktree by Git, not a transient failure.
+    let empty_git = temp.path().join("empty-git");
+    fs::create_dir_all(empty_git.join(".git")).unwrap();
+    refused(
+        &diff(&home, &root, &empty_git),
+        "base_workspace_not_checkout",
+    );
+    // A symlink to the base worktree is refused under every spelling of its final name.
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&base, &alias).unwrap();
+    let alias = alias.to_str().unwrap();
+    for spelling in [alias.to_owned(), format!("{alias}/"), format!("{alias}/.")] {
+        refused(
+            &diff(&home, &root, Path::new(&spelling)),
+            "base_workspace_not_checkout",
+        );
+    }
     refused(&diff(&home, &root, &root), "base_workspace_is_head");
     refused(
         &diff(&home, &root, &root.join("src").join("..")),
@@ -352,4 +369,91 @@ fn rules_diff_base_workspace_without_an_index_is_unavailable() {
     crate::child::settled(settle, &base, None);
     let answered = diff(&home, &root, &base);
     assert_eq!(payload(&answered)["counts"]["new"], 1);
+}
+
+/// #1459 review: the base's admitted read stays held, and is fenced by its final checks, until
+/// the reply is sent. A base worktree replaced after admission (here moved away while the read
+/// is held at a hook) fails the diff typed, `identity_changed`, with no located diagnostic and
+/// no payload from the invalidated read.
+#[test]
+fn rules_diff_fences_the_base_read_until_the_reply() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    // Keep Unix socket paths below the platform sockaddr_un bound.
+    let temp = tempfile::Builder::new()
+        .prefix("trellis-1459-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let (root, base) = two_worktrees(temp.path());
+    let other = temp.path().join("other");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            other.to_str().unwrap(),
+            "HEAD~1",
+        ],
+    );
+    let other = other.canonicalize().unwrap();
+    // The diagnostic path: the base's rules file is invalid.
+    fs::write(
+        base.join(".trellis/rules.toml"),
+        "version = 1\n[layers.high]\n",
+    )
+    .unwrap();
+    let hook = home.join("base.sock");
+    let listener = UnixListener::bind(&hook).unwrap();
+    let _daemon = FixtureDaemon::new(&home);
+    let held_diff = |base: &Path, name: &str| -> Output {
+        let (stdout, stderr) = (
+            temp.path().join(format!("{name}.out")),
+            temp.path().join(format!("{name}.err")),
+        );
+        let mut child = isolated_command(&home)
+            .env("TRELLIS_TEST_DAEMON_PID_FILE", home.join("auto-daemon.pid"))
+            .env("TRELLIS_TEST_RULES_DIFF_BASE_SOCKET", &hook)
+            .args(["rules", "diff", "--format", "json", "--workspace"])
+            .arg(&root)
+            .arg("--base-workspace")
+            .arg(base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(fs::File::create(&stdout).unwrap()))
+            .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
+            .spawn()
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut held = None;
+        trellis::testing::wait_until("the admitted base read", || match listener.accept() {
+            Ok((stream, _)) => {
+                held = Some(stream);
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("accept the rules diff hook: {error}"),
+        });
+        let mut held = held.unwrap();
+        held.set_nonblocking(false).unwrap();
+        let _ = held.set_read_timeout(Some(trellis::testing::HANG_BACKSTOP));
+        held.read_exact(&mut [0]).unwrap();
+        // Invalidate the admitted base: move its worktree away, then release the read.
+        fs::rename(base, base.with_extension("moved")).unwrap();
+        held.write_all(&[1]).unwrap();
+        trellis::testing::wait_until(name, || child.try_wait().unwrap().is_some());
+        Output {
+            status: child.wait().unwrap(),
+            stdout: fs::read(stdout).unwrap(),
+            stderr: fs::read(stderr).unwrap(),
+        }
+    };
+    let diagnostic = held_diff(&base, "diagnostic");
+    refused(&diagnostic, "identity_changed");
+    // The payload path: a valid base, invalidated the same way, answers no stale result.
+    let payload = held_diff(&other, "payload");
+    refused(&payload, "identity_changed");
 }

@@ -327,14 +327,18 @@ fn absolute_utf8(path: &std::path::Path, non_utf8: &'static str) -> Result<Strin
     Ok(absolute.to_str().context(non_utf8)?.to_owned())
 }
 
-/// #1459: the `--base-workspace` path as the daemon receives it: absolute, with a relative
-/// path's `.` and `..` resolved through its existing directories. A final symlink is not
-/// followed, and a path that does not resolve is sent as given for the daemon to refuse.
+/// #1459: the `--base-workspace` path as the daemon receives it: absolute, with `.`, `..` and
+/// trailing separators resolved through its existing directories. A final symlink, however it
+/// is spelled (`alias`, `alias/`, `alias/.`), is not followed: it is sent as that symlink for
+/// the daemon to refuse. A path that does not resolve is sent as given.
 fn base_workspace_path(path: &std::path::Path) -> Result<String> {
-    let absolute = std::path::PathBuf::from(absolute_utf8(
+    // `components` drops `.` and trailing separators, so the symlink check sees the final name.
+    let absolute: std::path::PathBuf = std::path::PathBuf::from(absolute_utf8(
         path,
         "invalid_argument: non-UTF8 base workspace path",
-    )?);
+    )?)
+    .components()
+    .collect();
     let final_symlink = std::fs::symlink_metadata(&absolute)
         .is_ok_and(|metadata| metadata.file_type().is_symlink());
     let resolved = if final_symlink {
