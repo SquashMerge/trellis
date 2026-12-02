@@ -232,8 +232,11 @@ pub(crate) fn publish_run(
     descriptor: &crate::batch_descriptor::Descriptor,
     digest: &str,
 ) -> Result<()> {
+    // A delta run never replaces the hold: it stays on the delta's full base, which upgrade
+    // recovery re-imports (#1416 delta runs).
     if let Some(generation) = &descriptor.generation
         && generation.origin == GenerationOrigin::TrellisRun
+        && descriptor.delta.is_none()
     {
         // The exact original location is part of admission, never a relocated capture.
         let options = GeneratedImportOptions {
@@ -839,6 +842,7 @@ mod tests {
                     group_status: None,
                     failure: None,
                     origin: super::super::producer_state::RunOrigin::Manual,
+                    settings_sha256: None,
                     request_id: None,
                     created_at: n as u64,
                     finished_at: Some(n as u64),

@@ -18,10 +18,10 @@ use crate::{
             BatchMetadata, CaptureKey, RetainedBatchRows, RetainedDocument, RetainedProof,
             WitnessProofRow,
         },
-        staging::{Stage, artifact_file},
+        staging::{BASE_ARTIFACT_OFFSET, Stage, StagedDeltaBase, artifact_file},
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 pub(crate) use continuation::RetainedStageContinuation;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};

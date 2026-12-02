@@ -246,6 +246,20 @@ pub fn reference_install_method(producer_id: &str) -> Option<&'static str> {
         .map(|(_, method)| method.as_str())
 }
 
+/// Whether `pin` declares a qualified delta mode (#1416), so a Trellis run of it may submit a
+/// delta batch. A pin qualifies only with a recorded equality-harness result for it, which the
+/// pin's `deltaMode` record carries (#1417 A3); no reference pin records one yet. The
+/// test-support build qualifies the synthetic stand-in, so the storage side can be tested
+/// without a real delta producer.
+pub fn delta_qualified(pin: &PinnedProducer) -> bool {
+    #[cfg(feature = "test-support")]
+    if pin.trust_origin == SYNTHETIC_TRUST_ORIGIN {
+        return true;
+    }
+    let _ = pin;
+    false
+}
+
 /// The pin for a producer id, as the store re-derives it from stored rows.
 pub fn pinned_producer_by_id(producer_id: &str) -> Option<PinnedProducer> {
     let profiles = profiles().ok()?;

@@ -1064,6 +1064,13 @@ impl StagedJoin<'_> {
         } else {
             semantic::Freshness::Fresh
         };
+        // A delta's inherited document keeps its base capture C and is validated against it
+        // (#1416); every other document names the batch's own capture.
+        let (capture, manifest) = self.basis.capture_of(doc)?;
+        let validator = match &self.base_validator {
+            Some(base) if self.basis.inherited(doc)? => base,
+            _ => &self.validator,
+        };
         let mut template = None;
         for (raw, kind) in sources {
             self.ctx.check_cancel()?;
@@ -1076,9 +1083,9 @@ impl StagedJoin<'_> {
                 "joined provenance outside its document"
             );
             anyhow::ensure!(
-                basis.revision_id == self.captured_id()
+                basis.revision_id == capture
                     && basis.artifact_hash == claim.artifact_hash
-                    && basis.source_manifest_hash == self.descriptor.source_manifest_hash
+                    && basis.source_manifest_hash == manifest
                     && basis.producer_id == self.producer.id
                     && basis.language == language_of(&doc.language)?,
                 "captured semantic basis differs from authenticated inventory"
@@ -1100,7 +1107,7 @@ impl StagedJoin<'_> {
                     fact_digest: claim.fact_digest.clone(),
                 }),
             };
-            self.validator.provenance(&provenance, &lookup)?;
+            validator.provenance(&provenance, &lookup)?;
             if template.is_none() {
                 template = Some(codec::provenance_template(&provenance)?);
             }

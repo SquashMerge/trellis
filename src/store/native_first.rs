@@ -25,6 +25,8 @@ pub(crate) struct PendingSemanticSelection {
     pub batch_id: i64,
     pub captured_pin: IndexPin,
     pub basis_pin: IndexPin,
+    /// A selected delta's base raw batch and its captured pin C (#1416).
+    pub base: Option<(i64, IndexPin)>,
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -256,7 +258,7 @@ fn write_pending_within(
         "INSERT INTO semantic_revision_producers SELECT ?1,id,version,context_mode,context_trust,context_input_hash FROM semantic_revision_producers WHERE revision_id=?2",
         "INSERT INTO semantic_requested_producers SELECT ?1,id,version,executable_hash FROM semantic_requested_producers WHERE revision_id=?2",
         "INSERT INTO semantic_requested_producer_languages SELECT ?1,id,language,ordinal FROM semantic_requested_producer_languages WHERE revision_id=?2",
-        "INSERT INTO semantic_revision_raw_selections SELECT ?1,producer_id,batch_id,captured_pin FROM semantic_revision_raw_selections WHERE revision_id=?2",
+        "INSERT INTO semantic_revision_raw_selections SELECT ?1,producer_id,batch_id,captured_pin,base_batch_id,base_captured_pin,deltas_on_base FROM semantic_revision_raw_selections WHERE revision_id=?2",
         "INSERT INTO semantic_import_reports SELECT ?1,producer_id,report_json FROM semantic_import_reports WHERE revision_id=?2",
     ] {
         db.execute(sql, params![key, old])?;
@@ -345,7 +347,7 @@ fn write_pending_within(
     drop(rows);
     db.execute_batch("DELETE FROM native_first_changed")?;
     context::mark_pending(db, &key, config, dependencies, cancel)?;
-    db.execute("INSERT INTO semantic_pending_selections SELECT s.revision_id,s.producer_id,s.batch_id,s.captured_pin,o.basis_pin FROM semantic_revision_raw_selections s JOIN semantic_projection_origins o ON o.revision_id=s.revision_id AND o.producer_id=s.producer_id WHERE s.revision_id=?1", [&key])?;
+    db.execute("INSERT INTO semantic_pending_selections SELECT s.revision_id,s.producer_id,s.batch_id,s.captured_pin,o.basis_pin,s.base_batch_id,s.base_captured_pin FROM semantic_revision_raw_selections s JOIN semantic_projection_origins o ON o.revision_id=s.revision_id AND o.producer_id=s.producer_id WHERE s.revision_id=?1", [&key])?;
     db.execute("DELETE FROM semantic_pending_target", [])?;
     // No selected raw input means there is no derived work to resume.
     db.execute("INSERT INTO semantic_pending_target SELECT 1,r.id,r.native_revision_id,?2 FROM native_revisions r WHERE r.id=?1 AND EXISTS(SELECT 1 FROM semantic_revision_raw_selections WHERE revision_id=r.id)", params![key, root_id])?;
@@ -371,26 +373,34 @@ fn pending_target(db: &Connection) -> Result<Option<PendingSemanticTarget>> {
             && head.2 == native_revision_id,
         "incompatible_index: pending semantic target differs from head"
     );
-    let mut statement = db.prepare_cached("SELECT producer_id,batch_id,captured_pin,basis_pin FROM semantic_pending_selections WHERE revision_id=?1 ORDER BY producer_id")?;
-    let rows = statement.query_map([&key], |r| {
+    let mut statement = db.prepare_cached("SELECT producer_id,batch_id,captured_pin,basis_pin,base_batch_id,base_captured_pin FROM semantic_pending_selections WHERE revision_id=?1 ORDER BY producer_id")?;
+    type Row = (String, i64, String, String, Option<i64>, Option<String>);
+    let rows = statement.query_map([&key], |r| -> rusqlite::Result<Row> {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
         ))
     })?;
     let mut selections = Vec::new();
     for row in rows {
-        let (producer_id, batch_id, captured, basis) = row?;
+        let (producer_id, batch_id, captured, basis, base_batch, base_pin) = row?;
+        let base = match (base_batch, base_pin) {
+            (Some(batch), Some(pin)) => Some((batch, parse_pin(&pin)?)),
+            _ => None,
+        };
         selections.push(PendingSemanticSelection {
             producer_id,
             batch_id,
             captured_pin: parse_pin(&captured)?,
             basis_pin: parse_pin(&basis)?,
+            base,
         });
     }
-    let malformed: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_pending_selections s LEFT JOIN semantic_revision_raw_selections r ON r.revision_id=s.revision_id AND r.producer_id=s.producer_id LEFT JOIN semantic_projection_origins o ON o.revision_id=s.revision_id AND o.producer_id=s.producer_id WHERE s.revision_id=?1 AND (r.batch_id IS NOT s.batch_id OR r.captured_pin IS NOT s.captured_pin OR o.basis_pin IS NOT s.basis_pin))")?.query_row([&key], |r|r.get(0))?;
+    let malformed: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_pending_selections s LEFT JOIN semantic_revision_raw_selections r ON r.revision_id=s.revision_id AND r.producer_id=s.producer_id LEFT JOIN semantic_projection_origins o ON o.revision_id=s.revision_id AND o.producer_id=s.producer_id WHERE s.revision_id=?1 AND (r.batch_id IS NOT s.batch_id OR r.captured_pin IS NOT s.captured_pin OR r.base_batch_id IS NOT s.base_batch_id OR r.base_captured_pin IS NOT s.base_captured_pin OR o.basis_pin IS NOT s.basis_pin))")?.query_row([&key], |r|r.get(0))?;
     selected_ensure!(
         !malformed,
         "incompatible_index: pending raw selection differs"
@@ -656,7 +666,7 @@ pub(super) fn copy_projection_except(
 ) -> Result<()> {
     db.execute("INSERT INTO semantic_projection_origins SELECT ?1,producer_id,basis_pin FROM semantic_projection_origins WHERE revision_id=?2 AND producer_id<>?3",params![new,old,except])?;
     db.execute("INSERT INTO semantic_projection_documents SELECT ?1,producer_id,language,path,pending FROM semantic_projection_documents WHERE revision_id=?2 AND producer_id<>?3",params![new,old,except])?;
-    db.execute("INSERT INTO semantic_pending_selections SELECT ?1,producer_id,batch_id,captured_pin,basis_pin FROM semantic_pending_selections WHERE revision_id=?2 AND producer_id<>?3",params![new,old,except])?;
+    db.execute("INSERT INTO semantic_pending_selections SELECT ?1,producer_id,batch_id,captured_pin,basis_pin,base_batch_id,base_captured_pin FROM semantic_pending_selections WHERE revision_id=?2 AND producer_id<>?3",params![new,old,except])?;
     db.execute(
         "UPDATE semantic_pending_target SET revision_id=?1 WHERE revision_id=?2",
         params![new, old],
@@ -767,7 +777,7 @@ impl Store {
             "INSERT INTO semantic_revision_producers SELECT ?1,id,version,context_mode,context_trust,context_input_hash FROM semantic_revision_producers WHERE revision_id=?2",
             "INSERT INTO semantic_requested_producers SELECT ?1,id,version,executable_hash FROM semantic_requested_producers WHERE revision_id=?2",
             "INSERT INTO semantic_requested_producer_languages SELECT ?1,id,language,ordinal FROM semantic_requested_producer_languages WHERE revision_id=?2",
-            "INSERT INTO semantic_revision_raw_selections SELECT ?1,producer_id,batch_id,captured_pin FROM semantic_revision_raw_selections WHERE revision_id=?2",
+            "INSERT INTO semantic_revision_raw_selections SELECT ?1,producer_id,batch_id,captured_pin,base_batch_id,base_captured_pin,deltas_on_base FROM semantic_revision_raw_selections WHERE revision_id=?2",
             "INSERT INTO semantic_import_reports SELECT ?1,producer_id,report_json FROM semantic_import_reports WHERE revision_id=?2",
         ] {
             tx.execute(sql, params![key, old])?;
@@ -813,6 +823,9 @@ impl Store {
                     };
                     let inputs = self.payload_key_inputs();
                     let captured_key = semantic_pin_key(selection.captured_pin);
+                    let base_key = selection
+                        .base
+                        .map(|(batch, pin)| (batch, semantic_pin_key(pin)));
                     // Copied and staged documents are written in canonical key order, as one
                     // settlement of every document would have written them. Corruption read or
                     // written while publishing is reported, so it schedules a re-index as a
@@ -824,7 +837,13 @@ impl Store {
                                 &tx,
                                 &key,
                                 document,
-                                Some((selection.batch_id, &captured_key)),
+                                Some(PayloadBatch {
+                                    batch: selection.batch_id,
+                                    captured_pin: &captured_key,
+                                    base: base_key
+                                        .as_ref()
+                                        .map(|(batch, pin)| (*batch, pin.as_str())),
+                                }),
                                 &inputs,
                             )?,
                             // A copied document names its basis row's payload: its manifest

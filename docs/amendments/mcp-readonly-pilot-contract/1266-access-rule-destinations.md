@@ -11,4 +11,4 @@ restricts it to `$layers` and `$external`. Explain keeps the instances whose rul
 and destination equal the request's, so a destination sent for a declaration rule (whose
 instances have none) is `not_found`, not `invalid_request`. A check instance's `nextCall`
 copies its `destination` whenever it is not null. The compact catalog is 110 bytes
-smaller, and `toolVersion` is **39** (previously 38, #1373).
+smaller, and `toolVersion` is **40** (previously 39, #1455).

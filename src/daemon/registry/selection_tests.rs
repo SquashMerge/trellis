@@ -571,6 +571,7 @@ mod auto_run_admission {
             approval: approval(),
             expected_revision: HEAD.to_owned(),
             token: SupersedeToken::default(),
+            full: false,
         }
     }
 
@@ -593,6 +594,7 @@ mod auto_run_admission {
                     .iter()
                     .map(|name| ((*name).to_owned(), true))
                     .collect(),
+                deltas: BTreeMap::new(),
             })
         }
 

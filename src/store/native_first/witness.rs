@@ -1621,6 +1621,11 @@ pub(crate) fn source_authority(
         if unavailable {
             return Ok(AuthorityStep::Full("basis_unavailable"));
         }
+        // A delta's effective batch spans its base's artifacts and capture: FULL joins it
+        // whole (#1416).
+        if selection.base.is_some() {
+            return Ok(AuthorityStep::Full("delta_batch"));
+        }
         let length: i64 = db
             .prepare_cached(
                 "SELECT length(descriptor_bytes) FROM semantic_raw_batches WHERE batch_id=?1",

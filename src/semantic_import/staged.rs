@@ -1490,11 +1490,46 @@ fn language_of(name: &str) -> Result<semantic::Language> {
 }
 
 /// The captured basis of a document, from the batch header and the document's artifact (§4.4 e).
+/// A delta's inherited document keeps its base basis (#1416): the base artifact, the base's
+/// captured revision C and source manifest. C's toolchain, config and dependency hashes equal
+/// the delta's capture (admission rule 3).
 struct StagedBasis<'a> {
     conn: &'a Connection,
     descriptor: &'a Descriptor,
     producer: &'a semantic::Producer,
     captured: &'a native::Revision,
+    base: Option<&'a crate::store::staging::StagedDeltaBase>,
+}
+
+impl StagedBasis<'_> {
+    /// Whether the document is a delta's inherited document.
+    fn inherited(&self, document: &native::DocumentKey) -> Result<bool> {
+        if self.base.is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT c.inherited FROM sources s JOIN coverage c ON c.source_ord=s.ord WHERE s.language=?1 AND s.path=?2",
+            )?
+            .query_row(params![document.language, document.path], |row| row.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// The captured revision and source manifest a document's basis names.
+    fn capture_of(&self, document: &native::DocumentKey) -> Result<(&str, &str)> {
+        Ok(match self.base {
+            Some(base) if self.inherited(document)? => (
+                base.descriptor.source_revision.as_str(),
+                base.descriptor.source_manifest_hash.as_str(),
+            ),
+            _ => (
+                self.captured.id.as_str(),
+                self.descriptor.source_manifest_hash.as_str(),
+            ),
+        })
+    }
 }
 
 impl BasisFor for StagedBasis<'_> {
@@ -1503,24 +1538,40 @@ impl BasisFor for StagedBasis<'_> {
         if !self.producer.languages.contains(&language) {
             return Ok(None);
         }
-        let assigned: Option<Option<i64>> = self
+        let assigned: Option<(Option<i64>, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT c.artifact FROM sources s JOIN coverage c ON c.source_ord=s.ord WHERE s.language=?1 AND s.path=?2",
+                "SELECT c.artifact, c.inherited FROM sources s JOIN coverage c ON c.source_ord=s.ord WHERE s.language=?1 AND s.path=?2",
             )?
-            .query_row(params![document.language, document.path], |row| row.get(0))
+            .query_row(params![document.language, document.path], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        let Some(assigned) = assigned else {
+        let Some((assigned, inherited)) = assigned else {
             return Ok(None);
         };
+        let (artifacts, assigned, revision_id, source_manifest_hash) = match self.base {
+            Some(base) if inherited => (
+                &base.descriptor.artifacts,
+                assigned.map(|ordinal| {
+                    ordinal - i64::from(crate::store::staging::BASE_ARTIFACT_OFFSET)
+                }),
+                &base.descriptor.source_revision,
+                &base.descriptor.source_manifest_hash,
+            ),
+            _ => (
+                &self.descriptor.artifacts,
+                assigned,
+                &self.captured.id,
+                &self.descriptor.source_manifest_hash,
+            ),
+        };
         let ordinal = basis_artifact_ordinal(
-            &self.descriptor.artifacts,
+            artifacts,
             &document.language,
             assigned.map(|ordinal| ordinal as u32),
         );
-        let Some(artifact) = self
-            .descriptor
-            .artifacts
+        let Some(artifact) = artifacts
             .iter()
             .find(|artifact| artifact.ordinal == ordinal)
         else {
@@ -1533,8 +1584,8 @@ impl BasisFor for StagedBasis<'_> {
             artifact_hash: artifact.sha256.clone(),
             language,
             source_set_id: document.source_set_id.clone(),
-            revision_id: self.captured.id.clone(),
-            source_manifest_hash: self.descriptor.source_manifest_hash.clone(),
+            revision_id: revision_id.clone(),
+            source_manifest_hash: source_manifest_hash.clone(),
             toolchain_hash: self.captured.toolchain_hash.clone(),
             config_hash: self.captured.config_hash.clone(),
             dependency_hash: self.captured.dependency_hash.clone(),
@@ -1657,6 +1708,8 @@ struct StagedJoin<'a> {
     destination_header: &'a NativeHeader,
     reimport_context_matches: bool,
     validator: EmissionValidator<'a>,
+    /// Validates a delta's inherited documents against their base capture C (#1416).
+    base_validator: Option<EmissionValidator<'a>>,
     basis: StagedBasis<'a>,
     emitted: Cell<[i64; 7]>,
     /// Set after eligibility when a document's destination join must equal its captured join:
@@ -2795,7 +2848,7 @@ struct JoinResume {
 fn build_join<'a>(
     ctx: &'a JoinCtx<'a>,
     producer: &'a semantic::Producer,
-    parts: &JoinParts<'a>,
+    parts: &'a JoinParts<'a>,
     readers: JoinReaders<'a>,
     shared: bool,
     resume: JoinResume,
@@ -2848,11 +2901,30 @@ fn build_join<'a>(
                 .collect(),
             source_manifest_hash: descriptor.source_manifest_hash.clone(),
         }),
+        base_validator: parts.delta.as_ref().map(|base| {
+            EmissionValidator::new(EmissionHeader {
+                producer,
+                captured_revision: native::Revision {
+                    id: base.descriptor.source_revision.clone(),
+                    ..readers.captured_header.revision.clone()
+                },
+                destination_revision: readers.destination_header.revision.clone(),
+                source_set_languages: readers.destination_header.source_set.languages.clone(),
+                artifact_hashes: base
+                    .descriptor
+                    .artifacts
+                    .iter()
+                    .map(|artifact| artifact.sha256.clone())
+                    .collect(),
+                source_manifest_hash: base.descriptor.source_manifest_hash.clone(),
+            })
+        }),
         basis: StagedBasis {
             conn: ctx.conn,
             descriptor,
             producer,
             captured: &readers.captured_header.revision,
+            base: parts.delta.as_ref(),
         },
         emitted: Cell::new(resume.emitted),
         identical_joins: Cell::new(resume.identical_joins),

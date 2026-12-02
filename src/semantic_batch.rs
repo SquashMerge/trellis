@@ -5,6 +5,7 @@
 pub(crate) mod admission_proof;
 pub mod admit;
 pub mod counters;
+pub(crate) mod delta;
 pub mod descriptor;
 pub mod limits;
 pub mod origin;

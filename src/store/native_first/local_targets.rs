@@ -435,8 +435,8 @@ mod tests {
 CREATE TABLE index_metadata(singleton INTEGER,index_generation TEXT,index_revision INTEGER);
 CREATE TABLE native_revisions(id TEXT,source_set_id TEXT,native_revision_id TEXT);
 CREATE TABLE semantic_pending_target(singleton INTEGER,revision_id TEXT,native_revision_id TEXT,root_id TEXT);
-CREATE TABLE semantic_pending_selections(revision_id TEXT,producer_id TEXT,batch_id INTEGER,captured_pin TEXT,basis_pin TEXT);
-CREATE TABLE semantic_revision_raw_selections(revision_id TEXT,producer_id TEXT,batch_id INTEGER,captured_pin TEXT);
+CREATE TABLE semantic_pending_selections(revision_id TEXT,producer_id TEXT,batch_id INTEGER,captured_pin TEXT,basis_pin TEXT,base_batch_id INTEGER,base_captured_pin TEXT);
+CREATE TABLE semantic_revision_raw_selections(revision_id TEXT,producer_id TEXT,batch_id INTEGER,captured_pin TEXT,base_batch_id INTEGER,base_captured_pin TEXT,deltas_on_base INTEGER);
 CREATE TABLE semantic_projection_origins(revision_id TEXT,producer_id TEXT,basis_pin TEXT);
 CREATE TABLE revision_documents(revision_id TEXT,language TEXT,path TEXT,vid INTEGER);
 CREATE TABLE document_versions(vid INTEGER,id TEXT,language TEXT,path TEXT,content_hash TEXT,byte_length INTEGER,extraction_context TEXT,producer_id TEXT,producer_version TEXT);
@@ -462,12 +462,12 @@ CREATE TABLE native_version_declarations(vid INTEGER,syntax_id BLOB,kind TEXT,na
         )
         .unwrap();
         db.execute(
-            "INSERT INTO semantic_pending_selections VALUES(?1,'producer',1,?2,?2)",
+            "INSERT INTO semantic_pending_selections VALUES(?1,'producer',1,?2,?2,NULL,NULL)",
             params![current, captured],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?2)",
+            "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?2,NULL,NULL,0)",
             params![current, captured],
         )
         .unwrap();

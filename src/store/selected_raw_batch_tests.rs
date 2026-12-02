@@ -28,10 +28,11 @@ fn batch_of(artifact_languages: &[&[&str]], assigned_path: &str) -> SelectedRawB
         "components": {"toolchainHash": hex('b'), "configHash": hex('c'), "dependencyHash": hex('d')},
         "metadata": {"protocolVersion": 0, "projectRoot": "file:///work", "textDocumentEncoding": 1},
         "completion": "complete",
-        "totals": {"sourceDocuments": 3, "coveredDocuments": 1, "excludedDocuments": 0, "pageBytes": 0, "artifactBytes": 3},
+        "totals": {"sourceDocuments": 3, "coveredDocuments": 1, "excludedDocuments": 0, "inheritedDocuments": 0, "pageBytes": 0, "artifactBytes": 3},
         "pages": [],
         "artifacts": artifacts,
         "generation": null,
+        "delta": null,
     });
     let descriptor: Descriptor = serde_json::from_value(descriptor).unwrap();
     let captures = descriptor

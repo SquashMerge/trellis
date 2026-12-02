@@ -213,6 +213,18 @@ pub struct BatchSpec<'a> {
     /// Freeze the artifact bytes this batch was written from into `SNAPSHOT_PATH`, a file
     /// only Trellis writes, and name that in the descriptor (#624).
     pub snapshot: bool,
+    /// Write a delta batch on this base instead of a full one (#1416).
+    pub delta: Option<DeltaSpec>,
+}
+
+/// A delta batch's base and the documents the producer re-emitted (#1416). A re-emitted
+/// document is covered when the artifact has it and excluded `failed` when it does not, as a
+/// full run gives it; every other requested-language document at the capture is inherited,
+/// which admission accepts only for documents unchanged since the base's capture.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeltaSpec {
+    pub base: crate::batch_descriptor::DeltaBase,
+    pub reemitted: BTreeSet<String>,
 }
 
 /// A batch ready to import.
@@ -402,7 +414,8 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     let mut hasher = SourceManifestHasher::new(&header.source_set.id);
     let mut sources = Pages::new(PageKind::Source, "source");
     let mut coverage = Pages::new(PageKind::Coverage, "coverage");
-    let (mut source_documents, mut covered, mut excluded) = (0_u64, 0_u64, 0_u64);
+    let (mut source_documents, mut covered, mut excluded, mut inherited) =
+        (0_u64, 0_u64, 0_u64, 0_u64);
     let mut inventory = reader.inventory()?;
     while let Some(document) = inventory.next_document()? {
         let native::DocumentKey { language, path, .. } = &document.key;
@@ -420,15 +433,24 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         if !spec.pin.languages.contains(language) {
             continue;
         }
-        let (artifact_ordinal, exclusion) = if !spec.languages.contains(&language.as_str()) {
-            (None, Some("notRequested"))
-        } else if scan.documents.contains(path) {
-            (Some(0), None)
-        } else {
-            (None, Some("failed"))
-        };
+        let (artifact_ordinal, exclusion, inherits) =
+            if !spec.languages.contains(&language.as_str()) {
+                (None, Some("notRequested"), false)
+            } else if scan.documents.contains(path) {
+                (Some(0), None, false)
+            } else if spec
+                .delta
+                .as_ref()
+                .is_some_and(|delta| !delta.reemitted.contains(path))
+            {
+                (None, None, true)
+            } else {
+                (None, Some("failed"), false)
+            };
         if artifact_ordinal.is_some() {
             covered += 1;
+        } else if inherits {
+            inherited += 1;
         } else {
             excluded += 1;
         }
@@ -437,12 +459,13 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             serde_json::json!({
                 "artifact": artifact_ordinal,
                 "exclusion": exclusion,
+                "inherited": inherits,
                 "language": language,
                 "relativePath": path,
             }),
         )?;
     }
-    if source_documents == 0 || covered + excluded == 0 {
+    if source_documents == 0 || covered + excluded + inherited == 0 {
         bail!("{PRODUCER_OUTPUT_INVALID}: no documents for the producer language");
     }
     sources.flush(&batch_dir)?;
@@ -491,6 +514,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             source_documents,
             covered_documents: covered,
             excluded_documents: excluded,
+            inherited_documents: inherited,
             page_bytes,
             artifact_bytes: artifact.len() as u64,
         },
@@ -503,6 +527,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             languages: artifact_languages,
         }],
         generation: Some(generation.clone()),
+        delta: spec.delta.as_ref().map(|delta| delta.base.clone()),
     };
     let bytes = serde_json::to_vec(&descriptor)?;
     let path = batch_dir.join("descriptor.json");
