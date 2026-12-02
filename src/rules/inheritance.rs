@@ -141,14 +141,26 @@ impl CallOracle {
 /// The self type of a Rust impl, as its syntax spells it.
 #[derive(Debug)]
 enum SelfType {
-    /// The name leaf of a path or generic type, and whether the impl applies to every type
-    /// of that name: true unless its type arguments are not all unbounded type parameters of
-    /// the impl (`impl T for X<u8>`, or `impl<U: Clone> T for X<U>`).
-    Leaf(Leaf, bool),
+    /// The name leaf of a path or generic type, and the shape of its arguments.
+    Leaf(Leaf, Arguments),
     /// A primitive: no checkout type.
     Primitive,
     /// A type parameter of the impl, or a shape whose type is not one name.
     Open,
+}
+
+/// The type arguments of a Rust impl's self type, which decide with the type's own generic
+/// parameters whether the impl applies to every instantiation of the type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arguments {
+    /// None written: `impl T for X`. Every `X` only when X has no generic parameters, so
+    /// not for `struct X<T = u8>`.
+    Bare,
+    /// This many distinct, unbounded parameters of the impl, with no where clause:
+    /// `impl<A> T for X<A>`. Every `X` only when X has exactly this many parameters.
+    Parameters(usize),
+    /// Anything else: `X<u8>`, a bounded parameter, a where clause.
+    Specific,
 }
 
 /// What a document's syntax says about its types' bases.
@@ -162,6 +174,8 @@ enum Headers {
     Rust {
         impls: Vec<(u32, SelfType, Option<Option<Leaf>>)>,
         traits: Vec<(u32, Option<Vec<Option<Leaf>>>)>,
+        /// Each type's number of generic parameters, when its syntax is known.
+        parameters: Vec<(u32, usize)>,
     },
 }
 
@@ -219,29 +233,31 @@ fn self_type(impl_node: tree_sitter::Node<'_>, source: &str) -> SelfType {
         return SelfType::Open;
     }
     name_leaf(node).map_or(SelfType::Open, |leaf| {
-        SelfType::Leaf(leaf, universal(impl_node, node, source))
+        SelfType::Leaf(leaf, arguments(impl_node, node, source))
     })
 }
 
-/// Whether an impl whose self type is `node` applies to every type of that name: the self
-/// type has no type arguments, or each is a distinct type or lifetime parameter of the impl
-/// with no bound, and the impl has no where clause.
-fn universal(impl_node: tree_sitter::Node<'_>, node: tree_sitter::Node<'_>, source: &str) -> bool {
-    let arguments = match node.kind() {
-        "type_identifier" | "scoped_type_identifier" => return true,
-        "generic_type" => match node.child_by_field_name("type_arguments") {
-            Some(arguments) => arguments,
-            None => return true,
-        },
-        _ => return false,
-    };
+/// The arguments of an impl's self type `node`.
+fn arguments(
+    impl_node: tree_sitter::Node<'_>,
+    node: tree_sitter::Node<'_>,
+    source: &str,
+) -> Arguments {
     let mut cursor = impl_node.walk();
     if impl_node
         .named_children(&mut cursor)
         .any(|child| child.kind() == "where_clause")
     {
-        return false;
+        return Arguments::Specific;
     }
+    let arguments = match node.kind() {
+        "type_identifier" | "scoped_type_identifier" => return Arguments::Bare,
+        "generic_type" => match node.child_by_field_name("type_arguments") {
+            Some(arguments) => arguments,
+            None => return Arguments::Bare,
+        },
+        _ => return Arguments::Specific,
+    };
     // The impl's parameters with no bound: type names and lifetimes.
     let mut free = BTreeSet::new();
     if let Some(parameters) = impl_node.child_by_field_name("type_parameters") {
@@ -265,12 +281,24 @@ fn universal(impl_node: tree_sitter::Node<'_>, node: tree_sitter::Node<'_>, sour
     }
     let mut seen = BTreeSet::new();
     let mut cursor = arguments.walk();
-    arguments.named_children(&mut cursor).all(|argument| {
+    let all_free = arguments.named_children(&mut cursor).all(|argument| {
         matches!(argument.kind(), "type_identifier" | "lifetime")
             && source
                 .get(argument.byte_range())
                 .is_some_and(|name| free.contains(name) && seen.insert(name))
-    })
+    });
+    if all_free {
+        Arguments::Parameters(seen.len())
+    } else {
+        Arguments::Specific
+    }
+}
+
+/// The number of generic parameters a Rust type declares: types (defaulted or not),
+/// lifetimes and consts.
+fn generic_parameters(node: tree_sitter::Node<'_>) -> usize {
+    node.child_by_field_name("type_parameters")
+        .map_or(0, |parameters| parameters.named_child_count())
 }
 
 fn headers(
@@ -314,10 +342,14 @@ fn headers(
     }
     let mut impls = Vec::new();
     let mut traits = Vec::new();
+    let mut parameters = Vec::new();
     visit_typed(doc, check, &mut |d: &Declaration, node, source| {
         let Some(&i) = index.get(d.syntax_id.as_str()) else {
             return Ok(());
         };
+        if let ("type", Some(node)) = (d.kind.as_str(), node) {
+            parameters.push((i, generic_parameters(node)));
+        }
         match (d.kind.as_str(), node) {
             ("implementation", Some(node)) => impls.push((
                 i,
@@ -334,7 +366,11 @@ fn headers(
         }
         Ok(())
     })?;
-    Ok(Headers::Rust { impls, traits })
+    Ok(Headers::Rust {
+        impls,
+        traits,
+        parameters,
+    })
 }
 
 /// The name leaves of a Rust trait's supertraits: its `bounds`, and the bounds of each
@@ -442,6 +478,22 @@ pub(super) fn build(
     // Rust types an impl or bound leaves incomplete, wherever it is.
     let mut incomplete = BTreeSet::new();
     let mut impl_selves: BTreeMap<TypeId, Option<TypeId>> = BTreeMap::new();
+    // Every Rust type's number of generic parameters, before any impl is read.
+    let mut parameters: BTreeMap<TypeId, usize> = BTreeMap::new();
+    for (index, headers) in headers.iter().enumerate() {
+        if let Headers::Rust {
+            parameters: declared,
+            ..
+        } = headers
+        {
+            let doc_id = u32::try_from(index).context("bounded_work: access rule documents")?;
+            parameters.extend(
+                declared
+                    .iter()
+                    .map(|&(decl, count)| ((doc_id, decl), count)),
+            );
+        }
+    }
     for (index, (doc, headers)) in documents.iter().zip(&headers).enumerate() {
         check()?;
         let doc_id = u32::try_from(index).context("bounded_work: access rule documents")?;
@@ -485,7 +537,7 @@ pub(super) fn build(
                     }
                 }
             }
-            Headers::Rust { impls, traits } => {
+            Headers::Rust { impls, traits, .. } => {
                 charge(doc.semantic.anchors.len() + impls.len() + traits.len())?;
                 // Type-role bindings by their exact leaf range.
                 let mut leaves: BTreeMap<Leaf, Option<&SemanticOutcome>> = BTreeMap::new();
@@ -520,8 +572,24 @@ pub(super) fn build(
                         SelfType::Primitive => Ok(None),
                         SelfType::Open => Err(()),
                     };
-                    let applies_to_all = matches!(self_type, SelfType::Leaf(_, true));
-                    impl_selves.insert((doc_id, *decl), self_id.ok().flatten());
+                    // The impl applies to every instantiation of its self type only when its
+                    // arguments name each of the type's parameters (#1474 review).
+                    let applies_to_all = match (self_type, self_id) {
+                        (SelfType::Leaf(_, arguments), Ok(Some(x))) => {
+                            match (arguments, parameters.get(&x)) {
+                                (Arguments::Bare, Some(0)) => true,
+                                (Arguments::Parameters(n), Some(declared)) => n == declared,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    // Members of an impl for only some instantiations belong to no proved
+                    // type: their calls and callers are unproven, never the type's own.
+                    impl_selves.insert(
+                        (doc_id, *decl),
+                        self_id.ok().flatten().filter(|_| applies_to_all),
+                    );
                     let Some(trait_leaf) = trait_leaf else {
                         continue;
                     };

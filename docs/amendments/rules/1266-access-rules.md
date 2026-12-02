@@ -81,10 +81,15 @@ count. Each call is judged, exempt, or not judged:
     `extends`/`implements` relationships.
   - For Rust they are the trait of every `impl Trait for X`, and the supertraits of each such
     trait (its bounds, and the bounds of each `where Self: ...` predicate), proved by the
-    producer's bindings of the impl and trait headers. An impl counts only when it applies to
-    every type of its self type's name: `impl T for X` or `impl<A> T for X<A>`, not
-    `impl T for X<u8>`, a bounded parameter or a where clause, which leave X's closure
-    incomplete.
+    producer's bindings of the impl and trait headers. An impl, trait or inherent, counts only when it
+    provably covers every instantiation of its self type: the type declares no generic
+    parameter and the impl names none (`impl T for X`), or the impl names every one of them
+    as distinct, unbounded parameters of its own, with no where clause
+    (`impl<A> T for X<A>`). `impl T for X<u8>`, a bounded parameter, a where clause, or a
+    bare `X` whose declaration has a defaulted parameter (`struct X<T = u8>`) cover only some
+    instantiations: such a trait impl leaves X's closure incomplete, and the members and
+    callers of such an inherent impl belong to no proved type, so a call to or from them
+    is not judged and never exempt as the caller's own type's.
   - A Rust trait's default or declared method is a member of the trait. A method of
     `impl T for Y` is a member of `Y`.
 - **Not judged:** the caller is inside a type, and either the call has no bound internal

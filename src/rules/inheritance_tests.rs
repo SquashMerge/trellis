@@ -740,9 +740,13 @@ fn a_where_clause_this_read_cannot_prove_leaves_the_trait_unproven() {
     }
 }
 
-/// `impl T for <impl_self>` in i.rs, and a caller in `impl X<String>` calling `T`'s default
+/// `impl T for <impl_self>` in i.rs, and a caller in `impl<B> X<B>` calling `T`'s default
 /// method on another `X<u8>`.
 fn generic_impl(impl_line: &str) -> Snapshot {
+    generic_impl_of("pub struct X<A>(pub A);\n", impl_line)
+}
+
+fn generic_impl_of(x: &str, impl_line: &str) -> Snapshot {
     let i = format!("use super::t::T;\nuse super::x::X;\n{impl_line}\n");
     let mut snapshot = snapshot(&[
         ("src/lib.rs", "pub mod l;"),
@@ -751,11 +755,11 @@ fn generic_impl(impl_line: &str) -> Snapshot {
             "pub mod t; pub mod x; pub mod i; pub mod y;",
         ),
         ("src/l/t.rs", "pub trait T {\n    fn d(&self) {}\n}\n"),
-        ("src/l/x.rs", "pub struct X<A>(pub A);\n"),
+        ("src/l/x.rs", x),
         ("src/l/i.rs", &i),
         (
             "src/l/y.rs",
-            "use super::x::X;\nimpl X<String> {\n    pub fn run(&self, other: &X<u8>) { other.d(); }\n}\n",
+            "use super::x::X;\nimpl<B> X<B> {\n    pub fn run(&self, other: &X<u8>) { other.d(); }\n}\n",
         ),
     ]);
     produce(&mut snapshot);
@@ -768,8 +772,8 @@ fn generic_impl(impl_line: &str) -> Snapshot {
 
 #[test]
 fn an_impl_for_some_instances_of_a_generic_type_proves_nothing_for_others() {
-    // `impl T for X<u8>` (or a bounded parameter) does not make `T` a supertype of the
-    // caller's `X<String>`: the call is not exempt, and not judged.
+    // `impl T for X<u8>` (or a bounded parameter) does not make `T` a supertype of every
+    // `X<B>`: the call is not exempt, and not judged.
     for impl_line in [
         "impl T for X<u8> {}",
         "impl<A: Clone> T for X<A> {}",
@@ -783,4 +787,51 @@ fn an_impl_for_some_instances_of_a_generic_type_proves_nothing_for_others() {
     let data = check(&rules(RUST_LAYER), &generic_impl("impl<A> T for X<A> {}"));
     assert!(quiet(&data).is_empty(), "{data}");
     assert_eq!(unproven(&data), 0);
+}
+
+#[test]
+fn a_bare_impl_for_a_type_with_a_defaulted_parameter_is_not_every_instance() {
+    // Prime2's #1474 re-review: with `struct X<T = u8>`, `impl T for X` is `impl T for
+    // X<u8>` only, so it proves nothing for the caller's `X<B>`.
+    let data = check(
+        &rules(RUST_LAYER),
+        &generic_impl_of("pub struct X<A = u8>(pub A);\n", "impl T for X {}"),
+    );
+    assert!(quiet(&data).is_empty(), "{data}");
+    assert_eq!(unproven(&data), 1);
+    // A type with no parameters is covered by a bare impl: see
+    // `a_rust_trait_default_method_through_an_impl_in_another_file_is_exempt`.
+}
+
+#[test]
+fn a_method_of_an_inherent_impl_on_one_instance_is_not_the_callers_own() {
+    // Prime2's #1474 re-review: `special` is defined only in `impl X<u8>`; a call to it from
+    // `impl X<String>` (or from `impl<B> X<B>`) is not a call to the caller's own type.
+    for caller in ["impl X<String>", "impl<B> X<B>"] {
+        let y = format!(
+            "use super::x::X;\n{caller} {{\n    pub fn run(&self, other: &X<u8>) {{ other.special(); }}\n}}\n"
+        );
+        let mut snapshot = snapshot(&[
+            ("src/lib.rs", "pub mod l;"),
+            ("src/l/mod.rs", "pub mod x; pub mod s; pub mod y;"),
+            ("src/l/x.rs", "pub struct X<A>(pub A);\n"),
+            (
+                "src/l/s.rs",
+                "use super::x::X;\nimpl X<u8> {\n    pub fn special(&self) {}\n}\n",
+            ),
+            ("src/l/y.rs", &y),
+        ]);
+        produce(&mut snapshot);
+        bind_type(&mut snapshot, "src/l/s.rs", "X", 1, ("src/l/x.rs", "X"));
+        bind_type(&mut snapshot, "src/l/y.rs", "X", 1, ("src/l/x.rs", "X"));
+        bind_call(
+            &mut snapshot,
+            "src/l/y.rs",
+            "special",
+            ("src/l/s.rs", "special"),
+        );
+        let data = check(&rules(RUST_LAYER), &snapshot);
+        assert!(quiet(&data).is_empty(), "{caller}: {data}");
+        assert_eq!(unproven(&data), 1, "{caller}");
+    }
 }
