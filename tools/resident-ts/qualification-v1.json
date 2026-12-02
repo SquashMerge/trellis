@@ -1,0 +1,794 @@
+{
+ "harnessVersion": 1,
+ "driverSha256": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
+ "typescriptVersion": "5.9.3",
+ "scipTypescript": "0.4.0",
+ "corpora": [
+  "order-probe",
+  "typescript-mixed",
+  "javascript-fixture",
+  "medium-cohort",
+  "trellis"
+ ],
+ "steps": 70,
+ "result": "passed",
+ "details": [
+  {
+   "corpus": "order-probe",
+   "typescript": "5.9.3",
+   "scipTypescript": "0.4.0",
+   "steps": [
+    {
+     "name": "a stops reading the lib type literal",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 129,
+     "rssBytes": 316014592,
+     "failures": []
+    },
+    {
+     "name": "a reads it again",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 113,
+     "rssBytes": 384139264,
+     "failures": []
+    },
+    {
+     "name": "a's object literal gains a property first",
+     "mode": "delta",
+     "reason": null,
+     "ms": 10,
+     "rssBytes": 388399104,
+     "failures": [],
+     "reemitted": 2,
+     "emitted": 2
+    },
+    {
+     "name": "an earlier file starts reading it",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 128,
+     "rssBytes": 390299648,
+     "failures": []
+    },
+    {
+     "name": "the earlier file is deleted",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 108,
+     "rssBytes": 394526720,
+     "failures": []
+    },
+    {
+     "name": "b changes only its body",
+     "mode": "delta",
+     "reason": null,
+     "ms": 5,
+     "rssBytes": 394805248,
+     "failures": [],
+     "reemitted": 1,
+     "emitted": 1
+    }
+   ],
+   "failures": [],
+   "full": {
+    "documents": 3,
+    "equal": 3,
+    "sameOrder": true,
+    "ms": 196,
+    "rssBytes": 208912384,
+    "bytes": [
+     2416,
+     2416
+    ]
+   }
+  },
+  {
+   "corpus": "typescript-mixed",
+   "typescript": "5.9.3",
+   "scipTypescript": "0.4.0",
+   "steps": [
+    {
+     "name": "body-only edit 0",
+     "mode": "delta",
+     "reason": null,
+     "ms": 8,
+     "rssBytes": 207765504,
+     "failures": [],
+     "reemitted": 2,
+     "emitted": 2
+    },
+    {
+     "name": "exported object literal 0",
+     "mode": "delta",
+     "reason": null,
+     "ms": 8,
+     "rssBytes": 213843968,
+     "failures": [],
+     "reemitted": 2,
+     "emitted": 2
+    },
+    {
+     "name": "body-only edit 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 4,
+     "rssBytes": 221184000,
+     "failures": [],
+     "reemitted": 4,
+     "emitted": 4
+    },
+    {
+     "name": "exported object literal 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 6,
+     "rssBytes": 228524032,
+     "failures": [],
+     "reemitted": 4,
+     "emitted": 4
+    },
+    {
+     "name": "body-only edit 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 8,
+     "rssBytes": 236339200,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "exported object literal 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 6,
+     "rssBytes": 244023296,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "order: an early file reads a lib type literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 8,
+     "rssBytes": 252788736,
+     "failures": [],
+     "reemitted": 6,
+     "emitted": 6
+    },
+    {
+     "name": "order: a late reader of the early object literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 9,
+     "rssBytes": 262094848,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "order: the early file stops reading it",
+     "mode": "delta",
+     "reason": null,
+     "ms": 11,
+     "rssBytes": 287752192,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "order: the early object literal gains a property first",
+     "mode": "delta",
+     "reason": null,
+     "ms": 6,
+     "rssBytes": 288915456,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "revert 0",
+     "mode": "delta",
+     "reason": null,
+     "ms": 4,
+     "rssBytes": 291045376,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "revert 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 4,
+     "rssBytes": 291553280,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "revert 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 5,
+     "rssBytes": 291815424,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "delete the late reader",
+     "mode": "delta",
+     "reason": null,
+     "ms": 5,
+     "rssBytes": 292225024,
+     "failures": [],
+     "reemitted": 6,
+     "emitted": 6
+    }
+   ],
+   "failures": [],
+   "full": {
+    "documents": 19,
+    "equal": 19,
+    "sameOrder": true,
+    "ms": 202,
+    "rssBytes": 202473472,
+    "bytes": [
+     24561,
+     24561
+    ]
+   }
+  },
+  {
+   "corpus": "javascript-fixture",
+   "typescript": "5.9.3",
+   "scipTypescript": "0.4.0",
+   "steps": [
+    {
+     "name": "body-only edit 0",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 131,
+     "rssBytes": 317603840,
+     "failures": []
+    },
+    {
+     "name": "exported object literal 0",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 114,
+     "rssBytes": 387645440,
+     "failures": []
+    },
+    {
+     "name": "body-only edit 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 8,
+     "rssBytes": 392151040,
+     "failures": [],
+     "reemitted": 1,
+     "emitted": 1
+    },
+    {
+     "name": "exported object literal 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 11,
+     "rssBytes": 391249920,
+     "failures": [],
+     "reemitted": 1,
+     "emitted": 1
+    },
+    {
+     "name": "order: an early file reads a lib type literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 16,
+     "rssBytes": 392167424,
+     "failures": [],
+     "reemitted": 2,
+     "emitted": 2
+    },
+    {
+     "name": "order: a late reader of the early object literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 12,
+     "rssBytes": 394690560,
+     "failures": [],
+     "reemitted": 3,
+     "emitted": 3
+    },
+    {
+     "name": "order: the early file stops reading it",
+     "mode": "delta",
+     "reason": null,
+     "ms": 9,
+     "rssBytes": 397180928,
+     "failures": [],
+     "reemitted": 3,
+     "emitted": 3
+    },
+    {
+     "name": "order: the early object literal gains a property first",
+     "mode": "delta",
+     "reason": null,
+     "ms": 8,
+     "rssBytes": 399589376,
+     "failures": [],
+     "reemitted": 3,
+     "emitted": 3
+    },
+    {
+     "name": "revert 0",
+     "mode": "full",
+     "reason": "everything affected",
+     "ms": 94,
+     "rssBytes": 411713536,
+     "failures": []
+    },
+    {
+     "name": "revert 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 6,
+     "rssBytes": 415727616,
+     "failures": [],
+     "reemitted": 1,
+     "emitted": 1
+    },
+    {
+     "name": "delete the late reader",
+     "mode": "delta",
+     "reason": null,
+     "ms": 10,
+     "rssBytes": 421560320,
+     "failures": [],
+     "reemitted": 1,
+     "emitted": 1
+    }
+   ],
+   "failures": [],
+   "full": {
+    "documents": 2,
+    "equal": 2,
+    "sameOrder": true,
+    "ms": 163,
+    "rssBytes": 208568320,
+    "bytes": [
+     1787,
+     1787
+    ]
+   }
+  },
+  {
+   "corpus": "medium-cohort",
+   "typescript": "5.9.3",
+   "scipTypescript": "0.4.0",
+   "steps": [
+    {
+     "name": "body-only edit 0",
+     "mode": "delta",
+     "reason": null,
+     "ms": 225,
+     "rssBytes": 800030720,
+     "failures": [],
+     "reemitted": 4,
+     "emitted": 4
+    },
+    {
+     "name": "exported object literal 0",
+     "mode": "delta",
+     "reason": null,
+     "ms": 281,
+     "rssBytes": 813400064,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "body-only edit 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 151,
+     "rssBytes": 821968896,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "exported object literal 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 236,
+     "rssBytes": 827260928,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "body-only edit 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 100,
+     "rssBytes": 831700992,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "exported object literal 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 123,
+     "rssBytes": 835977216,
+     "failures": [],
+     "reemitted": 5,
+     "emitted": 5
+    },
+    {
+     "name": "order: an early file reads a lib type literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 64,
+     "rssBytes": 843612160,
+     "failures": [],
+     "reemitted": 6,
+     "emitted": 6
+    },
+    {
+     "name": "order: a late reader of the early object literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 60,
+     "rssBytes": 845234176,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "order: the early file stops reading it",
+     "mode": "delta",
+     "reason": null,
+     "ms": 38,
+     "rssBytes": 852754432,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "order: the early object literal gains a property first",
+     "mode": "delta",
+     "reason": null,
+     "ms": 50,
+     "rssBytes": 860307456,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "revert 0",
+     "mode": "delta",
+     "reason": null,
+     "ms": 187,
+     "rssBytes": 846036992,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "revert 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 106,
+     "rssBytes": 850558976,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "revert 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 128,
+     "rssBytes": 851230720,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "delete the late reader",
+     "mode": "delta",
+     "reason": null,
+     "ms": 248,
+     "rssBytes": 851247104,
+     "failures": [],
+     "reemitted": 6,
+     "emitted": 6
+    }
+   ],
+   "failures": [],
+   "full": {
+    "documents": 250,
+    "equal": 250,
+    "sameOrder": true,
+    "ms": 3305,
+    "rssBytes": 785825792,
+    "bytes": [
+     25861709,
+     25861709
+    ]
+   }
+  },
+  {
+   "corpus": "trellis",
+   "typescript": "5.9.3",
+   "scipTypescript": "0.4.0",
+   "steps": [
+    {
+     "name": "body-only module edit",
+     "mode": "delta",
+     "reason": null,
+     "ms": 325,
+     "rssBytes": 1450590208,
+     "failures": [],
+     "reemitted": 12,
+     "emitted": 12
+    },
+    {
+     "name": "signature edit",
+     "mode": "delta",
+     "reason": null,
+     "ms": 188,
+     "rssBytes": 1454292992,
+     "failures": [],
+     "reemitted": 14,
+     "emitted": 14
+    },
+    {
+     "name": "inferred-type edit",
+     "mode": "delta",
+     "reason": null,
+     "ms": 209,
+     "rssBytes": 1460617216,
+     "failures": [],
+     "reemitted": 14,
+     "emitted": 14
+    },
+    {
+     "name": "global script body-only edit",
+     "mode": "delta",
+     "reason": null,
+     "ms": 386,
+     "rssBytes": 1469202432,
+     "failures": [],
+     "reemitted": 27,
+     "emitted": 27
+    },
+    {
+     "name": "export added to a global script",
+     "mode": "full",
+     "reason": "global scope",
+     "ms": 6061,
+     "rssBytes": 1653276672,
+     "failures": []
+    },
+    {
+     "name": "export removed again",
+     "mode": "full",
+     "reason": "global scope",
+     "ms": 6056,
+     "rssBytes": 2344943616,
+     "failures": []
+    },
+    {
+     "name": "add type-alias chain",
+     "mode": "delta",
+     "reason": null,
+     "ms": 82,
+     "rssBytes": 2374205440,
+     "failures": [],
+     "reemitted": 3,
+     "emitted": 3
+    },
+    {
+     "name": "type alias changes through M",
+     "mode": "delta",
+     "reason": null,
+     "ms": 163,
+     "rssBytes": 2296840192,
+     "failures": [],
+     "reemitted": 3,
+     "emitted": 3
+    },
+    {
+     "name": "add re-export chain",
+     "mode": "delta",
+     "reason": null,
+     "ms": 71,
+     "rssBytes": 2304720896,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "re-export chain leaf changes",
+     "mode": "delta",
+     "reason": null,
+     "ms": 143,
+     "rssBytes": 2312585216,
+     "failures": [],
+     "reemitted": 7,
+     "emitted": 7
+    },
+    {
+     "name": "add JSDoc import type",
+     "mode": "delta",
+     "reason": null,
+     "ms": 71,
+     "rssBytes": 2296856576,
+     "failures": [],
+     "reemitted": 9,
+     "emitted": 9
+    },
+    {
+     "name": "JSDoc typedef changes",
+     "mode": "delta",
+     "reason": null,
+     "ms": 149,
+     "rssBytes": 2308489216,
+     "failures": [],
+     "reemitted": 9,
+     "emitted": 9
+    },
+    {
+     "name": "unresolved import",
+     "mode": "delta",
+     "reason": null,
+     "ms": 90,
+     "rssBytes": 2302459904,
+     "failures": [],
+     "reemitted": 10,
+     "emitted": 10
+    },
+    {
+     "name": "added file resolves the import",
+     "mode": "delta",
+     "reason": null,
+     "ms": 173,
+     "rssBytes": 2314092544,
+     "failures": [],
+     "reemitted": 11,
+     "emitted": 11
+    },
+    {
+     "name": "delete a file",
+     "mode": "delta",
+     "reason": null,
+     "ms": 93,
+     "rssBytes": 2310635520,
+     "failures": [],
+     "reemitted": 10,
+     "emitted": 10
+    },
+    {
+     "name": "rename a file",
+     "mode": "delta",
+     "reason": null,
+     "ms": 182,
+     "rssBytes": 2322268160,
+     "failures": [],
+     "reemitted": 10,
+     "emitted": 10
+    },
+    {
+     "name": "revert paths.mjs to C",
+     "mode": "delta",
+     "reason": null,
+     "ms": 169,
+     "rssBytes": 2315255808,
+     "failures": [],
+     "reemitted": 24,
+     "emitted": 24
+    },
+    {
+     "name": "one-line edit 1",
+     "mode": "delta",
+     "reason": null,
+     "ms": 196,
+     "rssBytes": 2321809408,
+     "failures": [],
+     "reemitted": 24,
+     "emitted": 24
+    },
+    {
+     "name": "one-line edit 2",
+     "mode": "delta",
+     "reason": null,
+     "ms": 116,
+     "rssBytes": 2333442048,
+     "failures": [],
+     "reemitted": 24,
+     "emitted": 24
+    },
+    {
+     "name": "one-line edit 3",
+     "mode": "delta",
+     "reason": null,
+     "ms": 181,
+     "rssBytes": 2332131328,
+     "failures": [],
+     "reemitted": 24,
+     "emitted": 24
+    },
+    {
+     "name": "order: an early document starts reading a lib type literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 287,
+     "rssBytes": 2308030464,
+     "failures": [],
+     "reemitted": 31,
+     "emitted": 31
+    },
+    {
+     "name": "order: the early document stops reading it",
+     "mode": "delta",
+     "reason": null,
+     "ms": 249,
+     "rssBytes": 2311749632,
+     "failures": [],
+     "reemitted": 31,
+     "emitted": 31
+    },
+    {
+     "name": "order: the early document reads it again",
+     "mode": "delta",
+     "reason": null,
+     "ms": 125,
+     "rssBytes": 2311241728,
+     "failures": [],
+     "reemitted": 31,
+     "emitted": 31
+    },
+    {
+     "name": "order: a late reader of the early object literal",
+     "mode": "delta",
+     "reason": null,
+     "ms": 88,
+     "rssBytes": 2319106048,
+     "failures": [],
+     "reemitted": 32,
+     "emitted": 32
+    },
+    {
+     "name": "order: the early object literal gains a property first",
+     "mode": "delta",
+     "reason": null,
+     "ms": 55,
+     "rssBytes": 2316615680,
+     "failures": [],
+     "reemitted": 32,
+     "emitted": 32
+    }
+   ],
+   "failures": [],
+   "full": {
+    "documents": 305,
+    "equal": 305,
+    "sameOrder": true,
+    "ms": 6770,
+    "rssBytes": 1429274624,
+    "bytes": [
+     25806028,
+     25806028
+    ]
+   }
+  }
+ ]
+}

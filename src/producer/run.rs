@@ -459,7 +459,7 @@ struct Produced {
 
 /// How a resident attempt ended.
 enum Used {
-    Produced(Produced),
+    Produced(Box<Produced>),
     /// The producer may not keep a server: the run is an ordinary batch run, with no note.
     NotRetained,
     /// The run falls back to the batch command (#1417 ruling 7), with this note.
@@ -684,7 +684,7 @@ impl Run<'_> {
         {
             let note = if resident_use::serves(&row, &prepared.settings) {
                 match self.use_resident(owner) {
-                    Used::Produced(produced) => return self.publish(produced),
+                    Used::Produced(produced) => return self.publish(*produced),
                     Used::Cancelled => return Ok(self.cancel_finish(None)),
                     Used::Error(error) => return Ok(self.finish_from_error(&error, None)),
                     Used::NotRetained => None,
@@ -993,7 +993,7 @@ impl Run<'_> {
         match self.drive(&mut lease) {
             Ok(Some(produced)) => {
                 lease.complete();
-                Used::Produced(produced)
+                Used::Produced(Box::new(produced))
             }
             // Dropped mid-use: the server is stopped, and that stop is not a failure (#1420).
             Ok(None) => {

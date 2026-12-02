@@ -220,6 +220,8 @@ async function runCorpus(args, corpus, scip) {
       for (const [p, b] of out) if (now.get(p) !== b) entry.failures.push(`emitted ${p} differs from the CLI`);
       for (const p of reemitted) if (!out.has(p) && now.has(p)) entry.failures.push(`re-emitted ${p} is missing but the CLI emits it`);
       for (const p of new Set([...now.keys(), ...base.evidence.keys()])) {
+        // A document deleted since the base is not part of a delta (#1416).
+        if (!fs.existsSync(path.join(root, p))) continue;
         if (!reemitted.has(p) && now.get(p) !== base.evidence.get(p)) entry.failures.push(`open: ${p} changed since the base but was not re-emitted`);
       }
     } else {
