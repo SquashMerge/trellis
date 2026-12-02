@@ -143,3 +143,4 @@ other than `$layers` apart from the `$layers` pairs, keyed by its rule, its sour
 its destination as JSON, so no two pairs share an identity. It counts an access-rule
 instance with an external package destination; `$external` rows stay uncounted.
 *Amended by [#1475: the ratchet counts calls not judged](1475-ratchet-unjudged-calls.md): a pair whose count fell while its source's calls not judged by a `within` rule rose is lost coverage.*
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is a rule pair with the destination `null` and no references.*

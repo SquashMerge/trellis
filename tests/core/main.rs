@@ -61,3 +61,4 @@ mod sequence_pele_fixtures;
 mod store;
 mod synthetic_cohorts;
 mod topology;
+mod unassigned_rules;
