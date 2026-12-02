@@ -406,7 +406,9 @@ fn environment_is_bounded_and_defaults_come_from_home() {
 #[test]
 fn the_scip_typescript_package_root_skips_the_dist_manifest() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("node_modules/@sourcegraph/scip-typescript");
+    let root = temp
+        .path()
+        .join("node_modules/@sourcegraph/scip-typescript");
     let manifest = r#"{"name":"@sourcegraph/scip-typescript","version":"0.4.0"}"#;
     std::fs::create_dir_all(root.join("dist/src")).unwrap();
     std::fs::write(root.join("dist/src/main.js"), "//").unwrap();
