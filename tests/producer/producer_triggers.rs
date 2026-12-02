@@ -34,6 +34,20 @@ fn workspace(root: &Path) {
     // `trellis mcp` only serves a Git checkout.
     fs::create_dir_all(root.join(".git")).unwrap();
     uniform_workspace(root, &LANGUAGES, 2);
+    // One cross-file reference, after the uniform files in path order, so the rules check
+    // has an instance to explain; and a reviewed rules file, so the rules tools below run
+    // the evaluator (#1373 review).
+    fs::write(
+        root.join("javascript/zz_import.js"),
+        "import './u00000.js';\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".trellis")).unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.app]\norder = 1\npaths = [\"**\"]\n",
+    )
+    .unwrap();
 }
 
 struct Fixture {
@@ -311,6 +325,18 @@ impl Mcp {
         reply
     }
 
+    /// A tool call that answers: an architecture read the daemon is still building is asked
+    /// again (#798 `building`), then the answer must not be a tool error.
+    fn answered(&mut self, name: &str, arguments: Value) -> Value {
+        let mut reply = Value::Null;
+        trellis::testing::wait_until(&format!("{name} to answer"), || {
+            reply = self.call(name, arguments.clone());
+            reply["result"]["structuredContent"]["error"]["code"] != "building"
+        });
+        assert_ne!(reply["result"]["isError"], true, "{name}: {reply}");
+        reply
+    }
+
     /// A tool call: a tool-level error is acceptable, a transport error is not.
     fn call(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.ask("tools/call", json!({"name": name, "arguments": arguments}));
@@ -401,7 +427,7 @@ fn no_trigger_starts_a_producer() {
     });
     fx.assert_no_producer_started("pickup watcher event");
 
-    // The thirteen MCP tools.
+    // The fifteen MCP tools.
     let mut mcp = Mcp::start(&fx);
     let init = mcp.ask(
         "initialize",
@@ -412,10 +438,10 @@ fn no_trigger_starts_a_producer() {
     mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let listed = mcp.ask("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
     fx.assert_no_producer_started("tools/list");
 
-    let found = mcp.call(
+    let found = mcp.answered(
         "trellis_find_symbols",
         json!({"schemaVersion": 1, "query": "u00000", "limit": 5}),
     );
@@ -423,8 +449,9 @@ fn no_trigger_starts_a_producer() {
         .as_str()
         .map_or_else(fake_symbol, str::to_owned);
     fx.assert_no_producer_started("trellis_find_symbols");
+    let basis = found["result"]["structuredContent"]["evidenceBasis"].clone();
     let by_symbol = json!({"schemaVersion": 1, "symbolId": symbol});
-    let calls: [(&str, Value); 10] = [
+    let calls: [(&str, Value); 8] = [
         ("trellis_workspace_describe", json!({"schemaVersion": 1})),
         (
             "trellis_search_symbols",
@@ -440,16 +467,37 @@ fn no_trigger_starts_a_producer() {
         ),
         ("trellis_call_graph", by_symbol),
         ("trellis_references", json!({"schemaVersion": 1})),
-        ("trellis_rules_check", json!({"schemaVersion": 1})),
-        (
-            "trellis_rules_explain",
-            json!({"schemaVersion": 1, "rule": "none", "target": "javascript"}),
-        ),
     ];
     for (name, arguments) in calls {
-        mcp.call(name, arguments);
+        // Each read answers, so the guard covers the read itself, not an early refusal.
+        mcp.answered(name, arguments);
         fx.assert_no_producer_started(name);
     }
+    // The rules tools evaluate the rules file: check, explain of a checked instance, and a
+    // rules diff of the head against itself (#1373). None starts a producer.
+    let checked = mcp.answered(
+        "trellis_rules_check",
+        json!({"schemaVersion": 1, "expectedBasis": basis}),
+    );
+    fx.assert_no_producer_started("trellis_rules_check");
+    let instance = checked["result"]["structuredContent"]["data"]["instances"][0].clone();
+    assert!(instance.is_object(), "a checked instance: {checked}");
+    let mut explain = json!({"schemaVersion": 1, "expectedBasis": basis,
+        "rule": instance["rule"], "target": instance["target"]});
+    if !instance["destination"].is_null() {
+        explain["destination"] = instance["destination"].clone();
+    }
+    mcp.answered("trellis_rules_explain", explain);
+    fx.assert_no_producer_started("trellis_rules_explain");
+    let diffed = mcp.answered(
+        "trellis_rules_diff",
+        json!({"schemaVersion": 1, "base": basis, "expectedBasis": basis}),
+    );
+    fx.assert_no_producer_started("trellis_rules_diff");
+    assert_eq!(
+        diffed["result"]["structuredContent"]["data"]["rulesDiffVersion"],
+        "rules-diff:v1"
+    );
     drop(mcp);
 
     // Positive controls: the detector fires for each marker and for a run directory.

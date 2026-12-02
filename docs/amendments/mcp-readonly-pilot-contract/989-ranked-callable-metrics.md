@@ -12,8 +12,8 @@ response or catalog caps, scoring, topology, or CI failure policy.
 
 ## Query and population
 
-Append `trellis_metrics` after `trellis_endpoints`, making fourteen tools and
-`toolVersion:38`. It is read-only, nondestructive, idempotent and closed-world.
+Append `trellis_metrics` after `trellis_rules_diff` ([#1373](1373-rules-diff.md)), making
+fifteen tools and `toolVersion:39`. It is read-only, nondestructive, idempotent and closed-world.
 It is app-capable, **not** an Architecture-group tool.
 
 Input is closed: required `schemaVersion:1` and

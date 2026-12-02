@@ -14,6 +14,7 @@ use toml::Spanned;
 
 mod apps;
 mod declarations;
+mod diff;
 mod evaluate;
 mod glob_language;
 mod parse;
@@ -26,6 +27,7 @@ pub(crate) use apps::{
 use apps::{LayerMatcher, effective_apps, validate_apps};
 #[cfg(test)]
 use declarations::evaluate_document;
+pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub use evaluate::{evaluate, explain};
@@ -749,6 +751,9 @@ mod document_parallel_tests;
 
 #[cfg(test)]
 mod display_tests;
+
+#[cfg(test)]
+mod diff_tests;
 
 #[cfg(test)]
 mod app_scope_tests;

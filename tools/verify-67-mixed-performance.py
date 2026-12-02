@@ -21,6 +21,7 @@ import re
 import signal
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -238,6 +239,32 @@ def stop_home_processes(home, binary):
            note="CLI descendant, not our child; exit observed, cannot reap")
 
 
+def remove_killed_daemon_socket(data_root):
+    """Remove a long data root's private socket directory, which a signalled daemon leaves.
+
+    The socket path is the one `trellis::daemon::SocketPaths::new` names: `run/daemon.sock`
+    when it fits `sockaddr_un`, else `/tmp/trellis-<euid>-<sha256(root, euid)[:16]>/`.
+    SIGTERM skips the daemon's own cleanup (#1338). Call it only once no daemon of the
+    data root is left. Only the socket and then the empty directory are removed.
+    """
+    normal = data_root / "run" / "daemon.sock"
+    if len(os.fsencode(normal)) <= (103 if sys.platform == "darwin" else 107):
+        return
+    uid = os.geteuid()
+    digest = hashlib.sha256(os.fsencode(data_root) + uid.to_bytes(4, "big")).hexdigest()[:32]
+    private = Path("/tmp") / f"trellis-{uid}-{digest}"
+    socket = private / "daemon.sock"
+    try:
+        if stat.S_ISSOCK(socket.lstat().st_mode):
+            socket.unlink()
+    except OSError:
+        pass
+    try:
+        private.rmdir()
+    except OSError:
+        pass
+
+
 class Daemon:
     """Own only the production release daemon; CLI attaches to its listening socket."""
     def __init__(self, binary, home, label, record_rusage=False):
@@ -293,6 +320,9 @@ class Daemon:
                 # a just-forked replacement may not have taken it yet.
                 stop_home_processes(self.home, self.binary)
                 require(election_free(self.home), f"daemon election still held: {self.home}")
+                # No process of this HOME is left, so the socket directory is ours to remove.
+                for lock in self.home.rglob("daemon.lock"):
+                    remove_killed_daemon_socket(lock.parent.parent)
                 record("daemon_stopped", home=str(self.home), election_free=True)
             except BaseException as exc:
                 errors.append(exc)

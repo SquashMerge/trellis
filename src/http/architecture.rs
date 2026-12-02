@@ -1133,6 +1133,7 @@ impl DaemonState {
             .map(|limit| limit.apply());
         owner.changed.notify_all();
         owner.hook("architecture_build_started");
+        let mut span = crate::telemetry::Span::start("trellis.architecture.build");
         #[cfg(feature = "test-support")]
         owner.builds.fetch_add(1, Ordering::AcqRel);
         let mut check = || {
@@ -1244,6 +1245,29 @@ impl DaemonState {
                             && state.retries >= CONTENTION_RETRIES)
                 }),
         });
+        match &record.path {
+            ArchitectureBuildPath::Full(_) => span.label("trellis.architecture.path", "full"),
+            ArchitectureBuildPath::Incremental {
+                dirty,
+                patched,
+                reused,
+            } => {
+                span.label("trellis.architecture.path", "incremental");
+                span.count("trellis.architecture.dirty_documents", dirty.len() as u64);
+                span.count(
+                    "trellis.architecture.patched_documents",
+                    patched.len() as u64,
+                );
+                span.count("trellis.architecture.reused_documents", reused.len() as u64);
+            }
+        }
+        span.outcome(match &built {
+            Ok(_) => "ok",
+            Err(error) if cancelled(error) => "cancelled",
+            Err(error) if contention(error) => "storage_busy",
+            Err(_) => "failed",
+        });
+        drop(span);
         // The precedence `kept` follows: a stop, then contention, then a repeating failure.
         match built {
             Ok(core) => {
@@ -1741,6 +1765,16 @@ impl DaemonState {
             );
             state = owner.changed.wait_timeout(state, remaining).unwrap().0;
         }
+    }
+
+    /// Keep the owner's Read A documents packed between builds (#1430).
+    pub fn compress_kept_architecture_documents(&self) {
+        self.architecture
+            .0
+            .kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packed = true;
     }
 
     #[cfg(feature = "test-support")]

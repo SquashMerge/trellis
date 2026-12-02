@@ -402,7 +402,9 @@ fn spawn_sites_are_closed_inventory() {
         (("src/daemon/registry.rs", "executable"), 1),
         (("src/git_status.rs", "&self.executable"), 1),
         (("src/main.rs", "&compiler"), 1),
-        (("src/main.rs", "std::env::current_exe()?"), 1),
+        // `start_daemon`, and the daemon's one re-exec into the opted-in allocator mode
+        // (owner ruling on #1397, 2026-11-29).
+        (("src/main.rs", "std::env::current_exe()?"), 2),
         (("src/producer/exec.rs", "&spec.argv[0]"), 1),
         // The pinned install command, run only by the explicit `producer install` (#880).
         (("src/producer/install.rs", "&program"), 1),
@@ -439,6 +441,16 @@ fn spawn_sites_are_closed_inventory() {
     );
 }
 
+/// The reqwest sites of the opt-in OTLP exporter's client adapter (#1442): its client type,
+/// the builder with its no-redirect policy, and the request conversion. Telemetry is off
+/// unless the user names a collector endpoint.
+const OTLP_EXPORTER_REQWEST_SITES: [&str; 4] = [
+    "reqwest::blocking::Client)",
+    "reqwest::blocking::Client::builder()",
+    "reqwest::redirect::Policy::none()",
+    "reqwest::blocking::Request::try_from(",
+];
+
 #[test]
 fn download_clients_are_confined_to_explicit_model_management() {
     for (file, text) in production(|_| true, false) {
@@ -457,13 +469,28 @@ fn download_clients_are_confined_to_explicit_model_management() {
             );
         }
         // Only the explicit model installer may download (#594). All other
-        // source keeps the existing URL-parser-only exception.
+        // source keeps the existing URL-parser-only exception, and the opt-in
+        // OTLP span exporter (#1442, the owner's opt-in telemetry request of
+        // 2026-11-30) may post spans to the collector its user configured,
+        // through exactly these reqwest sites of its client adapter.
         for (at, _) in text.match_indices("reqwest") {
             let rest = &text[at..];
             assert!(
                 file == "src/model_management.rs"
-                    || (file == "src/mcp/session.rs" && rest.starts_with("reqwest::Url::parse(")),
-                "{file} uses reqwest outside explicit model management or URL parsing"
+                    || (file == "src/mcp/session.rs" && rest.starts_with("reqwest::Url::parse("))
+                    || (file == "src/telemetry.rs"
+                        && OTLP_EXPORTER_REQWEST_SITES
+                            .iter()
+                            .any(|site| rest.starts_with(site))),
+                "{file} uses reqwest outside explicit model management, URL parsing or the \
+                 opt-in OTLP exporter"
+            );
+        }
+        if file == "src/telemetry.rs" {
+            assert_eq!(
+                text.matches("reqwest").count(),
+                OTLP_EXPORTER_REQWEST_SITES.len(),
+                "the OTLP exporter's reqwest sites are a closed list (#1442)"
             );
         }
     }
@@ -653,6 +680,47 @@ fn auto_owner_names_neither_start_run_nor_watch() {
         .unwrap();
     assert_eq!(whole_words(auto, "start_run"), 0);
     assert!(!auto.contains("watch"), "auto.rs consults a watcher");
+}
+
+/// Resident servers (#1420): a server process is created only through `spawn_resident`, which
+/// only the resident owner calls; a server is lent only to the run path; the policy that keeps
+/// servers comes only from the automatic owner, through the registry; and the owner learns
+/// nothing from a watcher.
+#[test]
+fn resident_servers_start_only_through_their_owner() {
+    let files = production(|_| true, false);
+    let naming = |word: &str| -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, text)| whole_words(text, word) > 0)
+            .map(|(file, _)| file.clone())
+            .collect()
+    };
+    assert_eq!(
+        naming("spawn_resident"),
+        ["src/producer/exec.rs", "src/producer/resident.rs"],
+        "spawn_resident is reachable from exec.rs (definition) and resident.rs only"
+    );
+    for file in naming("acquire_server") {
+        assert!(
+            file == "src/producer/resident.rs" || file == "src/producer/run.rs",
+            "{file} acquires a resident server outside the run path"
+        );
+    }
+    assert_eq!(
+        naming("retain_resident"),
+        ["src/daemon/registry.rs", "src/producer/auto.rs"],
+        "only the automatic owner's runtime seam sets the resident policy"
+    );
+    let (_, resident) = files
+        .iter()
+        .find(|(file, _)| file == "src/producer/resident.rs")
+        .unwrap();
+    assert!(
+        !resident.contains("watch"),
+        "resident.rs consults a watcher"
+    );
+    assert_eq!(whole_words(resident, "start_run"), 0);
 }
 
 /// The body of the first `fn name(` item in `text`, braces included.

@@ -141,6 +141,9 @@ paths = [
   # The one tree-sitter parser constructor and its counting allocator (#1282): a leaf over
   # tree-sitter and libc that every layer parses through.
   "src/measured_parse.rs",
+  # Opt-in OTLP span export (#1442): a leaf over the OpenTelemetry crates that the MCP relay,
+  # the daemon's request worker, Architecture owner and producer runs record spans through.
+  "src/telemetry.rs",
   # Leaf constants, small types and pure helpers that storage and shared code use (S1, #999).
   # They reference no layer: the skipped-input placeholders, the batch resource policy with
   # its counters and generated-batch origin, and the vocabulary moved out of indexing and query.

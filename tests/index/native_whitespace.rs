@@ -184,7 +184,7 @@ mod publication {
             let declarations: Vec<_> = native
                 .declarations
                 .iter()
-                .filter(|declaration| declaration.document == document.key)
+                .filter(|declaration| *declaration.document == document.key)
                 .collect();
             let modules: Vec<_> = declarations
                 .iter()

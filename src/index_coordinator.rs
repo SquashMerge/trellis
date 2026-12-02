@@ -1117,6 +1117,12 @@ impl WatcherWork {
             capturing: self.capturing.clone(),
             status_stale: self.status_stale.clone(),
         };
+        let mut span = crate::telemetry::Span::start("trellis.index");
+        span.label(
+            "trellis.trigger",
+            if periodic { "periodic" } else { "watcher" },
+        );
+        let mut unchanged_capture = None;
         // The first post-registration full inventory closes the startup/watch gap.
         // An identical selected capture needs no gratuitous new revision.
         let outcome: Result<PublishPermit> = (|| {
@@ -1157,6 +1163,7 @@ impl WatcherWork {
             let unchanged = store
                 .selected_capture_unchanged(&captured, session.writer_guard()?, &baseline, cancel)
                 .map_err(|error| store.report_index_failure(error))?;
+            unchanged_capture = Some(unchanged);
             if unchanged {
                 cutoff()?;
             } else {
@@ -1173,6 +1180,20 @@ impl WatcherWork {
             }
             Ok(publication)
         })();
+        if let Some(unchanged) = unchanged_capture {
+            span.label(
+                "trellis.index.mode",
+                if unchanged { "unchanged" } else { "changed" },
+            );
+        }
+        span.outcome(match &outcome {
+            Ok(_) => "ok",
+            Err(error) if error.is::<CutoffChanged>() => "cutoff_changed",
+            Err(error) => crate::store::requests::failure_code(
+                crate::store::requests::RequestKind::Index,
+                error,
+            ),
+        });
         match outcome {
             Ok(publication) => {
                 // Optional witness data must be captured under the same
@@ -1459,8 +1480,15 @@ fn drain_requests_observed_with_cancel(
         let mut publication = None;
         let diagnostic_incarnation =
             diagnostics_enabled().then(|| session.incarnation().to_string());
-        let diagnostic_mode = std::sync::Mutex::new("unknown");
+        let index_mode = std::sync::Mutex::new("unknown");
         let mut completion_diagnostic = None;
+        let semantic = request.request_kind == crate::store::requests::RequestKind::SemanticImport;
+        let mut span = crate::telemetry::Span::start(if semantic {
+            "trellis.semantic_import"
+        } else {
+            "trellis.index"
+        });
+        span.label("trellis.trigger", "request");
         let outcome = (|| {
             if request.request_kind == crate::store::requests::RequestKind::SemanticImport {
                 before_publish = Some(Some(store.index_baseline()?));
@@ -1485,23 +1513,23 @@ fn drain_requests_observed_with_cancel(
                 &options,
                 cancel,
                 |p| {
-                    if let Some(incarnation) = diagnostic_incarnation.as_deref() {
-                        match p.phase.as_str() {
-                            "mode:local" => *diagnostic_mode.lock().unwrap() = "local",
-                            "mode:full" => *diagnostic_mode.lock().unwrap() = "full",
-                            "mode:unchanged" => *diagnostic_mode.lock().unwrap() = "unchanged",
-                            _ => {}
-                        }
-                        if p.phase.starts_with("mode:") || p.phase.starts_with("timing:") {
-                            diagnostic_marker(
-                                incarnation,
-                                "index_request_progress",
-                                &format!(
-                                    "request={} phase={} completed={} total={}",
-                                    request.id, p.phase, p.completed, p.total
-                                ),
-                            );
-                        }
+                    match p.phase.as_str() {
+                        "mode:local" => *index_mode.lock().unwrap() = "local",
+                        "mode:full" => *index_mode.lock().unwrap() = "full",
+                        "mode:unchanged" => *index_mode.lock().unwrap() = "unchanged",
+                        _ => {}
+                    }
+                    if let Some(incarnation) = diagnostic_incarnation.as_deref()
+                        && (p.phase.starts_with("mode:") || p.phase.starts_with("timing:"))
+                    {
+                        diagnostic_marker(
+                            incarnation,
+                            "index_request_progress",
+                            &format!(
+                                "request={} phase={} completed={} total={}",
+                                request.id, p.phase, p.completed, p.total
+                            ),
+                        );
                     }
                     progress(&request.id, p);
                 },
@@ -1536,7 +1564,7 @@ fn drain_requests_observed_with_cancel(
             if diagnostic_incarnation.is_some()
                 && let Ok(pin) = &result
             {
-                let mode = *diagnostic_mode.lock().unwrap();
+                let mode = *index_mode.lock().unwrap();
                 // Copy counters while this operation still owns publication.
                 // An unchanged result did not write: its stored counters are old.
                 let writer = if matches!(mode, "local" | "full") {
@@ -1579,6 +1607,9 @@ fn drain_requests_observed_with_cancel(
             }
             result
         })();
+        if !semantic {
+            span.label("trellis.index.mode", *index_mode.lock().unwrap());
+        }
         // Ctrl-C stops this CLI waiter, not any accepted client's durable work.
         // The claim stays running; a later daemon activation reclaims the FIFO
         // head only after mandatory reconciliation.
@@ -1624,14 +1655,20 @@ fn drain_requests_observed_with_cancel(
                 let _ = store.semantic_batch_report_at(selected, job.descriptor_sha256())?;
             }
             store.requeue_busy_claim(session, &request, before)?;
+            span.outcome("requeued");
             return Ok(completed);
         }
         if outcome
             .as_ref()
             .is_err_and(crate::store::nonterminal_storage_busy)
         {
+            span.outcome("storage_busy");
             return outcome.map(|_| completed);
         }
+        span.outcome(match &outcome {
+            Ok(_) => "ok",
+            Err(error) => crate::store::requests::failure_code(request.request_kind, error),
+        });
         // No unverified worker can mark a request terminal. On fencing loss leave it running
         // for the next daemon activation to reclaim after complete root reconciliation.
         store.record_and_finish_request(session, &request, outcome)?;

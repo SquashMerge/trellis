@@ -55,7 +55,19 @@ struct Unit {
 struct Hazards {
     writes: BTreeSet<String>,
     dynamic: bool,
+    /// The file's `import(...)` and `require(...)` calls with a literal specifier, in source
+    /// order (#1264).
+    imports: Vec<DynamicImport>,
 }
+/// An `import("x")` or `require("x")` call: its range, and its specifier or the reason it
+/// stays unknown.
+struct DynamicImport {
+    start: usize,
+    end: usize,
+    specifier: std::result::Result<String, &'static str>,
+}
+/// A literal `require("x")` in a file that declares or imports `require` (#1264).
+const REQUIRE_DECLARED: &str = "javascript_require_declared";
 pub(super) struct Catalog {
     results: BTreeMap<(usize, usize, usize), SiteResolution>,
     /// Each importing document's descriptors: one document has one nearest manifest, so its
@@ -138,51 +150,88 @@ impl Catalog {
             let mut stars = contributors.into_iter();
             for source in &unit.sources {
                 owner_step(work, check)?;
-                let mut resolution = local_resolution(
+                let resolution = local_resolution(
                     resolver, document, &unit, source, &mut stars, &merged, work, check,
                 )?;
-                // A package is the fallback only when no local module matched. An
-                // ambiguous local mapping stays ambiguous.
-                if source.supported
-                    && let Some(specifier) = source.specifier.as_deref()
-                    && !relative(specifier)
-                    && resolver
-                        .target(document, Some(specifier), work, check)?
-                        .is_err_and(package_fallback)
-                {
-                    let key = &docs[document].key;
-                    charge(
-                        specifier.len()
-                            + packages.resolution_work(
-                                &key.source_set_id,
-                                &key.path,
-                                specifier,
-                                &key.language,
-                            ),
-                        work,
-                        check,
-                    )?;
-                    if let Some(package) =
-                        packages.resolve(&key.source_set_id, &key.path, specifier, &key.language)
-                    {
-                        charge_package(&package, work, check)?;
-                        resolution
-                            .targets
-                            .insert(Target::External(package.identity.clone()));
-                        // Kept per importer: a read selecting some sources unions only
-                        // their manifests' evidence (#1088).
-                        self.packages
-                            .entry((document, package.identity.clone()))
-                            .or_insert(package);
-                        resolution.residual =
-                            source.star.then_some("javascript_external_members_unknown");
-                    }
-                }
+                self.publish(
+                    resolver, docs, document, source, resolution, packages, work, check,
+                )?;
+            }
+            // A literal dynamic import resolves as a static import of its specifier does.
+            for import in &resolver.hazards[&document].imports {
                 owner_step(work, check)?;
-                self.results
-                    .insert((document, source.start, source.end), resolution);
+                let source = Source {
+                    start: import.start,
+                    end: import.end,
+                    specifier: import.specifier.as_ref().ok().cloned(),
+                    star: false,
+                    supported: true,
+                };
+                let resolution = match import.specifier {
+                    Ok(_) => module_resolution(resolver, document, &source, work, check)?,
+                    Err(reason) => SiteResolution::unknown(reason),
+                };
+                self.publish(
+                    resolver, docs, document, &source, resolution, packages, work, check,
+                )?;
             }
         }
+        Ok(())
+    }
+
+    /// Record one source's resolution, with a package label as the fallback of a bare
+    /// specifier that no local module matched.
+    #[allow(clippy::too_many_arguments)] // One source keeps its importer, packages and budget explicit.
+    fn publish(
+        &mut self,
+        resolver: &Resolver<'_>,
+        docs: &[&DocumentInput],
+        document: usize,
+        source: &Source,
+        mut resolution: SiteResolution,
+        packages: &external::JavascriptPackages,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // A package is the fallback only when no local module matched. An
+        // ambiguous local mapping stays ambiguous.
+        if source.supported
+            && let Some(specifier) = source.specifier.as_deref()
+            && !relative(specifier)
+            && resolver
+                .target(document, Some(specifier), work, check)?
+                .is_err_and(package_fallback)
+        {
+            let key = &docs[document].key;
+            charge(
+                specifier.len()
+                    + packages.resolution_work(
+                        &key.source_set_id,
+                        &key.path,
+                        specifier,
+                        &key.language,
+                    ),
+                work,
+                check,
+            )?;
+            if let Some(package) =
+                packages.resolve(&key.source_set_id, &key.path, specifier, &key.language)
+            {
+                charge_package(&package, work, check)?;
+                resolution
+                    .targets
+                    .insert(Target::External(package.identity.clone()));
+                // Kept per importer: a read selecting some sources unions only
+                // their manifests' evidence (#1088).
+                self.packages
+                    .entry((document, package.identity.clone()))
+                    .or_insert(package);
+                resolution.residual = source.star.then_some("javascript_external_members_unknown");
+            }
+        }
+        owner_step(work, check)?;
+        self.results
+            .insert((document, source.start, source.end), resolution);
         Ok(())
     }
     pub(super) fn resolve(
@@ -325,13 +374,25 @@ fn local_resolution(
             });
         }
     } else {
-        match resolver.target(document, source.specifier.as_deref(), work, check)? {
-            Ok(target) => {
-                owner_step(work, check)?;
-                resolution.targets.insert(Target::Native(target));
-            }
-            Err(reason) => resolution.residual = Some(reason),
+        resolution = module_resolution(resolver, document, source, work, check)?;
+    }
+    Ok(resolution)
+}
+/// The module a named, side-effect or dynamic import source reaches among the captured files.
+fn module_resolution(
+    resolver: &Resolver<'_>,
+    document: usize,
+    source: &Source,
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<SiteResolution> {
+    let mut resolution = SiteResolution::default();
+    match resolver.target(document, source.specifier.as_deref(), work, check)? {
+        Ok(target) => {
+            owner_step(work, check)?;
+            resolution.targets.insert(Target::Native(target));
         }
+        Err(reason) => resolution.residual = Some(reason),
     }
     Ok(resolution)
 }
@@ -1863,6 +1924,8 @@ fn body_hazards(
 ) -> Result<Hazards> {
     let mut scopes = BTreeMap::<usize, BTreeSet<String>>::new();
     let mut hazards = Hazards::default();
+    // Declarations the scopes do not record still declare `require` (#1264).
+    let mut declares_require = false;
     // Collect whole lexical scopes first: a later inner let/parameter shadows an outer write too.
     walk(root, check, &mut |node, check| {
         // A default import is an identifier child of its import clause. Record it
@@ -1958,11 +2021,15 @@ fn body_hazards(
                 scopes.entry(node.id()).or_default().insert(name);
             }
         }
+        declares_require |= unscoped_declared_name(doc, node).as_deref() == Some("require");
         Ok(matches!(
             node.kind(),
             "comment" | "string" | "string_fragment"
         ))
     })?;
+    // `require` is declared or imported anywhere in the file, in any scope.
+    declares_require |= scopes.values().any(|names| names.contains("require"));
+    let mut calls = Vec::new();
     walk(root, check, &mut |node, check| {
         // Import/export names are binding syntax, not CommonJS expression uses.
         if matches!(
@@ -1992,6 +2059,10 @@ fn body_hazards(
             owner_step(work, check)?;
             hazards.dynamic = true;
         }
+        if let Some((require, specifier)) = dynamic_import(doc, node) {
+            charge(specifier.len() + 1, work, check)?;
+            calls.push((node.start_byte(), node.end_byte(), require, specifier));
+        }
         if node.kind() == "call_expression"
             && let Some(function) = node.child_by_field_name("function")
             && function.kind() == "identifier"
@@ -2011,8 +2082,93 @@ fn body_hazards(
         ))
     })?;
     // A hazard past the walk bounds went unseen, so the file proves nothing about its exports.
-    hazards.dynamic |= crate::syntax_bounds::scan(root, check)?.is_some();
+    let partial = crate::syntax_bounds::scan(root, check)?.is_some();
+    hazards.dynamic |= partial;
+    // `import(...)` is syntax and always resolves. `require(...)` resolves only when the file
+    // provably does not declare or import `require`: a partial file proves nothing, so its
+    // calls stay `dynamic_import_unsupported`.
+    for (start, end, require, specifier) in calls {
+        owner_step(work, check)?;
+        let specifier = match (require, partial, declares_require) {
+            (false, _, _) | (true, false, false) => Ok(specifier),
+            (true, true, _) => continue,
+            (true, false, true) => Err(REQUIRE_DECLARED),
+        };
+        hazards.imports.push(DynamicImport {
+            start,
+            end,
+            specifier,
+        });
+    }
     Ok(hazards)
+}
+/// The name a declaration binds where the scopes do not record it: a named class expression,
+/// and in TypeScript a function signature (ambient or overload), a class, an enum, a namespace
+/// or an import alias.
+fn unscoped_declared_name(doc: &DocumentInput, node: Node<'_>) -> Option<String> {
+    match node.kind() {
+        "class"
+        | "function_signature"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "enum_declaration" => node.child_by_field_name("name").and_then(|n| name(doc, n)),
+        // `namespace a.b.c {}` binds only `a`; `declare module "m" {}` binds no local name.
+        "internal_module" | "module" => {
+            let mut name_node = node.child_by_field_name("name")?;
+            for _ in 0..DEPTH {
+                if !matches!(name_node.kind(), "nested_identifier" | "member_expression") {
+                    break;
+                }
+                name_node = name_node.child_by_field_name("object")?;
+            }
+            (name_node.kind() == "identifier")
+                .then(|| name(doc, name_node))
+                .flatten()
+        }
+        "import_alias" => child(node, "identifier").and_then(|n| name(doc, n)),
+        _ => None,
+    }
+}
+/// Whether `node` is an `import(...)` (false) or `require(...)` (true) call whose one
+/// argument is a literal specifier, with the specifier (#1264). A string literal and a
+/// template literal without substitutions are literal; anything else is not.
+fn dynamic_import(doc: &DocumentInput, node: Node<'_>) -> Option<(bool, String)> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let require = match text(doc, node.child_by_field_name("function")?) {
+        "import" => false,
+        "require" => true,
+        _ => return None,
+    };
+    // A tagged template (`` require`x` ``) passes no specifier.
+    let arguments = node
+        .child_by_field_name("arguments")
+        .filter(|n| n.kind() == "arguments")?;
+    let mut cursor = arguments.walk();
+    let mut values = arguments
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    let (Some(argument), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let specifier = match argument.kind() {
+        "string" => literal(doc, argument)?,
+        "template_string" => {
+            let value = text(doc, argument);
+            let mut cursor = argument.walk();
+            if value.contains('\\')
+                || argument
+                    .named_children(&mut cursor)
+                    .any(|n| n.kind() == "template_substitution")
+            {
+                return None;
+            }
+            value.get(1..value.len().checked_sub(1)?)?.to_owned()
+        }
+        _ => return None,
+    };
+    Some((require, specifier))
 }
 pub(super) fn extract(
     doc: &DocumentInput,
@@ -2039,7 +2195,8 @@ pub(super) fn extract(
             charge(node.end_byte() - node.start_byte() + 1, work, check)?;
             ensure!(result.len() < SITES, "bounded_work: reference site count");
             result.push(raw(doc, node, "import", Err("dynamic_import_unsupported")));
-            return Ok(true);
+            // An argument can hold another dynamic import, a site of its own (#1264).
+            return Ok(false);
         }
         Ok(false)
     })?;

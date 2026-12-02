@@ -1120,8 +1120,8 @@ fn parse_error_retained_pin_matches_independent_cold_and_advisory_uses_exact_tok
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].document.source_set_id, key.source_set_id);
     assert_eq!(candidates[0].document.language, key.language);
-    assert_eq!(positive.revision_id, coverage.revision_id);
-    assert_eq!(candidates[0].revision_id, coverage.revision_id);
+    assert_eq!(*positive.revision_id, *coverage.revision_id);
+    assert_eq!(*candidates[0].revision_id, *coverage.revision_id);
     assert!(positive.provenance_id.starts_with("native-proof:v1:"));
     assert!(candidates[0].provenance_id.starts_with("native-proof:v1:"));
 
@@ -1150,7 +1150,7 @@ fn parse_error_retained_pin_matches_independent_cold_and_advisory_uses_exact_tok
             .unwrap()
             .is_empty()
     );
-    assert_eq!(compound.revision_id, coverage.revision_id);
+    assert_eq!(*compound.revision_id, *coverage.revision_id);
 
     // A fresh independent full build shares the captured workspace root but not
     // state or stored native/class/graph projections. Taking its writer guard can

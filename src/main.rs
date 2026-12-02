@@ -186,6 +186,9 @@ struct RulesArgs {
 #[derive(Subcommand)]
 enum RulesCommand {
     Check(RulesCheckArgs),
+    /// New and fixed deviations between two retained revisions (#1373), under the
+    /// checkout's current rules file. Fails when the later revision adds a deviation.
+    Diff(RulesDiffArgs),
 }
 #[derive(Args)]
 struct RulesCheckArgs {
@@ -197,6 +200,22 @@ struct RulesCheckArgs {
     #[arg(long)]
     pin: Option<String>,
     /// Source path glob; target evidence is not restricted.
+    #[arg(long = "path")]
+    paths: Vec<String>,
+}
+#[derive(Args)]
+struct RulesDiffArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    #[arg(long, default_value = "json", value_parser = ["json"])]
+    format: String,
+    /// The earlier revision, a full index generation:revision pair the index still retains.
+    #[arg(long)]
+    base: String,
+    /// The later revision, generation:revision; omitted means the admitted head.
+    #[arg(long)]
+    pin: Option<String>,
+    /// Source path glob; both revisions are compared for those sources only.
     #[arg(long = "path")]
     paths: Vec<String>,
 }
@@ -527,14 +546,24 @@ async fn main() -> Result<()> {
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // A closed stderr must not turn a log line into a panic in a daemon loop.
+        .log_internal_errors(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "trellis=info".into()),
+                .unwrap_or_else(|_| "trellis=info,opentelemetry=warn".into()),
         )
         .init();
     if let Command::Daemon(args) = &command {
         return match args.command {
-            None => run_daemon().await,
+            None => {
+                exec_with_requested_allocator()?;
+                let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Daemon);
+                let result = run_daemon().await;
+                #[cfg(feature = "test-support")]
+                trellis::telemetry::report_for_tests(trellis::telemetry::Process::Daemon);
+                drop(telemetry);
+                result
+            }
             Some(DaemonCommand::Stop) => print_json(&stop_existing_daemon()?),
         };
     }
@@ -570,9 +599,15 @@ async fn main() -> Result<()> {
             let socket = socket_path()?;
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
-            client::relay_stdio(stream, &identity, |deadline| {
+            let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Mcp);
+            let relayed = client::relay_stdio(stream, &identity, |deadline| {
                 client::connect_or_start_until(&socket, start_daemon, deadline)
-            })?;
+            });
+            #[cfg(feature = "test-support")]
+            trellis::telemetry::report_for_tests(trellis::telemetry::Process::Mcp);
+            // The last spans flush, bounded, before the process exits.
+            drop(telemetry);
+            relayed?;
         }
         Command::Model(args) => model_command(args).await?,
         Command::Producer(ProducerCommand {
@@ -891,6 +926,26 @@ mod trusted_toolchain_probe_tests {
     }
 }
 
+/// macOS libmalloc's switch for its space-efficient mode, read only at process start (#1397).
+const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+
+fn space_efficient_requested() -> bool {
+    cfg!(target_os = "macos") && trellis::search_config::malloc_space_efficient_requested()
+}
+
+/// A daemon started without the variable it opted into replaces itself once with it set.
+fn exec_with_requested_allocator() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(MALLOC_SPACE_EFFICIENT).is_some() || !space_efficient_requested() {
+        return Ok(());
+    }
+    let error = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env(MALLOC_SPACE_EFFICIENT, "1")
+        .exec();
+    Err(error).context("restart the daemon with MallocSpaceEfficient=1")
+}
+
 fn start_daemon() -> std::io::Result<client::StartOutcome> {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -899,6 +954,9 @@ fn start_daemon() -> std::io::Result<client::StartOutcome> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if space_efficient_requested() {
+        command.env(MALLOC_SPACE_EFFICIENT, "1");
+    }
     // A fixture may keep an auto-started daemon's diagnostics.
     #[cfg(feature = "test-support")]
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_STDERR") {
@@ -1004,6 +1062,49 @@ struct DaemonControl {
     stop_sender: tokio::sync::mpsc::UnboundedSender<DaemonStop>,
 }
 
+/// Remove this user's dead private socket directories (#1422) once the elected
+/// daemon owns its own. The sweep runs on its own detached thread, off the
+/// readiness path: the daemon serves while it runs, and neither waits for it nor
+/// sees its errors. A test daemon sweeps only the root its fixture names.
+fn spawn_private_socket_sweep(paths: &daemon::SocketPaths) {
+    #[cfg(not(feature = "test-support"))]
+    let root = Some(std::path::PathBuf::from(daemon::PRIVATE_SOCKET_ROOT));
+    #[cfg(feature = "test-support")]
+    let root = std::env::var_os("TRELLIS_TEST_SOCKET_SWEEP_ROOT").map(std::path::PathBuf::from);
+    let Some(root) = root else {
+        return;
+    };
+    // A fixture socket reports the sweep's start, holds it until released,
+    // then reports its end.
+    #[cfg(feature = "test-support")]
+    let hook = std::env::var_os("TRELLIS_TEST_SOCKET_SWEEP_HOOK");
+    let own = paths.private_dir().map(std::path::Path::to_path_buf);
+    let _ = std::thread::Builder::new()
+        .name("socket-sweep".into())
+        .spawn(move || {
+            #[cfg(feature = "test-support")]
+            let mut hook = hook.map(|path| {
+                use std::io::{Read, Write};
+                let mut stream = std::os::unix::net::UnixStream::connect(path)
+                    .expect("connect socket sweep fixture");
+                stream
+                    .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+                    .unwrap();
+                stream.write_all(b"S").expect("report socket sweep start");
+                stream
+                    .read_exact(&mut [0])
+                    .expect("release socket sweep fixture");
+                stream
+            });
+            daemon::socket_sweep::sweep(&root, own.as_deref(), std::time::SystemTime::now());
+            #[cfg(feature = "test-support")]
+            if let Some(stream) = hook.as_mut() {
+                use std::io::Write;
+                let _ = stream.write_all(b"D");
+            }
+        });
+}
+
 async fn run_daemon() -> Result<()> {
     let paths = daemon::SocketPaths::new(&TopologyRoots::production()?.data);
     let Some(owner) = daemon::SocketOwner::acquire(&paths)? else {
@@ -1015,6 +1116,7 @@ async fn run_daemon() -> Result<()> {
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_PID_FILE") {
         trellis::testing::write_daemon_marker(std::path::Path::new(&path))?;
     }
+    spawn_private_socket_sweep(&paths);
     let search = Arc::new(daemon::search::SearchService::from_environment(
         TopologyRoots::production()?,
     )?);
@@ -1035,6 +1137,8 @@ async fn run_daemon() -> Result<()> {
         checkouts.architecture_on_demand_for_tests();
     }
     checkouts.set_search_fill(search_fill);
+    checkouts
+        .set_compress_kept_documents(trellis::search_config::compress_kept_documents_requested());
     checkouts.set_search_service(search.clone());
     let registry = Arc::new(tokio::sync::Mutex::new(checkouts));
     // A private fixture socket moves the existing virtual lifecycle clock;
@@ -1127,10 +1231,19 @@ async fn run_daemon() -> Result<()> {
             Ok("econnaborted") => Some(libc::ECONNABORTED),
             _ => None,
         };
+    // The first error of serving and of shutting down. No error skips a later step: on every
+    // path ingress is ended and joined before the single drain of resident servers, so no
+    // admitted work can activate a runtime after the drain's snapshot (#1420).
+    let mut first_error: Option<anyhow::Error> = None;
     let stop = loop {
         tokio::select! {
             stop = stop_receiver.recv() => break stop,
-            result = &mut idle => { result.map_err(|e| anyhow::anyhow!("{}", e.reason()))?; break None; }
+            result = &mut idle => {
+                if let Err(error) = result {
+                    first_error = Some(anyhow::anyhow!("{}", error.reason()));
+                }
+                break None;
+            }
             () = &mut owner_gone => break None,
             completed = connections.join_next_with_id(), if !connections.is_empty() => {
                 if let Some(completed) = completed {
@@ -1168,8 +1281,18 @@ async fn run_daemon() -> Result<()> {
                     }
                 };
                 let accepted_at = Instant::now();
-                let stream = stream.into_std()?;
-                stream.set_nonblocking(false)?;
+                let admitted = stream.into_std().and_then(|stream| {
+                    stream.set_nonblocking(false)?;
+                    let tracked = stream.try_clone()?;
+                    Ok((stream, tracked))
+                });
+                let (stream, tracked) = match admitted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        first_error = Some(error.into());
+                        break None;
+                    }
+                };
                 let registry = registry.clone();
                 let browser = browser.clone();
                 let search = search.clone();
@@ -1178,7 +1301,7 @@ async fn run_daemon() -> Result<()> {
                     browser_shutdown: browser_shutdown.clone(),
                     stop_sender: stop_sender.clone(),
                 };
-                sockets.insert(id, stream.try_clone()?);
+                sockets.insert(id, tracked);
                 let task = connections.spawn_blocking(move || {
                     let _ = dispatch_connection(stream, id, registry, browser, search, control, accepted_at);
                 });
@@ -1218,18 +1341,32 @@ async fn run_daemon() -> Result<()> {
                 let _ = hook.write_all(b"S");
             }
         }
-        registry::CheckoutRegistry::cancel_producers(registry.clone()).await?;
+        if let Err(error) = registry::CheckoutRegistry::cancel_producers(registry.clone()).await {
+            first_error.get_or_insert(error);
+        }
     }
     stop_daemon_connections(&browser_shutdown, &mut connections).await;
-    browser.lock().await.finish_owned().await?;
-    if stop.is_some() {
-        registry::CheckoutRegistry::shutdown(registry.clone()).await?;
+    if let Err(error) = browser.lock().await.finish_owned().await {
+        first_error.get_or_insert(error);
     }
-    drop(browser);
-    drop(registry);
-    stopping.abort();
-    let _ = stopping.await;
-    drop(owner);
+    if stop.is_some()
+        && let Err(error) = registry::CheckoutRegistry::shutdown(registry.clone()).await
+    {
+        first_error.get_or_insert(error);
+    }
+    // Ingress is ended and joined: the drain's snapshot is the last word.
+    daemon_epilogue(
+        first_error.map_or(Ok(()), Err),
+        registry::CheckoutRegistry::wait_resident_servers(registry.clone()),
+        async move {
+            drop(browser);
+            drop(registry);
+            stopping.abort();
+            let _ = stopping.await;
+            drop(owner);
+        },
+    )
+    .await?;
     if let Some(mut stop) = stop {
         // Acknowledgment proves this elected owner released its socket/lock.
         // Another client may already be starting a successor.
@@ -1243,6 +1380,20 @@ async fn run_daemon() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The one exit of an elected daemon once its registry exists (#1420), on the normal path and
+/// on every error path, after ingress is ended and joined: `drain` (every resident server
+/// stopped and its record settled) runs before `release` gives up the socket and election
+/// lock, and the first error, the serving one before the drain's, is returned only after both.
+async fn daemon_epilogue(
+    served: Result<()>,
+    drain: impl std::future::Future<Output = Result<()>>,
+    release: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let drained = drain.await;
+    release.await;
+    served.and(drained)
 }
 
 /// A candidate that lost the election exits 0; say why on stderr (#1293).
@@ -1636,4 +1787,54 @@ fn metrics_test_duration(name: &str) -> Option<Duration> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
+}
+
+#[cfg(test)]
+mod daemon_epilogue_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Run the epilogue with a serving result and a drain result, recording the order of the
+    /// drain and the release.
+    fn run(served: Result<()>, drained: Result<()>) -> (Result<()>, Vec<&'static str>) {
+        let order = Mutex::new(Vec::new());
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(daemon_epilogue(
+                served,
+                async {
+                    order.lock().unwrap().push("drain");
+                    drained
+                },
+                async {
+                    order.lock().unwrap().push("release");
+                },
+            ));
+        (result, order.into_inner().unwrap())
+    }
+
+    /// The normal exit and every error exit drain the resident servers before the socket and
+    /// election lock are released, and the serving error wins (#1420).
+    #[test]
+    fn every_exit_drains_before_release_and_keeps_the_first_error() {
+        let (result, order) = run(Ok(()), Ok(()));
+        assert!(result.is_ok());
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(Err(anyhow::anyhow!("accept failed: EMFILE")), Ok(()));
+        assert_eq!(result.unwrap_err().to_string(), "accept failed: EMFILE");
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(
+            Err(anyhow::anyhow!("finish_owned failed")),
+            Err(anyhow::anyhow!("drain failed")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "finish_owned failed");
+        assert_eq!(order, ["drain", "release"]);
+
+        let (result, order) = run(Ok(()), Err(anyhow::anyhow!("drain failed")));
+        assert_eq!(result.unwrap_err().to_string(), "drain failed");
+        assert_eq!(order, ["drain", "release"]);
+    }
 }

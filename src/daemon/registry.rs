@@ -188,6 +188,9 @@ pub struct CheckoutRegistry {
     search_fill: Option<Arc<super::search_fill::SearchFill>>,
     search: Option<Arc<super::search::SearchService>>,
     runtimes: HashMap<String, Arc<CheckoutRuntime>>,
+    /// Resident-server owners of retired runtimes whose monitors may still be stopping their
+    /// servers (#1420); the daemon waits for them before it exits.
+    resident_drains: Vec<crate::producer::resident::ResidentDrain>,
     idle_exit_at: Option<Instant>,
     serve_sessions: HashSet<u64>,
     clock_override: Option<Instant>,
@@ -206,6 +209,8 @@ pub struct CheckoutRegistry {
     test_native_watcher: bool,
     #[cfg(feature = "test-support")]
     test_architecture_on_demand: bool,
+    /// `[daemon] compress_kept_documents` (#1430), for every checkout's Architecture owner.
+    compress_kept_documents: bool,
 }
 
 impl Default for CheckoutRegistry {
@@ -226,6 +231,7 @@ impl CheckoutRegistry {
             search_fill: None,
             search: None,
             runtimes: HashMap::new(),
+            resident_drains: Vec::new(),
             idle_exit_at: Some(now + DAEMON_IDLE_DELAY),
             serve_sessions: HashSet::new(),
             clock_override: None,
@@ -242,7 +248,13 @@ impl CheckoutRegistry {
             test_native_watcher: false,
             #[cfg(feature = "test-support")]
             test_architecture_on_demand: false,
+            compress_kept_documents: false,
         }
+    }
+
+    /// Keep each checkout's Architecture Read A documents packed (#1430).
+    pub fn set_compress_kept_documents(&mut self, on: bool) {
+        self.compress_kept_documents = on;
     }
 
     /// Supply the daemon-wide fill owner before checkout activation.
@@ -342,6 +354,7 @@ impl CheckoutRegistry {
             pickup: crate::producer::pickup::PickupOwner::default(),
             producer: crate::producer::run::ProducerOwner::default(),
             auto_run: crate::producer::auto::AutoRunOwner::default(),
+            resident: crate::producer::resident::ResidentOwner::default(),
             view_requests: Default::default(),
             search: self.search.clone(),
             search_coverage: std::sync::Mutex::new(None),
@@ -399,12 +412,21 @@ impl CheckoutRegistry {
         if self.test_architecture_on_demand {
             scheduler.set_architecture_on_demand_for_tests();
         }
+        if self.compress_kept_documents {
+            scheduler.compress_kept_architecture_documents();
+        }
         if let Some(search_fill) = &self.search_fill {
             scheduler.set_search_fill(search_fill.register(&scheduler));
         }
         runtime
             .pickup
             .start_watch(&runtime.resources()?.store, scheduler.clone());
+        // Before the automatic owner, whose first read hands it the policy.
+        runtime
+            .resident
+            .start(crate::producer::resident::Deps::system(
+                &runtime.resources()?.store,
+            ));
         runtime.auto_run.start(
             Arc::new(AutoHost {
                 runtime: Arc::downgrade(&runtime),
@@ -473,6 +495,11 @@ impl CheckoutRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             runtime.auto_run.shutdown();
+            // Under the registry lock: ask, never wait. The daemon waits for the drain before
+            // it exits (`wait_resident_servers`).
+            runtime.resident.request_shutdown();
+            self.resident_drains.retain(|drain| !drain.done());
+            self.resident_drains.extend(runtime.resident.drain());
             runtime.pickup.shutdown();
             runtime.resources.lock().unwrap().take();
         }
@@ -802,6 +829,8 @@ pub struct CheckoutRuntime {
     producer: crate::producer::run::ProducerOwner,
     /// The only owner of this checkout's automatic producer re-runs (#660).
     auto_run: crate::producer::auto::AutoRunOwner,
+    /// The only owner of this checkout's resident producer servers (#1420).
+    resident: crate::producer::resident::ResidentOwner,
     /// The latest agent `trellis_show` and whether a viewer is open (#818).
     view_requests: super::view_request::ViewRequests,
 }
@@ -911,6 +940,12 @@ impl crate::producer::auto::AutoRunRuntime for AutoHost {
         match self.runtime.upgrade() {
             Some(runtime) => runtime.auto_launch(request),
             None => LaunchOutcome::NotReady,
+        }
+    }
+
+    fn retain_resident(&self, policy: crate::producer::resident::ResidentPolicy) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.resident.retain(policy);
         }
     }
 }

@@ -1,7 +1,8 @@
 //! `.trellis/producers.toml` (#660, SD1, SD3): the per-producer opt-in to automatic re-runs.
 //! The file can only enable and tune a re-run. It has no trust, executable or limit key: what a
 //! run may do comes from the approval a manual run left (`approval.rs`). A bound that is out of
-//! range rejects the whole file; nothing is clamped.
+//! range rejects the whole file; nothing is clamped. `resident` and `residentIdleSecs` opt a
+//! producer that has a resident row into keeping its server between automatic runs (#1420).
 
 use serde::Deserialize;
 use std::{collections::BTreeMap, io::ErrorKind, path::Path, time::Duration};
@@ -12,9 +13,11 @@ const PATH: &str = ".trellis/producers.toml";
 pub(crate) const PRODUCERS_CONFIG_BYTES: usize = 65_536;
 
 const DEFAULT_QUIET_SECS: u64 = 60;
-const DEFAULT_MIN_INTERVAL_SECS: u64 = 600;
+const DEFAULT_MIN_INTERVAL_SECS: u64 = 120;
 const QUIET_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
 const MIN_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
+const DEFAULT_RESIDENT_IDLE_SECS: u64 = 600;
+const RESIDENT_IDLE_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
 
 pub(crate) const TOO_LARGE: &str = "producers.toml too large";
 pub(crate) const UNREADABLE: &str = "producers.toml unreadable";
@@ -23,6 +26,8 @@ pub(crate) const SCHEMA: &str = "producers.toml schema error";
 pub(crate) const UNKNOWN_PRODUCER: &str = "producers.toml unknown producer";
 pub(crate) const QUIET_RANGE: &str = "producers.toml quietSecs out of range";
 pub(crate) const INTERVAL_RANGE: &str = "producers.toml minIntervalSecs out of range";
+pub(crate) const RESIDENT_UNSUPPORTED: &str = "producers.toml resident unsupported";
+pub(crate) const RESIDENT_IDLE_RANGE: &str = "producers.toml residentIdleSecs out of range";
 
 /// One producer's `[auto.<producer>]` table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +41,10 @@ pub(crate) struct AutoConfig {
     pub battery_gate: bool,
     /// Defer a start while the host's load is saturated.
     pub load_gate: bool,
+    /// Keep the producer's resident server between automatic runs (#1420).
+    pub resident: bool,
+    /// How long an unused resident server stays up.
+    pub resident_idle: Duration,
 }
 
 impl Default for AutoConfig {
@@ -46,6 +55,8 @@ impl Default for AutoConfig {
             min_interval: Duration::from_secs(DEFAULT_MIN_INTERVAL_SECS),
             battery_gate: true,
             load_gate: true,
+            resident: false,
+            resident_idle: Duration::from_secs(DEFAULT_RESIDENT_IDLE_SECS),
         }
     }
 }
@@ -76,11 +87,17 @@ struct RawAuto {
     min_interval_secs: Option<u64>,
     battery_gate: Option<bool>,
     load_gate: Option<bool>,
+    resident: Option<bool>,
+    resident_idle_secs: Option<u64>,
 }
 
 /// Read and validate the file of the checkout at `root`. `known` says whether a producer name
-/// is one this daemon runs.
-pub(crate) fn load(root: &Path, known: impl Fn(&str) -> bool) -> ConfigState {
+/// is one this daemon runs, and `resident` whether it has a resident row.
+pub(crate) fn load(
+    root: &Path,
+    known: impl Fn(&str) -> bool,
+    resident: impl Fn(&str) -> bool,
+) -> ConfigState {
     let text =
         match crate::file_tree::SourceDir::open(root).and_then(|source| source.read_file(PATH)) {
             Ok(text) => text,
@@ -90,15 +107,16 @@ pub(crate) fn load(root: &Path, known: impl Fn(&str) -> bool) -> ConfigState {
             }
             Err(_) => return ConfigState::Invalid(UNREADABLE),
         };
-    match parse(&text, known) {
+    match parse(&text, known, resident) {
         Ok(tables) => ConfigState::Valid(tables),
         Err(reason) => ConfigState::Invalid(reason),
     }
 }
 
-fn parse(
+pub(crate) fn parse(
     text: &str,
     known: impl Fn(&str) -> bool,
+    resident_row: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, AutoConfig>, &'static str> {
     if text.len() > PRODUCERS_CONFIG_BYTES {
         return Err(TOO_LARGE);
@@ -118,14 +136,27 @@ fn parse(
         if !MIN_INTERVAL_SECS.contains(&interval) {
             return Err(INTERVAL_RANGE);
         }
+        let enabled = auto.enabled.unwrap_or(false);
+        let resident = auto.resident.unwrap_or(false);
+        if resident && !(enabled && resident_row(&name)) {
+            return Err(RESIDENT_UNSUPPORTED);
+        }
+        let idle = auto
+            .resident_idle_secs
+            .unwrap_or(DEFAULT_RESIDENT_IDLE_SECS);
+        if !RESIDENT_IDLE_SECS.contains(&idle) {
+            return Err(RESIDENT_IDLE_RANGE);
+        }
         tables.insert(
             name,
             AutoConfig {
-                enabled: auto.enabled.unwrap_or(false),
+                enabled,
                 quiet: Duration::from_secs(quiet),
                 min_interval: Duration::from_secs(interval),
                 battery_gate: auto.battery_gate.unwrap_or(true),
                 load_gate: auto.load_gate.unwrap_or(true),
+                resident,
+                resident_idle: Duration::from_secs(idle),
             },
         );
     }

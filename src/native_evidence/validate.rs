@@ -113,7 +113,7 @@ impl Artifact {
                 .context("native document not captured")?;
             ensure!(
                 d.key.source_set_id == self.source_set.id
-                    && d.revision_id == self.revision.id
+                    && *d.revision_id == *self.revision.id
                     && d.byte_length == file.text.len()
                     && d.content_hash == file.hash
                     && valid_hash(&d.content_hash),
@@ -136,7 +136,7 @@ impl Artifact {
                 docs.contains_key(&key)
                     && covers.insert(key)
                     && c.producer_id == PRODUCER
-                    && c.revision_id == self.revision.id
+                    && *c.revision_id == *self.revision.id
                     && c.requested
                     && c.selected
                     && matches!(c.state.as_str(), "complete" | "partial" | "failed")
@@ -171,7 +171,7 @@ impl Artifact {
             ensure!(
                 proofs.insert(proof.id.as_str(), &proof.document).is_none()
                     && proof.producer_id == PRODUCER
-                    && proof.revision_id == self.revision.id
+                    && *proof.revision_id == *self.revision.id
                     && proof.content_hash == f.hash
                     && proof.evidence_kind == "measuredSyntax"
                     && proof.basis.is_none()
@@ -216,8 +216,8 @@ impl Artifact {
                     .get(&d.document)
                     .context("native declaration dangling document")?;
                 ensure!(
-                    d.revision_id == self.revision.id
-                        && proofs.get(d.provenance_id.as_str()) == Some(&&d.document)
+                    *d.revision_id == *self.revision.id
+                        && proofs.get(&*d.provenance_id) == Some(&&*d.document)
                         && matches!(
                             d.kind.as_str(),
                             "module"
@@ -361,26 +361,26 @@ impl Artifact {
         for d in &self.declarations {
             if let Some(range) = &d.name_range {
                 candidates
-                    .entry((d.document.clone(), MeasurementKind::DeclarationName))
+                    .entry(((*d.document).clone(), MeasurementKind::DeclarationName))
                     .or_default()
                     .push(range);
             }
         }
         for c in &self.calls {
             candidates
-                .entry((c.document.clone(), MeasurementKind::Invocation))
+                .entry(((*c.document).clone(), MeasurementKind::Invocation))
                 .or_default()
                 .push(&c.range);
             if let Some(range) = &c.callee_range {
                 candidates
-                    .entry((c.document.clone(), MeasurementKind::Callee))
+                    .entry(((*c.document).clone(), MeasurementKind::Callee))
                     .or_default()
                     .push(range);
             }
         }
         for r in &self.references {
             candidates
-                .entry((r.document.clone(), MeasurementKind::Reference))
+                .entry(((*r.document).clone(), MeasurementKind::Reference))
                 .or_default()
                 .push(&r.range);
         }
@@ -536,8 +536,8 @@ impl<'a> StructureCheck<'a> {
                     .context("native call dangling owner")?;
                 ensure!(
                     owner.document == c.document
-                        && c.revision_id == artifact.revision.id
-                        && proofs.get(c.provenance_id.as_str()) == Some(&&c.document)
+                        && *c.revision_id == *artifact.revision.id
+                        && proofs.get(&*c.provenance_id) == Some(&&*c.document)
                         && calls.insert(c.id.clone()),
                     "native call ownership/duplicate"
                 );
@@ -585,8 +585,8 @@ impl<'a> StructureCheck<'a> {
                 .context("native reference dangling owner")?;
             ensure!(
                 owner.document == r.document
-                    && r.revision_id == artifact.revision.id
-                    && proofs.get(r.provenance_id.as_str()) == Some(&&r.document)
+                    && *r.revision_id == *artifact.revision.id
+                    && proofs.get(&*r.provenance_id) == Some(&&*r.document)
                     && references.insert(r.id.as_str()),
                 "native reference ownership/duplicate"
             );
@@ -622,7 +622,7 @@ impl<'a> StructureCheck<'a> {
                 .context("native capability dangling document")?;
             ensure!(
                 reports.insert(report.document.clone())
-                    && report.revision_id == artifact.revision.id,
+                    && *report.revision_id == *artifact.revision.id,
                 "native capability document/revision mismatch"
             );
             let mut previous_end = None;
@@ -702,8 +702,8 @@ impl<'a> StructureCheck<'a> {
                     .context("native control dangling owner")?;
                 ensure!(
                     owner.document == region.document
-                        && region.revision_id == artifact.revision.id
-                        && proofs.get(region.provenance_id.as_str()) == Some(&&region.document),
+                        && *region.revision_id == *artifact.revision.id
+                        && proofs.get(&*region.provenance_id) == Some(&&*region.document),
                     "native control ownership"
                 );
                 span(&file.text, &region.range, false)?;

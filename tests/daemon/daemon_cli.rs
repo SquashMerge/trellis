@@ -870,24 +870,12 @@ fn daemon_keeps_private_socket_after_transient_accept_errors() {
         let root = checkout(temp.path(), "work");
         let startup_path = home.join("startup.sock");
         let startup_listener = UnixListener::bind(&startup_path).unwrap();
-        startup_listener.set_nonblocking(true).unwrap();
         let (arrived, startup) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let mut accepted = None;
-            trellis::testing::wait_until("daemon startup fixture connection", || {
-                match startup_listener.accept() {
-                    Ok((stream, _)) => {
-                        accepted = Some(stream);
-                        true
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
-                    Err(error) => panic!("accept daemon startup fixture: {error}"),
-                }
-            });
-            let mut stream = accepted.unwrap();
-            stream
-                .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
-                .unwrap();
+            // The listener stays blocking: on macOS a stream accepted from a
+            // nonblocking listener inherits O_NONBLOCK, and this read would
+            // fail with WouldBlock before the daemon writes its byte (#900).
+            let mut stream = trellis::testing::accept_within_backstop(&startup_listener);
             stream.read_exact(&mut [0]).unwrap();
             // A failed status assertion may already have dropped the receiver.
             let _ = arrived.send(stream);
@@ -1141,14 +1129,16 @@ async fn executable_daemon_is_socket_only_until_explicit_serve_and_registers_two
     let output = serve(&home, &second, address, &token_file)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("bind conflicts"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("bind conflicts"), "{stderr}");
     let other_token = temp.path().join("other-token");
     let output = serve(&home, &second, requested_bind, &other_token)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("token file conflicts"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("token file conflicts"), "{stderr}");
     assert!(!other_token.exists());
     assert_eq!(
         authenticated()
@@ -1282,7 +1272,8 @@ async fn executable_daemon_is_socket_only_until_explicit_serve_and_registers_two
                 "active checkout accepted conflicting options"
             );
             let output = conflict.wait_with_output().unwrap();
-            assert!(String::from_utf8_lossy(&output.stderr).contains("registration_conflict"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("registration_conflict"), "{stderr}");
             break;
         }
         if Instant::now() >= deadline {
@@ -2257,6 +2248,67 @@ fn elected_daemon_exits_after_its_test_owner_process_ends() {
     trellis::testing::wait_until("daemon exit after its owner ended", || {
         !trellis::testing::process_running(daemon)
     });
+}
+
+/// #1397: `[daemon] malloc_space_efficient = true` reaches the daemon's environment,
+/// whether the CLI starts the daemon or it is started directly (it then re-execs once).
+/// Without the opt-in the daemon runs without it.
+#[cfg(target_os = "macos")]
+#[test]
+fn malloc_space_efficient_reaches_the_daemon_only_when_opted_in() {
+    const VAR: &str = "MallocSpaceEfficient";
+    fn daemon_has_it(pid: u32) -> bool {
+        let output = Command::new("ps")
+            .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .any(|word| word == "MallocSpaceEfficient=1")
+    }
+    for opted_in in [false, true] {
+        let temp = short_temp();
+        let home = temp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        if opted_in {
+            let config = home.join(".config/trellis/config.toml");
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(config, "[daemon]\nmalloc_space_efficient = true\n").unwrap();
+        }
+        let marker = home.join("auto-daemon.pid");
+        let root = checkout(temp.path(), "alloc");
+        let started: i32 = {
+            let _daemon = AutoDaemonGuard::for_home(&home);
+            let output = cli(&home)
+                .env_remove(VAR)
+                .arg("index")
+                .arg("--workspace")
+                .arg(&root)
+                .output()
+                .unwrap();
+            crate::child::assert_cli_success(&output, "index");
+            let pid = fs::read_to_string(&marker).unwrap().parse().unwrap();
+            assert_eq!(daemon_has_it(pid as u32), opted_in, "CLI-started daemon");
+            pid
+        };
+        trellis::testing::wait_until("CLI-started daemon exit", || {
+            !trellis::testing::process_running(started)
+        });
+        let mut command = cli(&home);
+        command.env_remove(VAR).arg("daemon");
+        let mut daemon = detached(command);
+        let socket = fixture_socket_paths(&home).socket;
+        trellis::testing::wait_until("direct daemon socket", || {
+            assert!(daemon.0.try_wait().unwrap().is_none());
+            fs::read_to_string(&marker).ok().as_deref() == Some(&daemon.0.id().to_string())
+                && std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        });
+        assert_eq!(
+            daemon_has_it(daemon.0.id()),
+            opted_in,
+            "directly started daemon"
+        );
+    }
 }
 
 #[test]
@@ -3693,9 +3745,10 @@ fn metrics_file_and_declaration_work_deadlines_are_typed() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    // Measure the typed transition from a real matching admission frame,
-    // excluding CLI process startup and requiring the error inside the grace.
-    fs::write(&error_delay_file, "50").unwrap();
+    // A real matching admission frame, with the typed transition held past
+    // the error window the client allows: however late, a deadline ends in
+    // its typed error, never a dropped connection (#1404).
+    fs::write(&error_delay_file, "600").unwrap();
     let mut stream = UnixStream::connect(fixture_socket_paths(&home).socket).unwrap();
     let ingress = Instant::now() + trellis::testing::HANG_BACKSTOP;
     let request = Request {
@@ -3710,41 +3763,18 @@ fn metrics_file_and_declaration_work_deadlines_are_typed() {
     let admission: Reply = protocol::read_frame_until(&mut stream, ingress).unwrap();
     assert_eq!(admission.id, request.id);
     assert_eq!(admission.payload, serde_json::json!({"admitted": true}));
-    // The server enforces both budgets on its own clock: a typed error at all
-    // means the transition finished inside the grace (past it, the server
-    // disconnects, as below). The client's bound is only a hang backstop.
+    // The client's bound is only a hang backstop.
     let error: Reply = protocol::read_frame_until(
         &mut stream,
         Instant::now() + trellis::testing::HANG_BACKSTOP,
     )
-    .unwrap();
+    .expect("a late deadline transition dropped the connection");
     assert_eq!(error.id, request.id);
     assert!(
         error.payload["error"]
             .as_str()
             .unwrap()
             .contains("deadline_exceeded")
-    );
-    // A transition held beyond the fixed 500ms grace must disconnect rather
-    // than publish a typed error or a partial success after expiry.
-    fs::write(&error_delay_file, "600").unwrap();
-    let mut late = UnixStream::connect(fixture_socket_paths(&home).socket).unwrap();
-    let ingress = Instant::now() + trellis::testing::HANG_BACKSTOP;
-    protocol::write_preface_until(&mut late, ingress).unwrap();
-    protocol::write_frame_until(&mut late, &request, ingress).unwrap();
-    let admission: Reply = protocol::read_frame_until(&mut late, ingress).unwrap();
-    assert_eq!(admission.payload, serde_json::json!({"admitted": true}));
-    let late_read = protocol::read_frame_until::<Reply>(
-        &mut late,
-        Instant::now() + trellis::testing::HANG_BACKSTOP,
-    );
-    let error = late_read.expect_err("over-budget error transition wrote a late reply");
-    assert!(
-        !matches!(
-            error.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        ),
-        "over-budget transition did not disconnect: {error}"
     );
     assert!(run(&home, "status", &root)["catchingUp"].is_boolean());
 }
@@ -3758,7 +3788,7 @@ fn metrics_real_near_ingress_ack_and_late_multiframe_preserve_original_end() {
     let root = checkout(temp.path(), "metricslate");
     let phase = temp.path().join("phase-order");
     let chunks = temp.path().join("sent-chunks");
-    let transfer_budget = temp.path().join("transfer-budget");
+    let last_chunk_delay = temp.path().join("last-chunk-delay");
     let indexed = cli(&home)
         .arg("index")
         .arg("--workspace")
@@ -3768,12 +3798,12 @@ fn metrics_real_near_ingress_ack_and_late_multiframe_preserve_original_end() {
         .env("TRELLIS_TEST_METRICS_WORK_DEADLINE_MS", "3500")
         .env("TRELLIS_TEST_METRICS_WORK_DELAY_MS", "2800")
         .env("TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS", "3500")
-        .env(
-            "TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS_FILE",
-            &transfer_budget,
-        )
         .env("TRELLIS_TEST_METRICS_FORCE_CHUNK_BYTES", "300")
         .env("TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS", "2800")
+        .env(
+            "TRELLIS_TEST_METRICS_LAST_CHUNK_DELAY_MS_FILE",
+            &last_chunk_delay,
+        )
         .env("TRELLIS_TEST_METRICS_PHASE_ORDER_FILE", &phase)
         .env("TRELLIS_TEST_METRICS_CHUNK_COUNT_FILE", &chunks)
         .output()
@@ -3817,9 +3847,16 @@ fn metrics_real_near_ingress_ack_and_late_multiframe_preserve_original_end() {
     assert_eq!(envelope["payload"]["files"].as_array().unwrap().len(), 1);
     assert!(envelope["catchingUp"].is_boolean());
 
-    // Shortening only the server's transfer window leaves earlier chunks on
-    // the socket, but the delayed final chunk cannot become a partial success.
-    fs::write(&transfer_budget, "500").unwrap();
+    // Holding the final chunk past the server's transfer deadline leaves
+    // earlier chunks on the socket, but cannot become a partial success. The
+    // hook waits out that deadline itself (its delay is capped at the
+    // deadline plus 100 ms), so earlier chunks keep the whole window rather
+    // than racing a shortened one (#1404).
+    fs::write(
+        &last_chunk_delay,
+        trellis::testing::HANG_BACKSTOP.as_millis().to_string(),
+    )
+    .unwrap();
     fs::remove_file(&chunks).unwrap();
     let began = Instant::now();
     let incomplete = metrics();
@@ -4281,4 +4318,156 @@ fn api_cli_types_an_unreachable_daemon() {
     assert!(started.elapsed() < trellis::testing::HANG_BACKSTOP);
     assert_eq!(code, 2, "{answer}");
     assert_eq!(answer["error"]["code"], "daemon_unavailable", "{answer}");
+}
+
+/// Backdate `path` itself (never a symlink target) by twice the sweep's age.
+fn backdate(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let then = std::time::SystemTime::now() - trellis::daemon::socket_sweep::STALE_AFTER * 2;
+    let seconds = then
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let time = libc::timespec {
+        tv_sec: seconds as libc::time_t,
+        tv_nsec: 0,
+    };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let result = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            [time, time].as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Start `trellis daemon` sweeping `root`, and return once its startup sweep has
+/// reported its start through the hook, which holds it until [`finish_sweep`].
+fn start_sweeping_daemon(home: &Path, root: &Path) -> (Owned, std::os::unix::net::UnixStream) {
+    use std::io::Read;
+    let hook_path = home.join("sweep-hook.sock");
+    let hook = std::os::unix::net::UnixListener::bind(&hook_path).unwrap();
+    let mut command = cli(home);
+    command
+        .arg("daemon")
+        .env("TRELLIS_TEST_SOCKET_SWEEP_ROOT", root)
+        .env("TRELLIS_TEST_SOCKET_SWEEP_HOOK", &hook_path);
+    let daemon = detached(command);
+    let mut sweep = trellis::testing::accept_within_backstop(&hook);
+    let mut started = [0];
+    sweep.read_exact(&mut started).unwrap();
+    assert_eq!(&started, b"S");
+    (daemon, sweep)
+}
+
+/// Release the held sweep and wait for it to report its end.
+fn finish_sweep(mut sweep: std::os::unix::net::UnixStream) {
+    use std::io::{Read, Write};
+    sweep.write_all(&[1]).unwrap();
+    let mut done = [0];
+    sweep.read_exact(&mut done).unwrap();
+    assert_eq!(&done, b"D");
+}
+
+fn stop_daemon(home: &Path, mut daemon: Owned) {
+    let output = cli(home).args(["daemon", "stop"]).output().unwrap();
+    crate::child::assert_cli_success(&output, "daemon stop");
+    let stopped: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+/// A private socket directory under `root` whose socket has no listener,
+/// backdated past the sweep's age.
+fn stale_dead_socket_dir(root: &Path, seed: char) -> std::path::PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    let dir = root.join(format!("trellis-{uid}-{}", seed.to_string().repeat(32)));
+    fs::create_dir(&dir).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(dir.join("daemon.sock")).unwrap());
+    backdate(&dir.join("daemon.sock"));
+    backdate(&dir);
+    dir
+}
+
+/// #1422: the elected daemon sweeps dead private socket directories at startup
+/// and keeps one with a listener. The fixture root stands in for `/tmp`.
+#[test]
+fn daemon_startup_sweeps_dead_private_socket_dirs() {
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = temp.path().join("sweep");
+    fs::create_dir(&root).unwrap();
+    let dead = stale_dead_socket_dir(&root, '1');
+    let uid = unsafe { libc::geteuid() };
+    let live = root.join(format!("trellis-{uid}-{}", "2".repeat(32)));
+    fs::create_dir(&live).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(live.join("daemon.sock")).unwrap();
+    backdate(&live.join("daemon.sock"));
+    backdate(&live);
+    let (daemon, sweep) = start_sweeping_daemon(&home, &root);
+    finish_sweep(sweep);
+    assert!(!dead.exists(), "the dead private socket directory stayed");
+    assert!(
+        live.join("daemon.sock").exists(),
+        "a live socket was removed"
+    );
+    stop_daemon(&home, daemon);
+}
+
+/// #1422: the startup sweep is off the readiness path. While it is held, the
+/// daemon still answers; the sweep then finishes on its own.
+#[test]
+fn daemon_answers_while_its_startup_sweep_is_held() {
+    use trellis::daemon::protocol;
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = temp.path().join("sweep");
+    fs::create_dir(&root).unwrap();
+    let dead = stale_dead_socket_dir(&root, '3');
+    let (daemon, sweep) = start_sweeping_daemon(&home, &root);
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(fixture_socket_paths(&home).socket).unwrap();
+    socket
+        .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+        .unwrap();
+    protocol::write_frame(
+        &mut socket,
+        &protocol::Request {
+            id: 1422,
+            operation: "socket-sweep-readiness-proof".into(),
+            payload: serde_json::json!({"workspace": checkout(temp.path(), "readiness")}),
+        },
+    )
+    .unwrap();
+    let reply: protocol::Reply = protocol::read_frame(&mut socket).unwrap();
+    assert_eq!(reply.id, 1422);
+    assert_eq!(
+        reply.payload,
+        serde_json::json!({"error": "unknown daemon operation"})
+    );
+    assert!(dead.exists(), "the held sweep ran before the reply");
+    finish_sweep(sweep);
+    assert!(!dead.exists(), "the released sweep did not finish");
+    stop_daemon(&home, daemon);
+}
+
+/// #1422: a sweep that cannot read its root leaves startup working.
+#[test]
+fn daemon_starts_when_the_socket_sweep_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = temp.path().join("unreadable");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let (daemon, sweep) = start_sweeping_daemon(&home, &root);
+    finish_sweep(sweep);
+    stop_daemon(&home, daemon);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 }

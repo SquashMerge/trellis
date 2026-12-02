@@ -232,7 +232,7 @@ fn target_of(native: &n::Artifact, name: &str) -> s::Target {
     let declaration = declaration(native, name);
     s::Target::Internal {
         syntax_id: declaration.syntax_id.clone(),
-        document: declaration.document.clone(),
+        document: (*declaration.document).clone(),
         revision_id: native.revision.id.clone(),
     }
 }
@@ -344,7 +344,7 @@ fn evidence(
     };
     for name in &spec.declaration_bindings {
         let declaration = declaration(native, name);
-        let key = &declaration.document;
+        let key = &*declaration.document;
         if !fact_bearing(key) {
             continue;
         }
@@ -416,7 +416,7 @@ fn evidence(
             call_id: Some(call.id.clone()),
             join: s::Join {
                 anchor: s::MeasuredAnchor {
-                    document: key.clone(),
+                    document: (*key).clone(),
                     revision_id: native.revision.id.clone(),
                     content_hash: hash_of(&key),
                     range: call.callee_range.clone().unwrap(),

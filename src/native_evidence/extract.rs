@@ -17,6 +17,7 @@ use crate::native_records::{
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tree_sitter::Node;
 
 fn kind(lang: &str, n: Node<'_>, text: &str) -> Option<&'static str> {
@@ -578,6 +579,11 @@ pub(super) fn extract_document(
         freshness: "fresh".into(),
         derived_from: None,
     });
+    // Every row of the document shares one copy of its key, revision ID and proof ID
+    // (#1431).
+    let shared_key = Arc::new(key);
+    let revision_id: Arc<str> = a.revision.id.as_str().into();
+    let proof_id: Arc<str> = proof_id.into();
     let module_key = Key {
         kind: "module".into(),
         name: None,
@@ -597,8 +603,8 @@ pub(super) fn extract_document(
     a.declarations.push(Declaration {
         syntax_id: module_id.clone(),
         role: declaration_role(file_test),
-        document: key.clone(),
-        revision_id: a.revision.id.clone(),
+        document: shared_key.clone(),
+        revision_id: revision_id.clone(),
         kind: "module".into(),
         name: None,
         lookup_key: None,
@@ -626,7 +632,8 @@ pub(super) fn extract_document(
         artifact: a,
         file: f,
         ids,
-        document: key,
+        document: shared_key,
+        revision_id,
         proof_id,
         extraction_context,
         seen: BTreeSet::new(),
@@ -701,7 +708,7 @@ pub(super) fn extract_document(
             &state.measured_macros,
         )?);
     state.artifact.capability_reports.push(CapabilityReport {
-        document: state.document.clone(),
+        document: (*state.document).clone(),
         revision_id: state.artifact.revision.id.clone(),
         families: MeasurementKind::ALL
             .into_iter()
@@ -765,8 +772,9 @@ struct ParserState<'a> {
     reference_start: usize,
     file: &'a SourceFile,
     ids: &'a mut IdentityRegistry,
-    document: DocumentKey,
-    proof_id: String,
+    document: Arc<DocumentKey>,
+    revision_id: Arc<str>,
+    proof_id: Arc<str>,
     extraction_context: String,
     seen: BTreeSet<(String, String, usize, usize)>,
     declaration_ordinals: BTreeMap<String, usize>,
@@ -1078,7 +1086,7 @@ impl ParserState<'_> {
                 syntax_id: id.clone(),
                 role: declaration_role(test_context),
                 document: self.document.clone(),
-                revision_id: self.artifact.revision.id.clone(),
+                revision_id: self.revision_id.clone(),
                 kind: k.into(),
                 name: named.as_ref().map(|v| v.0.clone()),
                 lookup_key: named
@@ -1131,7 +1139,7 @@ impl ParserState<'_> {
                 owner_syntax_id: owner.clone(),
                 ordinal,
                 document: self.document.clone(),
-                revision_id: self.artifact.revision.id.clone(),
+                revision_id: self.revision_id.clone(),
                 kind: n.kind().into(),
                 range,
                 parent_id: regions.last().cloned(),
@@ -1161,7 +1169,7 @@ impl ParserState<'_> {
                 owner_syntax_id: owner.clone(),
                 ordinal,
                 document: self.document.clone(),
-                revision_id: self.artifact.revision.id.clone(),
+                revision_id: self.revision_id.clone(),
                 range,
                 callee_range,
                 spelling,
@@ -1215,7 +1223,7 @@ impl ParserState<'_> {
                     owner_syntax_id: reference_owner,
                     ordinal: 0,
                     document: self.document.clone(),
-                    revision_id: self.artifact.revision.id.clone(),
+                    revision_id: self.revision_id.clone(),
                     range,
                     spelling: spelling.to_owned(),
                     lookup_key,

@@ -53,6 +53,18 @@ fn charge(
 }
 
 impl Prepared {
+    /// Gives the kept catalog half's lists their lengths as capacity (#1406).
+    pub(in crate::references) fn shrink_to_fit(&mut self) {
+        self.catalog.shrink_to_fit();
+        self.edges.shrink_to_fit();
+    }
+
+    /// Unused slots in the kept catalog half's lists.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(in crate::references) fn spare_capacity(&self) -> usize {
+        self.catalog.spare_capacity() + self.edges.capacity() - self.edges.len()
+    }
+
     /// Every Rust file's own phases, in the order a full build runs them.
     pub(in crate::references) fn build(
         docs: &[&DocumentInput],

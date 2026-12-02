@@ -116,6 +116,51 @@ struct SourceReferences {
     mapped: usize,
     semantic: usize,
 }
+#[cfg(all(test, feature = "test-support"))]
+impl ReferenceBase {
+    /// The sampled and unresolved sites of every source, and the unused slots of their lists
+    /// (#1406).
+    pub(crate) fn site_capacity_for_tests(&self) -> (usize, usize) {
+        self.sources
+            .iter()
+            .flatten()
+            .fold((0, 0), |(sites, spare), source| {
+                let held = source.unresolved.len()
+                    + source
+                        .edges
+                        .values()
+                        .map(|edge| edge.calls.len() + edge.others.len())
+                        .sum::<usize>();
+                (sites + held, spare + source.spare_capacity())
+            })
+    }
+}
+
+impl SourceReferences {
+    /// Gives the source's site lists their lengths as capacity, once it is resolved (#1406):
+    /// most edges sample one site in a list that grew to four.
+    fn shrink_to_fit(&mut self) {
+        self.unresolved.shrink_to_fit();
+        for edge in self.edges.values_mut() {
+            edge.calls.shrink_to_fit();
+            edge.others.shrink_to_fit();
+        }
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    fn spare_capacity(&self) -> usize {
+        self.unresolved.capacity() - self.unresolved.len()
+            + self
+                .edges
+                .values()
+                .map(|edge| {
+                    edge.calls.capacity() - edge.calls.len() + edge.others.capacity()
+                        - edge.others.len()
+                })
+                .sum::<usize>()
+    }
+}
+
 /// The sites of one (target, role) edge: exact counts, and call-first samples (R5).
 #[derive(Clone, Default)]
 struct EdgeSites {
@@ -937,9 +982,14 @@ fn build_catalog(
     let mut work = Work::new(limit);
     let catalog = match language {
         0 => {
-            let packages = external::RustPackages::new(&snapshot.manifests, &mut work, &mut check)?;
             let workspace =
                 cargo_workspace::Workspace::new(&snapshot.manifests, &mut work, &mut check)?;
+            let packages = external::RustPackages::new(
+                &snapshot.manifests,
+                &workspace,
+                &mut work,
+                &mut check,
+            )?;
             let (prepared, execution) = match rust_source {
                 RustSource::Fresh { .. } => {
                     rust::kept::Prepared::build(docs, trees, &workspace, work, &mut check)?
@@ -1521,7 +1571,7 @@ fn file_references<'a>(
             site.target = entry.by_sid.get(sid.as_str()).map(|d| ReferenceTarget {
                 syntax_id: sid.clone(),
                 display_key: display_key(d),
-                document: d.document.clone(),
+                document: (*d.document).clone(),
                 lines: lines_of(&entry.newlines, d.range.start, d.range.end),
             });
         }
@@ -1542,6 +1592,7 @@ fn file_references<'a>(
         )?;
     }
     found.packages = source_packages.keys().cloned().collect();
+    found.shrink_to_fit();
     if materialized {
         found.reading.clone_from(&doc.semantic.reading);
     }

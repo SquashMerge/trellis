@@ -4,7 +4,7 @@
 use super::metrics_request::{metrics_test_duration_file, metrics_test_phase};
 use super::{
     io::{
-        read_daemon_request, result_is_deadline, wait_for_serve_disconnect, write_daemon_reply,
+        read_daemon_request, wait_for_serve_disconnect, write_daemon_reply,
         write_daemon_reply_until,
     },
     metrics_request::{MetricsRequest, metrics_request_from_args},
@@ -745,6 +745,7 @@ impl SelectedRead<'_> {
             Operation::RulesCheck => {
                 cli_architecture_read(checkout, "check", args, request_deadline)
             }
+            Operation::RulesDiff => cli_architecture_read(checkout, "diff", args, request_deadline),
             Operation::References => {
                 cli_architecture_read(checkout, "references", args, request_deadline)
             }
@@ -1030,16 +1031,13 @@ fn reply_to_read(
     if bounded {
         let transfer_window = Duration::from_secs(30);
         #[cfg(feature = "test-support")]
-        let transfer_window =
-            metrics_test_duration_file("TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS_FILE")
-                .or_else(|| metrics_test_duration("TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS"))
-                .unwrap_or(transfer_window);
+        let transfer_window = metrics_test_duration("TRELLIS_TEST_METRICS_TRANSFER_DEADLINE_MS")
+            .unwrap_or(transfer_window);
+        // A deadline or cancellation always ends in its typed error, however
+        // late the transition finished: the client's end budget covers this
+        // transfer, and a dropped connection would read as an unavailable
+        // daemon (#1404).
         let transfer_deadline = Instant::now() + transfer_window;
-        if Instant::now() >= request_deadline + Duration::from_millis(500)
-            && result_is_deadline(&reply.payload)
-        {
-            return Ok(());
-        }
         write_daemon_reply_until(stream, &reply, transfer_deadline)?;
     } else {
         write_daemon_reply(stream, &reply)?;

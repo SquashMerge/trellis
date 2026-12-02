@@ -45,7 +45,7 @@ fn fixture(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Sto
     indexed(base, files)
 }
 
-fn indexed<'a>(
+pub(crate) fn indexed<'a>(
     mut all: Vec<(&'a str, &'a str)>,
     files: &[(&'a str, &'a str)],
 ) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
@@ -79,7 +79,7 @@ fn indexed<'a>(
     drop(leader);
     (state, root, store, pin)
 }
-fn read(store: &Store, kind: &str, pin: IndexPin) -> Value {
+pub(crate) fn read(store: &Store, kind: &str, pin: IndexPin) -> Value {
     let response = store.evidence_response().unwrap();
     let value = response
         .architecture_response(kind, &json!({"expectedBasis":pin}), &mut || Ok(()))

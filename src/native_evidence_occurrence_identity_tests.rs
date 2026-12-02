@@ -207,7 +207,7 @@ fn document_version_keeps_occurrence_ids_across_revisions() {
         assert_eq!(a.id, b.id);
         assert_eq!(a.region_ids, b.region_ids);
         assert_eq!(
-            (a.revision_id.as_str(), b.revision_id.as_str()),
+            (&*a.revision_id, &*b.revision_id),
             ("revision:v2:r1", "revision:v2:r2")
         );
     }

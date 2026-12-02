@@ -38,13 +38,13 @@ fn snapshot(files: &[(&str, &str)]) -> Snapshot {
             let declarations = native
                 .declarations
                 .iter()
-                .filter(|d| d.document == key)
+                .filter(|d| *d.document == key)
                 .cloned()
                 .collect();
             let calls = native
                 .calls
                 .iter()
-                .filter(|c| c.document == key)
+                .filter(|c| *c.document == key)
                 .cloned()
                 .collect();
             DocumentInput {
@@ -446,6 +446,34 @@ fn rules_closed_parser_rejects_malformed_unknown_and_invalid_references_with_loc
     let d = diagnostic("# é\r\nversion=1\r\n[roles.x]\r\nselect={language=[\"kotlin\"]}");
     assert_eq!(d["line"], 4);
     assert_eq!(d["kind"], "selector");
+}
+
+// #1263: every rule ID that starts with `$` is reserved, not only `$layers` and
+// `$external`, and is refused at its `id` value with the existing message.
+#[test]
+fn rules_dollar_prefixed_rule_ids_are_reserved_at_the_id_key() {
+    let rule = |id: &str| {
+        format!(
+            "version=1\n[roles.a]\nselect={{name='a'}}\n[[rules]]\nid='{id}'\nfor_each='a'\nrequire=[{{calls='a'}}]"
+        )
+    };
+    for id in ["$anything", "$layers", "$external", "$", "$ "] {
+        let text = rule(id);
+        let d = diagnostic(&text);
+        assert_eq!(d["code"], "invalid_rules", "{id}");
+        assert_eq!(d["kind"], "reference", "{id}");
+        assert_eq!(d["attribution"], "token", "{id}");
+        assert_eq!(d["message"], "duplicate, reserved or blank rule id", "{id}");
+        assert_eq!(d["line"], 5, "{id}");
+        let value = format!("'{id}'");
+        let start = text.find(&value).unwrap() as u64;
+        assert_eq!(d["range"]["start"], start, "{id}");
+        assert_eq!(d["range"]["end"], start + value.len() as u64, "{id}");
+    }
+    // Only the prefix is reserved.
+    for id in ["any$thing", "x$", " $x"] {
+        assert!(rules::parse(&rule(id)).is_ok(), "{id}");
+    }
 }
 #[test]
 fn rules_parser_bounds_all_toml_nesting_shapes_and_collections() {

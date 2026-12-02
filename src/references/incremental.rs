@@ -94,8 +94,9 @@ impl KeptSyntax {
         sorted: &[usize],
         versions: &[String],
         gaps: Vec<Option<syntax_bounds::SyntaxGap>>,
-        rust: rust::kept::Prepared,
+        mut rust: rust::kept::Prepared,
     ) -> Result<Self> {
+        rust.shrink_to_fit();
         ensure!(
             gaps.len() == docs.len(),
             "store_unavailable: kept syntax inventory"
@@ -106,6 +107,14 @@ impl KeptSyntax {
             gaps,
             rust,
         })
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+impl KeptSyntax {
+    /// Unused slots in the kept Rust catalog half's lists (#1406).
+    pub(crate) fn spare_capacity_for_tests(&self) -> usize {
+        self.rust.spare_capacity()
     }
 }
 
@@ -370,11 +379,14 @@ pub(super) fn prepare_with_workers(
             })
             .collect();
         let kept = match (current, prepared) {
-            (Some(identity), Some(rust)) => Some(KeptSyntax {
-                identity,
-                gaps: gaps.clone(),
-                rust,
-            }),
+            (Some(identity), Some(mut rust)) => {
+                rust.shrink_to_fit();
+                Some(KeptSyntax {
+                    identity,
+                    gaps: gaps.clone(),
+                    rust,
+                })
+            }
             _ => None,
         };
         let rust_digest = catalogs.rust.digest();

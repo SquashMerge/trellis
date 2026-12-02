@@ -59,8 +59,8 @@ fn fixture() -> (s::SemanticPublication, n::Artifact, s::CapturedComponents) {
     let declaration = n::Declaration {
         role: n::DeclarationRole::Production,
         syntax_id: syntax_id.clone(),
-        document: document.clone(),
-        revision_id: revision.id.clone(),
+        document: document.clone().into(),
+        revision_id: revision.id.clone().into(),
         kind: "function".into(),
         name: Some("hello".into()),
         lookup_key: Some("hello".into()),
@@ -87,8 +87,8 @@ fn fixture() -> (s::SemanticPublication, n::Artifact, s::CapturedComponents) {
         id: call_id.clone(),
         owner_syntax_id: syntax_id.clone(),
         ordinal: 0,
-        document: document.clone(),
-        revision_id: revision.id.clone(),
+        document: document.clone().into(),
+        revision_id: revision.id.clone().into(),
         range: n::Range { start: 13, end: 20 },
         callee_range: Some(n::Range { start: 13, end: 18 }),
         spelling: Some("hello".into()),
@@ -102,8 +102,8 @@ fn fixture() -> (s::SemanticPublication, n::Artifact, s::CapturedComponents) {
             id: registry.occurrence(&json!({"contentHash":h(&bytes),"extractionContext":native_ids::extraction_context("rust",&[]).unwrap(),"nativeProducerId":producer.id,"nativeProducerVersion":producer.version,"ownerSyntaxId":syntax_id,"kind":"reference","ordinal":ordinal})).unwrap(),
             owner_syntax_id: syntax_id.clone(),
             ordinal,
-            document: document.clone(),
-            revision_id: revision.id.clone(),
+            document: document.clone().into(),
+            revision_id: revision.id.clone().into(),
             range,
             spelling: "hello".into(),
             lookup_key: "hello".into(),
@@ -1091,7 +1091,7 @@ fn captured_components_are_verified_before_each_requested_comparison() {
         syntax_id: native.declarations[0].syntax_id.clone(),
         document: n::DocumentKey {
             path: "foreign.rs".into(),
-            ..native.declarations[0].document.clone()
+            ..(*native.declarations[0].document).clone()
         },
         revision_id: native.revision.id.clone(),
     };

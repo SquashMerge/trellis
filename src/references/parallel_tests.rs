@@ -59,13 +59,13 @@ pub(super) fn snapshot_in(root: &std::path::Path, files: &[(&str, &str)]) -> Sna
             let declarations = native
                 .declarations
                 .iter()
-                .filter(|declaration| declaration.document == key)
+                .filter(|declaration| *declaration.document == key)
                 .cloned()
                 .collect();
             let calls = native
                 .calls
                 .iter()
-                .filter(|call| call.document == key)
+                .filter(|call| *call.document == key)
                 .cloned()
                 .collect();
             DocumentInput {
@@ -286,7 +286,7 @@ fn independent_catalog_jobs_overlap() {
         let mut work = Work::new(5_000_000);
         if language == 0 {
             rx.lock().unwrap().recv().unwrap();
-            let packages = external::RustPackages::new(&[], &mut work, &mut check)?;
+            let packages = external::RustPackages::default();
             let catalog = rust::Catalog::new(
                 &docs,
                 &trees,

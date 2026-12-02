@@ -327,13 +327,13 @@ fn unchanged_caller_revalidates_destination_and_mints_raw_linked_proofs() {
         d.revision_id = destination.revision.id.clone();
     }
     for r in &mut destination.references {
-        r.revision_id = destination.revision.id.clone();
+        r.revision_id = destination.revision.id.clone().into();
     }
     for c in &mut destination.calls {
-        c.revision_id = destination.revision.id.clone();
+        c.revision_id = destination.revision.id.clone().into();
     }
     for d in &mut destination.declarations {
-        d.revision_id = destination.revision.id.clone();
+        d.revision_id = destination.revision.id.clone().into();
     }
     for r in &mut destination.capability_reports {
         r.revision_id = destination.revision.id.clone();
@@ -571,13 +571,13 @@ fn authenticated_unmatched_occurrences_stay_skipped_without_failing_independent_
         document.revision_id = destination.revision.id.clone();
     }
     for declaration in &mut destination.declarations {
-        declaration.revision_id = destination.revision.id.clone();
+        declaration.revision_id = destination.revision.id.clone().into();
     }
     for reference in &mut destination.references {
-        reference.revision_id = destination.revision.id.clone();
+        reference.revision_id = destination.revision.id.clone().into();
     }
     for call in &mut destination.calls {
-        call.revision_id = destination.revision.id.clone();
+        call.revision_id = destination.revision.id.clone().into();
     }
     for report in &mut destination.capability_reports {
         report.revision_id = destination.revision.id.clone();
@@ -1171,26 +1171,26 @@ fn required_call_invocation_and_reference_must_both_be_unique_at_r2() {
         let mut destination = captured.clone();
         match failure {
             "missing_invocation" => {
-                destination.calls.retain(|call| call.document != a);
-                assert!(destination.references.iter().any(|r| r.document == a));
+                destination.calls.retain(|call| *call.document != a);
+                assert!(destination.references.iter().any(|r| *r.document == a));
             }
             "missing_reference" => {
                 destination
                     .references
-                    .retain(|reference| reference.document != a);
-                assert!(destination.calls.iter().any(|c| c.document == a));
+                    .retain(|reference| *reference.document != a);
+                assert!(destination.calls.iter().any(|c| *c.document == a));
             }
             "ambiguous_invocation" => {
                 let mut other = destination
                     .calls
                     .iter()
-                    .find(|call| call.document == a)
+                    .find(|call| *call.document == a)
                     .unwrap()
                     .clone();
                 other.id = destination
                     .references
                     .iter()
-                    .find(|r| r.document == a)
+                    .find(|r| *r.document == a)
                     .unwrap()
                     .id
                     .clone();
@@ -1200,13 +1200,13 @@ fn required_call_invocation_and_reference_must_both_be_unique_at_r2() {
                 let mut other = destination
                     .references
                     .iter()
-                    .find(|r| r.document == a && r.spelling == "target")
+                    .find(|r| *r.document == a && r.spelling == "target")
                     .unwrap()
                     .clone();
                 other.id = destination
                     .calls
                     .iter()
-                    .find(|call| call.document == a)
+                    .find(|call| *call.document == a)
                     .unwrap()
                     .id
                     .clone();
@@ -1331,8 +1331,8 @@ fn plain_reference_needs_reference_even_with_exact_callee() {
         .key
         .clone();
     let mut destination = captured.clone();
-    destination.references.retain(|r| r.document != a);
-    assert!(destination.calls.iter().any(|c| c.document == a));
+    destination.references.retain(|r| *r.document != a);
+    assert!(destination.calls.iter().any(|c| *c.document == a));
     let result = rejoin_inventory(
         &inventory,
         &captured,
@@ -1463,7 +1463,7 @@ fn changed_target_rejoins_only_with_one_measured_stable_id() {
             .all(|p| p.freshness == semantic::Freshness::PossiblyStale)
     );
     let mut absent = newer.clone();
-    absent.declarations.retain(|d| d.document != b);
+    absent.declarations.retain(|d| *d.document != b);
     let omitted = rejoin_inventory(
         &inventory,
         &captured,
@@ -1521,7 +1521,7 @@ fn changed_target_rejoins_only_with_one_measured_stable_id() {
     let duplicate = nonunique
         .declarations
         .iter()
-        .find(|d| d.document == b && d.name.as_deref() == Some("target"))
+        .find(|d| *d.document == b && d.name.as_deref() == Some("target"))
         .unwrap()
         .clone();
     nonunique.declarations.push(duplicate);
@@ -1875,7 +1875,7 @@ fn changed_base_body_preserves_captured_relationship_with_unique_r2_endpoints() 
         let relationship = &result.publication.type_relationships[0];
         assert!(matches!(&relationship.target,
             semantic::Target::Internal { syntax_id, document, revision_id }
-                if syntax_id == &base.syntax_id && document == &base.document
+                if syntax_id == &base.syntax_id && *document == *base.document
                     && revision_id == &newer.revision.id));
         let proof = result
             .publication

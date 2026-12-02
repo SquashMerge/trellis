@@ -57,6 +57,15 @@ struct UserConfig {
     models_dir: Option<PathBuf>,
     model: Option<ModelSelection>,
     backend: Option<String>,
+    /// Daemon start options; search resolution ignores them.
+    daemon: Option<DaemonOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonOptions {
+    malloc_space_efficient: Option<bool>,
+    compress_kept_documents: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +83,33 @@ pub fn snapshot_path(models_dir: &Path, name: &str, revision: &str) -> PathBuf {
 
 fn config_path(home: &Path) -> PathBuf {
     home.join(".config/trellis/config.toml")
+}
+
+/// Whether `[daemon] malloc_space_efficient = true` opts the daemon into the macOS
+/// allocator's space-efficient mode (#1397). It is off when the file is missing. A file
+/// that doesn't parse also leaves it off here; the daemon reports that file at startup.
+pub fn malloc_space_efficient_requested() -> bool {
+    BaseDirs::new().is_some_and(|base| space_efficient_in(&config_path(base.home_dir())))
+}
+
+fn space_efficient_in(config_file: &Path) -> bool {
+    daemon_options_in(config_file).and_then(|daemon| daemon.malloc_space_efficient) == Some(true)
+}
+
+/// Whether `[daemon] compress_kept_documents = true` keeps the Architecture owner's kept
+/// Read A documents packed (#1430): less idle memory, and each edit's build decodes them.
+/// Off when the file is missing or doesn't parse, as `malloc_space_efficient`.
+pub fn compress_kept_documents_requested() -> bool {
+    BaseDirs::new().is_some_and(|base| compress_kept_in(&config_path(base.home_dir())))
+}
+
+fn compress_kept_in(config_file: &Path) -> bool {
+    daemon_options_in(config_file).and_then(|daemon| daemon.compress_kept_documents) == Some(true)
+}
+
+fn daemon_options_in(config_file: &Path) -> Option<DaemonOptions> {
+    let text = std::fs::read_to_string(config_file).ok()?;
+    toml::from_str::<UserConfig>(&text).ok()?.daemon
 }
 
 /// Resolve with the daemon's existing roots. Only environment reads happen here;
@@ -448,5 +484,50 @@ mod tests {
             assert_eq!(json["modelName"], supported_model_name());
             assert_eq!(json["modelRevision"], supported_model_revision());
         }
+    }
+
+    #[test]
+    fn malloc_space_efficient_is_off_unless_the_daemon_table_turns_it_on() {
+        let fixture = Fixture::new();
+        assert!(!space_efficient_in(&fixture.config), "missing file");
+        for (text, on) in [
+            ("backend = \"cpu\"\n", false),
+            ("[daemon]\n", false),
+            ("[daemon]\nmalloc_space_efficient = false\n", false),
+            ("[daemon]\nmalloc_space_efficient = true\n", true),
+            ("[daemon]\nmalloc_space_efficient = \"yes\"\n", false),
+        ] {
+            fixture.write(text);
+            assert_eq!(space_efficient_in(&fixture.config), on, "{text}");
+        }
+        // Search resolution accepts the daemon table, and still rejects unknown keys in it.
+        fixture.write("backend = \"cpu\"\n[daemon]\nmalloc_space_efficient = true\n");
+        fixture.resolve(None, None).unwrap();
+        fixture.write("[daemon]\nunknown = true\n");
+        assert!(fixture.resolve(None, None).is_err());
+        assert!(!space_efficient_in(&fixture.config));
+    }
+
+    #[test]
+    fn compress_kept_documents_is_off_unless_the_daemon_table_turns_it_on() {
+        let fixture = Fixture::new();
+        assert!(!compress_kept_in(&fixture.config), "missing file");
+        for (text, on) in [
+            ("backend = \"cpu\"\n", false),
+            ("[daemon]\nmalloc_space_efficient = true\n", false),
+            ("[daemon]\ncompress_kept_documents = false\n", false),
+            ("[daemon]\ncompress_kept_documents = true\n", true),
+            (
+                "[daemon]\nmalloc_space_efficient = true\ncompress_kept_documents = true\n",
+                true,
+            ),
+            ("[daemon]\ncompress_kept_documents = 1\n", false),
+        ] {
+            fixture.write(text);
+            assert_eq!(compress_kept_in(&fixture.config), on, "{text}");
+        }
+        // Search resolution accepts the option.
+        fixture.write("[daemon]\ncompress_kept_documents = true\n");
+        fixture.resolve(None, None).unwrap();
     }
 }

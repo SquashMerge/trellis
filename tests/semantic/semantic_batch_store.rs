@@ -8244,7 +8244,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 38);
+    assert_eq!(describe["data"]["toolVersion"], 39);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -8521,7 +8521,7 @@ fn rust_analyzer_artifact_of(world: &World, fixture: &str) -> Vec<u8> {
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     index.metadata = Some(metadata).into();
     let mut bytes = index.write_to_bytes().unwrap();
@@ -10427,6 +10427,25 @@ forbid = [{{ calls = "helper" }}]
                     assert_eq!(reply["data"]["endpoints"], json!([]));
                     let unknown = mcp.call(name, pinned(json!({"app":"absent"})));
                     assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+                }
+                // #1373: the pinned revision against itself, under the fixture's rules: an
+                // empty diff, at that pin, validated against the catalog on finish.
+                "trellis_rules_diff" => {
+                    let reply = mcp.success(name, pinned(json!({"base":basis})));
+                    assert_eq!(reply["evidenceBasis"], basis, "{reply}");
+                    assert_eq!(reply["data"]["rulesDiffVersion"], "rules-diff:v1");
+                    assert_eq!(reply["data"]["base"], basis);
+                    // A revision against itself changes nothing: its deviations are unchanged.
+                    let counts = &reply["data"]["counts"];
+                    for change in ["new", "fixed", "unconfirmed", "exceptions"] {
+                        assert_eq!(counts[change], 0, "{reply}");
+                    }
+                    let unchanged = reply["data"]["unchanged"].as_array().unwrap();
+                    assert_eq!(counts["unchanged"], unchanged.len(), "{reply}");
+                    assert_eq!(reply["data"]["page"]["total"], unchanged.len());
+                    for row in unchanged {
+                        assert_eq!(row["base"], row["head"], "{row}");
+                    }
                 }
                 "trellis_call_graph" => {
                     // #665: the compact graph keeps the full graph's nodes and edge
@@ -13288,7 +13307,7 @@ fn rust_targets_batch(
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     let mut header = scip::types::Index::new();
     header.metadata = Some(metadata).into();
@@ -13864,7 +13883,7 @@ fn rust_packages_batch(world: &World, rename: &dyn Fn(&str, &str) -> String) -> 
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.98.1 (48a229ce 2026-09-01)".into();
+    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
     metadata.tool_info = Some(tool).into();
     let mut header = scip::types::Index::new();
     header.metadata = Some(metadata).into();

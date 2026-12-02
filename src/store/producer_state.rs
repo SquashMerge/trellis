@@ -17,7 +17,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -38,6 +38,94 @@ const PHASE_DIRS: [&str; 7] = [
 ];
 /// Directories that survive until the generated import request is terminal.
 const IMPORT_DIRS: [&str; 3] = ["out", "snapshot", "batch"];
+/// The kept build-data target directories, one per producer (#1414).
+const BUILD_DATA: &str = "build-data";
+/// The largest build-data target directory a run keeps for the next run (#1414).
+pub const BUILD_DATA_MAX_BYTES: u64 = 4 << 30;
+
+/// Whether a run's build-data target directory was kept for the next run, and if not, why.
+/// The file whose presence makes a kept build-data directory reusable (#1414).
+const KEPT_MARKER: &str = ".trellis-kept";
+
+/// A sync of the build-data protocol, where a test can inject a fault.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildDataStep {
+    /// The take's sync of the kept marker's removal, before the move.
+    TakeSync,
+    /// The stage's sync of the removal of a marker the producer wrote, before anything else.
+    StageSync,
+    /// The commit's sync of the kept marker.
+    KeepSync,
+}
+
+/// Called before each build-data sync; an error fails that sync.
+pub type BuildDataFault<'a> = &'a dyn Fn(BuildDataStep) -> std::io::Result<()>;
+
+/// No injected faults.
+pub fn no_build_data_fault(_: BuildDataStep) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// What `stage_build_data` did with a run's target directory.
+pub enum BuildDataStage {
+    Staged(StagedBuildData),
+    /// The run left no target directory, or one that is not a plain directory.
+    Absent,
+    TooLarge,
+}
+
+/// A run's target directory under its kept name, not yet marked reusable. `commit` marks it;
+/// dropped uncommitted, or after a failed commit, it is discarded, so no exit leaves a
+/// reusable directory the run did not commit (#1414).
+#[must_use]
+pub struct StagedBuildData {
+    slot: Option<PathBuf>,
+}
+
+impl StagedBuildData {
+    /// Write the kept marker and sync it. On an error the marker is removed again and the
+    /// directory is discarded when this is dropped.
+    pub fn commit(&mut self, fault: BuildDataFault<'_>) -> Result<()> {
+        let Some(slot) = &self.slot else {
+            return Ok(());
+        };
+        let marker = slot.join(KEPT_MARKER);
+        let result = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&marker)
+            .with_context(|| format!("create {}", marker.display()))
+            .and_then(|_| sync_dir(slot, BuildDataStep::KeepSync, fault));
+        match result {
+            Ok(()) => {
+                self.slot = None;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&marker);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for StagedBuildData {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let _ = discard_slot(&slot);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildDataKept {
+    Kept,
+    /// The run left no target directory, or one that is not a plain directory.
+    Absent,
+    TooLarge,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +289,15 @@ fn ensure_private(path: &Path) -> Result<()> {
     check_private(path)
 }
 
+/// Whether `path` exists as a private directory; `false` when it is missing. Any other kind
+/// of entry, a symlink included, is unsafe state.
+fn existing_private(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => check_private(path).map(|()| true),
+    }
+}
+
 fn remove_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
@@ -260,6 +357,64 @@ fn stage_owner(name: &str) -> Option<DaemonIdentity> {
 
 fn corrupt(what: &str) -> anyhow::Error {
     anyhow::anyhow!("{PRODUCER_STATE_CORRUPT}: {what}")
+}
+
+/// What a resident server directory's `server.json` read found (#1420).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentRecord {
+    /// No `server.json`: the directory was created and nothing else happened.
+    Absent,
+    /// It exists but cannot be read: an I/O error, a symlink or not a regular file, or over
+    /// 64 KiB. Nothing about the server can be proven from it.
+    Unreadable,
+    Present(Vec<u8>),
+}
+
+/// A resident server directory: `(producer, serverId, server.json)` (#1420).
+pub type ResidentDir = (String, String, ResidentRecord);
+
+/// Where one checkout's producer state lives, as paths only (#1420): it holds no workspace
+/// identity, root handle or other descriptor, so a long-lived owner that keeps it keeps none
+/// of the checkout's files open. Taken from an identity whose root overlap was already checked.
+#[derive(Clone, Debug)]
+pub struct StateLocation {
+    cache: PathBuf,
+    path: PathBuf,
+}
+
+impl StateLocation {
+    pub fn new(roots: &TopologyRoots, identity: &WorkspaceIdentity) -> Self {
+        Self {
+            cache: roots.cache.clone(),
+            path: roots.producer_state_dir(identity),
+        }
+    }
+
+    /// `StateDir::open` at this location.
+    pub fn open(&self) -> Result<StateDir> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.cache)?;
+        ensure_private(&self.cache.join("producers"))?;
+        ensure_private(&self.path)?;
+        Ok(StateDir {
+            path: self.path.clone(),
+        })
+    }
+
+    /// `StateDir::existing` at this location.
+    pub fn existing(&self) -> Result<Option<StateDir>> {
+        if fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        check_private(&self.cache.join("producers"))?;
+        check_private(&self.path)?;
+        Ok(Some(StateDir {
+            path: self.path.clone(),
+        }))
+    }
 }
 
 /// The producer state directory of one checkout.
@@ -426,6 +581,169 @@ impl StateDir {
         Ok(Some(bytes))
     }
 
+    /// `build-data/<producer>-<key>`: a producer's kept target directory, named by the key of
+    /// everything that changes its build outputs (#1414).
+    fn build_data_slot(&self, producer: &str, key: &str) -> Result<PathBuf> {
+        self.approval_path(producer)?;
+        ensure!(build_data_key(key), "invalid_request: build data key");
+        Ok(self.path.join(BUILD_DATA).join(format!("{producer}-{key}")))
+    }
+
+    /// The entries of `build-data/` that hold `producer`'s target directories, under any key.
+    fn build_data_entries(&self, producer: &str) -> Result<Vec<PathBuf>> {
+        let dir = self.path.join(BUILD_DATA);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(producer))
+                .and_then(|rest| rest.strip_prefix('-'))
+            else {
+                continue;
+            };
+            if build_data_key(key) {
+                out.push(entry.path());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The safe entries of `producer` in `build-data/`, or `None` when there is no
+    /// `build-data/`. Every entry is checked before anything is changed: an unsafe one is
+    /// refused, never repaired or removed.
+    fn safe_build_data_entries(
+        &self,
+        producer: &str,
+        create: bool,
+    ) -> Result<Option<Vec<PathBuf>>> {
+        check_private(&self.path)?;
+        let dir = self.path.join(BUILD_DATA);
+        if create {
+            ensure_private(&dir)?;
+        } else {
+            match fs::symlink_metadata(&dir) {
+                Ok(_) => check_private(&dir)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
+            }
+        }
+        let entries = self.build_data_entries(producer)?;
+        entries.iter().try_for_each(|entry| check_private(entry))?;
+        Ok(Some(entries))
+    }
+
+    /// Move `producer`'s kept target directory for `key` to `into` (the run's `target/`,
+    /// which must not exist yet) and discard any kept under another key. True when one was
+    /// moved; otherwise, and on any error, `into` was not created and the run starts cold.
+    ///
+    /// A directory is reusable only while it holds its kept marker. The marker's removal is
+    /// made durable before the move, so whatever the move leaves behind after a crash or a
+    /// power loss is never reusable: the producer never writes into a directory that could
+    /// reappear under its kept name with the marker (#1414).
+    pub fn take_build_data(
+        &self,
+        producer: &str,
+        key: &str,
+        into: &Path,
+        fault: BuildDataFault<'_>,
+    ) -> Result<bool> {
+        let slot = self.build_data_slot(producer, key)?;
+        let Some(entries) = self.safe_build_data_entries(producer, false)? else {
+            return Ok(false);
+        };
+        for entry in entries.iter().filter(|entry| **entry != slot) {
+            discard_slot(entry)?;
+        }
+        if !entries.contains(&slot) {
+            return Ok(false);
+        }
+        let marker = slot.join(KEPT_MARKER);
+        if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+            discard_slot(&slot)?;
+            return Ok(false);
+        }
+        fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+        // An unsynced removal could be undone by a power loss: then the directory stays where
+        // it is, unmarked for this daemon, and the next take discards it.
+        sync_dir(&slot, BuildDataStep::TakeSync, fault)?;
+        fs::rename(&slot, into)
+            .with_context(|| format!("rename {} to {}", slot.display(), into.display()))?;
+        Ok(true)
+    }
+
+    /// Move the run's target directory `from` to `producer`'s kept name for `key`, replacing
+    /// any kept before, without its marker: it is not reusable until the returned stage
+    /// commits. The caller stages only the directory of a producer that exited 0 with its
+    /// group proven empty; anything else is in doubt and is removed with the run's phase
+    /// directories. One larger than `max_bytes` is not staged either.
+    pub fn stage_build_data(
+        &self,
+        producer: &str,
+        key: &str,
+        from: &Path,
+        max_bytes: u64,
+        fault: BuildDataFault<'_>,
+    ) -> Result<BuildDataStage> {
+        let slot = self.build_data_slot(producer, key)?;
+        match fs::symlink_metadata(from) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(BuildDataStage::Absent),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BuildDataStage::Absent);
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", from.display())),
+        }
+        // A marker the producer wrote itself must never make the directory reusable: its
+        // removal is durable before the walk could make the marker durable, and before the
+        // rename. If the removal cannot be synced, nothing is staged.
+        remove_tree(&from.join(KEPT_MARKER))?;
+        sync_dir(from, BuildDataStep::StageSync, fault)?;
+        if !sync_within_bytes(from, max_bytes)? {
+            return Ok(BuildDataStage::TooLarge);
+        }
+        // A barrier: the contents reach stable storage before the marker can (a full device
+        // flush on macOS, where `fsync` alone stops at the drive's cache).
+        fs::File::open(from)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("sync {}", from.display()))?;
+        let entries = self
+            .safe_build_data_entries(producer, true)?
+            .unwrap_or_default();
+        entries.iter().try_for_each(|entry| discard_slot(entry))?;
+        // The producer created it; as a level of producer state it is private.
+        fs::set_permissions(from, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", from.display()))?;
+        fs::rename(from, &slot)
+            .with_context(|| format!("rename {} to {}", from.display(), slot.display()))?;
+        Ok(BuildDataStage::Staged(StagedBuildData { slot: Some(slot) }))
+    }
+
+    /// `stage_build_data`, then commit at once.
+    pub fn keep_build_data(
+        &self,
+        producer: &str,
+        key: &str,
+        from: &Path,
+        max_bytes: u64,
+        fault: BuildDataFault<'_>,
+    ) -> Result<BuildDataKept> {
+        match self.stage_build_data(producer, key, from, max_bytes, fault)? {
+            BuildDataStage::Staged(mut staged) => {
+                staged.commit(fault)?;
+                Ok(BuildDataKept::Kept)
+            }
+            BuildDataStage::Absent => Ok(BuildDataKept::Absent),
+            BuildDataStage::TooLarge => Ok(BuildDataKept::TooLarge),
+        }
+    }
+
     /// Replace the approval record atomically, creating `approvals/` at 0700.
     pub fn write_approval_bytes(&self, producer: &str, bytes: &[u8]) -> Result<()> {
         self.approval_path(producer)?;
@@ -569,6 +887,116 @@ impl StateDir {
         remove_tree(&self.path.join("pickup.json"))
     }
 
+    /// `resident/<producer>/<serverId>/`: one resident server's private directory (#1420).
+    pub fn resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        self.approval_path(producer)?;
+        Ok(self
+            .path
+            .join("resident")
+            .join(producer)
+            .join(generation_id(server_id)?))
+    }
+
+    /// Create a resident server's directory, 0700 at every level. A level that exists but is
+    /// not a private directory (a symlink included) is refused, never repaired (T02).
+    pub fn create_resident_dir(&self, producer: &str, server_id: &str) -> Result<PathBuf> {
+        let dir = self.resident_dir(producer, server_id)?;
+        check_private(&self.path)?;
+        ensure_private(&self.path.join("resident"))?;
+        ensure_private(&self.path.join("resident").join(producer))?;
+        ensure_private(&dir)?;
+        Ok(dir)
+    }
+
+    /// Check every level from the state directory down to `producer`'s resident directory, in
+    /// order, so nothing below an unsafe level is looked at. `false` when a level is missing.
+    fn resident_levels(&self, producer: &str) -> Result<bool> {
+        check_private(&self.path)?;
+        Ok(existing_private(&self.path.join("resident"))?
+            && existing_private(&self.path.join("resident").join(producer))?)
+    }
+
+    /// Replace a resident server's `server.json` atomically. Every level down to the server's
+    /// directory must be an existing private directory.
+    pub fn write_resident_record(
+        &self,
+        producer: &str,
+        server_id: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let dir = self.resident_dir(producer, server_id)?;
+        ensure!(self.resident_levels(producer)?, "{UNSAFE_STATE}");
+        check_private(&dir)?;
+        write_atomic(&dir, "server.json", bytes)
+    }
+
+    /// Remove a resident server's directory. A missing level means nothing to remove; an unsafe
+    /// one is refused and nothing below it is touched.
+    pub fn remove_resident_dir(&self, producer: &str, server_id: &str) -> Result<()> {
+        let dir = self.resident_dir(producer, server_id)?;
+        if !self.resident_levels(producer)? || !existing_private(&dir)? {
+            return Ok(());
+        }
+        remove_tree(&dir)
+    }
+
+    /// Every resident server directory, as `(producer, serverId, server.json)`. A missing
+    /// record is `Absent`; one that cannot be read, is not a regular file or is over 64 KiB is
+    /// `Unreadable`. An entry whose name is not a producer slug or a server ID is skipped and
+    /// never looked into. Any level that is not a private directory (a symlink included)
+    /// refuses the whole listing with `unsafe producer state`, before anything below it is
+    /// read (T02).
+    pub fn resident_dirs(&self) -> Result<Vec<ResidentDir>> {
+        use std::io::Read;
+        let mut found = Vec::new();
+        check_private(&self.path)?;
+        let resident = self.path.join("resident");
+        if !existing_private(&resident)? {
+            return Ok(found);
+        }
+        for producer in fs::read_dir(&resident)? {
+            let producer = producer?;
+            let Some(name) = producer.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if self.approval_path(&name).is_err() {
+                continue;
+            }
+            check_private(&producer.path())?;
+            for server in fs::read_dir(producer.path())? {
+                let server = server?;
+                let Some(id) = server.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if self.resident_dir(&name, &id).is_err() {
+                    continue;
+                }
+                check_private(&server.path())?;
+                let path = server.path().join("server.json");
+                let record = match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ResidentRecord::Absent,
+                    Ok(meta) if meta.is_file() => fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&path)
+                        .ok()
+                        .and_then(|file| {
+                            let mut bytes = Vec::new();
+                            file.take(MAX_APPROVAL_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .ok()?;
+                            (bytes.len() as u64 <= MAX_APPROVAL_BYTES).then_some(bytes)
+                        })
+                        .map_or(ResidentRecord::Unreadable, ResidentRecord::Present),
+                    _ => ResidentRecord::Unreadable,
+                };
+                found.push((name.clone(), id, record));
+            }
+        }
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(found)
+    }
+
     /// Recover from a crashed daemon. `keep` holds the generation directories
     /// named by queued or running generated import requests.
     ///
@@ -692,6 +1120,74 @@ impl StateDir {
         }
         Ok(report)
     }
+}
+
+/// Sync directory `dir`, after giving `fault` the chance to fail `step`.
+fn sync_dir(dir: &Path, step: BuildDataStep, fault: BuildDataFault<'_>) -> Result<()> {
+    fault(step)
+        .and_then(|()| fs::File::open(dir)?.sync_all())
+        .with_context(|| format!("sync {}", dir.display()))
+}
+
+/// Discard a kept build-data directory: remove its marker, make that durable, and only then
+/// remove the rest, so a power loss can never bring the marker back over partial contents.
+/// When the removal cannot be made durable the directory is left, unmarked, for a later take.
+fn discard_slot(slot: &Path) -> Result<()> {
+    match fs::remove_file(slot.join(KEPT_MARKER)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", slot.display())),
+    }
+    fs::File::open(slot)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("sync {}", slot.display()))?;
+    remove_tree(slot)
+}
+
+/// A build-data key: 64 lowercase hex digits.
+fn build_data_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the regular files under `dir` total at most `max_bytes`, writing every regular
+/// file and directory under it to stable storage on the way (#1414): a kept directory's
+/// contents must be durable before its marker is, or a power loss could leave torn build data
+/// under a durable marker. Each is `fsync`ed; the caller's `sync_all` (a full flush on macOS)
+/// then flushes the device before the marker is written. Symbolic links are neither followed nor synced; the walk
+/// stops as soon as the total exceeds the bound.
+fn sync_within_bytes(dir: &Path, max_bytes: u64) -> Result<bool> {
+    fn fsync(path: &Path) -> Result<()> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        // `File::sync_all` is a full device flush on macOS; one per file would cost seconds.
+        if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&file)) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("sync {}", path.display()));
+        }
+        Ok(())
+    }
+    let mut total = 0_u64;
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("list {}", dir.display()))? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > max_bytes {
+                    return Ok(false);
+                }
+                fsync(&entry.path())?;
+            }
+        }
+        fsync(&dir)?;
+    }
+    Ok(true)
 }
 
 /// Whether `dir`, spelled as given or canonicalized, is in `keep`.

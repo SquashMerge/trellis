@@ -139,7 +139,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 38);
+    assert_eq!(ready["data"]["toolVersion"], 39);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -313,7 +313,7 @@ fn find_variant_hit_satisfies_the_closed_catalog_kind() {
     );
     let declaration = &mut result.symbols[0].symbol.declaration;
     declaration.syntax_id = format!("sid:v1:{}", "c".repeat(32));
-    declaration.document.language = "rust".into();
+    std::sync::Arc::make_mut(&mut declaration.document).language = "rust".into();
     declaration.kind = "variant".into();
     declaration.key.kind = "variant".into();
     declaration.header.kind = "variant".into();

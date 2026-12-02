@@ -180,6 +180,8 @@ both example paths with the absolute binary and checkout paths on your machine:
 
 Start `claude` in the repository and approve the server when asked. `claude mcp list` shows its status.
 
+Claude Code versions with MCP skills support also get four Trellis skills from the server, loaded only when a task needs them: `trellis:explore-checkout`, `trellis:impact-analysis`, `trellis:evidence-freshness` and `trellis:propose-rules`. They ship inside the binary, so they always match its tools. OpenCode v2.4.3 and later also loads MCP skills, behind an experimental flag: set `"experimental": {"mcp_skills": true}` in its config, or `OPENCODE_FLAGS=mcp_skills`. Skills appear there as `<server>:<skill>`, such as `trellis:impact-analysis` for a server named `trellis`. Clients without skills support, such as Claude Desktop, still get the same tools and the `trellis_propose_rules` prompt.
+
 **Claude Desktop.** Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (**Settings → Developer → Edit Config** opens it), then restart the app. Desktop doesn't start in your repository and doesn't use your shell's `PATH`, so use absolute paths for both the binary and the checkout:
 
 ```json
@@ -194,6 +196,8 @@ Start `claude` in the repository and approve the server when asked. `claude mcp 
 ```
 
 **In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Agents get tools for finding symbols, reading source, following calls and references, and checking architecture rules. `trellis_workspace_describe` is the place to start: it reports what evidence each language has.
+
+**Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
 
 ## 5. Add semantic evidence
 
@@ -226,7 +230,7 @@ Trellis accepts only the exact versions below. It never installs them on its own
 | JavaScript, TypeScript | `scip-typescript` | 0.4.0 | `npm install -g @sourcegraph/scip-typescript@0.4.0` |
 | Python | `scip-python` | 0.6.6 | `npm install -g @sourcegraph/scip-python@0.6.6` |
 | Java | `scip-java` | 0.12.3 | `coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java` |
-| Rust | `rust-analyzer` | 1.98.1 | `rustup toolchain install 1.98.1 --component rust-analyzer`, or with the toolchain already installed, `rustup component add rust-analyzer --toolchain 1.98.1` (what `producer install` runs) |
+| Rust | `rust-analyzer` | 1.99.1 | `rustup toolchain install 1.99.1 --component rust-analyzer`, or with the toolchain already installed, `rustup component add rust-analyzer --toolchain 1.99.1` (what `producer install` runs) |
 
 - The npm producers need Node.
 - `trellis producer install scip-java` runs the command in the table, with `~` expanded to your home folder, and creates `~/.local/bin` first if it doesn't exist. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
@@ -298,7 +302,7 @@ Trellis can re-run a producer for you after you edit, switch branches or pull. I
 [auto.rust-analyzer]
 enabled = true
 quietSecs = 60          # 1 to 3600: wait this long after the last change
-minIntervalSecs = 600   # 60 to 86400: at least this long between automatic starts
+minIntervalSecs = 120   # 60 to 86400: at least this long between automatic starts
 batteryGate = true      # don't start on battery
 loadGate = true         # don't start while the machine is busy
 ```
@@ -456,4 +460,5 @@ release archive.
 - [Known limitations](known-limitations.md)
 - [Rules reference](rules.md)
 - [Release builds](releases.md)
+- [Telemetry: exporting spans to an OTLP collector](telemetry.md)
 - [Optional local semantic search](../README.md#local-semantic-search)

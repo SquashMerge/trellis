@@ -20,6 +20,7 @@ pub(super) enum Operation {
     SemanticImport,
     Metrics,
     RulesCheck,
+    RulesDiff,
     References,
     ProducerPlan,
     ProducerStatus,
@@ -121,6 +122,7 @@ impl Operation {
             "semantic_import" => Self::SemanticImport,
             "metrics" => Self::Metrics,
             "rules_check" => Self::RulesCheck,
+            "rules_diff" => Self::RulesDiff,
             "references" => Self::References,
             "producer_plan" => Self::ProducerPlan,
             "producer_status" => Self::ProducerStatus,
@@ -191,7 +193,7 @@ impl Operation {
             ),
             // A rules check or references read can wait for the revision's
             // architecture core (#556).
-            Self::RulesCheck | Self::References => Route::Read(
+            Self::RulesCheck | Self::RulesDiff | Self::References => Route::Read(
                 Checkout,
                 ReadPolicy {
                     budget: Fixed(CLI_ARCHITECTURE_WAIT),
@@ -262,7 +264,7 @@ impl Operation {
 mod operation_policy_tests {
     use super::*;
 
-    const KNOWN: [&str; 20] = [
+    const KNOWN: [&str; 21] = [
         "daemon_stop",
         "mcp",
         "api",
@@ -276,6 +278,7 @@ mod operation_policy_tests {
         "semantic_import",
         "metrics",
         "rules_check",
+        "rules_diff",
         "references",
         "producer_plan",
         "producer_status",
@@ -307,6 +310,7 @@ mod operation_policy_tests {
                 | "semantic_import"
                 | "metrics"
                 | "rules_check"
+                | "rules_diff"
                 | "references"
                 | "producer_plan"
                 | "producer_status"
@@ -321,7 +325,7 @@ mod operation_policy_tests {
         };
         let budget = if operation == "metrics" {
             ReadBudget::MetricsWork
-        } else if matches!(operation, "rules_check" | "references") {
+        } else if matches!(operation, "rules_check" | "rules_diff" | "references") {
             ReadBudget::Fixed(Duration::from_secs(30))
         } else if operation == "settled_for_tests" {
             ReadBudget::Fixed(trellis::testing::HANG_BACKSTOP)
@@ -335,6 +339,7 @@ mod operation_policy_tests {
                 | "query"
                 | "metrics"
                 | "rules_check"
+                | "rules_diff"
                 | "references"
                 | "producer_plan"
                 | "producer_status"
@@ -355,6 +360,7 @@ mod operation_policy_tests {
                 | "query"
                 | "metrics"
                 | "rules_check"
+                | "rules_diff"
                 | "references"
                 | "producer_plan"
         );

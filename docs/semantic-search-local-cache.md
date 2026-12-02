@@ -153,6 +153,92 @@ and lexical results remain available.
 Do not delete the socket or lock file to restart it; the newly elected daemon handles
 any stale socket left by the stopped process.
 
+## Daemon allocator mode (macOS)
+
+The same file can opt the daemon into the macOS system allocator's space-efficient mode.
+It is off by default:
+
+```toml
+[daemon]
+malloc_space_efficient = true
+```
+
+The allocator reads this mode only at process start. When the option is on, a daemon that
+the CLI or MCP launcher starts gets `MallocSpaceEfficient=1` in its environment. A daemon
+started directly with `trellis daemon` restarts itself once with the variable set. For a
+one-off run without editing the file, start the daemon with the allocator's own variable:
+`MallocSpaceEfficient=1 trellis daemon`. Producers are unaffected, because they run with a
+cleared environment. Other platforms ignore the option. Like the rest of the file, it
+applies from the next daemon start.
+
+In this mode the allocator returns freed pages to the system as soon as it can, instead
+of keeping them dirty for reuse. It trades time for memory. On an Apple M5 Pro running
+macOS 27.2, measured with the 0.2.2 re-measure harness and v0.2.3 (#1397; medians, n=3
+unless noted):
+
+| | default | space-efficient |
+|---|---|---|
+| idle footprint after first index: synthetic small / medium / large cohort | 70 / 902 / 4,663 MB | 36 / 443 / 2,672 MB |
+| idle footprint after first index: Trellis / a 441-file Rust checkout | 861 / 328 MB | 288 / 78 MB |
+| footprint peak during first index: medium / large / Trellis | 1,824 / 6,668 / 1,644 MB | 1,113 / 5,812 / 806 MB |
+| first index: medium / large / Trellis | 12.2 / 52 / 8.7 s | 13.7 / 63 / 10.9 s |
+| semantic Trellis: idle after start-up / after five edits (n=2 space-efficient) | 1,185 / 1,149 MB | 568 / 492 MB |
+| semantic Trellis: incremental Architecture build per edit (n=2) | 1,927 ms | 2,056 ms |
+| semantic Trellis: edit to settled (n=2) | 2.83 s | 3.12 s |
+| semantic Trellis: all MCP reads in one answer pass (n=2) | 11.4 s | 13.0 s (+14%) |
+| native-only Trellis: idle after five edits | 986 MB | 335 MB |
+| native-only Trellis: incremental Architecture build per edit | 1,958 ms | 2,119 ms |
+| native-only Trellis: edit to settled | 1.30 s | 1.43 s |
+
+So idle memory falls by half to three quarters and peaks fall, but first index takes
+12–25% longer, MCP reads 14–16% longer and incremental Architecture builds 7–8% longer.
+Turn it on when idle memory matters more than that time, for example with several
+checkouts open.
+
+## Compressed Architecture documents
+
+Between builds, the Architecture owner keeps the native documents of its last read, so the
+next build after an edit reads only what changed (#1315). On a large checkout those kept
+documents are most of the daemon's idle memory. The same `[daemon]` table can keep them
+compressed instead. It is off by default:
+
+```toml
+[daemon]
+compress_kept_documents = true
+```
+
+Each kept document's source text and rows are then serialized and deflated, and decoded
+again when the next build reads them. Results are the same either way. A document that did
+not change keeps its compressed form across builds. Like the rest of the file, the option
+applies from the next daemon start.
+
+Pair it with `malloc_space_efficient`. Compression lowers what the daemon holds in use in
+every case. On the default allocator, though, freed pages stay with the process: on the
+medium cohort the idle footprint after the first build does not fall at all, although it
+does after the next edits. With the space-efficient allocator the footprint follows the
+in-use figure. Measured on an Apple M5 Pro running macOS 27.2, with the #1397 harness on the
+synthetic cohorts (#1430; medians, n=3):
+
+| | off | on | off, space-efficient | on, space-efficient |
+|---|---|---|---|---|
+| medium: idle in use after first index | 716 MiB | 192 MiB | 716 MiB | 192 MiB |
+| medium: idle footprint after first index | 909 MB | 916 MB | 437 MB | 100 MB |
+| medium: footprint after three edits | 1,108 MB | 608 MB | – | – |
+| large: idle in use after first index | 3,317 MiB | 922 MiB | 3,317 MiB | 922 MiB |
+| large: idle footprint after first index | 4,650 MB | 1,381 MB | 2,800 MB | 879 MB |
+| large: footprint after three edits | 5,902 MB | 4,005 MB | 2,876 MB | 881 MB |
+| large: footprint peak, first build | 6,603 MB | 6,618 MB | 5,868 MB | 5,864 MB |
+| large: RSS peak, first build | 7.97 GiB | 8.17 GiB | 8.01 GiB | 8.25 GiB |
+| medium: kept documents read per edit | 22 ms | 130 ms | – | – |
+| large: kept documents read per edit | 141 ms | 762 ms | 168 ms | 1,023 ms |
+| large: Architecture build per edit | 9.5 s | 9.9 s | 9.7 s | 10.8 s |
+| large: edit to settled | 2.09 s | 2.31 s | 2.33 s | 2.77 s |
+
+So each edit's build decodes the kept documents: about +0.1 s on the medium cohort and
++0.6 s on the large one, of which about +0.4 s shows in the whole build. The first build's
+RSS peak rises by about 0.2 GiB, because the documents are compressed after it. Turn it on
+for large checkouts when idle memory matters more than that time.
+
 ## Configuration diagnostics, availability and lexical fallback
 
 CLI status, `trellis_workspace_describe` and browser diagnostics expose

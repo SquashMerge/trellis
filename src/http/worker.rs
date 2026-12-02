@@ -364,6 +364,16 @@ impl DaemonState {
             };
         }
         self.note_state_change();
+        // Activation's reconciliation, which also builds a new checkout's first index.
+        let mut span = crate::telemetry::Span::start("trellis.index");
+        span.label(
+            "trellis.trigger",
+            if retained.is_some() {
+                "rebuild"
+            } else {
+                "startup"
+            },
+        );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.confirm_recovery_disposition()?;
             self.startup_attempt(retained)
@@ -378,6 +388,16 @@ impl DaemonState {
                 "startup reconciliation panicked: {message}"
             ))
         });
+        span.outcome(match &outcome {
+            Ok(_) => "ok",
+            Err(_) if self.stop_requested() => "cancelled",
+            Err(error) if crate::store::nonterminal_storage_busy(error) => "storage_busy",
+            Err(error) => crate::store::requests::failure_code(
+                crate::store::requests::RequestKind::Index,
+                error,
+            ),
+        });
+        drop(span);
         match outcome {
             Ok(session) => {
                 // Releases owed while the checkout was retired, or before a lost session,

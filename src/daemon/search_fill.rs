@@ -1035,7 +1035,7 @@ impl Core {
             return;
         };
         drop(inbox);
-        head.rearm();
+        let rearmed = head.rearm();
         if !head.needs_build() {
             return;
         }
@@ -1050,6 +1050,13 @@ impl Core {
         // (#777): the owner's settle is also an inbox transition, so the two
         // are totally ordered and neither can undo the other.
         head.begin();
+        // An attempt that is running now may have declined this head as
+        // dormant before this call rearmed it. Mark the slot dirty so the
+        // owner's settle requeues it (#956). A request that rearmed nothing
+        // adds no owner pass.
+        if rearmed {
+            slot.dirty = true;
+        }
         if slot.running || slot.queued || slot.retry_at.is_some() {
             return;
         }

@@ -177,7 +177,7 @@ fn pinned_install_commands_come_from_the_profile_pins() {
     );
     assert_eq!(
         command(ProducerName::RustAnalyzer),
-        "rustup component add rust-analyzer --toolchain 1.98.1"
+        "rustup component add rust-analyzer --toolchain 1.99.1"
     );
 }
 
@@ -294,7 +294,7 @@ fn a_missing_runtime_is_prerequisite_missing() {
     // A rust-analyzer binary for the pinned toolchain, but no rustup to run it.
     let target = format!(
         "{}-{}",
-        "1.98.1",
+        "1.99.1",
         match std::env::consts::OS {
             "macos" => format!("{}-apple-darwin", std::env::consts::ARCH),
             _ => format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
@@ -371,7 +371,7 @@ fn install_rust_analyzer_adds_the_component_without_auto_installing() {
     fs::create_dir_all(
         host.home()
             .join(".rustup/toolchains")
-            .join(format!("1.98.1-{target}")),
+            .join(format!("1.99.1-{target}")),
     )
     .unwrap();
     host.recording_tool("rustup", "");
@@ -379,7 +379,7 @@ fn install_rust_analyzer_adds_the_component_without_auto_installing() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         host.recorded().unwrap(),
-        "component\nadd\nrust-analyzer\n--toolchain\n1.98.1\n-- RUSTUP_AUTO_INSTALL=0\n"
+        "component\nadd\nrust-analyzer\n--toolchain\n1.99.1\n-- RUSTUP_AUTO_INSTALL=0\n"
     );
     let after: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(after["state"], "missing", "the fake added nothing: {after}");

@@ -141,8 +141,8 @@ fn javascript_coverage_sorts_before_typescript() {
     item.coverage.language = "javascript".into();
     item.coverage.document_path = "src/b.js".into();
     for document in [
-        &mut item.call.document,
-        &mut item.caller.document,
+        std::sync::Arc::make_mut(&mut item.call.document),
+        std::sync::Arc::make_mut(&mut item.caller.document),
         &mut item.source.document.document,
         &mut item.provenance.document,
     ] {

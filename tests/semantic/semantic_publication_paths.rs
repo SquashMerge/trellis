@@ -119,7 +119,7 @@ fn evidence_for(
     let declarations = native
         .declarations
         .iter()
-        .filter(|d| d.document == document.key)
+        .filter(|d| *d.document == document.key)
         .collect::<Vec<_>>();
     let declaration = declarations
         .iter()
@@ -171,7 +171,7 @@ fn evidence_for(
         .calls
         .iter()
         .find(|call| {
-            call.document == document.key
+            *call.document == document.key
                 && call.callee_range.is_some()
                 && call.spelling.as_deref() == Some("hello")
         })
@@ -191,14 +191,14 @@ fn evidence_for(
     let candidate = native
         .references
         .iter()
-        .find(|r| r.document == document.key && Some(&r.range) == declaration.name_range.as_ref())
+        .find(|r| *r.document == document.key && Some(&r.range) == declaration.name_range.as_ref())
         .unwrap();
     let reference = s::Reference {
         id: candidate.id.clone(),
         owner_syntax_id: candidate.owner_syntax_id.clone(),
         ordinal: candidate.ordinal,
-        document: candidate.document.clone(),
-        revision_id: candidate.revision_id.clone(),
+        document: (*candidate.document).clone(),
+        revision_id: candidate.revision_id.to_string(),
         range: candidate.range.clone(),
         spelling: candidate.spelling.clone(),
         lookup_key: candidate.lookup_key.clone(),
@@ -624,8 +624,8 @@ fn private_stage_admits_typed_evidence_without_changing_live_head() {
         .iter()
         .find(|declaration| &declaration.syntax_id == candidate)
         .unwrap();
-    assert_eq!(declaration.document, binding.join.anchor.document);
-    assert_eq!(declaration.revision_id, staged_revision.id);
+    assert_eq!(*declaration.document, binding.join.anchor.document);
+    assert_eq!(*declaration.revision_id, *staged_revision.id);
     assert_eq!(
         declaration.name_range.as_ref(),
         Some(&binding.join.anchor.range)
@@ -638,11 +638,11 @@ fn private_stage_admits_typed_evidence_without_changing_live_head() {
         .unwrap();
     assert_eq!(reference.owner_syntax_id, native_candidate.owner_syntax_id);
     assert_ne!(reference.owner_syntax_id, declaration.syntax_id);
-    assert_eq!(reference.document, declaration.document);
+    assert_eq!(reference.document, *declaration.document);
     assert_eq!(reference.revision_id, staged_revision.id);
     let expected_target = s::Target::Internal {
         syntax_id: declaration.syntax_id.clone(),
-        document: declaration.document.clone(),
+        document: (*declaration.document).clone(),
         revision_id: staged_revision.id.clone(),
     };
     assert_eq!(reference.declared_target.as_ref(), Some(&expected_target));
@@ -651,8 +651,8 @@ fn private_stage_admits_typed_evidence_without_changing_live_head() {
         .iter()
         .find(|call| Some(&call.id) == call_binding.call_id.as_ref())
         .unwrap();
-    assert_eq!(call.document, call_binding.join.anchor.document);
-    assert_eq!(call.revision_id, staged_revision.id);
+    assert_eq!(*call.document, call_binding.join.anchor.document);
+    assert_eq!(*call.revision_id, *staged_revision.id);
     assert_eq!(
         call.callee_range.as_ref(),
         Some(&call_binding.join.anchor.range)

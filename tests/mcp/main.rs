@@ -21,6 +21,7 @@ mod mcp_protocol;
 mod metrics_ranked;
 mod metrics_ranked_parity;
 mod navigation_resolved;
+mod rules_diff;
 mod sequence_callbacks;
 mod sequence_columns;
 mod sequence_incidental;

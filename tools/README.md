@@ -68,3 +68,38 @@ b315f4b2d2ba43299b7c2b06a045a22e382a29b9a2eddef6694066519dff8598  heavy_run.py
 changes. Only its usage message still says `scripts/heavy_run.sh`.
 
 `verify-heavy-lease-test.py` (in the `checks` lane) covers how verify uses them.
+
+## Re-import identity harness
+
+`semantic-identity.py` checks that a change to the semantic import publishes the same evidence
+(#1415). Each binary under test gets its own private HOME and daemon, indexes the same workspace,
+and imports the same saved SCIP artifacts with `trellis producer pickup`. The harness then compares
+every table of the two `index.db` files, row for row, after normalizing the random IDs and
+wall-clock times that differ between any two imports.
+
+```
+python3 tools/semantic-identity.py --workspace <checkout> \
+  --artifact rust-analyzer=<saved.scip> --artifact scip-typescript=<saved.scip> \
+  --binary base=<trellis from main> --binary head=<trellis from the change> --scratch <new dir>
+```
+
+- An artifact saved from a `producer run` names the run's private worktree as its project root, so
+  the harness imports a copy that names the workspace instead. Nothing else in it changes.
+- Give the same binary twice first. That comparison must report `identical`, which shows that the
+  normalization is complete for that workspace and those artifacts.
+- Two different Trellis binaries never compare as identical. The native index captures the running
+  executable's own digest, which is part of every native revision ID and of every proof and
+  provenance ID derived from one. So the strict check compares one binary with itself: build the
+  change with a measurement-only switch that restores the old code path under an environment
+  variable, and set it for one run with `--env <label>=<KEY>=<VALUE>`. Only switch names of the
+  form `TRELLIS_<issue>_<NAME>` are accepted, so a run can't be pointed at another HOME, data root,
+  socket or daemon.
+- `--cross-binary` compares two different binaries with only the binary's identity masked: its
+  executable digest and path, the toolchain hash and revision ID of each native revision, the
+  proof and provenance values derived from them, and each payload's join-input digest (of the
+  build's join sources and limits). Every other column, and every table's row count, must still
+  match. Use it as a second check beside the strict one, not instead of it.
+- The exit status is 0 when identical and 1 when different. The report (`<dir>/report.json`) lists
+  each differing table with sample rows from each side.
+- It runs real imports, so run it through the heavy-run lease at the medium tier.
+

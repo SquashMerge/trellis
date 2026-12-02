@@ -100,6 +100,19 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
             architecture_cli_arguments(args.pin.as_deref(), &args.paths, None)?,
             true,
         ),
+        Command::Rules(RulesArgs {
+            command: RulesCommand::Diff(args),
+        }) => call(
+            "rules_diff",
+            &args.workspace,
+            {
+                let mut arguments =
+                    architecture_cli_arguments(args.pin.as_deref(), &args.paths, None)?;
+                arguments["base"] = cli_pin(&args.base)?;
+                arguments
+            },
+            true,
+        ),
         Command::References(args) => call(
             "references",
             &args.workspace,
@@ -378,6 +391,16 @@ pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) ->
         Command::Producer(ProducerCommand {
             action: ProducerAction::Run(_),
         }) => report_producer_run(value),
+        Command::Rules(RulesArgs {
+            command: RulesCommand::Diff(_),
+        }) => {
+            report_architecture_error(value)?;
+            ensure!(
+                value["payload"]["counts"]["new"].as_u64().unwrap_or(0) == 0,
+                "architecture deviations introduced"
+            );
+            Ok(())
+        }
         Command::Rules(_) => {
             report_architecture_error(value)?;
             ensure!(
@@ -521,19 +544,24 @@ fn architecture_cli_arguments(
         arguments["limit"] = serde_json::json!(limit);
     }
     if let Some(pin) = pin {
-        let (generation, revision) = pin
-            .rsplit_once(':')
-            .context("invalid_argument: pin requires generation:revision")?;
-        ensure!(
-            !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit()),
-            "invalid_argument: revision"
-        );
-        let pin: trellis::model::IndexPin = serde_json::from_value(serde_json::json!({
-            "indexGeneration":generation,
-            "indexRevision":revision.parse::<u64>().context("invalid_argument: revision")?,
-        }))
-        .context("invalid_argument: pin")?;
-        arguments["expectedBasis"] = serde_json::to_value(pin)?;
+        arguments["expectedBasis"] = cli_pin(pin)?;
     }
     Ok(arguments)
+}
+
+/// A `generation:revision` pin argument as its wire object.
+fn cli_pin(pin: &str) -> Result<serde_json::Value> {
+    let (generation, revision) = pin
+        .rsplit_once(':')
+        .context("invalid_argument: pin requires generation:revision")?;
+    ensure!(
+        !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit()),
+        "invalid_argument: revision"
+    );
+    let pin: trellis::model::IndexPin = serde_json::from_value(serde_json::json!({
+        "indexGeneration":generation,
+        "indexRevision":revision.parse::<u64>().context("invalid_argument: revision")?,
+    }))
+    .context("invalid_argument: pin")?;
+    Ok(serde_json::to_value(pin)?)
 }

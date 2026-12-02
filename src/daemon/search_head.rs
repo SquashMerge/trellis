@@ -438,8 +438,9 @@ impl HeadSlot {
         state.evicted = true;
         self.changed.notify_all();
     }
-    pub(super) fn rearm(&self) {
-        self.state.lock().unwrap().evicted = false;
+    /// Clears eviction; returns whether this call rearmed an evicted head.
+    pub(super) fn rearm(&self) -> bool {
+        std::mem::take(&mut self.state.lock().unwrap().evicted)
     }
     pub(super) fn fill_scratch(&self) -> Option<Arc<super::search_fill::MatrixCharge>> {
         self.state

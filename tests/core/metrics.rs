@@ -11,7 +11,8 @@ fn declaration(lang: &str, len: usize) -> Declaration {
             source_set_id: "set".into(),
             language: lang.into(),
             path: "example".into(),
-        },
+        }
+        .into(),
         revision_id: "rev".into(),
         kind: "function".into(),
         name: Some("calc".into()),
@@ -181,7 +182,7 @@ fn completed_memo_rebinds_native_identity_and_call_sites() {
         &mut || Ok(()),
     )
     .unwrap();
-    first.document.path = "elsewhere.java".into();
+    std::sync::Arc::make_mut(&mut first.document).path = "elsewhere.java".into();
     first.syntax_id = "sid:v1:other".into();
     first.role = DeclarationRole::Test;
     let call = Call {
@@ -1513,7 +1514,7 @@ fn warm_memo_rebinds_reordered_callables_by_source_range_and_current_role() {
     let mut current = declarations.clone();
     current.reverse();
     for native in &mut current {
-        native.document.path = "tests/rebound.rs".into();
+        std::sync::Arc::make_mut(&mut native.document).path = "tests/rebound.rs".into();
         native.syntax_id = format!("sid:v1:rebound-{}", native.name.as_deref().unwrap());
         native.role = match native.role {
             DeclarationRole::Production => DeclarationRole::Test,
@@ -1578,7 +1579,7 @@ fn typescript_scores_follow_the_grammar_its_path_selects() {
     let mut memo = MetricsMemo::new(1024 * 1024);
     let mut scored = |path: &'static str| {
         let mut native = declaration("typescript", src.trim_end().len());
-        native.document.path = path.into();
+        std::sync::Arc::make_mut(&mut native.document).path = path.into();
         metrics::compute_memoized(
             &mut memo,
             SourceInput {

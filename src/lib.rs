@@ -111,6 +111,7 @@ pub mod sqlite_config;
 pub mod store;
 mod symbol_lookup;
 pub mod syntax_bounds;
+pub mod telemetry;
 #[cfg(test)]
 mod test_alloc;
 #[doc(hidden)]

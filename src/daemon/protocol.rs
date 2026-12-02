@@ -224,9 +224,10 @@ impl Write for DeadlineWriter<'_> {
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.set_write_timeout(Some(
-            remaining(self.deadline)?.min(std::time::Duration::from_millis(500)),
-        ))?;
+        // A `UnixStream` flush sends nothing, so it sets no send timeout. By
+        // now the peer may have read the frame, replied and closed, and macOS
+        // then refuses every socket option with EINVAL.
+        remaining(self.deadline)?;
         self.stream.flush()?;
         remaining(self.deadline)?;
         Ok(())
@@ -286,4 +287,27 @@ pub fn write_preface_until(stream: &mut UnixStream, deadline: Instant) -> io::Re
     DeadlineWriter { stream, deadline }.write_all(&[0xff])?;
     remaining(deadline)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer may read a whole frame, reply and close before the writer's
+    /// flush. On macOS every socket option is then refused with EINVAL, but
+    /// the frame was delivered, so the flush must not fail it.
+    #[test]
+    fn flush_after_the_peer_read_the_frame_and_closed_succeeds() {
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        let mut writer = DeadlineWriter {
+            stream: &mut stream,
+            deadline: Instant::now() + crate::testing::HANG_BACKSTOP,
+        };
+        writer.write_all(b"frame").unwrap();
+        let mut delivered = [0; 5];
+        peer.read_exact(&mut delivered).unwrap();
+        assert_eq!(&delivered, b"frame");
+        drop(peer);
+        writer.flush().unwrap();
+    }
 }

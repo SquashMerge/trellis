@@ -9,6 +9,7 @@ mod readers;
 pub mod search;
 pub mod session;
 pub mod show;
+pub mod skills;
 pub mod tools;
 pub mod wire;
 pub use wire::uint;
@@ -174,9 +175,6 @@ impl OpenedWorkspace {
     }
     pub fn identity(&self) -> &WorkspaceIdentity {
         &self.identity
-    }
-    pub fn build_version(&self) -> &'static str {
-        env!("CARGO_PKG_VERSION")
     }
     pub fn check(&self) -> Result<(), IdentityError> {
         let m = std::fs::symlink_metadata(&self.identity.root)
@@ -2630,13 +2628,10 @@ impl<W: std::io::Write> Connection<W> {
                         continue;
                     }
                     Some(match action {
-                        session::Action::Discover => {
-                            catalog::discover(self.workspace.build_version())
-                        }
-                        session::Action::Initialize => {
-                            catalog::initialize(self.workspace.build_version())
-                        }
+                        session::Action::Discover => catalog::discover(),
+                        session::Action::Initialize => catalog::initialize(),
                         session::Action::PromptList => architecture::list(modern),
+                        session::Action::Skills(method) => skills::answer(*method),
                         _ => catalog::list(modern),
                     })
                 }
