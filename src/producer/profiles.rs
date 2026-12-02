@@ -147,6 +147,9 @@ pub fn command(
             v.extend(["index".into(), "--output".into(), out]);
             argv = v;
             path = SYSTEM_PATH.join(":");
+            if keeps_build_data(row) {
+                env.insert("CARGO_TARGET_DIR".into(), format!("{run}/target"));
+            }
         }
         (Target::Real(ProducerName::ScipTypescript), _) => {
             let node = resolution.node.as_ref().map(|n| text(&n.path));
@@ -265,6 +268,19 @@ pub fn command(
         argv,
         env,
         bin_links,
+    }
+}
+
+/// Whether runs of `row` keep their `CARGO_TARGET_DIR` build data for the next run of the
+/// same checkout (#1414): rust-analyzer's build scripts and proc macros. A test-support daemon
+/// with `TRELLIS_TEST_PRODUCER_BUILD_DATA=1` gives the test stub one as well.
+pub fn keeps_build_data(row: &Row) -> bool {
+    match row.target {
+        Target::Real(producer) => producer == ProducerName::RustAnalyzer,
+        Target::Stub => {
+            cfg!(feature = "test-support")
+                && std::env::var("TRELLIS_TEST_PRODUCER_BUILD_DATA").as_deref() == Ok("1")
+        }
     }
 }
 

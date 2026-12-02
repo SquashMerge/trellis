@@ -11,7 +11,8 @@ use super::import::{self, ImportOutcome, ImportScheduler};
 use super::plan::{self, PlanRequest, Prepared};
 use super::profiles::{self, Stub};
 use super::state::{
-    DaemonIdentity, RunOrigin, RunRecord, RunState, StateDir, SweepReport, now_millis,
+    BUILD_DATA_MAX_BYTES, BuildDataStage, BuildDataStep, DaemonIdentity, RunOrigin, RunRecord,
+    RunState, StateDir, SweepReport, now_millis,
 };
 use super::worktree;
 use super::{
@@ -367,6 +368,22 @@ fn test_fault(_variable: &str) -> Result<()> {
     Ok(())
 }
 
+/// The build-data faults a test-support daemon injects (#1414):
+/// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_TAKE_SYNC`,
+/// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_STAGE_SYNC` and
+/// `TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_KEEP_SYNC` fail that sync.
+fn build_data_fault(step: BuildDataStep) -> std::io::Result<()> {
+    let variable = match step {
+        BuildDataStep::TakeSync => "TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_TAKE_SYNC",
+        BuildDataStep::StageSync => "TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_STAGE_SYNC",
+        BuildDataStep::KeepSync => "TRELLIS_TEST_PRODUCER_FAIL_BUILD_DATA_KEEP_SYNC",
+    };
+    if test_flag(variable) {
+        return Err(std::io::Error::other(format!("injected {variable}")));
+    }
+    Ok(())
+}
+
 /// Test-support switch: whether `variable` is set.
 #[cfg(all(feature = "test-support", unix))]
 fn test_flag(variable: &str) -> bool {
@@ -629,6 +646,29 @@ impl Run<'_> {
         if !command.bin_links.is_empty() {
             worktree::write_bin_links(&self.dir, &command.bin_links)?;
         }
+        // The build data an earlier run kept, as this run's `target/` (#1414). Any fault
+        // leaves the run cold: a failed take creates no `target/`, and the producer never
+        // starts on one that a failed take may have left.
+        let build_data = plan::build_data_key(prepared);
+        if let Some(key) = &build_data
+            && let Err(error) = self.recorder.state.take_build_data(
+                row.target.name(),
+                key,
+                &self.dir.join("target"),
+                &build_data_fault,
+            )
+        {
+            let _ = writeln_stderr(&format!("producer build data not reused: {error:#}"));
+            let target = self.dir.join("target");
+            if fs::symlink_metadata(&target).is_ok()
+                && let Err(error) = fs::remove_dir_all(&target)
+            {
+                return Ok(self.finish_from_error(
+                    &anyhow::Error::new(error).context("remove an uncertain build-data target"),
+                    None,
+                ));
+            }
+        }
 
         if !self.transition(RunState::Running)? {
             return Ok(self.cancel_finish(None));
@@ -682,6 +722,41 @@ impl Run<'_> {
         let _ = self
             .recorder
             .update(|record| record.group_status = Some(group_status));
+        // Build data is kept for the next run when no process of the producer's group is left
+        // to write to it, and the producer either exited 0 or was cancelled (#1414, #1445):
+        // Cargo rebuilds what an interrupted build left unfinished. A failure, a timeout or a
+        // limit discards it. Whatever happens to the run afterwards, only the stage, its syncs
+        // and the commit make it reusable.
+        let ended_cleanly = match outcome.ending {
+            Ending::Cancelled => true,
+            Ending::Exited => diagnostics.exit.code == Some(0),
+            Ending::TimedOut | Ending::LimitExceeded(_) => false,
+        };
+        if let Some(key) = &build_data
+            && ended_cleanly
+            && group_status == GroupStatus::Empty
+        {
+            match self.recorder.state.stage_build_data(
+                row.target.name(),
+                key,
+                &self.dir.join("target"),
+                BUILD_DATA_MAX_BYTES,
+                &build_data_fault,
+            ) {
+                Ok(BuildDataStage::Staged(mut staged)) => {
+                    test_hook("TRELLIS_TEST_PRODUCER_BUILD_DATA_KEEP_SOCKET");
+                    if let Err(error) = staged.commit(&build_data_fault) {
+                        let _ = writeln_stderr(&format!("producer build data not kept: {error:#}"));
+                    }
+                    // A stage that did not commit is discarded here.
+                    drop(staged);
+                }
+                Ok(BuildDataStage::Absent | BuildDataStage::TooLarge) => {}
+                Err(error) => {
+                    let _ = writeln_stderr(&format!("producer build data not kept: {error:#}"));
+                }
+            }
+        }
         // The producer phase is over, so what only it needed goes now. The log tails are in
         // the diagnostics.
         let _ = self.recorder.state.end_producer_phase(&run_id);

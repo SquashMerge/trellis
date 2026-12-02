@@ -110,6 +110,47 @@ fn gc_removes_producer_state_with_its_index() {
     );
 }
 
+/// #1414: the build data a checkout's runs kept goes with its producer state when its index
+/// is collected; the running checkout keeps its own.
+#[test]
+fn gc_removes_kept_build_data_with_its_index() {
+    let world = World::new();
+    let (current, writer) = world.current();
+    let old = world.old_index("old");
+    let key = "c".repeat(64);
+    let keep = |state: &StateDir| {
+        let target = state
+            .run_dir(&format!("{:032x}", 1))
+            .unwrap()
+            .join("target");
+        fs::create_dir_all(target.join("debug/build")).unwrap();
+        fs::write(target.join("debug/build/output"), b"build data").unwrap();
+        state
+            .keep_build_data(
+                "rust-analyzer",
+                &key,
+                &target,
+                1 << 20,
+                &trellis::producer::state::no_build_data_fault,
+            )
+            .unwrap();
+        state
+            .path()
+            .join("build-data")
+            .join(format!("rust-analyzer-{key}"))
+    };
+    let old_kept = keep(&world.state(&old));
+    let current_kept = keep(&world.state(&current));
+    assert!(old_kept.join("debug/build/output").exists());
+    assert_eq!(
+        world.roots.automatic_gc_at(&current, &writer, NOW).unwrap(),
+        1
+    );
+    assert!(!old_kept.exists());
+    assert!(!world.roots.producer_state_dir(&old).exists());
+    assert!(current_kept.join("debug/build/output").exists());
+}
+
 #[test]
 fn gc_skips_candidate_with_unsafe_producer_state() {
     let world = World::new();
