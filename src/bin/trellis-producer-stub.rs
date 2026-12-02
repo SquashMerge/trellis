@@ -23,6 +23,20 @@
 //!   exits; end of input exits 0, as every resident row must;
 //! - then one of `sleep` (forever), `abort`, or `exit` (code, default 0).
 //!
+//! With `--resident-driver <path> --driver-sha256 <hex>` the stub is a resident driver (#1417):
+//! it answers the NDJSON protocol of `src/producer/resident_use.rs`, re-reading its mode file's
+//! `driver` object for every request:
+//! - `log`: file that receives every request line;
+//! - `version` (default `1`) and `typescript` (default `stub`): the ready line's versions;
+//! - `full`: `{"emit": scip}`, copied to the request's output;
+//! - `delta`: `{"emit": scip, "reemitted": [paths]}`, or `{"escalate": reason, "emit": scip}`;
+//!   a delta request with no `delta` entry escalates with reason `stub`;
+//! - `mismatchOnce`: file; when it is absent, it is created and the request is answered
+//!   `stateMismatch`;
+//! - `error`: answer every request with this error code and exit 2;
+//! - `hang`: file; it is created and the stub sleeps without answering;
+//! - `ready`: a JSON object to send instead of the ready line, or `"skip"` to send none.
+//!
 //! `--sleep-forever` is the descendant mode used by `tree`.
 
 #[path = "../process_info.rs"]
@@ -52,6 +66,16 @@ fn main() {
         Some(first) if first.ends_with(".json") => Some(first.to_owned()),
         _ => None,
     };
+    if let Some(at) = args.iter().position(|arg| arg == "--resident-driver") {
+        let sha = args
+            .iter()
+            .position(|arg| arg == "--driver-sha256")
+            .and_then(|at| args.get(at + 1))
+            .expect("--driver-sha256")
+            .clone();
+        let _ = at;
+        serve_driver(mode_file.as_deref(), &sha);
+    }
     let mode: Value = mode_file
         .map(|path| serde_json::from_slice(&fs::read(path).expect("mode file")).expect("mode"))
         .unwrap_or_else(|| json!({}));
@@ -189,6 +213,114 @@ fn serve() -> ! {
         };
         if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
             break;
+        }
+    }
+    std::process::exit(0);
+}
+
+/// The `driver` object of the mode file, read now.
+fn driver_mode(mode_file: Option<&str>) -> Value {
+    mode_file
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|mode| mode["driver"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The resident driver protocol (#1417); returns only by exiting.
+fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
+    use std::io::BufRead;
+    let mut out = std::io::stdout();
+    let mut send = |value: Value| {
+        let mut line = serde_json::to_vec(&value).expect("reply");
+        line.push(b'\n');
+        if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+            std::process::exit(0);
+        }
+    };
+    let mode = driver_mode(mode_file);
+    match &mode["ready"] {
+        Value::String(skip) if skip == "skip" => {}
+        Value::Object(_) => send(mode["ready"].clone()),
+        _ => send(json!({
+            "v": 1,
+            "type": "ready",
+            "driverSha256": sha,
+            "scipTypescript": mode["version"].as_str().unwrap_or("1"),
+            "typescript": mode["typescript"].as_str().unwrap_or("stub"),
+            "node": "stub",
+        })),
+    }
+    let server = std::env::current_dir()
+        .expect("cwd")
+        .parent()
+        .expect("server directory")
+        .to_path_buf();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let mode = driver_mode(mode_file);
+        if let Some(log) = mode["log"].as_str() {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .expect("driver log");
+            writeln!(file, "{line}").expect("driver log");
+        }
+        let request: Value = serde_json::from_str(&line).expect("request");
+        let id = request["id"].clone();
+        if let Some(code) = mode["error"].as_str() {
+            send(json!({"v": 1, "id": id, "type": "error", "code": code, "message": "stub"}));
+            std::process::exit(2);
+        }
+        if let Some(marker) = mode["hang"].as_str() {
+            fs::write(marker, []).expect("hang marker");
+            sleep_forever();
+        }
+        if let Some(marker) = mode["mismatchOnce"].as_str()
+            && !Path::new(marker).exists()
+        {
+            fs::write(marker, []).expect("mismatch marker");
+            send(json!({"v": 1, "id": id, "type": "stateMismatch", "revision": null}));
+            continue;
+        }
+        let output = server.join(request["output"].as_str().expect("output"));
+        let typescript = mode["typescript"].as_str().unwrap_or("stub");
+        let copy = |entry: &Value| {
+            if let Some(source) = entry["emit"].as_str() {
+                fs::copy(source, &output).expect("emit");
+            }
+        };
+        if request["op"] == "delta" && mode["delta"]["reemitted"].is_array() {
+            copy(&mode["delta"]);
+            let reemitted = mode["delta"]["reemitted"].clone();
+            let emitted = mode["delta"]["emitted"].clone();
+            let emitted = if emitted.is_array() {
+                emitted
+            } else {
+                reemitted.clone()
+            };
+            send(
+                json!({"v": 1, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted}),
+            );
+        } else {
+            let reason = (request["op"] == "delta").then(|| {
+                mode["delta"]["escalate"]
+                    .as_str()
+                    .unwrap_or("stub")
+                    .to_owned()
+            });
+            let entry = if reason.is_some() && mode["delta"]["emit"].is_string() {
+                &mode["delta"]
+            } else {
+                &mode["full"]
+            };
+            copy(entry);
+            let mut reply = json!({"v": 1, "id": id, "type": "done", "mode": "full", "typescript": typescript, "emitted": []});
+            if let Some(reason) = reason {
+                reply["reason"] = json!(reason);
+            }
+            send(reply);
         }
     }
     std::process::exit(0);

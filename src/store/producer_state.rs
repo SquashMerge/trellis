@@ -204,6 +204,11 @@ pub struct RunRecord {
     /// require its base run's settings (#1416 rule 2). `None` on a record written before it.
     #[serde(default)]
     pub settings_sha256: Option<String>,
+    /// How an automatic run used its resident server (#1417): `resident: delta`,
+    /// `resident: full (<reason>)`, or why it fell back to the batch command, such as
+    /// `resident: backoff`. `None` when the run never tried one.
+    #[serde(default)]
+    pub resident: Option<String>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

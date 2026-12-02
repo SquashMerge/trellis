@@ -1008,6 +1008,10 @@ impl AutoRunSources for StoreSources {
                 self.target(name)
                     .is_some_and(super::resident::has_resident_row)
             },
+            |name| {
+                self.target(name)
+                    .is_some_and(super::resident::has_delta_row)
+            },
         )
     }
 

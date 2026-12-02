@@ -27,6 +27,23 @@ fn main() {
         extractor_hash(&modules, &lock, test_support)
     );
     semantic_join_inputs();
+    resident_driver();
+}
+
+/// The resident scip-typescript driver Trellis writes into a server's directory (#1417): its
+/// SHA-256, as `TRELLIS_TS_DRIVER_SHA256`, is the driver entry of a resident batch's
+/// `generation.runtime`, the hash the driver must report in its ready line, and the hash a pin's
+/// qualified `deltaMode` names.
+fn resident_driver() {
+    use sha2::{Digest, Sha256};
+    const DRIVER: &str = "src/producer/drivers/scip-typescript-resident.cjs";
+    println!("cargo:rerun-if-changed={DRIVER}");
+    let bytes = std::fs::read(DRIVER).unwrap_or_else(|error| panic!("read {DRIVER}: {error}"));
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("cargo:rustc-env=TRELLIS_TS_DRIVER_SHA256={hex}");
 }
 
 /// Hashes the semantic join's inputs into `TRELLIS_SEMANTIC_JOIN_INPUTS_HASH` (Decision 0021

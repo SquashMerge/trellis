@@ -51,10 +51,19 @@ const USE_TIMED_OUT: &str = "timed_out";
 /// of its own, as in the run owner's monitor loop; every other wake is the owner's signal.
 const CANCEL_TICK: Duration = Duration::from_millis(100);
 
-/// Whether `target` has a resident row. No pinned producer has one yet: #1417
-/// (scip-typescript) and #1419 (rust-analyzer) add them. The test stub stands in.
+/// Whether `target` has a resident row: scip-typescript's driver (#1417), under both trust
+/// profiles, and the test stub, which speaks the same protocol. #1419 adds rust-analyzer's.
 pub fn has_resident_row(target: Target) -> bool {
-    matches!(target, Target::Stub)
+    matches!(
+        target,
+        Target::Stub | Target::Real(super::ProducerName::ScipTypescript)
+    )
+}
+
+/// Whether `target`'s resident row emits delta batches (#1417): scip-typescript's driver and the
+/// test stub that stands in for it. Their automatic runs get the delta cadence (#1417 A4).
+pub fn has_delta_row(target: Target) -> bool {
+    has_resident_row(target)
 }
 
 /// The back-off after `failures` consecutive failures: 10 s × 2^(n−1), at most 30 min.
@@ -309,6 +318,36 @@ impl ResidentLease {
 
     pub fn fail(mut self, reason: &str) {
         self.end = Some(LeaseEnd::Failed(reason.to_owned()));
+    }
+
+    /// A handle that asks the monitor to stop this lease's server while the lease is still
+    /// held, so a use blocked on the server's output ends: the run was cancelled mid-use
+    /// (#1420: that stop is not a failure).
+    pub fn stopper(&self) -> LeaseStopper {
+        LeaseStopper {
+            core: self.core.clone(),
+            producer: self.producer.clone(),
+            server_id: self.server_id.clone(),
+        }
+    }
+}
+
+/// Stops one lease's server on request; see [`ResidentLease::stopper`].
+pub struct LeaseStopper {
+    core: Arc<Core>,
+    producer: String,
+    server_id: String,
+}
+
+impl LeaseStopper {
+    /// Ask for the stop, which is not a failure. Never blocks on the server.
+    pub fn stop(&self, reason: &str) {
+        request_stop(
+            &self.core,
+            &self.producer,
+            &self.server_id,
+            StopReason::requested(reason),
+        );
     }
 }
 

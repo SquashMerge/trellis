@@ -55,8 +55,8 @@ impl State {
 pub struct Prerequisite {
     pub name: String,
     pub present: bool,
-    /// `run` (a plan or run needs it), `install` (the pinned install command needs it) or
-    /// `restrictedRun`.
+    /// `run` (a plan or run needs it), `install` (the pinned install command needs it),
+    /// `restrictedRun`, or `residentRun` (the resident driver needs it, #1417).
     pub needed_for: Vec<&'static str>,
     pub detail: String,
 }
@@ -269,6 +269,53 @@ fn prerequisites(producer: ProducerName, declared: &Declared) -> Vec<Prerequisit
     }
 }
 
+/// The pinned package's internal modules the resident driver loads (#1417): FileIndexer,
+/// Packages, Input, scip and parseHumanByteSizeIntoNumber under `dist/src`, and the TypeScript
+/// the package resolves. A file check only; nothing is loaded.
+pub const DRIVER_MODULES: [&str; 6] = [
+    "dist/src/main.js",
+    "dist/src/FileIndexer.js",
+    "dist/src/Packages.js",
+    "dist/src/Input.js",
+    "dist/src/scip.js",
+    "dist/src/parseHumanByteSizeIntoNumber.js",
+];
+
+fn resident_driver_modules(
+    producer: ProducerName,
+    resolution: &detect::Resolution,
+) -> Option<Prerequisite> {
+    if producer != ProducerName::ScipTypescript {
+        return None;
+    }
+    let package = detect::scip_typescript_package(&resolution.launcher);
+    let missing: Vec<String> = match &package {
+        None => vec!["package.json".to_owned()],
+        Some(dir) => DRIVER_MODULES
+            .iter()
+            .filter(|module| !dir.join(module).is_file())
+            .map(|module| (*module).to_owned())
+            .chain(
+                // main.js requires `typescript` from the package, as Node resolves it.
+                dir.ancestors()
+                    .all(|at| !at.join("node_modules/typescript/package.json").is_file())
+                    .then(|| "node_modules/typescript".to_owned()),
+            )
+            .collect(),
+    };
+    Some(Prerequisite {
+        name: "scip-typescript resident driver modules".to_owned(),
+        present: missing.is_empty(),
+        needed_for: vec!["residentRun"],
+        detail: if missing.is_empty() {
+            "the pinned package's FileIndexer, Packages, Input, scip and TypeScript modules"
+                .to_owned()
+        } else {
+            format!("the pinned package lacks {}", missing.join(", "))
+        },
+    })
+}
+
 /// The trust profile a doctor check stands for: the default `restricted`, unless the
 /// producer has no restricted row.
 fn check_profile(target: Target) -> TrustProfile {
@@ -282,7 +329,7 @@ fn check_profile(target: Target) -> TrustProfile {
 pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
     let target = Target::Real(producer);
     let trust = check_profile(target);
-    let prerequisites = prerequisites(producer, declared);
+    let mut prerequisites = prerequisites(producer, declared);
     let pin = target.pin();
     let pinned = pin
         .as_ref()
@@ -296,13 +343,17 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         ),
         // The same resolution `producer plan` verifies with (no `--executable`).
         Some(pin) => match detect::resolve(target, trust, pin, declared, None, None) {
-            Ok(_) => match prerequisites
-                .iter()
-                .find(|need| !need.present && need.needed_for.contains(&"restrictedRun"))
-            {
-                Some(need) => (State::PrerequisiteMissing, None, Some(need.detail.clone())),
-                None => (State::Ready, None, None),
-            },
+            Ok(resolution) => {
+                prerequisites.extend(resident_driver_modules(producer, &resolution));
+                match prerequisites.iter().find(|need| {
+                    !need.present
+                        && (need.needed_for.contains(&"restrictedRun")
+                            || need.needed_for.contains(&"residentRun"))
+                }) {
+                    Some(need) => (State::PrerequisiteMissing, None, Some(need.detail.clone())),
+                    None => (State::Ready, None, None),
+                }
+            }
             Err(detect::Unavailable(reason, kind)) => {
                 let state = match kind {
                     UnavailableKind::Missing => State::Missing,

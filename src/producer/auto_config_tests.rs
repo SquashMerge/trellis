@@ -10,6 +10,11 @@ fn resident_row(name: &str) -> bool {
     name == "scip-python"
 }
 
+/// No resident row emits deltas in these tests, unless a test says so.
+fn no_delta(_: &str) -> bool {
+    false
+}
+
 fn write(root: &Path, text: &str) {
     fs::create_dir_all(root.join(".trellis")).unwrap();
     fs::write(root.join(".trellis/producers.toml"), text).unwrap();
@@ -18,7 +23,7 @@ fn write(root: &Path, text: &str) {
 fn load_text(text: &str) -> ConfigState {
     let temp = tempfile::tempdir().unwrap();
     write(temp.path(), text);
-    auto_config::load(temp.path(), known, resident_row)
+    auto_config::load(temp.path(), known, resident_row, no_delta)
 }
 
 fn invalid(text: &str) -> &'static str {
@@ -110,12 +115,12 @@ fn no_auto_table_is_valid_and_empty() {
 fn missing_file_and_directory_read_as_missing() {
     let temp = tempfile::tempdir().unwrap();
     assert_eq!(
-        auto_config::load(temp.path(), known, resident_row),
+        auto_config::load(temp.path(), known, resident_row, no_delta),
         ConfigState::Missing
     );
     fs::create_dir(temp.path().join(".trellis")).unwrap();
     assert_eq!(
-        auto_config::load(temp.path(), known, resident_row),
+        auto_config::load(temp.path(), known, resident_row, no_delta),
         ConfigState::Missing
     );
 }
@@ -137,14 +142,14 @@ fn a_symlink_or_a_non_regular_file_is_unreadable() {
     )
     .unwrap();
     assert_eq!(
-        auto_config::load(temp.path(), known, resident_row),
+        auto_config::load(temp.path(), known, resident_row, no_delta),
         ConfigState::Invalid(auto_config::UNREADABLE)
     );
 
     let other = tempfile::tempdir().unwrap();
     fs::create_dir_all(other.path().join(".trellis/producers.toml")).unwrap();
     assert_eq!(
-        auto_config::load(other.path(), known, resident_row),
+        auto_config::load(other.path(), known, resident_row, no_delta),
         ConfigState::Invalid(auto_config::UNREADABLE)
     );
 }
@@ -263,5 +268,43 @@ fn resident_idle_out_of_range_is_rejected_not_clamped() {
     assert_eq!(
         invalid("[auto.scip-python]\nresidentIdleSecs = \"600\"\n"),
         auto_config::SCHEMA
+    );
+}
+
+/// A resident delta producer's table gets quiet 2 s, minimum interval 5 s and a 5 s floor
+/// (#1417 A4); the same producer without `resident`, and a resident row that emits no deltas,
+/// keep the ordinary defaults and the 60 s floor.
+#[test]
+fn a_resident_delta_table_gets_the_delta_cadence() {
+    let parse =
+        |text: &str| auto_config::parse(text, known, resident_row, |name| name == "scip-python");
+    let tables = parse("[auto.scip-python]\nenabled = true\nresident = true\n").unwrap();
+    assert_eq!(tables["scip-python"].quiet, Duration::from_secs(2));
+    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(5));
+    let tables =
+        parse("[auto.scip-python]\nenabled = true\nresident = true\nminIntervalSecs = 5\n")
+            .unwrap();
+    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(5));
+    assert_eq!(
+        parse("[auto.scip-python]\nenabled = true\nresident = true\nminIntervalSecs = 4\n"),
+        Err(auto_config::INTERVAL_RANGE)
+    );
+    let tables = parse("[auto.scip-python]\nenabled = true\n").unwrap();
+    assert_eq!(tables["scip-python"].quiet, Duration::from_secs(60));
+    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(120));
+    assert_eq!(
+        parse("[auto.scip-python]\nenabled = true\nminIntervalSecs = 5\n"),
+        Err(auto_config::INTERVAL_RANGE)
+    );
+    let no_deltas = auto_config::parse(
+        "[auto.scip-python]\nenabled = true\nresident = true\n",
+        known,
+        resident_row,
+        no_delta,
+    )
+    .unwrap();
+    assert_eq!(
+        no_deltas["scip-python"].min_interval,
+        Duration::from_secs(120)
     );
 }

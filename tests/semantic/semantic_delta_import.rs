@@ -432,6 +432,7 @@ fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
         failure: None,
         origin: RunOrigin::Manual,
         settings_sha256: settings.map(str::to_owned),
+        resident: None,
     }
 }
 
