@@ -751,7 +751,19 @@ fn claude_imports_skip_code_spans_of_any_length_and_fences() {
             true,
         ),
         ("    @AGENTS.md\n", false),
-        ("`unclosed @AGENTS.md\n", false),
+        // A run left unclosed is literal text (CommonMark), so the import is real.
+        ("`unclosed @AGENTS.md\n", true),
+        // A span continues across line endings within a paragraph (the bot's and Prime's
+        // probe) ...
+        ("Mention ``\n@AGENTS.md\n`` only.\n", false),
+        ("`a\n@AGENTS.md\nb`\n", false),
+        // ... but not across a blank line, which ends the paragraph: the opening run is
+        // literal and the import is real.
+        ("Mention ``\n\n@AGENTS.md\n\n`` later\n", true),
+        // An escaped backtick opens nothing.
+        ("\\`x @AGENTS.md\n", true),
+        // An indented line continuing a paragraph is still text.
+        ("Read this:\n    @AGENTS.md\n", true),
     ] {
         assert_eq!(
             claude_imports(text)
@@ -773,6 +785,28 @@ fn claude_imports_skip_code_spans_of_any_length_and_fences() {
         &world.request(Action::Install, &[Client::Claude]),
     );
     assert_eq!(changed(&plan), [".mcp.json", "trellis.md"]);
+
+    // The multiline span (the bot's and Prime's probe), through routing and doctor.
+    world.write("CLAUDE.md", "Mention ``\n@AGENTS.md\n`` only.\n");
+    assert!(!claude_reads_agents_md(&world.checkout, &world.env.home));
+    assert!(!claude_imports_agents_md(&world.checkout, &world.env.home));
+    let plan = world.apply(&world.request(Action::Install, &[Client::Claude]));
+    assert_eq!(changed(&plan), [".mcp.json", "trellis.md"]);
+    let report = doctor::report(
+        &world.env,
+        Some(&world.checkout),
+        Path::new("/opt/trellis/bin/trellis"),
+        doctor::HookStatus::DaemonNotRunning,
+    );
+    let claude = &report["scopes"][0]["clients"][0];
+    assert_eq!(claude["client"], "claude");
+    assert_eq!(claude["clean"], true, "{claude:#}");
+    assert!(
+        claude["notes"]
+            .to_string()
+            .contains("makes Claude Code skip AGENTS.md"),
+        "{claude:#}"
+    );
 }
 
 /// Re-review of #1503 (Prime's probe): a hook group holding only the Trellis handler and a
