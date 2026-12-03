@@ -91,7 +91,9 @@ fn harness(availability: Availability) -> Option<String> {
         .arg(format!(
             "union-order={}:{}",
             fixtures.join("resident-ts/union-order").display(),
-            fixtures.join("resident-ts/union-order-steps.json").display()
+            fixtures
+                .join("resident-ts/union-order-steps.json")
+                .display()
         ))
         .arg("--corpus")
         .arg(format!(
