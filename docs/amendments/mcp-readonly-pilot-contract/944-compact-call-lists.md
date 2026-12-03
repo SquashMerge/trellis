@@ -3,7 +3,7 @@
 - **Issue:** [#944](https://github.com/SquashMerge/trellis/issues/944)
 - **Owner ruling:** trim compact `trellis_outgoing_calls` and `trellis_incoming_calls` as #715 did for find and search, keeping full mode unchanged (owner dogfood via Claude Desktop at `toolVersion` 30, recorded on [#944](https://github.com/SquashMerge/trellis/issues/944))
 - **Date:** 2026-11-12
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #944 request (trim compact outgoing/incoming calls as #715/#778 did), replacing the #528 compact-refs equality and #715 incoming shape sentence only in compact mode, as confirmed in review.
 - **Amends:** [Shared schema and limits](../../mcp-readonly-pilot-contract.md#shared-schema-and-limits), [Amendment (#528): imported evidence and agent-sized responses](../../mcp-readonly-pilot-contract.md#amendment-528-imported-evidence-and-agent-sized-responses), [Amendment (#715): compact find and search, result-language scope rows](../../mcp-readonly-pilot-contract.md#amendment-715-compact-find-and-search-result-language-scope-rows), [`trellis_outgoing_calls` (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [Incoming calls (syntax tier)](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier)
 
 From the 2026-11-12 owner dogfood and the #983 refactoring analysis: compact outgoing and

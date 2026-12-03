@@ -1242,8 +1242,9 @@ pub fn outgoing(
     }
     // #528: optional hints fill only to the page target, not the whole cap, so a default
     // page of calls stays agent-sized; hints left out are counted in `omitted`. They are
-    // chosen on the full answer whatever the mode, so compact shows the same optional
-    // evidence as the full answer for the same call prefix.
+    // chosen on the full answer whatever the mode, so compact uses the same optional
+    // evidence to compute warnings and completeness for the same call prefix (#944: compact
+    // does not show the hints themselves).
     let fits_page = |envelope: &Value| -> bool {
         let frame = json!({"jsonrpc":"2.0","id":id,
             "result":super::tools::result("trellis_outgoing_calls", envelope.clone(), modern)});
