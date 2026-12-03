@@ -10,7 +10,7 @@ const names = [
   'trellis_declaration', 'trellis_outgoing_calls', 'trellis_incoming_calls',
   'trellis_read_source', 'trellis_call_graph', 'trellis_references',
   'trellis_rules_check', 'trellis_rules_explain', 'trellis_show', 'trellis_endpoints',
-  'trellis_rules_diff',
+  'trellis_rules_diff', 'trellis_rules_for',
 ];
 const promptName = 'trellis_propose_rules';
 const callableKinds = new Set(['function', 'method', 'constructor']);
@@ -286,6 +286,9 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
   } else {
     missing('trellis_rules_diff', 'missing_basis');
   }
+  // #1376: what governs the found symbol's file, and a file that does not exist yet.
+  const newPath = '.trellis-smoke/new.rs';
+  await call('trellis_rules_for', {paths: document ? [document.document.path, newPath] : [newPath]});
   await prompt();
   return {ok: results.length > 0 && results.every(row => row.status === 'pass'),
     catalogTools: tools.length, calls, distinctToolsCalled: called.size, semanticCapabilities,

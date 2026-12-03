@@ -427,7 +427,7 @@ fn no_trigger_starts_a_producer() {
     });
     fx.assert_no_producer_started("pickup watcher event");
 
-    // The fourteen MCP tools.
+    // The fifteen MCP tools.
     let mut mcp = Mcp::start(&fx);
     let init = mcp.ask(
         "initialize",
@@ -438,7 +438,7 @@ fn no_trigger_starts_a_producer() {
     mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let listed = mcp.ask("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     fx.assert_no_producer_started("tools/list");
 
     let found = mcp.answered(
@@ -497,6 +497,16 @@ fn no_trigger_starts_a_producer() {
     assert_eq!(
         diffed["result"]["structuredContent"]["data"]["rulesDiffVersion"],
         "rules-diff:v1"
+    );
+    // #1376: rules_for reads the rules file and the head's stored roles.
+    let governed = mcp.answered(
+        "trellis_rules_for",
+        json!({"schemaVersion": 1, "paths": ["javascript/u00000.js", "javascript/new.js"]}),
+    );
+    fx.assert_no_producer_started("trellis_rules_for");
+    assert_eq!(
+        governed["result"]["structuredContent"]["data"]["paths"][1]["layer"]["name"],
+        "app"
     );
     drop(mcp);
 

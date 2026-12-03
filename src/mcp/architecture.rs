@@ -99,6 +99,15 @@ pub fn diff_entry() -> Value {
 /// Diff rows a `trellis_rules_diff` page holds without a `limit` (#1373).
 pub const DIFF_DEFAULT_ROWS: usize = 20;
 
+/// The #1376 tool: what the reviewed rules say of a few paths, asked before an edit.
+pub const RULES_FOR: &str = "trellis_rules_for";
+const RULES_FOR_ENTRY: &str = include_str!("rules_for_entry.json");
+
+/// The `trellis_rules_for` catalog entry.
+pub fn rules_for_entry() -> Value {
+    serde_json::from_str(RULES_FOR_ENTRY).expect("static rules_for catalog entry")
+}
+
 /// The #851 endpoints tool: an architecture read of the core's interface extraction.
 pub const ENDPOINTS: &str = "trellis_endpoints";
 const ENDPOINTS_ENTRY: &str = include_str!("endpoints_entry.json");
@@ -174,6 +183,14 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     };
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
         "warnings":warnings,"partial":true,"truncated":false,"truncationReason":null})
+}
+
+/// The envelope of a `trellis_rules_for` answer (#1376): its basis is the head it read, and
+/// it is whole, since its verdicts rest on the rules file and the paths, not on evidence.
+pub fn rules_for_envelope(id: &Value, payload: Value) -> Value {
+    let basis = json!({"indexGeneration":payload["indexGeneration"],"indexRevision":payload["indexRevision"]});
+    json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
+        "warnings":[],"partial":false,"truncated":false,"truncationReason":null})
 }
 
 pub fn failure(id: &Value, error: &anyhow::Error) -> Value {

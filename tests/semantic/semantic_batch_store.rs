@@ -8244,7 +8244,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 40);
+    assert_eq!(describe["data"]["toolVersion"], 41);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -10749,6 +10749,25 @@ forbid = [{{ calls = "helper" }}]
                             }
                         }
                     }
+                }
+                // #1376: the fixture's roles select declarations by name, so each is
+                // conditional; it has no layers, so the path is in none.
+                "trellis_rules_for" => {
+                    let reply = mcp.success(name, json!({"schemaVersion":1,"paths":[path]}));
+                    assert_eq!(reply["evidenceBasis"], basis, "{reply}");
+                    let governed = &reply["data"]["paths"][0];
+                    assert_eq!(governed["indexed"], true, "{reply}");
+                    assert_eq!(governed["language"], language);
+                    assert!(governed["layer"].is_null());
+                    assert_eq!(
+                        governed["roles"],
+                        json!([
+                            {"role":"entry","conditional":true,
+                                "forEach":["entry-must-not-call-helper"],"targetOf":[]},
+                            {"role":"helper","conditional":true,"forEach":[],
+                                "targetOf":["entry-must-not-call-helper"]},
+                        ])
+                    );
                 }
                 _ => panic!("advertised MCP tool has no real-import contract case: {name}"),
             }
