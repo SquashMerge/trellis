@@ -673,9 +673,21 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             .or_default()
             .push(raw_id.clone());
         accepted_reference_ids.insert(raw_id.clone(), reference.id.clone());
-        provenance_sources.insert((raw_id, semantic::EvidenceKind::SemanticReference));
+        provenance_sources.insert((raw_id.clone(), semantic::EvidenceKind::SemanticReference));
         if let Some(row) = reference_rows.get_mut(&reference.id) {
             let roles: BTreeSet<_> = row.roles.iter().chain(&reference.roles).copied().collect();
+            // A merged row cites the claim with the smallest fact digest, then proof ID (#1490).
+            let fact = |proof: &str| -> Result<String> {
+                Ok(raw_index
+                    .proof(proof)?
+                    .context("reference claim without its proof")?
+                    .fact_digest)
+            };
+            if (fact(&raw_id)?, raw_id.as_str())
+                < (fact(&row.provenance_id)?, row.provenance_id.as_str())
+            {
+                *row = reference;
+            }
             row.roles = roles.into_iter().collect();
             if row.roles.contains(&semantic::Role::Definition) {
                 row.site = semantic::ReferenceSite::Declaration;
