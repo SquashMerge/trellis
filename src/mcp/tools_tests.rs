@@ -35,6 +35,7 @@ fn good(name: &str) -> Value {
         "trellis_show" => json!({"schemaVersion":1,"view":"sequence","symbolId":sid()}),
         "trellis_rules_diff" => json!({"schemaVersion":1,"base":
             {"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":1}}),
+        "trellis_rules_for" => json!({"schemaVersion":1,"paths":["src/a.rs"]}),
         _ => json!({"schemaVersion":1,"path":"src/a.rs","startLine":1,"endLine":1}),
     }
 }
@@ -125,6 +126,57 @@ fn invalid_fields_name_themselves_in_static_messages() {
         })
     );
 }
+/// #1376: `trellis_rules_for` takes 1 to 20 distinct file paths that are not globs, and no
+/// pin or other field; a bad list names `paths`.
+#[test]
+fn rules_for_takes_one_to_twenty_distinct_file_paths() {
+    let name = "trellis_rules_for";
+    let args = |paths: Value| json!({"schemaVersion":1,"paths":paths});
+    let twenty: Vec<String> = (0..20).map(|index| format!("src/{index}.rs")).collect();
+    for paths in [
+        json!(["src/a.rs"]),
+        json!(twenty),
+        json!(["src/new/file.py", "a:b.ts"]),
+    ] {
+        assert_eq!(
+            validate(name, Some(&args(paths.clone()))),
+            Ok(()),
+            "{paths}"
+        );
+    }
+    let mut many = twenty.clone();
+    many.push("src/20.rs".into());
+    for paths in [
+        json!([]),
+        json!(many),
+        json!(["src/a.rs", "src/a.rs"]),
+        json!(["src/*.rs"]),
+        json!(["src/a?.rs"]),
+        json!(["src/../a.rs"]),
+        json!(["./a.rs"]),
+        json!(["/a.rs"]),
+        json!(["src//a.rs"]),
+        json!(["src\\a.rs"]),
+        json!([""]),
+        json!(["a".repeat(4097)]),
+        json!([7]),
+        json!("src/a.rs"),
+        Value::Null,
+    ] {
+        let rejected = super::check(name, Some(&args(paths.clone()))).unwrap_err();
+        assert_eq!(rejected.code, "invalid_request", "{paths}");
+        assert_eq!(
+            rejected.message,
+            Some(field_message(name, "paths")),
+            "{paths}"
+        );
+    }
+    let pinned = json!({"schemaVersion":1,"paths":["src/a.rs"],"expectedBasis":pin()});
+    assert_eq!(
+        super::check(name, Some(&pinned)).unwrap_err().message,
+        Some(UNKNOWN_FIELD)
+    );
+}
 #[test]
 fn closed_application_objects_and_pins() {
     let n = "trellis_workspace_describe";
@@ -149,7 +201,8 @@ fn closed_application_objects_and_pins() {
         let mut v = good(n);
         v["unknown"] = json!(true);
         check(n, &v, "invalid_request");
-        if n == "trellis_workspace_describe" {
+        // #1376: rules_for answers at the head and takes no pin.
+        if n == "trellis_workspace_describe" || n == "trellis_rules_for" {
             continue;
         }
         for wrong in [
@@ -442,7 +495,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":40,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":41,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},

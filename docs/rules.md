@@ -52,6 +52,7 @@ Omitting `[layer_policy]` or either key is equivalent to setting that key to
 allow that direction. An exact reviewed exception can approve an individual pair
 without changing its underlying deviation status.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): `unassigned = "forbid"` makes each production file in no layer a deviating `$unassigned` instance.*
+*Amended by [#1376: `rules for`, what governs a path before an edit](amendments/rules/1376-rules-for.md): `trellis rules for` and `trellis_rules_for` give each path's layer, the layers it may and may not reference and the policy key that decides each, before the file exists.*
 
 An integer `order` is explicit: lower means higher, equal integers are peers.
 (#783: with two or more detected apps, `order` is compared only within an app.
@@ -1484,6 +1485,7 @@ defaults to 5 sample sites per edge; MCP references and the prompt use the same 
 1–50; neither sample limit changes exact site counts or rule results.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
 *Amended by [#1475: the ratchet counts calls not judged](amendments/rules/1475-ratchet-unjudged-calls.md): the CLI's check JSON also gives each source's calls a `within` access rule did not judge, as `unjudgedCalls`; the MCP tools leave it out.*
+*Amended by [#1376: `rules for`, what governs a path before an edit](amendments/rules/1376-rules-for.md): `trellis rules for --path PATH` answers what governs each of 1 to 20 file paths.*
 
 ## Work bounds and located failures
 

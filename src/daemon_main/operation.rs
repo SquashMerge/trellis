@@ -22,6 +22,7 @@ pub(super) enum Operation {
     Metrics,
     RulesCheck,
     RulesDiff,
+    RulesFor,
     References,
     ProducerPlan,
     ProducerStatus,
@@ -128,6 +129,7 @@ impl Operation {
             "metrics" => Self::Metrics,
             "rules_check" => Self::RulesCheck,
             "rules_diff" => Self::RulesDiff,
+            "rules_for" => Self::RulesFor,
             "references" => Self::References,
             "producer_plan" => Self::ProducerPlan,
             "producer_status" => Self::ProducerStatus,
@@ -175,7 +177,8 @@ impl Operation {
                     reply: Chunked,
                 },
             ),
-            Self::Status | Self::Symbols | Self::Query => Route::Read(
+            // #1376: `rules for` reads no architecture core.
+            Self::Status | Self::Symbols | Self::Query | Self::RulesFor => Route::Read(
                 Checkout,
                 ReadPolicy {
                     budget: Fixed(CLI_READ_WAIT),
@@ -270,7 +273,7 @@ impl Operation {
 mod operation_policy_tests {
     use super::*;
 
-    const KNOWN: [&str; 22] = [
+    const KNOWN: [&str; 23] = [
         "daemon_stop",
         "mcp",
         "api",
@@ -286,6 +289,7 @@ mod operation_policy_tests {
         "metrics",
         "rules_check",
         "rules_diff",
+        "rules_for",
         "references",
         "producer_plan",
         "producer_status",
@@ -319,6 +323,7 @@ mod operation_policy_tests {
                 | "metrics"
                 | "rules_check"
                 | "rules_diff"
+                | "rules_for"
                 | "references"
                 | "producer_plan"
                 | "producer_status"
@@ -348,6 +353,7 @@ mod operation_policy_tests {
                 | "metrics"
                 | "rules_check"
                 | "rules_diff"
+                | "rules_for"
                 | "references"
                 | "producer_plan"
                 | "producer_status"
@@ -369,6 +375,7 @@ mod operation_policy_tests {
                 | "metrics"
                 | "rules_check"
                 | "rules_diff"
+                | "rules_for"
                 | "references"
                 | "producer_plan"
         );

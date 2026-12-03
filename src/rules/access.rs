@@ -32,6 +32,8 @@ pub(super) struct AccessMode {
     /// source inside it deviates.
     pub(super) allow_only: bool,
     pub(super) sources: Vec<AccessSource>,
+    /// The source list as written, for `rules_for` (#1376).
+    pub(super) written: Vec<String>,
 }
 
 impl AccessMode {
@@ -76,6 +78,7 @@ pub(super) fn non_production(layers: &BTreeMap<String, Layer>) -> Option<AccessR
         mode: Some(AccessMode {
             allow_only: true,
             sources: Vec::new(),
+            written: Vec::new(),
         }),
         within: false,
         non_production: true,
@@ -320,6 +323,7 @@ fn parse_access_rule(
             Some(AccessMode {
                 allow_only,
                 sources,
+                written: list.iter().map(|entry| entry.get_ref().clone()).collect(),
             })
         }
     };

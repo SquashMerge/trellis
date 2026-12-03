@@ -3,7 +3,7 @@ use super::{IdentityError, OpenedWorkspace, wire};
 use crate::daemon::registry::SelectionError;
 use serde_json::{Value, json};
 
-const TOOLS: [&str; 14] = super::catalog::NAMES;
+const TOOLS: [&str; 15] = super::catalog::NAMES;
 #[derive(Debug)]
 pub struct PreparedTool {
     pub name: String,
@@ -411,6 +411,13 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "rows",
         ),
     },
+    ToolSpec {
+        name: "trellis_rules_for",
+        fields: &["schemaVersion", "workspace", "paths"],
+        required: &["schemaVersion", "paths"],
+        validate: rules_for_args,
+        summary: Summary::Count(&[(&["paths"], "rules_for paths")], "paths"),
+    },
 ];
 fn spec(name: &str) -> Option<&'static ToolSpec> {
     SPECS.iter().find(|spec| spec.name == name)
@@ -443,6 +450,10 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "limit") => "`limit` must be an integer from 1 to 50",
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
+        ("trellis_rules_for", "paths") => {
+            "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
+             or `?`, no empty, `.` or `..` segment, each at most 4096 bytes"
+        }
         (_, "paths") => {
             "`paths` must be an array of anchored source path globs, each at most 4096 bytes"
         }
@@ -693,6 +704,21 @@ fn diff_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
         return Err(r.object("base", "base:string"));
     }
     reference_args(o, r)
+}
+/// `trellis_rules_for` (#1376): 1 to 20 distinct file paths, as the store parses them.
+fn rules_for_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    let valid = o
+        .get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| {
+            (1..=crate::rules::RULES_FOR_PATHS).contains(&paths.len())
+                && paths.iter().enumerate().all(|(index, path)| {
+                    path.as_str()
+                        .is_some_and(crate::rules::valid_rules_for_path)
+                        && !paths[..index].contains(path)
+                })
+        });
+    if valid { Ok(()) } else { Err(r.bad("paths")) }
 }
 fn endpoint_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if !o.get("method").is_none_or(|method| {
