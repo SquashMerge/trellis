@@ -8,8 +8,8 @@
 
 `rules for` answers "what governs this file?" before an agent edits it or adds it. For
 each asked path, which need not exist, it gives the layer the path falls in, which layers
-it may and may not reference and the policy key that decides each, the access rules,
-roles and exceptions that apply to it, and its role. It is derived from the rules file and
+it may and may not reference and the policy key that decides each, the reference access
+rules, roles and exceptions that apply to it, and its role. It is derived from the rules file and
 the paths through the checker's own layer matching and `$layers` table, so its answer
 cannot drift from what `rules check` enforces.
 
@@ -58,8 +58,10 @@ given once. `paths` answers the asked paths in the order asked. Each `Governance
 
   A path in no layer has no rows: every reference from it is unknown under `$layers`.
 - `unassigned`: the `[layer_policy] unassigned` value for a path in no layer, else null.
-- `access`: each `[[access_rules]]` entry (#1266) that applies, in written order, then
-  `$non_production` (#1268), as `{rule, as, selects, mode, from, allowed}`:
+- `access`: each reference access rule (#1266) that applies, in written order, then
+  `$non_production` (#1268), as `{rule, as, selects, mode, from, allowed}`. A
+  `declare_only_in` rule ([#1269](1269-dependency-declarations.md)) judges Cargo
+  declarations, not references, so it is never listed:
   - `as:"source"` lists what the rule selects beyond the path's own layer, with its source
     list and whether the path's layer or a glob allows it (`allowed`). `$non_production`
     does not judge a path in a `production = false` layer, so it has no such row there.
@@ -70,7 +72,8 @@ given once. `paths` answers the asked paths in the order asked. Each `Governance
 - `roles`: each role whose `select` can choose declarations of this path, by its `paths`
   and `language`, as `{role, conditional, forEach, targetOf}`. `forEach` lists the
   `[[rules]]` over the role, and `targetOf` those whose constraints name it.
-  `conditional` is true when `name`, `extends` or `implements` also decides. A file
+  Its `paths` and `language` are resolved here, so `conditional` is true exactly when `name`,
+  `extends` or `implements` also decides. A file
   Trellis does not index has no declarations, so it has no roles.
 - `exceptions`: each `[[exceptions]]` entry whose target or destination is this path, as
   `{rule, reason, target:{language, path, sid?}, destination}`.
@@ -85,7 +88,11 @@ given once. `paths` answers the asked paths in the order asked. Each `Governance
   is left to `rules check`, which reports an unknown app.
 - References from test code are reported apart from deviations, and a reference to a file
   or package in no layer is unknown.
-- A conditional role applies only to the declarations it selects.
+- A conditional role also selects by declaration name, `extends` or `implements`, so it
+  applies only to the declarations it selects.
+- `access` lists reference access rules only. Dependency declaration placement
+  (`$declarations` and `declare_only_in`, #1269) depends on Cargo workspace membership,
+  which a path cannot show, so it is left to `rules check`.
 
 ## CLI
 

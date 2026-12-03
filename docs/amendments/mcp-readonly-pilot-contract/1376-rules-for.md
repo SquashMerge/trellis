@@ -15,7 +15,9 @@ their answers are unchanged, except that describe's `toolVersion` is the constan
   `trellis_rules_diff`. It is read-only (`readOnlyHint` and `idempotentHint` true).
 - **Description.** Call it before editing or adding a file. It says what the reviewed
   architecture rules say of each path, which need not exist, and that verdicts come from the
-  live `.trellis/rules.toml` and the paths alone.
+  live `.trellis/rules.toml` and the paths alone. It lists the reference access rules that
+  apply. Declaration placement (#1269) is left to `trellis_rules_check`, as a limitation
+  says.
 - **Input**, closed: `{schemaVersion:1,workspace?:string,paths:string[]}`. `paths` holds 1 to 20
   distinct checkout-relative file paths of at most 4,096 bytes each: no glob (`*`, `?`), no
   empty, `.` or `..` segment, no leading `/`, backslash or NUL. Any other value is
@@ -46,10 +48,10 @@ bytes are a transport bound, not a context cost. Every schema stays self-contain
 
 ## Sizes
 
-- **The entry.** It is 9,196 compact bytes: a 470-byte description, a 301-byte input schema
+- **The entry.** It is 9,206 compact bytes: a 480-byte description, a 301-byte input schema
   and an 8,245-byte output schema. The output schema has its own `Failure`, `Basis`,
   `RuleDiagnostic` and envelope definitions, as each self-contained schema must (#836).
-- **The catalog.** The compact catalog is 228,469 bytes before and 237,666 after.
+- **The catalog.** The compact catalog is 228,469 bytes before and 237,676 after.
 - **The frames.** With the largest request ID, the modern `tools/list` frame grows from
-  228,826 to 238,023 bytes, and the legacy frame from 228,769 to 237,966. That leaves 15,929
+  228,826 to 238,033 bytes, and the legacy frame from 228,769 to 237,976. That leaves 15,919
   bytes under the 253,952-byte budget.

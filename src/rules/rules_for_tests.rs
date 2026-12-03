@@ -170,7 +170,7 @@ fn a_new_path_gets_the_layer_its_glob_gives_it() {
     );
     assert_eq!(answer["rulesForVersion"], "rules-for:v1");
     assert_eq!(answer["rulesFile"], descriptor(&parse(text).unwrap()));
-    assert_eq!(answer["limitations"].as_array().unwrap().len(), 3);
+    assert_eq!(answer["limitations"].as_array().unwrap().len(), 4);
 }
 
 /// `$unassigned` (#1267): a path in no layer carries the policy; a layered path carries none.
@@ -333,6 +333,44 @@ fn a_non_production_layer_is_a_destination_of_non_production_only() {
     assert_eq!(
         governance(&answer, "src/fixtures/seed.rs")["layer"]["production"],
         false
+    );
+}
+
+/// #1269: a `declare_only_in` rule judges Cargo declarations, which a path cannot show, so
+/// `access` lists only the reference rule beside it, and a limitation says where declaration
+/// placement is judged.
+#[test]
+fn declaration_rules_are_left_to_check() {
+    let text = "version=1\n[external_policy]\ndeny=[{language='rust',package='axum',stdlib=false,declarations=true}]\n\
+        [layers.app]\norder=1\npaths=['src/**']\n\
+        [[access_rules]]\nid='engine-only-in-daemon'\nselect=[{language='rust',package='rquickjs',stdlib=false}]\ndeclare_only_in=['daemon']\n\
+        [[access_rules]]\nid='engine-users'\nselect=[{language='rust',package='rquickjs',stdlib=false}]\nallow_only_from=['src/engine/**']\n";
+    let answer = ask(text, &["src/engine/run.rs", "src/web.rs"]);
+    for path in ["src/engine/run.rs", "src/web.rs"] {
+        let rules: Vec<&Value> = governance(&answer, path)["access"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["rule"])
+            .collect();
+        assert_eq!(rules, [&json!("engine-users")], "{answer}");
+    }
+    assert_eq!(
+        governance(&answer, "src/web.rs")["access"][0]["allowed"],
+        false
+    );
+    let limitations = answer["limitations"].as_array().unwrap();
+    assert!(
+        limitations.iter().any(|line| {
+            let line = line.as_str().unwrap();
+            line.contains("declare_only_in") && line.contains("left to trellis_rules_check")
+        }),
+        "{answer}"
+    );
+    // `declarations = true` keeps the package in the ordinary deny list.
+    assert_eq!(
+        answer["denied"],
+        json!([{"language":"rust","package":"axum","stdlib":false}])
     );
 }
 

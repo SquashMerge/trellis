@@ -20578,7 +20578,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Call before editing or adding a file: what the reviewed architecture rules say of each path (1-20 checkout-relative file paths, not globs; they need not exist). Per path: its layer, which layers it may and may not reference and the policy key deciding each, the access rules, roles and exceptions that apply, and its role (production, test, or unknown). Verdicts come from the live .trellis/rules.toml and the paths alone. `rules_not_found` means there is no rules file.",
+    "description": "Call before editing or adding a file: what the reviewed architecture rules say of each path (1-20 checkout-relative file paths, not globs; they need not exist). Per path: its layer, which layers it may and may not reference and the policy key deciding each, the reference access rules, roles and exceptions that apply, and its role (production, test, or unknown). Verdicts come from the live .trellis/rules.toml and the paths alone. `rules_not_found` means there is no rules file.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

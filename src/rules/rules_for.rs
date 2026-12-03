@@ -18,10 +18,11 @@ pub const RULES_FOR_PATHS: usize = 20;
 const VERSION: &str = "rules-for:v1";
 
 /// What every answer says of its own limits.
-const LIMITATIONS: [&str; 3] = [
+const LIMITATIONS: [&str; 4] = [
     "Verdicts come from .trellis/rules.toml and the paths alone. App names are not checked against the checkout's apps here; trellis_rules_check reports an unknown app.",
     "References from test code are reported apart from deviations. A reference to a file or package in no layer is unknown under $layers.",
-    "A role marked conditional also selects by declaration name, language, extends or implements, so it applies only to the declarations it selects.",
+    "A role marked conditional also selects by declaration name, extends or implements, so it applies only to the declarations it selects.",
+    "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to trellis_rules_check.",
 ];
 
 /// What the admitted head holds of one asked path (#1376).
@@ -190,7 +191,7 @@ pub(crate) fn rules_for(
     )
 }
 
-/// The access rules (#1266) that apply to `path` in `layer`: as a source of references to
+/// The reference access rules (#1266) that apply to `path` in `layer`: as a source of references to
 /// what a rule selects beyond its own layer, with whether its source lists allow it; as a
 /// destination when a rule selects its own layer; and `within` when a rule forbids calls
 /// between the files of its layer. `$non_production` (#1268) does not judge a source that is
@@ -208,6 +209,11 @@ fn access(
         .is_some_and(|layer| !layer.production);
     for rule in &config.access_rules {
         check()?;
+        // A `declare_only_in` rule (#1269) judges Cargo declarations, which a path cannot
+        // show; the limitation says so.
+        if rule.declare_only_in.is_some() {
+            continue;
+        }
         let sources = rule.mode.as_ref().map_or(0, |mode| mode.sources.len());
         ensure!(
             work.charge(1 + rule.select.len() + sources),
