@@ -1199,10 +1199,10 @@ impl EvidenceResponse {
 #[path = "architecture_read_apps_tests.rs"]
 mod apps_tests;
 
-/// Test hook (#1273): how many checkout-wide checks scoped rules diffs evaluated on this
-/// thread.
 #[cfg(test)]
 thread_local! {
+    /// Test hook (#1273): how many checkout-wide checks scoped rules diffs evaluated on this
+    /// thread.
     static WIDE_DIFF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
