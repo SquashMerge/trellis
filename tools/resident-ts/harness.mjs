@@ -7,11 +7,17 @@
 // tsconfig.json Trellis writes when there is none), starts the driver Trellis compiles in, asks
 // for a full emission and checks it equals the scip-typescript CLI byte for byte, document by
 // document and in order. Then, for every step, it edits the worktree, asks the driver for a delta
-// on its base and runs the CLI at the same revision. A delta passes when:
-// - every emitted document equals the CLI's in every evidence field (Decision 0002 leaves the
-//   presentation fields out: documentation, signature and override documentation, diagnostics);
+// on its base and runs the CLI at the same revision. A delta passes when it would admit exactly
+// the evidence a full run would (owner ruling 2026-12-02, #1485 and #1490), compared per document
+// as Trellis admits it: the multiset of the document's claims, each by its content alone (an
+// occurrence's range, enclosing range, symbol, roles and syntax kind; a symbol information's
+// symbol, kind, display name and enclosing symbol; a relationship's endpoints and flags). Trellis
+// reads a document's claims in canonical order, keys none by its position in the artifact, and a
+// merged reference cites its claim by factDigest (#1490), so equal claim multisets admit equal
+// evidence; presentation fields (documentation, signatures, diagnostics) never enter a fact:
+// - every emitted document's claims equal the CLI's;
 // - a re-emitted document the delta does not emit is absent from the CLI's output;
-// - every other document's CLI output at this revision equals the CLI's at the base (closed).
+// - every other document's CLI claims at this revision equal the CLI's at the base (closed).
 // A full emission (asked for or escalated) must equal the CLI's output file byte for byte, so in
 // document order too, and becomes the base.
 // Steps come from a JSON file or, without one, are generated from the corpus (`genericSteps`),
@@ -24,7 +30,7 @@ import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-export const HARNESS_VERSION = 2;
+export const HARNESS_VERSION = 3;
 const DRIVER = fileURLToPath(new URL('../../src/producer/drivers/scip-typescript-resident.cjs', import.meta.url));
 const TSCONFIG = '{"compilerOptions":{"allowJs":true,"jsx":"preserve","target":"es2022","module":"commonjs"}}';
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
@@ -94,21 +100,31 @@ export function genericSteps(root, files) {
   return steps;
 }
 
-function evidenceDocs(scip, file, evidenceOnly) {
+/** Per document, the bytes the artifact holds for it, in artifact order. */
+function documentBytes(scip, file) {
   const index = scip.scip.Index.deserializeBinary(fs.readFileSync(file));
-  if (evidenceOnly) {
-    for (const document of index.documents) {
-      for (const symbol of document.symbols) {
-        symbol.documentation = [];
-        symbol.signature_documentation = undefined;
-      }
-      for (const occurrence of document.occurrences) {
-        occurrence.override_documentation = [];
-        occurrence.diagnostics = [];
+  return new Map(index.documents.map((d) => [d.relative_path, Buffer.from(d.serializeBinary()).toString('base64')]));
+}
+
+/** Per document, its claims as Trellis admits them: each by content, as a sorted multiset. */
+function admittedClaims(scip, file) {
+  const index = scip.scip.Index.deserializeBinary(fs.readFileSync(file));
+  const out = new Map();
+  for (const document of index.documents) {
+    const claims = [];
+    for (const o of document.occurrences) {
+      claims.push(JSON.stringify(['occurrence', o.range, o.enclosing_range, o.symbol, o.symbol_roles, o.syntax_kind]));
+    }
+    for (const s of document.symbols) {
+      claims.push(JSON.stringify(['symbol', s.symbol, s.kind, s.display_name, s.enclosing_symbol]));
+      for (const r of s.relationships) {
+        claims.push(JSON.stringify(['relationship', s.symbol, r.symbol, r.is_reference, r.is_implementation, r.is_type_definition, r.is_definition]));
       }
     }
+    claims.sort();
+    out.set(document.relative_path, claims.join('\n'));
   }
-  return new Map(index.documents.map((d) => [d.relative_path, Buffer.from(d.serializeBinary()).toString('base64')]));
+  return out;
 }
 
 async function runCorpus(args, corpus, scip) {
@@ -170,8 +186,8 @@ async function runCorpus(args, corpus, scip) {
   const cli0 = cli('cli-r0');
   const ours = fs.readFileSync(full0.file);
   const theirs = fs.readFileSync(cli0);
-  const resident0 = evidenceDocs(scip, full0.file, false);
-  const cliDocs0 = evidenceDocs(scip, cli0, false);
+  const resident0 = documentBytes(scip, full0.file);
+  const cliDocs0 = documentBytes(scip, cli0);
   result.full = {
     documents: cliDocs0.size,
     equal: [...cliDocs0].filter(([p, b]) => resident0.get(p) === b).length,
@@ -184,7 +200,7 @@ async function runCorpus(args, corpus, scip) {
   if (!result.full.identical || result.full.equal !== cliDocs0.size || resident0.size !== cliDocs0.size || !result.full.sameOrder) {
     result.failures.push('full emission is not the CLI output byte for byte');
   }
-  let base = { revision: 'r0', evidence: evidenceDocs(scip, cli0, true) };
+  let base = { revision: 'r0', evidence: admittedClaims(scip, cli0) };
   let current = 'r0';
   let revision = 0;
   for (const step of steps) {
@@ -213,12 +229,12 @@ async function runCorpus(args, corpus, scip) {
     const entry = { name: step.name, mode: reply.mode ?? reply.type, reason: reply.reason ?? null, ms: Math.round(reply.ms), rssBytes: rss(), failures: [] };
     if (reply.type !== 'done') entry.failures.push(`reply ${reply.type} ${reply.code ?? ''}`);
     else if (reply.mode === 'delta') {
-      const out = evidenceDocs(scip, reply.file, true);
-      const now = evidenceDocs(scip, cliN, true);
+      const out = admittedClaims(scip, reply.file);
+      const now = admittedClaims(scip, cliN);
       const reemitted = new Set(reply.reemitted);
       entry.reemitted = reemitted.size;
       entry.emitted = reply.emitted.length;
-      for (const [p, b] of out) if (now.get(p) !== b) entry.failures.push(`emitted ${p} differs from the CLI`);
+      for (const [p, b] of out) if (now.get(p) !== b) entry.failures.push(`emitted ${p} would admit other evidence than the CLI's`);
       for (const p of reemitted) if (!out.has(p) && now.has(p)) entry.failures.push(`re-emitted ${p} is missing but the CLI emits it`);
       for (const p of new Set([...now.keys(), ...base.evidence.keys()])) {
         // A document deleted since the base is not part of a delta (#1416).
@@ -229,7 +245,7 @@ async function runCorpus(args, corpus, scip) {
       // Raw bytes: every document, and their order, as the CLI writes them.
       entry.identical = fs.readFileSync(reply.file).equals(fs.readFileSync(cliN));
       if (!entry.identical) entry.failures.push('full emission is not the CLI output byte for byte');
-      base = { revision: rev, evidence: evidenceDocs(scip, cliN, true) };
+      base = { revision: rev, evidence: admittedClaims(scip, cliN) };
     }
     result.steps.push(entry);
     for (const failure of entry.failures) result.failures.push(`${step.name}: ${failure}`);

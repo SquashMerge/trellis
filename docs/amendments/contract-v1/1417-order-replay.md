@@ -25,14 +25,17 @@ resident scip-typescript driver as follows. It adds to the attestation; it relax
 - **Escalations.** As in the design: a change that affects global scope (except a global script
   whose shape is unchanged), an unknown base, an empty delta and a step that affects every
   document. In addition, a step that adds, removes or edits a module augmentation escalates.
-- **Exactness.** A re-emitted document equals the scip-typescript CLI's output at the same
-  revision in every field Trellis admits as evidence: occurrences, symbol information and
-  relationships. The presentation fields that [Decision 0002](../../semantic-evidence/decisions/0002-publication-rejoin.md)
-  keeps out of every fact digest (documentation, signature documentation, override
-  documentation and diagnostics) may differ. Their text depends on the TypeScript checker's
-  type-creation order, such as the member order of a union of literal types, and only a full
-  run reproduces that. A full resident emission stays byte-identical to the CLI's. The
-  equality harness qualifies this against the CLI, with order-coupling probes among its steps.
+- **Exactness** (owner ruling, 2026-12-02, on #1485). A delta stores exactly the admitted
+  evidence a full run at the same revision would: every re-emitted document admits the same
+  claims, by content, as the scip-typescript CLI's output for it. A full resident emission stays
+  byte-identical to the CLI. The order of occurrences inside a SCIP document and the presentation
+  text that [Decision 0002](../../semantic-evidence/decisions/0002-publication-rejoin.md) keeps
+  out of every fact digest (documentation, signature and override documentation, diagnostics) are
+  outside admitted evidence: Trellis reads a document's claims in canonical order, and a merged
+  reference cites its claim by content ([#1490](1490-merged-reference-cites-by-content.md)).
+  Both can follow the TypeScript checker's type-creation order, which only a full run reproduces.
+  The equality harness qualifies this against the CLI, with order-coupling and union-member probes
+  among its steps.
 
 How a run ends with its server:
 

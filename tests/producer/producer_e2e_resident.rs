@@ -63,7 +63,8 @@ fn node() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Run the equality harness over the order probe and the mixed TypeScript fixture.
+/// Run the equality harness over the order probe, the union-member probe and the mixed
+/// TypeScript fixture.
 fn harness(availability: Availability) -> Option<String> {
     let package = package(availability)?;
     let node = node().expect("node beside a provisioned scip-typescript");
@@ -85,6 +86,12 @@ fn harness(availability: Availability) -> Option<String> {
             fixtures
                 .join("resident-ts/order-probe-steps.json")
                 .display()
+        ))
+        .arg("--corpus")
+        .arg(format!(
+            "union-order={}:{}",
+            fixtures.join("resident-ts/union-order").display(),
+            fixtures.join("resident-ts/union-order-steps.json").display()
         ))
         .arg("--corpus")
         .arg(format!(

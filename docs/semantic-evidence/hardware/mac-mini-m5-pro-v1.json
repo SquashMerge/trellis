@@ -248,10 +248,10 @@
         "driverSha256": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
         "typescriptVersion": "5.9.3",
         "qualification": {
-          "harnessVersion": 2,
+          "harnessVersion": 3,
           "recordedOn": "2026-12-02",
-          "corpora": ["order-probe", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
-          "steps": 70,
+          "corpora": ["order-probe", "union-order", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
+          "steps": 71,
           "result": "passed"
         }
       }

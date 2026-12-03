@@ -1267,6 +1267,7 @@ fn union_member_occurrence_order_does_not_reach_admitted_evidence() {
     assert_eq!(sorted, full_sorted);
     // ... and the admitted evidence is the same.
     testing::delta_equals_full((&world.store, delta), (&world.store, at_full), STUB).unwrap();
+}
 
 /// A merged reference cites its claim by content (#1490): when two occurrences at one native
 /// reference merge into one row, the row cites the claim with the smallest fact digest. The
