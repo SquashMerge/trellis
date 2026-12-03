@@ -13,7 +13,10 @@ const RULES: &str = "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.
 [layers.low]\norder = 2\npaths = [\"src/low*.rs\"]\n";
 
 /// Publish the checkout's current files as its next revision, before it is activated.
-fn republish(temp: &std::path::Path, root: &std::path::Path) -> trellis::model::IndexPin {
+pub(crate) fn republish(
+    temp: &std::path::Path,
+    root: &std::path::Path,
+) -> trellis::model::IndexPin {
     publish(temp, root, false)
 }
 

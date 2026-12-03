@@ -15,6 +15,15 @@ Only first-party references are counted. `rules check` gives every instance a
 with an `externalPackage` destination are left out of every figure, so a new
 `import json` in a tool changes nothing here. The exception is an access rule's instance
 (#1266): it judges which sources may use a package, so it is counted with its package.
+So is a Cargo dependency declaration (#1269), a `$declarations` instance or a
+`declare_only_in` access rule's: it judges which workspace members may declare a package.
+Its source is the member's crate-root file and it has no references, so a new one fails
+as a new deviating pair and raises `deviatingPairs`. A gone one is lost coverage only when a
+Cargo manifest it needs newly proves nothing. It needs the root manifest and the manifests
+its package's descriptor cites, which the record keeps once a package
+(`declarationManifestsByPackage`); the measurement has `unprovedManifests` from rules check.
+A package whose descriptor cites none is recorded as null: any newly unproved manifest
+counts, as it does for a package the record does not list.
 
 A pair of `$layers` is its source path and its destination path. A pair of any other rule
 (#1266) is kept apart, in maps keyed by its rule, then its source path, then its
@@ -136,12 +145,23 @@ BY_PAIR, EXCEPTED = "deviatingReferencesByPair", "exceptedReferencesByPair"
 BY_RULE, EXCEPTED_RULE = "deviatingReferencesByRule", "exceptedReferencesByRule"
 RULE_MAPS = {BY_PAIR: BY_RULE, EXCEPTED: EXCEPTED_RULE}
 BY_SOURCE = "unknownReferencesBySource"
+# #1269: the reserved rule of a Cargo dependency declaration of a denied package.
+DECLARATIONS = "$declarations"
 # #1475: the production calls a `within` access rule did not judge, from each source file,
 # as {source path: calls}. A measurement has every source file the payload's
 # `unjudgedCalls` names; the record keeps the sources of its `within` pairs (WITHIN), and
 # only those.
 UNJUDGED = "unjudgedCallsBySource"
 WITHIN = "withinSources"
+# #1269: the paths of the captured Cargo manifests whose declarations rules check could not
+# judge, from its `unprovedManifests`. The record keeps the list only when it is not empty.
+UNPROVED = "unprovedManifests"
+# #1269: the Cargo manifests the declaration pairs of each package need, besides the root
+# manifest, which every one needs: {destination JSON: [manifest paths] or null}, the manifests
+# the package's descriptor cites (the declaring members' own among them), recorded once a
+# package. null, or a package not listed, means no manifest was cited: any newly unproved
+# manifest may be one. Kept only when there is one.
+NEEDS = "declarationManifestsByPackage"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
@@ -157,7 +177,8 @@ DESCRIPTION = {
                   "unresolved destinations. Standard-library and external packages are "
                   "not counted, including bare JavaScript imports of Node builtins "
                   "and of packages the nearest package.json declares (#1088), except "
-                  "in an access rule's instance (#1266), which is counted. Nor are "
+                  "in an access rule's instance (#1266) and a Cargo dependency "
+                  "declaration's (#1269), which are counted. Nor are "
                   "the instances whose source is one of the twelve synthetic cohort "
                   "templates, tools/synthetic-cohorts/templates/{small,medium,large}/"
                   "{java.java,javascript.js,python.py,rust.rs}: they are fixtures, not "
@@ -173,6 +194,11 @@ DESCRIPTION = {
             "unknown references than unknownReferencesBySource records for it, or, for "
             "a pair of a rule other than $layers, more calls a within = \"forbid_calls\" "
             "access rule did not judge than unjudgedCallsBySource records for it (#1475). "
+            "A Cargo dependency declaration's pair (a package destination with no "
+            "references, #1269) that is gone while a Cargo manifest it needs, the root "
+            "manifest or one declarationManifestsByPackage records for its package (any, "
+            "when the package has null or no entry), is in the unprovedManifests of rules "
+            "check and not in this record's is lost coverage too. "
             "Any other rise in unknown references is a notice, and so is any other change "
             "in an excepted pair, a new one included. unknownReferences is the sum of "
             "referenceCount over the population's instances with status unknown that "
@@ -276,7 +302,7 @@ def is_external(row):
     an access rule's instance, which is counted with its package (#1266)."""
     destination = row["destination"]
     return (destination is not None and destination.get("kind") == "externalPackage"
-            and row["rule"].startswith("$"))
+            and row["rule"].startswith("$") and row["rule"] != DECLARATIONS)
 
 
 def destination_json(row):
@@ -300,8 +326,10 @@ def destination_json(row):
 def is_within(row):
     """Whether the instance is a `within` access rule's (#1266): a rule other than `$layers`
     whose source and destination are in one layer."""
+    destination = row["destination"]
     return (not row["rule"].startswith("$") and row["sourceLayer"] is not None
-            and row["sourceLayer"] == row.get("destinationLayer"))
+            and row["sourceLayer"] == row.get("destinationLayer")
+            and destination is not None and destination.get("kind") != "externalPackage")
 
 
 def is_resource(pair):
@@ -399,7 +427,40 @@ def summarize(payload):
         WITHIN: sorted({row["target"]["path"] for row in (*deviating, *excepted)
                         if is_within(row)}),
         UNLAYERED: unlayered,
+        UNPROVED: sorted({entry["path"] for entry in payload.get(UNPROVED, [])}),
+        NEEDS: declaration_manifests(payload, (*deviating, *excepted)),
     }, (len(instances) - len(internal), len(internal) - len(first_party))
+
+
+def declaration_manifests(payload, rows):
+    """{destination JSON: [manifest paths] or None} for the packages of the declaration rows
+    among `rows` (#1269): the manifests each package's descriptor cites, once a package, or
+    None when it cites none. The root manifest is implied."""
+    cited = {}
+    for package in payload.get("externalPackages", []):
+        identity = package["identity"]
+        key = destination_json({"destination": identity})
+        cited.setdefault(key, set()).update(
+            item["path"] for item in package.get("evidence", []) if item.get("kind") == "manifest")
+    needs = {}
+    for row in rows:
+        destination = row["destination"]
+        if (row["rule"] == "$layers" or row["referenceCount"] != 0 or destination is None
+                or destination.get("kind") != "externalPackage"):
+            continue
+        key = destination_json(row)
+        if key in needs:
+            continue
+        # Each package's list is sorted once, whatever number of its pairs.
+        paths = cited.get(key)
+        PREREQUISITE_VISITS[0] += len(paths or ())
+        needs[key] = sorted(paths) if paths else None
+    return dict(sorted(needs.items()))
+
+
+# #1269: the cited manifest paths the prerequisite bookkeeping visits, counted so a test can
+# show it stays linear in the members sharing a package.
+PREREQUISITE_VISITS = [0]
 
 
 DEVIATIONS = ("deviatingPairs", "deviatingReferences")
@@ -442,10 +503,12 @@ def recorded(figures):
                             for source, destinations in sorted(sources.items())}
                      for rule, sources in sorted(figures.get(key, {}).items())}
     sources = sorted(pair_sources(figures))
+    unproved = {key: figures[key] for key in (UNPROVED, NEEDS) if figures.get(key)}
     return {**{key: figures[key] for key in KEYS}, **maps,
             BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources},
             UNJUDGED: {source: figures[UNJUDGED].get(source, 0)
-                       for source in sorted(within_sources(figures))}}
+                       for source in sorted(within_sources(figures))},
+            **unproved}
 
 
 def lost_coverage(record, measured):
@@ -456,14 +519,41 @@ def lost_coverage(record, measured):
     counts are what a reference that became unresolvable, or a call that became
     unproven, looks like; they do not prove it is the same reference."""
     lines = []
+    # #1269: the manifests that newly prove nothing.
+    newly = set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))
+    needs = record.get(NEEDS, {})
+
+    lost_by_package = {}
+
+    def lost_prerequisites(pair):
+        """The newly unproved manifests a gone declaration pair needs: the root manifest,
+        and its package's recorded manifests, or any when none is recorded. Nothing is read
+        when no manifest newly proves nothing, and each package is computed once."""
+        if not newly:
+            return set()
+        package = pair[2]
+        if package not in lost_by_package:
+            cited = needs.get(package)
+            if cited is None:
+                lost_by_package[package] = newly
+            else:
+                PREREQUISITE_VISITS[0] += len(cited)
+                lost_by_package[package] = newly & {"Cargo.toml", *cited}
+        return lost_by_package[package]
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
         was = pairs(record, key)
         for pair, references in was.items():
-            if now.get(pair, 0) >= references:
-                continue
             source = source_of(pair)
+            lost = set()
+            if is_declaration_pair(pair, references) and pair not in now:
+                lost = lost_prerequisites(pair)
+            if now.get(pair, 0) >= references and not lost:
+                continue
             reasons = []
+            if lost:
+                reasons.append("Cargo manifests it needs newly prove nothing: "
+                               + ", ".join(sorted(lost)))
             # #1273: a resource pair also loses coverage through any other recorded owner of
             # the same resource under the same rule, whose deviation it shares.
             sources = [source]
@@ -488,6 +578,15 @@ def lost_coverage(record, measured):
                              f"{references}, measured {now.get(pair, 0)}; "
                              + "; ".join(reasons))
     return lines
+
+
+def is_declaration_pair(pair, references):
+    """Whether a recorded pair is a Cargo dependency declaration's (#1269): a rule other than
+    `$layers`, a package destination and no references, which no reference edge has."""
+    if len(pair) != 3 or references != 0:
+        return False
+    destination = json.loads(pair[2])
+    return isinstance(destination, dict) and destination.get("kind") == "externalPackage"
 
 
 def unknown_change(record, measured):
@@ -619,7 +718,16 @@ def read_record(path):
             or not counts(record.get(UNJUDGED))
             or not set(record[UNJUDGED]) <= {source_of(pair) for key in (BY_PAIR, EXCEPTED)
                                              for pair in pairs(record, key)
-                                             if len(pair) == 3}):
+                                             if len(pair) == 3}
+            or not (UNPROVED not in record
+                    or (isinstance(record[UNPROVED], list) and record[UNPROVED]
+                        and all(isinstance(path, str) for path in record[UNPROVED])))
+            or not (NEEDS not in record
+                    or (isinstance(record[NEEDS], dict) and record[NEEDS]
+                        and all(paths is None or (isinstance(paths, list) and paths
+                                                  and all(isinstance(path, str)
+                                                          for path in paths))
+                                for paths in record[NEEDS].values())))):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")
     return record

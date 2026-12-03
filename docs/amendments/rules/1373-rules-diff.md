@@ -45,6 +45,7 @@ old path and new under the new one.
 *Amended by [#1266: access rules](1266-access-rules.md): an access-rule instance is a pair, identified as `$layers` is.*
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is identified by its rule, its source and a null destination.*
 *Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): a resource instance is identified by its rule, source and endpoint destination.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration is a pair from its member's crate root to its package.*
 
 ## Classification
 
@@ -80,6 +81,7 @@ Missing evidence therefore never makes a deviation look fixed, and a producer ca
 never makes one look new.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance rests on no evidence, so it is new or fixed unconditionally, never unconfirmed.*
 *Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): a resource change is judged on its source and every co-owner, and never on semantic evidence.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration follows from the manifests, so it is new or fixed when its member's manifest is proved on both sides, and unconfirmed otherwise.*
 
 ## Answer
 
