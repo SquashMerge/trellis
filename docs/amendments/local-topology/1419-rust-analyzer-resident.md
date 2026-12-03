@@ -38,8 +38,10 @@ harness checks for every pin.
 - **Build inputs.** The server ran the build scripts and built the proc macros once, at start.
   A request names the step's Rust documents and its other documents; when one is an input of a
   build script or a proc macro (a build script's or proc-macro crate's source, a path a build
-  script names with `rerun-if-changed`, any file of a package whose build script names none, or
-  any file of a proc-macro package or its local dependencies), or adds or removes a file where
+  script names with `rerun-if-changed`, every loaded build-script and proc-macro root wherever
+  the manifest puts it, any file of a package whose build script names none, or any file of a
+  proc-macro package or its local dependencies), removes any loaded target's root, or adds or
+  removes a file where
   Cargo discovers a target by name alone (`build.rs`, `src/main.rs`, `src/lib.rs`, `src/bin`,
   `examples`, `tests` or `benches`), the driver applies nothing and answers `reload`, and the run
   restarts the server as for an inputs change. Build inputs are what the worktree holds: the

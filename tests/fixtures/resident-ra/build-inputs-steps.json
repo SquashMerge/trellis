@@ -70,5 +70,13 @@
   "delete": [
    "gen/build.rs"
   ]
+ },
+ {
+  "id": 6,
+  "kind": "explicit build script removed",
+  "expect": "reload",
+  "delete": [
+   "conf/tools/configure.rs"
+  ]
  }
 ]

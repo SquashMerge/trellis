@@ -399,6 +399,20 @@ fn build_inputs(cargo: &project_model::CargoWorkspace, target_dir: &vfs::AbsPath
             continue;
         }
         inputs.packages.push(root(package));
+        // Every loaded build-script and proc-macro root is an input, wherever the manifest
+        // puts it and whatever its `rerun-if-changed` list says.
+        for &target in &data.targets {
+            let kind = cargo[target].kind;
+            if matches!(
+                kind,
+                TargetKind::BuildScript
+                    | TargetKind::Lib {
+                        is_proc_macro: true
+                    }
+            ) {
+                inputs.paths.push(cargo[target].root.clone());
+            }
+        }
         let kinds: Vec<TargetKind> = data
             .targets
             .iter()
@@ -1049,10 +1063,16 @@ impl Driver {
             }
         }
         // A target Cargo discovers by file name, such as a new `build.rs`, changes the crate
-        // graph and the build scripts without a manifest change.
+        // graph and the build scripts without a manifest change; so does removing the root of
+        // any loaded target, wherever the manifest put it.
         for relative in request.added.iter().chain(&request.deleted) {
             if self.build_inputs.discovers(&self.absolute(relative)) {
                 return Some(format!("target added or removed {relative}"));
+            }
+        }
+        for relative in &request.deleted {
+            if self.targets.contains_key(&self.absolute(relative)) {
+                return Some(format!("target root removed {relative}"));
             }
         }
         for relative in &request.changed {
@@ -1176,7 +1196,27 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::discovered_target;
+    use super::{AbsPathBuf, BuildInputs, discovered_target};
+
+    /// A build script the manifest names (`build = "tools/configure.rs"`) is an input itself,
+    /// whatever its `rerun-if-changed` list names.
+    #[test]
+    fn a_loaded_build_script_root_is_an_input_wherever_it_is() {
+        let path = |text: &str| AbsPathBuf::try_from(text).unwrap();
+        let inputs = BuildInputs {
+            packages: vec![path("/w/conf")],
+            dirs: Vec::new(),
+            paths: vec![
+                path("/w/conf/names.txt"),
+                path("/w/conf/tools/configure.rs"),
+            ],
+        };
+        assert!(inputs.contains(&path("/w/conf/tools/configure.rs")));
+        assert!(inputs.contains(&path("/w/conf/names.txt")));
+        assert!(!inputs.contains(&path("/w/conf/src/lib.rs")));
+        // Not a name Cargo discovers: only the loaded root catches it.
+        assert!(!inputs.discovers(&path("/w/conf/tools/configure.rs")));
+    }
 
     #[test]
     fn targets_cargo_discovers_by_name() {
