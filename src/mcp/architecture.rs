@@ -1334,7 +1334,7 @@ mod tests {
             assert!(text.contains("may_use={"));
             assert!(text.contains("to rename a detected app, author the new name at its root"));
             assert!(text.contains(
-                "rules,exceptions,apps,interfaces,test_features,specifiers are accepted"
+                "rules,access_rules,centralize,exceptions,apps,interfaces,test_features,specifiers are accepted"
             ));
         }
     }
@@ -1586,9 +1586,9 @@ mod tests {
         };
         // Rules bytes reach the line one for one, so this pad makes it exactly the cap
         // less its LF byte.
-        let probe = padded(50_000);
+        let probe = padded(45_000);
         assert_eq!(overview(&probe)["rows"], json!([row]));
-        let pad = 50_000 + super::super::wire::RESPONSE_BYTES - 1 - prompt_line(&id, &probe);
+        let pad = 45_000 + super::super::wire::RESPONSE_BYTES - 1 - prompt_line(&id, &probe);
         let exact = padded(pad);
         assert!(exact.get("_promptError").is_none(), "{exact}");
         assert_eq!(
