@@ -880,6 +880,34 @@ fn a_run_state_failure_in_prepare_counts_no_failure() {
     assert!(h.acquire("k").is_ok());
 }
 
+/// A supersession that lands after a cold prepare checked the head: the worktree sync sees the
+/// cancel and fails with its plain `cancelled`. That is the run's cancel, not the server's
+/// failure: the acquisition refuses as cancelled, with no failure and no back-off (#1417 review).
+#[test]
+fn a_cancel_seen_by_a_cold_prepare_counts_no_failure() {
+    let h = H::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut request = request("k");
+    let raised = cancel.clone();
+    request.prepare = Box::new(move |_| {
+        // The head check passed; then the run is superseded and the sync stops on its flag.
+        raised.store(true, Ordering::SeqCst);
+        crate::producer_profiles::check_cancel(&raised)?;
+        unreachable!("the sync stops on the raised flag")
+    });
+    assert_eq!(
+        h.owner.acquire_server(request, &cancel).err(),
+        Some(Refusal::Cancelled)
+    );
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["nextStartAt"], Value::Null, "{status}");
+    assert_eq!(status["lastExit"]["reason"], "stopped: start cancelled");
+    // The next acquisition starts at once: there is no back-off.
+    assert!(h.acquire("k").is_ok());
+}
+
 // --- Owning transitions (review of #1446) ---
 
 #[test]

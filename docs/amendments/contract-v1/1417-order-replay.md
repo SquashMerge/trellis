@@ -46,7 +46,9 @@ How a run ends with its server:
   that typed failure, `stale_basis` or the storage code, with no batch-command fallback; the next
   run retries. It is not a failure of the server, which is discarded. When it happens while the run
   prepares a new server's worktree, before the server starts, there is no server: the start is
-  abandoned, and no failure and no back-off are charged.
+  abandoned, and no failure and no back-off are charged. The same holds for a supersession that
+  lands while the worktree is prepared: the start is abandoned as cancelled, without a failure or
+  a back-off.
 - **A newer head that makes the automatic owner supersede the run**, including while the resident
   reply is awaited, ends it `cancelled: superseded`: not a failure, no fallback, and the server is
   discarded. A run whose import is already accepted is no longer cancellable; it keeps the server

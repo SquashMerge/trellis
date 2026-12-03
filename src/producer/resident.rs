@@ -1056,6 +1056,20 @@ fn launch_server(
             abandon_start(core, start, reason, None);
             return Some(Refusal::RunFailed(line));
         }
+        // The run was cancelled (a supersession, say) while it prepared: the error is the
+        // cancel's, not the server's. The acquisition then refuses as cancelled.
+        Err(error)
+            if start.cancel.load(Ordering::SeqCst)
+                || super::run::typed_code(&error).0 == "cancelled" =>
+        {
+            abandon_start(
+                core,
+                start,
+                StopReason::requested("stopped: start cancelled"),
+                None,
+            );
+            return Some(Refusal::Cancelled);
+        }
         Err(error) => {
             let code = super::run::typed_code(&error).0;
             let reason = StopReason::failure(format!("start failed: {code}"));
