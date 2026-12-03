@@ -37,6 +37,27 @@ same work through the tools.
 6. **Exceptions.** Pull exact file-level edges from `trellis_references` (the default
    `groupBy:"file"`) only when writing baseline exceptions, and only for positively
    witnessed production violations under the proposed policy.
+7. **Summary block.** With the rules diff, propose a short summary block for the
+   checkout's agent instruction file, as its own diff for human review, so agents that
+   later edit the checkout see the rules before they write code. Derive it only from the
+   proposed `rules.toml`, never from the evidence. It has three parts:
+   - **Layers:** each layer's name, its order or shared, and its path globs, grouped by
+     app when the layers are per app.
+   - **Dependencies:** the allowed directions (downward, within a layer, into a shared
+     layer) and the ones that deviate: upward always; cross-peer and shared-to-ordered
+     unless an explicit `peers="allow"` or `shared_outbound="allow"` overrides the
+     default, which the block names.
+   - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
+     `trellis_rules_check` checks a change against it.
+
+   The block is the lines from `<!-- trellis:rules begin -->` to
+   `<!-- trellis:rules end -->`, each marker a whole line of its own, so a later refresh
+   replaces only that block. Replace an existing `trellis:rules` block in place,
+   otherwise add the block at the end of the file after one blank line, and keep every
+   other line, the `trellis:tools` block included. The file is `AGENTS.md`. Claude Code
+   skips `AGENTS.md` when the checkout has a `CLAUDE.md`, `.claude/CLAUDE.md` or
+   `CLAUDE.local.md`, unless `CLAUDE.md` imports `@AGENTS.md` or links to it; then also
+   propose the same block for `.claude/rules/trellis.md`. Never create a `CLAUDE.md`.
 
 ## Rules of evidence
 

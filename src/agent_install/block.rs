@@ -2,14 +2,16 @@
 //!
 //! A block is the lines from `<!-- trellis:NAME begin -->` to `<!-- trellis:NAME end -->`,
 //! each marker a whole line. Each writer replaces only its own block: `tools` belongs to
-//! `trellis install`, and `rules` is reserved for #1371's rules summary. Markers carry no
-//! version, so a refresh always finds them. A file whose markers are malformed (a marker
-//! that is not a whole line, a begin without an end, an end without a begin, a duplicate or
-//! nesting) is refused and left untouched: the installer never guesses.
+//! `trellis install`, and `rules` holds #1371's rules summary, which the proposal prompt
+//! asks the agent to propose. Markers carry no version, so a refresh always finds them. A
+//! file whose markers are malformed (a marker that is not a whole line, a begin without an
+//! end, an end without a begin, a duplicate or nesting) is refused and left untouched: the
+//! installer never guesses.
 
 /// The block `trellis install` owns.
 pub const TOOLS: &str = "tools";
-/// The block #1371's rules summary will own. Reserved: install never writes it.
+/// The block of #1371's rules summary, which the proposal prompt names. Install never
+/// writes it.
 pub const RULES: &str = "rules";
 
 /// The typed refusal of a file whose markers are malformed.

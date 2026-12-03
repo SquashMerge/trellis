@@ -1,0 +1,45 @@
+# Amendment (#1371): the proposal prompt proposes a rules summary block
+
+- **Issue:** [#1371](https://github.com/SquashMerge/trellis/issues/1371)
+- **Owner ruling:** the owner kept #1371 in the 0.3 build order (2026-11-30); its acceptance criteria are the scope, which the supervisor narrowed on 2026-12-03 to the prompt step, the marker convention and this amendment, without the optional `trellis rules summary` command
+- **Date:** 2026-11-30
+- **Ratification:** proposed, for ratification under the owner's amendment-ratification delegation
+- **Amends:** [One no-argument proposal prompt](../../mcp-readonly-pilot-contract.md#one-no-argument-proposal-prompt), [Amendment (#770)](../../mcp-readonly-pilot-contract.md#amendment-770-a-bounded-prompt-reference-view), [Proposal workflow](../../rules.md#proposal-workflow)
+
+Once `.trellis/rules.toml` exists, an agent that edits the checkout learns its layers only
+by calling `trellis_rules_explain` or `trellis_rules_check`. Most coding agents read their
+own instruction file first, so the proposal prompt now also proposes a short summary of the
+rules for that file.
+
+- **Workflow step 5.** After the four steps of [#770](../../mcp-readonly-pilot-contract.md#amendment-770-a-bounded-prompt-reference-view),
+  the instructions tell the agent to propose, with the rules diff, a summary block for the
+  checkout's agent instruction file, as its own diff for human review. It is derived only
+  from the proposed `rules.toml`, never from the evidence, and has three parts:
+  - **Layers:** each layer's name, its order or shared, and its path globs, grouped by app
+    when the layers are per app.
+  - **Dependencies:** the allowed directions (downward, within a layer, into a shared
+    layer) and the ones that deviate: upward always; cross-peer and shared-to-ordered
+    unless an explicit `peers="allow"` or `shared_outbound="allow"` overrides the default,
+    which the block names.
+  - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
+    `trellis_rules_check` checks a change against it.
+- **Markers.** The block is the lines from `<!-- trellis:rules begin -->` to
+  `<!-- trellis:rules end -->`, the `rules` name that
+  [#1378 reserved](../../agent-install.md#the-managed-block) beside `trellis install`'s
+  `tools` block, in the same grammar: each marker is a whole line, an existing
+  `trellis:rules` block is replaced in place, a new one goes at the end of the file after
+  one blank line, and every other line, the `trellis:tools` block included, is kept. So a
+  later refresh replaces only that block.
+- **Which file.** `AGENTS.md`. Claude Code skips `AGENTS.md` when the checkout has a
+  `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`, unless `CLAUDE.md` imports
+  `@AGENTS.md` or links to it; then the same block is also proposed for
+  `.claude/rules/trellis.md`, as #1378 routes Claude Code's instructions. The prompt never
+  asks for a new `CLAUDE.md`.
+- **Unchanged:** Trellis writes no files. The prompt, like the rest of its output, asks for
+  a diff for human review, and any edit uses the agent's ordinary authorized tools. The
+  `propose-rules` skill's workflow carries the same step. `prompts/list`, the prompt's
+  arguments, payload, bounds and failures are unchanged. The prompt text is not part of the
+  tool catalog, so the catalog and `toolVersion` are unchanged.
+- **Not built.** A deterministic `trellis rules summary` command that renders the block
+  from the current `rules.toml`, and a check that flags a stale block, are a possible
+  follow-up.

@@ -431,6 +431,8 @@ existing tools for detail.
   4. pull exact file-level edges from `trellis_references` only when writing baseline
      exceptions.
 
+  *Amended by [#1371: the proposal prompt proposes a rules summary block](amendments/mcp-readonly-pilot-contract/1371-rules-summary-block.md): a step 5 proposes a `trellis:rules` summary block for the agent instruction file.*
+
   A future `groupBy` aggregation
   ([#775](https://github.com/SquashMerge/trellis/issues/775)) will make step 2 cheaper.
 - **Atomic failure stays.** Rules bytes are never clipped. If the fixed part
@@ -1286,6 +1288,8 @@ a `rules.toml` diff **for human review**. Ambiguities go to normal chat. Trellis
 never writes the proposal, invokes a provider, runs repository code or requests
 indexing. This wire contract makes no production Claude Code interoperability or
 interactive-display certification.
+
+*Amended by [#1371: the proposal prompt proposes a rules summary block](amendments/mcp-readonly-pilot-contract/1371-rules-summary-block.md): the output also asks for a summary block of the proposed rules for the agent instruction file, as a second diff for human review.*
 
 ### `trellis_show` (#818)
 

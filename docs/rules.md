@@ -2064,6 +2064,8 @@ requests indexing. Any later file edit uses the agent's ordinary authorized tool
 #794: it lists the effective apps, authored first, and explains how to author `[apps]`
 tables; see [Amendment (#794)](#amendment-794-authored-apps).)
 
+*Amended by [#1371: the proposal prompt proposes a rules summary block](amendments/mcp-readonly-pilot-contract/1371-rules-summary-block.md): the agent also proposes a `trellis:rules` summary block of the rules for the agent instruction file, for human review.*
+
 MCP request and complete response bounds still apply, including prompt messages,
 errors, summary text and LF. The larger static tool-catalog allowance does not
 apply to prompt evidence. Whole-result overflow fails atomically; TOML and verdicts
