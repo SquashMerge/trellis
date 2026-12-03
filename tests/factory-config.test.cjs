@@ -461,6 +461,8 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "-m", "unittest", "discover", "-s", "tools/release", "-p", "test_*.py"],
         ["node", "--test", "tests/factory-config.test.cjs"],
         ["node", "docs/semantic-evidence/check-policy.mjs", "--self-test"],
+        ["node", "--check", "src/producer/drivers/scip-typescript-resident.cjs"],
+        ["node", "--check", "tools/resident-ts/harness.mjs"],
         ["node", "--check", "web/app.js"],
         ["node", "--check", "web/app-state.js"],
         ["node", "--check", "web/app-api.js"],

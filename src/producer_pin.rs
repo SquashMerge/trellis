@@ -30,7 +30,35 @@ struct HardwareProducer {
     position_encoding: Option<String>,
     #[serde(rename = "installMethod", default)]
     install_method: Option<String>,
+    /// A qualified delta mode (#1417 A3).
+    #[serde(rename = "deltaMode", default)]
+    delta_mode: Option<DeltaMode>,
 }
+
+/// A pin's qualified delta mode (#1417 A3, amending Decision 0017 item 5): the resident driver
+/// and the TypeScript version an equality-harness result qualified. Changing either, or the
+/// pin, re-qualifies it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeltaMode {
+    pub driver_sha256: String,
+    pub typescript_version: String,
+    pub qualification: Qualification,
+}
+
+/// The harness result a delta mode records.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Qualification {
+    pub harness_version: u32,
+    pub recorded_on: String,
+    pub corpora: Vec<String>,
+    pub steps: u64,
+    pub result: String,
+}
+
+/// The SHA-256 of the resident scip-typescript driver compiled into this build (build.rs).
+pub const SCIP_TYPESCRIPT_DRIVER_SHA256: &str = env!("TRELLIS_TS_DRIVER_SHA256");
 #[derive(Deserialize)]
 struct HardwareTargetPin {
     target: String,
@@ -106,6 +134,8 @@ struct Profiles {
     reference: Vec<PinnedProducer>,
     /// `(producer name, installMethod)` of the reference rows, as captured.
     install_methods: Vec<(String, String)>,
+    /// `(producer name, deltaMode)` of the reference rows that record one.
+    delta_modes: Vec<(String, DeltaMode)>,
     synthetic: PinnedProducer,
 }
 
@@ -209,6 +239,11 @@ fn load_profiles() -> Option<Profiles> {
         .iter()
         .filter_map(|producer| Some((producer.name.clone(), producer.install_method.clone()?)))
         .collect();
+    let delta_modes = hardware
+        .semantic_producers
+        .iter()
+        .filter_map(|producer| Some((producer.name.clone(), producer.delta_mode.clone()?)))
+        .collect();
     let generator = synthetic.generator;
     if synthetic.identity_kind != "generatorSource"
         || !hexhash(&generator.source_sha256)
@@ -222,6 +257,7 @@ fn load_profiles() -> Option<Profiles> {
     Some(Profiles {
         reference,
         install_methods,
+        delta_modes,
         synthetic: PinnedProducer {
             name: generator.name,
             version: generator.version,
@@ -246,18 +282,32 @@ pub fn reference_install_method(producer_id: &str) -> Option<&'static str> {
         .map(|(_, method)| method.as_str())
 }
 
+/// The delta mode `pin`'s reference row records (#1417 A3), whatever driver it names.
+pub fn delta_mode(pin: &PinnedProducer) -> Option<DeltaMode> {
+    let profiles = profiles().ok()?;
+    if pin.trust_origin != REFERENCE_TRUST_ORIGIN {
+        return None;
+    }
+    profiles
+        .delta_modes
+        .iter()
+        .find(|(name, _)| *name == pin.name)
+        .map(|(_, mode)| mode.clone())
+}
+
 /// Whether `pin` declares a qualified delta mode (#1416), so a Trellis run of it may submit a
 /// delta batch. A pin qualifies only with a recorded equality-harness result for it, which the
-/// pin's `deltaMode` record carries (#1417 A3); no reference pin records one yet. The
-/// test-support build qualifies the synthetic stand-in, so the storage side can be tested
-/// without a real delta producer.
+/// pin's `deltaMode` record carries (#1417 A3), and only for the driver compiled into this
+/// build: a driver change ships with a new harness record. The test-support build qualifies the
+/// synthetic stand-in, so delta runs can be tested without a real delta producer.
 pub fn delta_qualified(pin: &PinnedProducer) -> bool {
     #[cfg(feature = "test-support")]
     if pin.trust_origin == SYNTHETIC_TRUST_ORIGIN {
         return true;
     }
-    let _ = pin;
-    false
+    delta_mode(pin).is_some_and(|mode| {
+        mode.driver_sha256 == SCIP_TYPESCRIPT_DRIVER_SHA256 && mode.qualification.result == "passed"
+    })
 }
 
 /// The pin for a producer id, as the store re-derives it from stored rows.
@@ -445,6 +495,24 @@ mod tests {
         assert_eq!(pinned_producer_by_id("scip-unknown"), None);
         assert_eq!(producer_languages("scip-unknown"), None);
     }
+    /// A driver change ships only with a new harness record (#1417 A3): the scip-typescript pin's
+    /// delta mode names the driver compiled into this build, with a passed qualification.
+    #[test]
+    fn the_scip_typescript_delta_mode_names_the_compiled_driver() {
+        let pin = pinned_producer_by_id("scip-typescript").unwrap();
+        let mode = delta_mode(&pin).expect("scip-typescript records a delta mode");
+        assert_eq!(
+            mode.driver_sha256, SCIP_TYPESCRIPT_DRIVER_SHA256,
+            "the resident driver changed: re-run tools/resident-ts/harness.mjs and record its result"
+        );
+        assert_eq!(mode.qualification.result, "passed");
+        assert!(delta_qualified(&pin));
+        // Another reference pin records none.
+        assert!(!delta_qualified(
+            &pinned_producer_by_id("scip-python").unwrap()
+        ));
+    }
+
     #[test]
     fn rust_analyzer_pin_selects_the_hash_of_each_target() {
         let profile: Hardware = serde_json::from_str(include_str!(
@@ -484,6 +552,7 @@ mod tests {
             }],
             position_encoding: Some("utf8".into()),
             install_method: None,
+            delta_mode: None,
         };
         assert_eq!(reference_pin(&row, "p", "other"), None);
     }

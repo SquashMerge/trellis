@@ -91,6 +91,7 @@ For an observed production structural reference pair:
 | Unassigned endpoint or unresolved mapping/ownership | unknown |
 
 (#783: a pair between layers that share no app is `unknown` with reason `cross_app`. See [Amendment (#783)](#amendment-783-apps-and-per-app-layers).)
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): a layer with `production = false` is one no production source outside such a layer may reach; each such reference is also a deviating `$non_production` instance, beside its `$layers` row.*
 
 Conformance describes **that observed structural pair**, not the absence of hidden
 semantic dependencies in a module. A stricter no-skipping rule is not implicit.
@@ -149,6 +150,7 @@ references and MCP result are unchanged. The Architecture layer inventory carrie
 Include tests and fixtures restores those contributions. This scoped heat rule does
 not change stored roles or policy. Client-side expansion and collapsing do not change
 metric population.
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): `display` stays presentation only; the policy key is `production = false`, which `display = "hidden"` does not imply.*
 Rules edits preserve the field like any other authored text.
 
 ## Amendment (#783): apps and per-app layers
@@ -282,6 +284,7 @@ never counted as a deviation and never fails `trellis rules check`. It stays `un
 A later amendment then decides how a matched interface reports. The
 [implementation notes (#784)](#implementation-notes-784) give the per-app counts that
 `trellis rules check` prints.
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md#ruling-4-scope): ruling 4 governs `$layers` order only; an access rule, `$non_production` included, may deviate on a cross-app pair, which stays `unknown` with `cross_app` under `$layers`.*
 
 The `rules:v2` instance shape is unchanged. Production and test rows, exact counts,
 evidence and sampling are unchanged.
@@ -1419,6 +1422,7 @@ closed-schema violations are located `invalid_rules` errors, not partial results
 Module exceptions never accept package destinations, and `$external` has no
 exceptions; narrow a ban through a reviewed policy edit.
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): an access-rule ID takes the `$layers` file-pair form.*
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): `$non_production` takes the same file-pair form when a layer has `production = false`.*
 
 An exception keeps the underlying status, constraints, exact reference counts and
 evidence, sets `excepted=true` and records its original reason. It is excluded from

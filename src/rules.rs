@@ -183,6 +183,9 @@ struct RawLayer {
     shared: Option<bool>,
     /// Browser presentation hint only (#391); never affects evaluation.
     display: Option<Spanned<String>>,
+    /// `production = false` (#1268): no production source outside such a layer may reach
+    /// its modules. A non-boolean is a located decode error.
+    production: Option<Spanned<bool>>,
     /// The app an ordered layer belongs to (#784).
     app: Option<Spanned<String>>,
     /// The apps a shared layer serves (#784).
@@ -325,6 +328,8 @@ struct LayerPattern {
 struct Layer {
     order: Option<i64>,
     display: Option<String>,
+    /// `production = false` (#1268) makes this `false`.
+    production: bool,
     app: Option<(String, std::ops::Range<usize>)>,
     apps: Option<Vec<(String, std::ops::Range<usize>)>>,
     patterns: Vec<LayerPattern>,
@@ -382,7 +387,8 @@ pub struct Config {
     layers: BTreeMap<String, Layer>,
     roles: BTreeMap<String, Selector>,
     rules: Vec<Rule>,
-    /// The authored `[[access_rules]]` in written order (#1266).
+    /// The authored `[[access_rules]]` in written order (#1266), then `$non_production` when a
+    /// layer has `production = false` (#1268).
     access_rules: Vec<access::AccessRule>,
     /// The access rules by what they select.
     access_index: access::AccessIndex,
@@ -870,6 +876,9 @@ mod access_tests;
 
 #[cfg(test)]
 mod dependency_declarations_tests;
+
+#[cfg(test)]
+mod non_production_tests;
 
 #[cfg(test)]
 mod unassigned_tests;

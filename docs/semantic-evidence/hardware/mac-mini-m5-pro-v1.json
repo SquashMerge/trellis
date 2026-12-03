@@ -243,7 +243,18 @@
       "artifactDigest": "sha512-k+AtsrqmS41Sd5qjkZlHcmvoSQIvBOonRj4jpgp0KNFM6aqvMGpdSuPUqrUcg8ENTKjUbfaUVszgQwq3bCOvwA==",
       "executableHash": "fa4c8398393d2743e1306fdc7eaccfaafe488690bbfed481354abbf5a33559b9",
       "runtime": "Node 24.11.1",
-      "positionEncoding": "utf16"
+      "positionEncoding": "utf16",
+      "deltaMode": {
+        "driverSha256": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
+        "typescriptVersion": "5.9.3",
+        "qualification": {
+          "harnessVersion": 3,
+          "recordedOn": "2026-12-02",
+          "corpora": ["order-probe", "union-order", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
+          "steps": 71,
+          "result": "passed"
+        }
+      }
     },
     {
       "name": "scip-python",

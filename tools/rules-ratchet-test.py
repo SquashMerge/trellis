@@ -504,6 +504,29 @@ class Ratchet(unittest.TestCase):
         both, _ = RR.summarize(payload(first, second))
         self.assertEqual(len(RR.pairs(both)), 2)
 
+    def test_a_non_production_pair_is_keyed_by_its_rule_beside_an_unknown_layers_pair(self):
+        # #1268: `$non_production` is a rule other than `$layers`, keyed by rule, source and
+        # destination, though its name starts with `$`. Its cross-app `$layers` pair stays
+        # unknown, and it is never a `within` pair: its source is outside the layer.
+        spike = {**NATIVE, "language": "typescript", "path": "spike/helper.ts"}
+        source = "app/web/src/main.ts"
+        deviation = row("deviates", 1, rule="$non_production", source=source,
+                        destination=spike, layer="web", destination_layer="spike")
+        cross_app = row("unknown", 1, source=source, destination=spike, layer="web",
+                        destination_layer="spike")
+        spike_json = '{"language":"typescript","path":"spike/helper.ts"}'
+        measured, (external, _) = RR.summarize(payload(*TREE, deviation, cross_app))
+        self.assertEqual(external, 1)
+        self.assertEqual(measured[RR.BY_RULE], {"$non_production": {source: {spike_json: 1}}})
+        self.assertEqual(measured[RR.BY_SOURCE][source], 1)
+        self.assertEqual(measured[RR.WITHIN], [])
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  new deviating pair: {source} -> {spike_json} "
+                      "[rule $non_production] (1 references)", lines)
+        self.assertEqual(RR.compare(RR.recorded(measured), measured)[0], "equal")
+
     def test_an_access_rule_row_with_a_package_destination_is_counted(self):
         # #1266: an access rule judges which sources may use a package, so its rows are
         # counted with the package; a `$external` or `$layers` package row still is not.

@@ -1021,6 +1021,10 @@ impl AutoRunSources for StoreSources {
                 self.target(name)
                     .is_some_and(super::resident::has_resident_row)
             },
+            |name| {
+                self.target(name)
+                    .is_some_and(super::resident::has_delta_row)
+            },
         )
     }
 
@@ -1369,6 +1373,7 @@ pub(crate) fn run_loop(deps: Deps) {
             }
             Action::Supersede => {
                 if let Some(active) = s.active.as_mut() {
+                    test_hook("TRELLIS_TEST_AUTORUN_PRESUPERSEDE_SOCKET");
                     let result = runtime.supersede(&active.token);
                     if matches!(result, AutoCancel::Requested | AutoCancel::NotCancellable) {
                         active.supersede_requested = true;

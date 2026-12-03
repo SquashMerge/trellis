@@ -16,6 +16,12 @@ const DEFAULT_QUIET_SECS: u64 = 60;
 const DEFAULT_MIN_INTERVAL_SECS: u64 = 120;
 const QUIET_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
 const MIN_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
+/// The defaults and floor of a resident delta producer's table (#1417 A4, owner ruling
+/// 2026-12-01): a delta run takes tens of milliseconds, so edit-to-fresh is bounded by the
+/// cadence, not the producer.
+const DELTA_QUIET_SECS: u64 = 2;
+const DELTA_MIN_INTERVAL_SECS: u64 = 5;
+const DELTA_MIN_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
 const DEFAULT_RESIDENT_IDLE_SECS: u64 = 600;
 const RESIDENT_IDLE_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
 
@@ -92,11 +98,13 @@ struct RawAuto {
 }
 
 /// Read and validate the file of the checkout at `root`. `known` says whether a producer name
-/// is one this daemon runs, and `resident` whether it has a resident row.
+/// is one this daemon runs, `resident` whether it has a resident row, and `delta` whether that
+/// row emits delta batches (#1417).
 pub(crate) fn load(
     root: &Path,
     known: impl Fn(&str) -> bool,
     resident: impl Fn(&str) -> bool,
+    delta: impl Fn(&str) -> bool,
 ) -> ConfigState {
     let text =
         match crate::file_tree::SourceDir::open(root).and_then(|source| source.read_file(PATH)) {
@@ -107,7 +115,7 @@ pub(crate) fn load(
             }
             Err(_) => return ConfigState::Invalid(UNREADABLE),
         };
-    match parse(&text, known, resident) {
+    match parse(&text, known, resident, delta) {
         Ok(tables) => ConfigState::Valid(tables),
         Err(reason) => ConfigState::Invalid(reason),
     }
@@ -117,6 +125,7 @@ pub(crate) fn parse(
     text: &str,
     known: impl Fn(&str) -> bool,
     resident_row: impl Fn(&str) -> bool,
+    delta_row: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, AutoConfig>, &'static str> {
     if text.len() > PRODUCERS_CONFIG_BYTES {
         return Err(TOO_LARGE);
@@ -128,18 +137,33 @@ pub(crate) fn parse(
         if !known(&name) {
             return Err(UNKNOWN_PRODUCER);
         }
-        let quiet = auto.quiet_secs.unwrap_or(DEFAULT_QUIET_SECS);
-        if !QUIET_SECS.contains(&quiet) {
-            return Err(QUIET_RANGE);
-        }
-        let interval = auto.min_interval_secs.unwrap_or(DEFAULT_MIN_INTERVAL_SECS);
-        if !MIN_INTERVAL_SECS.contains(&interval) {
-            return Err(INTERVAL_RANGE);
-        }
         let enabled = auto.enabled.unwrap_or(false);
         let resident = auto.resident.unwrap_or(false);
         if resident && !(enabled && resident_row(&name)) {
             return Err(RESIDENT_UNSUPPORTED);
+        }
+        // A resident delta producer's runs get the lower defaults and floor (#1417 A4).
+        let deltas = resident && delta_row(&name);
+        let (default_quiet, default_interval, interval_range) = if deltas {
+            (
+                DELTA_QUIET_SECS,
+                DELTA_MIN_INTERVAL_SECS,
+                DELTA_MIN_INTERVAL_RANGE,
+            )
+        } else {
+            (
+                DEFAULT_QUIET_SECS,
+                DEFAULT_MIN_INTERVAL_SECS,
+                MIN_INTERVAL_SECS,
+            )
+        };
+        let quiet = auto.quiet_secs.unwrap_or(default_quiet);
+        if !QUIET_SECS.contains(&quiet) {
+            return Err(QUIET_RANGE);
+        }
+        let interval = auto.min_interval_secs.unwrap_or(default_interval);
+        if !interval_range.contains(&interval) {
+            return Err(INTERVAL_RANGE);
         }
         let idle = auto
             .resident_idle_secs

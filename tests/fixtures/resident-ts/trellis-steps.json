@@ -1,0 +1,302 @@
+[
+ {
+  "name": "body-only module edit",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/paths.mjs",
+    "from": "'outputs/budget.json'",
+    "to": "'outputs/budget2.json'"
+   }
+  ]
+ },
+ {
+  "name": "signature edit",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/paths.mjs",
+    "from": "export const fixturePath = name =>",
+    "to": "export const fixturePath = (name, extra = 0) =>"
+   }
+  ]
+ },
+ {
+  "name": "inferred-type edit",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/paths.mjs",
+    "from": "export const BUDGET_FILE = fixturePath('outputs/budget2.json');",
+    "to": "export const BUDGET_FILE = 42;"
+   }
+  ]
+ },
+ {
+  "name": "global script body-only edit",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "web/app-state.js",
+    "from": "epoch = 0",
+    "to": "epoch = 1"
+   }
+  ]
+ },
+ {
+  "name": "export added to a global script",
+  "ops": [
+   {
+    "op": "append",
+    "path": "web/app-state.js",
+    "text": "\nexport function trellisProbe1417() { return 1; }\n"
+   }
+  ]
+ },
+ {
+  "name": "export removed again",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "web/app-state.js",
+    "from": "\nexport function trellisProbe1417() { return 1; }\n",
+    "to": ""
+   }
+  ]
+ },
+ {
+  "name": "add type-alias chain",
+  "ops": [
+   {
+    "op": "write",
+    "path": "probe1417/x.ts",
+    "text": "export type T = { a: number };\n"
+   },
+   {
+    "op": "write",
+    "path": "probe1417/m.ts",
+    "text": "import type { T } from './x';\nexport declare function f(): T;\n"
+   },
+   {
+    "op": "write",
+    "path": "probe1417/d.ts",
+    "text": "import { f } from './m';\nexport const v = f();\nexport const w = v.a;\n"
+   }
+  ]
+ },
+ {
+  "name": "type alias changes through M",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "probe1417/x.ts",
+    "from": "a: number",
+    "to": "a: string"
+   }
+  ]
+ },
+ {
+  "name": "add re-export chain",
+  "ops": [
+   {
+    "op": "write",
+    "path": "probe1417/c.ts",
+    "text": "export const c = 1;\n"
+   },
+   {
+    "op": "write",
+    "path": "probe1417/b.ts",
+    "text": "export * from './c';\n"
+   },
+   {
+    "op": "write",
+    "path": "probe1417/a.ts",
+    "text": "export * from './b';\n"
+   },
+   {
+    "op": "write",
+    "path": "probe1417/user.ts",
+    "text": "import { c } from './a';\nexport const u = c;\n"
+   }
+  ]
+ },
+ {
+  "name": "re-export chain leaf changes",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "probe1417/c.ts",
+    "from": "= 1",
+    "to": "= 's'"
+   }
+  ]
+ },
+ {
+  "name": "add JSDoc import type",
+  "ops": [
+   {
+    "op": "write",
+    "path": "probe1417/j1.js",
+    "text": "export const z = 0;\n/** @typedef {{k: number}} K */\n"
+   },
+   {
+    "op": "write",
+    "path": "probe1417/j2.js",
+    "text": "/** @type {import('./j1.js').K} */\nexport const kv = { k: 1 };\n"
+   }
+  ]
+ },
+ {
+  "name": "JSDoc typedef changes",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "probe1417/j1.js",
+    "from": "k: number",
+    "to": "k: string"
+   }
+  ]
+ },
+ {
+  "name": "unresolved import",
+  "ops": [
+   {
+    "op": "write",
+    "path": "probe1417/dep.ts",
+    "text": "import { t } from './target';\nexport const d = t;\n"
+   }
+  ]
+ },
+ {
+  "name": "added file resolves the import",
+  "ops": [
+   {
+    "op": "write",
+    "path": "probe1417/target.ts",
+    "text": "export const t = 1;\n"
+   }
+  ]
+ },
+ {
+  "name": "delete a file",
+  "ops": [
+   {
+    "op": "delete",
+    "path": "probe1417/target.ts"
+   }
+  ]
+ },
+ {
+  "name": "rename a file",
+  "ops": [
+   {
+    "op": "rename",
+    "path": "probe1417/c.ts",
+    "to": "probe1417/c2.ts"
+   }
+  ]
+ },
+ {
+  "name": "revert paths.mjs to C",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/paths.mjs",
+    "from": "export const fixturePath = (name, extra = 0) =>",
+    "to": "export const fixturePath = name =>"
+   },
+   {
+    "op": "replace",
+    "path": "tools/selection/paths.mjs",
+    "from": "export const BUDGET_FILE = 42;",
+    "to": "export const BUDGET_FILE = fixturePath('outputs/budget.json');"
+   }
+  ]
+ },
+ {
+  "name": "one-line edit 1",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/compare.mjs",
+    "from": "export function validateInputs(packet, results) {",
+    "to": "export function validateInputs(packet, results) { const probe1 = 1;"
+   }
+  ]
+ },
+ {
+  "name": "one-line edit 2",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/compare.mjs",
+    "from": "const probe1 = 1;",
+    "to": "const probe1 = 2;"
+   }
+  ]
+ },
+ {
+  "name": "one-line edit 3",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "tools/selection/compare.mjs",
+    "from": "const probe1 = 2;",
+    "to": "const probe1 = 3;"
+   }
+  ]
+ },
+ {
+  "name": "order: an early document starts reading a lib type literal",
+  "ops": [
+   {
+    "op": "write",
+    "path": "aaa-probe1417/early.ts",
+    "text": "export const early = AbortSignal.timeout(1);\nexport const shape = { retries: 1, label: 'x' };\n"
+   }
+  ]
+ },
+ {
+  "name": "order: the early document stops reading it",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "aaa-probe1417/early.ts",
+    "from": "export const early = AbortSignal.timeout(1);\n",
+    "to": "export const early = 1;\n"
+   }
+  ]
+ },
+ {
+  "name": "order: the early document reads it again",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "aaa-probe1417/early.ts",
+    "from": "export const early = 1;\n",
+    "to": "export const early = AbortSignal.timeout(2);\n"
+   }
+  ]
+ },
+ {
+  "name": "order: a late reader of the early object literal",
+  "ops": [
+   {
+    "op": "write",
+    "path": "zzz-probe1417/late.ts",
+    "text": "import { shape } from '../aaa-probe1417/early';\nexport const late = shape.retries + AbortSignal.timeout(3).aborted;\n"
+   }
+  ]
+ },
+ {
+  "name": "order: the early object literal gains a property first",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "aaa-probe1417/early.ts",
+    "from": "{ retries: 1,",
+    "to": "{ first: 0, retries: 1,"
+   }
+  ]
+ }
+]

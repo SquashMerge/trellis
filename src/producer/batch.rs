@@ -360,6 +360,15 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         ARTIFACT_PATH
     };
     let scan = scan_artifact(&artifact)?;
+    // A delta's artifact holds only documents the producer says it re-emitted (#1417).
+    if let Some(delta) = &spec.delta
+        && !scan
+            .documents
+            .iter()
+            .all(|path| delta.reemitted.contains(path))
+    {
+        return Err(invalid("delta artifact outside its re-emitted documents"));
+    }
     let generation = &spec.generation;
     let admitted = StageInput::generated(
         spec.workspace,

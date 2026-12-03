@@ -56,6 +56,34 @@ pub(super) struct AccessRule {
     /// `declare_only_in` (#1269): the member package names, each located, that alone may
     /// declare the selected Rust packages. Its instances are declarations, never edges.
     pub(super) declare_only_in: Option<Vec<(String, std::ops::Range<usize>)>>,
+    /// The reserved `$non_production` rule (#1268): a source in a `production = false`
+    /// layer, which is a layer it selects, is not evaluated, so it has no instance.
+    pub(super) non_production: bool,
+}
+
+/// The reserved rule of the `production = false` layers (#1268).
+pub(super) const NON_PRODUCTION: &str = "$non_production";
+
+/// `$non_production` (#1268): an access rule that selects every `production = false` layer
+/// and allows no production source, or none when no layer has `production = false`. Its
+/// sources in those layers are not evaluated.
+pub(super) fn non_production(layers: &BTreeMap<String, Layer>) -> Option<AccessRule> {
+    let select: Vec<AccessSelector> = layers
+        .iter()
+        .filter(|(_, layer)| !layer.production)
+        .map(|(name, _)| AccessSelector::Layer(name.clone()))
+        .collect();
+    (!select.is_empty()).then(|| AccessRule {
+        id: NON_PRODUCTION.to_owned(),
+        select,
+        mode: Some(AccessMode {
+            allow_only: true,
+            sources: Vec::new(),
+        }),
+        within: false,
+        declare_only_in: None,
+        non_production: true,
+    })
 }
 
 /// The access rules by what they select, so that one edge costs one lookup.
@@ -330,6 +358,7 @@ fn parse_access_rule(
         mode,
         within: within.is_some(),
         declare_only_in,
+        non_production: false,
     })
 }
 
