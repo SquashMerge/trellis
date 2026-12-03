@@ -1,0 +1,254 @@
+//! The real resident rust-analyzer driver (#1419). The equality harness compares the driver
+//! with `rust-analyzer scip` on the rust-analyzer fixtures; and a daemon's automatic runs use a
+//! resident server, a full emission first and a delta after, whose outgoing calls equal a full
+//! import's at the same revision (the issue's acceptance check). The driver is built outside
+//! Trellis's workspace (`tools/resident-ra/build.py build`) and named by
+//! `TRELLIS_RA_DRIVER_BIN`; each test skips with `SKIP producer_unavailable: <reason>` when it,
+//! rustup, toolchain 1.99.1 or its rust-analyzer is missing (CI), and has a strict `#[ignore]`
+//! variant that fails instead. Nothing is installed.
+#![cfg(feature = "test-support")]
+
+use crate::producer_auto::Mcp;
+use crate::real::{self, Availability};
+use crate::support::{self, start_checkout};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, process::Command};
+
+const PRODUCER: &str = "rust-analyzer";
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The driver binary under test, when one is provisioned.
+fn driver(availability: Availability) -> Option<PathBuf> {
+    let found = std::env::var_os("TRELLIS_RA_DRIVER_BIN")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
+    if found.is_none() {
+        assert!(
+            availability == Availability::SkipIfUnavailable,
+            "{PRODUCER}: producer_unavailable: TRELLIS_RA_DRIVER_BIN names no driver binary"
+        );
+        println!("SKIP producer_unavailable: {PRODUCER}: no resident driver binary");
+    }
+    found
+}
+
+/// The equality harness over the rust-analyzer fixtures.
+fn harness(availability: Availability) -> Option<String> {
+    let driver = driver(availability)?;
+    let scratch = tempfile::tempdir().unwrap();
+    let out = scratch.path().join("result.json");
+    let fixtures = repo().join("tests/fixtures");
+    let mut command = Command::new("python3");
+    command
+        .arg("-I")
+        .arg(repo().join("tools/resident-ra/harness.py"))
+        .arg("--driver")
+        .arg(&driver)
+        .args(["--toolchain", "1.99.1", "--out"])
+        .arg(&out)
+        .arg("--scratch")
+        .arg(scratch.path().join("work"));
+    for name in ["targets", "packages", "dispatch", "inheritance"] {
+        command.arg("--corpus").arg(format!(
+            "{name}={}",
+            fixtures
+                .join(format!("scip-rust-analyzer-{name}/workspace"))
+                .display()
+        ));
+    }
+    command.arg("--corpus").arg(format!(
+        "producers-rust={}",
+        real::fixture_dir("rust").display()
+    ));
+    command.envs(real::real_producer_env());
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "harness failed:\n{stdout}\n{stderr}"
+    );
+    let result: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(result["result"], "passed", "{result}");
+    let line = format!(
+        "E2E-EVIDENCE producer=rust-analyzer resident harness corpora={} steps={}",
+        result["corpora"], result["steps"]
+    );
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn the_resident_driver_equals_the_cli_on_the_fixtures() {
+    harness(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn the_resident_driver_equals_the_cli_on_the_fixtures_strict() {
+    assert!(harness(Availability::Required).is_some());
+}
+
+/// Every automatic run record that ended, oldest first.
+fn ended(checkout: &support::Checkout, count: usize) -> Vec<Value> {
+    let runs = support::state_dir(checkout).join("runs");
+    let mut seen = Vec::new();
+    trellis::testing::wait_until(&format!("{count} automatic runs ended"), || {
+        let mut records: Vec<Value> = fs::read_dir(&runs)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| fs::read(entry.path().join("run.json")).ok())
+                    .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .filter(|record| record["origin"] == "auto" && record["finishedAt"].is_u64())
+                    .collect()
+            })
+            .unwrap_or_default();
+        records.sort_by_key(|record| record["createdAt"].as_u64());
+        seen = records;
+        seen.len() >= count
+    });
+    seen
+}
+
+fn edit(checkout: &support::Checkout, path: &str, text: &str) {
+    let revision = || support::producer_status(checkout)["head"]["sourceRevision"].clone();
+    let before = revision();
+    fs::write(checkout.root.join(path), text).unwrap();
+    trellis::testing::wait_until("head moved", || revision() != before);
+}
+
+/// `value` without what names a batch, a capture or an answer rather than the evidence.
+fn evidence(value: &Value) -> Value {
+    const NAMES: [&str; 9] = [
+        "provenance",
+        "semanticBases",
+        "semanticBasisRef",
+        "basisRef",
+        "basis",
+        "requestId",
+        "capturedProofId",
+        "artifactHash",
+        "liveMarker",
+    ];
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| !NAMES.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), evidence(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(evidence).collect()),
+        other => other.clone(),
+    }
+}
+
+fn outgoing(mcp: &mut Mcp, name: &str) -> Value {
+    let mut symbol = Value::Null;
+    trellis::testing::wait_until("the symbol is indexed", || {
+        let found = mcp.tool(
+            "trellis_find_symbols",
+            json!({"schemaVersion": 1, "query": name, "limit": 5}),
+        );
+        symbol = found["data"]["symbols"][0]["symbolId"].clone();
+        symbol.is_string()
+    });
+    let answer = mcp.tool(
+        "trellis_outgoing_calls",
+        json!({"schemaVersion": 1, "symbolId": symbol, "limit": 50}),
+    );
+    evidence(&answer["data"])
+}
+
+/// A daemon's automatic runs of real rust-analyzer through its resident server, and the
+/// delta's outgoing calls against a full import at the same revision.
+fn resident_runs(availability: Availability) -> Option<String> {
+    let driver = driver(availability)?;
+    let (name, value) = support::auto_intervals(50, 0, 200);
+    let mut env = real::real_producer_env();
+    env.push((name, value));
+    env.push(support::native_watcher());
+    env.push((
+        "TRELLIS_TEST_RA_DRIVER".to_owned(),
+        driver.display().to_string(),
+    ));
+    let checkout = start_checkout(
+        |root| {
+            real::copy_tree(&real::fixture_dir("rust"), root);
+            fs::create_dir(root.join(".git")).unwrap();
+        },
+        &env,
+    );
+    let manual_run = |checkout: &support::Checkout| -> Option<Value> {
+        let plan =
+            availability.resolve(PRODUCER, real::plan(checkout, PRODUCER, "trusted", &[]))?;
+        let hash = plan["planSha256"].as_str().unwrap().to_owned();
+        let output = real::producer_command(
+            checkout,
+            "run",
+            PRODUCER,
+            &["--trust", "trusted", "--plan-sha256", &hash],
+        )
+        .output()
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["outcome"], "imported", "{reply}");
+        Some(reply)
+    };
+    manual_run(&checkout)?;
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
+
+    edit(
+        &checkout,
+        "src/util.rs",
+        "pub fn double(value: u32) -> u32 {\n    value * 3\n}\n",
+    );
+    let records = ended(&checkout, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: full (first use)");
+
+    edit(
+        &checkout,
+        "src/lib.rs",
+        "mod util;\n\n/// Doubles `value` through the helper in the sibling module.\npub fn double_checked(value: u32) -> u32 {\n    let twice = util::double(value);\n    twice.max(util::double(1))\n}\n",
+    );
+    let records = ended(&checkout, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: delta", "{}", records[1]);
+
+    // The issue's acceptance: the delta's outgoing calls equal a full import's.
+    let mut mcp = Mcp::handshake(Mcp::start_in(
+        &checkout,
+        &[],
+        checkout.temp.path().join("mcp.stderr"),
+    ));
+    let from_delta = outgoing(&mut mcp, "double_checked");
+    // No automatic run takes the head the manual run imports.
+    support::write_producers_toml(&checkout.root, "");
+    manual_run(&checkout)?;
+    let from_full = outgoing(&mut mcp, "double_checked");
+    assert_eq!(from_delta, from_full);
+    assert!(
+        from_full.to_string().contains("double"),
+        "the calls are bound: {from_full}"
+    );
+    let line =
+        "E2E-EVIDENCE producer=rust-analyzer resident runs=full,delta outgoingCallsEqualFull=true"
+            .to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn automatic_runs_use_the_resident_rust_analyzer_driver() {
+    resident_runs(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn automatic_runs_use_the_resident_rust_analyzer_driver_strict() {
+    assert!(resident_runs(Availability::Required).is_some());
+}

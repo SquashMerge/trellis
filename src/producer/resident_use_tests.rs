@@ -67,11 +67,11 @@ fn replies_are_typed_and_bound_to_their_request() {
     let done = |value: Value| parse_reply(&value.to_string(), "u1");
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","typescript":"5.9.3","emitted":["a.ts"]})).unwrap(),
-        Reply::Full { reason: None, typescript: "5.9.3".into() }
+        Reply::Full { reason: None, engine: "5.9.3".into(), documents: vec![] }
     );
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","reason":"global scope","typescript":"5.9.3","emitted":[]})).unwrap(),
-        Reply::Full { reason: Some("global scope".into()), typescript: "5.9.3".into() }
+        Reply::Full { reason: Some("global scope".into()), engine: "5.9.3".into(), documents: vec![] }
     );
     let delta = done(json!({"v":1,"id":"u1","type":"done","mode":"delta","typescript":"5.9.3","reemitted":["a.ts","b.ts"],"emitted":["a.ts"]})).unwrap();
     let Reply::Delta {
@@ -143,16 +143,26 @@ fn a_delta_reply_stays_within_the_request_and_the_qualified_typescript() {
         check_delta(&set(&["a.ts"]), &set(&["a.ts"]), "5.8.0", "5.9.3")
             .unwrap_err()
             .to_string(),
-        "resident: delta from another TypeScript"
+        "resident: delta from another engine"
     );
 }
 
 #[test]
 fn requests_carry_the_delta_and_name_the_output_under_out() {
-    let full = request("u1", "r1", "file:///run/worktree", &Op::Full);
+    let changed = vec!["a.ts".to_owned()];
+    let deleted = vec!["c.ts".to_owned()];
+    let step = Step {
+        changed: &changed,
+        added: &[],
+        deleted: &deleted,
+    };
+    let full = request("u1", "r1", "file:///run/worktree", &Op::Full, step);
     assert_eq!(full["op"], "full");
     assert_eq!(full["output"], "out/u1.scip");
     assert_eq!(full["projectRoot"], "file:///run/worktree");
+    // A full emission re-reads the step's documents as well.
+    assert_eq!(full["changed"], json!(["a.ts"]));
+    assert_eq!(full.get("typescript"), None);
     let delta = request(
         "u2",
         "r2",
@@ -163,11 +173,9 @@ fn requests_carry_the_delta_and_name_the_output_under_out() {
                 base_descriptor_sha256: "b".repeat(64),
                 base_source_revision: "r0".into(),
             },
-            typescript: "5.9.3".into(),
-            changed: vec!["a.ts".into()],
-            added: vec![],
-            deleted: vec!["c.ts".into()],
+            typescript: Some("5.9.3".into()),
         },
+        step,
     );
     assert_eq!(delta["op"], "delta");
     assert_eq!(
@@ -176,6 +184,11 @@ fn requests_carry_the_delta_and_name_the_output_under_out() {
     );
     assert_eq!(delta["changed"], json!(["a.ts"]));
     assert_eq!(delta["deleted"], json!(["c.ts"]));
+    assert_eq!(delta["typescript"], "5.9.3");
+    assert_eq!(
+        cancel_request("u2"),
+        json!({"v": 1, "op": "cancel", "id": "u2"})
+    );
 }
 
 #[test]
@@ -184,9 +197,15 @@ fn the_driver_entry_joins_the_runtime_in_name_order() {
         name: "node".into(),
         sha256: "a".repeat(64),
     };
-    let runtime = with_driver(vec![node.clone(), runtime_entry()]);
-    assert_eq!(runtime, vec![node, runtime_entry()]);
-    assert_eq!(runtime_entry().sha256, DRIVER_SHA256);
+    let ts = Driver::TypeScript;
+    let runtime = with_driver(vec![node.clone(), runtime_entry(&ts)], &ts);
+    assert_eq!(runtime, vec![node.clone(), runtime_entry(&ts)]);
+    assert_eq!(runtime_entry(&ts).sha256, DRIVER_SHA256);
+    let ra = rust_driver();
+    let runtime = with_driver(vec![node.clone()], &ra);
+    assert_eq!(runtime[0], node);
+    assert_eq!(runtime[1].name, "trellis-rust-analyzer-driver");
+    assert_eq!(runtime[1].sha256, "d".repeat(64));
     assert_eq!(
         DRIVER_SHA256,
         hex::encode(<sha2::Sha256 as sha2::Digest>::digest(DRIVER))
@@ -203,10 +222,13 @@ fn ours() -> Ours {
     Ours {
         pin: pin(),
         trust: TrustProfile::Restricted,
-        runtime: with_driver(vec![GenerationRuntime {
-            name: "node".into(),
-            sha256: "a".repeat(64),
-        }]),
+        runtime: with_driver(
+            vec![GenerationRuntime {
+                name: "node".into(),
+                sha256: "a".repeat(64),
+            }],
+            &Driver::TypeScript,
+        ),
         settings_sha256: "s".repeat(64),
         components: DescriptorComponents {
             toolchain_hash: "1".repeat(64),
@@ -286,7 +308,7 @@ fn every_condition_holds_so_the_use_asks_for_a_delta_on_the_base() {
                 base_descriptor_sha256: "b".repeat(64),
                 base_source_revision: "r0".into(),
             },
-            typescript: "5.9.3".into(),
+            engine: "5.9.3".into(),
         }
     );
 }
@@ -378,7 +400,8 @@ fn each_failed_condition_makes_the_use_full() {
 fn the_record_notes_how_the_use_went() {
     let full = Reply::Full {
         reason: None,
-        typescript: "t".into(),
+        engine: "t".into(),
+        documents: vec![],
     };
     assert_eq!(
         note(&full, &Mode::Full("first use")),
@@ -386,7 +409,8 @@ fn the_record_notes_how_the_use_went() {
     );
     let escalated = Reply::Full {
         reason: Some("global scope".into()),
-        typescript: "t".into(),
+        engine: "t".into(),
+        documents: vec![],
     };
     let asked = Mode::Delta {
         from: "r".into(),
@@ -394,16 +418,17 @@ fn the_record_notes_how_the_use_went() {
             base_descriptor_sha256: "b".into(),
             base_source_revision: "c".into(),
         },
-        typescript: "t".into(),
+        engine: "t".into(),
     };
     assert_eq!(
         note(&escalated, &asked),
         "resident: full (escalated: global scope)"
     );
     let delta = Reply::Delta {
-        typescript: "t".into(),
+        engine: "t".into(),
         reemitted: BTreeSet::new(),
         emitted: BTreeSet::new(),
+        documents: vec![],
     };
     assert_eq!(note(&delta, &asked), "resident: delta");
 }
@@ -425,4 +450,196 @@ fn project_references_keep_scip_typescript_on_its_batch_command() {
     };
     assert!(serves(&row, &[references(json!([]))]));
     assert!(!serves(&row, &[references(json!(["a/tsconfig.json"]))]));
+}
+
+// --- rust-analyzer's driver (#1419) ---
+
+fn rust_driver() -> Driver {
+    Driver::RustAnalyzer {
+        path: PathBuf::from("/opt/trellis/trellis-rust-analyzer-driver"),
+        sha256: "d".repeat(64),
+    }
+}
+
+#[test]
+fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analyzer() {
+    let sha = "d".repeat(64);
+    let pinned = "1.99.1 (58cf8f9c 2026-10-13)";
+    let line = |sha: &str, version: &str| {
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
+    };
+    check_rust_ready(&line(&sha, pinned), &sha, pinned).unwrap();
+    let error = |line: &str| {
+        check_rust_ready(line, &sha, pinned)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(&line(&"0".repeat(64), pinned)),
+        "resident: driver hash mismatch"
+    );
+    assert_eq!(
+        error(&line(&sha, "1.98.1 (abc 2026-09-01)")),
+        "resident: rust-analyzer version mismatch"
+    );
+    // scip-typescript's ready line is not rust-analyzer's.
+    assert_eq!(
+        error(&ready(&sha, "0.4.0")),
+        "resident: malformed ready line"
+    );
+}
+
+#[test]
+fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
+    let done = |value: Value| parse_reply(&value.to_string(), "u1");
+    let documents = json!([{"path": "src/lib.rs", "sha256": "a".repeat(64)}]);
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"delta","rustAnalyzer":"1.99.1","reemitted":["src/lib.rs"],"emitted":["src/lib.rs"],"documents":documents})).unwrap(),
+        Reply::Delta {
+            engine: "1.99.1".into(),
+            reemitted: BTreeSet::from(["src/lib.rs".to_owned()]),
+            emitted: BTreeSet::from(["src/lib.rs".to_owned()]),
+            documents: vec![("src/lib.rs".into(), "a".repeat(64))],
+        }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"cancelled","revision":"r2"})).unwrap(),
+        Reply::Cancelled {
+            revision: Some("r2".into())
+        }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"cancelled","revision":null})).unwrap(),
+        Reply::Cancelled { revision: None }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"documents":[{"path":"a.rs"}]}))
+            .unwrap_err()
+            .to_string(),
+        "resident: malformed reply"
+    );
+}
+
+#[test]
+fn every_echoed_text_must_be_the_captured_revisions() {
+    let manifest = ServerManifest {
+        version: 1,
+        revision: "r1".into(),
+        emitted: None,
+        documents: [
+            ("src/lib.rs".to_owned(), ("rust".to_owned(), "a".repeat(64))),
+            (
+                "src/main.rs".to_owned(),
+                ("rust".to_owned(), "b".repeat(64)),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        inputs: Default::default(),
+    };
+    check_documents(&[("src/lib.rs".into(), "a".repeat(64))], &manifest).unwrap();
+    let error = |documents: &[(String, String)]| {
+        check_documents(documents, &manifest)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(&[("src/lib.rs".into(), "b".repeat(64))]),
+        "resident: analysed text differs from the captured revision"
+    );
+    // A text Trellis did not write is not the captured revision's either.
+    assert_eq!(
+        error(&[("src/other.rs".into(), "a".repeat(64))]),
+        "resident: analysed text differs from the captured revision"
+    );
+}
+
+#[test]
+fn rust_analyzers_command_runs_the_copied_driver_under_the_pinned_toolchain() {
+    use crate::producer::detect::{Declared, Environment, Resolution, Verification};
+    let pin = crate::producer_pin::pinned_producer_by_id("rust-analyzer").unwrap();
+    let row = profiles::row(
+        Target::Real(ProducerName::RustAnalyzer),
+        TrustProfile::Trusted,
+    )
+    .unwrap();
+    let resolution = Resolution {
+        launcher: PathBuf::from("/home/u/.cargo/bin/rustup"),
+        verification: Verification {
+            method: "testStub",
+            observed: String::new(),
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        rustup: None,
+        python3: None,
+    };
+    let declared = Declared::new(&Environment {
+        path: "/usr/bin".into(),
+        home: "/home/u".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let rules = profiles::rules(&row);
+    let command = command(
+        &row,
+        &resolution,
+        &declared,
+        None,
+        &pin,
+        &rules,
+        SERVER_PLACEHOLDER,
+        8192,
+        &rust_driver(),
+    )
+    .unwrap();
+    assert_eq!(
+        command.argv,
+        [
+            "/home/u/.cargo/bin/rustup",
+            "run",
+            crate::producer::detect::rustup_toolchain(&pin),
+            "../driver/trellis-rust-analyzer-driver",
+            "--driver-sha256",
+            &"d".repeat(64),
+        ]
+    );
+    assert_eq!(
+        command.env.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some("{serverDir}/target")
+    );
+}
+
+#[test]
+fn a_copied_rust_driver_must_have_the_verified_hash() {
+    let scratch = tempfile::tempdir().unwrap();
+    let installed = scratch.path().join("installed");
+    fs::write(&installed, b"driver bytes").unwrap();
+    let sha256 = hex::encode(Sha256::digest(b"driver bytes"));
+    let server = scratch.path().join("server");
+    fs::create_dir(&server).unwrap();
+    prepare_dirs(
+        &server,
+        &Driver::RustAnalyzer {
+            path: installed.clone(),
+            sha256,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(server.join("driver").join(RUST_DRIVER_FILE)).unwrap(),
+        b"driver bytes"
+    );
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let error = prepare_dirs(
+        &other,
+        &Driver::RustAnalyzer {
+            path: installed,
+            sha256: "0".repeat(64),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "resident: driver hash mismatch");
 }

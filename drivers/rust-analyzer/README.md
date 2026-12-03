@@ -1,0 +1,43 @@
+# trellis-rust-analyzer-driver
+
+Trellis's resident rust-analyzer driver (#1419). A daemon's automatic `rust-analyzer` runs use
+it, when it is qualified, to keep one analysis warm and emit closed SCIP deltas (#1416) instead of
+a full `rust-analyzer scip .` per edit. Its full emission is byte-identical to the CLI's.
+
+## Sources
+
+- It links rust-analyzer's crates.io `ra_ap_*` crates at the release whose sources equal the
+  pinned toolchain's `src/tools/rust-analyzer`: `0.0.346` for rust 1.99.1 (`58cf8f9c`). Every
+  crate's `src/` was compared with the toolchain's; they differ only in the crate rename.
+- It carries one 14-line patch to `ra_ap_ide`, `ide-compute-only.patch`
+  (`StaticIndex::compute_only`: the CLI's walk, restricted to chosen documents).
+  `tools/resident-ra/build.py prepare` writes the patched crate into `vendor/` from the
+  published `.crate`, after checking its SHA-256.
+- It is its own Cargo workspace. Trellis's `cargo build` and its CI lanes never compile it.
+
+A toolchain re-pin moves `ra_ap_*` to the matching release, updates `RUST_ANALYZER` in
+`src/main.rs`, and re-qualifies the driver.
+
+## Build, release and pin
+
+- **Build:** `python3 tools/resident-ra/build.py build [--target T] [--target-dir D]`. It prints
+  the binary's path and SHA-256.
+- **CI:** a pull request that changes the driver runs `.github/workflows/rust-analyzer-driver.yml`:
+  one Linux build, its tests and lints, and the equality harness on the rust-analyzer fixtures.
+  Trellis's own lanes are unchanged.
+- **Release:** a tag `ra-driver-<first 12 hex of build.py source-hash>` builds the driver for
+  the three release targets (Linux in the glibc 2.31 image), runs the fixture harness on each,
+  and publishes `trellis-rust-analyzer-driver-<target>` with its `.sha256`. Builds are not
+  bit-reproducible, so the pin names these published bytes.
+- **Pin:** run `tools/resident-ra/harness.py` on the published binary with the Trellis checkout
+  and the fixtures, then record rust-analyzer's `deltaMode` in the hardware profile
+  (`driverSourceSha256`, `driverSha256` per target, `rustAnalyzerVersion`, `qualification`;
+  amendment A4). A Trellis release then fetches the pinned binary for each target and ships it
+  beside `trellis`. Without a qualified driver, automatic runs keep `rust-analyzer scip`.
+
+## Protocol
+
+As #1417's resident driver: NDJSON on stdin and stdout, one request at a time. The driver runs
+under `rustup run <toolchain>` in the server's worktree, so it finds the toolchain's
+`rust-analyzer-proc-macro-srv` as the CLI does. See the header of `src/main.rs`. The dependents
+rule is `src/shape.rs` plus the macro-expansion check in `src/main.rs` (amendment A3).

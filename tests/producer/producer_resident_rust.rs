@@ -1,0 +1,374 @@
+//! rust-analyzer's resident runs (#1419) end to end, against the test stub's rust-analyzer
+//! driver mode (`TRELLIS_TEST_RESIDENT_DRIVER=rust`): its echoed hashes are checked against the
+//! captured revision, an in-band cancel it acknowledges keeps the server (A2), a change of the
+//! server's inputs restarts it (Q7), the server takes and keeps the build data (A5), and without
+//! a qualified driver the run keeps its batch command. The runs are ordered by hook points and
+//! file markers, never by sleeping.
+#![cfg(feature = "test-support")]
+use serde_json::{Value, json};
+use std::fs;
+
+use crate::producer_auto::approve;
+use crate::producer_resident_delta::{
+    FAST, PRESLOT, USE, USED, base_runtime, delta_artifact, edit, ended, head_selection, mode,
+    rearm, requests, resident,
+};
+use crate::producer_run::{STUB, World, reply};
+use crate::support::{self, state_dir};
+
+/// A daemon whose stub speaks rust-analyzer's driver protocol, with `hooks` armed and `extra`
+/// in its environment. The stub binary itself stands in for the installed driver binary.
+fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
+    let hooks: Vec<(&str, &str)> = hooks
+        .iter()
+        .map(|hook| match *hook {
+            USE => ("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET", USE),
+            USED => ("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET", USED),
+            _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
+        })
+        .collect();
+    let (name, value) = support::auto_intervals(FAST.0, FAST.1, FAST.2);
+    let driver = support::stub_path().display().to_string();
+    let mut env = vec![
+        (trellis::testing::NATIVE_WATCHER_ENV, "on"),
+        (name.as_str(), value.as_str()),
+        ("TRELLIS_TEST_RESIDENT_DRIVER", "rust"),
+    ];
+    if !extra
+        .iter()
+        .any(|(name, _)| *name == "TRELLIS_TEST_RA_DRIVER")
+    {
+        env.push(("TRELLIS_TEST_RA_DRIVER", driver.as_str()));
+    }
+    env.extend_from_slice(extra);
+    World::with_env(&hooks, &env)
+}
+
+/// A delta artifact for the published head that re-emits `paths`.
+fn delta_artifact_of(world: &World, paths: &[&str]) -> std::path::PathBuf {
+    use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
+    let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
+    let docs: Vec<DocSpec> = paths
+        .iter()
+        .enumerate()
+        .map(|(at, path)| {
+            let symbol = format!("pkg edited{at}.");
+            DocSpec::new(path)
+                .occurrence(&[0, 9, 15], &[], &symbol, 1)
+                .symbol(&symbol, 17, &[])
+        })
+        .collect();
+    let artifact = edit_scip(&fixture.scip_bytes("javascript", &docs), |index| {
+        index.metadata.as_mut().unwrap().project_root = String::new();
+    });
+    let file = world.stub_dir.path().join("delta-both.scip");
+    fs::write(&file, artifact).unwrap();
+    file
+}
+
+fn opted_in(world: &World) {
+    approve(world, &[PRESLOT, USE, USED]);
+    mode(world, None, json!({}));
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+}
+
+/// A first use that emits a full artifact, ended.
+fn first_full_use(world: &World) -> Value {
+    edit(world, "javascript/u00000.js", "function first() { g(); }\n");
+    world.wait_hook(USE);
+    let full = world.artifact(|_| {});
+    mode(world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: full (first use)");
+    records[0].clone()
+}
+
+#[test]
+fn rust_analyzers_server_emits_a_full_first_and_then_a_delta_on_its_base() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+    // The resident emitter's identity: rust-analyzer's driver entry is in the base's runtime.
+    assert_eq!(base_runtime(&world), ["trellis-rust-analyzer-driver"]);
+    let (base, _, _) = head_selection(&world);
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    mode(
+        &world,
+        None,
+        json!({"delta": {"emit": artifact, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: delta");
+    let (_, delta_base, deltas) = head_selection(&world);
+    assert_eq!((delta_base, deltas), (Some(base), 1));
+
+    let requests = requests(&world);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    // A full request carries the step's documents too; rust-analyzer's delta names no
+    // TypeScript.
+    assert_eq!(requests[0]["op"], "full");
+    assert!(requests[0]["changed"].is_array(), "{}", requests[0]);
+    assert_eq!(requests[1]["op"], "delta");
+    assert_eq!(requests[1]["changed"], json!([path]));
+    assert_eq!(requests[1].get("typescript"), None);
+    assert_eq!(resident(&world)["consecutiveFailures"], 0);
+}
+
+#[test]
+fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    // The batch command emits a valid artifact for the fallback.
+    let fallback = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("fallback".into());
+    });
+    mode(
+        &world,
+        Some(fallback),
+        json!({"badEcho": true, "delta": {"emit": artifact, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(
+        records[1]["resident"],
+        "resident: failed (analysed text differs from the captured revision)"
+    );
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server failed", || {
+        status = resident(&world);
+        status["consecutiveFailures"] == 1
+    });
+}
+
+#[test]
+fn an_acknowledged_cancel_keeps_the_server_at_the_cancelled_revision() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    let hung = world.stub_dir.path().join("hung");
+    mode(&world, None, json!({"hangUntilCancel": hung}));
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function second() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    world.release_hook(USE);
+    rearm(&world, USE);
+    trellis::testing::wait_until("the driver received its request", || hung.exists());
+    // A newer head supersedes the run; the driver acknowledges the in-band cancel.
+    let path = "javascript/u00002.js";
+    edit(&world, path, "function third() { g(); }\n");
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "cancelled", "{}", records[1]);
+    assert_eq!(records[1]["errorCode"], "cancelled: superseded");
+
+    // The same server serves the next run, with a delta from the cancelled revision. Its
+    // documents since the base include the cancelled step's.
+    world.wait_hook(USE);
+    let both = ["javascript/u00001.js", path];
+    let artifact = delta_artifact_of(&world, &both);
+    mode(
+        &world,
+        None,
+        json!({"delta": {"emit": artifact, "reemitted": both}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(records[2]["resident"], "resident: delta");
+    let requests = requests(&world);
+    let uses: Vec<&Value> = requests.iter().filter(|r| r["op"] != "cancel").collect();
+    assert_eq!(uses.len(), 3, "{requests:?}");
+    assert_eq!(uses[2]["from"], uses[1]["revision"]);
+    let status = resident(&world);
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["state"], "ready", "{status}");
+    assert!(status["lastExit"].is_null(), "{status}");
+}
+
+#[test]
+fn an_unacknowledged_cancel_stops_the_server_after_the_grace() {
+    let world = world(&[], &[]);
+    opted_in(&world);
+    let hung = world.stub_dir.path().join("hung");
+    // `hang` ignores the in-band cancel.
+    mode(&world, None, json!({"hang": hung}));
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    trellis::testing::wait_until("the driver received its request", || hung.exists());
+    mode(
+        &world,
+        None,
+        json!({"hang": world.stub_dir.path().join("hung-again")}),
+    );
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function second() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "cancelled", "{}", records[0]);
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server stopped", || {
+        status = resident(&world);
+        status["lastExit"]["reason"] == "stopped: use cancelled"
+    });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}
+
+#[test]
+fn a_change_of_the_servers_inputs_restarts_it() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    // A manifest is one of the server's inputs: the next use starts a new server.
+    edit(&world, "package.json", "{\"name\": \"edited\"}\n");
+    world.wait_hook(USE);
+    let full = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("restarted".into());
+    });
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (inputs changed)");
+    let status = resident(&world);
+    assert_eq!(
+        status["lastExit"]["reason"], "stopped: inputs changed",
+        "{status}"
+    );
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["state"], "ready", "{status}");
+}
+
+#[test]
+fn a_server_takes_the_kept_build_data_and_keeps_it_at_a_clean_stop() {
+    let world = world(&[], &[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")]);
+    approve(&world, &[]);
+    let report = world.hook("build-data.report");
+    let runs = || {
+        fs::read_to_string(&report)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let batch = |variant: &str| {
+        let artifact = world.artifact(|index| {
+            index
+                .metadata
+                .as_mut()
+                .unwrap()
+                .tool_info
+                .as_mut()
+                .unwrap()
+                .arguments
+                .push(variant.into());
+        });
+        world.mode(json!({"emit": artifact, "buildData": report, "driver": {"buildData": report}}));
+    };
+    // A batch run keeps its target directory.
+    batch("kept-by-a-run");
+    let run = reply(&world.run(&[]));
+    assert_eq!(run["outcome"], "imported", "{run}");
+    assert_eq!(runs(), 1);
+
+    // The server starts on it.
+    let full = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("resident".into());
+    });
+    world.mode(json!({"driver": {"buildData": report, "full": {"emit": full}}}));
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(runs(), 2, "the server started on the kept build data");
+
+    // A clean stop keeps it again, for the next batch run.
+    support::enable_auto(&world.checkout.root, STUB, "resident = false");
+    trellis::testing::wait_until("the server stopped", || {
+        resident(&world)["lastExit"]["reason"] == "stopped: not retained"
+    });
+    let kept = state_dir(&world.checkout).join("build-data");
+    assert!(kept.exists());
+    batch("after-the-server");
+    let run = reply(&world.run(&[]));
+    assert_eq!(run["outcome"], "imported", "{run}");
+    assert_eq!(runs(), 3, "the batch run reused the server's build data");
+}
+
+#[test]
+fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
+    let world = world(
+        &[],
+        &[(
+            "TRELLIS_TEST_RA_DRIVER",
+            "/nonexistent/trellis-rust-analyzer-driver",
+        )],
+    );
+    approve(&world, &[]);
+    world.emitting_variant(1);
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: no driver");
+    assert!(requests(&world).is_empty());
+}

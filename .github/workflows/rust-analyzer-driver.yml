@@ -1,0 +1,137 @@
+name: rust-analyzer driver
+# The resident rust-analyzer driver (#1419) is its own Cargo workspace, so no Trellis lane ever
+# compiles rust-analyzer. A pull request that changes it builds it once, on Linux, and runs its
+# tests, its lints and the equality harness on the rust-analyzer fixtures. A tag
+# `ra-driver-<first 12 hex of tools/resident-ra/build.py source-hash>` builds it for the three
+# release targets, runs the same harness on each, and publishes the binaries. A pin then records
+# their hashes once the full harness qualifies them (#1419 amendment A4); Trellis releases carry
+# the pinned binary beside `trellis`.
+on:
+  pull_request:
+    paths:
+      - 'drivers/rust-analyzer/**'
+      - 'tools/resident-ra/**'
+      - '.github/workflows/rust-analyzer-driver.yml'
+  push:
+    tags: ['ra-driver-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rust-analyzer-driver-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  FIXTURES: >-
+    --corpus targets=tests/fixtures/scip-rust-analyzer-targets/workspace
+    --corpus packages=tests/fixtures/scip-rust-analyzer-packages/workspace
+    --corpus dispatch=tests/fixtures/scip-rust-analyzer-dispatch/workspace
+    --corpus inheritance=tests/fixtures/scip-rust-analyzer-inheritance/workspace
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install the pinned toolchain and its rust-analyzer
+        run: |
+          rustup show active-toolchain
+          rustup component add rust-analyzer rustfmt clippy --toolchain 1.99.1
+      - name: Build
+        run: python3 tools/resident-ra/build.py build --target-dir target-driver
+      - name: Lint and test
+        env:
+          CARGO_TARGET_DIR: target-driver
+        run: |
+          cargo fmt --manifest-path drivers/rust-analyzer/Cargo.toml -- --check
+          cargo clippy --locked --release --all-targets --manifest-path drivers/rust-analyzer/Cargo.toml -- -D warnings
+          cargo test --locked --release --manifest-path drivers/rust-analyzer/Cargo.toml
+      - name: Equality harness on the fixtures
+        run: >-
+          python3 -I tools/resident-ra/harness.py --driver target-driver/release/trellis-rust-analyzer-driver
+          --toolchain 1.99.1 --out harness.json --scratch "$RUNNER_TEMP/harness" $FIXTURES
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: harness-pull-request
+          path: harness.json
+          if-no-files-found: ignore
+
+  release:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Check the tag names these driver sources
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test "$TAG" = "ra-driver-$(python3 tools/resident-ra/build.py source-hash | cut -c1-12)"
+      - name: Install the pinned toolchain and its rust-analyzer
+        run: |
+          rustup show active-toolchain
+          rustup component add rust-analyzer --toolchain 1.99.1
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: python3 tools/resident-ra/build.py build --target ${{ matrix.target }} --target-dir target-driver
+      # Linux binaries link against glibc 2.31, as Trellis's own release does.
+      - name: Build (Linux, glibc 2.31)
+        if: runner.os == 'Linux'
+        run: |
+          docker build -f tools/release-linux.Dockerfile -t trellis-release-glibc231 .
+          docker run --rm -v "$PWD:/work" -e CARGO_BUILD_JOBS=2 trellis-release-glibc231 python3 tools/resident-ra/build.py build --target ${{ matrix.target }} --target-dir target-driver
+      - name: Equality harness on the fixtures
+        run: >-
+          python3 -I tools/resident-ra/harness.py --driver target-driver/${{ matrix.target }}/release/trellis-rust-analyzer-driver
+          --toolchain 1.99.1 --out harness-${{ matrix.target }}.json --scratch "$RUNNER_TEMP/harness" $FIXTURES
+      - name: Name the binary by target
+        shell: bash
+        run: |
+          mkdir dist
+          cp target-driver/${{ matrix.target }}/release/trellis-rust-analyzer-driver dist/trellis-rust-analyzer-driver-${{ matrix.target }}
+          (cd dist && shasum -a 256 trellis-rust-analyzer-driver-${{ matrix.target }} > trellis-rust-analyzer-driver-${{ matrix.target }}.sha256)
+          cp harness-${{ matrix.target }}.json dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: driver-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: driver-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the driver release
+        run: |
+          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
+            --notes "Trellis's resident rust-analyzer driver (#1419), built from drivers/rust-analyzer at this tag for rust-analyzer 1.99.1. Each binary passed the equality harness on the rust-analyzer fixtures; a pin records the hashes it qualifies." \
+            dist/*

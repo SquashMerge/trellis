@@ -1,0 +1,891 @@
+//! Trellis's resident rust-analyzer driver (#1419). Trellis releases it per target, pins its
+//! SHA-256, and runs it as a resident server under `rustup run <pinned toolchain>` in the
+//! server's private worktree, with the batch row's environment. It loads the workspace as
+//! `rust-analyzer scip .` does, keeps the analysis warm, and emits SCIP for every document (a
+//! full emission, byte-identical to the CLI's) or for the documents a body-only step can change
+//! (a closed delta under #1416).
+//!
+//! Protocol (as #1417's, one NDJSON request at a time on stdin, one reply on stdout; stdout
+//! carries only protocol lines, everything else goes to stderr):
+//! - `ready`, once the workspace is loaded: `{driverSha256, rustAnalyzer}`.
+//! - `full`: apply the step's `changed`, `added` and `deleted` documents, then emit every
+//!   document as the CLI does.
+//! - `delta`: move from `from` to `revision` and emit the documents changed since `base`, or
+//!   escalate to a full emission when the dependents rule cannot bound the step.
+//! - `cancel` (`{op: "cancel", id}`): stop the request in flight; it answers `cancelled`.
+//!
+//! Every `done` reply echoes the SHA-256 of each document text it analysed, so Trellis can check
+//! it against the captured revision. End of input exits 0; a malformed request or an internal
+//! failure answers `error` and exits 2.
+
+mod emit;
+mod shape;
+
+use anyhow::{Context, Result, anyhow, bail};
+use ide::{AnalysisHost, Edition};
+use load_cargo::{LoadCargoConfig, ProcMacroServerChoice, ProjectFolders, SourceRootConfig};
+use project_model::{ProjectManifest, ProjectWorkspace, ProjectWorkspaceKind, TargetKind};
+use rust_analyzer::config::{Config, ConfigChange};
+use rustc_hash::{FxHashMap, FxHashSet};
+use scip::types as scip_types;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use syntax::{AstNode, ast};
+use vfs::{AbsPathBuf, FileId, VfsPath};
+
+/// The pinned toolchain's rust-analyzer, as `rust-analyzer --version` and the CLI's SCIP
+/// metadata name it.
+pub const RUST_ANALYZER: &str = "1.99.1 (58cf8f9c 2026-10-13)";
+const PROTOCOL: u64 = 1;
+const MAX_LINE: usize = 1024 * 1024;
+/// Revisions whose step sets the driver keeps, as #1417's driver does.
+const MAX_HISTORY: usize = 64;
+/// How deep a changed body's macro calls are expanded before the step escalates.
+const MAX_EXPANSION_DEPTH: usize = 16;
+const MAX_EXPANSIONS: usize = 4096;
+
+/// The protocol's stdout, kept apart from fd 1, which is pointed at stderr so that nothing
+/// rust-analyzer prints can reach the protocol.
+static PROTOCOL_OUT: OnceLock<Mutex<File>> = OnceLock::new();
+
+fn send(reply: Value) {
+    let mut line = serde_json::to_vec(&reply).expect("reply");
+    line.push(b'\n');
+    let out = PROTOCOL_OUT.get().expect("protocol output");
+    let mut out = out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+
+fn fail(id: Option<&str>, code: &str, message: &str) -> ! {
+    let message: String = message.chars().take(4096).collect();
+    send(json!({"v": PROTOCOL, "id": id, "type": "error", "code": code, "message": message}));
+    std::process::exit(2);
+}
+
+fn main() {
+    // SAFETY: plain descriptor duplication before any other thread exists.
+    let protocol = unsafe {
+        let fd = libc::dup(1);
+        if fd < 0 || libc::dup2(2, 1) < 0 {
+            eprintln!("driver: cannot separate the protocol output");
+            std::process::exit(2);
+        }
+        File::from_raw_fd(fd)
+    };
+    let _ = PROTOCOL_OUT.set(Mutex::new(protocol));
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|at| args.get(at + 1).cloned())
+    };
+    let Some(driver_sha256) = arg("--driver-sha256") else {
+        fail(None, "usage", "--driver-sha256 is required");
+    };
+    let mut driver = match Driver::load(arg("--config-path")) {
+        Ok(driver) => driver,
+        Err(error) => fail(None, "load", &format!("{error:#}")),
+    };
+    send(json!({
+        "v": PROTOCOL,
+        "type": "ready",
+        "driverSha256": driver_sha256,
+        "rustAnalyzer": RUST_ANALYZER,
+    }));
+    let (sender, receiver) = mpsc::channel();
+    let reader = sender.clone();
+    std::thread::spawn(move || read_requests(reader));
+    loop {
+        match receiver.recv() {
+            Ok(Message::Request(line)) => driver.handle(&line, &receiver, &sender),
+            Ok(Message::Cancel(_)) => {} // nothing in flight
+            Ok(Message::Done(_)) => fail(None, "internal", "a result with no request"),
+            Ok(Message::Bad(reason)) => fail(None, "request", &reason),
+            Ok(Message::End) | Err(_) => std::process::exit(0),
+        }
+    }
+}
+
+enum Message {
+    Request(String),
+    Cancel(String),
+    Bad(String),
+    End,
+    Done(Box<std::thread::Result<emit::Emitted>>),
+}
+
+/// Read protocol lines from stdin. A cancel is passed on at once, so it reaches the main thread
+/// while a request is in flight.
+fn read_requests(sender: mpsc::Sender<Message>) {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    loop {
+        let mut line = Vec::new();
+        let read = (&mut input)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line);
+        let message = match read {
+            Ok(0) | Err(_) => Message::End,
+            Ok(_) if line.last() != Some(&b'\n') => {
+                if line.len() > MAX_LINE {
+                    Message::Bad("request line over 1 MiB".to_owned())
+                } else {
+                    Message::End
+                }
+            }
+            Ok(_) => {
+                line.pop();
+                match String::from_utf8(line) {
+                    Err(_) => Message::Bad("request is not UTF-8".to_owned()),
+                    Ok(text) if text.trim().is_empty() => continue,
+                    Ok(text) => match serde_json::from_str::<Value>(&text) {
+                        Ok(value) if value["op"] == "cancel" => match value["id"].as_str() {
+                            Some(id) => Message::Cancel(id.to_owned()),
+                            None => Message::Bad("invalid cancel".to_owned()),
+                        },
+                        _ => Message::Request(text),
+                    },
+                }
+            }
+        };
+        let end = matches!(message, Message::End | Message::Bad(_));
+        if sender.send(message).is_err() || end {
+            return;
+        }
+    }
+}
+
+/// One parsed request.
+struct Request {
+    id: String,
+    op: Op,
+    revision: String,
+    project_root: String,
+    output: String,
+    changed: Vec<String>,
+    added: Vec<String>,
+    deleted: Vec<String>,
+    from: Option<String>,
+    base: Option<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Op {
+    Full,
+    Delta,
+}
+
+fn text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty() && text.len() <= 4096)
+        .map(str::to_owned)
+}
+
+fn relative_paths(value: &Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    items
+        .iter()
+        .map(|item| {
+            let path = item.as_str()?;
+            let valid = !path.is_empty()
+                && !path.starts_with('/')
+                && !path.split('/').any(|part| part == ".." || part.is_empty());
+            valid.then(|| path.to_owned())
+        })
+        .collect()
+}
+
+fn output_name(value: &Value) -> Option<String> {
+    let output = value.as_str()?;
+    let name = output.strip_prefix("out/")?.strip_suffix(".scip")?;
+    let valid = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    valid.then(|| output.to_owned())
+}
+
+fn parse(line: &str) -> Option<Request> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value["v"] != PROTOCOL {
+        return None;
+    }
+    let op = match value["op"].as_str()? {
+        "full" => Op::Full,
+        "delta" => Op::Delta,
+        _ => return None,
+    };
+    let request = Request {
+        id: text(&value["id"])?,
+        op,
+        revision: text(&value["revision"])?,
+        project_root: text(&value["projectRoot"])?,
+        output: output_name(&value["output"])?,
+        changed: relative_paths(&value["changed"])?,
+        added: relative_paths(&value["added"])?,
+        deleted: relative_paths(&value["deleted"])?,
+        from: text(&value["from"]),
+        base: text(&value["base"]),
+    };
+    if op == Op::Delta && (request.from.is_none() || request.base.is_none()) {
+        return None;
+    }
+    Some(request)
+}
+
+/// The step history and per-document outputs since the last full emission.
+struct Emission {
+    /// The revision the driver is at.
+    revision: String,
+    /// Revision X -> the documents changed from X to `revision` (at most [`MAX_HISTORY`]).
+    history: VecDeque<(String, FxHashSet<FileId>)>,
+    /// The last full emission's document order and the symbols each document added.
+    order: Arc<emit::Order>,
+    /// Document -> its output at `revision`, for every document emitted since the last full
+    /// emission and not changed since (`None`: no occurrence).
+    outputs: FxHashMap<FileId, Option<scip_types::Document>>,
+}
+
+/// Why a delta step became a full emission.
+struct Escalation(String);
+
+struct Driver {
+    host: AnalysisHost,
+    vfs: vfs::Vfs,
+    root: AbsPathBuf,
+    load: Vec<vfs::loader::Entry>,
+    source_root_config: SourceRootConfig,
+    /// The workspace's targets by root file: a document belongs to a delta only through targets
+    /// of these kinds.
+    targets: FxHashMap<AbsPathBuf, TargetKind>,
+    state: Option<Emission>,
+}
+
+impl Driver {
+    /// Load the workspace in the current directory exactly as `rust-analyzer scip .` does.
+    fn load(config_path: Option<String>) -> Result<Self> {
+        let root = AbsPathBuf::assert_utf8(std::env::current_dir()?.join(".")).normalize();
+        let mut config = Config::new(
+            root.clone(),
+            lsp_types::ClientCapabilities::default(),
+            vec![],
+            None,
+        );
+        if let Some(path) = config_path {
+            let mut file = std::io::BufReader::new(File::open(path)?);
+            let json = serde_json::from_reader(&mut file)?;
+            let mut change = ConfigChange::default();
+            change.change_client_config(json);
+            (config, _, _) = config.apply_change(change);
+        }
+        let load_config = LoadCargoConfig {
+            load_out_dirs_from_check: true,
+            with_proc_macro_server: ProcMacroServerChoice::Sysroot,
+            prefill_caches: true,
+            num_worker_threads: num_cpus::get_physical(),
+            proc_macro_processes: config.proc_macro_num_processes(),
+        };
+        let cargo_config = config.cargo(None);
+        let progress = &|message| eprintln!("driver: Loading {message}");
+        // load_cargo::load_workspace_at, keeping the workspace for its targets and folders.
+        let manifest = ProjectManifest::discover_single(&root)?;
+        let mut workspace = ProjectWorkspace::load(manifest, &cargo_config, progress)?;
+        let build_scripts = workspace.run_build_scripts(&cargo_config, progress)?;
+        if let Some(error) = build_scripts.error() {
+            eprintln!("driver: build scripts: {error}");
+        }
+        workspace.set_build_scripts(build_scripts);
+        let folders = ProjectFolders::new(std::slice::from_ref(&workspace), &[], None);
+        let mut targets = FxHashMap::default();
+        if let ProjectWorkspaceKind::Cargo { cargo, .. } = &workspace.kind {
+            for package in cargo.packages() {
+                if !cargo[package].is_local {
+                    continue;
+                }
+                for &target in &cargo[package].targets {
+                    targets.insert(cargo[target].root.clone(), cargo[target].kind);
+                }
+            }
+        }
+        let (db, vfs, _proc_macros) =
+            load_cargo::load_workspace(workspace, &cargo_config.extra_env, &load_config)?;
+        Ok(Self {
+            host: AnalysisHost::with_database(db),
+            vfs,
+            root,
+            load: folders.load,
+            source_root_config: folders.source_root_config,
+            targets,
+            state: None,
+        })
+    }
+
+    fn absolute(&self, relative: &str) -> AbsPathBuf {
+        self.root.join(relative)
+    }
+
+    fn file_id(&self, relative: &str) -> Option<FileId> {
+        let path = VfsPath::from(self.absolute(relative));
+        match self.vfs.file_id(&path) {
+            Some((file_id, vfs::FileExcluded::No)) => Some(file_id),
+            _ => None,
+        }
+    }
+
+    /// Every workspace file's path relative to the root, as the CLI's `get_relative_filepath`.
+    fn paths(&self) -> FxHashMap<FileId, String> {
+        self.vfs
+            .iter()
+            .filter_map(|(file_id, path)| {
+                let relative = path.as_path()?.strip_prefix(&self.root)?;
+                Some((file_id, relative.as_str().to_owned()))
+            })
+            .collect()
+    }
+
+    /// Re-read the step's documents from the worktree and apply them. An added document is
+    /// loaded only where the workspace's folders would load it.
+    fn apply(&mut self, request: &Request) -> Result<()> {
+        for relative in request.changed.iter().chain(&request.added) {
+            let path = self.absolute(relative);
+            let known = self.file_id(relative).is_some();
+            if !known && !self.load.iter().any(|entry| entry.contains_file(&path)) {
+                continue;
+            }
+            let bytes = std::fs::read(&path).with_context(|| format!("read {relative}"))?;
+            self.vfs.set_file_contents(VfsPath::from(path), Some(bytes));
+        }
+        for relative in &request.deleted {
+            if self.file_id(relative).is_some() {
+                self.vfs
+                    .set_file_contents(VfsPath::from(self.absolute(relative)), None);
+            }
+        }
+        let mut change = hir::ChangeWithProcMacros::default();
+        let changes = self.vfs.take_changes();
+        let structural = changes
+            .values()
+            .any(|file| matches!(file.change, vfs::Change::Create(..) | vfs::Change::Delete));
+        for (_, file) in changes {
+            match file.change {
+                vfs::Change::Create(bytes, _) | vfs::Change::Modify(bytes, _) => {
+                    change.change_file(file.file_id, String::from_utf8(bytes).ok())
+                }
+                vfs::Change::Delete => change.change_file(file.file_id, None),
+            }
+        }
+        if structural {
+            change.set_roots(self.source_root_config.partition(&self.vfs));
+        }
+        self.host.apply_change(change);
+        Ok(())
+    }
+
+    /// The SHA-256 of the text the driver holds for each of `files`, by relative path.
+    fn hashes(&self, files: &[FileId], paths: &FxHashMap<FileId, String>) -> Result<Vec<Value>> {
+        let analysis = self.host.analysis();
+        let mut out: Vec<(String, String)> = Vec::new();
+        for file_id in files {
+            let Some(path) = paths.get(file_id) else {
+                continue;
+            };
+            let text = analysis
+                .file_text(*file_id)
+                .map_err(|_| anyhow!("cancelled"))?;
+            out.push((path.clone(), hex(&Sha256::digest(text.as_bytes()))));
+        }
+        out.sort();
+        out.dedup();
+        Ok(out
+            .into_iter()
+            .map(|(path, sha256)| json!({"path": path, "sha256": sha256}))
+            .collect())
+    }
+
+    fn handle(
+        &mut self,
+        line: &str,
+        receiver: &mpsc::Receiver<Message>,
+        sender: &mpsc::Sender<Message>,
+    ) {
+        let Some(request) = parse(line) else {
+            fail(None, "request", "invalid request");
+        };
+        let result = match request.op {
+            Op::Full => self.full(&request, None, receiver, sender),
+            Op::Delta => self.delta(&request, receiver, sender),
+        };
+        if let Err(error) = result {
+            fail(Some(&request.id), "internal", &format!("{error:#}"));
+        }
+    }
+
+    /// Run `job` on a worker thread. The main thread meanwhile watches for a cancel of
+    /// `request` (or the end of input) and then cancels rust-analyzer's queries.
+    fn run(
+        &mut self,
+        job: emit::Job,
+        request: &Request,
+        receiver: &mpsc::Receiver<Message>,
+        sender: &mpsc::Sender<Message>,
+    ) -> Result<Option<emit::Emitted>> {
+        let cancel = job.cancel.clone();
+        let worker = sender.clone();
+        let handle = std::thread::Builder::new()
+            .name("emit".to_owned())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::emit(&job)));
+                drop(job);
+                let _ = worker.send(Message::Done(Box::new(result)));
+            })?;
+        let mut end = false;
+        let result = loop {
+            match receiver.recv() {
+                Ok(Message::Done(result)) => break *result,
+                Ok(Message::Cancel(id)) if id == request.id => {
+                    cancel.store(true, Ordering::SeqCst);
+                    // Waits until the worker's snapshot is dropped, which unwinds it.
+                    self.host.trigger_cancellation();
+                }
+                Ok(Message::Cancel(_)) => {}
+                Ok(Message::Request(_)) => fail(
+                    Some(&request.id),
+                    "request",
+                    "a request while one is in flight",
+                ),
+                Ok(Message::Bad(reason)) => fail(Some(&request.id), "request", &reason),
+                Ok(Message::End) | Err(_) => {
+                    end = true;
+                    cancel.store(true, Ordering::SeqCst);
+                    self.host.trigger_cancellation();
+                }
+            }
+        };
+        let _ = handle.join();
+        if end {
+            std::process::exit(0);
+        }
+        match result {
+            Ok(emitted) => Ok(Some(emitted)),
+            Err(_) if cancel.load(Ordering::SeqCst) => Ok(None),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "emission panicked".to_owned());
+                Err(anyhow!("emission failed: {message}"))
+            }
+        }
+    }
+
+    fn write_output(&self, request: &Request, index: scip_types::Index) -> Result<()> {
+        use protobuf::Message as _;
+        let bytes = index.write_to_bytes().context("encode the index")?;
+        let path = self
+            .root
+            .as_path()
+            .parent()
+            .ok_or_else(|| anyhow!("the worktree has no parent"))?
+            .join(&request.output);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("create {}", request.output))?;
+        file.write_all(&bytes).context("write the index")
+    }
+
+    /// A full emission at `request.revision`, asked for or escalated for `reason`.
+    fn full(
+        &mut self,
+        request: &Request,
+        reason: Option<String>,
+        receiver: &mpsc::Receiver<Message>,
+        sender: &mpsc::Sender<Message>,
+    ) -> Result<()> {
+        // Applying is idempotent, so an escalated delta's step may be applied again.
+        self.apply(request)?;
+        self.state = None;
+        let paths = Arc::new(self.paths());
+        let job = emit::Job {
+            analysis: self.host.analysis(),
+            paths: paths.clone(),
+            workspace_root: self.root.clone(),
+            only: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let Some(emitted) = self.run(job, request, receiver, sender)? else {
+            send(json!({"v": PROTOCOL, "id": request.id, "type": "cancelled", "revision": null}));
+            return Ok(());
+        };
+        let analysed: Vec<FileId> = paths
+            .iter()
+            .filter(|(_, path)| path.ends_with(".rs"))
+            .map(|(file_id, _)| *file_id)
+            .collect();
+        let documents = self.hashes(&analysed, &paths)?;
+        let mut emitted_paths = Vec::new();
+        let mut written = Vec::new();
+        let mut outputs = FxHashMap::default();
+        for (file_id, document) in &emitted.documents {
+            if let Some(document) = document {
+                emitted_paths.push(document.relative_path.clone());
+                written.push(document.clone());
+            }
+            outputs.insert(*file_id, document.clone());
+        }
+        if written.is_empty() {
+            bail!("no files got indexed");
+        }
+        self.write_output(
+            request,
+            scip_types::Index {
+                metadata: Some(emit::metadata(&request.project_root)).into(),
+                documents: written,
+                external_symbols: emitted.external_symbols,
+                special_fields: Default::default(),
+            },
+        )?;
+        self.state = Some(Emission {
+            revision: request.revision.clone(),
+            history: VecDeque::from([(request.revision.clone(), FxHashSet::default())]),
+            order: Arc::new(emitted.added),
+            outputs,
+        });
+        let mut reply = json!({
+            "v": PROTOCOL,
+            "id": request.id,
+            "type": "done",
+            "mode": "full",
+            "rustAnalyzer": RUST_ANALYZER,
+            "emitted": emitted_paths,
+            "documents": documents,
+        });
+        if let Some(reason) = reason {
+            reply["reason"] = json!(reason);
+        }
+        send(reply);
+        Ok(())
+    }
+
+    fn delta(
+        &mut self,
+        request: &Request,
+        receiver: &mpsc::Receiver<Message>,
+        sender: &mpsc::Sender<Message>,
+    ) -> Result<()> {
+        let from = request.from.as_deref().unwrap_or_default();
+        match &self.state {
+            Some(state) if state.revision == from => {}
+            state => {
+                let revision = state.as_ref().map(|state| state.revision.clone());
+                send(
+                    json!({"v": PROTOCOL, "id": request.id, "type": "stateMismatch", "revision": revision}),
+                );
+                return Ok(());
+            }
+        }
+        let decided = self.step(request);
+        let changed = match decided {
+            Ok(changed) => changed,
+            Err(Escalation(reason)) => {
+                return self.full(request, Some(reason), receiver, sender);
+            }
+        };
+        // The step is applied: whatever happens next, the driver is at `revision`.
+        let state = self.state.as_mut().expect("checked above");
+        for (_, affected) in state.history.iter_mut() {
+            affected.extend(changed.iter().copied());
+        }
+        state
+            .history
+            .retain(|(revision, _)| *revision != request.revision);
+        state
+            .history
+            .push_back((request.revision.clone(), FxHashSet::default()));
+        while state.history.len() > MAX_HISTORY {
+            state.history.pop_front();
+        }
+        state.revision = request.revision.clone();
+        for file_id in &changed {
+            state.outputs.remove(file_id);
+        }
+        let base = request.base.as_deref().unwrap_or_default();
+        let Some(affected) = state
+            .history
+            .iter()
+            .find(|(revision, _)| revision == base)
+            .map(|(_, affected)| affected.clone())
+        else {
+            return self.full(request, Some("unknown base".to_owned()), receiver, sender);
+        };
+        let order = state.order.clone();
+        if order.iter().all(|(file_id, _)| affected.contains(file_id)) {
+            return self.full(
+                request,
+                Some("everything affected".to_owned()),
+                receiver,
+                sender,
+            );
+        }
+        let missing: FxHashSet<FileId> = affected
+            .iter()
+            .filter(|file_id| !state.outputs.contains_key(file_id))
+            .copied()
+            .collect();
+        let paths = Arc::new(self.paths());
+        if !missing.is_empty() {
+            let job = emit::Job {
+                analysis: self.host.analysis(),
+                paths: paths.clone(),
+                workspace_root: self.root.clone(),
+                only: Some(missing.clone()),
+                seed: Some(order.clone()),
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let Some(emitted) = self.run(job, request, receiver, sender)? else {
+                send(
+                    json!({"v": PROTOCOL, "id": request.id, "type": "cancelled", "revision": request.revision}),
+                );
+                return Ok(());
+            };
+            let state = self.state.as_mut().expect("checked above");
+            for (file_id, document) in emitted.documents {
+                state.outputs.insert(file_id, document);
+            }
+            if missing
+                .iter()
+                .any(|file_id| !state.outputs.contains_key(file_id))
+            {
+                return self.full(request, Some("replay state".to_owned()), receiver, sender);
+            }
+        }
+        let state = self.state.as_ref().expect("checked above");
+        let mut reemitted = BTreeSet::new();
+        let mut emitted = Vec::new();
+        let mut written = Vec::new();
+        for (file_id, _) in order.iter() {
+            if !affected.contains(file_id) {
+                continue;
+            }
+            let Some(path) = paths.get(file_id) else {
+                continue;
+            };
+            reemitted.insert(path.clone());
+            if let Some(Some(document)) = state.outputs.get(file_id) {
+                emitted.push(path.clone());
+                written.push(document.clone());
+            }
+        }
+        if written.is_empty() {
+            return self.full(request, Some("empty delta".to_owned()), receiver, sender);
+        }
+        let mut analysed: Vec<FileId> = changed.iter().copied().collect();
+        analysed.extend(missing);
+        let documents = self.hashes(&analysed, &paths)?;
+        self.write_output(
+            request,
+            scip_types::Index {
+                metadata: Some(emit::metadata(&request.project_root)).into(),
+                documents: written,
+                external_symbols: Vec::new(),
+                special_fields: Default::default(),
+            },
+        )?;
+        send(json!({
+            "v": PROTOCOL,
+            "id": request.id,
+            "type": "done",
+            "mode": "delta",
+            "rustAnalyzer": RUST_ANALYZER,
+            "reemitted": reemitted,
+            "emitted": emitted,
+            "documents": documents,
+        }));
+        Ok(())
+    }
+
+    /// Apply a delta step, deciding first whether the dependents rule bounds it: every changed
+    /// document keeps its shape, belongs only to lib, bin, test, example or bench targets, and
+    /// no changed body's macro calls expand to an item, before or after. Returns the changed
+    /// documents, or why the step escalates (the step is applied either way).
+    fn step(&mut self, request: &Request) -> std::result::Result<FxHashSet<FileId>, Escalation> {
+        let escalate = |reason: &str| Escalation(reason.to_owned());
+        if !request.added.is_empty() || !request.deleted.is_empty() {
+            self.apply(request)
+                .map_err(|e| escalate(&format!("{e:#}")))?;
+            return Err(escalate("documents added or deleted"));
+        }
+        let mut verdict = Ok(());
+        let mut changed = FxHashSet::default();
+        // (file, changed bodies' ranges after the step)
+        let mut bodies_after: Vec<(FileId, Vec<syntax::TextRange>)> = Vec::new();
+        for relative in &request.changed {
+            let Some(file_id) = self.file_id(relative) else {
+                verdict = Err(escalate("document outside the workspace"));
+                break;
+            };
+            let edition = match self.crate_edition(file_id) {
+                Ok(edition) => edition,
+                Err(reason) => {
+                    verdict = Err(escalate(reason));
+                    break;
+                }
+            };
+            let old = match self.host.analysis().file_text(file_id) {
+                Ok(text) => text.to_string(),
+                Err(_) => {
+                    verdict = Err(escalate("cancelled"));
+                    break;
+                }
+            };
+            let new = match std::fs::read(self.absolute(relative)).map(String::from_utf8) {
+                Ok(Ok(text)) => text,
+                _ => {
+                    verdict = Err(escalate("unreadable document"));
+                    break;
+                }
+            };
+            changed.insert(file_id);
+            if old == new {
+                continue;
+            }
+            let (before, after) = match (shape::shape(&old, edition), shape::shape(&new, edition)) {
+                (Ok(before), Ok(after)) => (before, after),
+                (Err(reason), _) | (_, Err(reason)) => {
+                    verdict = Err(escalate(reason));
+                    break;
+                }
+            };
+            if !before.same(&after) || before.bodies.len() != after.bodies.len() {
+                verdict = Err(escalate("shape changed"));
+                break;
+            }
+            let mut ranges = Vec::new();
+            for (old_body, new_body) in before.bodies.iter().zip(&after.bodies) {
+                if old_body.text == new_body.text {
+                    continue;
+                }
+                if let Err(reason) = self.check_macros(file_id, old_body.range) {
+                    verdict = Err(escalate(reason));
+                    break;
+                }
+                ranges.push(new_body.range);
+            }
+            if verdict.is_err() {
+                break;
+            }
+            bodies_after.push((file_id, ranges));
+        }
+        self.apply(request)
+            .map_err(|e| escalate(&format!("{e:#}")))?;
+        verdict?;
+        for (file_id, ranges) in bodies_after {
+            for range in ranges {
+                self.check_macros(file_id, range).map_err(escalate)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The edition of the crates `file_id` belongs to, when every one of them is a lib, bin,
+    /// test, example or bench target of a local package (not a build script, not a proc macro).
+    fn crate_edition(&self, file_id: FileId) -> std::result::Result<Edition, &'static str> {
+        let db = self.host.raw_database();
+        let crates = self
+            .host
+            .analysis()
+            .crates_for(file_id)
+            .map_err(|_| "cancelled")?;
+        let mut edition = None;
+        if crates.is_empty() {
+            return Err("not a module");
+        }
+        for krate in crates {
+            let data = krate.data(db);
+            if data.is_proc_macro {
+                return Err("proc-macro crate");
+            }
+            let root = self.vfs.file_path(data.root_file_id);
+            let kind = root
+                .as_path()
+                .and_then(|path| self.targets.get(&path.to_path_buf()))
+                .ok_or("not a workspace target")?;
+            match kind {
+                TargetKind::Lib {
+                    is_proc_macro: false,
+                }
+                | TargetKind::Bin
+                | TargetKind::Test
+                | TargetKind::Example
+                | TargetKind::Bench => {}
+                _ => return Err("build script or other target"),
+            }
+            edition.get_or_insert(data.edition);
+        }
+        edition.ok_or("not a module")
+    }
+
+    /// Whether the macro calls in the body at `range` of `file_id`, in the database's current
+    /// state, expand (recursively) to no item. An unresolved call counts as one.
+    fn check_macros(
+        &self,
+        file_id: FileId,
+        range: syntax::TextRange,
+    ) -> std::result::Result<(), &'static str> {
+        let db = self.host.raw_database();
+        hir::attach_db(db, || {
+            let sema = hir::Semantics::new(db);
+            let file = sema.parse_guess_edition(file_id);
+            let body = file
+                .syntax()
+                .descendants()
+                .find(|node| {
+                    node.kind() == syntax::SyntaxKind::BLOCK_EXPR && node.text_range() == range
+                })
+                .ok_or("body not found")?;
+            let mut queue: Vec<(ast::MacroCall, usize)> = body
+                .descendants()
+                .filter_map(ast::MacroCall::cast)
+                .map(|call| (call, 0))
+                .collect();
+            let mut expanded = 0;
+            while let Some((call, depth)) = queue.pop() {
+                expanded += 1;
+                if depth >= MAX_EXPANSION_DEPTH || expanded > MAX_EXPANSIONS {
+                    return Err("macro expansion too deep");
+                }
+                let expansion = sema.expand_macro_call(&call).ok_or("unresolved macro")?;
+                for node in expansion.value.descendants() {
+                    if shape::is_item(&node) {
+                        return Err("macro expands to an item");
+                    }
+                    if let Some(nested) = ast::MacroCall::cast(node) {
+                        queue.push((nested, depth + 1));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

@@ -3,8 +3,10 @@
 //! row's command, the driver's ready handshake, one NDJSON request and its bounded reply, the
 //! server's `worktree.json`, and the decision whether a use asks for a delta or a full emission.
 //!
-//! The driver is `drivers/scip-typescript-resident.cjs`, compiled in. The test stub speaks the
-//! same protocol under test-support.
+//! scip-typescript's driver is `drivers/scip-typescript-resident.cjs`, compiled in.
+//! rust-analyzer's (#1419) is the released `trellis-rust-analyzer-driver` binary beside
+//! `trellis`, pinned per target by the pin's qualified delta mode; without a qualified one the
+//! run keeps its batch command. The test stub speaks both protocols under test-support.
 use super::detect::{Declared, Resolution};
 use super::profiles::{self, CommandSpec, Row, Rules, Stub, Target};
 use super::resident::{Handshake, ServerIo};
@@ -17,12 +19,13 @@ use crate::scip_admission::PinnedProducer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
     io::{BufRead, Read, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The driver's file name under a server's `driver/`.
@@ -42,20 +45,129 @@ const PROTOCOL: u64 = 1;
 /// command (owner ruling, #1417 question 6).
 pub const PROJECT_REFERENCES: &str = "resident: project references unsupported";
 
+/// rust-analyzer's driver binary, beside `trellis` and in a server's `driver/` (#1419).
+pub const RUST_DRIVER_FILE: &str = "trellis-rust-analyzer-driver";
+/// The name of rust-analyzer's driver entry in a resident batch's `generation.runtime`.
+pub const RUST_DRIVER_RUNTIME: &str = "trellis-rust-analyzer-driver";
+/// The run record's notes when rust-analyzer keeps its batch command (#1419 design §7).
+pub const NO_DRIVER: &str = "resident: no driver";
+pub const NOT_QUALIFIED: &str = "resident: not qualified";
+/// How long a server may take to acknowledge an in-band cancel before it is stopped (A2).
+pub const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The resident driver a row runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Driver {
+    /// The compiled-in scip-typescript driver (#1417).
+    TypeScript,
+    /// rust-analyzer's released driver (#1419): the installed binary, and its SHA-256, which the
+    /// pin's delta mode qualifies for this target.
+    RustAnalyzer { path: PathBuf, sha256: String },
+}
+
+impl Driver {
+    pub fn file(&self) -> &'static str {
+        match self {
+            Self::TypeScript => DRIVER_FILE,
+            Self::RustAnalyzer { .. } => RUST_DRIVER_FILE,
+        }
+    }
+
+    pub fn sha256(&self) -> &str {
+        match self {
+            Self::TypeScript => DRIVER_SHA256,
+            Self::RustAnalyzer { sha256, .. } => sha256,
+        }
+    }
+
+    pub fn runtime_name(&self) -> &'static str {
+        match self {
+            Self::TypeScript => DRIVER_RUNTIME,
+            Self::RustAnalyzer { .. } => RUST_DRIVER_RUNTIME,
+        }
+    }
+
+    /// rust-analyzer's driver: it answers an in-band cancel (A2), is restarted when the
+    /// server's inputs change (Q7), and echoes the hash of every text it analysed.
+    pub fn is_rust(&self) -> bool {
+        matches!(self, Self::RustAnalyzer { .. })
+    }
+}
+
+/// Whether `target`'s resident row runs rust-analyzer's driver: rust-analyzer, and the test
+/// stub when a test-support daemon has `TRELLIS_TEST_RESIDENT_DRIVER=rust`.
+pub fn rust_row(target: Target) -> bool {
+    match target {
+        Target::Real(producer) => producer == ProducerName::RustAnalyzer,
+        Target::Stub => {
+            cfg!(feature = "test-support")
+                && std::env::var("TRELLIS_TEST_RESIDENT_DRIVER").as_deref() == Ok("rust")
+        }
+    }
+}
+
+/// The installed rust-analyzer driver: `trellis-rust-analyzer-driver` beside the running
+/// `trellis`, or, in a test-support build, `TRELLIS_TEST_RA_DRIVER`.
+fn installed_rust_driver() -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(path) = std::env::var_os("TRELLIS_TEST_RA_DRIVER") {
+        return Some(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(RUST_DRIVER_FILE))
+}
+
+/// The SHA-256 of a regular file.
+fn file_sha256(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Some(hex::encode(hash.finalize()))
+}
+
+/// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
+/// rust-analyzer's needs an installed driver whose SHA-256 the pin's delta mode qualifies for
+/// this target (#1419 design §6: without a passing record the resident row is not used).
+pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'static str> {
+    if !rust_row(row.target) {
+        return Ok(Driver::TypeScript);
+    }
+    let path = installed_rust_driver().ok_or(NO_DRIVER)?;
+    let sha256 = file_sha256(&path).ok_or(NO_DRIVER)?;
+    let test_driver =
+        cfg!(feature = "test-support") && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some();
+    if !test_driver && !crate::producer_pin::rust_driver_qualified(pin, &sha256) {
+        return Err(NOT_QUALIFIED);
+    }
+    Ok(Driver::RustAnalyzer { path, sha256 })
+}
+
 /// The driver entry a resident batch adds to `generation.runtime`. It makes the resident
 /// emitter's identity distinct from the batch command's (Decision 0005; #1416 rule 2), so a CLI
 /// batch, or a batch of another driver, is never a resident delta's base.
-pub fn runtime_entry() -> GenerationRuntime {
+pub fn runtime_entry(driver: &Driver) -> GenerationRuntime {
     GenerationRuntime {
-        name: DRIVER_RUNTIME.to_owned(),
-        sha256: DRIVER_SHA256.to_owned(),
+        name: driver.runtime_name().to_owned(),
+        sha256: driver.sha256().to_owned(),
     }
 }
 
 /// `runtime` with the driver entry, sorted by name as the generation table requires.
-pub fn with_driver(mut runtime: Vec<GenerationRuntime>) -> Vec<GenerationRuntime> {
-    runtime.retain(|entry| entry.name != DRIVER_RUNTIME);
-    runtime.push(runtime_entry());
+pub fn with_driver(mut runtime: Vec<GenerationRuntime>, driver: &Driver) -> Vec<GenerationRuntime> {
+    let name = driver.runtime_name();
+    runtime.retain(|entry| entry.name != name);
+    runtime.push(runtime_entry(driver));
     runtime.sort_by(|a, b| a.name.cmp(&b.name));
     runtime
 }
@@ -73,9 +185,10 @@ pub fn serves(row: &Row, settings: &[super::settings::Setting]) -> bool {
 }
 
 /// The resident command of `row`, with every server path under `server`: the batch row's
-/// restricted environment, the row's heap, and the driver at the relative path
-/// `../driver/<file>`, run in `<server>/worktree`. The driver hash is in argv, so the server key
-/// changes with the driver but not with the server's ID once `server` is a placeholder.
+/// environment, the row's heap, and the driver at the relative path `../driver/<file>`, run in
+/// `<server>/worktree`. rust-analyzer's runs under `rustup run <toolchain>` as the batch command
+/// does, with the project's settings file. The driver hash is in argv, so the server key changes
+/// with the driver but not with the server's ID once `server` is a placeholder.
 #[allow(clippy::too_many_arguments)]
 pub fn command(
     row: &Row,
@@ -86,12 +199,29 @@ pub fn command(
     rules: &Rules,
     server: &str,
     memory_mib: u64,
+    resident: &Driver,
 ) -> Result<CommandSpec> {
     let batch = profiles::command(
         row, resolution, declared, stub, pin, rules, server, memory_mib,
     );
-    let driver = format!("../driver/{DRIVER_FILE}");
+    let driver = format!("../driver/{}", resident.file());
+    let sha256 = resident.sha256().to_owned();
     let argv = match row.target {
+        Target::Real(ProducerName::RustAnalyzer) => {
+            let mut argv = vec![
+                resolution.launcher.to_string_lossy().into_owned(),
+                "run".to_owned(),
+                super::detect::rustup_toolchain(pin).to_owned(),
+                driver,
+                "--driver-sha256".to_owned(),
+                sha256,
+            ];
+            let config = super::settings::RUST_ANALYZER_CONFIG;
+            if rules.generated.iter().any(|file| file.path == config) {
+                argv.extend(["--config-path".to_owned(), format!("{server}/{config}")]);
+            }
+            argv
+        }
         Target::Real(ProducerName::ScipTypescript) => {
             let node = resolution
                 .node
@@ -109,7 +239,7 @@ pub fn command(
                 "--package".to_owned(),
                 package.to_string_lossy().into_owned(),
                 "--driver-sha256".to_owned(),
-                DRIVER_SHA256.to_owned(),
+                sha256,
             ]
         }
         Target::Stub => {
@@ -119,8 +249,11 @@ pub fn command(
                 "--resident-driver".to_owned(),
                 driver,
                 "--driver-sha256".to_owned(),
-                DRIVER_SHA256.to_owned(),
+                sha256,
             ]);
+            if resident.is_rust() {
+                argv.push("--resident-rust".to_owned());
+            }
             argv
         }
         Target::Real(_) => bail!("invalid_request: no resident row"),
@@ -136,8 +269,10 @@ pub fn command(
 pub const SERVER_PLACEHOLDER: &str = "{serverDir}";
 
 /// Write the driver into a new server's directory, with the server's private `home/`, `tmp/`,
-/// `out/` and `logs/`. Trellis writes these; nothing comes from the checkout.
-pub fn prepare_dirs(server: &Path) -> Result<()> {
+/// `out/` and `logs/`. Trellis writes these; nothing comes from the checkout. rust-analyzer's
+/// driver is copied from its installed binary, and the copy must have the qualified hash, so
+/// the server runs exactly the bytes the pin names.
+pub fn prepare_dirs(server: &Path, driver: &Driver) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     for name in ["driver", "home", "tmp", "out", "logs"] {
         fs::DirBuilder::new()
@@ -145,13 +280,24 @@ pub fn prepare_dirs(server: &Path) -> Result<()> {
             .create(server.join(name))
             .with_context(|| format!("create {name}"))?;
     }
+    let (mode, bytes) = match driver {
+        Driver::TypeScript => (0o600, DRIVER.to_vec()),
+        Driver::RustAnalyzer { path, sha256 } => {
+            let bytes = fs::read(path).context("resident: read the rust-analyzer driver")?;
+            ensure!(
+                hex::encode(Sha256::digest(&bytes)) == *sha256,
+                "resident: driver hash mismatch"
+            );
+            (0o700, bytes)
+        }
+    };
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
-        .open(server.join("driver").join(DRIVER_FILE))
+        .mode(mode)
+        .open(server.join("driver").join(driver.file()))
         .context("create the resident driver")?;
-    file.write_all(DRIVER).context("write the resident driver")
+    file.write_all(&bytes).context("write the resident driver")
 }
 
 // --- worktree.json ---
@@ -254,11 +400,48 @@ pub fn check_ready(line: &str, pinned_version: &str) -> Result<Ready> {
     Ok(ready)
 }
 
+/// rust-analyzer's driver's ready line (#1419).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RustReady {
+    pub v: u64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub driver_sha256: String,
+    pub rust_analyzer: String,
+}
+
+/// Check rust-analyzer's ready line: the driver the run verified, built for the pinned
+/// rust-analyzer.
+pub fn check_rust_ready(line: &str, sha256: &str, pinned_version: &str) -> Result<RustReady> {
+    let ready: RustReady =
+        serde_json::from_str(line).map_err(|_| anyhow!("resident: malformed ready line"))?;
+    ensure!(
+        ready.v == PROTOCOL && ready.kind == "ready",
+        "resident: malformed ready line"
+    );
+    ensure!(
+        ready.driver_sha256 == sha256,
+        "resident: driver hash mismatch"
+    );
+    ensure!(
+        ready.rust_analyzer == pinned_version,
+        "resident: rust-analyzer version mismatch"
+    );
+    Ok(ready)
+}
+
 /// The resident row's ready handshake: one ready line, checked.
-pub fn handshake(pinned_version: String) -> Handshake {
+pub fn handshake(driver: &Driver, pinned_version: String) -> Handshake {
+    let driver = driver.clone();
     Box::new(move |io: &mut ServerIo| {
         let line = read_line(&mut *io.output)?;
-        check_ready(&line, &pinned_version).map(drop)
+        match &driver {
+            Driver::TypeScript => check_ready(&line, &pinned_version).map(drop),
+            Driver::RustAnalyzer { sha256, .. } => {
+                check_rust_ready(&line, sha256, &pinned_version).map(drop)
+            }
+        }
     })
 }
 
@@ -269,22 +452,34 @@ pub enum Op {
     Delta {
         from: String,
         base: DeltaBase,
-        typescript: String,
-        changed: Vec<String>,
-        added: Vec<String>,
-        deleted: Vec<String>,
+        /// The qualified TypeScript version, for scip-typescript's driver.
+        typescript: Option<String>,
     },
 }
 
+/// The documents of the row's languages that a sync changed, added and deleted: the step since
+/// the worktree's previous revision.
+#[derive(Clone, Copy, Debug)]
+pub struct Step<'a> {
+    pub changed: &'a [String],
+    pub added: &'a [String],
+    pub deleted: &'a [String],
+}
+
 /// One request: `id`, the revision the worktree holds, the run's project root URI (the
-/// artifact's `Metadata.project_root`) and the output under the server's `out/`.
-pub fn request(id: &str, revision: &str, project_root: &str, op: &Op) -> Value {
+/// artifact's `Metadata.project_root`), the output under the server's `out/`, and the step's
+/// documents, which a full emission re-reads as well (rust-analyzer's driver keeps the
+/// worktree's text in memory).
+pub fn request(id: &str, revision: &str, project_root: &str, op: &Op, step: Step<'_>) -> Value {
     let mut value = json!({
         "v": PROTOCOL,
         "id": id,
         "revision": revision,
         "projectRoot": project_root,
         "output": output_path(id),
+        "changed": step.changed,
+        "added": step.added,
+        "deleted": step.deleted,
     });
     match op {
         Op::Full => value["op"] = json!("full"),
@@ -292,20 +487,21 @@ pub fn request(id: &str, revision: &str, project_root: &str, op: &Op) -> Value {
             from,
             base,
             typescript,
-            changed,
-            added,
-            deleted,
         } => {
             value["op"] = json!("delta");
             value["from"] = json!(from);
             value["base"] = json!(base.base_source_revision);
-            value["typescript"] = json!(typescript);
-            value["changed"] = json!(changed);
-            value["added"] = json!(added);
-            value["deleted"] = json!(deleted);
+            if let Some(typescript) = typescript {
+                value["typescript"] = json!(typescript);
+            }
         }
     }
     value
+}
+
+/// The in-band cancel of request `id` (A2).
+pub fn cancel_request(id: &str) -> Value {
+    json!({"v": PROTOCOL, "op": "cancel", "id": id})
 }
 
 /// A use's output, relative to the server directory.
@@ -313,23 +509,36 @@ pub fn output_path(id: &str) -> String {
     format!("out/{id}.scip")
 }
 
-/// How a use ended, as the driver replied.
+/// How a use ended, as the driver replied. `engine` is the analysis engine's version the
+/// driver loaded: TypeScript's, or rust-analyzer's. `documents` are the echoed hashes of the
+/// texts the driver analysed, by path (rust-analyzer's driver).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
     /// A full emission: asked for, or escalated from a delta for `reason`.
     Full {
         reason: Option<String>,
-        typescript: String,
+        engine: String,
+        documents: Vec<(String, String)>,
     },
     /// A closed delta: `reemitted` documents' output can differ from the base's; `emitted` are
     /// the ones the artifact holds.
     Delta {
-        typescript: String,
+        engine: String,
         reemitted: BTreeSet<String>,
         emitted: BTreeSet<String>,
+        documents: Vec<(String, String)>,
     },
     /// The driver is not at the `from` revision: the run asks for a full emission instead.
     StateMismatch,
+    /// The use was cancelled in band (A2); the driver is at `revision`, or knows no emission.
+    Cancelled { revision: Option<String> },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EchoedDocument {
+    path: String,
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -342,8 +551,10 @@ struct RawReply {
     mode: Option<String>,
     reason: Option<String>,
     typescript: Option<String>,
+    rust_analyzer: Option<String>,
     reemitted: Option<Vec<String>>,
     emitted: Option<Vec<String>>,
+    documents: Option<Vec<EchoedDocument>>,
     revision: Option<Value>,
     code: Option<String>,
     message: Option<String>,
@@ -370,12 +581,24 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
         raw.id.as_deref() == Some(id),
         "resident: reply to another request"
     );
-    let _ = raw.revision;
+    let engine = raw.typescript.or(raw.rust_analyzer).unwrap_or_default();
+    let documents = raw
+        .documents
+        .unwrap_or_default()
+        .into_iter()
+        .map(|document| (document.path, document.sha256))
+        .collect();
     match (raw.kind.as_str(), raw.mode.as_deref()) {
         ("stateMismatch", None) => Ok(Reply::StateMismatch),
+        ("cancelled", None) => Ok(Reply::Cancelled {
+            revision: raw
+                .revision
+                .and_then(|revision| revision.as_str().map(str::to_owned)),
+        }),
         ("done", Some("full")) => Ok(Reply::Full {
             reason: raw.reason.map(|reason| reason.chars().take(64).collect()),
-            typescript: raw.typescript.unwrap_or_default(),
+            engine,
+            documents,
         }),
         ("done", Some("delta")) => {
             let (Some(reemitted), Some(emitted)) = (raw.reemitted, raw.emitted) else {
@@ -388,9 +611,10 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
                 "resident: malformed reply"
             );
             Ok(Reply::Delta {
-                typescript: raw.typescript.unwrap_or_default(),
+                engine,
                 reemitted,
                 emitted,
+                documents,
             })
         }
         _ => bail!("resident: malformed reply"),
@@ -399,9 +623,45 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
 
 /// Send one request and read its reply.
 pub fn exchange(io: &mut ServerIo, id: &str, request: &Value) -> Result<Reply> {
-    write_line(io, request)?;
+    send(io, request)?;
     let line = read_line(&mut *io.output)?;
     parse_reply(&line, id)
+}
+
+/// Write one protocol line to the server.
+pub fn send(io: &mut ServerIo, request: &Value) -> Result<()> {
+    write_line(io, request)
+}
+
+/// Write the in-band cancel of request `id` (A2).
+pub fn send_cancel(input: &mut (dyn Write + Send), id: &str) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&cancel_request(id))?;
+    bytes.push(b'\n');
+    input
+        .write_all(&bytes)
+        .and_then(|()| input.flush())
+        .context("resident: write")
+}
+
+/// Read the reply to request `id`.
+pub fn receive(output: &mut dyn BufRead, id: &str) -> Result<Reply> {
+    let line = read_line(output)?;
+    parse_reply(&line, id)
+}
+
+/// Check rust-analyzer's echoed hashes: every text it analysed is the captured revision's,
+/// as the worktree manifest records it (#1419 design §3). A mismatch fails the lease.
+pub fn check_documents(documents: &[(String, String)], manifest: &ServerManifest) -> Result<()> {
+    for (path, sha256) in documents {
+        ensure!(
+            manifest
+                .documents
+                .get(path)
+                .is_some_and(|(_, captured)| captured == sha256),
+            "resident: analysed text differs from the captured revision"
+        );
+    }
+    Ok(())
 }
 
 // --- Mode ---
@@ -430,7 +690,8 @@ pub struct Ours {
 /// Everything a use's mode depends on (design §4).
 #[derive(Clone, Debug)]
 pub struct ModeFacts<'a> {
-    /// The pin's delta mode is qualified for this driver; its TypeScript version, then.
+    /// The pin's delta mode is qualified for this driver; the engine version it names, then
+    /// (TypeScript's, or rust-analyzer's).
     pub qualified: Option<&'a str>,
     /// The automatic owner asked for a full reconciliation run.
     pub full_requested: bool,
@@ -449,7 +710,7 @@ pub enum Mode {
     Delta {
         from: String,
         base: DeltaBase,
-        typescript: String,
+        engine: String,
     },
 }
 
@@ -465,7 +726,7 @@ fn trust_of(trust: TrustProfile) -> GenerationTrust {
 /// selected base of the identical producer, trust profile, runtime and settings whose captured
 /// components equal this run's. Otherwise the use is full.
 pub fn decide(facts: &ModeFacts<'_>) -> Mode {
-    let Some(typescript) = facts.qualified else {
+    let Some(engine) = facts.qualified else {
         return Mode::Full("not qualified");
     };
     if facts.full_requested {
@@ -505,22 +766,19 @@ pub fn decide(facts: &ModeFacts<'_>) -> Mode {
             base_descriptor_sha256: base.descriptor_sha256.clone(),
             base_source_revision: descriptor.source_revision.clone(),
         },
-        typescript: typescript.to_owned(),
+        engine: engine.to_owned(),
     }
 }
 
 /// Check a delta reply against the request: every re-emitted document is a document of a
-/// requested language at the run's revision, and the driver loaded the qualified TypeScript.
+/// requested language at the run's revision, and the driver loaded the qualified engine.
 pub fn check_delta(
     reemitted: &BTreeSet<String>,
     requested: &BTreeSet<String>,
-    typescript: &str,
+    engine: &str,
     qualified: &str,
 ) -> Result<()> {
-    ensure!(
-        typescript == qualified,
-        "resident: delta from another TypeScript"
-    );
+    ensure!(engine == qualified, "resident: delta from another engine");
     ensure!(
         reemitted.is_subset(requested),
         "resident: re-emitted document outside the request"

@@ -452,8 +452,8 @@ struct Produced {
     diagnostics: Option<Diagnostics>,
     /// The artifact is frozen into a snapshot only Trellis writes (#624).
     frozen: bool,
-    /// The artifact came from the resident driver: its entry joins `generation.runtime`.
-    driver: bool,
+    /// The artifact came from this resident driver: its entry joins `generation.runtime`.
+    driver: Option<resident_use::Driver>,
     delta: Option<batch::DeltaSpec>,
 }
 
@@ -469,6 +469,19 @@ enum Used {
     /// The run itself failed while it held the server, for this typed error.
     Error(anyhow::Error),
     Cancelled,
+    /// rust-analyzer's inputs changed: the server was stopped, and the run starts another.
+    Restart,
+}
+
+/// How the leased part of a use ended.
+enum Driven {
+    Produced(Produced),
+    /// The run was cancelled mid-use; `kept` when the server acknowledged the cancel in time.
+    Cancelled {
+        kept: bool,
+    },
+    /// rust-analyzer's server loaded inputs this revision changed (#1419 Q7).
+    InputsChanged,
 }
 
 /// Where a resident use stages its artifact before it becomes the run's `out/`.
@@ -492,8 +505,12 @@ const RUN_ERRORS: [&str; 6] = [
 
 /// How one exchange with a leased server ended.
 enum Exchanged {
+    /// The server's reply; `Reply::Cancelled` when it acknowledged an in-band cancel.
     Done(Reply),
+    /// The run was cancelled and the server stopped to end the use.
     Cancelled,
+    /// The run was cancelled before the request was sent.
+    NotSent,
 }
 
 /// The in-memory copy of `run.json`, written whole at every transition.
@@ -693,8 +710,14 @@ impl Run<'_> {
             && self.active.origin == RunOrigin::Auto
             && resident::has_resident_row(row.target)
         {
-            let note = if resident_use::serves(&row, &prepared.settings) {
-                match self.use_resident(owner) {
+            let driver = resident_use::driver(&row, &prepared.pin);
+            let note = if !resident_use::serves(&row, &prepared.settings) {
+                Some(resident_use::PROJECT_REFERENCES.to_owned())
+            } else if let Err(note) = driver {
+                // rust-analyzer without a qualified driver keeps its batch command (#1419).
+                Some(note.to_owned())
+            } else if let Ok(driver) = driver {
+                match self.use_resident(owner, &driver) {
                     Used::Produced(used) => {
                         let (produced, lease) = *used;
                         let published = self.publish(produced);
@@ -705,9 +728,11 @@ impl Run<'_> {
                     Used::Error(error) => return Ok(self.finish_from_error(&error, None)),
                     Used::NotRetained => None,
                     Used::Fallback(note) => Some(note),
+                    // `use_resident` restarts at most once and reports what came of it.
+                    Used::Restart => None,
                 }
             } else {
-                Some(resident_use::PROJECT_REFERENCES.to_owned())
+                None
             };
             if let Some(note) = note {
                 self.recorder
@@ -897,15 +922,34 @@ impl Run<'_> {
         self.publish(Produced {
             diagnostics: Some(diagnostics),
             frozen,
-            driver: false,
+            driver: None,
             delta,
         })
+    }
+
+    /// The run's resident attempt. rust-analyzer's server is stopped and started again once
+    /// when its inputs (manifests, lockfile, settings) changed since it loaded them (#1419 Q7).
+    fn use_resident(&mut self, owner: &ResidentOwner, driver: &resident_use::Driver) -> Used {
+        match self.use_resident_once(owner, driver, false) {
+            Used::Restart => match self.use_resident_once(owner, driver, true) {
+                Used::Restart => {
+                    Used::Fallback("resident: failed (inputs changed after a restart)".to_owned())
+                }
+                used => used,
+            },
+            used => used,
+        }
     }
 
     /// One resident attempt: lease the producer's server, bring its worktree to the run's
     /// revision, ask for a delta or a full emission, and move the artifact into the run. Every
     /// failure after the lease fails it, which discards the server; the run then falls back.
-    fn use_resident(&mut self, owner: &ResidentOwner) -> Used {
+    fn use_resident_once(
+        &mut self,
+        owner: &ResidentOwner,
+        driver: &resident_use::Driver,
+        restarted: bool,
+    ) -> Used {
         let prepared = self.prepared;
         let row = prepared.row;
         let limits = plan::effective_limits(prepared.limits);
@@ -918,6 +962,7 @@ impl Run<'_> {
             &prepared.rules,
             resident_use::SERVER_PLACEHOLDER,
             prepared.limits.memory_mib,
+            driver,
         ) {
             Ok(command) => command,
             Err(error) => return Used::Fallback(resident_failed(&error)),
@@ -939,8 +984,10 @@ impl Run<'_> {
             let memory_mib = prepared.limits.memory_mib;
             let revision = self.active.source_revision.clone();
             let cancel = self.active.cancel.clone();
+            let driver = driver.clone();
+            let build_data = plan::build_data_key(prepared);
             Box::new(move |dir: &Path| -> Result<ProducerSpec> {
-                resident_use::prepare_dirs(dir)?;
+                resident_use::prepare_dirs(dir, &driver)?;
                 // A moved head or a busy store here is the run's own typed error, not a
                 // failure of a server that never started (#1417 review).
                 let synced = (|| {
@@ -975,6 +1022,24 @@ impl Run<'_> {
                     }
                 })?;
                 resident_use::write_manifest(dir, &synced.manifest)?;
+                // The build data a run or a server kept, as this server's `target/` (#1419
+                // A5). Any fault leaves the server cold, never on a `target/` a failed take
+                // may have left.
+                if let Some(key) = &build_data {
+                    let target = dir.join("target");
+                    let (roots, identity) = store.state_topology();
+                    let taken = StateDir::open(roots, identity).and_then(|state| {
+                        state.take_build_data(row.target.name(), key, &target, &build_data_fault)
+                    });
+                    if let Err(error) = taken {
+                        let _ =
+                            writeln_stderr(&format!("resident build data not reused: {error:#}"));
+                        if fs::symlink_metadata(&target).is_ok() {
+                            fs::remove_dir_all(&target)
+                                .context("remove an uncertain build-data target")?;
+                        }
+                    }
+                }
                 let text = dir
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("invalid_request: non-UTF8 server directory"))?;
@@ -987,6 +1052,7 @@ impl Run<'_> {
                     &rules,
                     text,
                     memory_mib,
+                    &driver,
                 )?;
                 Ok(ProducerSpec {
                     argv: command.argv.iter().map(OsString::from).collect(),
@@ -1003,7 +1069,8 @@ impl Run<'_> {
             memory_bytes: limits.memory_bytes,
             timeout: limits.timeout,
             prepare,
-            handshake: resident_use::handshake(prepared.pin.version.clone()),
+            handshake: resident_use::handshake(driver, prepared.pin.version.clone()),
+            build_data: plan::build_data_key(prepared),
         };
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
             Ok(lease) => lease,
@@ -1027,15 +1094,24 @@ impl Run<'_> {
                 return Used::Fallback(resident_failed(&error));
             }
         }
-        match self.drive(&mut lease) {
-            Ok(Some(produced)) => {
+        match self.drive(&mut lease, driver, restarted) {
+            Ok(Driven::Produced(produced)) => {
                 test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET");
                 Used::Produced(Box::new((produced, lease)))
             }
-            // Cancelled mid-use: the server is stopped, and that stop is not a failure (#1420).
-            Ok(None) => {
-                lease.discard("stopped: use cancelled");
+            // Cancelled mid-use: the server is stopped, and that stop is not a failure (#1420),
+            // unless it acknowledged an in-band cancel in time (#1419 A2).
+            Ok(Driven::Cancelled { kept }) => {
+                if kept {
+                    lease.complete();
+                } else {
+                    lease.discard("stopped: use cancelled");
+                }
                 Used::Cancelled
+            }
+            Ok(Driven::InputsChanged) => {
+                lease.discard("stopped: inputs changed");
+                Used::Restart
             }
             Err(error) => {
                 if self.cancelled() {
@@ -1092,8 +1168,13 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The leased part of a use. `Ok(None)`: the run was cancelled mid-use.
-    fn drive(&mut self, lease: &mut ResidentLease) -> Result<Option<Produced>> {
+    /// The leased part of a use.
+    fn drive(
+        &mut self,
+        lease: &mut ResidentLease,
+        driver: &resident_use::Driver,
+        restarted: bool,
+    ) -> Result<Driven> {
         let store = self.ctx.store;
         let prepared = self.prepared;
         let row = prepared.row;
@@ -1129,17 +1210,28 @@ impl Run<'_> {
                 )
             })?
         };
+        // rust-analyzer loaded the old manifests, lockfile and settings: a new server loads
+        // these (#1419 Q7).
+        if driver.is_rust() && synced.inputs_changed {
+            return Ok(Driven::InputsChanged);
+        }
         // The driver's revision is the worktree's after every completed use.
         let emitted = previous
             .emitted
             .as_deref()
             .filter(|emitted| *emitted == previous.revision);
-        let qualified = crate::producer_pin::delta_qualified(&prepared.pin)
-            .then(|| qualified_typescript(&prepared.pin))
-            .flatten();
+        // rust-analyzer's driver is only used when its pin qualifies it, for the pinned
+        // rust-analyzer (#1419); scip-typescript's names its qualified TypeScript.
+        let qualified = if driver.is_rust() {
+            Some(prepared.pin.version.clone())
+        } else {
+            crate::producer_pin::delta_qualified(&prepared.pin)
+                .then(|| qualified_typescript(&prepared.pin))
+                .flatten()
+        };
         let base = selected_base(store, row.target.name())?;
         let mut table = profiles::run_generation(&row, &prepared.resolution);
-        table = resident_generation(table);
+        table = resident_generation(table, driver);
         let ours = resident_use::Ours {
             pin: prepared.pin.clone(),
             trust: row.trust,
@@ -1152,7 +1244,7 @@ impl Run<'_> {
             },
             source_set_id: prepared.basis.source_set_id.clone(),
         };
-        let mode = resident_use::decide(&resident_use::ModeFacts {
+        let mut mode = resident_use::decide(&resident_use::ModeFacts {
             qualified: qualified.as_deref(),
             full_requested: self.active.full,
             emitted,
@@ -1160,6 +1252,9 @@ impl Run<'_> {
             base: base.as_ref(),
             ours: &ours,
         });
+        if restarted && mode == Mode::Full("first use") {
+            mode = Mode::Full("inputs changed");
+        }
         let project_root = crate::semantic_batch::StageInput::generated(
             Path::new(store.workspace_root()),
             GenerationOrigin::TrellisRun,
@@ -1170,43 +1265,74 @@ impl Run<'_> {
             .clone();
         let op = match &mode {
             Mode::Full(_) => Op::Full,
-            Mode::Delta {
-                from,
-                base,
-                typescript,
-            } => Op::Delta {
+            Mode::Delta { from, base, engine } => Op::Delta {
                 from: from.clone(),
                 base: base.clone(),
-                typescript: typescript.clone(),
-                changed: synced.changed.clone(),
-                added: synced.added.clone(),
-                deleted: synced.deleted.clone(),
+                typescript: (!driver.is_rust()).then(|| engine.clone()),
             },
         };
+        let step = resident_use::Step {
+            changed: &synced.changed,
+            added: &synced.added,
+            deleted: &synced.deleted,
+        };
         let use_id = Uuid::new_v4().simple().to_string();
-        let mut reply = match self.exchange(lease, &use_id, &revision, &project_root, &op)? {
+        let exchanged =
+            self.exchange(lease, driver, &use_id, &revision, &project_root, &op, step)?;
+        let mut reply = match exchanged {
             Exchanged::Done(reply) => reply,
-            Exchanged::Cancelled => return Ok(None),
+            Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
+            // Nothing reached the server: rust-analyzer's is as it was (#1419 A2).
+            Exchanged::NotSent => {
+                return Ok(Driven::Cancelled {
+                    kept: driver.is_rust(),
+                });
+            }
         };
         if reply == Reply::StateMismatch {
-            reply = match self.exchange(lease, &use_id, &revision, &project_root, &Op::Full)? {
+            let full = self.exchange(
+                lease,
+                driver,
+                &use_id,
+                &revision,
+                &project_root,
+                &Op::Full,
+                step,
+            )?;
+            reply = match full {
                 Exchanged::Done(Reply::StateMismatch) => {
                     anyhow::bail!("resident: state mismatch on a full request")
                 }
                 Exchanged::Done(reply) => reply,
-                Exchanged::Cancelled => return Ok(None),
+                Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
+                Exchanged::NotSent => {
+                    return Ok(Driven::Cancelled {
+                        kept: driver.is_rust(),
+                    });
+                }
             };
+        }
+        if let Reply::Cancelled { revision: at } = &reply {
+            // The server acknowledged the cancel in time (A2): it holds the step's documents,
+            // at the run's revision when it says so, or no emission at all.
+            ensure!(driver.is_rust(), "resident: unrequested cancel reply");
+            let mut manifest = synced.manifest;
+            manifest.emitted = at.clone().filter(|at| *at == revision);
+            resident_use::write_manifest(&server, &manifest)?;
+            let leftover = server.join(resident_use::output_path(&use_id));
+            if fs::symlink_metadata(&leftover).is_ok() {
+                fs::remove_file(&leftover).context("resident: remove a cancelled output")?;
+            }
+            return Ok(Driven::Cancelled { kept: true });
         }
         let delta = match (&reply, &mode) {
             (
                 Reply::Delta {
-                    typescript,
-                    reemitted,
-                    ..
+                    engine, reemitted, ..
                 },
                 Mode::Delta {
                     base,
-                    typescript: qualified,
+                    engine: qualified,
                     ..
                 },
             ) => {
@@ -1217,7 +1343,7 @@ impl Run<'_> {
                     .filter(|(_, (language, _))| languages.contains(&language.as_str()))
                     .map(|(path, _)| path.clone())
                     .collect();
-                resident_use::check_delta(reemitted, &requested, typescript, qualified)?;
+                resident_use::check_delta(reemitted, &requested, engine, qualified)?;
                 Some(batch::DeltaSpec {
                     base: base.clone(),
                     reemitted: reemitted.clone(),
@@ -1226,6 +1352,12 @@ impl Run<'_> {
             (Reply::Delta { .. }, Mode::Full(_)) => anyhow::bail!("resident: unrequested delta"),
             _ => None,
         };
+        // rust-analyzer's driver analysed exactly the captured revision's texts (#1419).
+        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply {
+            if driver.is_rust() {
+                resident_use::check_documents(documents, &synced.manifest)?;
+            }
+        }
         // Move the artifact into the run: the server never names the run's directory, so only
         // Trellis writes `out/index.scip` from here.
         let artifact = server.join(resident_use::output_path(&use_id));
@@ -1252,45 +1384,68 @@ impl Run<'_> {
         let note = resident_use::note(&reply, &mode);
         self.recorder
             .update(|record| record.resident = Some(note))?;
-        Ok(Some(Produced {
+        Ok(Driven::Produced(Produced {
             diagnostics: None,
             frozen: false,
-            driver: true,
+            driver: Some(driver.clone()),
             delta,
         }))
     }
 
     /// One request and its reply on the leased server. A cancel raised meanwhile asks the
-    /// owner to stop the server, which ends the blocked read.
+    /// owner to stop the server, which ends the blocked read. rust-analyzer's driver is first
+    /// sent an in-band cancel, and is stopped only when it does not answer within
+    /// [`resident_use::CANCEL_GRACE`] (#1419 A2).
+    #[allow(clippy::too_many_arguments)]
     fn exchange(
         &self,
         lease: &mut ResidentLease,
+        driver: &resident_use::Driver,
         id: &str,
         revision: &str,
         project_root: &str,
         op: &Op,
+        step: resident_use::Step<'_>,
     ) -> Result<Exchanged> {
-        let request = resident_use::request(id, revision, project_root, op);
+        let request = resident_use::request(id, revision, project_root, op, step);
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET");
         if self.cancelled() {
-            return Ok(Exchanged::Cancelled);
+            return Ok(Exchanged::NotSent);
         }
         let stopper = lease.stopper();
         let cancel = &self.active.cancel;
+        let in_band = driver.is_rust();
         let io: &mut ServerIo = lease.io();
+        resident_use::send(io, &request)?;
+        let ServerIo { input, output } = io;
         let (sender, receiver) = std::sync::mpsc::channel();
         let reply = std::thread::scope(|scope| {
             scope.spawn(move || {
-                let _ = sender.send(resident_use::exchange(io, id, &request));
+                let _ = sender.send(resident_use::receive(&mut **output, id));
             });
             let mut stopped = false;
+            let mut cancelled_at: Option<std::time::Instant> = None;
             loop {
                 match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(reply) => return (reply, stopped),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if !stopped && cancel.load(Ordering::SeqCst) {
-                            stopper.stop("stopped: use cancelled");
-                            stopped = true;
+                        if stopped || !cancel.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        match cancelled_at {
+                            None if in_band => {
+                                let sent = resident_use::send_cancel(&mut **input, id);
+                                cancelled_at = Some(std::time::Instant::now());
+                                if sent.is_err() {
+                                    stopper.stop("stopped: use cancelled");
+                                    stopped = true;
+                                }
+                            }
+                            Some(at) if at.elapsed() < resident_use::CANCEL_GRACE => {}
+                            _ => {
+                                stopper.stop("stopped: use cancelled");
+                                stopped = true;
+                            }
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1325,15 +1480,15 @@ impl Run<'_> {
         if !self.transition(RunState::WritingBatch)? {
             return Ok(self.cancel_finish(diagnostics.as_ref()));
         }
-        if driver && test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH") {
+        if driver.is_some() && test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH") {
             let error = anyhow::anyhow!(
                 "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH"
             );
             return Ok(self.finish_from_error(&error, None));
         }
         let mut table = profiles::run_generation(&row, &prepared.resolution);
-        if driver {
-            table = resident_generation(table);
+        if let Some(driver) = &driver {
+            table = resident_generation(table, driver);
         }
         let generation = batch::run_generation(&table, GenerationOrigin::TrellisRun, &run_id);
         let written = store.with_native_reader(store.index_baseline()?, |reader| {
@@ -1766,9 +1921,12 @@ fn resident_failed(error: &anyhow::Error) -> String {
 }
 
 /// `table` with the resident driver's entry in `runtime`, which is then observed (#1417).
-fn resident_generation(mut table: profiles::GenerationTable) -> profiles::GenerationTable {
+fn resident_generation(
+    mut table: profiles::GenerationTable,
+    driver: &resident_use::Driver,
+) -> profiles::GenerationTable {
     use profiles::Component;
-    table.runtime = resident_use::with_driver(table.runtime);
+    table.runtime = resident_use::with_driver(table.runtime, driver);
     if !table.observed.contains(&Component::Runtime) {
         table.observed.push(Component::Runtime);
         table.observed.sort();

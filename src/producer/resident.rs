@@ -52,16 +52,18 @@ const USE_TIMED_OUT: &str = "timed_out";
 const CANCEL_TICK: Duration = Duration::from_millis(100);
 
 /// Whether `target` has a resident row: scip-typescript's driver (#1417), under both trust
-/// profiles, and the test stub, which speaks the same protocol. #1419 adds rust-analyzer's.
+/// profiles; rust-analyzer's (#1419), trusted only, as its batch row is; and the test stub,
+/// which speaks both protocols.
 pub fn has_resident_row(target: Target) -> bool {
     matches!(
         target,
-        Target::Stub | Target::Real(super::ProducerName::ScipTypescript)
+        Target::Stub
+            | Target::Real(super::ProducerName::ScipTypescript | super::ProducerName::RustAnalyzer)
     )
 }
 
-/// Whether `target`'s resident row emits delta batches (#1417): scip-typescript's driver and the
-/// test stub that stands in for it. Their automatic runs get the delta cadence (#1417 A4).
+/// Whether `target`'s resident row emits delta batches (#1417, #1419): every resident row
+/// does. Their automatic runs get the delta cadence (#1417 A4).
 pub fn has_delta_row(target: Target) -> bool {
     has_resident_row(target)
 }
@@ -180,6 +182,11 @@ pub trait ServerDirs: Send + Sync {
     fn remove(&self, producer: &str, server_id: &str) -> Result<()>;
     /// Every server directory, as `(producer, serverId, server.json)`.
     fn leftovers(&self) -> Result<Vec<Leftover>>;
+    /// Keep the stopped server's `target/` as the build data of `key` (#1414, #1419 A5).
+    fn keep_build_data(&self, producer: &str, server_id: &str, key: &str) -> Result<()> {
+        let _ = (producer, server_id, key);
+        Ok(())
+    }
 }
 
 /// `server.json`: what a later activation needs to recognise a crash leftover.
@@ -263,6 +270,9 @@ pub struct AcquireRequest {
     /// The row's ready handshake. It runs on its own thread, so a warm-up outlives a
     /// superseded run.
     pub handshake: Handshake,
+    /// The key of the build data the server took at start (#1419 A5): its `target/` is kept
+    /// again under that key when it stops cleanly, its group proven empty.
+    pub build_data: Option<String>,
 }
 
 /// Why no server was lent. The consumer falls back, for example to a batch run.
@@ -491,6 +501,7 @@ struct Server {
     rss: u64,
     peak_rss: u64,
     memory_limit: u64,
+    build_data: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -705,6 +716,7 @@ impl ResidentOwner {
             timeout,
             prepare,
             handshake,
+            build_data,
         } = request;
         let mut launch = Some((prepare, handshake));
         let mut launched: Option<String> = None;
@@ -786,6 +798,7 @@ impl ResidentOwner {
                         rss: 0,
                         peak_rss: 0,
                         memory_limit: memory_bytes,
+                        build_data: build_data.clone(),
                     });
                     st.bump();
                     drop(st);
@@ -1333,7 +1346,14 @@ fn monitor(core: &Arc<Core>) {
                 server.phase = Phase::Stopping;
                 server.io = None;
                 if let Some(process) = server.process.take() {
-                    stops.push((producer.clone(), server.id.clone(), process, reason));
+                    let build_data = server.build_data.clone();
+                    stops.push((
+                        producer.clone(),
+                        server.id.clone(),
+                        process,
+                        reason,
+                        build_data,
+                    ));
                 }
             }
         }
@@ -1345,8 +1365,20 @@ fn monitor(core: &Arc<Core>) {
         core.notify();
         if !stops.is_empty() {
             // Stopping takes up to the grace and kill wait: never under the lock.
-            for (producer, id, process, reason) in stops {
+            for (producer, id, process, reason, build_data) in stops {
                 let stopped = process.stop();
+                // A clean stop keeps the build data, before the directory goes and before a
+                // waiting acquisition can start the next server (#1419 A5).
+                if let Some(key) = &build_data
+                    && !reason.failure
+                    && stopped.group_status == GroupStatus::Empty
+                    && let Err(error) = deps.dirs.keep_build_data(&producer, &id, key)
+                {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "trellis: resident build data not kept: {error:#}"
+                    );
+                }
                 release_dir(deps, &producer, &id, &stopped);
                 let mut st = core.lock();
                 record_stop(&mut st, deps, &producer, &id, reason, stopped);
@@ -1524,6 +1556,22 @@ impl ServerDirs for StateDirs {
         match self.existing()? {
             Some(state) => state.resident_dirs(),
             None => Ok(Vec::new()),
+        }
+    }
+
+    fn keep_build_data(&self, producer: &str, server_id: &str, key: &str) -> Result<()> {
+        use super::state::{BUILD_DATA_MAX_BYTES, BuildDataStage, no_build_data_fault};
+        let state = self.open()?;
+        let target = state.resident_dir(producer, server_id)?.join("target");
+        match state.stage_build_data(
+            producer,
+            key,
+            &target,
+            BUILD_DATA_MAX_BYTES,
+            &no_build_data_fault,
+        )? {
+            BuildDataStage::Staged(mut staged) => staged.commit(&no_build_data_fault),
+            BuildDataStage::Absent | BuildDataStage::TooLarge => Ok(()),
         }
     }
 }

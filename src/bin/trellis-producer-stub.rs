@@ -35,7 +35,16 @@
 //!   `stateMismatch`;
 //! - `error`: answer every request with this error code and exit 2;
 //! - `hang`: file; it is created and the stub sleeps without answering;
-//! - `ready`: a JSON object to send instead of the ready line, or `"skip"` to send none.
+//! - `ready`: a JSON object to send instead of the ready line, or `"skip"` to send none;
+//! - `buildData`: file; as in batch mode, the server appends to `$CARGO_TARGET_DIR/stub-runs`
+//!   at start and writes the number of lines there into it.
+//!
+//! With `--resident-rust` it speaks rust-analyzer's variant (#1419): its ready line names
+//! `rustAnalyzer` (`version`, default `1`), its replies carry `rustAnalyzer` and echo the
+//! SHA-256 of every `changed` and `added` document it read from the worktree (`badEcho`: a
+//! wrong one), and it answers an in-band cancel:
+//! - `hangUntilCancel`: file; it is created and the request waits for its cancel, which is
+//!   answered `cancelled` at the request's revision (`cancelRevision`: `null` for none).
 //!
 //! `--sleep-forever` is the descendant mode used by `tree`.
 
@@ -74,7 +83,8 @@ fn main() {
             .expect("--driver-sha256")
             .clone();
         let _ = at;
-        serve_driver(mode_file.as_deref(), &sha);
+        let rust = args.iter().any(|arg| arg == "--resident-rust");
+        serve_driver(mode_file.as_deref(), &sha, rust);
     }
     let mode: Value = mode_file
         .map(|path| serde_json::from_slice(&fs::read(path).expect("mode file")).expect("mode"))
@@ -227,8 +237,9 @@ fn driver_mode(mode_file: Option<&str>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The resident driver protocol (#1417); returns only by exiting.
-fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
+/// The resident driver protocol (#1417; rust-analyzer's variant with `rust`, #1419); returns
+/// only by exiting.
+fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
     use std::io::BufRead;
     let mut out = std::io::stdout();
     let mut send = |value: Value| {
@@ -239,9 +250,31 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
         }
     };
     let mode = driver_mode(mode_file);
+    if let Some(report) = mode["buildData"].as_str() {
+        let target = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR"));
+        fs::create_dir_all(&target).expect("target directory");
+        let runs = target.join("stub-runs");
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&runs)
+            .expect("stub-runs");
+        writeln!(file, "server").expect("stub-runs");
+        let count = fs::read_to_string(&runs)
+            .expect("stub-runs")
+            .lines()
+            .count();
+        fs::write(report, count.to_string()).expect("build data report");
+    }
     match &mode["ready"] {
         Value::String(skip) if skip == "skip" => {}
         Value::Object(_) => send(mode["ready"].clone()),
+        _ if rust => send(json!({
+            "v": 1,
+            "type": "ready",
+            "driverSha256": sha,
+            "rustAnalyzer": mode["version"].as_str().unwrap_or("1"),
+        })),
         _ => send(json!({
             "v": 1,
             "type": "ready",
@@ -256,8 +289,8 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
         .parent()
         .expect("server directory")
         .to_path_buf();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(Ok(line)) = lines.next() {
         let mode = driver_mode(mode_file);
         if let Some(log) = mode["log"].as_str() {
             let mut file = fs::OpenOptions::new()
@@ -269,6 +302,10 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
         }
         let request: Value = serde_json::from_str(&line).expect("request");
         let id = request["id"].clone();
+        // A cancel that arrives with nothing in flight is ignored, as the driver does.
+        if request["op"] == "cancel" {
+            continue;
+        }
         if let Some(code) = mode["error"].as_str() {
             send(json!({"v": 1, "id": id, "type": "error", "code": code, "message": "stub"}));
             std::process::exit(2);
@@ -276,6 +313,24 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
         if let Some(marker) = mode["hang"].as_str() {
             fs::write(marker, []).expect("hang marker");
             sleep_forever();
+        }
+        if rust && let Some(marker) = mode["hangUntilCancel"].as_str() {
+            fs::write(marker, []).expect("hang marker");
+            for line in lines.by_ref() {
+                let Ok(line) = line else {
+                    std::process::exit(0)
+                };
+                let cancel: Value = serde_json::from_str(&line).expect("cancel");
+                if cancel["op"] == "cancel" && cancel["id"] == id {
+                    let revision = match &mode["cancelRevision"] {
+                        Value::Null if mode.get("cancelRevision").is_some() => Value::Null,
+                        _ => request["revision"].clone(),
+                    };
+                    send(json!({"v": 1, "id": id, "type": "cancelled", "revision": revision}));
+                    break;
+                }
+            }
+            continue;
         }
         if let Some(marker) = mode["mismatchOnce"].as_str()
             && !Path::new(marker).exists()
@@ -286,6 +341,32 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
         }
         let output = server.join(request["output"].as_str().expect("output"));
         let typescript = mode["typescript"].as_str().unwrap_or("stub");
+        let version = mode["version"].as_str().unwrap_or("1");
+        // rust-analyzer's variant: its engine field, and the hashes of the texts it read.
+        let engine = |reply: &mut Value| {
+            if !rust {
+                return;
+            }
+            let object = reply.as_object_mut().expect("reply");
+            object.remove("typescript");
+            object.insert("rustAnalyzer".to_owned(), json!(version));
+            let mut documents = Vec::new();
+            for path in request["changed"]
+                .as_array()
+                .into_iter()
+                .chain(request["added"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let bytes = fs::read(path).expect("worktree document");
+                let mut sha = sha256_hex(&bytes);
+                if mode["badEcho"] == true {
+                    sha = "0".repeat(64);
+                }
+                documents.push(json!({"path": path, "sha256": sha}));
+            }
+            object.insert("documents".to_owned(), json!(documents));
+        };
         let copy = |entry: &Value| {
             if let Some(source) = entry["emit"].as_str() {
                 fs::copy(source, &output).expect("emit");
@@ -300,9 +381,9 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
             } else {
                 reemitted.clone()
             };
-            send(
-                json!({"v": 1, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted}),
-            );
+            let mut reply = json!({"v": 1, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted});
+            engine(&mut reply);
+            send(reply);
         } else {
             let reason = (request["op"] == "delta").then(|| {
                 mode["delta"]["escalate"]
@@ -320,6 +401,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str) -> ! {
             if let Some(reason) = reason {
                 reply["reason"] = json!(reason);
             }
+            engine(&mut reply);
             send(reply);
         }
     }
@@ -343,4 +425,12 @@ fn find_on_path(name: &str) -> Option<String> {
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

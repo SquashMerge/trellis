@@ -30,9 +30,10 @@ struct HardwareProducer {
     position_encoding: Option<String>,
     #[serde(rename = "installMethod", default)]
     install_method: Option<String>,
-    /// A qualified delta mode (#1417 A3).
+    /// A qualified delta mode (#1417 A3; rust-analyzer's, #1419 A4), whose shape depends on
+    /// the producer.
     #[serde(rename = "deltaMode", default)]
-    delta_mode: Option<DeltaMode>,
+    delta_mode: Option<serde_json::Value>,
 }
 
 /// A pin's qualified delta mode (#1417 A3, amending Decision 0017 item 5): the resident driver
@@ -43,6 +44,21 @@ struct HardwareProducer {
 pub struct DeltaMode {
     pub driver_sha256: String,
     pub typescript_version: String,
+    pub qualification: Qualification,
+}
+
+/// rust-analyzer's qualified delta mode (#1419 A4, amending Decision 0017 item 5): the driver
+/// source an equality-harness result qualified, the released driver's SHA-256 for each target
+/// it was qualified on, and the rust-analyzer it was built for. A re-pin, a driver change or
+/// another rust-analyzer re-qualifies it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RustDeltaMode {
+    /// `drivers/rust-analyzer`'s sources as build.rs hashes them.
+    pub driver_source_sha256: String,
+    /// Target triple to the released driver binary's SHA-256.
+    pub driver_sha256: std::collections::BTreeMap<String, String>,
+    pub rust_analyzer_version: String,
     pub qualification: Qualification,
 }
 
@@ -59,6 +75,8 @@ pub struct Qualification {
 
 /// The SHA-256 of the resident scip-typescript driver compiled into this build (build.rs).
 pub const SCIP_TYPESCRIPT_DRIVER_SHA256: &str = env!("TRELLIS_TS_DRIVER_SHA256");
+/// The SHA-256 of the rust-analyzer driver's sources in this checkout (build.rs, #1419).
+pub const RUST_ANALYZER_DRIVER_SOURCE_SHA256: &str = env!("TRELLIS_RA_DRIVER_SOURCE_SHA256");
 #[derive(Deserialize)]
 struct HardwareTargetPin {
     target: String,
@@ -136,6 +154,8 @@ struct Profiles {
     install_methods: Vec<(String, String)>,
     /// `(producer name, deltaMode)` of the reference rows that record one.
     delta_modes: Vec<(String, DeltaMode)>,
+    /// rust-analyzer's, when its reference row records one.
+    rust_delta_mode: Option<RustDeltaMode>,
     synthetic: PinnedProducer,
 }
 
@@ -239,11 +259,18 @@ fn load_profiles() -> Option<Profiles> {
         .iter()
         .filter_map(|producer| Some((producer.name.clone(), producer.install_method.clone()?)))
         .collect();
-    let delta_modes = hardware
-        .semantic_producers
-        .iter()
-        .filter_map(|producer| Some((producer.name.clone(), producer.delta_mode.clone()?)))
-        .collect();
+    let mut delta_modes = Vec::new();
+    let mut rust_delta_mode = None;
+    for producer in &hardware.semantic_producers {
+        let Some(value) = producer.delta_mode.clone() else {
+            continue;
+        };
+        if producer.name == "rust-analyzer" {
+            rust_delta_mode = Some(serde_json::from_value(value).ok()?);
+        } else {
+            delta_modes.push((producer.name.clone(), serde_json::from_value(value).ok()?));
+        }
+    }
     let generator = synthetic.generator;
     if synthetic.identity_kind != "generatorSource"
         || !hexhash(&generator.source_sha256)
@@ -258,6 +285,7 @@ fn load_profiles() -> Option<Profiles> {
         reference,
         install_methods,
         delta_modes,
+        rust_delta_mode,
         synthetic: PinnedProducer {
             name: generator.name,
             version: generator.version,
@@ -293,6 +321,29 @@ pub fn delta_mode(pin: &PinnedProducer) -> Option<DeltaMode> {
         .iter()
         .find(|(name, _)| *name == pin.name)
         .map(|(_, mode)| mode.clone())
+}
+
+/// rust-analyzer's delta mode (#1419 A4), when `pin` is its reference pin and records one.
+pub fn rust_delta_mode(pin: &PinnedProducer) -> Option<RustDeltaMode> {
+    let profiles = profiles().ok()?;
+    if pin.trust_origin != REFERENCE_TRUST_ORIGIN || pin.name != "rust-analyzer" {
+        return None;
+    }
+    profiles.rust_delta_mode.clone()
+}
+
+/// Whether the rust-analyzer driver whose SHA-256 is `driver_sha256` is qualified for `pin` on
+/// this build's target (#1419): the pin's delta mode names it for the target, was recorded for
+/// the pin's rust-analyzer, and passed. Without one, rust-analyzer's resident row is not used.
+pub fn rust_driver_qualified(pin: &PinnedProducer, driver_sha256: &str) -> bool {
+    rust_delta_mode(pin).is_some_and(|mode| {
+        mode.rust_analyzer_version == pin.version
+            && mode.qualification.result == "passed"
+            && mode
+                .driver_sha256
+                .get(env!("TRELLIS_BUILD_TARGET"))
+                .is_some_and(|sha| sha == driver_sha256)
+    })
 }
 
 /// Whether `pin` declares a qualified delta mode (#1416), so a Trellis run of it may submit a
@@ -511,6 +562,29 @@ mod tests {
         assert!(!delta_qualified(
             &pinned_producer_by_id("scip-python").unwrap()
         ));
+    }
+
+    /// A rust-analyzer driver change ships only with a new harness record (#1419 A4): a
+    /// recorded delta mode names this checkout's driver sources and the pin's rust-analyzer,
+    /// with a passed qualification and a hash for each target it qualifies.
+    #[test]
+    fn a_rust_analyzer_delta_mode_names_the_checked_in_driver_sources() {
+        let pin = pinned_producer_by_id("rust-analyzer").unwrap();
+        let Some(mode) = rust_delta_mode(&pin) else {
+            // Not qualified: rust-analyzer's resident row is not used at all.
+            assert!(!rust_driver_qualified(&pin, &"0".repeat(64)));
+            return;
+        };
+        assert_eq!(
+            mode.driver_source_sha256, RUST_ANALYZER_DRIVER_SOURCE_SHA256,
+            "drivers/rust-analyzer changed: release the driver, run tools/resident-ra/harness.py and record its result"
+        );
+        assert_eq!(mode.rust_analyzer_version, pin.version);
+        assert_eq!(mode.qualification.result, "passed");
+        assert!(!mode.driver_sha256.is_empty());
+        for (target, sha) in &mode.driver_sha256 {
+            assert!(hexhash(sha), "{target}");
+        }
     }
 
     #[test]

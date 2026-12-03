@@ -1,0 +1,21 @@
+# Amendment (#1419): a resident driver may acknowledge a cancel
+
+- **Issue:** [#1419](https://github.com/SquashMerge/trellis/issues/1419)
+- **Owner ruling:** the #1419 design was approved with recommendations Q1–Q10: closed SCIP deltas from a resident driver, released per target and pinned per target, under the producer ID `rust-analyzer`, covered by the existing trusted approvals, with the conservative body-only dependents rule, kept build data, a restart on an inputs change, #1417's cadence floors with an in-band cancel, and a byte-identical harness; the driver is built from the crates.io `ra_ap_*` crates that match the pin and carries the `StaticIndex::compute_only` patch (owner, 2026-12-02; recorded on [#1419](https://github.com/SquashMerge/trellis/issues/1419))
+- **Date:** 2026-12-02
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [T09 — Semantic producer orchestration (#21)](../../local-topology.md#t09--semantic-producer-orchestration-21)
+
+This amends the "Run cancelled mid-use" rule of [#1420: resident producer servers](1420-resident-producer-servers.md),
+and the "Kept" rule of [#1417: scip-typescript deltas replay emission order](../contract-v1/1417-order-replay.md)
+for that case.
+
+For a row whose protocol has `cancel` (today rust-analyzer's), a run cancelled while it waits for
+the reply first sends `{"v": 1, "op": "cancel", "id": <request>}`. The driver stops the request
+and answers `cancelled`, naming the revision it is at, or `null` when it holds no emission.
+- **Acknowledged within 2 s:** the server is kept, and the use is not a failure. The run writes
+  the server's `worktree.json` at its revision, with the driver's revision as the last
+  emission's when they are the same, so the next use asks for a delta from it, or for a full
+  emission otherwise. A cancel before the request is sent leaves such a server as it was.
+- **Otherwise** (no answer within 2 s, or the request already answered with an emission): the
+  server is stopped as before, not as a failure.
