@@ -76,3 +76,86 @@ fn target_reason_vocabulary() {
     );
     assert_eq!(target_reason(false, true, None), "unresolved");
 }
+
+/// #1493: a `path as _` import binds no name and no producer names its `_`, so the site is
+/// bound by the anchor where its path ends: an external trait reads `external`, an in-repo
+/// one resolves to the trait. An import with a name is still bound only where it ends.
+#[test]
+fn underscore_imports_are_bound_where_their_path_ends() {
+    let lib = "mod t;\nuse std::io::Write as _;\nuse crate::t::Local as _;\nuse crate::t::Local as Named;\n";
+    let mut snapshot = snapshot_of(&[("src/lib.rs", lib), ("src/t.rs", "pub trait Local {}\n")]);
+    let source = snapshot
+        .documents
+        .iter()
+        .position(|doc| doc.key.path == "src/lib.rs")
+        .unwrap();
+    let target = snapshot
+        .documents
+        .iter()
+        .position(|doc| doc.key.path == "src/t.rs")
+        .unwrap();
+    let trait_sid = snapshot.documents[target]
+        .declarations
+        .iter()
+        .find(|d| d.name.as_deref() == Some("Local"))
+        .unwrap()
+        .syntax_id
+        .clone();
+    let anchor = |at: usize, len: usize, outcome: SemanticOutcome| SemanticAnchor {
+        range: crate::native_evidence::Range {
+            start: at,
+            end: at + len,
+        },
+        call_id: None,
+        type_role: false,
+        direct: false,
+        outcome,
+        basis_site: false,
+        provenance_id: format!("proof-{at}"),
+        proof: crate::semantic_records::ProofIdentity::Literal(format!("proof-{at}")),
+        metadata: SemanticMetadata::default(),
+    };
+    let write = lib.find("Write").unwrap();
+    let local = lib.find("Local as _").unwrap();
+    let named = lib.find("Local as Named").unwrap();
+    let semantic = &mut snapshot.documents[source].semantic;
+    semantic.producer_id = Some("rust-analyzer".into());
+    semantic.complete = true;
+    semantic.anchors = vec![
+        anchor(write, 5, SemanticOutcome::External),
+        anchor(
+            local,
+            5,
+            SemanticOutcome::Internal(target, trait_sid.clone()),
+        ),
+        anchor(named, 5, SemanticOutcome::Internal(target, trait_sid)),
+    ];
+    let data = project(&snapshot, &[], 20, &mut || Ok(())).unwrap().data;
+    let sites: Vec<&Value> = ["production", "tests"]
+        .iter()
+        .flat_map(|role| data[role].as_array().unwrap())
+        .flat_map(|edge| edge["sites"].as_array().unwrap())
+        .chain(
+            data["unresolved"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| &row["site"]),
+        )
+        .collect();
+    let site = |spelling: &str| {
+        let found: Vec<_> = sites.iter().filter(|s| s["spelling"] == spelling).collect();
+        assert_eq!(found.len(), 1, "{spelling}: {data}");
+        *found[0]
+    };
+    let external = site("std::io::Write as _");
+    assert_eq!(external["target"], Value::Null);
+    assert_eq!(external["targetReason"], "external");
+    let internal = site("crate::t::Local as _");
+    assert_eq!(internal["target"]["displayKey"], "src/t.rs#Local");
+    assert_eq!(internal["mapping"], "semantic");
+    // `Named` is the site's own name; nothing joined it, so the site stays unresolved.
+    let aliased = site("crate::t::Local as Named");
+    assert_eq!(aliased["target"], Value::Null);
+    assert_eq!(aliased["targetReason"], "unresolved");
+}
