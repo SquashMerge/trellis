@@ -873,6 +873,7 @@ Nonmatches emit no `$external` row; absent edges do not prove absence. Aggregate
 by source module, external identity and production/test site role with the
 existing exact counts and bounded samples. Test-only instances never fail the
 production CLI check. Unproved roots stay unknown, never guessed to match a ban.
+*Amended by [#1269: the Rust dependency-declaration policy](amendments/rules/1269-dependency-declarations.md): `declarations = true` on a Rust `deny` entry also makes each workspace member that declares the package a deviating `$declarations` instance, one per member and role.*
 
 `$layers` still checks direction for assigned external destinations. A ban and a
 layer violation can both be reported: two policy instances, not two references.
@@ -1953,6 +1954,7 @@ ruling 2026-10-31, #559). Empty
 or absent layers disables `$layers` instances,
 not this informational list, ordinary declaration rules or references.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): under `unassigned = "forbid"` each listed production module is also a deviating `$unassigned` instance with a null destination.*
+*Amended by [#1269: the Rust dependency-declaration policy](amendments/rules/1269-dependency-declarations.md): a dependency-declaration instance, one per rule, member, package and role, has the member's crate root as `target`, the package as `destination`, no evidence and `referenceCount:0`; the CLI payload adds `unprovedManifests`.*
 
 Counts are independent for production and tests. `comparable` includes exceptions;
 excepted instances are excluded from the three status totals while their status
