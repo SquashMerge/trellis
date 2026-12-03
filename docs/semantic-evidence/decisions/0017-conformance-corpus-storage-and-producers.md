@@ -118,6 +118,8 @@ Item 5 pinned one rust-analyzer hash, the `aarch64-apple-darwin` binary, so `tre
 
 1. **Per-target pins.** rust-analyzer is pinned by one hash for each of `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. They are recorded in `targetPins` on its `semanticProducers[]` entry, an optional list of `{target, executableHash}` with unique targets. The entry's `executableHash` stays the reference host's value, and the `aarch64-apple-darwin` pin equals it. Fixture pins and the toolkit keep reading `executableHash`.
 2. **Selection.** Trellis selects the pin of the host's target. The strict hash check is unchanged. A target with no pin is refused as `producer_unavailable: no rust-analyzer pin for target <target>`. The descriptor of a run records the selected hash, so `Producer.executableHash` names the bytes that ran. `trellis producer pickup` still checks the artifact's tool name and version, not a binary; on a target with no pin it records the reference host's value. Admission accepts only the host target's hash, or that reference value on a target with no pin, so a descriptor written on another target is refused with `producer profile pin`.
+
+   *Amended by [#1498: a target pin records the version its binary reports](../../amendments/0017-conformance-corpus-storage-and-producers/1498-per-target-version.md).*
 3. **Source of the hashes.** Each hash is the SHA-256 of `rust-analyzer-preview/bin/rust-analyzer` in the official `rust-analyzer-1.98.1-<target>.tar.xz` component from `static.rust-lang.org`, the file `rustup component add rust-analyzer` installs. Each tarball was checked against its published `.sha256` and the `xz_hash` of `channel-rust-1.98.1.toml`. The `aarch64-apple-darwin` result equals the existing pin and the binary of a rustup-installed toolchain. The Linux hashes come from the distribution only: those binaries were not run, and no Linux host has exercised the pins.
 
 | Target | `rust-analyzer` binary SHA-256 | Component `.tar.xz` SHA-256 |
@@ -145,6 +147,8 @@ Amendment 6 pinned one rust-analyzer hash for each target but kept one version t
 1. **Recorded version.** When Trellis runs a producer whose executable it verified against the pinned hash (`producerExecutable` is observed: rust-analyzer and scip-java), the descriptor's `producer.version` is the `ToolInfo.version` of the artifact that executable wrote, or the pin's `version` when the artifact carries none. The descriptor and the artifact agree by construction.
 2. **The pin is unchanged.** The executable hash stays the qualification gate, and the profile's shape and values do not change. The entry's `version` stays the reference host's capture: it names the toolchain to run, and it is the version of every batch item 1 does not cover.
 3. **Admission.** For a descriptor of item 1, every `producer` field except `version` must equal the pin exactly, the hash being the host target's; `version` must be non-empty. Every other descriptor (an external batch, an owner pickup, a run verified another way) must still equal the pin in every field. The artifact check of tool name and version against the descriptor is unchanged for every batch.
+
+   *Amended by [#1498: a target pin records the version its binary reports](../../amendments/0017-conformance-corpus-storage-and-producers/1498-per-target-version.md).*
 4. **Reference host.** On `aarch64-apple-darwin` the binary reports the pin's text, so a run writes the same descriptor as before.
 
 ## Amendment 9 (2026-11-28): rust-analyzer runs on the repository toolchain
