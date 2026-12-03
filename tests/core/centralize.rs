@@ -172,18 +172,16 @@ owner = "file"
     assert!(!text.contains("a.test.js"), "{endpoints}");
 }
 
-/// #1274 acceptances 1 and 3 through a published index: Rust `reqwest` calls of a crate whose
-/// own manifest binds `reqwest` are client sites. `trellis_endpoints` lists them against the
-/// route, and two files calling it deviate under `owner = "file"`.
-#[test]
-fn rust_client_calls_are_endpoint_sites_through_the_core() {
+/// The published Rust fixture: a server route and two `cli` files calling it with `reqwest`,
+/// under a `[[centralize]] owner = "file"` rule, with `cli_manifest` as the client's manifest.
+fn rust_clients(cli_manifest: &str) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
     let call = |name: &str| {
         format!(
             "use reqwest::Client;\npub async fn {name}(client: &Client) {{ client.get(\"/api/items/42\").send().await; }}\n"
         )
     };
     let (a, b) = (call("a"), call("b"));
-    let (_state, _root, store, pin) = fixture(&[
+    fixture(&[
         (
             "Cargo.toml",
             "[workspace]\nmembers = [\"server\", \"cli\"]\n",
@@ -196,10 +194,7 @@ fn rust_client_calls_are_endpoint_sites_through_the_core() {
             "server/src/main.rs",
             "async fn item() {}\nfn router() -> Router { Router::new().route(\"/api/items/{id}\", get(item)) }\nfn main() {}\n",
         ),
-        (
-            "cli/Cargo.toml",
-            "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n[dependencies]\nreqwest = \"0.12\"\n",
-        ),
+        ("cli/Cargo.toml", cli_manifest),
         ("cli/src/lib.rs", "mod a;\nmod b;\n"),
         ("cli/src/a.rs", &a),
         ("cli/src/b.rs", &b),
@@ -218,7 +213,30 @@ resources = ["endpoint"]
 owner = "file"
 "#,
         ),
-    ]);
+    ])
+}
+
+/// Whether `trellis_endpoints` lists both `cli` calls against the route.
+fn lists_cli_calls(store: &Store, pin: IndexPin) {
+    let endpoints = read(store, "endpoints", json!({"expectedBasis":pin}));
+    assert_eq!(endpoints["extracted"], true, "{endpoints}");
+    let text = endpoints.to_string();
+    assert!(
+        text.contains("/api/items/{id}")
+            && text.contains("cli/src/a.rs")
+            && text.contains("cli/src/b.rs"),
+        "{endpoints}"
+    );
+}
+
+/// #1274 acceptances 1 and 3 through a published index: Rust `reqwest` calls of a crate whose
+/// own manifest binds `reqwest` are client sites. `trellis_endpoints` lists them against the
+/// route, and two files calling it deviate under `owner = "file"`.
+#[test]
+fn rust_client_calls_are_endpoint_sites_through_the_core() {
+    let (_state, _root, store, pin) = rust_clients(
+        "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n[dependencies]\nreqwest = \"0.12\"\n",
+    );
     let check = read(&store, "check", json!({"expectedBasis":pin}));
     let endpoint = json!({"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"});
     assert_eq!(
@@ -237,13 +255,18 @@ owner = "file"
         ],
         "{check}"
     );
-    let endpoints = read(&store, "endpoints", json!({"expectedBasis":pin}));
-    assert_eq!(endpoints["extracted"], true, "{endpoints}");
-    let text = endpoints.to_string();
-    assert!(
-        text.contains("/api/items/{id}")
-            && text.contains("cli/src/a.rs")
-            && text.contains("cli/src/b.rs"),
-        "{endpoints}"
-    );
+    lists_cli_calls(&store, pin);
+}
+
+/// #1274 acceptance 4 (owner ruling 2026-12-03, rules only): a crate whose manifest doesn't
+/// bind `reqwest` gives no rule site, not even an unknown row, and `trellis_endpoints` still
+/// lists its calls.
+#[test]
+fn unproved_rust_client_calls_list_but_are_no_rule_sites() {
+    let (_state, _root, store, pin) =
+        rust_clients("[package]\nname = \"cli\"\nversion = \"0.1.0\"\n");
+    let check = read(&store, "check", json!({"expectedBasis":pin}));
+    assert_eq!(rows(&check, "instances"), vec![], "{check}");
+    assert_eq!(rows(&check, "testOnly"), vec![], "{check}");
+    lists_cli_calls(&store, pin);
 }

@@ -153,6 +153,10 @@ pub(crate) struct ClientCall {
     /// A written method #788 does not match on, `TRACE` (#1273): `method` is then `None`, as
     /// before, and resource rules read this one, a read.
     pub(crate) other_method: Option<&'static str>,
+    /// Whether rules may read the call as an endpoint site (#1274): a Rust call whose crate is a
+    /// proved external package of the calling crate, and every call of the other clients.
+    /// #788 readers show every call either way (owner ruling 2026-12-03).
+    pub(crate) proved: bool,
     pub(crate) role: CallRole,
 }
 

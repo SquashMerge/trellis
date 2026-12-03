@@ -1,7 +1,7 @@
 //! Rust client calls (#858, #1274): `reqwest`, `ureq` and `hyper` requests whose URL is a
 //! literal, a `format!` with a readable path, or a same-document string constant. Anything
-//! else is an unreadable path. Each call's crate must be a proved external package of the
-//! document's own crate ([`proved`]).
+//! else is an unreadable path. Rules read a call only when its crate is a proved external
+//! package of the document's own crate ([`proved`]); #788 readers show every call.
 use super::calls::client_segments;
 use super::{CallRole, ClientCall, LineIndex, charge, comment, test_span, under_test_support};
 use crate::native_evidence::Range;
@@ -70,7 +70,8 @@ const PATHS: [(&str, Type); 6] = [
     ("hyper::http::Request", Type::Request),
 ];
 
-/// The proved-identity gate (#1274), the one place it is decided: whether the client crate
+/// The proved-identity gate of rule sites (#1274), the one place it is decided (owner ruling
+/// 2026-12-03: rules only, so #788 readers still show an unproved call): whether the client crate
 /// `name` is, in `doc`, the external package of that name. The document's crate, reached
 /// through a proved module chain, must bind it by its own manifest (#1265), and nothing in
 /// the document may declare the name itself (an item, an import, or an `extern crate` alias),
@@ -364,9 +365,6 @@ fn collect(
         let Some((krate, method, url)) = request else {
             continue;
         };
-        if !proved(crates, doc, &declared, krate) {
-            continue;
-        }
         let visible = !modules
             .iter()
             .any(|module| module.start <= range.start && range.end <= module.end);
@@ -387,6 +385,7 @@ fn collect(
             caller,
             caller_reason,
             other_method: None,
+            proved: proved(crates, doc, &declared, krate),
             role,
             call_id,
             range,

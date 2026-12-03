@@ -271,6 +271,7 @@ impl<'w> Document<'w, '_> {
                 caller,
                 caller_reason,
                 other_method: None,
+                proved: true,
                 role,
             });
         }

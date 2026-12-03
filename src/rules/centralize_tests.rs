@@ -628,7 +628,8 @@ fn two_rust_files_calling_one_endpoint_deviate_under_owner_file() {
         ]),
         "{data}"
     );
-    // Without the proved binding (#1274 acceptance 4) neither call is a site.
+    // Without the proved binding (#1274 acceptance 4, rules only) neither call is a site,
+    // and neither is an unknown row: `rows` lists those too.
     let unbound = snapshot(&[
         ("srv/app.js", SERVER),
         ("cli/src/lib.rs", "mod a;\nmod b;\n"),
@@ -1307,6 +1308,7 @@ fn a_written_trace_is_a_read_and_stays_unreadable_for_interfaces() {
         &shot,
         config.interface_wrappers(),
         &BTreeMap::new(),
+        &crate::interfaces::rust_crates_for_tests(&shot),
         &mut Work::new(usize::MAX),
         None,
         None,

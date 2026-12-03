@@ -415,9 +415,14 @@ pub(super) fn evaluate(
     let route = |found: &Option<crate::interfaces::Match>| {
         found.map(|found| (&interfaces.routes[found.route], found.confidence))
     };
+    // #1274: a call whose client identity is not proved is no rule site, not even an
+    // unknown one; #788 readers still show it.
     let mut sites = Vec::new();
     for (call, found) in interfaces.calls.iter().zip(&interfaces.matched) {
         check()?;
+        if !call.proved {
+            continue;
+        }
         sites.push(Site {
             call,
             matched: route(found),
@@ -426,6 +431,9 @@ pub(super) fn evaluate(
     }
     for (call, found) in interfaces.test_calls.iter().zip(&interfaces.test_matched) {
         check()?;
+        if !call.proved {
+            continue;
+        }
         sites.push(Site {
             call,
             matched: route(found),

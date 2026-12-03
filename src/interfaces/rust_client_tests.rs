@@ -188,11 +188,30 @@ pub async fn load(client: &Client, id: u32, url: String) {
     );
 }
 
-/// Acceptance 4: without a proved identity there is no site. The proof is the calling
-/// document's own crate binding the package by its manifest (#1265), through a proved module
-/// chain, with nothing in the document declaring the name.
+/// The `[[centralize]]` rows a file with one rule gives `shot`, unknown rows included.
+fn rule_rows(shot: &Snapshot) -> Vec<serde_json::Value> {
+    let config = crate::rules::parse(
+        "version = 1\n[[centralize]]\nid = \"one-owner\"\nresources = [\"endpoint\"]\nowner = \"file\"\n",
+    )
+    .unwrap();
+    let refs =
+        crate::rules::project_for_rules(&[&config], shot, &[], None, None, &[], 5, &mut || Ok(()))
+            .unwrap();
+    let data = crate::rules::evaluate(&config, shot, &refs, &[], &mut || Ok(())).unwrap();
+    ["instances", "testOnly"]
+        .iter()
+        .flat_map(|field| data[field].as_array().cloned().unwrap_or_default())
+        .filter(|row| row["rule"] == "one-owner")
+        .collect()
+}
+
+/// Acceptance 4, as the owner ruled it (2026-12-03, rules only): without a proved identity a
+/// call is no rule site, not even an unknown one, and #788 readers such as
+/// `trellis_endpoints` still list it. The proof is the calling document's own crate binding
+/// the package by its manifest (#1265), through a proved module chain, with nothing in the
+/// document declaring the name.
 #[test]
-fn an_unbound_client_crate_gives_no_site() {
+fn an_unbound_client_crate_gives_no_rule_site_but_still_lists() {
     let call = "use reqwest::Client;\npub async fn load(client: &Client) { client.get(\"/api/items/42\").send().await; }\n";
     let workspace = "[workspace]\nmembers = [\"client\"]\n";
     let package = "[package]\nname = \"client\"\nversion = \"0.1.0\"\n";
@@ -252,14 +271,24 @@ fn an_unbound_client_crate_gives_no_site() {
         ),
     ];
     for (case, shot) in cases {
-        assert_eq!(calls(&run(&shot)), Vec::<String>::new(), "{case}");
+        let found = run(&shot);
+        assert_eq!(calls(&found), ["GET /api/items/42"], "{case}");
+        assert!(!found.calls[0].proved, "{case}");
+        assert_eq!(rule_rows(&shot), Vec::<serde_json::Value>::new(), "{case}");
     }
-    // The control: the same call in a bound crate is a site, through a module chain too.
-    let found = run(&bound(&[
+    // The control: the same call in a bound crate is proved, through a module chain too, and
+    // is a rule site: here an unknown one, since no route matches it.
+    let shot = bound(&[
         ("client/src/lib.rs", "mod api;\n"),
         ("client/src/api.rs", call),
-    ]));
+    ]);
+    let found = run(&shot);
     assert_eq!(calls(&found), ["GET /api/items/42"]);
+    assert!(found.calls[0].proved);
+    let rows = rule_rows(&shot);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["target"]["path"], "client/src/api.rs");
+    assert!(rows[0]["destination"].is_null());
 }
 
 /// #1274: `ureq` free functions and agents (ureq 2 and 3). A string method is read only when
@@ -308,7 +337,7 @@ pub fn calls(agent: &Agent, id: u32) {
             "PATCH /patch",
             "HEAD /head",
             "OPTIONS /options",
-            "TRACE /trace",
+            "? /trace",
             "? /connect",
             "PUT /request",
             "? /lowercase",
@@ -364,7 +393,7 @@ pub fn calls(id: u32, body: Body) -> Result<(), Error> {
             "DELETE /delete",
             "PATCH /string",
             "? /bytes",
-            "TRACE /trace",
+            "? /trace",
             "? /connect",
             "GET /last",
         ]
@@ -401,8 +430,9 @@ fn an_absolute_url_maps_by_its_path() {
     );
 }
 
-/// #1274: a method argument is a literal `Method::X` (`TRACE` included). `CONNECT`,
-/// `Method::from_bytes`, `.parse()` and any other expression are unresolved.
+/// #1274: a method argument is a literal `Method::X` (`TRACE` included, which #788 keeps
+/// unreadable and rules read as `other_method`, #1273). `CONNECT`, `Method::from_bytes`,
+/// `.parse()` and any other expression are unresolved.
 #[test]
 fn a_method_is_read_only_from_a_literal_method_path() {
     let found = run(&client(
@@ -421,12 +451,20 @@ pub fn calls(client: Client, verb: Method) {
         outcomes(&found),
         [
             "POST /api/items -> POST /api/items",
-            "TRACE /trace -> unresolved",
+            "? /trace -> unresolved",
             "? /connect -> unresolved",
             "? /bytes -> unresolved",
             "? /parse -> unresolved",
             "? /variable -> unresolved",
         ]
+    );
+    let other: Vec<_> = found.calls.iter().map(|call| call.other_method).collect();
+    assert_eq!(other[1], Some("TRACE"));
+    assert!(
+        other
+            .iter()
+            .enumerate()
+            .all(|(at, method)| at == 1 || method.is_none())
     );
 }
 
