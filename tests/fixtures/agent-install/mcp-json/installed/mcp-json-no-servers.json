@@ -2,6 +2,7 @@
   "other": true,
   "mcpServers": {
     "trellis": {
+      "type": "stdio",
       "command": "/opt/trellis/bin/trellis",
       "args": [
         "mcp",

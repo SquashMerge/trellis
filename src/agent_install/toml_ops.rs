@@ -180,6 +180,19 @@ pub fn remove_server(text: &str) -> Result<String, String> {
     finish(text, &doc, &expected)
 }
 
+/// A decor part's raw text, when it has one.
+fn raw(part: Option<&toml_edit::RawString>) -> Option<String> {
+    part.and_then(toml_edit::RawString::as_str)
+        .map(str::to_owned)
+}
+
+/// Whether a table's decor holds a comment.
+fn decor_comment(decor: &toml_edit::Decor) -> bool {
+    [decor.prefix(), decor.suffix()]
+        .into_iter()
+        .any(|part| raw(part).is_some_and(|text| text.contains('#')))
+}
+
 /// Whether the document declares hooks in TOML (a `[hooks]` table in any form).
 pub fn has_hooks(text: &str) -> Result<bool, String> {
     Ok(value(text)?.get("hooks").is_some())
@@ -309,15 +322,41 @@ pub fn remove_hook(text: &str, event: &str, marker: &str) -> Result<String, Stri
         let mut expected = value(&text)?;
         let hooks = hooks_table(&mut doc)?;
         let groups_toml = event_groups(hooks, event)?;
-        let only = super::hooks::owned_group(&group_value);
+        let group_toml = groups_toml.get_mut(group).ok_or("hook group moved")?;
+        let handler_prefix = group_handlers(group_toml)?
+            .get(handler)
+            .and_then(|table| raw(table.decor().prefix()))
+            .unwrap_or_default();
+        // A comment on the group or before the handler makes the group the user's.
+        let commented = decor_comment(group_toml.decor()) || handler_prefix.contains('#');
+        let only = super::hooks::owned_group(&group_value) && !commented;
         let groups_value = expected_groups(&mut expected, event)?;
         if only {
             groups_toml.remove(group);
             groups_value.remove(group);
         } else {
-            group_handlers(groups_toml.get_mut(group).ok_or("hook group moved")?)?.remove(handler);
-            if let Some(Value::Array(handlers)) = groups_value[group].get_mut("hooks") {
-                handlers.remove(handler);
+            let group_toml = groups_toml.get_mut(group).ok_or("hook group moved")?;
+            group_handlers(group_toml)?.remove(handler);
+            if handler_prefix.contains('#') {
+                // The comment lines before the handler's header stay, after the group's header.
+                let suffix = raw(group_toml.decor().suffix()).unwrap_or_default();
+                let kept = format!(
+                    "{suffix}\n{}",
+                    handler_prefix.trim_end_matches(['\n', '\r'])
+                );
+                group_toml.decor_mut().set_suffix(kept);
+            }
+            // An empty array of tables isn't written, so the group then has no `hooks`.
+            let emptied = group_handlers(group_toml)?.is_empty();
+            if emptied {
+                group_toml.remove("hooks");
+            }
+            if let Some(fields) = groups_value[group].as_object_mut() {
+                if emptied {
+                    fields.remove("hooks");
+                } else if let Some(Value::Array(handlers)) = fields.get_mut("hooks") {
+                    handlers.remove(handler);
+                }
             }
         }
         if groups_toml.is_empty() {

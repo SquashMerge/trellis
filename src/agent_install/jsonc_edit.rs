@@ -808,6 +808,16 @@ pub(crate) fn remove(text: &str, path: &[Seg], keep: usize) -> Result<String, St
     }
 }
 
+/// Whether the value at `path` holds a comment.
+pub(crate) fn has_comments_at(text: &str, path: &[Seg]) -> bool {
+    parse(text)
+        .ok()
+        .and_then(|parsed| {
+            find(&parsed.root, path).map(|node| has_comments(&text[node.start..node.end]))
+        })
+        .unwrap_or(false)
+}
+
 /// The value of `text` (JSONC), for planning.
 pub(crate) fn value(text: &str) -> Result<Value, String> {
     parse(text).map(|parsed| parsed.value)
