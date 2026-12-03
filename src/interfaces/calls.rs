@@ -467,6 +467,13 @@ impl<'w> Document<'w, '_> {
         }
         while let Some(part) = stack.pop() {
             budget.step(1)?;
+            if part.kind() == "shorthand_property_identifier"
+                && parameters.iter().enumerate().any(|(at, parameter)| {
+                    self.text(*parameter) == self.text(part) && actual.get(at).is_some()
+                })
+            {
+                method = None;
+            }
             if part.kind() == "identifier"
                 && let Value::Param(binding) = self.world.eval(self.at, part, budget)?
                 && parameters.iter().enumerate().any(|(at, parameter)| {
@@ -1413,6 +1420,12 @@ fn router() -> Router { Router::new().route("/health", get(h)) }
             r#"function register(window) { const call = (p) => window.fetch(p); call("/health"); }"#,
             r#"function register(api) { const call = (p) => api.request(p); call("/health"); }"#,
             r#"const alias = fetch; const call = (p) => fetch(p); call("/health");"#,
+            r#"let request = custom; const call = (p) => request(p); call("/health");"#,
+            r#"const request = custom; const alias = request; const call = (p) => request(p); call("/health");"#,
+            r#"const request = custom; request = other; const call = (p) => request(p); call("/health");"#,
+            r#"const call = (p) => request(p); const request = custom; call("/health");"#,
+            r#"{ const request = custom; } const call = (p) => request(p); call("/health");"#,
+            r#"function register(request) { const call = (p) => request(p); call("/health"); } const request = custom;"#,
         ] {
             let found = run(&[("src/http.rs", server), ("web/client.js", client)]);
             assert!(found.matched.iter().all(Option::is_none), "{client}");
@@ -1426,8 +1439,14 @@ fn router() -> Router { Router::new().route("/health", get(h)) }
             // Only the pre-existing unresolved inner request row remains.
             assert_eq!(found.calls.len(), 1, "{client}");
         }
-        for transport in ["fetch", "window.fetch", "request"] {
-            let client = format!("const call = (p) => {transport}(p); call(\"/health\");");
+        for (setup, transport) in [
+            ("", "fetch"),
+            ("", "window.fetch"),
+            ("", "request"),
+            ("const request = viaExec ? viaCli : viaFetch;", "request"),
+        ] {
+            let client =
+                format!("{setup} const call = (p) => {transport}(p); call(\"/health\");");
             let found = run(&[("src/http.rs", server), ("web/client.js", &client)]);
             assert_eq!(
                 found
@@ -1455,6 +1474,8 @@ fn router() -> Router { Router::new().route("/health", get(h).post(h)) }
 call("/health", { method: "POST" });"#,
             r#"const call = (p) => fetch(p, dynamicOptions); call("/health");"#,
             r#"const call = (p, body) => request(p, body);
+call("/health", payload);"#,
+            r#"const call = (p, body) => request(p, { body });
 call("/health", payload);"#,
         ] {
             let found = run(&[("src/http.rs", server), ("web/client.js", client)]);
