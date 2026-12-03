@@ -11,6 +11,8 @@
 4. **The conformance corpus stays source-controlled, as ratified.** Pinned upstream repositories, downloaded at test time and cached by hash, belong to the `cohorts-v1.json` `realProjects` qualification and scale harness. That harness runs outside `./tools/verify`. Such downloads never become conformance fixtures.
 5. **rust-analyzer is pinned on its own toolchain.** It runs as `rustup run 1.98.1 rust-analyzer`, independent of the repository's `rust-toolchain.toml`. A rust-analyzer upgrade, like any producer upgrade, is a deliberate re-pin: update the hardware profile entry and re-capture the affected fixtures. [Amendment 9](#amendment-9-2026-11-28-rust-analyzer-runs-on-the-repository-toolchain) replaces this independence: rust-analyzer runs on the `rust-toolchain.toml` toolchain.
 
+   *Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md).*
+
 ## Rationale for decision 2
 
 scip-java alone is 128 MB. Under the [T00 threat model](../../local-topology.md#t00--threat-model) nobody tampers with the repository from inside the user's account, so storing producer bytes adds clone and review cost without adding safety. The [reference hardware profile](../hardware/mac-mini-m5-pro-v1.json) already pins each semantic producer by version and artifact digest. It now also records each producer's contract-form `executableHash`.
@@ -64,6 +66,8 @@ Decision 2 made the [reference hardware profile](../hardware/mac-mini-m5-pro-v1.
 - the profile's structural invariants: `version` is 1, `qualification` makes no benchmark claim (`benchmarkEvidence: null`, `passingBenchmarkClaim: false`), `profileId` equals the file name and the policy's `referenceHost.profileId`, `intended` matches the policy's reference-host location and paid-cloud flag, and `cpuCoreGroups` sums to `cpuCores`.
 
 A re-pin edits only the profile. The policy and cohort files are ratified Stage 1 text and stay value-frozen.
+
+*Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md): the closed shape accepts an optional `deltaMode`.*
 
 ## Amendment 3 (2026-10-23): production native captures
 

@@ -28,6 +28,7 @@ pub mod plan;
 pub use crate::process_info;
 pub mod profiles;
 pub mod resident;
+pub mod resident_use;
 pub(crate) mod retention;
 pub mod run;
 pub mod settings;

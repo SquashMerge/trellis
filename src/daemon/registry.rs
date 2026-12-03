@@ -1070,6 +1070,7 @@ impl CheckoutRuntime {
                 store: &resources.store,
                 scheduler: &*resources.scheduler,
                 stub: stub.as_ref(),
+                resident: None,
             },
             &request,
         );
@@ -1122,6 +1123,7 @@ impl CheckoutRuntime {
                 store: &resources.store,
                 scheduler: &*resources.scheduler,
                 stub: stub.as_ref(),
+                resident: Some(&self.resident),
             },
             &run,
         );

@@ -365,6 +365,11 @@ const HARDWARE_SHAPE = {
     positionEncoding: optional(text(/^(utf8|utf16|unicodeScalar)$/)),
     // Decision 0017 Amendment 6: a producer whose binary differs per target.
     targetPins: optional(list({target: text(/^[a-z0-9_]+(-[a-z0-9_]+)+$/), executableHash: hex64}, "target")),
+    // #1417 A3: a pin's qualified delta mode, the equality-harness result for one driver.
+    deltaMode: optional({
+      driverSha256: hex64, typescriptVersion: nonEmpty,
+      qualification: {harnessVersion: count, recordedOn: date, corpora: list(nonEmpty), steps: count, result: text(/^passed$/)},
+    }),
   }, "name"),
   // Decision 0017: each corpus PR that pins a toolchain adds its toolchains[] entry.
   toolchains: optional(list(pin("toolchainHash"), "name")),
@@ -544,7 +549,7 @@ function selfTest(documents) {
           const document = structuredClone(base);
           delete at(document)[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
-        } else if (key === "targetPins" && route[0] === "semanticProducers") {
+        } else if ((key === "targetPins" || key === "deltaMode") && route[0] === "semanticProducers") {
           const document = structuredClone(base);
           delete at(document)[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);

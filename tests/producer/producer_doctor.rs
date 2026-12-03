@@ -65,6 +65,18 @@ impl Host {
             .join("prefix/lib/node_modules/@sourcegraph")
             .join(package);
         write_exe(&root.join("dist/src/main.js"), b"//");
+        // The modules the resident driver loads (#1417).
+        for module in [
+            "FileIndexer",
+            "Packages",
+            "Input",
+            "scip",
+            "parseHumanByteSizeIntoNumber",
+        ] {
+            fs::write(root.join(format!("dist/src/{module}.js")), b"//").unwrap();
+        }
+        fs::create_dir_all(root.join("node_modules/typescript")).unwrap();
+        fs::write(root.join("node_modules/typescript/package.json"), b"{}").unwrap();
         fs::write(
             root.join("package.json"),
             json!({"name": format!("@sourcegraph/{package}"), "version": version}).to_string(),
@@ -119,7 +131,10 @@ impl Host {
             .root()
             .join("prefix/lib/node_modules/@sourcegraph/scip-typescript");
         format!(
-            "/bin/mkdir -p '{package}/dist/src' && printf '//' > '{package}/dist/src/main.js' && \
+            "/bin/mkdir -p '{package}/dist/src' '{package}/node_modules/typescript' && \
+             printf '//' > '{package}/dist/src/main.js' && \
+             for m in FileIndexer Packages Input scip parseHumanByteSizeIntoNumber; do printf '//' > '{package}/dist/src/'$m'.js'; done && \
+             printf '{{}}' > '{package}/node_modules/typescript/package.json' && \
              /bin/chmod 755 '{package}/dist/src/main.js' && \
              printf '%s' '{manifest}' > '{package}/package.json' && \
              /bin/ln -s '{package}/dist/src/main.js' '{bin}/scip-typescript'",
@@ -241,6 +256,34 @@ fn a_pinned_package_is_ready_and_needs_no_command() {
     assert_eq!(entry["state"], "ready", "{entry}");
     assert_eq!(entry["installCommand"], Value::Null);
     assert_eq!(entry["reason"], Value::Null);
+}
+
+/// The resident driver loads the pinned package's own modules (#1417): a package without one
+/// of them is not ready.
+#[test]
+fn a_package_without_a_driver_module_is_prerequisite_missing() {
+    let host = Host::new(&["a.ts"]);
+    host.npm_package("scip-typescript", "0.4.0");
+    host.node();
+    fs::remove_file(
+        host.root()
+            .join("prefix/lib/node_modules/@sourcegraph/scip-typescript/dist/src/FileIndexer.js"),
+    )
+    .unwrap();
+    let report = host.doctor();
+    let entry = entry(&report, "scip-typescript");
+    assert_eq!(entry["state"], "prerequisiteMissing", "{entry}");
+    assert_eq!(
+        entry["reason"],
+        "the pinned package lacks dist/src/FileIndexer.js"
+    );
+    let driver = entry["prerequisites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|need| need["name"] == "scip-typescript resident driver modules")
+        .unwrap();
+    assert_eq!(driver["neededFor"], json!(["residentRun"]));
 }
 
 #[test]
