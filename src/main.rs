@@ -507,12 +507,22 @@ struct MetricsArgs {
     path: Option<String>,
     #[arg(long)]
     sid: Option<String>,
-    #[arg(long, default_value = "sum")]
-    aggregate: String,
+    #[arg(long)]
+    aggregate: Option<String>,
     #[arg(long, default_value = "all")]
     role: String,
     #[arg(long)]
     metrics: Option<String>,
+    #[arg(long)]
+    rank_by: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    min: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    limit: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    offset: Option<String>,
+    #[arg(long)]
+    app: Option<String>,
 }
 impl WorkspaceArgs {
     fn resolve_unattached(&self) -> Result<(TopologyRoots, WorkspaceIdentity)> {
@@ -1066,11 +1076,14 @@ fn validate_cli_metrics_options(options: &trellis::metrics_read::MetricsOptions)
 
 /// The work budget of a metrics request, from its still unvalidated scope.
 fn metrics_work_budget(request: &protocol::Request) -> Duration {
-    trellis::metrics_read::MetricsOptions::work_budget(
-        request.payload["args"]["scope"]
-            .as_str()
+    let args = &request.payload["args"];
+    let scope = match args.get("scope") {
+        None if args.get("rankBy").is_some() => "revision",
+        scope => scope
+            .and_then(serde_json::Value::as_str)
             .unwrap_or_default(),
-    )
+    };
+    trellis::metrics_read::MetricsOptions::work_budget(scope)
 }
 
 struct DaemonStop {

@@ -829,7 +829,10 @@ impl EvidenceResponse {
             },
             Some(config),
             true,
-            Some(core.metrics()?),
+            Some(crate::metrics_read::PreparedMetrics {
+                pin: core.pin,
+                documents: core.metrics()?,
+            }),
             check,
         )?;
         let files: BTreeMap<_, _> = metrics

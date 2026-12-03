@@ -7,7 +7,7 @@ use super::{
         read_daemon_request, wait_for_serve_disconnect, write_daemon_reply,
         write_daemon_reply_until,
     },
-    metrics_request::metrics_options_from_request,
+    metrics_request::{MetricsRequest, metrics_request_from_args},
     operation::{Marker, Operation, ReadBudget, ReadKind, ReadPolicy, ReplyTransfer, Route},
 };
 #[cfg(feature = "test-support")]
@@ -515,7 +515,7 @@ fn run_read(
     }
     ensure!(kind == ReadKind::Checkout, "unknown daemon operation");
     let metrics_options = if operation == Operation::Metrics {
-        Some(metrics_options_from_request(
+        Some(metrics_request_from_args(
             request
                 .payload
                 .get("args")
@@ -679,7 +679,7 @@ struct SelectedRead<'a> {
     base: Option<&'a BaseCheckout>,
     identity: &'a WorkspaceIdentity,
     args: &'a serde_json::Value,
-    metrics_options: Option<&'a trellis::metrics_read::MetricsOptions>,
+    metrics_options: Option<&'a MetricsRequest>,
     request_deadline: Instant,
 }
 
@@ -949,7 +949,7 @@ fn cli_architecture_read(
 
 fn cli_metrics_read(
     checkout: &registry::CheckoutRuntime,
-    options: &trellis::metrics_read::MetricsOptions,
+    options: &MetricsRequest,
     request_deadline: Instant,
 ) -> Result<serde_json::Value> {
     let mut before_work = || {
@@ -1043,23 +1043,49 @@ fn cli_metrics_read(
     // Errors become `selected`, so typed contention reaches the
     // shared bounded retry below instead of returning (#687).
     (|| {
-        let (body, _) = checkout.metrics_response(
-            options,
-            &mut || {
-                if Instant::now() >= request_deadline {
-                    anyhow::bail!("deadline_exceeded");
-                }
-                Ok(())
-            },
-            registry::MetricsResponseHooks {
+        let mut check = || {
+            if Instant::now() >= request_deadline {
+                anyhow::bail!("deadline_exceeded");
+            }
+            Ok(())
+        };
+        let (body, _) = loop {
+            check()?;
+            if let MetricsRequest::Ranked(options) = options {
+                // An app read needs the selected core. Wait before admission, including
+                // when a publication raced the preceding wait.
+                checkout.await_ranked_metrics(
+                    options,
+                    request_deadline.saturating_duration_since(Instant::now()),
+                    &mut check,
+                );
+            }
+            let hooks = registry::MetricsResponseHooks {
                 before_work: &mut before_work,
                 before_finish: &mut || {},
                 after_finish: &mut || {},
                 on_write: &mut on_write,
                 on_progress: &mut on_progress,
-            },
-            limit,
-        )?;
+            };
+            let result = match options {
+                MetricsRequest::Ordinary(options) => {
+                    checkout.metrics_response(options, &mut check, hooks, limit)
+                }
+                MetricsRequest::Ranked(options) => {
+                    checkout.ranked_metrics_response(options, &mut check, hooks, limit)
+                }
+            };
+            if matches!(options, MetricsRequest::Ranked(_))
+                && result.as_ref().err().is_some_and(|error| {
+                    error
+                        .downcast_ref::<trellis::http::ArchitectureBuilding>()
+                        .is_some()
+                })
+            {
+                continue;
+            }
+            break result?;
+        };
         let value = serde_json::from_slice(&body)?;
         if Instant::now() >= request_deadline {
             anyhow::bail!("deadline_exceeded");

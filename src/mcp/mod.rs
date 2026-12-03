@@ -5,6 +5,7 @@ pub mod event_prompt;
 pub mod events;
 #[cfg(test)]
 mod find_trigram_tests;
+mod metrics;
 mod projection;
 mod readers;
 pub mod search;
@@ -13,6 +14,7 @@ pub mod show;
 pub mod skills;
 pub mod tools;
 pub mod wire;
+pub use wire::uint;
 
 use crate::daemon::registry::SelectionError;
 use crate::store::topology::WorkspaceIdentity;
@@ -1457,6 +1459,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     readers::architecture_read(cx, name, args)
                 }
                 ("trellis_search_symbols", Some(args)) => search::search_read(cx, args),
+                (metrics::NAME, Some(args)) => readers::metrics_read(cx, args),
                 ("trellis_find_symbols", Some(args)) => readers::find_read(cx, args),
                 ("trellis_declaration", Some(args)) => readers::declaration_read(cx, args),
                 ("trellis_outgoing_calls", Some(args)) => readers::outgoing_read(cx, args),
@@ -1613,7 +1616,9 @@ fn finish_envelope(
     {
         envelope = tools::response_too_large(id, &envelope);
     }
-    if architecture::is_tool(name) || name == architecture::PROMPT_NAME {
+    if name == metrics::NAME {
+        metrics::capped(id, envelope, modern)
+    } else if architecture::is_tool(name) || name == architecture::PROMPT_NAME {
         // Tools page their arrays into the response cap; the prompt never pages.
         let paging = architecture::is_tool(name)
             .then(|| architecture::Paging::from_arguments(name, arguments.as_ref()));

@@ -1,0 +1,140 @@
+{
+  "name": "trellis_metrics",
+  "description": "Rank measured callable declarations by cognitive or cyclomatic complexity, physical line count (loc), or parameter count. Scope is revision (default), app within revision, or recursive directory; role defaults to all. min is inclusive; omitted min includes all measured callables. eligibleCount is before threshold, crossingCount and page.total after threshold, all before paging. Descending value, then sourceSetId/language/path/range/sid ascending. limit defaults to 20 (max 50). Continue with the same arguments, expectedBasis=evidenceBasis and offset=page.nextOffset. If app rules change, discard accumulated pages and restart at offset zero; the basis does not pin rules. Counts and whole-scope partialFiles remain intact. Structural evidence, not a CI failure policy. With `app`, `building` (retryable) means the revision's architecture is still being computed: call again after `error.retryAfterMs`.",
+  "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+  "inputSchema": {
+    "type": "object", "additionalProperties": false,
+    "required": ["schemaVersion", "metric"],
+    "properties": {
+      "schemaVersion": {"const": 1},
+      "workspace": {"type": "string", "maxLength": 4096},
+      "expectedBasis": {"type": "object", "$ref": "#/$defs/Basis"},
+      "metric": {"enum": ["cognitive", "cyclomatic", "loc", "parameters"]},
+      "scope": {"enum": ["revision", "directory"], "default": "revision"},
+      "app": {"type": "string", "minLength": 1, "maxLength": 4096},
+      "sourceSetId": {"type": "string", "pattern": "^source-set:v1:(?:path-[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![\\s\\S])"},
+      "path": {"type": "string", "pattern": "^(?:(?![\\s\\S])|(?!/)(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S]))))[^/\\\\:\\u0000]*(?:/[^/\\\\:\\u0000]+)*(?![\\s\\S])"},
+      "role": {"enum": ["all", "production", "test"], "default": "all"},
+      "min": {"$ref": "#/$defs/UInt"},
+      "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+      "offset": {"$ref": "#/$defs/UInt", "default": 0}
+    },
+    "allOf": [
+      {"if": {"required": ["scope"], "properties": {"scope": {"const": "directory"}}},
+       "then": {"required": ["sourceSetId", "path"], "properties": {"app": false}},
+       "else": {"properties": {"sourceSetId": false, "path": false}}}
+    ],
+    "$defs": {
+      "UInt": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+      "Basis": {"type": "object", "additionalProperties": false, "required": ["indexGeneration", "indexRevision"], "properties": {
+        "indexGeneration": {"type": "string", "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"},
+        "indexRevision": {"$ref": "#/$defs/UInt"}
+      }}
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "$defs": {
+      "UInt": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+      "Generation": {"type": "string", "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"},
+      "Basis": {"type": "object", "additionalProperties": false, "required": ["indexGeneration", "indexRevision"], "properties": {
+        "indexGeneration": {"$ref": "#/$defs/Generation"}, "indexRevision": {"$ref": "#/$defs/UInt"}
+      }},
+      "Text": {"type": "string", "minLength": 1},
+      "Hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+      "RequestId": {"oneOf": [{"type": "string"}, {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}]},
+      "Language": {"enum": ["rust", "typescript", "javascript", "python", "java"]},
+      "Path": {"type": "string", "minLength": 1, "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])"},
+      "Range": {"type": "object", "additionalProperties": false, "required": ["start", "end"], "properties": {"start": {"$ref": "#/$defs/UInt"}, "end": {"$ref": "#/$defs/UInt"}}},
+      "Role": {"enum": ["production", "test"]},
+      "NullableText": {"type": ["string", "null"]},
+      "NullableUInt": {"anyOf": [{"$ref": "#/$defs/UInt"}, {"type": "null"}]},
+      "Row": {"type": "object", "additionalProperties": false,
+        "required": ["sourceSetId", "language", "path", "sid", "range", "name", "kind", "role", "value"],
+        "properties": {
+          "sourceSetId": {"$ref": "#/$defs/Text"}, "language": {"$ref": "#/$defs/Language"},
+          "path": {"$ref": "#/$defs/Path"}, "sid": {"type": "string", "pattern": "^sid:v1:[0-9a-f]{32}$"},
+          "range": {"$ref": "#/$defs/Range"}, "name": {"$ref": "#/$defs/NullableText"},
+          "kind": {"enum": ["function", "method", "constructor", "anonymousFunction"]},
+          "role": {"$ref": "#/$defs/Role"}, "value": {"$ref": "#/$defs/UInt"}
+        }
+      },
+      "PartialFile": {"type": "object", "additionalProperties": false,
+        "required": ["sourceSetId", "language", "path", "reason", "range", "subtrees"],
+        "properties": {
+          "sourceSetId": {"$ref": "#/$defs/Text"}, "language": {"$ref": "#/$defs/Language"},
+          "path": {"$ref": "#/$defs/Path"},
+          "reason": {"enum": ["syntax_error", "depth_limit", "visit_limit", "evidence_budget", "oversized", "not_utf8"]},
+          "range": {"$ref": "#/$defs/Range"}, "subtrees": {"$ref": "#/$defs/UInt"}
+        }
+      },
+      "Page": {"type": "object", "additionalProperties": false, "required": ["offset", "nextOffset", "total"], "properties": {
+        "offset": {"$ref": "#/$defs/UInt"}, "nextOffset": {"$ref": "#/$defs/NullableUInt"}, "total": {"$ref": "#/$defs/UInt"}
+      }},
+      "Data": {"type": "object", "additionalProperties": false,
+        "required": ["metricsVersion", "indexGeneration", "indexRevision", "scope", "app", "sourceSetId", "path", "role", "metric", "min", "eligibleCount", "crossingCount", "declarations", "page", "partialFiles"],
+        "properties": {
+          "metricsVersion": {"const": "metrics:v1"}, "indexGeneration": {"$ref": "#/$defs/Generation"},
+          "indexRevision": {"$ref": "#/$defs/UInt"}, "scope": {"enum": ["revision", "directory"]},
+          "app": {"$ref": "#/$defs/NullableText"}, "sourceSetId": {"$ref": "#/$defs/NullableText"},
+          "path": {"$ref": "#/$defs/NullableText"}, "role": {"enum": ["all", "production", "test"]},
+          "metric": {"enum": ["cognitive", "cyclomatic", "loc", "parameters"]}, "min": {"$ref": "#/$defs/NullableUInt"},
+          "eligibleCount": {"$ref": "#/$defs/UInt"}, "crossingCount": {"$ref": "#/$defs/UInt"},
+          "declarations": {"type": "array", "maxItems": 50, "items": {"$ref": "#/$defs/Row"}},
+          "page": {"$ref": "#/$defs/Page"},
+          "partialFiles": {"type": "array", "items": {"$ref": "#/$defs/PartialFile"}}
+        }
+      },
+      "Warning": {"type": "object", "additionalProperties": false, "required": ["code", "message", "provenanceId"], "properties": {
+        "code": {"enum": ["coverageIncomplete", "staleEvidence", "staleTarget", "bindingAmbiguous", "syntaxOnly"]},
+        "message": {"$ref": "#/$defs/Text"}, "provenanceId": {"anyOf": [{"$ref": "#/$defs/Text"}, {"type": "null"}]}
+      }},
+      "Failure": {
+        "type": "object", "additionalProperties": false, "required": ["schemaVersion", "requestId", "error"],
+        "properties": {
+          "schemaVersion": {"const": 1}, "requestId": {"$ref": "#/$defs/RequestId"},
+          "workspace": {"type": "string"}, "catchingUp": {"type": "boolean"},
+          "error": {
+            "type": "object", "additionalProperties": false,
+            "required": ["code", "message", "retryable", "currentBasis", "currentContentHash"],
+            "properties": {
+              "code": {"enum": ["invalid_request", "range_too_large", "unsupported_encoding", "revision_conflict", "index_not_ready", "not_found", "too_many_requests", "deadline_exceeded", "rebuild_in_progress", "root_changed", "store_unavailable", "checkout_capacity", "daemon_unavailable", "daemon_stopping", "outcome_unknown", "input_bounds_exceeded", "invalid_rules", "bounded_work", "response_too_large", "workspace_selection_failed", "building"]},
+              "message": {"$ref": "#/$defs/Text"}, "retryable": {"type": "boolean"},
+              "currentBasis": {"anyOf": [{"$ref": "#/$defs/Basis"}, {"type": "null"}]},
+              "currentContentHash": {"anyOf": [{"$ref": "#/$defs/Hash"}, {"type": "null"}]},
+              "attemptedWorkspace": {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {
+                "kind": {"enum": ["path", "invalid_type"]}, "value": {"type": "string", "maxLength": 256},
+                "utf8Bytes": {"$ref": "#/$defs/UInt"}, "truncated": {"type": "boolean"},
+                "jsonType": {"enum": ["null", "boolean", "number", "array", "object"]}
+              }},
+              "reason": {"enum": ["not_absolute", "not_checkout", "identity_changed", "unavailable"]},
+              "progress": {"anyOf": [{"type": "object", "additionalProperties": false, "required": ["phase", "completed", "total"], "properties": {
+                "phase": {"enum": ["reading", "resolving", "evaluating", "measuring"]}, "completed": {"$ref": "#/$defs/UInt"}, "total": {"$ref": "#/$defs/UInt"}
+              }}, {"type": "null"}]},
+              "retryAfterMs": {"$ref": "#/$defs/UInt"}
+            },
+            "if": {"properties": {"code": {"const": "building"}}},
+            "then": {"required": ["progress", "retryAfterMs"], "properties": {"retryable": {"const": true}, "currentBasis": {"$ref": "#/$defs/Basis"}, "currentContentHash": {"const": null}}},
+            "else": {"properties": {"progress": false, "retryAfterMs": false}}
+          }
+        },
+        "if": {"required": ["workspace"]},
+        "then": {"required": ["catchingUp"], "properties": {"error": {"properties": {"attemptedWorkspace": false, "reason": false}}}},
+        "else": {"not": {"required": ["catchingUp"]}}
+      }
+    },
+    "oneOf": [
+      {"additionalProperties": false,
+        "required": ["schemaVersion", "requestId", "workspace", "catchingUp", "evidenceBasis", "data", "warnings", "partial", "truncated", "truncationReason"],
+        "properties": {
+          "schemaVersion": {"const": 1}, "requestId": {"$ref": "#/$defs/RequestId"},
+          "workspace": {"type": "string"}, "catchingUp": {"type": "boolean"},
+          "evidenceBasis": {"$ref": "#/$defs/Basis"}, "data": {"$ref": "#/$defs/Data"},
+          "warnings": {"type": "array", "items": {"$ref": "#/$defs/Warning"}},
+          "partial": {"const": true}, "truncated": {"const": false}, "truncationReason": {"const": null}
+        }
+      },
+      {"$ref": "#/$defs/Failure"}
+    ]
+  }
+}

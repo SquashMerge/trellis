@@ -41,6 +41,8 @@ mod js_external_packages;
 mod js_workspaces;
 mod metrics;
 mod metrics_oracle;
+#[cfg(feature = "test-support")]
+mod metrics_ranked;
 mod metrics_store;
 mod pins;
 mod privacy;

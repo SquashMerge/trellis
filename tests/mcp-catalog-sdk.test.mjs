@@ -45,7 +45,7 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
   for (const result of [{messages}, {resultType: "complete", messages}]) {
     assert.ok(GetPromptResultSchema.safeParse(result).success);
   }
-  assert.equal(tools.length, 14);
+  assert.equal(tools.length, 15);
   assert.ok(!tools.some(tool => tool.name === "trellis_propose_rules"));
 });
 
@@ -54,15 +54,16 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the fourteen-tool order and unchanged schemas are explicit", () => {
+test("the fifteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
     "trellis_read_source", "trellis_call_graph", "trellis_references", "trellis_rules_check",
     "trellis_rules_explain", "trellis_show", "trellis_endpoints", "trellis_rules_diff",
+    "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 40);
+  assert.equal(describe.toolVersion.const, 41);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -71,6 +72,99 @@ test("the fourteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(symbolFields, findSymbol.properties);
   assert.deepEqual(search.outputSchema.$defs.SearchHit.required,
     [...findSymbol.required, "rank", "matchedBy"]);
+});
+
+test("ranked metrics success and every failure branch are explicit", () => {
+  const { AjvJsonSchemaValidator } = require("@modelcontextprotocol/sdk/validation/ajv");
+  const sdk = new AjvJsonSchemaValidator();
+  const ranked = tools.find(tool => tool.name === "trellis_metrics");
+  const validate = sdk.getValidator(ranked.outputSchema);
+  const basis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 1 };
+  const row = {
+    sourceSetId: `source-set:v1:path-${"a".repeat(64)}`, language: "javascript", path: "a.js",
+    sid: `sid:v1:${"a".repeat(32)}`, range: { start: 0, end: 12 }, name: null,
+    kind: "anonymousFunction", role: "production", value: 0,
+  };
+  const success = {
+    schemaVersion: 1, requestId: "r", workspace: "/w", catchingUp: false, evidenceBasis: basis,
+    data: {
+      metricsVersion: "metrics:v1", ...basis, scope: "revision", app: null, sourceSetId: null,
+      path: null, role: "all", metric: "parameters", min: null, eligibleCount: 2,
+      crossingCount: 1, declarations: [row], page: { offset: 0, nextOffset: null, total: 1 },
+      partialFiles: [{ sourceSetId: row.sourceSetId, language: row.language, path: row.path,
+        reason: "syntax_error", range: { start: 0, end: 12 }, subtrees: 1 }],
+    },
+    warnings: [{ code: "syntaxOnly", message: "Structural evidence", provenanceId: null }],
+    partial: true, truncated: false, truncationReason: null,
+  };
+  assert.ok(validate(success).valid);
+  for (const field of Object.keys(success.data)) {
+    const bad = structuredClone(success);
+    delete bad.data[field];
+    assert.equal(validate(bad).valid, false, `missing data.${field}`);
+  }
+  for (const patch of [{ kind: "class" }, { value: -1 }, { value: 0.5 }, { extra: 1 },
+    { language: "unknown" }, { range: { start: 0 } }, { name: 1 }]) {
+    const bad = structuredClone(success);
+    Object.assign(bad.data.declarations[0], patch);
+    assert.equal(validate(bad).valid, false, JSON.stringify(patch));
+  }
+  const codes = ["invalid_request", "range_too_large", "unsupported_encoding", "revision_conflict",
+    "index_not_ready", "not_found", "too_many_requests", "deadline_exceeded", "rebuild_in_progress",
+    "root_changed", "store_unavailable", "checkout_capacity", "daemon_unavailable", "daemon_stopping",
+    "outcome_unknown", "input_bounds_exceeded", "invalid_rules", "bounded_work", "response_too_large",
+    "workspace_selection_failed", "building"];
+  assert.deepEqual(ranked.outputSchema.$defs.Failure.properties.error.properties.code.enum, codes);
+  for (const code of codes) {
+    const failure = {
+      schemaVersion: 1, requestId: "r", workspace: "/w", catchingUp: false,
+      error: { code, message: "m", retryable: false, currentBasis: null, currentContentHash: null },
+    };
+    if (code === "building") Object.assign(failure.error, {
+      retryable: true, currentBasis: basis, progress: { phase: "reading", completed: 0, total: 1 },
+      retryAfterMs: 250,
+    });
+    assert.ok(validate(failure).valid, code);
+    for (const field of ["code", "message", "retryable", "currentBasis", "currentContentHash"]) {
+      const bad = structuredClone(failure);
+      delete bad.error[field];
+      assert.equal(validate(bad).valid, false, `${code} missing ${field}`);
+    }
+    const bad = structuredClone(failure);
+    bad.error.diagnostic = { path: "repo text" };
+    assert.equal(validate(bad).valid, false, `${code} diagnostic`);
+    delete bad.error.diagnostic;
+    bad.error.progress = null;
+    if (code !== "building") assert.equal(validate(bad).valid, false, `${code} progress`);
+    else {
+      assert.ok(validate(bad).valid);
+      delete bad.error.retryAfterMs;
+      assert.equal(validate(bad).valid, false, "building requires retryAfterMs");
+    }
+  }
+  for (const code of ["rules_not_found", "cancelled", "other"]) {
+    assert.equal(validate({
+      schemaVersion: 1, requestId: "r",
+      error: { code, message: "m", retryable: false, currentBasis: null, currentContentHash: null },
+    }).valid, false, code);
+  }
+});
+
+test("ranked metrics selectors and numeric schema are closed", () => {
+  const input = ajv.compile(tools.find(tool => tool.name === "trellis_metrics").inputSchema);
+  const base = { schemaVersion: 1, metric: "loc" };
+  const sourceSetId = `source-set:v1:path-${"a".repeat(64)}`;
+  for (const extra of [{}, { app: "web" }, { min: 0, limit: 50, offset: 9007199254740991 },
+    ...["", "src", ".hidden/lib"].map(path => ({ scope: "directory", sourceSetId, path }))])
+    assert.ok(input({ ...base, ...extra }), JSON.stringify(input.errors));
+  for (const extra of [{ scope: "file" }, { scope: "directory" }, { sourceSetId }, { path: "" },
+    { scope: "directory", sourceSetId, path: "", app: "web" },
+    ...["/src", "a/../b", "a//b", "a/", "a\\b", "a:b"].map(path => ({ scope: "directory", sourceSetId, path })),
+    { min: -1 }, { min: 0.1 }, { min: 9007199254740992 }, { limit: 0 }, { limit: 51 },
+    { offset: null }, { role: "any" }, { aggregate: "sum" }])
+    assert.equal(input({ ...base, ...extra }), false, JSON.stringify(extra));
+  for (const field of Object.keys(tools.find(tool => tool.name === "trellis_metrics").inputSchema.properties))
+    assert.equal(input({ ...base, [field]: null }), false, field);
 });
 
 test("describe configuration is optional, closed, and separate from query readiness", () => {
@@ -375,7 +469,7 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
     "trellis_endpoints", "trellis_rules_diff"];
   // #851: an `app` filter of these fails as the rules check does, and answers `building`
   // while the core builds (#1278).
-  const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph"];
+  const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph", "trellis_metrics"];
   // #930: every tool may answer `response_too_large` for a finished answer over the cap.
   const codesOf = (name) => [...resolved,
     ...(architecture.includes(name) ? ["invalid_rules", "rules_not_found", "bounded_work"]
@@ -444,6 +538,7 @@ test("the app filter is a closed string on references, check, find, search, the 
   const sid = `sid:v1:${"a".repeat(32)}`;
   const base = {
     trellis_references: {}, trellis_rules_check: {}, trellis_endpoints: {},
+    trellis_metrics: { metric: "cognitive" },
     trellis_find_symbols: { query: "a" }, trellis_search_symbols: { query: "a" },
     trellis_call_graph: { symbolId: sid },
   };
