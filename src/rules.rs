@@ -169,6 +169,8 @@ type RawAppUses = Spanned<BTreeMap<String, Spanned<Vec<Spanned<String>>>>>;
 struct Policy {
     peers: Option<Spanned<String>>,
     shared_outbound: Option<Spanned<String>>,
+    /// Whether a production file in no layer deviates (#1267).
+    unassigned: Option<Spanned<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -378,6 +380,9 @@ pub struct Config {
     exceptions: Vec<Exception>,
     peers: Option<String>,
     shared_outbound: Option<String>,
+    /// `[layer_policy] unassigned = "forbid"` (#1267): each production file in no layer is a
+    /// deviating `$unassigned` instance.
+    forbid_unassigned: bool,
     external_deny: BTreeSet<ExternalSelector>,
     /// Authored `[apps.<name>]` tables in name order (#794).
     apps: Vec<AuthoredApp>,
@@ -426,6 +431,12 @@ impl Config {
     /// every call site classified.
     pub(crate) fn has_within(&self) -> bool {
         self.access_rules.iter().any(|rule| rule.within)
+    }
+
+    /// Whether `[layer_policy] unassigned = "forbid"` makes each production file in no layer
+    /// a `$unassigned` deviation (#1267).
+    pub(crate) fn forbids_unassigned(&self) -> bool {
+        self.forbid_unassigned
     }
 
     /// Authored `[[exceptions]]` entries, as the rules inventory lists them.
@@ -763,6 +774,10 @@ pub(crate) struct RulesBase {
 pub(crate) struct DocumentRuleRows {
     instances: Vec<Value>,
     test_only: Vec<Value>,
+    /// The `$unassigned` instance of the document's file module (#1267), when the file
+    /// forbids unassigned files and the module is production; it is reported only when no
+    /// layer assigns the file.
+    unassigned: Option<Value>,
 }
 
 impl RulesBase {
@@ -789,8 +804,9 @@ impl RulesBase {
                     let DocumentRuleRows {
                         instances,
                         test_only,
+                        unassigned,
                     } = rows.as_ref();
-                    json!([instances, test_only])
+                    json!([instances, test_only, unassigned])
                 })
                 .collect::<Vec<_>>(),
             "workUsed": work_used,
@@ -838,6 +854,9 @@ mod access_tests;
 
 #[cfg(test)]
 mod non_production_tests;
+
+#[cfg(test)]
+mod unassigned_tests;
 
 #[cfg(test)]
 pub(crate) mod inheritance_tests;

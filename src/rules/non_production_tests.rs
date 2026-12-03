@@ -346,3 +346,39 @@ fn the_rules_diff_keys_non_production_by_rule_source_and_destination() {
     assert_eq!(fixed["fixed"].as_array().unwrap().len(), 1, "{fixed}");
     assert_eq!(fixed["fixed"][0]["rule"], NON_PRODUCTION);
 }
+
+#[test]
+fn files_of_a_production_false_layer_are_assigned_beside_unassigned_forbid() {
+    // #1267 with #1268: a `production = false` layer assigns its files, so none is a
+    // `$unassigned` instance; a production file in no layer still is, and its reference into
+    // the spike is a `$non_production` deviation too.
+    let text = APPS.replace(
+        "version=1\n",
+        "version=1\n[layer_policy]\nunassigned='forbid'\n",
+    );
+    let data = check(
+        &text,
+        &snapshot(&[
+            ("spike/helper.ts", "export function helper() {}\n"),
+            ("spike/b.ts", "export const b = 1;\n"),
+            ("core/core.ts", "export const core = 1;\n"),
+            ("app/web/src/main.ts", "export const m = 1;\n"),
+            (
+                "tools/run.ts",
+                "import { helper } from '../spike/helper';\nexport const r = helper;\n",
+            ),
+        ]),
+    );
+    let unassigned: Vec<&str> = data["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["rule"] == "$unassigned")
+        .map(|row| row["target"]["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(unassigned, vec!["tools/run.ts"], "{data}");
+    assert_eq!(
+        rows(&data, "instances", NON_PRODUCTION),
+        owned(&[("tools/run.ts", "spike/helper.ts", "deviates")])
+    );
+}

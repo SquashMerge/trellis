@@ -3742,6 +3742,51 @@ fn rules_check_denies_a_workspace_member_package() {
     drop(daemon);
 }
 
+/// #1267: under `[layer_policy] unassigned = "forbid"` a production file no layer assigns
+/// is a `$unassigned` deviation and `rules check` exits 1; under `allow` the check passes.
+#[test]
+fn rules_check_fails_on_an_unassigned_production_file_only_under_forbid() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/app/main.py"), "def main():\n    pass\n").unwrap();
+    fs::write(root.join("src/new.py"), "def lonely():\n    pass\n").unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let layers = "[layers.app]\norder = 1\npaths = [\"src/app/**\"]\n";
+    for (policy, status) in [("forbid", 1), ("allow", 0)] {
+        fs::write(
+            root.join(".trellis/rules.toml"),
+            format!("version = 1\n[layer_policy]\nunassigned = \"{policy}\"\n{layers}"),
+        )
+        .unwrap();
+        let checked = isolated_command(&home)
+            .args(["rules", "check", "--format", "json", "--workspace"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert_eq!(checked.status.code(), Some(status), "{policy}: {checked:?}");
+        let checked: Value = serde_json::from_slice(&checked.stdout).unwrap();
+        let unassigned: Vec<&Value> = checked["payload"]["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["rule"] == "$unassigned")
+            .collect();
+        if policy == "forbid" {
+            assert_eq!(unassigned.len(), 1, "{checked}");
+            assert_eq!(unassigned[0]["target"]["path"], "src/new.py");
+            assert_eq!(unassigned[0]["status"], "deviates");
+        } else {
+            assert!(unassigned.is_empty(), "{checked}");
+        }
+    }
+    drop(daemon);
+}
+
 #[test]
 fn architecture_cli_pins_layer_deviations_references_and_exact_exceptions_without_enqueue() {
     let temp = TempDir::new().unwrap();

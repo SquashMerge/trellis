@@ -43,6 +43,7 @@ declaration-rule instance is identified by its rule, source `{language,path}` an
 declaration SID. Renames are not detected: a moved file's deviations are fixed under the
 old path and new under the new one.
 *Amended by [#1266: access rules](1266-access-rules.md): an access-rule instance is a pair, identified as `$layers` is.*
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is identified by its rule, its source and a null destination.*
 
 ## Classification
 
@@ -76,6 +77,7 @@ applies:
 
 Missing evidence therefore never makes a deviation look fixed, and a producer catching up
 never makes one look new.
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance rests on no evidence, so it is new or fixed unconditionally, never unconfirmed.*
 
 ## Answer
 
