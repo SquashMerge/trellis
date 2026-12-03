@@ -1,0 +1,559 @@
+//! #1269: the Rust dependency-declaration policy. `declarations = true` on a `deny` entry,
+//! the `declare_only_in` access-rule mode, what counts as a declaration, and validation.
+use super::access_tests::{check, check_paths, rows};
+use super::*;
+use crate::architecture_inputs::ManifestInput;
+use crate::references::Snapshot;
+
+/// The admitted snapshot of `files`, its `Cargo.toml` files captured as manifests.
+fn snapshot(files: &[(&str, &str)]) -> Snapshot {
+    let mut snapshot = super::access_tests::snapshot(files);
+    let source_set = snapshot.documents[0].key.source_set_id.clone();
+    snapshot.manifests = files
+        .iter()
+        .filter(|(path, _)| *path == "Cargo.toml" || path.ends_with("/Cargo.toml"))
+        .map(|(path, text)| ManifestInput {
+            source_set_id: source_set.clone(),
+            native_revision_id: "native:test".into(),
+            dependency_hash: "0".repeat(64),
+            path: (*path).to_owned(),
+            content_hash: Some(format!("{:064x}", text.len())),
+            bytes: Some(text.as_bytes().to_vec()),
+        })
+        .collect();
+    snapshot
+}
+
+/// A member manifest of package `name` with `tables` after `[package]`.
+fn member(name: &str, tables: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{tables}")
+}
+
+const ROOT: &str = r#"[workspace]
+members = ["crates/*"]
+exclude = ["crates/excluded"]
+[workspace.dependencies]
+axum = "0.7"
+tokio = "1"
+"#;
+
+const DENY: &str = r#"version = 1
+[external_policy]
+deny = [
+  { language = "rust", package = "axum", stdlib = false, declarations = true },
+  { language = "rust", package = "tokio", stdlib = false, declarations = true },
+]
+"#;
+
+/// Every declaration form of `axum`, one member each, and packages that are no members.
+fn forms() -> Snapshot {
+    let members = [
+        ("plain", "[dependencies]\naxum = \"0.7\"\n"),
+        ("dev", "[dev-dependencies]\naxum = \"0.7\"\n"),
+        ("devlegacy", "[dev_dependencies]\naxum = \"0.7\"\n"),
+        ("builder", "[build-dependencies]\naxum = \"0.7\"\n"),
+        ("buildlegacy", "[build_dependencies]\naxum = \"0.7\"\n"),
+        ("inherited", "[dependencies]\naxum = { workspace = true }\n"),
+        (
+            "renamed",
+            "[dependencies]\nweb = { package = \"axum\", version = \"0.7\" }\n",
+        ),
+        (
+            "targeted",
+            "[target.'cfg(unix)'.dependencies]\naxum = \"0.7\"\n",
+        ),
+        ("excluded", "[dependencies]\naxum = \"0.7\"\n"),
+        // A path dependency is an in-repo crate, never a package.
+        ("local", "[dependencies]\naxum = { path = \"../plain\" }\n"),
+    ];
+    let manifests: Vec<(String, String)> = members
+        .iter()
+        .map(|(name, tables)| (format!("crates/{name}/Cargo.toml"), member(name, tables)))
+        .collect();
+    let mut files: Vec<(&str, &str)> = vec![("Cargo.toml", ROOT)];
+    let sources: Vec<String> = members
+        .iter()
+        .map(|(name, _)| format!("crates/{name}/src/lib.rs"))
+        .collect();
+    for ((path, text), source) in manifests.iter().zip(&sources) {
+        files.push((path.as_str(), text.as_str()));
+        // Nothing imports axum: a declaration alone is the instance.
+        files.push((source.as_str(), "pub fn run() {}\n"));
+    }
+    let other = member("other", "[dependencies]\naxum = \"0.7\"\n");
+    files.push(("other/Cargo.toml", other.as_str()));
+    files.push(("other/src/lib.rs", "pub fn run() {}\n"));
+    snapshot(&files)
+}
+
+/// Acceptance 1, 2 and 4: each declaration form deviates under `$declarations` from its
+/// member's crate root, a dev-table declaration is test-only, and neither a
+/// `[workspace.dependencies]` entry alone nor an excluded, non-member or path entry is one.
+#[test]
+fn every_declaration_form_of_a_denied_package_deviates_from_its_crate_root() {
+    let data = check(DENY, &forms());
+    let lib = |name: &str| format!("crates/{name}/src/lib.rs");
+    let production: Vec<_> = rows(&data, "instances", DECLARATIONS);
+    let expected: Vec<_> = [
+        "builder",
+        "buildlegacy",
+        "inherited",
+        "plain",
+        "renamed",
+        "targeted",
+    ]
+    .iter()
+    .map(|name| (lib(name), "axum".to_owned(), "deviates".to_owned()))
+    .collect();
+    assert_eq!(production, expected, "{data}");
+    assert_eq!(
+        rows(&data, "testOnly", DECLARATIONS),
+        ["dev", "devlegacy"]
+            .iter()
+            .map(|name| (lib(name), "axum".to_owned(), "deviates".to_owned()))
+            .collect::<Vec<_>>()
+    );
+    // 4. `tokio` is only a `[workspace.dependencies]` entry: no instance anywhere.
+    for field in ["instances", "testOnly"] {
+        assert!(
+            !data[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["destination"]["package"] == "tokio"),
+            "{data}"
+        );
+    }
+    // Nothing imports axum, so there is no `$external` row: only declarations.
+    assert_eq!(rows(&data, "instances", "$external"), vec![]);
+    let plain = data["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == DECLARATIONS && row["target"]["path"] == lib("plain"))
+        .unwrap();
+    assert_eq!(plain["evidence"], json!([]));
+    assert_eq!(plain["referenceCount"], 0);
+    assert_eq!(plain["unresolved"], json!([]));
+    assert_eq!(plain["target"]["language"], "rust");
+    assert!(
+        plain["target"]["sid"]
+            .as_str()
+            .unwrap()
+            .starts_with("sid:v1:")
+    );
+    assert_eq!(
+        plain["destination"],
+        json!({"kind":"externalPackage","sourceSetId":plain["target"]["sourceSetId"],
+            "language":"rust","package":"axum","standardLibrary":false})
+    );
+    let test = &data["testOnly"][0];
+    assert_eq!(test["unresolved"], json!(["test_only"]));
+    assert_eq!(data["counts"]["deviates"], 6);
+    assert_eq!(data["testCounts"]["deviates"], 2);
+    // The manifest rows travel as the package's ManifestEvidence: one per declaration, and
+    // the inherited one with the root's `[workspace.dependencies]` entry too.
+    let packages = data["externalPackages"].as_array().unwrap();
+    assert_eq!(packages.len(), 1, "{data}");
+    let evidence = packages[0]["evidence"].as_array().unwrap();
+    let rows: BTreeSet<(String, String, String, String)> = evidence
+        .iter()
+        .map(|item| {
+            assert_eq!(item["kind"], "manifest");
+            (
+                item["path"].as_str().unwrap().to_owned(),
+                item["section"].as_str().unwrap().to_owned(),
+                item["key"].as_str().unwrap().to_owned(),
+                item["versionConstraint"].to_string(),
+            )
+        })
+        .collect();
+    let row = |path: &str, section: &str, key: &str, version: Value| {
+        (
+            path.to_owned(),
+            section.to_owned(),
+            key.to_owned(),
+            version.to_string(),
+        )
+    };
+    for expected in [
+        row(
+            "crates/plain/Cargo.toml",
+            "dependencies",
+            "axum",
+            json!("0.7"),
+        ),
+        row(
+            "crates/dev/Cargo.toml",
+            "dev-dependencies",
+            "axum",
+            json!("0.7"),
+        ),
+        row(
+            "crates/devlegacy/Cargo.toml",
+            "dev_dependencies",
+            "axum",
+            json!("0.7"),
+        ),
+        row(
+            "crates/builder/Cargo.toml",
+            "build-dependencies",
+            "axum",
+            json!("0.7"),
+        ),
+        row(
+            "crates/inherited/Cargo.toml",
+            "dependencies",
+            "axum",
+            Value::Null,
+        ),
+        row("Cargo.toml", "workspace.dependencies", "axum", json!("0.7")),
+        row(
+            "crates/renamed/Cargo.toml",
+            "dependencies",
+            "web",
+            json!("0.7"),
+        ),
+        row(
+            "crates/targeted/Cargo.toml",
+            "target.cfg(unix).dependencies",
+            "axum",
+            json!("0.7"),
+        ),
+    ] {
+        assert!(rows.contains(&expected), "{expected:?}: {rows:?}");
+    }
+    assert_eq!(rows.len(), 9, "{rows:?}");
+}
+
+/// A source filter narrows declaration instances by their crate root, as any source.
+#[test]
+fn source_paths_narrow_declarations_by_crate_root() {
+    let data = check_paths(DENY, &forms(), &["crates/plain/**".to_owned()]);
+    assert_eq!(
+        rows(&data, "instances", DECLARATIONS),
+        [(
+            "crates/plain/src/lib.rs".to_owned(),
+            "axum".to_owned(),
+            "deviates".to_owned()
+        )]
+    );
+    assert_eq!(rows(&data, "testOnly", DECLARATIONS), vec![]);
+    // The descriptor keeps only the selected member's declaration.
+    let evidence = data["externalPackages"][0]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 1, "{data}");
+}
+
+/// A member whose crate roots are not indexed gives no instance; one with only a binary
+/// root gives its instance from `src/main.rs`; without `declarations` a deny entry judges no
+/// declaration.
+#[test]
+fn the_target_is_the_library_root_else_the_binary_root() {
+    let cli = member("cli", "[dependencies]\naxum = \"0.7\"\n");
+    let both = member("both", "[dependencies]\naxum = \"0.7\"\n");
+    let bare = member("bare", "[dependencies]\naxum = \"0.7\"\n");
+    let files = [
+        ("Cargo.toml", ROOT),
+        ("crates/cli/Cargo.toml", cli.as_str()),
+        ("crates/cli/src/main.rs", "fn main() {}\n"),
+        ("crates/both/Cargo.toml", both.as_str()),
+        ("crates/both/src/main.rs", "fn main() {}\n"),
+        ("crates/both/src/lib.rs", "pub fn run() {}\n"),
+        ("crates/bare/Cargo.toml", bare.as_str()),
+        ("crates/bare/README.rs", "// not a crate root\n"),
+    ];
+    let snapshot = snapshot(&files);
+    let data = check(DENY, &snapshot);
+    assert_eq!(
+        rows(&data, "instances", DECLARATIONS),
+        [
+            (
+                "crates/both/src/lib.rs".to_owned(),
+                "axum".to_owned(),
+                "deviates".to_owned()
+            ),
+            (
+                "crates/cli/src/main.rs".to_owned(),
+                "axum".to_owned(),
+                "deviates".to_owned()
+            ),
+        ],
+        "{data}"
+    );
+    let plain = DENY.replace(", declarations = true", "");
+    let data = check(&plain, &snapshot);
+    assert_eq!(rows(&data, "instances", DECLARATIONS), vec![]);
+    assert_eq!(data["externalPackages"], json!([]));
+}
+
+const JS_ENGINE: &str = r#"version = 1
+[[access_rules]]
+id = "js-engine-only-in-daemon"
+select = [{ language = "rust", package = "rquickjs", stdlib = false }]
+declare_only_in = ["combined"]
+"#;
+
+fn engines() -> Snapshot {
+    let combined = member("combined", "[dependencies]\nrquickjs = \"0.6\"\n");
+    let cli = member(
+        "cli",
+        "[dependencies]\njs = { package = \"rquickjs\", version = \"0.6\" }\n[dev-dependencies]\nrquickjs = \"0.6\"\n",
+    );
+    // A member with no crate root of its own, which declares nothing selected.
+    let docs = member("docs", "[dependencies]\nserde = \"1\"\n");
+    snapshot(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/combined/Cargo.toml", combined.as_str()),
+        (
+            "crates/combined/src/lib.rs",
+            "use rquickjs::Runtime;\npub fn run(_: Runtime) {}\n",
+        ),
+        ("crates/cli/Cargo.toml", cli.as_str()),
+        (
+            "crates/cli/src/lib.rs",
+            "use js::Runtime;\npub fn run(_: Runtime) {}\n",
+        ),
+        ("crates/docs/Cargo.toml", docs.as_str()),
+    ])
+}
+
+/// Acceptance 3: a declaration by a member outside `declare_only_in` deviates, one by a
+/// listed member conforms, and the rule judges no reference edge.
+#[test]
+fn declare_only_in_judges_each_members_declaration() {
+    let data = check(JS_ENGINE, &engines());
+    let rule = "js-engine-only-in-daemon";
+    assert_eq!(
+        rows(&data, "instances", rule),
+        [
+            (
+                "crates/cli/src/lib.rs".to_owned(),
+                "rquickjs".to_owned(),
+                "deviates".to_owned()
+            ),
+            (
+                "crates/combined/src/lib.rs".to_owned(),
+                "rquickjs".to_owned(),
+                "conforms".to_owned()
+            ),
+        ],
+        "{data}"
+    );
+    assert_eq!(
+        rows(&data, "testOnly", rule),
+        [(
+            "crates/cli/src/lib.rs".to_owned(),
+            "rquickjs".to_owned(),
+            "deviates".to_owned()
+        )]
+    );
+    // Both members use rquickjs too, but each row is a declaration: no evidence.
+    for field in ["instances", "testOnly"] {
+        for row in data[field].as_array().unwrap() {
+            assert_eq!(row["evidence"], json!([]), "{row}");
+            assert_eq!(row["referenceCount"], 0, "{row}");
+        }
+    }
+    assert_eq!(data["counts"]["deviates"], 1);
+    assert_eq!(data["counts"]["conforms"], 1);
+}
+
+/// Acceptance 5: an unknown `declare_only_in` name is a located `invalid_rules` error,
+/// checked against the snapshot's members. An excluded package is no member.
+#[test]
+fn an_unknown_declare_only_in_member_is_a_located_error() {
+    let snapshot = engines();
+    for name in ["nope", "rquickjs"] {
+        let text = JS_ENGINE.replace("[\"combined\"]", &format!("[\"combined\", \"{name}\"]"));
+        let config = parse(&text).unwrap();
+        let refs = project_for_rules(&[&config], &snapshot, &[], None, None, &[], 5, &mut || {
+            Ok(())
+        })
+        .unwrap();
+        let error = evaluate(&config, &snapshot, &refs, &[], &mut || Ok(())).unwrap_err();
+        let d = diagnostic(&error).unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(d["code"], "invalid_rules");
+        assert_eq!(d["kind"], "reference", "{d}");
+        assert_eq!(d["line"], 5, "{d}");
+        let at = d["range"]["start"].as_u64().unwrap() as usize;
+        assert!(text[at..].starts_with(&format!("\"{name}\"")), "{d}");
+    }
+    // A member with no crate root of its own is still a member.
+    let text = JS_ENGINE.replace("[\"combined\"]", "[\"combined\", \"docs\"]");
+    let data = check(&text, &snapshot);
+    assert_eq!(data["counts"]["deviates"], 1);
+}
+
+/// The located parse error of `text`: its kind and line.
+fn invalid(text: &str) -> (String, usize) {
+    let error = parse(text).err().expect("expected invalid rules");
+    let d = diagnostic(&error).unwrap();
+    (
+        d["kind"].as_str().unwrap().to_owned(),
+        d["line"].as_u64().unwrap() as usize,
+    )
+}
+
+/// Acceptance 5: `declarations` placement and `declare_only_in` shapes.
+#[test]
+fn declaration_policy_placement_is_validated() {
+    let deny = |entry: &str| format!("version = 1\n[external_policy]\ndeny = [\n  {entry},\n]\n");
+    // On a layer's `external`, in any value.
+    for value in ["true", "false"] {
+        let text = format!(
+            "version = 1\n[layers.web]\norder = 1\nexternal = [{{ language = \"rust\", package = \"axum\", stdlib = false, declarations = {value} }}]\n"
+        );
+        assert_eq!(invalid(&text), ("selector".into(), 4), "{text}");
+    }
+    // With `stdlib = true`, or on a package that is not Rust.
+    for entry in [
+        "{ language = \"rust\", package = \"std\", stdlib = true, declarations = true }",
+        "{ language = \"rust\", package = \"core\", stdlib = true, declarations = false }",
+        "{ language = \"javascript\", package = \"left-pad\", stdlib = false, declarations = true }",
+    ] {
+        assert_eq!(invalid(&deny(entry)), ("selector".into(), 4), "{entry}");
+    }
+    // Not a boolean.
+    assert_eq!(
+        invalid(&deny(
+            "{ language = \"rust\", package = \"axum\", stdlib = false, declarations = \"yes\" }"
+        ))
+        .0,
+        "schema"
+    );
+    // `declarations = false` on a deny entry is the plain ban.
+    assert!(
+        parse(&deny(
+            "{ language = \"rust\", package = \"axum\", stdlib = false, declarations = false }"
+        ))
+        .is_ok()
+    );
+    let access = |select: &str, rest: &str| {
+        format!(
+            "version = 1\n[layers.web]\norder = 1\npaths = [\"src/**\"]\n[[access_rules]]\nid = \"r\"\nselect = [{select}]\n{rest}\n"
+        )
+    };
+    let rust = "{ language = \"rust\", package = \"axum\", stdlib = false }";
+    for select in [
+        "{ layer = \"web\" }",
+        "{ language = \"rust\", package = \"std\", stdlib = true }",
+        "{ language = \"typescript\", npm_scope = \"@tauri-apps\", stdlib = false }",
+        "{ language = \"javascript\", package = \"left-pad\", stdlib = false }",
+    ] {
+        let text = access(&format!("{rust}, {select}"), "declare_only_in = [\"app\"]");
+        assert_eq!(invalid(&text), ("selector".into(), 8), "{select}");
+    }
+    for rest in [
+        "declare_only_in = [\"app\"]\nallow_only_from = [\"web\"]",
+        "forbid_from = [\"web\"]\ndeclare_only_in = [\"app\"]",
+    ] {
+        let text = access(rust, rest);
+        let line = 8 + rest.lines().position(|l| l.starts_with("declare")).unwrap();
+        assert_eq!(invalid(&text), ("schema".into(), line), "{rest}");
+    }
+    assert_eq!(
+        invalid(&access(rust, "declare_only_in = []")),
+        ("schema".into(), 8)
+    );
+    let many = (0..1025)
+        .map(|n| format!("\"m{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        invalid(&access(rust, &format!("declare_only_in = [{many}]"))).0,
+        "too_large"
+    );
+    assert!(parse(&access(rust, "declare_only_in = [\"app\"]")).is_ok());
+}
+
+/// The rules diff identifies a declaration as a pair from its crate root to its package, and
+/// a declaration that appears is new even when the crate root's evidence is weaker at the
+/// base: it follows from the manifests alone.
+#[test]
+fn the_rules_diff_sees_declarations_as_definite_pairs() {
+    let source = "crates/app/src/lib.rs";
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let base_files = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        ("crates/app/Cargo.toml", manifest),
+        // The base's crate root has an unresolved reference the head's does not.
+        (source, "use crate::missing::Thing;\npub fn run() {}\n"),
+    ];
+    let declared = format!("{manifest}[dependencies]\naxum = \"0.7\"\n");
+    let head_files = [
+        base_files[0],
+        ("crates/app/Cargo.toml", declared.as_str()),
+        (source, "pub fn run() {}\n"),
+    ];
+    // With a layer, the unresolved reference is an unknown `$layers` instance.
+    let rules = format!("{DENY}[layers.app]\norder = 1\npaths = [\"crates/**\"]\n");
+    let base = check(&rules, &snapshot(&base_files));
+    let head = check(&rules, &snapshot(&head_files));
+    assert_eq!(base["counts"]["unknown"], 1, "{base}");
+    let standing = BTreeMap::new();
+    fn side<'a>(
+        check: &'a Value,
+        standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
+    ) -> DiffSide<'a> {
+        DiffSide {
+            check,
+            standing,
+            workspace: None,
+        }
+    }
+    let answer = diff(side(&base, &standing), side(&head, &standing), &mut || {
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(answer["counts"]["new"], 1, "{answer}");
+    assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
+    let change = &answer["new"][0];
+    assert_eq!(change["rule"], DECLARATIONS);
+    assert_eq!(change["source"], json!({"language":"rust","path":source}));
+    assert_eq!(
+        change["destination"],
+        json!({"kind":"externalPackage","language":"rust","package":"axum","standardLibrary":false})
+    );
+    assert!(change["sid"].is_null());
+    assert_eq!(change["head"]["referenceCount"], 0);
+    assert_eq!(
+        change["nextCall"]["arguments"]["destination"]["package"],
+        "axum"
+    );
+    // Reversed, it is fixed.
+    let answer = diff(side(&head, &standing), side(&base, &standing), &mut || {
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
+    assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
+}
+
+/// The explain of a declaration instance selects it by its destination and keeps the
+/// package's manifest evidence.
+#[test]
+fn explain_selects_a_declaration_by_its_destination() {
+    let data = check(DENY, &forms());
+    let row = data["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target"]["path"] == "crates/plain/src/lib.rs")
+        .unwrap()
+        .clone();
+    let explained = explain(
+        data.clone(),
+        DECLARATIONS,
+        &row["target"],
+        Some(&row["destination"]),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(explained["instances"], json!([row]));
+    assert_eq!(
+        explained["externalPackages"][0]["identity"],
+        row["destination"]
+    );
+    let error = explain(data, DECLARATIONS, &row["target"], None, &mut || Ok(())).unwrap_err();
+    assert_eq!(error.to_string(), "not_found: rule instance");
+}

@@ -15,6 +15,10 @@ Only first-party references are counted. `rules check` gives every instance a
 with an `externalPackage` destination are left out of every figure, so a new
 `import json` in a tool changes nothing here. The exception is an access rule's instance
 (#1266): it judges which sources may use a package, so it is counted with its package.
+So is a Cargo dependency declaration (#1269), a `$declarations` instance or a
+`declare_only_in` access rule's: it judges which workspace members may declare a package.
+Its source is the member's crate-root file and it has no references, so a new one fails
+as a new deviating pair and raises `deviatingPairs`, and it is never lost coverage.
 
 A pair of `$layers` is its source path and its destination path. A pair of any other rule
 (#1266) is kept apart, in maps keyed by its rule, then its source path, then its
@@ -132,6 +136,8 @@ BY_PAIR, EXCEPTED = "deviatingReferencesByPair", "exceptedReferencesByPair"
 BY_RULE, EXCEPTED_RULE = "deviatingReferencesByRule", "exceptedReferencesByRule"
 RULE_MAPS = {BY_PAIR: BY_RULE, EXCEPTED: EXCEPTED_RULE}
 BY_SOURCE = "unknownReferencesBySource"
+# #1269: the reserved rule of a Cargo dependency declaration of a denied package.
+DECLARATIONS = "$declarations"
 # #1475: the production calls a `within` access rule did not judge, from each source file,
 # as {source path: calls}. A measurement has every source file the payload's
 # `unjudgedCalls` names; the record keeps the sources of its `within` pairs (WITHIN), and
@@ -272,7 +278,7 @@ def is_external(row):
     an access rule's instance, which is counted with its package (#1266)."""
     destination = row["destination"]
     return (destination is not None and destination.get("kind") == "externalPackage"
-            and row["rule"].startswith("$"))
+            and row["rule"].startswith("$") and row["rule"] != DECLARATIONS)
 
 
 def destination_json(row):
@@ -293,8 +299,10 @@ def destination_json(row):
 def is_within(row):
     """Whether the instance is a `within` access rule's (#1266): a rule other than `$layers`
     whose source and destination are in one layer."""
+    destination = row["destination"]
     return (not row["rule"].startswith("$") and row["sourceLayer"] is not None
-            and row["sourceLayer"] == row.get("destinationLayer"))
+            and row["sourceLayer"] == row.get("destinationLayer")
+            and destination is not None and destination.get("kind") != "externalPackage")
 
 
 def source_of(pair):

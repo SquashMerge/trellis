@@ -61,6 +61,9 @@ struct Entry<'a> {
     instance: &'a Value,
     /// Any of its listed evidence is semantic, or some of its sites are not listed.
     may_be_semantic: bool,
+    /// A Cargo dependency declaration (#1269): a package destination with no references and
+    /// no evidence, which follows from the manifests alone.
+    definite: bool,
 }
 
 /// What one side knows about the sources and destinations its instances name.
@@ -183,6 +186,7 @@ impl<'a> SideView<'a> {
             semantic |= listed_semantic;
             let listed = instance["evidence"].as_array().map_or(0, Vec::len) as u64;
             let may_be_semantic = listed_semantic || listed < references;
+            let definite = external(destination) && references == 0 && listed == 0;
             if status == "unknown" && !excepted {
                 unknown_all += references;
                 if !external(destination) {
@@ -197,6 +201,7 @@ impl<'a> SideView<'a> {
                     entry.excepted &= excepted;
                     entry.references += references;
                     entry.may_be_semantic |= may_be_semantic;
+                    entry.definite &= definite;
                 })
                 .or_insert(Entry {
                     status,
@@ -204,6 +209,7 @@ impl<'a> SideView<'a> {
                     references,
                     instance,
                     may_be_semantic,
+                    definite,
                 });
         }
         let partial = side.check["partialFiles"]
@@ -245,6 +251,12 @@ impl<'a> SideView<'a> {
 /// change is confirmed.
 fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static str> {
     let entry = &has.entries[key];
+    // #1269: a dependency declaration follows from the manifests alone, never from the source
+    // file's references or semantic evidence, so weaker evidence on the other side cannot
+    // hide it: it is new or fixed unconditionally.
+    if entry.definite {
+        return Vec::new();
+    }
     let source = (key.source_language.clone(), key.source_path.clone());
     let mut reasons = Vec::new();
     if lacks

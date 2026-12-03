@@ -53,6 +53,9 @@ pub(super) struct AccessRule {
     pub(super) mode: Option<AccessMode>,
     /// `within = "forbid_calls"`: calls between different files of a selected layer deviate.
     pub(super) within: bool,
+    /// `declare_only_in` (#1269): the member package names, each located, that alone may
+    /// declare the selected Rust packages. Its instances are declarations, never edges.
+    pub(super) declare_only_in: Option<Vec<(String, std::ops::Range<usize>)>>,
 }
 
 /// The access rules by what they select, so that one edge costs one lookup.
@@ -66,7 +69,12 @@ pub(super) struct AccessIndex {
 impl AccessIndex {
     pub(super) fn new(rules: &[AccessRule]) -> Self {
         let mut index = Self::default();
-        for (position, rule) in rules.iter().enumerate() {
+        // A `declare_only_in` rule (#1269) judges declarations, not edges.
+        for (position, rule) in rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.declare_only_in.is_none())
+        {
             for selector in &rule.select {
                 let list = match selector {
                     AccessSelector::Layer(layer) => index.layers.entry(layer.clone()),
@@ -170,6 +178,7 @@ fn parse_access_rule(
         allow_only_from,
         forbid_from,
         within,
+        declare_only_in,
         reason,
     } = raw.into_inner();
     let schema =
@@ -214,6 +223,14 @@ fn parse_access_rule(
             "an access rule has at most one of allow_only_from and forbid_from",
         ));
     }
+    if let Some(declare) = &declare_only_in
+        && (allow_only_from.is_some() || forbid_from.is_some() || within.is_some())
+    {
+        return Err(schema(
+            declare.span(),
+            "declare_only_in is an access rule's only mode",
+        ));
+    }
     if let Some(within) = &within
         && within.get_ref() != "forbid_calls"
     {
@@ -224,12 +241,15 @@ fn parse_access_rule(
         (None, Some(list)) => (Some(list), false),
         _ => (None, false),
     };
-    if mode.is_none() && within.is_none() {
+    if mode.is_none() && within.is_none() && declare_only_in.is_none() {
         return Err(schema(
             span,
-            "an access rule requires allow_only_from, forbid_from or within",
+            "an access rule requires allow_only_from, forbid_from, declare_only_in or within",
         ));
     }
+    let declare_only_in = declare_only_in
+        .map(|list| declared_members(text, list, &selected))
+        .transpose()?;
     if let Some(within) = &within
         && selected
             .iter()
@@ -309,7 +329,57 @@ fn parse_access_rule(
         select: selected.into_iter().collect(),
         mode,
         within: within.is_some(),
+        declare_only_in,
     })
+}
+
+/// A `declare_only_in` list (#1269): member package names, nonempty and within bounds, for a
+/// rule whose every selector is a Rust package that is not the standard library. Whether each
+/// names a member is checked against the snapshot.
+fn declared_members(
+    text: &str,
+    list: Spanned<Vec<Spanned<String>>>,
+    selected: &BTreeSet<AccessSelector>,
+) -> Result<Vec<(String, std::ops::Range<usize>)>> {
+    let list_span = list.span();
+    if selected.iter().any(|selector| {
+        !matches!(selector, AccessSelector::Package(package)
+            if package.language == "rust" && !package.stdlib)
+    }) {
+        return Err(error(
+            text,
+            list_span,
+            "selector",
+            "token",
+            "declare_only_in needs every select entry to be a Rust package with stdlib = false",
+        ));
+    }
+    let list = list.into_inner();
+    if list.is_empty() {
+        return Err(error(
+            text,
+            list_span,
+            "schema",
+            "token",
+            "declare_only_in must not be empty",
+        ));
+    }
+    if list.len() > COLLECTION_LIMIT {
+        return Err(error(
+            text,
+            list[COLLECTION_LIMIT].span(),
+            "too_large",
+            "token",
+            "declare_only_in exceeds 1024 entries",
+        ));
+    }
+    Ok(list
+        .into_iter()
+        .map(|entry| {
+            let span = entry.span();
+            (entry.into_inner(), span)
+        })
+        .collect())
 }
 
 /// One selector: exactly one of `package`, `npm_scope` and `layer`.

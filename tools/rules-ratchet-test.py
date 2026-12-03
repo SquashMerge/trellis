@@ -520,6 +520,47 @@ class Ratchet(unittest.TestCase):
                 '"package":"@tauri-apps/api","standardLibrary":false}': 3}}})
         self.assertEqual((measured["comparablePairs"], measured["conformingPairs"]), (2, 1))
 
+    # #1269: Cargo dependency declarations, from a member's crate root to the package.
+    AXUM = {"kind": "externalPackage", "sourceSetId": "source-set:v1:0", "language": "rust",
+            "package": "axum", "standardLibrary": False}
+    AXUM_JSON = ('{"kind":"externalPackage","language":"rust","package":"axum",'
+                 '"standardLibrary":false}')
+
+    def declaration(self, rule="$declarations", status="deviates", layer="query"):
+        return row(status, 0, rule=rule, destination=self.AXUM, source="crates/app/src/lib.rs",
+                   layer=layer, destination_layer=layer)
+
+    def test_a_declaration_is_a_rule_pair_with_its_package_and_no_references(self):
+        measured, (external, _) = RR.summarize(payload(
+            *TREE, self.declaration(), self.declaration("axum-only-in-daemon"),
+            self.declaration("axum-only-in-daemon", "conforms")))
+        # Neither is left out as an external package; a `$external` row still would be.
+        self.assertEqual(external, 1)
+        self.assertEqual(measured["deviatingReferencesByRule"], {
+            "$declarations": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}},
+            "axum-only-in-daemon": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 4))
+        # One layer on both ends is no `within` pair: its destination is a package.
+        self.assertEqual(measured["withinSources"], [])
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  new deviating pair: crates/app/src/lib.rs -> {self.AXUM_JSON} "
+                      "[rule $declarations] (0 references)", lines)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, measured)
+            self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
+
+    def test_a_removed_declaration_is_never_lost_coverage(self):
+        record, _ = RR.summarize(payload(*TREE, self.declaration()))
+        # The crate root has more unknown references, but the pair recorded none.
+        measured, _ = RR.summarize(payload(
+            *TREE, row("unknown", 3, destination=None, source="crates/app/src/lib.rs")))
+        verdict, _ = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "lower")
+        self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
+
     def test_an_excepted_access_pair_joins_the_excepted_map(self):
         # #1266: an excepted access-rule pair is checked for lost coverage like a
         # `$layers` one.

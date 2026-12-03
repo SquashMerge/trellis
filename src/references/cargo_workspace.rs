@@ -75,6 +75,8 @@ struct SourceSet {
 /// A proved member that owns crate roots alone, as [`Workspace::crate_manifests`] lists it.
 pub(super) struct CrateManifest<'a> {
     pub source_set: &'a str,
+    /// The member's package name.
+    pub package: &'a str,
     /// The member's directory, `""` for the root package.
     pub dir: &'a str,
     pub table: &'a toml::Table,
@@ -82,6 +84,8 @@ pub(super) struct CrateManifest<'a> {
     pub inherited: Option<&'a toml::Table>,
     /// The crate root files the member owns alone.
     pub roots: Vec<&'a str>,
+    /// Its library crate root, when it owns that alone.
+    pub library: Option<&'a str>,
 }
 
 /// The proved Cargo workspace members of each source set.
@@ -385,6 +389,34 @@ fn target_roots(dir: &str, table: &toml::Table) -> BTreeSet<String> {
 /// written: `[dependencies]` and `[dev-dependencies]` (or the legacy `[dev_dependencies]`),
 /// also under `[target.<cfg>]`. Build dependencies, in either spelling, serve `build.rs`.
 pub(super) fn dependency_tables(table: &toml::Table) -> Vec<(String, &toml::Table)> {
+    tables(
+        table,
+        &["dependencies", "dev-dependencies", "dev_dependencies"],
+    )
+}
+
+/// Each dependency table of a manifest that declares packages (#1269): those of
+/// [`dependency_tables`] and the build tables, `[build-dependencies]` and the legacy
+/// `[build_dependencies]`, also under `[target.<cfg>]`.
+pub(super) fn declaration_tables(table: &toml::Table) -> Vec<(String, &toml::Table)> {
+    tables(
+        table,
+        &[
+            "dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "build-dependencies",
+            "build_dependencies",
+        ],
+    )
+}
+
+/// The tables of `sections` in a manifest, at its top level and under each `[target.<cfg>]`,
+/// with each section as written.
+fn tables<'t>(
+    table: &'t toml::Table,
+    sections: &'static [&'static str],
+) -> Vec<(String, &'t toml::Table)> {
     let targets = table
         .get("target")
         .and_then(toml::Value::as_table)
@@ -397,12 +429,10 @@ pub(super) fn dependency_tables(table: &toml::Table) -> Vec<(String, &toml::Tabl
     std::iter::once((String::new(), table))
         .chain(targets)
         .flat_map(|(prefix, parent)| {
-            ["dependencies", "dev-dependencies", "dev_dependencies"]
-                .into_iter()
-                .filter_map(move |section| {
-                    let deps = parent.get(section)?.as_table()?;
-                    Some((format!("{prefix}{section}"), deps))
-                })
+            sections.iter().filter_map(move |section| {
+                let deps = parent.get(*section)?.as_table()?;
+                Some((format!("{prefix}{section}"), deps))
+            })
         })
         .collect()
 }
@@ -624,16 +654,30 @@ impl Workspace {
             }
             for (member, roots) in roots {
                 let member = &set.members[member];
+                let library = member
+                    .library
+                    .as_deref()
+                    .filter(|library| roots.contains(library));
                 result.push(CrateManifest {
                     source_set,
+                    package: &member.package,
                     dir: &member.dir,
                     table: &member.table,
                     inherited: set.inherited.as_ref(),
                     roots,
+                    library,
                 });
             }
         }
         result
+    }
+
+    /// The package names of every proved member, crate roots or not (#1269).
+    pub(super) fn member_packages(&self) -> std::collections::BTreeSet<&str> {
+        self.sets
+            .values()
+            .flat_map(|set| set.members.iter().map(|member| member.package.as_str()))
+            .collect()
     }
 
     /// The crate root at `path`, when a proved member owns it alone.

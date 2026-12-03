@@ -403,6 +403,8 @@ fn prepare_with_workers(
         )
     };
     validate_apps(config, &apps.0)?;
+    // #1269: the declarations the dependency-declaration policy judges.
+    let declarations = super::dependency_declarations::prepare(config, snapshot, &mut work, check)?;
     // #1266: `within` classifies every call site by its caller's supertype closure.
     let call_oracle = if config.has_within() {
         Some(super::inheritance::build(
@@ -443,6 +445,7 @@ fn prepare_with_workers(
         apps: apps.0,
         unread_manifests: apps.1,
         call_oracle,
+        declarations,
     })
 }
 
@@ -529,6 +532,18 @@ pub(crate) fn evaluate_prepared<'a>(
         join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
     }
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
+    let declared = super::dependency_declarations::DeclarationRows {
+        config,
+        filter: &filter,
+        assignments: &assignments,
+    }
+    .push(
+        &base.declarations,
+        &mut instances,
+        &mut test_only,
+        &mut work,
+        check,
+    )?;
     let sort_rows = |rows: &mut Vec<Value>| {
         rows.sort_by_cached_key(|row| {
             (
@@ -541,8 +556,14 @@ pub(crate) fn evaluate_prepared<'a>(
     sort_rows(&mut instances);
     sort_rows(&mut test_only);
     check()?;
-    let external_packages = package_closure(
+    let external_packages = super::dependency_declarations::with_declared(
         external_packages,
+        declared,
+        &mut work,
+        check,
+    )?;
+    let external_packages = package_closure(
+        &external_packages,
         &instances,
         &test_only,
         &unassigned,

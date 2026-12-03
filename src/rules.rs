@@ -15,6 +15,7 @@ use toml::Spanned;
 mod access;
 mod apps;
 mod declarations;
+mod dependency_declarations;
 mod diff;
 mod evaluate;
 mod glob_language;
@@ -40,6 +41,8 @@ pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
 
 pub const RULES_PATH: &str = ".trellis/rules.toml";
+/// The reserved rule of a Cargo dependency declaration of a denied package (#1269).
+pub(crate) const DECLARATIONS: &str = "$declarations";
 pub(crate) const CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const COLLECTION_LIMIT: usize = 1024;
 const PATTERN_LIMIT: usize = 8192;
@@ -184,16 +187,25 @@ struct RawLayer {
     #[serde(default)]
     paths: Vec<Spanned<String>>,
     #[serde(default)]
-    external: Vec<Spanned<ExternalSelector>>,
+    external: Vec<Spanned<RawExternalSelector>>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ExternalPolicy {
     #[serde(default)]
-    deny: Vec<Spanned<ExternalSelector>>,
+    deny: Vec<Spanned<RawExternalSelector>>,
 }
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+/// An authored external selector: `{language,package,stdlib}`, and in `[external_policy] deny`
+/// only, `declarations` (#1269).
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawExternalSelector {
+    language: String,
+    package: String,
+    stdlib: bool,
+    declarations: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ExternalSelector {
     language: String,
     package: String,
@@ -242,6 +254,8 @@ struct RawAccessRule {
     allow_only_from: Option<Spanned<Vec<Spanned<String>>>>,
     forbid_from: Option<Spanned<Vec<Spanned<String>>>>,
     within: Option<Spanned<String>>,
+    /// The member packages that alone may declare the selected Rust packages (#1269).
+    declare_only_in: Option<Spanned<Vec<Spanned<String>>>>,
     reason: Option<Spanned<String>>,
 }
 /// One authored access-rule selector (#1266): exactly one of `package`, `npm_scope` and
@@ -373,6 +387,9 @@ pub struct Config {
     peers: Option<String>,
     shared_outbound: Option<String>,
     external_deny: BTreeSet<ExternalSelector>,
+    /// The `deny` entries with `declarations = true` (#1269): a member that declares one
+    /// deviates under [`DECLARATIONS`].
+    declaration_deny: BTreeSet<ExternalSelector>,
     /// Authored `[apps.<name>]` tables in name order (#794).
     apps: Vec<AuthoredApp>,
     /// Authored `[[interfaces.wrappers]]` entries in written order (#855).
@@ -750,6 +767,8 @@ pub(crate) struct RulesBase {
     unread_manifests: usize,
     /// What classifies call sites for `within` access rules (#1266), when the file has one.
     call_oracle: Option<inheritance::CallOracle>,
+    /// The Cargo dependency declarations the declaration policy judges (#1269).
+    declarations: Vec<dependency_declarations::Declaration>,
 }
 
 /// One document's prepared declaration rows: production and test-only.
@@ -772,6 +791,7 @@ impl RulesBase {
             apps,
             unread_manifests,
             call_oracle,
+            declarations,
         } = self;
         json!({
             "limit": limit,
@@ -791,6 +811,10 @@ impl RulesBase {
             "apps": apps,
             "unreadManifests": unread_manifests,
             "callOracle": call_oracle.as_ref().map(inheritance::CallOracle::canonical),
+            "declarations": declarations
+                .iter()
+                .map(dependency_declarations::Declaration::canonical)
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -829,6 +853,9 @@ mod app_scope_tests;
 
 #[cfg(test)]
 mod access_tests;
+
+#[cfg(test)]
+mod dependency_declarations_tests;
 
 #[cfg(test)]
 pub(crate) mod inheritance_tests;
