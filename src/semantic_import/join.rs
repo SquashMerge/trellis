@@ -647,6 +647,17 @@ fn join_reference<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         if let Some(slot) = out.reference_slot(&r.id)? {
             store.reserve_operation(operation, || out.reference_clone_bytes(slot))?;
             let mut prior = out.reference(slot)?;
+            // A merged row cites the claim with the smallest fact digest, then proof ID: content,
+            // never the artifact the proof ID names (#1490).
+            let cited = store
+                .proof(&prior.provenance_id)?
+                .context("reference row without its proof")?;
+            if (claim.fact_digest.as_str(), claim.captured_proof_id.as_str())
+                < (cited.fact_digest.as_str(), prior.provenance_id.as_str())
+            {
+                store.reserve_operation(operation, || Ok(claim.captured_proof_id.len() as u64))?;
+                prior.provenance_id = claim.captured_proof_id.clone();
+            }
             assigned.extend(prior.roles.iter().copied());
             store.reserve_operation(operation, || {
                 Ok((assigned.len() * std::mem::size_of::<semantic::Role>()) as u64)
@@ -989,15 +1000,9 @@ pub(super) fn settle_join_references<S: JoinStore, I: DocumentJoinState, K: Join
         let mut operation = store.operation()?;
         store.reserve_operation(&mut operation, || out.reference_clone_bytes(slot))?;
         let mut reference = out.reference(slot)?;
-        let (mut claims, _claims_reservation) = index.take_reference_claims(&reference.id)?;
-        store.reserve_operation(&mut operation, || {
-            staged::target_size::stable_sort::<(String, semantic::Target)>(claims.len())
-        })?;
-        claims.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some((proof, _)) = claims.first() {
-            store.reserve_operation(&mut operation, || Ok(proof.len() as u64))?;
-            reference.provenance_id = proof.clone();
-        }
+        // The row already cites its claim with the smallest fact digest (#1490); only the
+        // claims' targets merge here.
+        let (claims, _claims_reservation) = index.take_reference_claims(&reference.id)?;
         store.reserve_operation(&mut operation, || {
             staged::target_size::target_slots(claims.len())
         })?;
