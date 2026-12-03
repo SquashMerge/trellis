@@ -137,7 +137,9 @@ The `rules:v2` shape is unchanged.
 source `{language,path}` and portable destination, as for `$layers`
 ([#1373](1373-rules-diff.md#identity)): any instance with a destination is a pair.
 
+<a id="ratchet"></a>
 **Ratchet.** `tools/rules-ratchet.py` records every deviating or excepted pair of a rule
 other than `$layers` apart from the `$layers` pairs, keyed by its rule, its source path and
 its destination as JSON, so no two pairs share an identity. It counts an access-rule
 instance with an external package destination; `$external` rows stay uncounted.
+*Amended by [#1475: the ratchet counts calls not judged](1475-ratchet-unjudged-calls.md): a pair whose count fell while its source's calls not judged by a `within` rule rose is lost coverage.*

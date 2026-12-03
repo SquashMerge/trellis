@@ -11,6 +11,7 @@ pub(super) enum Operation {
     Mcp,
     Api,
     GcReport,
+    EventsPending,
     GcRun,
     Serve,
     Status,
@@ -44,6 +45,9 @@ pub(super) enum Route {
     Api,
     /// The index garbage-collection report, with no checkout attached.
     GcReport,
+    /// `trellis events pending` (#1463): one hook session's poll, with no checkout attached
+    /// or activated.
+    EventsPending,
     /// One request against the workspace it names.
     Read(ReadKind, ReadPolicy),
 }
@@ -113,6 +117,7 @@ impl Operation {
             "mcp" => Self::Mcp,
             "api" => Self::Api,
             "gc_report" => Self::GcReport,
+            "events_pending" => Self::EventsPending,
             "gc_run" => Self::GcRun,
             "serve" => Self::Serve,
             "status" => Self::Status,
@@ -147,6 +152,7 @@ impl Operation {
             Self::Mcp => Route::Mcp,
             Self::Api => Route::Api,
             Self::GcReport => Route::GcReport,
+            Self::EventsPending => Route::EventsPending,
             Self::Serve => Route::Read(
                 Serve,
                 ReadPolicy {
@@ -264,11 +270,12 @@ impl Operation {
 mod operation_policy_tests {
     use super::*;
 
-    const KNOWN: [&str; 21] = [
+    const KNOWN: [&str; 22] = [
         "daemon_stop",
         "mcp",
         "api",
         "gc_report",
+        "events_pending",
         "gc_run",
         "serve",
         "status",
@@ -296,6 +303,7 @@ mod operation_policy_tests {
             "mcp" => return Route::Mcp,
             "api" => return Route::Api,
             "gc_report" => return Route::GcReport,
+            "events_pending" => return Route::EventsPending,
             _ => {}
         }
         let kind = if operation == "serve" {

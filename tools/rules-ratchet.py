@@ -41,6 +41,16 @@ is not that signal, since declaration-rule instances have none. Every reference 
 unknown, so without this figure a file left out of the layers is only a rise in unknown
 references. The failure names each such file.
 
+A pair of a `within = "forbid_calls"` access rule (#1266), a row of a rule other than
+`$layers` whose source and destination layers are one layer, counts only the calls the
+rule judged. A call that becomes unproven, for example because its binding went stale,
+leaves the pair without becoming an unknown reference. So the record also keeps, for the
+source file of each such pair, the number of production calls a `within` rule did not
+judge, from the payload's `unjudgedCalls` (#1475). A pair of a rule other than `$layers`
+whose count fell, or that is gone, while that number rose for its source file is lost
+coverage too, by the same per-pair rule; any other change in it is a notice. Like the
+unknown references, it compares counts and does not prove it is the same call.
+
 Excepted pairs, the pairs a reviewed `[[exceptions]]` entry of `.trellis/rules.toml`
 approves, are in no total, but their source files are checked for lost coverage too
 (#1211): the record keeps the references of each excepted pair whose status is
@@ -57,7 +67,7 @@ file's aggregate, so splitting, merging or renaming a file moves pair counts wit
 changing what is known.
 
 `--update` refuses to rewrite the record from a measurement that is lost coverage by
-that per-pair rule, unless `--accept-unknown-rise` is given. It prints the
+that per-pair rule (unknown references or calls not judged), unless `--accept-unknown-rise` is given. It prints the
 unknown-reference change either way.
 
 A bare JavaScript import of a Node builtin (`node:crypto`, `crypto`) or of a package
@@ -122,13 +132,19 @@ BY_PAIR, EXCEPTED = "deviatingReferencesByPair", "exceptedReferencesByPair"
 BY_RULE, EXCEPTED_RULE = "deviatingReferencesByRule", "exceptedReferencesByRule"
 RULE_MAPS = {BY_PAIR: BY_RULE, EXCEPTED: EXCEPTED_RULE}
 BY_SOURCE = "unknownReferencesBySource"
+# #1475: the production calls a `within` access rule did not judge, from each source file,
+# as {source path: calls}. A measurement has every source file the payload's
+# `unjudgedCalls` names; the record keeps the sources of its `within` pairs (WITHIN), and
+# only those.
+UNJUDGED = "unjudgedCallsBySource"
+WITHIN = "withinSources"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
 # The pair maps the per-pair lost-coverage rule reads, each with how a line names it.
 PAIR_MAPS = ((BY_PAIR, "deviating references", ""),
              (EXCEPTED, "excepted references", " (excepted)"))
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 # What the record's figures count and how they were measured, written into the record
 # so it can be read without this script.
 DESCRIPTION = {
@@ -150,15 +166,21 @@ DESCRIPTION = {
             "deviatingReferencesByRule or exceptedReferencesByRule (rule, then source "
             "path, then the destination as JSON, #1266), has fewer references than that map "
             "records for it, or is gone from it, while its source file has more "
-            "unknown references than unknownReferencesBySource records for it. Any "
-            "other rise in unknown references is a notice, and so is any other change "
+            "unknown references than unknownReferencesBySource records for it, or, for "
+            "a pair of a rule other than $layers, more calls a within = \"forbid_calls\" "
+            "access rule did not judge than unjudgedCallsBySource records for it (#1475). "
+            "Any other rise in unknown references is a notice, and so is any other change "
             "in an excepted pair, a new one included. unknownReferences is the sum of "
             "referenceCount over the population's instances with status unknown that "
             "are not excepted; exceptedReferencesByPair is that sum for each excepted "
             "instance with status deviates, a pair a reviewed exception in "
             ".trellis/rules.toml approves, which no total counts; "
             "unknownReferencesBySource is the unknown sum for each source file of a "
-            "recorded deviating or excepted pair. unlayeredFiles is the number of the "
+            "recorded deviating or excepted pair. unjudgedCallsBySource is, for each "
+            "source file of a recorded pair of a within rule (a rule other than $layers "
+            "whose source and destination layers are one layer), the number of its "
+            "production calls a within rule did not judge, from the unjudgedCalls of "
+            "rules check. unlayeredFiles is the number of the "
             "population's source files that the payload's unassigned list names, files "
             "no layer of .trellis/rules.toml covers (#1393). Pairs are compared by path "
             "and renames are not detected: a deviating pair whose source or "
@@ -268,6 +290,13 @@ def destination_json(row):
     return json.dumps(portable, sort_keys=True, separators=(",", ":"))
 
 
+def is_within(row):
+    """Whether the instance is a `within` access rule's (#1266): a rule other than `$layers`
+    whose source and destination are in one layer."""
+    return (not row["rule"].startswith("$") and row["sourceLayer"] is not None
+            and row["sourceLayer"] == row.get("destinationLayer"))
+
+
 def source_of(pair):
     """A pair's source path: `(source, destination)` for `$layers`, and
     `(rule, source, destination)` for any other rule."""
@@ -334,6 +363,10 @@ def summarize(payload):
     for row in unknown:
         source = row["target"]["path"]
         by_source[source] = by_source.get(source, 0) + row["referenceCount"]
+    unjudged = {}
+    for entry in payload["unjudgedCalls"]:
+        source = entry["target"]["path"]
+        unjudged[source] = unjudged.get(source, 0) + entry["calls"]
     return {
         "deviatingPairs": len(deviating),
         "deviatingReferences": sum(row["referenceCount"] for row in deviating),
@@ -348,6 +381,9 @@ def summarize(payload):
         BY_RULE: by_rule,
         EXCEPTED_RULE: by_excepted_rule,
         BY_SOURCE: by_source,
+        UNJUDGED: unjudged,
+        WITHIN: sorted({row["target"]["path"] for row in (*deviating, *excepted)
+                        if is_within(row)}),
         UNLAYERED: unlayered,
     }, (len(instances) - len(internal), len(internal) - len(first_party))
 
@@ -374,6 +410,12 @@ def pair_sources(figures):
     return {source_of(pair) for key in (BY_PAIR, EXCEPTED) for pair in pairs(figures, key)}
 
 
+def within_sources(figures):
+    """The source paths of the `within` pairs: a measurement names them, and a record
+    keeps the calls not judged of exactly those."""
+    return set(figures[WITHIN]) if WITHIN in figures else set(figures[UNJUDGED])
+
+
 def recorded(figures):
     """The part of a measurement the record keeps, in the record's order: the totals,
     every deviating and every excepted pair, and the unknown references of those pairs'
@@ -387,26 +429,40 @@ def recorded(figures):
                      for rule, sources in sorted(figures.get(key, {}).items())}
     sources = sorted(pair_sources(figures))
     return {**{key: figures[key] for key in KEYS}, **maps,
-            BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources}}
+            BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources},
+            UNJUDGED: {source: figures[UNJUDGED].get(source, 0)
+                       for source in sorted(within_sources(figures))}}
 
 
 def lost_coverage(record, measured):
     """Spec G1's lost coverage, one line per pair: a recorded deviating or excepted pair
     with fewer references, or gone, whose source file has more unknown references than
-    recorded. The check reports observed references, not absence, and these counts are
-    what a reference that became unresolvable looks like; they do not prove it is the
-    same reference."""
+    recorded, or, for a pair of a rule other than `$layers`, more calls a `within` rule
+    did not judge (#1475). The check reports observed references, not absence, and these
+    counts are what a reference that became unresolvable, or a call that became
+    unproven, looks like; they do not prove it is the same reference."""
     lines = []
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
         for pair, references in pairs(record, key).items():
+            if now.get(pair, 0) >= references:
+                continue
             source = source_of(pair)
+            reasons = []
             before, after = record[BY_SOURCE][source], measured[BY_SOURCE].get(source, 0)
-            if now.get(pair, 0) < references and after > before:
+            if after > before:
+                reasons.append(f"unknown references from {source}: recorded {before}, "
+                               f"measured {after} ({after - before:+d})")
+            if len(pair) == 3 and source in record[UNJUDGED]:
+                before = record[UNJUDGED][source]
+                after = measured[UNJUDGED].get(source, 0)
+                if after > before:
+                    reasons.append(f"calls not judged from {source}: recorded {before}, "
+                                   f"measured {after} ({after - before:+d})")
+            if reasons:
                 lines.append(f"{label(pair)}{mark}: {what} recorded "
                              f"{references}, measured {now.get(pair, 0)}; "
-                             f"unknown references from {source}: recorded {before}, "
-                             f"measured {after} ({after - before:+d})")
+                             + "; ".join(reasons))
     return lines
 
 
@@ -454,7 +510,8 @@ def compare(record, measured):
         if lost:
             lines.append("rules ratchet FAILED: the comparison population lost coverage: "
                          "fewer deviating or excepted references in a pair on more "
-                         "unknown references from its source file")
+                         "unknown references, or more calls not judged, from its source "
+                         "file")
             lines += [f"  {line}" for line in lost]
         lines.append("  Remove the added deviation, map the file to a layer or restore the "
                      "coverage. A reviewed re-baseline or exception updates the record "
@@ -474,10 +531,15 @@ def compare(record, measured):
                   f"{measured[BY_SOURCE].get(source, 0)}"
                   for source, references in record[BY_SOURCE].items()
                   if measured[BY_SOURCE].get(source, 0) != references]
+        lines += [f"  calls not judged from {source}: recorded {calls}, measured "
+                  f"{measured[UNJUDGED].get(source, 0)}"
+                  for source, calls in record[UNJUDGED].items()
+                  if measured[UNJUDGED].get(source, 0) != calls]
         if measured["unknownReferences"] > record["unknownReferences"]:
             lines.append(f"  NOTICE: unknown references rose; {unknown_change(record, measured)}. "
                          "Not a failure: no deviating or excepted pair with fewer "
-                         "references has more unknown references from its source file.")
+                         "references has more unknown references, or more calls not "
+                         "judged, from its source file.")
         return "lower", lines + [f"  Update it: {UPDATE}"]
     return "equal", ["rules ratchet: " + ", ".join(f"{key} {measured[key]}" for key in KEYS)]
 
@@ -493,12 +555,13 @@ def update_refusal(previous, measured, accept_unknown_rise):
         return False, lines
     if accept_unknown_rise:
         return False, lines + ["rules ratchet: recording fewer deviating references on more "
-                               f"unknown references from the same source file, as {ACCEPT} asks",
+                               "unknown references, or more calls not judged, from the same "
+                               f"source file, as {ACCEPT} asks",
                                *(f"  {line}" for line in lost)]
     return True, lines + [
         "rules ratchet FAILED: the record was not rewritten: a deviating or excepted pair "
         "has fewer references than recorded while its source file has more unknown "
-        "references",
+        "references, or more calls not judged",
         *(f"  {line}" for line in lost),
         f"  If the rise in unknown references is reviewed and accepted: {UPDATE} {ACCEPT}"]
 
@@ -523,7 +586,11 @@ def read_record(path):
                               for sources in record[key].values())
                    for key in (BY_RULE, EXCEPTED_RULE))
             or not counts(record.get(BY_SOURCE))
-            or set(record[BY_SOURCE]) != pair_sources(record)):
+            or set(record[BY_SOURCE]) != pair_sources(record)
+            or not counts(record.get(UNJUDGED))
+            or not set(record[UNJUDGED]) <= {source_of(pair) for key in (BY_PAIR, EXCEPTED)
+                                             for pair in pairs(record, key)
+                                             if len(pair) == 3}):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")
     return record
@@ -712,7 +779,7 @@ def main():
     parser.add_argument(ACCEPT, action="store_true",
                         help="with --update: rewrite the record although a deviating or "
                              "excepted pair has fewer references on more unknown "
-                             "references from its source file")
+                             "references, or more calls not judged, from its source file")
     parser.add_argument("--require-producers", action="store_true",
                         help="fail (exit 3) when a producer is not ready, instead of "
                              "printing a notice and exiting 0")

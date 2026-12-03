@@ -304,6 +304,8 @@ Every component not observed is asserted. `generation` enters neither `Revision.
 | `.target` | `Target` | Supported target. | Dangling internal target invalid. |
 | `.provenanceId` | `Text` | Independent semantic proof. | Missing proof excludes record. |
 
+*Amended by [#1490: a merged reference cites its claim by content](../amendments/contract-v1/1490-merged-reference-cites-by-content.md).*
+
 A syntax ID and a semantic symbol remain distinct. Never substitute a symbol spelling for a syntax ID. Type relationships are not call edges.
 
 ### Cargo target namespaces

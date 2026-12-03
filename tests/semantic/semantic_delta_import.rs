@@ -1190,9 +1190,10 @@ fn semantic_catch_up_recovers_a_document_of_the_second_base_artifact() {
 /// checker's type-creation order. A resident delta that re-emits the reader after the union's
 /// arms swap orders them the other way from a full run at the same revision. These are the real
 /// scip-typescript 0.4.0 outputs (full at C, the resident driver's delta at N, full at N; only
-/// the metadata's project root and tool are cleared), imported as the stand-in's batches.
+/// the metadata's project root and tool are cleared), imported as the stand-in's batches. Claims
+/// are read in canonical order and a merged reference cites its claim by content (#1490), so the
+/// delta's admitted evidence equals the full run's.
 #[test]
-#[ignore = "#1417 review: a merged reference cites its smallest captured proof ID, which names the artifact; awaits the owner's ruling"]
 fn union_member_occurrence_order_does_not_reach_admitted_evidence() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident-ts");
     let scip = |name: &str| fs::read(fixtures.join("union-order-scip").join(name)).unwrap();
@@ -1266,4 +1267,83 @@ fn union_member_occurrence_order_does_not_reach_admitted_evidence() {
     assert_eq!(sorted, full_sorted);
     // ... and the admitted evidence is the same.
     testing::delta_equals_full((&world.store, delta), (&world.store, at_full), STUB).unwrap();
+
+/// A merged reference cites its claim by content (#1490): when two occurrences at one native
+/// reference merge into one row, the row cites the claim with the smallest fact digest. The
+/// same SCIP content imported from different artifacts (they differ only in their metadata, so
+/// in their hashes and every captured proof ID) gives the same admitted references, provenance
+/// digests included.
+#[test]
+fn a_merged_reference_cites_the_same_claim_from_every_artifact() {
+    let world = world_of(
+        &[
+            ("src/a.js", "function alpha(){ }\n"),
+            ("src/b.js", "function beta(){ }\n"),
+            ("src/u.js", "function use(){ alpha(); }\n"),
+        ],
+        "javascript",
+    );
+    let fixture =
+        crate::semantic_batch_support::BatchFixture::from_published(&world.index_db(), &world.root)
+            .synthetic();
+    let docs = [
+        doc_spec("src/a.js", "function alpha(){ }\n"),
+        doc_spec("src/b.js", "function beta(){ }\n"),
+        // `alpha` at one range, read as two symbols: two claims, one native reference.
+        DocSpec::new("src/u.js")
+            .occurrence(&[0, 9, 12], &[], "pkg use.", 1)
+            .symbol("pkg use.", 17, &[])
+            .occurrence(&[0, 16, 21], &[0, 16, 23], "pkg alpha.", 0)
+            .occurrence(&[0, 16, 21], &[0, 16, 23], "pkg beta.", 0),
+    ];
+    let content = fixture.scip_bytes("javascript", &docs);
+    let references = |variant: u32| {
+        let artifact = crate::semantic_batch_support::edit_scip(&content, |index| {
+            let metadata = index.metadata.as_mut().unwrap();
+            metadata.project_root = String::new();
+            metadata
+                .tool_info
+                .as_mut()
+                .unwrap()
+                .arguments
+                .push(format!("variant-{variant}"));
+        });
+        let pin = world
+            .import(&world.run_artifact(TrustProfile::Restricted, artifact, None, Some(SETTINGS)))
+            .unwrap();
+        // A provenance ID names its capture, so each row names its cited raw proof by its
+        // factDigest instead, as the #1416 comparison does.
+        let snapshot = world.store.semantic_at(pin).unwrap();
+        let mut rows: Vec<String> = snapshot
+            .references
+            .iter()
+            .filter(|reference| reference.document.path == "src/u.js")
+            .map(|reference| {
+                let proof = snapshot
+                    .provenance
+                    .iter()
+                    .find(|provenance| provenance.id == reference.provenance_id)
+                    .and_then(|provenance| provenance.derived_from.as_ref())
+                    .expect("a minted provenance");
+                let mut row = reference.clone();
+                row.provenance_id = proof.fact_digest.clone();
+                serde_json::to_string(&row).unwrap()
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let first = references(0);
+    let merged = first
+        .iter()
+        .find(|row| row.contains("\"ambiguous\""))
+        .expect("the two claims merge into one ambiguous reference");
+    assert!(
+        merged.contains("\"path\":\"src/a.js\"") && merged.contains("\"path\":\"src/b.js\""),
+        "{merged}"
+    );
+    // Eight artifacts: under a proof-ID rule the cited claim would follow each artifact's hash.
+    for variant in 1..8 {
+        assert_eq!(references(variant), first, "artifact variant {variant}");
+    }
 }

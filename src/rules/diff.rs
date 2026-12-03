@@ -1,5 +1,6 @@
 //! The architecture diff between two revisions (#1373): the production rule instances of two
-//! `rules check` evaluations under one rules file, compared by a portable identity.
+//! `rules check` evaluations, compared by a portable identity. The two revisions are of one
+//! checkout under its rules file, or (#1459) of two worktrees, each under its own.
 //!
 //! A deviation is `new` or `fixed` only when the source file's evidence on the side that lacks
 //! it is at least as good as on the side that has it; otherwise the change is `unconfirmed`,
@@ -35,6 +36,9 @@ pub(crate) type DocumentPath = (String, String);
 pub(crate) struct DiffSide<'a> {
     pub(crate) check: &'a Value,
     pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
+    /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
+    /// sides are revisions of one checkout. Its explain hints name it.
+    pub(crate) workspace: Option<&'a str>,
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
@@ -69,6 +73,7 @@ struct SideView<'a> {
     partial: BTreeSet<DocumentPath>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
+    workspace: Option<&'a str>,
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -215,6 +220,7 @@ impl<'a> SideView<'a> {
             partial,
             standing: side.standing,
             semantic,
+            workspace: side.workspace,
         })
     }
 
@@ -334,6 +340,10 @@ fn change(
         value["direction"] = json!(direction);
         value["reasons"] = json!(reasons);
     }
+    // #1459: across worktrees, the hint explains the row in its own side's worktree.
+    if let Some(workspace) = from.workspace {
+        value["nextCall"]["arguments"]["workspace"] = json!(workspace);
+    }
     Ok(value)
 }
 
@@ -341,7 +351,8 @@ fn pin_of(check: &Value) -> Value {
     json!({"indexGeneration":check["indexGeneration"],"indexRevision":check["indexRevision"]})
 }
 
-/// The diff of two `rules check` evaluations of one rules file: `head`'s pin is the answer's.
+/// The diff of two `rules check` evaluations: `head`'s pin is the answer's. Across two
+/// worktrees (#1459) each side has its own rules file, and the answer names the base's.
 pub(crate) fn diff(
     base: DiffSide<'_>,
     head: DiffSide<'_>,
@@ -350,6 +361,9 @@ pub(crate) fn diff(
     let base_pin = pin_of(base.check);
     let head_pin = pin_of(head.check);
     let rules_file = head.check["rulesFile"].clone();
+    let base_workspace = base
+        .workspace
+        .map(|root| json!({"root": root, "rulesFile": base.check["rulesFile"]}));
     let base = SideView::of(&base, check)?;
     let head = SideView::of(&head, check)?;
     let keys: BTreeSet<&Key> = base.entries.keys().chain(head.entries.keys()).collect();
@@ -436,7 +450,11 @@ pub(crate) fn diff(
     } else {
         "syntax"
     };
-    Ok(json!({
+    let mut limitations = LIMITATIONS;
+    if base_workspace.is_some() {
+        limitations[0] = ACROSS_WORKTREES;
+    }
+    let mut answer = json!({
         "rulesDiffVersion": DIFF_VERSION,
         "indexGeneration": head_pin["indexGeneration"],
         "indexRevision": head_pin["indexRevision"],
@@ -455,8 +473,12 @@ pub(crate) fn diff(
         "exceptions": exceptions,
         "unknownBySource": unknown_by_source,
         "unchanged": unchanged,
-        "limitations": LIMITATIONS,
-    }))
+        "limitations": limitations,
+    });
+    if let Some(base_workspace) = base_workspace {
+        answer["baseWorkspace"] = base_workspace;
+    }
+    Ok(answer)
 }
 
 /// What every diff says of itself.
@@ -466,3 +488,7 @@ const LIMITATIONS: [&str; 4] = [
     "An unconfirmed change appeared or disappeared where the other revision's evidence for its source is weaker (unknown, partial, more unknown references or less semantic evidence); it is neither new nor fixed.",
     "Only production instances are compared; test-only rows never fail a check.",
 ];
+
+/// The first limitation of a diff across two worktrees (#1459), in place of the one-checkout
+/// rules file's.
+const ACROSS_WORKTREES: &str = "Each worktree's revision is evaluated under that worktree's own .trellis/rules.toml, read once: a rules edit between them is part of the difference.";
