@@ -1201,7 +1201,7 @@ fn router() -> Router { Router::new().route("/api/{*rest}", get(h)) }
     }
 
     #[test]
-    fn herdr_mod_checkout_sequence_uses_the_literal_suffix() {
+    fn herdr_mod_checkout_sequence_rejects_bound_transport() {
         let client = include_str!("../../herdr-mod/src/client.js");
         let found = run(&[
             (
@@ -1213,23 +1213,22 @@ fn router() -> Router {
             ),
             ("herdr-mod/src/client.js", client),
         ]);
-        let (call, matched) = found
-            .calls
-            .iter()
-            .zip(&found.matched)
-            .find(|(call, _)| {
-                client[call.range.start..call.range.end]
-                    .starts_with("checkout(rootKey, \"sequence\",")
-            })
-            .expect("source-proven checkout call site");
-        assert_eq!(
-            call.path_template.as_deref(),
-            Some("/api/checkouts/{}/sequence")
-        );
-        // A supplied body selects POST in the real transport. Neither handler
-        // may be attributed without proving that method through the wrapper.
-        assert_eq!(call.method, None);
-        assert!(matched.is_none());
+        // The real request is a locally bound transport selector, not an
+        // unbound transport. Its spelling must not authorize propagation.
+        assert!(client.contains("const request = viaExec ? viaCli : viaFetch;"));
+        assert!(client.contains("checkout(rootKey, \"sequence\","));
+        assert!(found.calls.iter().all(|call| {
+            !client[call.range.start..call.range.end]
+                .starts_with("checkout(rootKey, \"sequence\",")
+        }));
+        assert!(found.matched.iter().all(Option::is_none));
+        // Retain the pre-existing direct body evidence; rejecting propagation
+        // must not make the test pass merely because extraction found nothing.
+        assert!(found.calls.iter().any(|call| {
+            client[call.range.start..call.range.end].starts_with("request(`/api/checkouts/")
+                && call.path_template.as_deref() == Some("/api/checkouts/{}/{}")
+                && call.prefix != ClientPrefix::Joined
+        }));
     }
 
     #[test]
