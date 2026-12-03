@@ -439,8 +439,18 @@ def declaration_manifests(payload, rows):
                 or destination.get("kind") != "externalPackage"):
             continue
         key = destination_json(row)
-        needs[key] = sorted(cited[key]) if cited.get(key) else None
+        if key in needs:
+            continue
+        # Each package's list is sorted once, whatever number of its pairs.
+        paths = cited.get(key)
+        PREREQUISITE_VISITS[0] += len(paths or ())
+        needs[key] = sorted(paths) if paths else None
     return dict(sorted(needs.items()))
+
+
+# #1269: the cited manifest paths the prerequisite bookkeeping visits, counted so a test can
+# show it stays linear in the members sharing a package.
+PREREQUISITE_VISITS = [0]
 
 
 DEVIATIONS = ("deviatingPairs", "deviatingReferences")
@@ -503,13 +513,23 @@ def lost_coverage(record, measured):
     newly = set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))
     needs = record.get(NEEDS, {})
 
+    lost_by_package = {}
+
     def lost_prerequisites(pair):
         """The newly unproved manifests a gone declaration pair needs: the root manifest,
-        and its package's recorded manifests, or any when none is recorded."""
-        cited = needs.get(pair[2])
-        if cited is None:
-            return newly
-        return newly & {"Cargo.toml", *cited}
+        and its package's recorded manifests, or any when none is recorded. Nothing is read
+        when no manifest newly proves nothing, and each package is computed once."""
+        if not newly:
+            return set()
+        package = pair[2]
+        if package not in lost_by_package:
+            cited = needs.get(package)
+            if cited is None:
+                lost_by_package[package] = newly
+            else:
+                PREREQUISITE_VISITS[0] += len(cited)
+                lost_by_package[package] = newly & {"Cargo.toml", *cited}
+        return lost_by_package[package]
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
         for pair, references in pairs(record, key).items():

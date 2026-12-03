@@ -168,7 +168,8 @@ pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. I
 - When the descriptor cites no manifest, the prerequisites are unknown, and any manifest in
   the lacking side's `unprovedManifests` makes the change unconfirmed.
 - The check reads the cited set only for a changed declaration pair and only when the lacking
-  side lists an unproved manifest, so a clean change costs nothing more.
+  side lists an unproved manifest, so a clean change costs nothing more, and it is decided
+  once a package and direction, whatever number of its pairs change.
 
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
@@ -187,7 +188,8 @@ measurement's `unprovedManifests` and not in the record's: the declaration vanis
 unjudged, not fixed. The root manifest is always a prerequisite. The others are recorded once
 a package, in `declarationManifestsByPackage`, keyed by the destination JSON: the manifests
 the package's descriptor cites, as the diff reads them, so the record grows with the
-manifests, not with members times manifests. A package whose descriptor cites no manifest is
+manifests, not with members times manifests. The comparison reads each package's list at
+most once, and not at all when no manifest newly proves nothing. A package whose descriptor cites no manifest is
 recorded as `null`, which means any newly unproved manifest counts; so does a package the
 record does not list. The record keeps `unprovedManifests` and
 `declarationManifestsByPackage` only when they are not empty, so a record without them reads

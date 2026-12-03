@@ -11,6 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const DIFF_VERSION: &str = "rules-diff:v1";
 
+#[cfg(test)]
+thread_local! {
+    /// #1269: the manifest paths the prerequisite check visits, so a test can show it stays
+    /// linear in the members sharing a package.
+    pub(super) static PREREQUISITE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The reserved rule of a production file in no layer (#1267).
 const UNASSIGNED: &str = super::declarations::UNASSIGNED;
 
@@ -83,6 +91,9 @@ struct SideView<'a> {
     /// #1269: the paths of the Cargo manifests each external package's descriptor cites, by
     /// the package's identity as JSON.
     package_manifests: BTreeMap<String, BTreeSet<String>>,
+    /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
+    /// here, by the package's identity as JSON: computed once a package.
+    lost_prerequisites: std::cell::RefCell<BTreeMap<String, bool>>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
     workspace: Option<&'a str>,
@@ -261,6 +272,7 @@ impl<'a> SideView<'a> {
             partial,
             unproved_manifests,
             package_manifests,
+            lost_prerequisites: Default::default(),
             standing: side.standing,
             semantic,
             workspace: side.workspace,
@@ -283,21 +295,37 @@ impl<'a> SideView<'a> {
     /// package's descriptor cites, which holds the declaring member's own; when the
     /// descriptor cites none, any manifest that proved nothing may be one. The cited set is
     /// borrowed, and read only when this side has a manifest that proved nothing.
+    /// In a diff `has` is always the other side, so the answer is kept by package.
     fn lost_prerequisite(&self, has: &SideView<'_>, destination: &Value) -> bool {
         if self.unproved_manifests.is_empty() {
             return false;
         }
-        match has
+        let key = destination.to_string();
+        if let Some(lost) = self.lost_prerequisites.borrow().get(&key) {
+            return *lost;
+        }
+        let lost = match has
             .package_manifests
-            .get(&destination.to_string())
+            .get(&key)
             .filter(|cited| !cited.is_empty())
         {
             Some(cited) => {
-                self.unproved_manifests.contains("Cargo.toml")
-                    || !cited.is_disjoint(&self.unproved_manifests)
+                self.unproved_manifests.contains("Cargo.toml") || {
+                    // Each element of the smaller set is looked up in the larger one.
+                    let (small, large) = if cited.len() <= self.unproved_manifests.len() {
+                        (cited, &self.unproved_manifests)
+                    } else {
+                        (&self.unproved_manifests, cited)
+                    };
+                    #[cfg(test)]
+                    PREREQUISITE_VISITS.with(|visits| visits.set(visits.get() + small.len()));
+                    small.iter().any(|path| large.contains(path))
+                }
             }
             None => true,
-        }
+        };
+        self.lost_prerequisites.borrow_mut().insert(key, lost);
+        lost
     }
 
     fn unknown_from(&self, source: &DocumentPath) -> u64 {

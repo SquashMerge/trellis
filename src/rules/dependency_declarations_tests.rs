@@ -768,3 +768,63 @@ fn an_unrelated_unproved_manifest_leaves_a_declaration_change_confirmed() {
     assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
     assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
 }
+
+/// A synthetic check of `members` members each declaring axum, or none, with the given
+/// unproved manifests.
+fn shared_package_check(members: usize, declared: bool, unproved: &[String]) -> Value {
+    let axum = json!({"kind":"externalPackage","sourceSetId":"s","language":"rust",
+        "package":"axum","standardLibrary":false});
+    let instances: Vec<Value> = (0..members)
+        .filter(|_| declared)
+        .map(|n| {
+            json!({"rule":DECLARATIONS,"target":{"sourceSetId":"s","language":"rust",
+                "path":format!("crates/m{n}/src/lib.rs"),"sid":format!("sid:v1:{n:032x}")},
+                "destination":axum,"sourceLayer":null,"destinationLayer":null,"status":"deviates",
+                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":[],
+                "unresolved":[],"referenceCount":0})
+        })
+        .collect();
+    let packages = if declared {
+        json!([{"identity":axum,"ecosystem":"cargo","evidence":(0..members).map(|n| json!({
+            "kind":"manifest","sourceSetId":"s","path":format!("crates/m{n}/Cargo.toml"),
+            "section":"dependencies","key":"axum"})).collect::<Vec<_>>()}])
+    } else {
+        json!([])
+    };
+    json!({"rulesVersion":"rules:v2","indexGeneration":"123e4567-e89b-42d3-a456-426614174000",
+        "indexRevision":if declared { 1 } else { 2 },
+        "rulesFile":{"path":".trellis/rules.toml","source":"checkout-config","contentHash":"0".repeat(64)},
+        "instances":instances,"testOnly":[],"partialFiles":[],"externalPackages":packages,
+        UNPROVED_MANIFESTS:unproved.iter().map(|path| json!({"sourceSetId":"s","path":path})).collect::<Vec<_>>()})
+}
+
+/// The prerequisite check runs once a package, not once a pair: a clean removal of a package
+/// shared by N members reads no manifest, and a dirty one (N unrelated unproved manifests)
+/// visits N paths, at 16, 32 and 64 members.
+#[test]
+fn the_prerequisite_check_is_linear_in_members_sharing_a_package() {
+    let standing = BTreeMap::new();
+    for members in [16, 32, 64] {
+        let base = shared_package_check(members, true, &[]);
+        let unrelated: Vec<String> = (0..members)
+            .map(|n| format!("tools/t{n}/Cargo.toml"))
+            .collect();
+        for (unproved, visits) in [(vec![], 0), (unrelated, members)] {
+            let head = shared_package_check(members, false, &unproved);
+            super::diff::PREREQUISITE_VISITS.with(|v| v.set(0));
+            let side = |check| DiffSide {
+                check,
+                standing: &standing,
+                workspace: None,
+            };
+            let answer = diff(side(&base), side(&head), &mut || Ok(())).unwrap();
+            assert_eq!(answer["counts"]["fixed"], members, "{answer}");
+            assert_eq!(
+                super::diff::PREREQUISITE_VISITS.with(|v| v.get()),
+                visits,
+                "{members} members, {} unproved",
+                unproved.len()
+            );
+        }
+    }
+}

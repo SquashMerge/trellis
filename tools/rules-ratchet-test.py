@@ -643,9 +643,10 @@ class Ratchet(unittest.TestCase):
             RR.write_record(path, record)
             self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
 
-    def test_prerequisite_data_grows_linearly_with_members_sharing_a_package(self):
-        # N members each declare axum: the descriptor cites N manifests, and the record keeps
-        # them once for the package, not once a source.
+    def test_prerequisite_data_and_work_grow_linearly_with_members_sharing_a_package(self):
+        # N members each declare axum: the descriptor cites N manifests. The record keeps
+        # them once for the package, and the bookkeeping visits each once: when it is
+        # recorded, and when a removal is judged against unproved manifests.
         for members in (16, 32, 64):
             manifests = [f"crates/m{n}/Cargo.toml" for n in range(members)]
             measured = self.declared(*TREE, *(self.declaration(source=f"crates/m{n}/src/lib.rs")
@@ -653,11 +654,23 @@ class Ratchet(unittest.TestCase):
             measured["externalPackages"][0]["evidence"] = [
                 {"kind": "manifest", "path": path, "section": "dependencies"}
                 for path in manifests]
+            RR.PREREQUISITE_VISITS[0] = 0
             record, _ = RR.summarize(measured)
+            self.assertEqual(RR.PREREQUISITE_VISITS[0], members)
             needs = RR.recorded(record)["declarationManifestsByPackage"]
             self.assertEqual(sum(len(paths) for paths in needs.values()), members)
-            # A clean removal from every member, with no unproved manifest, is a notice.
-            self.assertEqual(self.lost(record, ())[:1], ("lower",))
+            # A clean removal from every member, with no unproved manifest: a notice, and no
+            # prerequisite is read.
+            gone, _ = RR.summarize(self.declared(*TREE))
+            RR.PREREQUISITE_VISITS[0] = 0
+            self.assertEqual(RR.compare(RR.recorded(record), gone)[0], "lower")
+            self.assertEqual(RR.PREREQUISITE_VISITS[0], 0)
+            # A dirty removal, an unrelated manifest unproved: still a notice, and the
+            # package's list is read once.
+            dirty, _ = RR.summarize(self.declared(*TREE, unproved=("tools/x/Cargo.toml",)))
+            RR.PREREQUISITE_VISITS[0] = 0
+            self.assertEqual(RR.compare(RR.recorded(record), dirty)[0], "lower")
+            self.assertEqual(RR.PREREQUISITE_VISITS[0], members)
 
     def test_an_excepted_access_pair_joins_the_excepted_map(self):
         # #1266: an excepted access-rule pair is checked for lost coverage like a
