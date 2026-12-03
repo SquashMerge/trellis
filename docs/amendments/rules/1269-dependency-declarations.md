@@ -151,14 +151,22 @@ The instance follows from the captured manifests and the crate root's proof, nev
 crate root's references or semantic evidence. So the guards that hold back an evidence-derived
 pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. Instead:
 
-- When the side that lacks the instance has no manifest in `unprovedManifests` in the crate
-  root's directory or an ancestor's (the root manifest is every path's ancestor), its
-  absence there is proved: a declaration that appears is `new`, and one that disappears is
-  `fixed`.
+- A declaration pair's **prerequisite manifests** are the declaring member's own manifest
+  and its source set's root manifest. On the side that has the instance they are read from
+  the package's descriptor: every manifest its `ManifestEvidence` cites, which includes the
+  declaring member's whatever its crate root's path (a `[lib] path` outside the member's
+  directory included), and the root manifest. A manifest another member uses to declare the
+  same package is cited too, so the set can be larger than needed but never smaller.
+- Manifests compare by path, not source set, as the diff's identities do, so the rule holds
+  across two worktrees ([#1459](1459-base-workspace.md)) too.
+- When none of them is in the lacking side's `unprovedManifests`, the declaration's absence
+  there is proved: a declaration that appears is `new`, and one that disappears is `fixed`.
 - Otherwise the member's declarations could not be judged on that side, so the change is
   `unconfirmed` with the reason `unknown`. That holds for a member manifest or a root
   manifest that stops parsing (a direct or an inherited declaration), and for one that is
   repaired: a declaration it shows again is not new.
+- When the descriptor cites no manifest, the prerequisites are unknown, and any manifest in
+  the lacking side's `unprovedManifests` makes the change unconfirmed.
 
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
@@ -172,10 +180,13 @@ an access rule, it judges which members may declare a package, and leaving it ou
 blind the ratchet to the deviation the policy exists for. `$external` rows stay uncounted. A
 new declaration deviation fails as a new deviating pair and raises `deviatingPairs`. It
 never adds deviating references. A recorded declaration pair, a package destination with 0
-references, that is gone is lost coverage when a manifest in its source's directory or an
-ancestor's is in the measurement's `unprovedManifests` and not in the record's: the
-declaration vanished unjudged, not fixed. The record keeps `unprovedManifests`, a list of
-paths, only when it is not empty, so a record without one reads as before. Any other gone
+references, that is gone is lost coverage when one of its prerequisite manifests is in the
+measurement's `unprovedManifests` and not in the record's: the declaration vanished
+unjudged, not fixed. The record keeps, for each declaration pair's source,
+`declarationManifestsBySource`: the manifests its package's descriptor cites and the root
+manifest, as the diff reads them. A record without that list for a source counts any newly
+unproved manifest. The record keeps `unprovedManifests` and `declarationManifestsBySource`
+only when they are not empty, so a record without them reads as before. Any other gone
 declaration pair is a notice. A pair with a package destination is never a `within` pair,
 even when its two layers are one.
 

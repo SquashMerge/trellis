@@ -77,9 +77,12 @@ struct SideView<'a> {
     unknown_all: u64,
     unknown_first_party: u64,
     partial: BTreeSet<DocumentPath>,
-    /// #1269: the directories of the Cargo manifests that proved nothing on this side, `""`
-    /// for the root manifest.
-    unproved_manifests: Vec<String>,
+    /// #1269: the paths of the Cargo manifests that proved nothing on this side. Paths, not
+    /// source sets, compare, as the diff's identities do (#1459: two worktrees).
+    unproved_manifests: BTreeSet<String>,
+    /// #1269: the paths of the Cargo manifests each external package's descriptor cites, by
+    /// the package's identity as JSON.
+    package_manifests: BTreeMap<String, BTreeSet<String>>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
     workspace: Option<&'a str>,
@@ -224,18 +227,32 @@ impl<'a> SideView<'a> {
             .flatten()
             .map(path_of)
             .collect::<Result<_>>()?;
+        let manifest_of = |item: &Value| -> Result<String> { Ok(text(item, "path")?.to_owned()) };
         let unproved_manifests = side.check[super::UNPROVED_MANIFESTS]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|manifest| {
-                let path = text(manifest, "path")?;
-                Ok(match path.strip_suffix("Cargo.toml") {
-                    Some(dir) => dir.trim_end_matches('/').to_owned(),
-                    None => path.to_owned(),
-                })
-            })
+            .map(manifest_of)
             .collect::<Result<_>>()?;
+        let mut package_manifests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Only a declaration change reads them, from the side that has the declaration.
+        if entries.values().any(|entry| entry.definite) {
+            for package in side.check["externalPackages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                check()?;
+                let manifests = package_manifests
+                    .entry(package["identity"].to_string())
+                    .or_default();
+                for item in package["evidence"].as_array().into_iter().flatten() {
+                    if item["kind"] == "manifest" {
+                        manifests.insert(manifest_of(item)?);
+                    }
+                }
+            }
+        }
         Ok(Self {
             entries,
             unknown,
@@ -243,6 +260,7 @@ impl<'a> SideView<'a> {
             unknown_first_party,
             partial,
             unproved_manifests,
+            package_manifests,
             standing: side.standing,
             semantic,
             workspace: side.workspace,
@@ -260,16 +278,17 @@ impl<'a> SideView<'a> {
         self.entries.get(key).is_some_and(|entry| entry.excepted)
     }
 
-    /// Whether a manifest that proved nothing on this side could hold the declarations of the
-    /// crate rooted at `path` (#1269): one in its directory or an ancestor's, the root
-    /// manifest included.
-    fn manifest_unproved(&self, path: &str) -> bool {
-        self.unproved_manifests.iter().any(|dir| {
-            dir.is_empty()
-                || path
-                    .strip_prefix(dir.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+    /// The Cargo manifests a declaration of `destination` needs on this side (#1269): every
+    /// manifest its descriptor cites, which holds the declaring member's own, and its source
+    /// set's root manifest. `None` when the descriptor cites none.
+    fn prerequisites(&self, destination: &Value) -> Option<BTreeSet<String>> {
+        let mut manifests = self
+            .package_manifests
+            .get(&destination.to_string())
+            .filter(|manifests| !manifests.is_empty())?
+            .clone();
+        manifests.insert("Cargo.toml".to_owned());
+        Some(manifests)
     }
 
     fn unknown_from(&self, source: &DocumentPath) -> u64 {
@@ -294,7 +313,12 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     // cannot hide it: it is new or fixed when the member's manifest is proved on that side
     // too. A manifest that proved nothing there leaves the declaration unknown there.
     if entry.definite {
-        return if lacks.manifest_unproved(&key.source_path) {
+        // Without the pair's prerequisites, any manifest that proved nothing there may be one.
+        let unproved = match has.prerequisites(&entry.instance["destination"]) {
+            Some(needed) => !needed.is_disjoint(&lacks.unproved_manifests),
+            None => !lacks.unproved_manifests.is_empty(),
+        };
+        return if unproved {
             vec!["unknown"]
         } else {
             Vec::new()

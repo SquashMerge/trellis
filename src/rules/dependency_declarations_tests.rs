@@ -703,3 +703,68 @@ fn a_declaration_lost_with_its_manifest_proof_is_unconfirmed() {
     assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
     assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
 }
+
+/// A library root outside its member's directory (`[lib] path = "../shared/lib.rs"`) still
+/// needs its member's manifest: a declaration lost or regained with that manifest's proof is
+/// unconfirmed in both directions, and a clean removal is fixed.
+#[test]
+fn a_crate_root_outside_its_member_directory_still_needs_its_manifest() {
+    let shared = "crates/shared/lib.rs";
+    let declaring = |tables: &str| {
+        let manifest = member(
+            "app",
+            &format!("[lib]\npath = \"../shared/lib.rs\"\n{tables}"),
+        );
+        snapshot(&[
+            ("Cargo.toml", WORKSPACE),
+            ("crates/app/Cargo.toml", manifest.as_str()),
+            (shared, "pub fn run() {}\n"),
+        ])
+    };
+    let proved = declaring("[dependencies]\naxum = \"0.7\"\n");
+    assert_eq!(
+        rows(&check(DENY, &proved), "instances", DECLARATIONS),
+        [(shared.to_owned(), "axum".to_owned(), "deviates".to_owned())]
+    );
+    let unproved = declaring("[dependencies]\naxum = \"0.7\"\nbroken = = 1\n");
+    let answer = diff_of(&proved, &unproved);
+    assert_eq!(answer["counts"]["fixed"], 0, "{answer}");
+    assert_eq!(
+        answer["unconfirmed"][0]["source"]["path"], shared,
+        "{answer}"
+    );
+    assert_eq!(answer["unconfirmed"][0]["direction"], "disappeared");
+    assert_eq!(answer["unconfirmed"][0]["reasons"], json!(["unknown"]));
+    let answer = diff_of(&unproved, &proved);
+    assert_eq!(answer["counts"]["new"], 0, "{answer}");
+    assert_eq!(
+        answer["unconfirmed"][0]["direction"], "appeared",
+        "{answer}"
+    );
+    let removed = declaring("[dependencies]\nserde = \"1\"\n");
+    let answer = diff_of(&proved, &removed);
+    assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
+    assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
+}
+
+/// A manifest the pair does not need, another member's, leaves its change confirmed.
+#[test]
+fn an_unrelated_unproved_manifest_leaves_a_declaration_change_confirmed() {
+    let other = member("other", "[dependencies]\nserde = \"1\"\n");
+    let broken = format!("{other}broken = = 1\n");
+    let app = member("app", "[dependencies]\naxum = \"0.7\"\n");
+    let files = |app: &str, other: &str| {
+        snapshot(&[
+            ("Cargo.toml", WORKSPACE),
+            ("crates/app/Cargo.toml", app),
+            (LIB, "pub fn run() {}\n"),
+            ("crates/other/Cargo.toml", other),
+            ("crates/other/src/lib.rs", "pub fn run() {}\n"),
+        ])
+    };
+    let base = files(&app, &other);
+    let head = files(&member("app", ""), &broken);
+    let answer = diff_of(&base, &head);
+    assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
+    assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
+}

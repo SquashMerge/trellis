@@ -353,7 +353,8 @@ class Ratchet(unittest.TestCase):
             "exceptedReferencesByPair": {"src/http.rs": {"src/storage.rs": 5}},
             "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
             "unknownReferencesBySource": {"src/http.rs": 2}, "unjudgedCallsBySource": {},
-            "withinSources": [], "unlayeredPaths": [], "unprovedManifests": []}, (2, 0)))
+            "withinSources": [], "unlayeredPaths": [], "unprovedManifests": [],
+        "declarationManifestsBySource": {}}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
         # #1393, as src/architecture_core/dependencies.rs was: every instance from a file no
@@ -526,12 +527,24 @@ class Ratchet(unittest.TestCase):
     AXUM_JSON = ('{"kind":"externalPackage","language":"rust","package":"axum",'
                  '"standardLibrary":false}')
 
-    def declaration(self, rule="$declarations", status="deviates", layer="query"):
-        return row(status, 0, rule=rule, destination=self.AXUM, source="crates/app/src/lib.rs",
+    def declaration(self, rule="$declarations", status="deviates", layer="query",
+                    source="crates/app/src/lib.rs"):
+        return row(status, 0, rule=rule, destination=self.AXUM, source=source,
                    layer=layer, destination_layer=layer)
 
+    def declared(self, *instances, manifest="crates/app/Cargo.toml", unproved=()):
+        """`payload` with axum's descriptor citing `manifest`, and `unproved` as the
+        manifests whose declarations were not judged."""
+        measured = payload(*instances)
+        measured["externalPackages"] = [] if manifest is None else [{
+            "identity": self.AXUM, "ecosystem": "cargo",
+            "evidence": [{"kind": "manifest", "path": manifest, "section": "dependencies"}]}]
+        measured["unprovedManifests"] = [{"sourceSetId": "source-set:v1:0", "path": path}
+                                         for path in unproved]
+        return measured
+
     def test_a_declaration_is_a_rule_pair_with_its_package_and_no_references(self):
-        measured, (external, _) = RR.summarize(payload(
+        measured, (external, _) = RR.summarize(self.declared(
             *TREE, self.declaration(), self.declaration("axum-only-in-daemon"),
             self.declaration("axum-only-in-daemon", "conforms")))
         # Neither is left out as an external package; a `$external` row still would be.
@@ -540,6 +553,9 @@ class Ratchet(unittest.TestCase):
             "$declarations": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}},
             "axum-only-in-daemon": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}}})
         self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 4))
+        # What the pair needs: the manifest its package's descriptor cites, and the root's.
+        self.assertEqual(measured["declarationManifestsBySource"],
+                         {"crates/app/src/lib.rs": ["Cargo.toml", "crates/app/Cargo.toml"]})
         # One layer on both ends is no `within` pair: its destination is a package.
         self.assertEqual(measured["withinSources"], [])
         record, _ = RR.summarize(payload(*TREE))
@@ -553,52 +569,67 @@ class Ratchet(unittest.TestCase):
             self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
 
     def test_a_removed_declaration_is_never_lost_coverage(self):
-        record, _ = RR.summarize(payload(*TREE, self.declaration()))
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
         # The crate root has more unknown references, but the pair recorded none.
-        measured, _ = RR.summarize(payload(
+        measured, _ = RR.summarize(self.declared(
             *TREE, row("unknown", 3, destination=None, source="crates/app/src/lib.rs")))
         verdict, _ = RR.compare(RR.recorded(record), measured)
         self.assertEqual(verdict, "lower")
         self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
 
-    def unproved(self, *paths):
-        """`payload` with `paths` as the manifests whose declarations were not judged."""
-        def build(*instances):
-            measured = payload(*instances)
-            measured["unprovedManifests"] = [{"sourceSetId": "source-set:v1:0", "path": path}
-                                             for path in paths]
-            return measured
-        return build
+    def lost(self, record, unproved):
+        """compare's verdict and lines for `record` against a tree whose declaration is
+        gone and `unproved` manifests prove nothing, and whether an update is refused."""
+        measured, _ = RR.summarize(self.declared(*TREE, unproved=unproved))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        return verdict, lines, RR.update_refusal(RR.recorded(record), measured, False)[0]
 
     def test_a_declaration_gone_with_its_manifest_proof_is_lost_coverage(self):
-        # #1269: the member's manifest (or the root's, for an inherited entry) stopped
-        # parsing, so the declaration vanished unjudged; that is no fix.
-        record, _ = RR.summarize(payload(*TREE, self.declaration()))
+        # The member's manifest (or the root's, for an inherited entry) stopped parsing, so
+        # the declaration vanished unjudged; that is no fix.
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
         for manifest in ("crates/app/Cargo.toml", "Cargo.toml"):
-            measured, _ = RR.summarize(self.unproved(manifest)(*TREE))
-            verdict, lines = RR.compare(RR.recorded(record), measured)
-            self.assertEqual(verdict, "fail", manifest)
+            verdict, lines, refused = self.lost(record, (manifest,))
+            self.assertEqual((verdict, refused), ("fail", True), manifest)
             self.assertIn(f"  crates/app/src/lib.rs -> {self.AXUM_JSON} [rule $declarations]: "
-                          "deviating references recorded 0, measured 0; a Cargo manifest that "
-                          "may declare it, under crates/app/src, newly proves nothing", lines)
-            refused, _ = RR.update_refusal(RR.recorded(record), measured, False)
-            self.assertTrue(refused, manifest)
-        # Another member's manifest says nothing about this one: the removal is a fix.
-        measured, _ = RR.summarize(self.unproved("crates/other/Cargo.toml")(*TREE))
-        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+                          "deviating references recorded 0, measured 0; Cargo manifests it "
+                          f"needs newly prove nothing: {manifest}", lines)
+        # A manifest the pair does not need says nothing about it: the removal is a fix.
+        self.assertEqual(self.lost(record, ("crates/other/Cargo.toml",))[:1], ("lower",))
+
+    def test_a_crate_root_outside_its_member_directory_still_needs_its_manifest(self):
+        # `crates/app/Cargo.toml` has `[lib] path = "../shared/lib.rs"`: the pair's source
+        # is no descendant of the manifest's directory, but the pair still needs it.
+        source = "crates/shared/lib.rs"
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration(source=source)))
+        self.assertEqual(record["declarationManifestsBySource"],
+                         {source: ["Cargo.toml", "crates/app/Cargo.toml"]})
+        verdict, lines, refused = self.lost(record, ("crates/app/Cargo.toml",))
+        self.assertEqual((verdict, refused), ("fail", True))
+        self.assertIn(f"  {source} -> {self.AXUM_JSON} [rule $declarations]: deviating "
+                      "references recorded 0, measured 0; Cargo manifests it needs newly "
+                      "prove nothing: crates/app/Cargo.toml", lines)
+
+    def test_without_recorded_prerequisites_any_unproved_manifest_is_lost_coverage(self):
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
+        record = RR.recorded(record)
+        del record["declarationManifestsBySource"]
+        measured, _ = RR.summarize(self.declared(*TREE, unproved=("crates/other/Cargo.toml",)))
+        self.assertEqual(RR.compare(record, measured)[0], "fail")
 
     def test_an_unproved_manifest_already_recorded_is_no_new_loss(self):
-        record, _ = RR.summarize(self.unproved("crates/app/Cargo.toml")(*TREE, self.declaration()))
-        self.assertEqual(RR.recorded(record)["unprovedManifests"], ["crates/app/Cargo.toml"])
-        measured, _ = RR.summarize(self.unproved("crates/app/Cargo.toml")(*TREE))
-        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+        unproved = ("crates/app/Cargo.toml",)
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration(), unproved=unproved))
+        self.assertEqual(RR.recorded(record)["unprovedManifests"], list(unproved))
+        self.assertEqual(self.lost(record, unproved)[:1], ("lower",))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "record.json"
             RR.write_record(path, record)
             self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
-        # A record with none keeps no key, so an older record reads as before.
+        # A record with none keeps neither key, so an older record reads as before.
         clean, _ = RR.summarize(payload(*TREE))
         self.assertNotIn("unprovedManifests", RR.recorded(clean))
+        self.assertNotIn("declarationManifestsBySource", RR.recorded(clean))
 
     def test_an_excepted_access_pair_joins_the_excepted_map(self):
         # #1266: an excepted access-rule pair is checked for lost coverage like a
