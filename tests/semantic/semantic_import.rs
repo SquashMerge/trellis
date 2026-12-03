@@ -3266,6 +3266,114 @@ fn admitted_import_alias_requires_exact_native_alias_declaration() {
     }
 }
 
+/// #1493: rust-analyzer gives the `self` leaf of `use crate::m::{self, C}` module `m`'s
+/// symbol, as real rust-analyzer 1.99.1 output does: the module's definition spans its whole
+/// file and the leaf's occurrence carries no role. The native `self` candidate joins it, so
+/// the leaf resolves to the module's file declaration, where `C` resolves to `C`.
+#[test]
+fn rust_use_list_self_leaf_joins_and_resolves_to_its_module() {
+    use protobuf::{EnumOrUnknown, Message};
+    use scip::types;
+    let lib = "pub mod m;\npub mod user;\n";
+    let module = "pub struct C;\n";
+    let user = "use crate::m::{self, C};\n";
+    let module_symbol = "rust-analyzer cargo fixture 0.1.0 m/";
+    let type_symbol = "rust-analyzer cargo fixture 0.1.0 m/C#";
+    let leaf = user.find("self").unwrap() as i32;
+    let name = user.find("C}").unwrap() as i32;
+    let type_at = module.find('C').unwrap() as i32;
+    let occurrence = |range: Vec<i32>, symbol: &str, roles: i32| {
+        let mut occurrence = types::Occurrence::new();
+        occurrence.range = range;
+        occurrence.symbol = symbol.into();
+        occurrence.symbol_roles = roles;
+        occurrence
+    };
+    let symbol = |symbol: &str, kind: i32, display: &str| {
+        let mut info = types::SymbolInformation::new();
+        info.symbol = symbol.into();
+        info.kind = EnumOrUnknown::from_i32(kind);
+        info.display_name = display.into();
+        info
+    };
+    let document = |path: &str, occurrences, symbols| {
+        let mut document = types::Document::new();
+        document.language = "rust".into();
+        document.relative_path = path.into();
+        document.position_encoding = EnumOrUnknown::from_i32(1);
+        document.occurrences = occurrences;
+        document.symbols = symbols;
+        document
+    };
+    let mut index = types::Index::new();
+    index.documents.push(document("src/lib.rs", vec![], vec![]));
+    index.documents.push(document(
+        "src/m.rs",
+        vec![
+            occurrence(vec![0, 0, 1, 0], module_symbol, 1),
+            occurrence(vec![0, type_at, type_at + 1], type_symbol, 1),
+        ],
+        vec![symbol(module_symbol, 29, "m"), symbol(type_symbol, 49, "C")],
+    ));
+    index.documents.push(document(
+        "src/user.rs",
+        vec![
+            occurrence(vec![0, leaf, leaf + 4], module_symbol, 0),
+            occurrence(vec![0, name, name + 1], type_symbol, 0),
+        ],
+        vec![],
+    ));
+    let bytes = index.write_to_bytes().unwrap();
+    let (_root, native, sources, inventory) = admitted_files_case(
+        "rust",
+        "rust-analyzer",
+        &[
+            ("src/lib.rs", lib),
+            ("src/m.rs", module),
+            ("src/user.rs", user),
+        ],
+        &bytes,
+    );
+    let output = join_inventory(&inventory, &native, &sources, 1).unwrap();
+    let target_of = |at: i32| {
+        let reference = output
+            .references
+            .iter()
+            .find(|r| r.document.path == "src/user.rs" && r.range.start == at as usize)
+            .unwrap_or_else(|| panic!("no reference at {at}"));
+        assert_eq!(reference.resolution, semantic::Resolution::Resolved);
+        match &reference.declared_target {
+            Some(semantic::Target::Internal {
+                syntax_id,
+                document,
+                ..
+            }) => (
+                document.path.clone(),
+                syntax_id.clone(),
+                reference.spelling.clone(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    };
+    let declaration = |kind: &str| {
+        native
+            .declarations
+            .iter()
+            .find(|d| d.document.path == "src/m.rs" && d.kind == kind)
+            .unwrap()
+            .syntax_id
+            .clone()
+    };
+    assert_eq!(
+        target_of(leaf),
+        ("src/m.rs".into(), declaration("module"), "self".into())
+    );
+    assert_eq!(
+        target_of(name),
+        ("src/m.rs".into(), declaration("type"), "C".into())
+    );
+}
+
 #[test]
 fn non_alias_python_and_ordinary_import_never_invent_alias_role() {
     for (language, source, name) in [

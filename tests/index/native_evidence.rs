@@ -2331,6 +2331,85 @@ fn native_v9_rust_underscore_import_does_not_create_alias_declaration() {
     }
 }
 
+/// The byte offsets of every `self` reference candidate in `a.rs`.
+fn self_reference_starts(source: &str) -> Vec<usize> {
+    let artifact = native_v9_fixture(&[("a.rs", source)]);
+    let mut starts: Vec<_> = artifact
+        .references
+        .iter()
+        .filter(|r| r.spelling == "self")
+        .map(|r| {
+            assert_eq!(&source[r.range.start..r.range.end], "self");
+            assert_eq!(r.lookup_key, "self");
+            r.range.start
+        })
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
+/// #1493: the `self` leaf of a use list names its module, so it is a reference candidate
+/// that rust-analyzer's module occurrence can join, beside the list's other names.
+#[test]
+fn native_v21_rust_use_list_self_leaf_is_a_reference_candidate() {
+    let source = "use crate::producer::approval::{self, Refusal};";
+    assert_eq!(
+        self_reference_starts(source),
+        [source.find("self").unwrap()]
+    );
+    let artifact = native_v9_fixture(&[("a.rs", source)]);
+    let module = artifact
+        .declarations
+        .iter()
+        .find(|d| d.kind == "module")
+        .unwrap();
+    let candidate = artifact
+        .references
+        .iter()
+        .find(|r| r.spelling == "self")
+        .unwrap();
+    assert_eq!(candidate.owner_syntax_id, module.syntax_id);
+    for name in ["crate", "producer", "approval", "Refusal"] {
+        let found = artifact.references.iter().any(|r| r.spelling == name);
+        assert_eq!(found, name != "crate", "{name}");
+    }
+}
+
+/// #1493: `self as m` is unchanged. It joins through its alias, so its `self` is no candidate.
+#[test]
+fn native_v21_rust_aliased_use_list_self_is_not_a_candidate() {
+    let source = "use crate::producer::{self as m, C}; use crate::q::{self as _};";
+    assert!(self_reference_starts(source).is_empty());
+    let artifact = native_v9_fixture(&[("a.rs", source)]);
+    for name in ["m", "C"] {
+        assert!(
+            artifact.references.iter().any(|r| r.spelling == name),
+            "{name}"
+        );
+    }
+    assert!(
+        artifact
+            .declarations
+            .iter()
+            .any(|d| d.kind == "alias" && d.name.as_deref() == Some("m"))
+    );
+}
+
+/// #1493: a `self` leaf of a nested use list is a candidate at each level; a leading
+/// `self::` path segment and a `self` value or receiver are not.
+#[test]
+fn native_v21_rust_nested_use_list_self_leaves_only() {
+    let source = "use crate::{a::{self, b::{self, C}}, d::{self}};\nuse self::e::F;\n\
+                  struct S; impl S { fn run(&self) -> &Self { let _ = self; self } }";
+    let leaves: Vec<_> = source
+        .match_indices("self")
+        .map(|(at, _)| at)
+        .take(3)
+        .collect();
+    assert!(source[leaves[2]..].starts_with("self}}"));
+    assert_eq!(self_reference_starts(source), leaves);
+}
+
 fn native_for(root: &std::path::Path) -> trellis::native_evidence::Artifact {
     let identity = trellis::store::topology::WorkspaceIdentity::discover(Some(root), root).unwrap();
     let (_, native) = trellis::indexer::index_workspace_with_native(

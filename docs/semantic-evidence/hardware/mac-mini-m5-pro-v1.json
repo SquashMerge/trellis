@@ -57,6 +57,17 @@
       "runtime": "trellis.native.syntax@native-v10 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.1; UTF-8; source-only extractionInputs []."
     },
     {
+      "name": "trellis-native-v21-javascript-test-support",
+      "status": "recorded",
+      "version": "native-v21",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-03",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; #1493 extractor (the self leaf of a Rust use list is a reference candidate; no JavaScript or TypeScript construct changes) on main d5c7bb84; JavaScript draft corpus captured twice byte-identical; descriptor and both captures reproducible from the README commands",
+      "artifactDigest": "sha256:5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "executableHash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "runtime": "trellis.native.syntax@native-v21 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.2; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
+    },
+    {
       "name": "trellis-native-v20-javascript-test-support",
       "status": "recorded",
       "version": "native-v20",
@@ -110,6 +121,17 @@
       "artifactDigest": "sha256:52146f9e02702038ec4ebf7a5958da378ea9b718e2f270e618ed5bfebe89e78c",
       "executableHash": "52146f9e02702038ec4ebf7a5958da378ea9b718e2f270e618ed5bfebe89e78c",
       "runtime": "trellis.native.syntax@native-v16 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.1; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
+    },
+    {
+      "name": "trellis-native-v21-typescript-test-support",
+      "status": "recorded",
+      "version": "native-v21",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-03",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; #1493 extractor (the self leaf of a Rust use list is a reference candidate; no JavaScript or TypeScript construct changes) on main d5c7bb84; TypeScript draft corpus captured twice byte-identical; descriptor and both captures reproducible from the README commands",
+      "artifactDigest": "sha256:5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "executableHash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "runtime": "trellis.native.syntax@native-v21 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.2; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
     },
     {
       "name": "trellis-native-v20-typescript-test-support",
