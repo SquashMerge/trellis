@@ -1916,7 +1916,6 @@ pub(crate) fn interfaces_extracted(
 }
 
 /// How many manifests detect an app.
-
 fn detected_apps(candidates: &crate::apps::Candidates) -> usize {
     candidates
         .manifests

@@ -375,6 +375,9 @@ pub(super) fn module_of<'p>(path: &'p str, rust_directories: &BTreeSet<String>) 
 /// The rows of one resource rule's instances on one side, by `(test, path, identity)`.
 type Grouped<'s, 'e> = BTreeMap<(bool, &'s str, (&'s str, &'s str)), Vec<&'s Site<'e>>>;
 
+/// The sites of the endpoint access-rule instances, by `(rule position, test, path, identity)`.
+type Access<'s, 'e> = BTreeMap<(usize, bool, &'s str, (&'s str, &'s str)), Vec<&'s Site<'e>>>;
+
 /// Everything resource evaluation adds to a check (#1273): each `[[centralize]]` rule's
 /// instances and the access rules' endpoint instances, in `instances` and `test_only`.
 /// Returns the production calls with no proved endpoint from the selected sources, which the
@@ -572,7 +575,7 @@ fn access(
 ) -> Result<usize> {
     let config = files.config;
     let mut unresolved = 0usize;
-    let mut grouped: BTreeMap<(usize, bool, &str, (&str, &str)), Vec<&Site<'_>>> = BTreeMap::new();
+    let mut grouped: Access<'_, '_> = BTreeMap::new();
     for site in sites {
         check()?;
         let path = site.call.document.path.as_str();
