@@ -1204,7 +1204,10 @@ fn shown(request: &Request, path: &Path) -> String {
         .checkout
         .as_deref()
         .and_then(|checkout| path.strip_prefix(checkout).ok())
-        .map_or_else(|| path.display().to_string(), |relative| relative.display().to_string())
+        .map_or_else(
+            || path.display().to_string(),
+            |relative| relative.display().to_string(),
+        )
 }
 
 /// The text preview of a plan.

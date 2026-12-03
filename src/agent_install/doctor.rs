@@ -298,7 +298,9 @@ pub fn render(report: &Value) -> String {
         .flat_map(|scope| scope["clients"].as_array().into_iter().flatten())
         .any(|client| client["installed"] == true);
     if !any_installed {
-        out.push_str("\ndoctor: no agent is set up to use Trellis yet; trellis install sets one up\n");
+        out.push_str(
+            "\ndoctor: no agent is set up to use Trellis yet; trellis install sets one up\n",
+        );
         return out;
     }
     out.push_str(if report["clean"] == true {
