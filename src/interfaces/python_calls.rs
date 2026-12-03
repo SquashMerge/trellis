@@ -97,6 +97,7 @@ pub(super) fn extract(
                 lines: lines.lines(&range),
                 caller,
                 caller_reason,
+                other_method: None,
                 role,
                 call_id,
                 range,
@@ -164,7 +165,7 @@ fn read<'t>(
         None => match args.get("method", Some(0)) {
             Arg::Given(method) => reader
                 .exact(method, work, check)?
-                .and_then(|text| verb(&text)),
+                .and_then(|text| super::client_verb(&text)),
             _ => None,
         },
     };

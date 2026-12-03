@@ -4,7 +4,7 @@
 - **Owner ruling:** more than one source using the same resource is a deviation; `owner` is `file`, `module` or `layer` (default `layer`); `access` is `any` or `write` (default `any`); endpoints come first, tables and files in 0.4 (owner request 2026-11-20). On 2026-12-03 the owner approved all nine recommendations of the #1273 design: one instance per rule, source file and endpoint; a wrapper call with a literal path is a site in the caller's file; flagged test calls are kept only when a resource rule exists; no exceptions for centralize in v1; an unmatched readable path is `unknown`; `TRACE` is a read; `module` is the nearest directory; endpoint selectors match method and template exactly; an `owners` count (recorded on [#1273](https://github.com/SquashMerge/trellis/issues/1273))
 - **Date:** 2026-12-03
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [Roles and constraints](../../rules.md#roles-and-constraints), [Production and test evidence](../../rules.md#production-and-test-evidence), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Work bounds and located failures](../../rules.md#work-bounds-and-located-failures), [Public JSON payloads](../../rules.md#public-json-payloads), [Check and explain data](../../rules.md#check-and-explain-data), [Amendment (#1266): access rules](1266-access-rules.md#amendment-1266-access-rules), [Ratchet](1266-access-rules.md#ratchet), [Identity](1373-rules-diff.md#identity), [Classification](1373-rules-diff.md#classification)
+- **Amends:** [Roles and constraints](../../rules.md#roles-and-constraints), [Production and test evidence](../../rules.md#production-and-test-evidence), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [CLI JSON](../../rules.md#cli-json), [Work bounds and located failures](../../rules.md#work-bounds-and-located-failures), [Public JSON payloads](../../rules.md#public-json-payloads), [Check and explain data](../../rules.md#check-and-explain-data), [Amendment (#1266): access rules](1266-access-rules.md#amendment-1266-access-rules), [Ratchet](1266-access-rules.md#ratchet), [Identity](1373-rules-diff.md#identity), [Classification](1373-rules-diff.md#classification)
 
 A resource, such as an API endpoint, should have one owner. `[[centralize]]` makes every
 resource that two or more production owners use a deviation, and an access rule may select
@@ -79,7 +79,9 @@ Owners count across apps: a web client and a CLI client of one route are two own
 `layer`.
 
 **Write access.** Under `access = "write"`, a site counts only when its own call's method is a
-write: anything but `GET`, `HEAD`, `OPTIONS` and `TRACE`. Only files with a counted write site
+write: anything but `GET`, `HEAD`, `OPTIONS` and `TRACE`. A written `TRACE` is read as a method
+by every client extractor that reads written methods, so it is a known read; no route
+matches it. Only files with a counted write site
 are owners and have instances. Reads are never judged, so many `GET` callers and one `POST`
 caller conform.
 
@@ -123,7 +125,11 @@ per source file and selected endpoint that the file has a production site of, wi
 fields above (without `owners`). It deviates when the source is outside `allow_only_from` or
 inside `forbid_from`. Test sites make `testOnly` rows. Unresolved calls are not instances:
 the access rules' one limitation adds "N unresolved endpoint calls" from the selected
-sources, and only when an access rule selects an endpoint.
+sources, and only when an access rule selects an endpoint. The CLI's check JSON then also
+gives each selected source's unresolved production calls as
+`unresolvedEndpointCalls:[{target,calls}]`, in source order, whose sum is that count; the MCP
+tools leave the field out. The rules diff and the ratchet read these calls as their source's
+unknown evidence, with or without a `[[centralize]]` rule.
 
 **Exceptions.** Centralize rules take no exceptions in v1. An access-rule instance with an
 endpoint destination takes none either; the `{language,path}` form cannot name one.
@@ -147,7 +153,13 @@ SID, as a declaration-rule instance is; it never deviates.
 
 **Diff classification.** A resource change is `new` or `fixed` only when the other side's
 evidence is as good for its source **and for every co-owner**: each file with a counted site
-of that endpoint under that rule on the side that has the instance. `partialFile` applies
+of that endpoint under that rule on the side that has the instance. The guards are
+checkout-wide: when either side's rules file has a resource rule, a diff scoped by `paths` or
+`app` reports only the changes of its sources, but each side's co-owners, unknown evidence and
+partial files come from that side's unscoped check. Without a resource rule a scoped diff
+evaluates its sources only, as before. A source's unknown evidence includes its `unresolvedEndpointCalls`, so an endpoint
+access-rule deviation whose call became unreadable or lost its route is `unconfirmed` with
+`unknownRise`, never `fixed`. `partialFile` applies
 when one of them is partial on the other side, and `unknownRise` when one of them has more
 first-party unknown references there, the rule's own unknown rows included. So a partner
 whose call became unresolved, or a route that went away, cannot make a deviation look fixed.
@@ -159,4 +171,6 @@ definite the way `$unassigned` changes are.
 pairs are counted, and unknown rows add to the unknown counts as today. A recorded resource
 pair `(rule, A, R)` that falls is lost coverage when A's unknown references rose, or when
 those of the source of any other recorded pair `(rule, ·, R)` rose: a deviation is shared,
-so its partner is recorded too.
+so its partner is recorded too. A source's unknown references there include its
+`unresolvedEndpointCalls`, which no total counts, so an access-only endpoint pair that falls
+as its call becomes unresolved is lost coverage too.

@@ -3,8 +3,9 @@
 use super::{
     AppUse, AuthoredApp, COLLECTION_LIMIT, CONFIG_BYTES, Config, ConfigTarget, Constraint,
     Exception, ExceptionKind, ExceptionTarget, ExternalSelector, InterfaceWrapper, Layer,
-    LayerPattern, PATTERN_LIMIT, RULES_PATH, Raw, RawApp, RawAppUses, RawException, RawInterfaces,
-    RawLayer, RawRole, RawRule, RawSpecifier, Rule, Selector, WrapperMethod, error, languages,
+    LayerPattern, PATTERN_LIMIT, RULES_PATH, Raw, RawApp, RawAppUses, RawException,
+    RawExternalSelector, RawInterfaces, RawLayer, RawRole, RawRule, RawSpecifier, Rule, Selector,
+    WrapperMethod, error, languages,
 };
 use crate::architecture_inputs::SpecifierMapping;
 use anyhow::Result;
@@ -135,11 +136,15 @@ fn app_names(
     }
     Ok(names)
 }
+/// External selectors, and of them those with `declarations = true` (#1269). `declarations`
+/// is accepted only in `[external_policy] deny` (`deny`), on a Rust package that is not the
+/// standard library.
 fn external_selectors(
     text: &str,
-    selectors: &[Spanned<ExternalSelector>],
+    selectors: &[Spanned<RawExternalSelector>],
     budget: &mut usize,
-) -> Result<BTreeSet<ExternalSelector>> {
+    deny: bool,
+) -> Result<(BTreeSet<ExternalSelector>, BTreeSet<ExternalSelector>)> {
     if selectors.len() > COLLECTION_LIMIT {
         return Err(error(
             text,
@@ -150,6 +155,7 @@ fn external_selectors(
         ));
     }
     let mut selected = BTreeSet::new();
+    let mut declared = BTreeSet::new();
     for selector in selectors {
         *budget += 1;
         if *budget > PATTERN_LIMIT {
@@ -175,9 +181,29 @@ fn external_selectors(
                 "invalid canonical external package identity",
             ));
         }
-        selected.insert(value.clone());
+        let identity = ExternalSelector {
+            language: value.language.clone(),
+            package: value.package.clone(),
+            stdlib: value.stdlib,
+        };
+        if let Some(declarations) = value.declarations {
+            let message = if !deny {
+                Some("declarations is accepted only in [external_policy] deny")
+            } else if value.language != "rust" || value.stdlib {
+                Some("declarations applies only to a Rust package with stdlib = false")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Err(error(text, selector.span(), "selector", "token", message));
+            }
+            if declarations {
+                declared.insert(identity.clone());
+            }
+        }
+        selected.insert(identity);
     }
-    Ok(selected)
+    Ok((selected, declared))
 }
 fn target_valid(t: &ConfigTarget) -> bool {
     !t.source_set.is_empty()
@@ -199,7 +225,8 @@ pub fn parse(text: &str) -> Result<Config> {
     let forbid_unassigned =
         parse_policy(text, raw.layer_policy.unassigned)?.is_some_and(|policy| policy == "forbid");
     let mut patterns = 0;
-    let external_deny = external_selectors(text, &raw.external_policy.deny, &mut patterns)?;
+    let (external_deny, declaration_deny) =
+        external_selectors(text, &raw.external_policy.deny, &mut patterns, true)?;
     let layers = parse_layers(text, raw.layers, &mut patterns)?;
     let apps = authored_apps(text, raw.apps)?;
     let wrappers = interface_wrappers(text, raw.interfaces)?;
@@ -236,6 +263,7 @@ pub fn parse(text: &str) -> Result<Config> {
         shared_outbound,
         forbid_unassigned,
         external_deny,
+        declaration_deny,
         apps,
         wrappers,
         test_features,
@@ -433,7 +461,7 @@ fn parse_layer(
         .collect::<Result<Vec<_>>>()?;
     globs.sort_by(|a, b| a.text.cmp(&b.text));
     globs.dedup_by(|a, b| a.text == b.text);
-    let external = external_selectors(text, &layer.external, patterns)?;
+    let (external, _) = external_selectors(text, &layer.external, patterns, false)?;
     Ok(Layer {
         order: layer.order,
         display,

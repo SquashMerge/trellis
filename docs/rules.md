@@ -872,6 +872,7 @@ Nonmatches emit no `$external` row; absent edges do not prove absence. Aggregate
 by source module, external identity and production/test site role with the
 existing exact counts and bounded samples. Test-only instances never fail the
 production CLI check. Unproved roots stay unknown, never guessed to match a ban.
+*Amended by [#1269: the Rust dependency-declaration policy](amendments/rules/1269-dependency-declarations.md): `declarations = true` on a Rust `deny` entry also makes each workspace member that declares the package a deviating `$declarations` instance, one per member and role.*
 
 `$layers` still checks direction for assigned external destinations. A ban and a
 layer violation can both be reported: two policy instances, not two references.
@@ -1487,6 +1488,7 @@ defaults to 5 sample sites per edge; MCP references and the prompt use the same 
 1–50; neither sample limit changes exact site counts or rule results.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
 *Amended by [#1475: the ratchet counts calls not judged](amendments/rules/1475-ratchet-unjudged-calls.md): the CLI's check JSON also gives each source's calls a `within` access rule did not judge, as `unjudgedCalls`; the MCP tools leave it out.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): with an endpoint selector, the CLI's check JSON also gives each source's unresolved endpoint calls, as `unresolvedEndpointCalls`; the MCP tools leave it out.*
 
 ## Work bounds and located failures
 
@@ -1957,6 +1959,7 @@ ruling 2026-10-31, #559). Empty
 or absent layers disables `$layers` instances,
 not this informational list, ordinary declaration rules or references.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): under `unassigned = "forbid"` each listed production module is also a deviating `$unassigned` instance with a null destination.*
+*Amended by [#1269: the Rust dependency-declaration policy](amendments/rules/1269-dependency-declarations.md): a dependency-declaration instance, one per rule, member, package and role, has the member's crate root as `target`, the package as `destination`, no evidence and `referenceCount:0`; the CLI payload adds `unprovedManifests`.*
 
 Counts are independent for production and tests. `comparable` includes exceptions;
 excepted instances are excluded from the three status totals while their status

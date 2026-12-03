@@ -204,20 +204,37 @@ impl EvidenceResponse {
         head: DiffInput<'_>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
+        // #1273: a scoped diff reports the changes of its sources, but a resource's co-owners
+        // may lie outside them; each side's guards come from its checkout-wide check. Only a
+        // resource rule on either side needs that: any other scoped diff is evaluated exactly
+        // as before, its sources only (acceptance 7).
+        let scoped = (!parsed.paths.is_empty() || parsed.app.is_some())
+            && (base.config.has_resource_rules() || head.config.has_resource_rules());
         let mut evaluated = Vec::with_capacity(2);
+        let mut wide = Vec::with_capacity(2);
         for input in [&base, &head] {
             let mut side = parsed.clone();
             side.pin = Some(input.core.pin);
             side.base = None;
             side.sample_limit = crate::rules::DIFF_EVIDENCE;
-            evaluated.push(input.response.architecture_response_at(
-                "check",
-                &serde_json::Value::Null,
-                &side,
-                Some(input.config),
-                input.core,
-                check,
-            )?);
+            let mut evaluate = |side: &ArchitectureArguments| {
+                input.response.architecture_response_at(
+                    "check",
+                    &serde_json::Value::Null,
+                    side,
+                    Some(input.config),
+                    input.core,
+                    &mut *check,
+                )
+            };
+            evaluated.push(evaluate(&side)?);
+            if scoped {
+                side.paths = Vec::new();
+                side.app = None;
+                #[cfg(test)]
+                WIDE_DIFF_CHECKS.with(|count| count.set(count.get() + 1));
+                wide.push(evaluate(&side)?);
+            }
         }
         let [before, after] = <[serde_json::Value; 2]>::try_from(evaluated)
             .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
@@ -226,11 +243,13 @@ impl EvidenceResponse {
                 check: &before,
                 standing: base.core.semantic_standing(),
                 workspace: base.workspace,
+                guards: wide.first(),
             },
             crate::rules::DiffSide {
                 check: &after,
                 standing: head.core.semantic_standing(),
                 workspace: head.workspace,
+                guards: wide.get(1),
             },
             check,
         )
@@ -1180,3 +1199,14 @@ impl EvidenceResponse {
 #[cfg(test)]
 #[path = "architecture_read_apps_tests.rs"]
 mod apps_tests;
+
+/// Test hook (#1273): how many checkout-wide checks scoped rules diffs evaluated on this
+/// thread.
+#[cfg(test)]
+thread_local! {
+    static WIDE_DIFF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "architecture_read_diff_tests.rs"]
+mod diff_tests;

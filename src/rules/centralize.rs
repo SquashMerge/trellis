@@ -241,16 +241,21 @@ impl Site<'_> {
     /// Whether the call's own method may write: anything but a read. An unreadable method
     /// may write.
     fn may_write(&self) -> bool {
-        self.call.method.as_deref().is_none_or(|method| {
+        self.method().is_none_or(|method| {
             !["GET", "HEAD", "OPTIONS", "TRACE"]
                 .iter()
                 .any(|read| method.eq_ignore_ascii_case(read))
         })
     }
 
+    /// The call's written method: a matched one, or `TRACE` (#1273), which no route matches.
+    fn method(&self) -> Option<&str> {
+        self.call.method.as_deref().or(self.call.other_method)
+    }
+
     /// Why an unresolved site has no resource.
     fn unresolved(&self) -> &'static str {
-        if self.call.method.is_none() || self.call.path_template.is_none() {
+        if self.method().is_none() || self.call.path_template.is_none() {
             "endpoint_unreadable"
         } else {
             "endpoint_unmatched"
@@ -274,7 +279,7 @@ fn evidence(module: &Value, site: &Site<'_>) -> Value {
         "syntaxId":caller.as_ref().map_or(Value::Null, |caller| caller["syntaxId"].clone()),
         "callId":call.call_id,"provenanceId":module["provenanceId"],"lines":call.lines,
         "caller":caller,"callerReason":call.caller_reason,"relationKind":"call",
-        "request":{"method":call.method,"pathTemplate":call.path_template,"confidence":confidence}})
+        "request":{"method":call.method.as_deref().or(call.other_method),"pathTemplate":call.path_template,"confidence":confidence}})
 }
 
 /// What resource evaluation reads besides the rules: each file's module and layer, by path,
@@ -390,8 +395,9 @@ type Access<'s, 'e> = BTreeMap<(usize, bool, &'s str, (&'s str, &'s str)), Vec<&
 
 /// Everything resource evaluation adds to a check (#1273): each `[[centralize]]` rule's
 /// instances and the access rules' endpoint instances, in `instances` and `test_only`.
-/// Returns the production calls with no proved endpoint from the selected sources, which the
-/// access limitation counts when an access rule selects an endpoint.
+/// Returns, when an access rule selects an endpoint, each selected source's production calls
+/// with no proved endpoint, as `[{target, calls}]` in source order: the access limitation
+/// counts them, and the rules diff and ratchet read them as that source's unknown evidence.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate(
     config: &Config,
@@ -402,7 +408,7 @@ pub(super) fn evaluate(
     test_only: &mut Vec<Value>,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<usize> {
+) -> Result<Vec<Value>> {
     // Decision 0011 (#988): a Rust site gated only by `test-support` is test only when
     // `test_features` names it.
     let support_is_test = config.test_features().iter().any(|f| f == "test-support");
@@ -449,7 +455,7 @@ pub(super) fn evaluate(
         )?;
     }
     if endpoint_selectors == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     access(
         &sites, &mut files, filter, instances, test_only, work, check,
@@ -572,8 +578,8 @@ fn row(
 }
 
 /// The access rules' endpoint instances: one per rule, source file and selected endpoint,
-/// deviating when the source is not allowed. Returns the production calls with no proved
-/// endpoint from the selected sources.
+/// deviating when the source is not allowed. Returns each selected source's production calls
+/// with no proved endpoint, as `[{target, calls}]`.
 fn access(
     sites: &[Site<'_>],
     files: &mut Files<'_, '_>,
@@ -582,9 +588,9 @@ fn access(
     test_only: &mut Vec<Value>,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<usize> {
+) -> Result<Vec<Value>> {
     let config = files.config;
-    let mut unresolved = 0usize;
+    let mut unresolved: BTreeMap<&str, u64> = BTreeMap::new();
     let mut grouped: Access<'_, '_> = BTreeMap::new();
     for site in sites {
         check()?;
@@ -593,7 +599,9 @@ fn access(
             continue;
         }
         let Some(identity) = site.identity() else {
-            unresolved += usize::from(!site.test);
+            if !site.test {
+                *unresolved.entry(path).or_insert(0) += 1;
+            }
             continue;
         };
         for position in config
@@ -629,7 +637,12 @@ fn access(
         }
         .push(row);
     }
-    Ok(unresolved)
+    let mut sources = Vec::with_capacity(unresolved.len());
+    for (path, calls) in unresolved {
+        check()?;
+        sources.push(json!({"target":files.module(path)?["identity"],"calls":calls}));
+    }
+    Ok(sources)
 }
 
 #[cfg(test)]

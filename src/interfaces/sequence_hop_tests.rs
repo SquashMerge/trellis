@@ -49,6 +49,7 @@ fn call(id: &str, method: Option<&str>, template: Option<&str>, path: &str) -> C
         call_id: Some(id.into()),
         caller: None,
         caller_reason: Some("syntax_only"),
+        other_method: None,
         role: super::CallRole::Production,
     }
 }

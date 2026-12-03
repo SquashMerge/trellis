@@ -94,6 +94,15 @@ pub(crate) struct Route {
     pub(crate) handler: Handler,
 }
 
+/// The one client method #788 does not match on (#1273): resource rules read it as a read.
+pub(crate) const TRACE: &str = "TRACE";
+
+/// A client call's written method: an HTTP method #788 matches on, or `TRACE` (#1273), which
+/// extraction keeps apart from `method`.
+pub(super) fn client_verb(text: &str) -> Option<&'static str> {
+    js::verb(text).or_else(|| text.eq_ignore_ascii_case(TRACE).then_some(TRACE))
+}
+
 /// A server route method that answers every method: express `all`, fastify `all`, Koa `all`
 /// and a Next.js pages-router API route.
 pub(crate) const ANY: &str = "ANY";
@@ -141,6 +150,9 @@ pub(crate) struct ClientCall {
     pub(crate) caller: Option<Caller>,
     /// Why `caller` is `None`, as rule evidence reports it (#1273).
     pub(crate) caller_reason: Option<&'static str>,
+    /// A written method #788 does not match on, `TRACE` (#1273): `method` is then `None`, as
+    /// before, and resource rules read this one, a read.
+    pub(crate) other_method: Option<&'static str>,
     pub(crate) role: CallRole,
 }
 
@@ -462,6 +474,14 @@ pub(crate) fn extract_keeping(
     )?;
     routes.extend(java_routes);
     calls.extend(java_calls);
+    // #1273: a written `TRACE` stays an unreadable method for #788, as it always was; resource
+    // rules read it from `other_method`, as the read it is.
+    for call in &mut calls {
+        if call.method.as_deref() == Some(TRACE) {
+            call.method = None;
+            call.other_method = Some(TRACE);
+        }
+    }
     // #1273: test calls are kept apart, so every #788 reader sees exactly the production calls.
     let (calls, test_calls): (Vec<ClientCall>, Vec<ClientCall>) = calls
         .into_iter()

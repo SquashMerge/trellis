@@ -21,6 +21,16 @@ const BOOT_CLIENT: [&str; 2] = [
     "org.springframework.boot.restclient",
 ];
 const VERBS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+
+/// A method written as an exact upper-case name: one of `VERBS`, or `TRACE` (#1273), which
+/// extraction keeps apart from the matched method.
+fn client_verb(name: &str) -> Option<&'static str> {
+    VERBS
+        .iter()
+        .copied()
+        .chain([super::TRACE])
+        .find(|verb| *verb == name)
+}
 /// The `RestTemplate` methods that take the URL first, and the method each sends.
 const REST_TEMPLATE: [(&str, &str); 10] = [
     ("getForObject", "GET"),
@@ -115,6 +125,7 @@ pub(super) fn extract(
                 lines: view.lines.lines(&range),
                 caller,
                 caller_reason,
+                other_method: None,
                 role,
                 call_id,
                 range,
@@ -251,7 +262,7 @@ impl<'a> Reader<'_, 'a> {
                     let verb = self
                         .view
                         .literal(*verb)
-                        .and_then(|text| VERBS.iter().copied().find(|v| *v == text.as_ref()));
+                        .and_then(|text| client_verb(text.as_ref()));
                     method.get_or_insert(verb);
                 }
                 (Some("uri"), [only]) => {
@@ -338,7 +349,7 @@ impl<'a> Reader<'_, 'a> {
         {
             return None;
         }
-        VERBS.iter().copied().find(|verb| *verb == field)
+        client_verb(field)
     }
 
     /// What a call's receiver reads as: a `RestTemplate` or `WebClient`, and its base.

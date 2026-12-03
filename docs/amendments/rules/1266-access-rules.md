@@ -47,6 +47,7 @@ A rule has a mode, `within`, or both. `npm_scope` and `layer` are not accepted i
 `reference`; selector shapes, including `within` beside a non-layer selector, are
 `selector`; globs are `glob`; collections over their bounds are `too_large`; and the rest
 are `schema`. Access rules are parsed after `[[rules]]` and before `[[exceptions]]`.
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): `declare_only_in` is a third mode, whose instances are the selected Rust packages' Cargo declarations by workspace members.*
 
 **Instances between layers.** Each observed reference edge whose destination a rule selects,
 and whose source is not in the destination's own layer, is one instance of the rule.
@@ -147,3 +148,4 @@ instance with an external package destination; `$external` rows stay uncounted.
 *Amended by [#1475: the ratchet counts calls not judged](1475-ratchet-unjudged-calls.md): a pair whose count fell while its source's calls not judged by a `within` rule rose is lost coverage.*
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is a rule pair with the destination `null` and no references.*
 *Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): an endpoint pair is keyed by `{kind,method,pathTemplate}`, and it also loses coverage through a rise from its partner's source.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): declaration instances, `$declarations` ones included, are counted with their package and 0 references, and one lost with its manifest's proof is lost coverage.*

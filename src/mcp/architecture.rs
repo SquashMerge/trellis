@@ -585,8 +585,12 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
         .and_then(|data| data.remove(crate::rules::PATH_APPS));
     // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
     // tools answer only the limitation's total.
+    // #1269: so are the manifests whose declarations were not judged.
     if let Some(data) = envelope["data"].as_object_mut() {
         data.remove(crate::rules::UNJUDGED_CALLS);
+        data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1273: and each source's unresolved endpoint calls.
+        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
     }
     if name == "trellis_references" {
         envelope["data"]["groupBy"] = json!(match &group {
@@ -2166,7 +2170,8 @@ mod tests {
                 "unassigned":[{"path":"loose.rs"}],
                 "unassignedFileCount":1,"partialFiles":[],"limitations":[],
                 "unjudgedCalls":[{"target":{"sourceSetId":"app","language":"rust",
-                    "path":"src/m000.rs","sid":format!("sid:v1:{:032x}", 0)},"calls":2}]}),
+                    "path":"src/m000.rs","sid":format!("sid:v1:{:032x}", 0)},"calls":2}],
+                "unprovedManifests":[{"sourceSetId":"app","path":"crates/a/Cargo.toml"}]}),
         );
         whole["workspace"] = json!("/checkout");
         whole["catchingUp"] = json!(false);
@@ -2608,16 +2613,35 @@ mod tests {
     }
 
     /// #1475: the per-source unjudged calls are the CLI's; no check or explain page has them.
+    /// #1269: nor the manifests whose declarations were not judged.
     #[test]
     fn rules_pages_leave_out_the_unjudged_calls() {
         let (instances, test_only) = buried_deviations();
-        let whole = rules_envelope(instances, test_only);
-        assert!(whole["data"][crate::rules::UNJUDGED_CALLS].is_array());
+        let mut whole = rules_envelope(instances, test_only);
+        // #1273: nor each source's unresolved endpoint calls.
+        whole["data"][crate::rules::UNRESOLVED_ENDPOINT_CALLS] = json!([{"target":
+            {"sourceSetId":"app","language":"javascript","path":"web/a.js",
+            "sid":format!("sid:v1:{}", "a".repeat(32))},"calls":1}]);
+        for field in [
+            crate::rules::UNJUDGED_CALLS,
+            crate::rules::UNPROVED_MANIFESTS,
+            crate::rules::UNRESOLVED_ENDPOINT_CALLS,
+        ] {
+            assert!(whole["data"][field].is_array(), "{field}");
+        }
         for name in ["trellis_rules_check", "trellis_rules_explain"] {
             let pages = rules_pages(name, &whole, json!({"schemaVersion":1}));
             assert!(pages.len() > 1, "{name}");
             for data in pages {
                 assert!(data.get(crate::rules::UNJUDGED_CALLS).is_none(), "{name}");
+                assert!(
+                    data.get(crate::rules::UNPROVED_MANIFESTS).is_none(),
+                    "{name}"
+                );
+                assert!(
+                    data.get(crate::rules::UNRESOLVED_ENDPOINT_CALLS).is_none(),
+                    "{name}"
+                );
             }
         }
     }
@@ -2813,11 +2837,13 @@ mod tests {
                 check: &base,
                 standing: &standing,
                 workspace: None,
+                guards: None,
             },
             crate::rules::DiffSide {
                 check: &head,
                 standing: &standing,
                 workspace: None,
+                guards: None,
             },
             &mut || Ok(()),
         )

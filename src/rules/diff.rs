@@ -11,6 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const DIFF_VERSION: &str = "rules-diff:v1";
 
+#[cfg(test)]
+thread_local! {
+    /// #1269: the manifest paths the prerequisite check visits, so a test can show it stays
+    /// linear in the members sharing a package.
+    pub(super) static PREREQUISITE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The reserved rule of a production file in no layer (#1267).
 const UNASSIGNED: &str = super::declarations::UNASSIGNED;
 
@@ -42,6 +50,10 @@ pub(crate) struct DiffSide<'a> {
     /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
     /// sides are revisions of one checkout. Its explain hints name it.
     pub(crate) workspace: Option<&'a str>,
+    /// #1273: this side's checkout-wide check when the read is scoped (`paths` or `app`):
+    /// the source of every guard, since a resource's co-owners may lie outside the scope.
+    /// `None` when `check` is already checkout-wide.
+    pub(crate) guards: Option<&'a Value>,
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
@@ -64,6 +76,9 @@ struct Entry<'a> {
     instance: &'a Value,
     /// Any of its listed evidence is semantic, or some of its sites are not listed.
     may_be_semantic: bool,
+    /// A Cargo dependency declaration (#1269): a package destination with no references and
+    /// no evidence, which follows from the manifests alone.
+    definite: bool,
 }
 
 /// What one side knows about the sources and destinations its instances name.
@@ -74,12 +89,86 @@ struct SideView<'a> {
     unknown_all: u64,
     unknown_first_party: u64,
     partial: BTreeSet<DocumentPath>,
+    /// #1269: the paths of the Cargo manifests that proved nothing on this side. Paths, not
+    /// source sets, compare, as the diff's identities do (#1459: two worktrees).
+    unproved_manifests: BTreeSet<String>,
+    /// #1269: the paths of the Cargo manifests each external package's descriptor cites, by
+    /// the package's identity as JSON.
+    package_manifests: BTreeMap<String, BTreeSet<String>>,
+    /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
+    /// here, by the package's identity as JSON: computed once a package.
+    lost_prerequisites: std::cell::RefCell<BTreeMap<String, bool>>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
     workspace: Option<&'a str>,
-    /// #1273: the source files of each resource identity's instances, by rule and portable
+    /// What the change guards compare, checkout-wide (#1273).
+    guards: Guards,
+}
+
+/// What a side's guards compare (#1273), from its checkout-wide check: each source file's
+/// unknown evidence, its partial files and each resource identity's co-owners.
+#[derive(Default)]
+struct Guards {
+    /// First-party unknown references from each source file, and (#1273) the production
+    /// client calls an endpoint access rule could not resolve from it.
+    unknown: BTreeMap<DocumentPath, u64>,
+    partial: BTreeSet<DocumentPath>,
+    /// The source files of each resource identity's instances, by rule and portable
     /// destination: the co-owners a resource change's evidence is compared for.
     resources: BTreeMap<(String, String), BTreeSet<DocumentPath>>,
+}
+
+impl Guards {
+    fn of(checked: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
+        let mut guards = Self::default();
+        for instance in checked["instances"]
+            .as_array()
+            .context("store_unavailable: rules diff: instances absent")?
+        {
+            check()?;
+            let source = path_of(&instance["target"])?;
+            let destination = &instance["destination"];
+            if resource(destination) {
+                guards
+                    .resources
+                    .entry((
+                        text(instance, "rule")?.to_owned(),
+                        portable_destination(destination)?.to_string(),
+                    ))
+                    .or_default()
+                    .insert(source.clone());
+            }
+            if instance["status"] == "unknown"
+                && instance["excepted"] != true
+                && !external(destination)
+            {
+                *guards.unknown.entry(source).or_insert(0) +=
+                    instance["referenceCount"].as_u64().unwrap_or(0);
+            }
+        }
+        for entry in checked[super::UNRESOLVED_ENDPOINT_CALLS]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            check()?;
+            *guards
+                .unknown
+                .entry(path_of(&entry["target"])?)
+                .or_insert(0) += entry["calls"].as_u64().unwrap_or(0);
+        }
+        guards.partial = checked["partialFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(path_of)
+            .collect::<Result<_>>()?;
+        Ok(guards)
+    }
+
+    fn unknown_from(&self, source: &DocumentPath) -> u64 {
+        self.unknown.get(source).copied().unwrap_or(0)
+    }
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -151,7 +240,6 @@ fn worse(a: &'static str, b: &'static str) -> &'static str {
 impl<'a> SideView<'a> {
     fn of(side: &DiffSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
         let mut entries: BTreeMap<Key, Entry<'a>> = BTreeMap::new();
-        let mut resources: BTreeMap<(String, String), BTreeSet<DocumentPath>> = BTreeMap::new();
         let mut unknown = BTreeMap::new();
         let (mut unknown_all, mut unknown_first_party) = (0u64, 0u64);
         let mut semantic = false;
@@ -199,12 +287,7 @@ impl<'a> SideView<'a> {
             semantic |= listed_semantic;
             let listed = instance["evidence"].as_array().map_or(0, Vec::len) as u64;
             let may_be_semantic = listed_semantic || listed < references;
-            if resource(destination) {
-                resources
-                    .entry((key.rule.clone(), key.destination.clone()))
-                    .or_default()
-                    .insert((language.clone(), path.clone()));
-            }
+            let definite = external(destination) && references == 0 && listed == 0;
             if status == "unknown" && !excepted {
                 unknown_all += references;
                 if !external(destination) {
@@ -219,6 +302,7 @@ impl<'a> SideView<'a> {
                     entry.excepted &= excepted;
                     entry.references += references;
                     entry.may_be_semantic |= may_be_semantic;
+                    entry.definite &= definite;
                 })
                 .or_insert(Entry {
                     status,
@@ -226,6 +310,7 @@ impl<'a> SideView<'a> {
                     references,
                     instance,
                     may_be_semantic,
+                    definite,
                 });
         }
         let partial = side.check["partialFiles"]
@@ -234,16 +319,45 @@ impl<'a> SideView<'a> {
             .flatten()
             .map(path_of)
             .collect::<Result<_>>()?;
+        let manifest_of = |item: &Value| -> Result<String> { Ok(text(item, "path")?.to_owned()) };
+        let unproved_manifests = side.check[super::UNPROVED_MANIFESTS]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(manifest_of)
+            .collect::<Result<_>>()?;
+        let mut package_manifests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Only a declaration change reads them, from the side that has the declaration.
+        if entries.values().any(|entry| entry.definite) {
+            for package in side.check["externalPackages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                check()?;
+                let manifests = package_manifests
+                    .entry(package["identity"].to_string())
+                    .or_default();
+                for item in package["evidence"].as_array().into_iter().flatten() {
+                    if item["kind"] == "manifest" {
+                        manifests.insert(manifest_of(item)?);
+                    }
+                }
+            }
+        }
         Ok(Self {
             entries,
             unknown,
             unknown_all,
             unknown_first_party,
             partial,
+            unproved_manifests,
+            package_manifests,
+            lost_prerequisites: Default::default(),
             standing: side.standing,
             semantic,
             workspace: side.workspace,
-            resources,
+            guards: Guards::of(side.guards.unwrap_or(side.check), check)?,
         })
     }
 
@@ -256,6 +370,44 @@ impl<'a> SideView<'a> {
 
     fn excepted(&self, key: &Key) -> bool {
         self.entries.get(key).is_some_and(|entry| entry.excepted)
+    }
+
+    /// Whether a manifest a declaration of `destination` (as `has` describes it) needs
+    /// proved nothing on this side (#1269). It needs the root manifest and every manifest its
+    /// package's descriptor cites, which holds the declaring member's own; when the
+    /// descriptor cites none, any manifest that proved nothing may be one. The cited set is
+    /// borrowed, and read only when this side has a manifest that proved nothing.
+    /// In a diff `has` is always the other side, so the answer is kept by package.
+    fn lost_prerequisite(&self, has: &SideView<'_>, destination: &Value) -> bool {
+        if self.unproved_manifests.is_empty() {
+            return false;
+        }
+        let key = destination.to_string();
+        if let Some(lost) = self.lost_prerequisites.borrow().get(&key) {
+            return *lost;
+        }
+        let lost = match has
+            .package_manifests
+            .get(&key)
+            .filter(|cited| !cited.is_empty())
+        {
+            Some(cited) => {
+                self.unproved_manifests.contains("Cargo.toml") || {
+                    // Each element of the smaller set is looked up in the larger one.
+                    let (small, large) = if cited.len() <= self.unproved_manifests.len() {
+                        (cited, &self.unproved_manifests)
+                    } else {
+                        (&self.unproved_manifests, cited)
+                    };
+                    #[cfg(test)]
+                    PREREQUISITE_VISITS.with(|visits| visits.set(visits.get() + small.len()));
+                    small.iter().any(|path| large.contains(path))
+                }
+            }
+            None => true,
+        };
+        self.lost_prerequisites.borrow_mut().insert(key, lost);
+        lost
     }
 
     fn unknown_from(&self, source: &DocumentPath) -> u64 {
@@ -275,6 +427,17 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
         return Vec::new();
     }
     let entry = &has.entries[key];
+    // #1269: a dependency declaration follows from the manifests alone, never from the source
+    // file's references or semantic evidence, so weaker source evidence on the other side
+    // cannot hide it: it is new or fixed when the member's manifest is proved on that side
+    // too. A manifest that proved nothing there leaves the declaration unknown there.
+    if entry.definite {
+        return if lacks.lost_prerequisite(has, &entry.instance["destination"]) {
+            vec!["unknown"]
+        } else {
+            Vec::new()
+        };
+    }
     let source = (key.source_language.clone(), key.source_path.clone());
     let mut reasons = Vec::new();
     if lacks
@@ -287,23 +450,29 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let destination = &entry.instance["destination"];
     let destination_partial = !destination.is_null()
         && !external(destination)
-        && path_of(destination).is_ok_and(|path| lacks.partial.contains(&path));
+        && path_of(destination).is_ok_and(|path| lacks.guards.partial.contains(&path));
     // #1273: a resource change is judged on its source and on every co-owner: each file with
-    // a counted site of the identity on the side that has the instance. A partner whose call
-    // became unresolved, or a route that went away, cannot make a deviation look fixed.
+    // a counted site of the identity on the side that has the instance, across the checkout
+    // whatever the read's scope. A partner whose call became unresolved, or a route that
+    // went away, cannot make a deviation look fixed.
     let owners: Vec<&DocumentPath> = has
+        .guards
         .resources
         .get(&(key.rule.clone(), key.destination.clone()))
         .into_iter()
         .flatten()
         .chain([&source])
         .collect();
-    if owners.iter().any(|file| lacks.partial.contains(*file)) || destination_partial {
+    if owners
+        .iter()
+        .any(|file| lacks.guards.partial.contains(*file))
+        || destination_partial
+    {
         reasons.push("partialFile");
     }
     if owners
         .iter()
-        .any(|file| lacks.unknown_from(file) > has.unknown_from(file))
+        .any(|file| lacks.guards.unknown_from(file) > has.guards.unknown_from(file))
     {
         reasons.push("unknownRise");
     }

@@ -405,6 +405,8 @@ fn prepare_with_workers(
         )
     };
     validate_apps(config, &apps.0)?;
+    // #1269: the declarations the dependency-declaration policy judges.
+    let declarations = super::dependency_declarations::prepare(config, snapshot, &mut work, check)?;
     // #1266: `within` classifies every call site by its caller's supertype closure.
     let call_oracle = if config.has_within() {
         Some(super::inheritance::build(
@@ -447,6 +449,7 @@ fn prepare_with_workers(
         unread_manifests: apps.1,
         call_oracle,
         file_modules,
+        declarations,
     })
 }
 
@@ -550,10 +553,22 @@ pub(crate) fn evaluate_prepared<'a>(
             &mut work,
             check,
         )?,
-        None => 0,
+        None => Vec::new(),
     };
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
     select_unassigned(base, &filter, &assignments, &mut instances, check)?;
+    let declared = super::dependency_declarations::DeclarationRows {
+        config,
+        filter: &filter,
+        assignments: &assignments,
+    }
+    .push(
+        &base.declarations,
+        &mut instances,
+        &mut test_only,
+        &mut work,
+        check,
+    )?;
     let sort_rows = |rows: &mut Vec<Value>| {
         rows.sort_by_cached_key(|row| {
             (
@@ -566,8 +581,16 @@ pub(crate) fn evaluate_prepared<'a>(
     sort_rows(&mut instances);
     sort_rows(&mut test_only);
     check()?;
-    let external_packages = package_closure(
+    // #1269: only declaration rows add descriptors; without them the references' stand.
+    let merged = super::dependency_declarations::with_declared(
         external_packages,
+        declared,
+        &base.declarations,
+        &mut work,
+        check,
+    )?;
+    let external_packages = package_closure(
+        merged.as_deref().unwrap_or(external_packages),
         &instances,
         &test_only,
         &unassigned,
@@ -588,12 +611,20 @@ pub(crate) fn evaluate_prepared<'a>(
     if partial > 0 {
         limitations.push(crate::syntax_bounds::limitation(partial));
     }
+    let unproved_manifests = base.declarations.unproved();
+    if !unproved_manifests.is_empty() {
+        limitations.push(super::dependency_declarations::limitation(
+            unproved_manifests.len(),
+        ));
+    }
     if !config.access_rules.is_empty() {
         let unproven = unjudged.values().map(|(_, calls)| calls).sum();
-        let endpoints = config
-            .access_index
-            .selects_endpoints()
-            .then_some(unresolved_endpoints);
+        let endpoints = config.access_index.selects_endpoints().then(|| {
+            unresolved_endpoints
+                .iter()
+                .map(|source| source["calls"].as_u64().unwrap_or(0) as usize)
+                .sum()
+        });
         limitations.push(access_limitation(
             refs, &filter, unproven, endpoints, check,
         )?);
@@ -620,10 +651,16 @@ pub(crate) fn evaluate_prepared<'a>(
             .iter()
             .filter(|row| scope.bucket(&assignments, row).is_none()),
     );
-    Ok(Evaluation {
-        data: json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
+    let mut data = json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
         "counts":counts(&instances),"apps":app_counts,"noApp":{"counts":no_app},"testCounts":counts(&test_only),"instances":instances,"testOnly":test_only,"unassigned":unassigned,"unassignedFileCount":unassigned_files,"externalPackages":external_packages,
-        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
+        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]});
+    // #1273: with an endpoint selector, each source's unresolved endpoint calls, for the CLI,
+    // the rules diff and the ratchet; MCP leaves the field out.
+    if config.access_index.selects_endpoints() {
+        data[UNRESOLVED_ENDPOINT_CALLS] = json!(unresolved_endpoints);
+    }
+    Ok(Evaluation {
+        data,
         layers: assignments,
     })
 }
@@ -711,6 +748,12 @@ fn assign_external<'a>(
 /// source with one, in identity order. Their sum is the access limitation's call count.
 /// Only the CLI prints it; MCP leaves it out.
 pub(crate) const UNJUDGED_CALLS: &str = "unjudgedCalls";
+
+/// The check payload's per-source count of production client calls with no proved endpoint
+/// (#1273): `[{target, calls}]`, present only when an access rule selects an endpoint. Their
+/// sum is the access limitation's endpoint count. The rules diff and the ratchet read them as
+/// their sources' unknown evidence; MCP leaves the field out.
+pub(crate) const UNRESOLVED_ENDPOINT_CALLS: &str = "unresolvedEndpointCalls";
 
 /// The one limitation of access rules (#1266): what they did not judge. With an endpoint
 /// selector (#1273), it also counts the production client calls with no proved endpoint.

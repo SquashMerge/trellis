@@ -386,6 +386,7 @@ fn collect(
             lines: lines.lines(&range),
             caller,
             caller_reason,
+            other_method: None,
             role,
             call_id,
             range,
