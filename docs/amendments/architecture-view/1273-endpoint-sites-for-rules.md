@@ -3,7 +3,7 @@
 - **Issue:** [#1273](https://github.com/SquashMerge/trellis/issues/1273)
 - **Owner ruling:** test calls are kept, flagged, only when the rules file has a resource rule, so a test site's centralize instance is `testOnly` (owner approval of the #1273 design recommendations, 2026-12-03, item 3; recorded on [#1273](https://github.com/SquashMerge/trellis/issues/1273))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1273 rulings (all nine design-note recommendations), with the review-driven scoped-diff guards, access-only endpoint coverage and TRACE handling confirmed by the reviewer.
 - **Amends:** [Apps and HTTP interfaces: data and extraction (#784, #788)](../../architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788)
 
 [Resource rules](../rules/1273-centralize.md) read client calls as endpoint sites, within

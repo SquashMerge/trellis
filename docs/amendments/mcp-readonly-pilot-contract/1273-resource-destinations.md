@@ -3,7 +3,7 @@
 - **Issue:** [#1273](https://github.com/SquashMerge/trellis/issues/1273)
 - **Owner ruling:** resource destinations, starting with endpoints, are a `Destination` kind of `rules:v2`, and `toolVersion` is bumped (owner request 2026-11-20); one instance per rule, source file and endpoint, and an `owners` count (owner approval of the #1273 design recommendations, 2026-12-03; recorded on [#1273](https://github.com/SquashMerge/trellis/issues/1273))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1273 rulings (all nine design-note recommendations), with the review-driven scoped-diff guards, access-only endpoint coverage and TRACE handling confirmed by the reviewer.
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129)
 
 The [rules amendment](../rules/1273-centralize.md) adds `[[centralize]]` and endpoint
