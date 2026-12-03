@@ -154,9 +154,10 @@ SID, as a declaration-rule instance is; it never deviates.
 **Diff classification.** A resource change is `new` or `fixed` only when the other side's
 evidence is as good for its source **and for every co-owner**: each file with a counted site
 of that endpoint under that rule on the side that has the instance. The guards are
-checkout-wide: a diff scoped by `paths` or `app` reports only the changes of its sources, but
-each side's co-owners, unknown evidence and partial files come from that side's unscoped
-check. A source's unknown evidence includes its `unresolvedEndpointCalls`, so an endpoint
+checkout-wide: when either side's rules file has a resource rule, a diff scoped by `paths` or
+`app` reports only the changes of its sources, but each side's co-owners, unknown evidence and
+partial files come from that side's unscoped check. Without a resource rule a scoped diff
+evaluates its sources only, as before. A source's unknown evidence includes its `unresolvedEndpointCalls`, so an endpoint
 access-rule deviation whose call became unreadable or lost its route is `unconfirmed` with
 `unknownRise`, never `fixed`. `partialFile` applies
 when one of them is partial on the other side, and `unknownRise` when one of them has more

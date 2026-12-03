@@ -9,6 +9,9 @@ const RULES: &str = "version = 1\n[layers.srv]\norder = 1\npaths = [\"srv/**\"]\
 const SERVER: &str = "const express = require(\"express\");\nconst app = express();\napp.get(\"/api/items/:id\", h);\nfunction h() {}\n";
 const GET_ITEM: &str = "export function load(id) { return fetch(\"/api/items/\" + id); }\n";
 
+/// The same layers with no resource rule.
+const PLAIN: &str = "version = 1\n[layers.srv]\norder = 1\npaths = [\"srv/**\"]\n[layers.web]\norder = 2\npaths = [\"web/**\"]\n";
+
 /// A published checkout of `files` and the rules, with its architecture core.
 fn side(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Store) {
     let state = tempfile::tempdir().unwrap();
@@ -43,7 +46,12 @@ fn side(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Store)
 
 /// The diff of `base` and `head`, scoped to `paths`, as the diff entry point evaluates it.
 fn scoped_diff(base: &Store, head: &Store, paths: &[&str]) -> serde_json::Value {
-    let config = crate::rules::parse(RULES).unwrap();
+    diff_under(RULES, base, head, paths)
+}
+
+/// [`scoped_diff`] under the rules `text`.
+fn diff_under(text: &str, base: &Store, head: &Store, paths: &[&str]) -> serde_json::Value {
+    let config = crate::rules::parse(text).unwrap();
     let (base, head) = (
         base.evidence_response().unwrap(),
         head.evidence_response().unwrap(),
@@ -147,4 +155,26 @@ fn a_scoped_diff_keeps_the_guards_of_co_owners_outside_its_scope() {
         vec![("web/a.js".to_owned(), serde_json::json!([]))],
         "{diff}"
     );
+}
+
+/// #1500 review: only a resource rule makes a scoped diff evaluate each side checkout-wide.
+#[test]
+fn a_scoped_diff_without_a_resource_rule_evaluates_its_sources_only() {
+    let (_s, _r, base) = side(&[("srv/app.js", SERVER), ("web/a.js", GET_ITEM)]);
+    let (_s, _r, head) = side(&[
+        ("srv/app.js", SERVER),
+        ("web/a.js", GET_ITEM),
+        ("web/b.js", GET_ITEM),
+    ]);
+    let wide = || super::WIDE_DIFF_CHECKS.with(std::cell::Cell::get);
+    let before = wide();
+    diff_under(PLAIN, &base, &head, &["web/a.js"]);
+    diff_under(PLAIN, &base, &head, &[]);
+    assert_eq!(wide(), before, "no resource rule: scoped sources only");
+    // With one, each side of a scoped diff is evaluated checkout-wide once; an unscoped diff
+    // needs no second pass.
+    scoped_diff(&base, &head, &[]);
+    assert_eq!(wide(), before);
+    scoped_diff(&base, &head, &["web/a.js"]);
+    assert_eq!(wide(), before + 2);
 }

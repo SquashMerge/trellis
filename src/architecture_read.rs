@@ -205,8 +205,11 @@ impl EvidenceResponse {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         // #1273: a scoped diff reports the changes of its sources, but a resource's co-owners
-        // may lie outside them; each side's guards come from its checkout-wide check.
-        let scoped = !parsed.paths.is_empty() || parsed.app.is_some();
+        // may lie outside them; each side's guards come from its checkout-wide check. Only a
+        // resource rule on either side needs that: any other scoped diff is evaluated exactly
+        // as before, its sources only (acceptance 7).
+        let scoped = (!parsed.paths.is_empty() || parsed.app.is_some())
+            && (base.config.has_resource_rules() || head.config.has_resource_rules());
         let mut evaluated = Vec::with_capacity(2);
         let mut wide = Vec::with_capacity(2);
         for input in [&base, &head] {
@@ -228,6 +231,8 @@ impl EvidenceResponse {
             if scoped {
                 side.paths = Vec::new();
                 side.app = None;
+                #[cfg(test)]
+                WIDE_DIFF_CHECKS.with(|count| count.set(count.get() + 1));
                 wide.push(evaluate(&side)?);
             }
         }
@@ -1193,6 +1198,13 @@ impl EvidenceResponse {
 #[cfg(test)]
 #[path = "architecture_read_apps_tests.rs"]
 mod apps_tests;
+
+/// Test hook (#1273): how many checkout-wide checks scoped rules diffs evaluated on this
+/// thread.
+#[cfg(test)]
+thread_local! {
+    static WIDE_DIFF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 #[path = "architecture_read_diff_tests.rs"]
