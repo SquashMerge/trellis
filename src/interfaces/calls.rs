@@ -286,6 +286,7 @@ impl<'w> Document<'w, '_> {
         };
         if doc != self.at
             || node.kind() != "arrow_function"
+            || node.has_error()
             || declaration.kind() != "variable_declarator"
             || declaration.child_by_field_name("value").map(unwrap) != Some(node)
             || declaration.end_byte() > site.start_byte()
@@ -365,6 +366,44 @@ impl<'w> Document<'w, '_> {
         // outside the supported boundary. Axios config propagation is also not read.
         if !matches!(form, Form::Wrapper(_) | Form::Fetch) {
             return Ok(None);
+        }
+        // Spelling alone does not prove a transport. Conservatively require its
+        // root to be unbound and used only as a direct call target in this document.
+        // This intentionally rejects even unrelated same-name bindings in other scopes.
+        let function = unwrap(function);
+        let root = match function.kind() {
+            "identifier" => function,
+            "member_expression" => match function.child_by_field_name("object") {
+                Some(object) if object.kind() == "identifier" => object,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let mut stack = vec![self.root];
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if matches!(
+                part.kind(),
+                "identifier" | "shorthand_property_identifier_pattern"
+            ) && self.text(part) == self.text(root)
+            {
+                let target = match part.parent() {
+                    Some(parent)
+                        if parent.kind() == "member_expression"
+                            && parent.child_by_field_name("object") == Some(part) =>
+                    {
+                        parent
+                    }
+                    _ => part,
+                };
+                if !target.parent().is_some_and(|parent| {
+                    parent.kind() == "call_expression"
+                        && parent.child_by_field_name("function") == Some(target)
+                }) {
+                    return Ok(None);
+                }
+            }
+            stack.extend(super::js::children(part));
         }
         let actual = arguments(site);
         if actual.iter().any(|arg| arg.kind() == "spread_element") {
@@ -1335,6 +1374,50 @@ function go({ checkout }) { checkout("fake", "status"); }"#,
                     .iter()
                     .all(|call| call.prefix != ClientPrefix::Joined),
                 "{client}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_wrapper_requires_unbound_transport_identity() {
+        let server = r#"async fn h() {}
+fn router() -> Router { Router::new().route("/health", get(h)) }
+"#;
+        for client in [
+            r#"function register(fetch) { const call = (p) => fetch(p); call("/health"); }"#,
+            r#"import fetch from "other"; const call = (p) => fetch(p); call("/health");"#,
+            r#"const fetch = custom; const call = (p) => fetch(p); call("/health");"#,
+            r#"function register(request) { const call = (p) => request(p); call("/health"); }"#,
+            r#"function register(window) { const call = (p) => window.fetch(p); call("/health"); }"#,
+            r#"function register(api) { const call = (p) => api.request(p); call("/health"); }"#,
+            r#"const alias = fetch; const call = (p) => fetch(p); call("/health");"#,
+        ] {
+            let found = run(&[("src/http.rs", server), ("web/client.js", client)]);
+            assert!(found.matched.iter().all(Option::is_none), "{client}");
+            assert!(
+                found
+                    .calls
+                    .iter()
+                    .all(|call| call.prefix != ClientPrefix::Joined),
+                "{client}"
+            );
+            // Only the pre-existing unresolved inner request row remains.
+            assert_eq!(found.calls.len(), 1, "{client}");
+        }
+        for transport in ["fetch", "window.fetch", "request"] {
+            let client = format!("const call = (p) => {transport}(p); call(\"/health\");");
+            let found = run(&[("src/http.rs", server), ("web/client.js", &client)]);
+            assert_eq!(
+                found
+                    .calls
+                    .iter()
+                    .zip(&found.matched)
+                    .filter(|(call, matched)| {
+                        call.prefix == ClientPrefix::Joined && matched.is_some()
+                    })
+                    .count(),
+                1,
+                "{transport}"
             );
         }
     }
