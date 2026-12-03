@@ -1877,7 +1877,10 @@ fn capped_document_through_import_and_rejoin(
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
+    // The host target's pinned text, which its binary reports (#1498).
+    tool.version = trellis::scip_admission::pinned_producer_by_id("rust-analyzer")
+        .unwrap()
+        .version;
     metadata.tool_info = Some(tool).into();
     index.metadata = Some(metadata).into();
     let mut artifact = index.write_to_bytes().unwrap();
