@@ -444,13 +444,16 @@ impl<'w> Document<'w, '_> {
         budget.step(1)?;
         let node = unwrap(node);
         Ok(match node.kind() {
-            "string" => self.world.string(self.at, node),
+            "string" => self.bound_literal(node, budget)?,
             "identifier" => self.bound_argument(node, parameters, actual, budget)?,
             "template_string" => {
                 let mut text = String::new();
                 for child in super::js::children(node) {
                     match child.kind() {
-                        "string_fragment" => text.push_str(self.text(child)),
+                        "string_fragment" => {
+                            budget.step(self.text(child).len())?;
+                            text.push_str(self.text(child));
+                        }
                         "template_substitution" => {
                             let inner = super::js::children(child);
                             let part = match inner.first() {
@@ -459,7 +462,9 @@ impl<'w> Document<'w, '_> {
                                 }
                                 None => None,
                             };
-                            text.push_str(part.as_deref().unwrap_or("{}"));
+                            let part = part.as_deref().unwrap_or("{}");
+                            budget.step(part.len())?;
+                            text.push_str(part);
                         }
                         _ => return Ok(None),
                     }
@@ -479,20 +484,31 @@ impl<'w> Document<'w, '_> {
     ) -> Result<Option<String>> {
         budget.step(1)?;
         if node.kind() != "identifier" {
-            return Ok(self.world.string(self.at, node));
+            return self.bound_literal(node, budget);
         }
         let Value::Param(binding) = self.world.eval(self.at, node, budget)? else {
             return Ok(None);
         };
-        Ok(parameters
+        let Some(at) = parameters
             .iter()
             .position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
-            .map(|at| {
-                actual
-                    .get(at)
-                    .and_then(|arg| self.world.string(self.at, *arg))
-                    .unwrap_or_else(|| "{}".into())
-            }))
+        else {
+            return Ok(None);
+        };
+        if let Some(arg) = actual.get(at)
+            && let Some(text) = self.bound_literal(*arg, budget)?
+        {
+            return Ok(Some(text));
+        }
+        budget.step(2)?;
+        Ok(Some("{}".into()))
+    }
+
+    /// Charge source bytes before decoding/copying each literal occurrence. Repeated
+    /// substitutions must pay repeatedly, even when they use the same argument.
+    fn bound_literal(&self, node: Node<'w>, budget: &mut Budget<'_>) -> Result<Option<String>> {
+        budget.step(node.end_byte() - node.start_byte())?;
+        Ok(self.world.string(self.at, node))
     }
 
     /// Whether the span lies inside a named callable that is itself a wrapper: its own
@@ -1078,6 +1094,36 @@ fn router() -> Router {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn local_wrapper_repeated_literals_charge_expanded_bytes() {
+        let client = format!(
+            "const call = (p) => fetch(`/{} `); call(\"{}\");",
+            "${p}".repeat(200),
+            "a".repeat(10_000)
+        );
+        let shot = snapshot(&[("web/app.js", &client)]);
+        let mut spent = Work::new(usize::MAX);
+        let found = extract_all(&shot, &[], &Default::default(), &mut spent, &mut || Ok(()))
+            .unwrap();
+        let expanded = 200 * 10_000;
+        assert!(found.calls.iter().any(|call| {
+            call.path_template
+                .as_ref()
+                .is_some_and(|path| path.len() >= expanded)
+        }));
+        assert!(spent.used >= expanded, "copied bytes must be charged");
+        let error = extract_all(
+            &shot,
+            &[],
+            &Default::default(),
+            &mut Work::new(expanded / 2),
+            &mut || Ok(()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), crate::interfaces::BUDGET);
     }
 
     #[test]
