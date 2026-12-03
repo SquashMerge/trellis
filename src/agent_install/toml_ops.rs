@@ -309,9 +309,7 @@ pub fn remove_hook(text: &str, event: &str, marker: &str) -> Result<String, Stri
         let mut expected = value(&text)?;
         let hooks = hooks_table(&mut doc)?;
         let groups_toml = event_groups(hooks, event)?;
-        let only = group_value["hooks"]
-            .as_array()
-            .is_some_and(|h| h.len() == 1);
+        let only = super::hooks::owned_group(&group_value);
         let groups_value = expected_groups(&mut expected, event)?;
         if only {
             groups_toml.remove(group);

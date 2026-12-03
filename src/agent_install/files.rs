@@ -127,6 +127,8 @@ pub struct Change {
     pub before: Option<Snapshot>,
     /// The new bytes; `None` deletes the file.
     pub after: Option<Vec<u8>>,
+    /// The checkout a project-scope change must stay inside.
+    pub confine: Option<PathBuf>,
 }
 
 /// The mode a file install creates gets.
@@ -149,22 +151,47 @@ fn unchanged(change: &Change) -> Result<(), String> {
     }
 }
 
+/// The named path still resolves to the planned file, inside the checkout for a project
+/// change. Checked again at apply time because the checkout may change while the user reads
+/// the preview, for example a directory replaced by `git checkout`. Hostile replacement by
+/// the same user is outside the threat model (T00).
+fn still_planned(change: &Change) -> Result<(), String> {
+    let now = resolve(&change.path)?;
+    let confined = change
+        .confine
+        .as_deref()
+        .is_none_or(|checkout| inside(&now, checkout));
+    if now == change.real && confined {
+        Ok(())
+    } else {
+        Err(format!(
+            "{CONFIG_CHANGED}: {} no longer resolves to the planned file {}; rerun to plan again",
+            change.path.display(),
+            change.real.display()
+        ))
+    }
+}
+
 fn sync_dir(dir: &Path) -> Result<(), String> {
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(|error| format!("{}: {error}", dir.display()))
 }
 
-/// Apply one change atomically. `before_commit` runs just before the final re-read, so a
-/// test can change the file there.
+/// Apply one change atomically. Before anything is created, after the directory is made and
+/// again before the rename, the path must still resolve to the planned file inside the
+/// checkout. `before_commit` runs just before the final checks, so a test can change the
+/// file there.
 pub fn apply(change: &Change, before_commit: &mut dyn FnMut(&Path)) -> Result<(), String> {
     let dir = change
         .real
         .parent()
         .ok_or_else(|| format!("{FILE_REFUSED}: {} has no directory", change.real.display()))?;
+    still_planned(change)?;
     match &change.after {
         Some(bytes) => {
             std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+            still_planned(change)?;
             let mut temp = tempfile::Builder::new()
                 .prefix(".trellis-install-")
                 .tempfile_in(dir)
@@ -179,12 +206,14 @@ pub fn apply(change: &Change, before_commit: &mut dyn FnMut(&Path)) -> Result<()
                 .and_then(|()| temp.as_file().sync_all())
                 .map_err(|error| format!("{}: {error}", change.real.display()))?;
             before_commit(&change.real);
+            still_planned(change)?;
             unchanged(change)?;
             temp.persist(&change.real)
                 .map_err(|error| format!("{}: {}", change.real.display(), error.error))?;
         }
         None => {
             before_commit(&change.real);
+            still_planned(change)?;
             unchanged(change)?;
             std::fs::remove_file(&change.real)
                 .map_err(|error| format!("{}: {error}", change.real.display()))?;

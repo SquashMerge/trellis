@@ -139,9 +139,7 @@ pub fn remove_json(text: &str, marker: &str) -> Result<String, String> {
         let Some((group, handler)) = find(&groups, marker) else {
             return Ok(text);
         };
-        let only = groups[group]["hooks"]
-            .as_array()
-            .is_some_and(|handlers| handlers.len() == 1);
+        let only = owned_group(&groups[group]);
         text = if only {
             jsonc_edit::remove(
                 &text,
@@ -162,6 +160,16 @@ pub fn remove_json(text: &str, marker: &str) -> Result<String, String> {
             )?
         };
     }
+}
+
+/// Whether install owns `group`: it holds nothing but one handler. A group with other
+/// handlers or fields of its own (such as a `matcher` or a description) is the user's, and
+/// only the Trellis handler in it is edited.
+pub fn owned_group(group: &Value) -> bool {
+    group.as_object().is_some_and(|fields| fields.len() == 1)
+        && group["hooks"]
+            .as_array()
+            .is_some_and(|handlers| handlers.len() == 1)
 }
 
 /// Whether a group (as JSON) holds a handler carrying `marker`.

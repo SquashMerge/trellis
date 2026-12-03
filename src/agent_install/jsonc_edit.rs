@@ -490,7 +490,10 @@ fn insert_splices(text: &str, container: &Node, key: Option<&str>, value: &Value
     let close = container.end - 1;
     match items.last() {
         None => {
-            let pretty = text.contains('\n');
+            // A container whose inside holds a comment on the brace's own line stays on that
+            // line, so removing the entry restores it exactly.
+            let inner = &text[container.start + 1..close];
+            let pretty = text.contains('\n') && (inner.contains('\n') || inner.trim().is_empty());
             if pretty {
                 let indent = line_indent(text, container.start).to_owned();
                 let inner = format!("{indent}{}", layout.unit);
@@ -576,14 +579,21 @@ fn remove_splices(text: &str, container: &Node, index: usize) -> Splices {
                 }
                 splices
             }
+            // On a shared line: the item, the spaces before it and one separating comma.
+            // Comments around it stay.
             (comma, None) => {
-                let end = comma.map_or(item.node.end, |comma| comma + 1);
-                let start = if comma.is_some() {
-                    previous.comma.map_or(previous.node.end, |c| c + 1)
-                } else {
-                    previous.node.end
-                };
-                vec![(start..end, String::new())]
+                let floor = previous.comma.map_or(previous.node.end, |c| c + 1);
+                let start = spaces_before(text, item.start, floor);
+                match comma {
+                    Some(comma) => vec![(start..comma + 1, String::new())],
+                    None => {
+                        let mut splices = vec![(start..item.node.end, String::new())];
+                        if let Some(separator) = previous.comma {
+                            splices.insert(0, (separator..separator + 1, String::new()));
+                        }
+                        splices
+                    }
+                }
             }
         }
     } else {
@@ -591,11 +601,24 @@ fn remove_splices(text: &str, container: &Node, index: usize) -> Splices {
         match own_line {
             Some(start) => vec![(start..comma + 1, String::new())],
             None => {
-                let next = items[index + 1].start;
-                vec![(item.start..next, String::new())]
+                let mut end = comma + 1;
+                while matches!(text.as_bytes().get(end), Some(b' ' | b'\t')) {
+                    end += 1;
+                }
+                vec![(item.start..end, String::new())]
             }
         }
     }
+}
+
+/// The start of the spaces and tabs just before `at`, not before `floor`.
+fn spaces_before(text: &str, at: usize, floor: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = at;
+    while at > floor && matches!(bytes[at - 1], b' ' | b'\t') {
+        at -= 1;
+    }
+    at
 }
 
 /// A refusal to edit: the document does not have the shape the edit needs.
@@ -771,7 +794,14 @@ pub(crate) fn remove(text: &str, path: &[Seg], keep: usize) -> Result<String, St
             Value::Array(array) => array.is_empty(),
             _ => false,
         });
-        if !now_empty || parent.len() <= keep {
+        // An empty container that holds a comment is the user's: it stays.
+        let commented = parse(&text)
+            .ok()
+            .and_then(|parsed| {
+                find(&parsed.root, parent).map(|node| has_comments(&text[node.start..node.end]))
+            })
+            .unwrap_or(true);
+        if !now_empty || commented || parent.len() <= keep {
             return Ok(text);
         }
         path = parent;

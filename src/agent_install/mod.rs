@@ -254,6 +254,8 @@ pub struct Plan {
     pub errors: Vec<FileError>,
     pub warnings: Vec<String>,
     pub next_steps: Vec<String>,
+    /// Config files that make a client use another Trellis entry than the one planned.
+    pub shadowed: Vec<(Client, PathBuf)>,
 }
 
 impl Plan {
@@ -480,40 +482,115 @@ impl Layout<'_> {
     }
 }
 
-/// The first of `candidates` that exists, else the first.
-fn first_existing(candidates: Vec<PathBuf>) -> PathBuf {
-    candidates
-        .iter()
-        .find(|path| std::fs::symlink_metadata(path).is_ok())
-        .cloned()
-        .unwrap_or_else(|| candidates[0].clone())
-}
-
 fn read_text(path: &Path) -> Option<String> {
     let real = files::resolve(path).ok()?;
     let snapshot = files::read(&real).ok()??;
     String::from_utf8(snapshot.bytes).ok()
 }
 
-/// Whether Claude Code reads the checkout's `AGENTS.md`: no `CLAUDE.md`, `.claude/CLAUDE.md`
-/// or `CLAUDE.local.md`, or a `CLAUDE.md` that links to `AGENTS.md` or imports it.
-pub fn claude_reads_agents_md(checkout: &Path) -> bool {
-    let claude_md = checkout.join("CLAUDE.md");
-    let others = [
-        checkout.join(".claude/CLAUDE.md"),
-        checkout.join("CLAUDE.local.md"),
-    ];
-    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    if !exists(&claude_md) {
-        return !others.iter().any(|path| exists(path));
+/// Claude Code's instruction files that count against its `AGENTS.md` fallback, in one
+/// directory.
+const CLAUDE_FILES: [&str; 3] = ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
+
+/// The `@path` imports in a Claude instruction file's `text`, skipping fenced code blocks and
+/// code spans as Claude Code does.
+fn claude_imports(text: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        // Outside code spans: the even-numbered pieces between backticks.
+        for piece in line.split('`').step_by(2) {
+            for token in piece.split_whitespace() {
+                if let Some(path) = token.strip_prefix('@')
+                    && !path.is_empty()
+                {
+                    imports.push(path.to_owned());
+                }
+            }
+        }
     }
-    let agents = files::resolve(&checkout.join("AGENTS.md")).ok();
-    if files::resolve(&claude_md).ok().is_some() && files::resolve(&claude_md).ok() == agents {
+    imports
+}
+
+/// Whether the Claude instruction file `file` reaches the checkout's `AGENTS.md`: it is a
+/// link to it, or imports it directly.
+fn claude_file_reaches_agents_md(file: &Path, agents: Option<&PathBuf>, home: &Path) -> bool {
+    let Some(agents) = agents else {
+        return false;
+    };
+    if files::resolve(file).ok().as_ref() == Some(agents) {
         return true;
     }
-    read_text(&claude_md).is_some_and(|text| {
-        text.lines()
-            .any(|line| matches!(line.trim(), "@AGENTS.md" | "@./AGENTS.md"))
+    let Some(text) = read_text(file) else {
+        return false;
+    };
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    claude_imports(&text).iter().any(|import| {
+        let trimmed = import.trim_end_matches([',', ';', ':', ')', '.']);
+        [import.as_str(), trimmed].iter().any(|candidate| {
+            let path = match candidate.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => dir.join(candidate),
+            };
+            files::resolve(&path).ok().as_ref() == Some(agents)
+        })
+    })
+}
+
+/// Whether Claude Code reads the checkout's `AGENTS.md`, as far as the files show. It does
+/// when none of `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` is in the checkout or
+/// any directory above it (the user's `~/.claude/CLAUDE.md` doesn't count), or when one of
+/// the checkout's links to `AGENTS.md` or imports it. Anything else routes Claude to the owned
+/// `.claude/rules/trellis.md`, which always loads. Direct `AGENTS.md` reading also needs
+/// Claude Code v2.1.277 or later and the default instruction setting, which no file shows;
+/// doctor reports that.
+pub fn claude_reads_agents_md(checkout: &Path, home: &Path) -> bool {
+    claude_route_blocker(checkout, home).is_none()
+}
+
+/// Whether one of the checkout's Claude files links to or imports `AGENTS.md`, so Claude
+/// reads it through that file whatever its version or settings.
+pub fn claude_imports_agents_md(checkout: &Path, home: &Path) -> bool {
+    let agents = files::resolve(&checkout.join("AGENTS.md")).ok();
+    CLAUDE_FILES
+        .iter()
+        .map(|name| checkout.join(name))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .any(|file| claude_file_reaches_agents_md(&file, agents.as_ref(), home))
+}
+
+/// The file that makes Claude Code skip the checkout's `AGENTS.md`, if any.
+pub fn claude_route_blocker(checkout: &Path, home: &Path) -> Option<PathBuf> {
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let agents = files::resolve(&checkout.join("AGENTS.md")).ok();
+    let own: Vec<PathBuf> = CLAUDE_FILES
+        .iter()
+        .map(|name| checkout.join(name))
+        .filter(|path| exists(path))
+        .collect();
+    if own
+        .iter()
+        .any(|file| claude_file_reaches_agents_md(file, agents.as_ref(), home))
+    {
+        return None;
+    }
+    if let Some(first) = own.into_iter().next() {
+        return Some(first);
+    }
+    checkout.ancestors().skip(1).find_map(|dir| {
+        CLAUDE_FILES
+            .iter()
+            .map(|name| dir.join(name))
+            .filter(|path| *path != home.join(".claude/CLAUDE.md"))
+            .find(|path| exists(path))
     })
 }
 
@@ -557,22 +634,30 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                     value: json!({"command": trellis, "args": args}),
                 },
             ));
-            let reads_agents = claude_reads_agents_md(checkout);
+            let blocker = claude_route_blocker(checkout, &layout.env.home);
             let rules = layout.project(".claude/rules/trellis.md");
-            if reads_agents {
-                out.push(want(
-                    ItemKind::Instructions,
-                    layout.project("AGENTS.md"),
-                    block.clone(),
-                ));
-            } else if request.action == Action::Install {
-                plan.warnings.push(
-                    "Claude Code: a CLAUDE.md that doesn't import AGENTS.md makes Claude skip AGENTS.md, so its instructions go in .claude/rules/trellis.md".into(),
-                );
-            }
-            // Uninstall removes the owned rules file whichever route install took.
-            if !reads_agents || request.action == Action::Uninstall {
-                out.push(want(ItemKind::Instructions, rules, block.clone()));
+            let agents = layout.project("AGENTS.md");
+            match (&blocker, request.action) {
+                // Uninstall looks at both routes: the one install took may differ from today's.
+                (_, Action::Uninstall) => {
+                    out.push(want(ItemKind::Instructions, agents, block.clone()));
+                    out.push(want(ItemKind::Instructions, rules, block.clone()));
+                }
+                (None, Action::Install) => {
+                    if !claude_imports_agents_md(checkout, &layout.env.home) {
+                        plan.warnings.push(
+                            "Claude Code reads AGENTS.md directly only from v2.1.277 with its default instruction setting; on older versions import it from a CLAUDE.md".into(),
+                        );
+                    }
+                    out.push(want(ItemKind::Instructions, agents, block.clone()));
+                }
+                (Some(file), Action::Install) => {
+                    plan.warnings.push(format!(
+                        "Claude Code: {} makes Claude skip AGENTS.md, so its instructions go in .claude/rules/trellis.md",
+                        file.display()
+                    ));
+                    out.push(want(ItemKind::Instructions, rules, block.clone()));
+                }
             }
             if hooks_wanted {
                 let command =
@@ -683,28 +768,39 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
             ));
         }
         (Client::Opencode, scope) => {
-            let candidates = match scope {
-                Scope::Project => vec![
-                    layout.project("opencode.json"),
-                    layout.project("opencode.jsonc"),
-                    layout.project(".opencode/opencode.json"),
-                    layout.project(".opencode/opencode.jsonc"),
-                ],
-                Scope::Global => vec![
-                    layout.opencode_dir().join("opencode.json"),
-                    layout.opencode_dir().join("opencode.jsonc"),
-                ],
-            };
             let mut command = vec![trellis.clone()];
             command.extend(args.iter().cloned());
-            out.push(want(
-                ItemKind::Mcp,
-                first_existing(candidates),
-                Edit::JsonServer {
-                    container: vec!["mcp", "servers"],
-                    value: json!({"type": "local", "command": command}),
-                },
-            ));
+            let value = json!({"type": "local", "command": command});
+            let edit = Edit::JsonServer {
+                container: vec!["mcp", "servers"],
+                value: value.clone(),
+            };
+            let candidates = opencode_files(layout);
+            let existing: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|path| std::fs::symlink_metadata(path).is_ok())
+                .cloned()
+                .collect();
+            match request.action {
+                // Uninstall removes the entry from every OpenCode file of the scope.
+                Action::Uninstall => {
+                    for path in &existing {
+                        out.push(want(ItemKind::Mcp, path.clone(), edit.clone()));
+                    }
+                    if existing.is_empty() {
+                        out.push(want(ItemKind::Mcp, candidates[0].clone(), edit.clone()));
+                    }
+                }
+                Action::Install => {
+                    // The file OpenCode merges last among the scope's own, so its entry wins.
+                    let target = existing
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| candidates[candidates.len() - 1].clone());
+                    opencode_precedence(layout, &target, &existing, &value, plan);
+                    out.push(want(ItemKind::Mcp, target, edit));
+                }
+            }
             let agents = match scope {
                 Scope::Project => layout.project("AGENTS.md"),
                 Scope::Global => layout.opencode_dir().join("AGENTS.md"),
@@ -724,6 +820,103 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
         (Client::Cursor | Client::Copilot, Scope::Global) => {}
     }
     out
+}
+
+/// A scope's OpenCode config files, the one OpenCode merges last (highest precedence) first:
+/// `.opencode/` overrides the checkout's direct config. Which of `opencode.json` and
+/// `opencode.jsonc` in one directory wins isn't documented; both are reported.
+fn opencode_files(layout: &Layout) -> Vec<PathBuf> {
+    match layout.scope {
+        Scope::Project => vec![
+            layout.project(".opencode/opencode.jsonc"),
+            layout.project(".opencode/opencode.json"),
+            layout.project("opencode.jsonc"),
+            layout.project("opencode.json"),
+        ],
+        Scope::Global => vec![
+            layout.opencode_dir().join("opencode.jsonc"),
+            layout.opencode_dir().join("opencode.json"),
+        ],
+    }
+}
+
+/// OpenCode's `mcp.servers.trellis` in `path`, if the file has one.
+fn opencode_entry(path: &Path) -> Option<Value> {
+    let text = read_text(path)?;
+    json_text_value(&text)
+        .ok()?
+        .pointer("/mcp/servers/trellis")
+        .cloned()
+}
+
+/// Report what makes OpenCode use another `trellis` entry than the one install writes to
+/// `target`: a config OpenCode merges after it (a `.opencode/` config above the checkout for
+/// project scope; any project config for user scope) that registers a different entry, and a
+/// same-directory `opencode.json`/`opencode.jsonc` pair, whose order isn't documented.
+/// Lower-precedence duplicates in the scope are reported too; uninstall removes them.
+fn opencode_precedence(
+    layout: &Layout,
+    target: &Path,
+    existing: &[PathBuf],
+    desired: &Value,
+    plan: &mut Plan,
+) {
+    for path in existing.iter().filter(|path| path.as_path() != target) {
+        let same_dir = path.parent() == target.parent();
+        if same_dir {
+            plan.warnings.push(format!(
+                "OpenCode: both {} and {} exist; which one OpenCode prefers isn't documented, so install writes to {}",
+                target.display(),
+                path.display(),
+                target.display()
+            ));
+        }
+        if opencode_entry(path).is_some() {
+            plan.warnings.push(format!(
+                "OpenCode: {} also registers trellis; uninstall removes it",
+                path.display()
+            ));
+            if same_dir {
+                plan.shadowed.push((Client::Opencode, path.clone()));
+            }
+        }
+    }
+    let mut above: Vec<PathBuf> = Vec::new();
+    match (layout.scope, layout.checkout) {
+        (Scope::Project, Some(checkout)) => {
+            if !target.starts_with(checkout.join(".opencode")) {
+                for dir in checkout.ancestors().skip(1) {
+                    above.push(dir.join(".opencode/opencode.jsonc"));
+                    above.push(dir.join(".opencode/opencode.json"));
+                }
+            }
+        }
+        (Scope::Global, Some(checkout)) => {
+            for dir in checkout.ancestors() {
+                for name in [
+                    ".opencode/opencode.jsonc",
+                    ".opencode/opencode.json",
+                    "opencode.jsonc",
+                    "opencode.json",
+                ] {
+                    above.push(dir.join(name));
+                }
+            }
+        }
+        _ => {}
+    }
+    for path in above {
+        if let Some(entry) = opencode_entry(&path)
+            && &entry != desired
+        {
+            plan.warnings.push(format!(
+                "OpenCode: {} registers a different trellis server and takes precedence over {}, so OpenCode uses that one",
+                path.display(),
+                target.display()
+            ));
+            plan.shadowed.push((Client::Opencode, path));
+        }
+    }
 }
 
 /// Claude Code's user-scope MCP entry, as `~/.claude.json` holds it (top-level `mcpServers`;
@@ -855,7 +1048,10 @@ fn shared_block_kept(layout: &Layout, request: &Request, path: &Path) -> bool {
         .filter(|client| !request.clients.contains(client))
         .filter(|client| {
             *client != Client::Claude
-                || claude_reads_agents_md(layout.checkout.unwrap_or(Path::new("/")))
+                || claude_reads_agents_md(
+                    layout.checkout.unwrap_or(Path::new("/")),
+                    &layout.env.home,
+                )
         })
         .collect();
     if others.is_empty() {
@@ -949,6 +1145,10 @@ fn plan_file(
         real: real.to_owned(),
         before,
         after,
+        confine: match layout.scope {
+            Scope::Project => layout.checkout.map(Path::to_path_buf),
+            Scope::Global => None,
+        },
     });
     Ok(())
 }

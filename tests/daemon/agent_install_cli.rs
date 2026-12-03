@@ -379,3 +379,30 @@ fn detected_clients_are_listed_in_the_preview() {
         "{plan:#}"
     );
 }
+
+/// Review of #1503: `--json` without `--yes` prints the plan, with the files, flags and
+/// commands, and refuses with `confirmation_required`: it never asks and never applies.
+#[test]
+fn json_without_yes_prints_the_plan_and_applies_nothing() {
+    let world = World::new();
+    let before = world.tree();
+    let output = world.run(&["install", "--agents", "cursor", "--json"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("confirmation_required"),
+        "{}",
+        stderr(&output)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["confirmationRequired"], true, "{plan:#}");
+    assert_eq!(plan["applied"], Value::Null);
+    let files: Vec<&str> = plan["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files.len(), 2, "{plan:#}");
+    assert!(plan["files"][0]["diff"].as_str().unwrap().contains("+"));
+    assert_eq!(world.tree(), before, "nothing applied");
+}
