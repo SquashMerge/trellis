@@ -320,13 +320,42 @@ struct Driver {
 /// (running the build scripts and building the proc macros again) picks up.
 #[derive(Default)]
 struct BuildInputs {
+    /// Every local package's root: Cargo discovers targets there by file name.
+    packages: Vec<AbsPathBuf>,
     /// Directories any of whose files is an input.
     dirs: Vec<AbsPathBuf>,
     /// Files or directories a build script names with `rerun-if-changed`.
     paths: Vec<AbsPathBuf>,
 }
 
+/// Whether `relative`, a path inside a package root, is where Cargo discovers a target by its
+/// name alone: a build script, the library or binary root, or a `src/bin`, `examples`, `tests`
+/// or `benches` target. Adding or removing one changes the package's targets, and so the crate
+/// graph a server loaded, without a manifest change.
+fn discovered_target(relative: &str) -> bool {
+    let parts: Vec<&str> = relative.split('/').collect();
+    match parts.as_slice() {
+        ["build.rs"] | ["src", "main.rs"] | ["src", "lib.rs"] => true,
+        ["src", "bin", file] | ["examples", file] | ["tests", file] | ["benches", file] => {
+            file.ends_with(".rs")
+        }
+        ["src", "bin", _, "main.rs"]
+        | ["examples", _, "main.rs"]
+        | ["tests", _, "main.rs"]
+        | ["benches", _, "main.rs"] => true,
+        _ => false,
+    }
+}
+
 impl BuildInputs {
+    /// Whether adding or removing `path` adds or removes a target Cargo discovers by name.
+    fn discovers(&self, path: &vfs::AbsPath) -> bool {
+        self.packages.iter().any(|package| {
+            path.strip_prefix(package)
+                .is_some_and(|relative| discovered_target(relative.as_str()))
+        })
+    }
+
     fn contains(&self, path: &vfs::AbsPath) -> bool {
         self.dirs
             .iter()
@@ -369,6 +398,7 @@ fn build_inputs(cargo: &project_model::CargoWorkspace, target_dir: &vfs::AbsPath
         if !data.is_local {
             continue;
         }
+        inputs.packages.push(root(package));
         let kinds: Vec<TargetKind> = data
             .targets
             .iter()
@@ -1018,6 +1048,13 @@ impl Driver {
                 return Some(format!("build input {relative}"));
             }
         }
+        // A target Cargo discovers by file name, such as a new `build.rs`, changes the crate
+        // graph and the build scripts without a manifest change.
+        for relative in request.added.iter().chain(&request.deleted) {
+            if self.build_inputs.discovers(&self.absolute(relative)) {
+                return Some(format!("target added or removed {relative}"));
+            }
+        }
         for relative in &request.changed {
             let Some(file_id) = self.file_id(relative) else {
                 continue;
@@ -1135,4 +1172,35 @@ impl Driver {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discovered_target;
+
+    #[test]
+    fn targets_cargo_discovers_by_name() {
+        for path in [
+            "build.rs",
+            "src/main.rs",
+            "src/lib.rs",
+            "src/bin/tool.rs",
+            "src/bin/tool/main.rs",
+            "examples/demo.rs",
+            "tests/it.rs",
+            "tests/suite/main.rs",
+            "benches/b.rs",
+        ] {
+            assert!(discovered_target(path), "{path}");
+        }
+        for path in [
+            "src/util.rs",
+            "src/bin/tool/helper.rs",
+            "tests/common/mod.rs",
+            "build/x.rs",
+            "examples/readme.md",
+        ] {
+            assert!(!discovered_target(path), "{path}");
+        }
+    }
 }

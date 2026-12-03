@@ -54,5 +54,21 @@
    ]
   },
   "expect": "delta"
+ },
+ {
+  "id": 4,
+  "kind": "build script added",
+  "expect": "reload",
+  "add": {
+   "app/build.rs": "fn main() {\n    println!(\"cargo:rustc-cfg=extra\");\n}\n"
+  }
+ },
+ {
+  "id": 5,
+  "kind": "build script removed",
+  "expect": "reload",
+  "delete": [
+   "gen/build.rs"
+  ]
  }
 ]

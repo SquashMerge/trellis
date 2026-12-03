@@ -29,8 +29,9 @@ usage:
   harness.py --driver BIN --toolchain 1.99.1 --out RESULT.json --scratch DIR
              --corpus NAME=PATH[:STEPS.json] ... [--generate NAME=COUNT] [--timeout SECS]
 
-STEPS.json is a list of {"id", "kind", "files": {path: [[start, end, text], ...]}, "expect"?},
-byte offsets into the base text (`edits.py` writes them). `--generate` makes COUNT steps from
+STEPS.json is a list of {"id", "kind", "files": {path: [[start, end, text], ...]}, "add"?:
+{path: text}, "delete"?: [path], "expect"?}: byte offsets into the base text of edited files
+(`edits.py` writes them), files the step creates, and files it removes. `--generate` makes COUNT steps from
 the base index instead. The result also records warm-up, resident set sizes and each step's
 edit-to-emission time, and holds no host paths.
 """
@@ -418,7 +419,7 @@ class Corpus:
         full["artifact"].unlink()
         base_text = {}
         for step in steps:
-            for path in step["files"]:
+            for path in list(step.get("files", {})) + list(step.get("delete", [])):
                 base_text.setdefault(path, (self.worktree / path).read_bytes())
         timings = []
         for step in steps:
@@ -439,8 +440,11 @@ class Corpus:
     def run_step(self, step, base_text, cli_docs, base_cli, timings):
         sid = step.get("id")
         self.apply(step, base_text)
-        rust, others = split(step["files"])
-        reply = self.request("delta", changed=rust, others=others)
+        rust, others = split(step.get("files", {}))
+        added, added_others = split(step.get("add", {}))
+        deleted, deleted_others = split(step.get("delete", []))
+        others = sorted(others + added_others + deleted_others)
+        reply = self.request("delta", changed=rust, added=added, deleted=deleted, others=others)
         # Without an expectation any outcome passes on equality; a reload is legitimate for an
         # edit that happens to touch a build input.
         expect = step.get("expect")
@@ -467,7 +471,7 @@ class Corpus:
             self.fail("step {0} ({1}) restarted the driver".format(sid, step.get("kind")))
         reply["artifact"].unlink()
         self.revert(step, base_text)
-        back = self.request("delta", changed=rust, others=others)
+        back = self.request("delta", changed=rust, added=deleted, deleted=added, others=others)
         if back.get("reloaded") or back["mode"] == "full":
             self.check_full(back["artifact"], base_cli, "revert {0}".format(sid))
         else:
@@ -475,7 +479,8 @@ class Corpus:
         back["artifact"].unlink()
         cli.unlink()
         self.record["steps"].append(row)
-        print("step {0} {1} {2} {3} {4:.3f}s".format(sid, step.get("kind"), sorted(step["files"]), mode, reply["wall"]), flush=True)
+        touched = sorted(list(step.get("files", {})) + list(step.get("add", {})) + list(step.get("delete", [])))
+        print("step {0} {1} {2} {3} {4:.3f}s".format(sid, step.get("kind"), touched, mode, reply["wall"]), flush=True)
 
     def load_steps(self, base_cli):
         if self.steps_path:
@@ -489,15 +494,24 @@ class Corpus:
         return json.loads(out.read_text())
 
     def apply(self, step, base_text):
-        for path, splices in step["files"].items():
+        for path, splices in step.get("files", {}).items():
             data = base_text[path]
             for start, end, text in sorted(splices, key=lambda splice: -splice[0]):
                 data = data[:start] + text.encode() + data[end:]
             (self.worktree / path).write_bytes(data)
+        for path, text in step.get("add", {}).items():
+            if (self.worktree / path).exists():
+                raise HarnessError("step adds {0}, which exists".format(path))
+            (self.worktree / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.worktree / path).write_text(text)
+        for path in step.get("delete", []):
+            (self.worktree / path).unlink()
 
     def revert(self, step, base_text):
-        for path in step["files"]:
+        for path in list(step.get("files", {})) + list(step.get("delete", [])):
             (self.worktree / path).write_bytes(base_text[path])
+        for path in step.get("add", {}):
+            (self.worktree / path).unlink()
 
 
 def split(files):

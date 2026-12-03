@@ -215,6 +215,40 @@ fn an_emitted_document_without_its_echo_fails_the_use() {
     an_unechoed_artifact_fails_the_use(json!({"missingEcho": "javascript/u00001.js"}));
 }
 
+/// A captured document of another language, which a build script may read, reaches the driver
+/// through the daemon: the request lists it in `others` (#1419 review). The driver decides
+/// whether it is a build input.
+#[test]
+fn a_captured_document_of_another_language_reaches_the_driver() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    // A Python document is not the stub's language: its change alone is not due.
+    edit(&world, "names.py", "NAMES = [\"one\"]\n");
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    mode(
+        &world,
+        None,
+        json!({"delta": {"emit": artifact, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    let requests = requests(&world);
+    assert_eq!(requests[1]["changed"], json!([path]), "{}", requests[1]);
+    assert_eq!(
+        requests[1]["others"],
+        json!(["names.py"]),
+        "{}",
+        requests[1]
+    );
+}
+
 /// A driver that asks for a new server (a build-script or proc-macro input changed) is stopped,
 /// not as a failure, and the run's use goes to a new server.
 #[test]
