@@ -851,6 +851,7 @@ impl ArchitectureCore {
                                 snapshot,
                                 wrappers,
                                 &apps,
+                                references.rust_crates(),
                                 &mut work,
                                 parts.as_deref(),
                                 versions.as_deref(),

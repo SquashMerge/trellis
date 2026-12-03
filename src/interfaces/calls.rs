@@ -749,7 +749,15 @@ mod tests {
     use crate::references::{DocumentInput, Snapshot};
     use std::sync::{Arc, atomic::AtomicBool};
 
+    /// `files`, each crate a Cargo workspace member that binds every client crate (#1274).
     fn snapshot(files: &[(&str, &str)]) -> Snapshot {
+        let mut shot = bare_snapshot(files);
+        crate::interfaces::bind_client_crates(&mut shot);
+        shot
+    }
+
+    /// `files` with no manifest.
+    fn bare_snapshot(files: &[(&str, &str)]) -> Snapshot {
         let root = tempfile::tempdir().unwrap();
         for (path, text) in files {
             let path = root.path().join(path);
@@ -1730,24 +1738,43 @@ impl Api { fn g(&self) { self.client.get("/two-structs"); } }
     #[test]
     fn an_exhausted_budget_while_reading_reqwest_calls_is_typed() {
         let shot = snapshot(&[("client/src/lib.rs", REQWEST_CLIENT)]);
+        let crates = crate::interfaces::rust_crates_for_tests(&shot);
         let mut work = Work::new(REQWEST_CLIENT.len() - 1);
-        let error = crate::interfaces::rust_calls::extract(&shot, false, &mut work, &mut || Ok(()))
-            .err()
-            .unwrap();
+        let error = crate::interfaces::rust_calls::extract(
+            &shot,
+            &crates,
+            false,
+            &mut work,
+            &mut || Ok(()),
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.to_string(), crate::interfaces::BUDGET);
         // The source, then each substituted constant or literal (#867 review).
         let substituted = "http://localhost:8080/health".len() + 4 * "http://localhost:8080".len();
         let mut work = Work::new(REQWEST_CLIENT.len() + substituted);
         assert_eq!(
-            crate::interfaces::rust_calls::extract(&shot, false, &mut work, &mut || Ok(()))
-                .unwrap()
-                .len(),
+            crate::interfaces::rust_calls::extract(
+                &shot,
+                &crates,
+                false,
+                &mut work,
+                &mut || Ok(())
+            )
+            .unwrap()
+            .len(),
             13
         );
         let mut work = Work::new(REQWEST_CLIENT.len() + substituted - 1);
-        let error = crate::interfaces::rust_calls::extract(&shot, false, &mut work, &mut || Ok(()))
-            .err()
-            .unwrap();
+        let error = crate::interfaces::rust_calls::extract(
+            &shot,
+            &crates,
+            false,
+            &mut work,
+            &mut || Ok(()),
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.to_string(), crate::interfaces::BUDGET);
     }
 
@@ -1776,8 +1803,10 @@ impl Api { fn g(&self) { self.client.get("/two-structs"); } }
             "{P}".repeat(50)
         );
         let shot = snapshot(&[("client/src/lib.rs", &client)]);
+        let crates = crate::interfaces::rust_crates_for_tests(&shot);
         let error = crate::interfaces::rust_calls::extract(
             &shot,
+            &crates,
             false,
             &mut Work::new(client.len() * 4),
             &mut || Ok(()),
@@ -1787,6 +1816,7 @@ impl Api { fn g(&self) { self.client.get("/two-structs"); } }
         assert_eq!(error.to_string(), crate::interfaces::BUDGET);
         let calls = crate::interfaces::rust_calls::extract(
             &shot,
+            &crates,
             false,
             &mut Work::new(usize::MAX),
             &mut || Ok(()),

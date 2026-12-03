@@ -171,3 +171,79 @@ owner = "file"
     );
     assert!(!text.contains("a.test.js"), "{endpoints}");
 }
+
+/// #1274 acceptances 1 and 3 through a published index: Rust `reqwest` calls of a crate whose
+/// own manifest binds `reqwest` are client sites. `trellis_endpoints` lists them against the
+/// route, and two files calling it deviate under `owner = "file"`.
+#[test]
+fn rust_client_calls_are_endpoint_sites_through_the_core() {
+    let call = |name: &str| {
+        format!(
+            "use reqwest::Client;\npub async fn {name}(client: &Client) {{ client.get(\"/api/items/42\").send().await; }}\n"
+        )
+    };
+    let (a, b) = (call("a"), call("b"));
+    let (_state, _root, store, pin) = fixture(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"server\", \"cli\"]\n",
+        ),
+        (
+            "server/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "server/src/main.rs",
+            "async fn item() {}\nfn router() -> Router { Router::new().route(\"/api/items/{id}\", get(item)) }\nfn main() {}\n",
+        ),
+        (
+            "cli/Cargo.toml",
+            "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n[dependencies]\nreqwest = \"0.12\"\n",
+        ),
+        ("cli/src/lib.rs", "mod a;\nmod b;\n"),
+        ("cli/src/a.rs", &a),
+        ("cli/src/b.rs", &b),
+        (
+            ".trellis/rules.toml",
+            r#"version = 1
+[layers.server]
+order = 1
+paths = ["server/**"]
+[layers.cli]
+order = 2
+paths = ["cli/**"]
+[[centralize]]
+id = "one-owner"
+resources = ["endpoint"]
+owner = "file"
+"#,
+        ),
+    ]);
+    let check = read(&store, "check", json!({"expectedBasis":pin}));
+    let endpoint = json!({"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"});
+    assert_eq!(
+        rows(&check, "instances"),
+        vec![
+            (
+                "cli/src/a.rs".to_owned(),
+                endpoint.clone(),
+                "deviates".to_owned()
+            ),
+            (
+                "cli/src/b.rs".to_owned(),
+                endpoint.clone(),
+                "deviates".to_owned()
+            ),
+        ],
+        "{check}"
+    );
+    let endpoints = read(&store, "endpoints", json!({"expectedBasis":pin}));
+    assert_eq!(endpoints["extracted"], true, "{endpoints}");
+    let text = endpoints.to_string();
+    assert!(
+        text.contains("/api/items/{id}")
+            && text.contains("cli/src/a.rs")
+            && text.contains("cli/src/b.rs"),
+        "{endpoints}"
+    );
+}

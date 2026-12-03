@@ -539,6 +539,7 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
   path is what follows the host of an `http://` or `https://` URL (`/` when there is none), or the text itself when it starts
   with `/`; a URL that starts with a substitution, or anything else, is unreadable and
   `unresolved`. The path is cut at `?` or `#` and split as above.
+  *Amended by [#1274: Rust HTTP clients as endpoint client sites](amendments/architecture-view/1274-rust-http-clients.md): a call counts only when its crate is a proved external package of the calling crate; `ureq` and `hyper` builders are read too, `TRACE` and exact uppercase string methods are read.*
 - **Python clients (#856).** Read in production Python documents that mention `requests` or
   `httpx`:
   - `requests.get/post/put/delete/patch/head/options(url)` and `requests.request(method,

@@ -431,6 +431,26 @@ impl Catalog {
             - self.statement_macros.len()
     }
 
+    /// Each document a unique, witnessed module chain reaches from one crate root, with that
+    /// root's document (#1274): the crate whose extern prelude the document's file scope
+    /// reads, as `external_binding` reads it.
+    pub(super) fn crate_roots(&self) -> Vec<(usize, usize)> {
+        self.files
+            .iter()
+            .filter_map(|(&document, &scope)| {
+                let module = self.scopes[scope].module;
+                if self.ambiguous.contains(&module) {
+                    return None;
+                }
+                let roots = self.roots.get(&module)?;
+                let (Some(&root), 1) = (roots.first(), roots.len()) else {
+                    return None;
+                };
+                Some((document, self.scopes[root].document))
+            })
+            .collect()
+    }
+
     fn empty() -> Self {
         Self {
             scopes: Vec::new(),

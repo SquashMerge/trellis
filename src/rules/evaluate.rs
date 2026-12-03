@@ -273,7 +273,7 @@ fn evaluate_with_layers_workers<'a>(
 ) -> Result<Evaluation<'a>> {
     let base = prepare_with_workers(config, snapshot, paths, check, workers)?;
     // #1273: a resource rule reads the snapshot's interfaces, extracted for this request.
-    let interfaces = super::centralize::extract(config, &base, snapshot, check)?;
+    let interfaces = super::centralize::extract(config, &base, snapshot, refs, check)?;
     evaluate_prepared(config, &base, refs, interfaces.as_ref(), paths, check)
 }
 

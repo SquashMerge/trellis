@@ -175,10 +175,12 @@ pub(super) fn file_modules(
 
 /// The interfaces a read without an architecture core evaluates with (#1273): extracted here,
 /// with their test calls, when the file has a resource rule; `None` otherwise.
+/// `refs` gives the Rust documents' crate bindings (#1274), checkout-wide whatever it selects.
 pub(crate) fn extract(
     config: &Config,
     base: &RulesBase,
     snapshot: &crate::references::Snapshot,
+    refs: &crate::references::Projection,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Option<Extraction>> {
     if !config.has_resource_rules() {
@@ -207,7 +209,15 @@ pub(crate) fn extract(
     };
     Ok(Some(
         crate::interfaces::extract_keeping(
-            snapshot, wrappers, &apps, &mut work, None, None, true, check,
+            snapshot,
+            wrappers,
+            &apps,
+            &refs.rust_crates,
+            &mut work,
+            None,
+            None,
+            true,
+            check,
         )?
         .0,
     ))

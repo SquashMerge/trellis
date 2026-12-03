@@ -1145,7 +1145,7 @@ impl Bound {
 
 /// The external packages each proved Cargo crate root binds, from its own member's
 /// captured manifest (#1265). Path dependencies are in-repo crates, not packages.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RustPackages {
     /// Each crate root's bindings, by source set and root file: an index into `bindings`.
     roots: BTreeMap<(String, String), usize>,

@@ -1,29 +1,100 @@
-//! Rust client calls (#858): `reqwest` requests whose URL is a literal, a `format!` with a
-//! readable path, or a same-document string constant. Anything else is an unreadable path.
+//! Rust client calls (#858, #1274): `reqwest`, `ureq` and `hyper` requests whose URL is a
+//! literal, a `format!` with a readable path, or a same-document string constant. Anything
+//! else is an unreadable path. Each call's crate must be a proved external package of the
+//! document's own crate ([`proved`]).
 use super::calls::client_segments;
-use super::js::verb;
-use super::{
-    CallRole, ClientCall, LineIndex, charge, comment, routes::path_verb, test_span,
-    under_test_support,
-};
+use super::{CallRole, ClientCall, LineIndex, charge, comment, test_span, under_test_support};
 use crate::native_evidence::Range;
-use crate::references::{DocumentInput, callers::Callers, walk, work::Work};
+use crate::references::{DocumentInput, RustCrates, callers::Callers, walk, work::Work};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
+/// The client crates read, by the name their own Cargo package and extern prelude name share.
+pub(super) const CRATES: [&str; 3] = ["reqwest", "ureq", "hyper"];
+/// The methods a Rust client call can name (#1274): `TRACE` is read, `CONNECT` is not.
+const METHODS: [&str; 8] = [
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE",
+];
 /// The request builders of a `reqwest` client that take only the URL.
 const BUILDERS: [&str; 6] = ["get", "post", "put", "delete", "patch", "head"];
+/// The `ureq` free functions and agent methods that take only the URL (ureq 2 and 3), and
+/// the `hyper::Request` constructors that do. `connect` is a call with no readable method.
+const URL_BUILDERS: [&str; 9] = [
+    "get", "post", "put", "delete", "patch", "head", "options", "trace", "connect",
+];
 /// The free functions that send a `GET`.
 const FREE: [&str; 2] = ["reqwest::get", "reqwest::blocking::get"];
 /// Stands for a substitution while a URL is assembled.
 pub(super) const UNKNOWN: char = '\0';
 
-/// The `reqwest` calls of every production Rust document, and with `keep_tests` (#1273) the
-/// test calls too, each with its role.
+/// A client crate's type, as a document names it (#1274).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Type {
+    /// `reqwest::Client` or `reqwest::blocking::Client`.
+    Reqwest,
+    /// `ureq::Agent`.
+    Agent,
+    /// `ureq::AgentBuilder` (ureq 2).
+    AgentBuilder,
+    /// `hyper::Request`, whose builder chains are read; never a receiver.
+    Request,
+}
+
+impl Type {
+    /// The crate whose proof the type needs.
+    fn krate(self) -> &'static str {
+        match self {
+            Self::Reqwest => "reqwest",
+            Self::Agent | Self::AgentBuilder => "ureq",
+            Self::Request => "hyper",
+        }
+    }
+}
+
+/// The types a top-level import names, by crate and the imported name's last segment.
+const IMPORTED: [(&str, &str, Type); 4] = [
+    ("reqwest", "Client", Type::Reqwest),
+    ("ureq", "Agent", Type::Agent),
+    ("ureq", "AgentBuilder", Type::AgentBuilder),
+    ("hyper", "Request", Type::Request),
+];
+/// The types written as full paths.
+const PATHS: [(&str, Type); 6] = [
+    ("reqwest::Client", Type::Reqwest),
+    ("reqwest::blocking::Client", Type::Reqwest),
+    ("ureq::Agent", Type::Agent),
+    ("ureq::AgentBuilder", Type::AgentBuilder),
+    ("hyper::Request", Type::Request),
+    ("hyper::http::Request", Type::Request),
+];
+
+/// The proved-identity gate (#1274), the one place it is decided: whether the client crate
+/// `name` is, in `doc`, the external package of that name. The document's crate, reached
+/// through a proved module chain, must bind it by its own manifest (#1265), and nothing in
+/// the document may declare the name itself (an item, an import, or an `extern crate` alias),
+/// which could make a path through it name something else.
+fn proved(
+    crates: &RustCrates,
+    doc: &DocumentInput,
+    declared: &BTreeMap<&str, usize>,
+    name: &str,
+) -> bool {
+    crates.binds(&doc.key, name) && !declared.contains_key(name)
+}
+
+/// A method as a builder names it, after uppercasing: `None` for `connect`.
+fn builder_method(name: &str) -> Option<&'static str> {
+    let upper = name.to_ascii_uppercase();
+    METHODS.iter().copied().find(|method| *method == upper)
+}
+
+/// The client calls of every production Rust document, and with `keep_tests` (#1273) the
+/// test calls too, each with its role. `crates` proves each call's crate ([`proved`]).
 pub(super) fn extract(
     snapshot: &crate::references::Snapshot,
+    crates: &RustCrates,
     keep_tests: bool,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
@@ -36,9 +107,39 @@ pub(super) fn extract(
         }
         charge(work, doc.file.text.len())?;
         let tree = super::parse(doc, &tree_sitter_rust::LANGUAGE.into(), check)?;
-        collect(doc, tree.root_node(), keep_tests, &mut found, work, check)?;
+        collect(
+            doc,
+            tree.root_node(),
+            crates,
+            keep_tests,
+            &mut found,
+            work,
+            check,
+        )?;
     }
     Ok(found)
+}
+
+/// What `extract` reads of `crates` (#1315): each read document's bound client crates.
+pub(super) fn proof_inputs(
+    snapshot: &crate::references::Snapshot,
+    crates: &RustCrates,
+    keep_tests: bool,
+) -> String {
+    let mut inputs = String::new();
+    for doc in &snapshot.documents {
+        if reads(snapshot, doc, keep_tests) {
+            for name in CRATES {
+                if crates.binds(&doc.key, name) {
+                    inputs.push_str(&format!(
+                        "{}\0{}\0{name}\n",
+                        doc.key.source_set_id, doc.key.path
+                    ));
+                }
+            }
+        }
+    }
+    inputs
 }
 
 /// Whether `extract` reads this document.
@@ -52,15 +153,17 @@ pub(super) fn reads(
         && (keep_tests || !super::test_file(doc))
 }
 
-/// Whether a Rust document can make `reqwest` calls.
+/// Whether a Rust document can make client calls: it spells a client crate's name.
 fn candidate(doc: &DocumentInput) -> bool {
-    doc.key.language == "rust" && doc.file.text.contains("reqwest")
+    doc.key.language == "rust" && CRATES.iter().any(|name| doc.file.text.contains(name))
 }
 
-/// The `reqwest` calls of one document, in source order.
+/// The client calls of one document, in source order.
+#[allow(clippy::too_many_arguments)]
 fn collect(
     doc: &DocumentInput,
     root: Node<'_>,
+    crates: &RustCrates,
     keep_tests: bool,
     found: &mut Vec<ClientCall>,
     work: &mut Work,
@@ -69,7 +172,7 @@ fn collect(
     let document = Document {
         source: &doc.file.text,
         constants: BTreeMap::new(),
-        clients: BTreeSet::new(),
+        clients: BTreeMap::new(),
         fields: BTreeMap::new(),
         bindings: BTreeMap::new(),
         globs: Vec::new(),
@@ -86,8 +189,8 @@ fn collect(
     // How often each type-namespace name is declared anywhere in the document, and the
     // names a top-level `use reqwest::..` gives the client (#910, precision over recall).
     let mut declared: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut imported = BTreeSet::new();
-    let mut fields: BTreeMap<&str, (usize, bool, Option<&str>)> = BTreeMap::new();
+    let mut imported = BTreeMap::new();
+    let mut fields: BTreeMap<&str, (usize, Option<Type>, Option<&str>)> = BTreeMap::new();
     let mut globs = Vec::new();
     let mut top_glob = false;
     let mut field_nodes = Vec::new();
@@ -140,9 +243,18 @@ fn collect(
                 let top = node.parent().is_some_and(|parent| parent.id() == root.id());
                 for (name, client) in document.imports(node) {
                     *declared.entry(name).or_default() += 1;
-                    if client && top {
-                        imported.insert(name);
+                    if let (Some(client), true) = (client, top) {
+                        imported.insert(name, client);
                     }
+                }
+            }
+            // `extern crate a as b;` binds `b` (#1274); `extern crate a;` binds `a` to itself.
+            "extern_crate_declaration" => {
+                let name = node.child_by_field_name("name").map(|n| document.text(n));
+                if let Some(alias) = node.child_by_field_name("alias").map(|n| document.text(n))
+                    && name != Some(alias)
+                {
+                    *declared.entry(alias).or_default() += 1;
                 }
             }
             // Every name anywhere in a generic parameter list, bounds included.
@@ -178,7 +290,7 @@ fn collect(
     let document = Document {
         clients: imported
             .into_iter()
-            .filter(|name| !local_glob && declared.get(name) == Some(&1))
+            .filter(|(name, _)| !local_glob && declared.get(name) == Some(&1))
             .collect(),
         ..document
     };
@@ -191,7 +303,7 @@ fn collect(
         if let Some(name) = field.child_by_field_name("name") {
             let client = field
                 .child_by_field_name("type")
-                .is_some_and(|ty| document.client_type(ty));
+                .and_then(|ty| document.client_type(ty));
             let owner = field
                 .parent()
                 .and_then(|list| list.parent())
@@ -200,9 +312,8 @@ fn collect(
                 .map(|owner| document.text(owner));
             let entry = fields
                 .entry(document.text(name))
-                .or_insert((0, true, owner));
+                .or_insert((0, client, owner));
             entry.0 += 1;
-            entry.1 &= client;
         }
     }
     let document = Document {
@@ -210,7 +321,8 @@ fn collect(
             .into_iter()
             .filter_map(|(name, (count, client, owner))| {
                 let owner = owner.filter(|owner| !top_glob && declared.get(owner) == Some(&1))?;
-                (count == 1 && client).then_some((name, owner))
+                let client = client.filter(|client| *client != Type::Request)?;
+                (count == 1).then_some((name, (owner, client)))
             })
             .collect(),
         bindings,
@@ -245,9 +357,16 @@ fn collect(
         if role != CallRole::Production && !keep_tests {
             continue;
         }
-        let Some((method, url)) = document.request(node) else {
+        let request = match document.request(node) {
+            Some(request) => Some(request),
+            None => document.hyper(node, check)?,
+        };
+        let Some((krate, method, url)) = request else {
             continue;
         };
+        if !proved(crates, doc, &declared, krate) {
+            continue;
+        }
         let visible = !modules
             .iter()
             .any(|module| module.start <= range.start && range.end <= module.end);
@@ -281,12 +400,12 @@ struct Document<'a> {
     source: &'a str,
     /// Same-document `const` and `static` strings, each name declared once.
     constants: BTreeMap<String, String>,
-    /// The names a top-level `use reqwest::..` gives the client that nothing else in the
-    /// document declares.
-    clients: BTreeSet<&'a str>,
-    /// The field names declared once in the document, with the client type, each with the
-    /// struct that declares it.
-    fields: BTreeMap<&'a str, &'a str>,
+    /// The names a top-level import of a client crate gives a client type that nothing else
+    /// in the document declares, with that type.
+    clients: BTreeMap<&'a str, Type>,
+    /// The field names declared once in the document, with a client type, each with the
+    /// struct that declares it and that type.
+    fields: BTreeMap<&'a str, (&'a str, Type)>,
     /// Every pattern that binds each name: a parameter, `let`, closure parameter, `match`,
     /// `if let`, `while let` or `for` pattern, an import, or a named item.
     bindings: BTreeMap<&'a str, Vec<Node<'a>>>,
@@ -327,29 +446,42 @@ impl<'a> Document<'a> {
         (!text.contains(UNKNOWN)).then_some(text)
     }
 
-    /// The method and URL argument of a `reqwest` request. The method is `None` when it
-    /// cannot be read.
-    fn request(&self, call: Node<'a>) -> Option<(Option<&'static str>, Node<'a>)> {
+    /// The crate, method and URL argument of a `reqwest` or `ureq` request. The method is
+    /// `None` when it cannot be read.
+    fn request(&self, call: Node<'a>) -> Option<(&'static str, Option<&'static str>, Node<'a>)> {
         let function = call.child_by_field_name("function")?;
         let arguments = Self::arguments(call);
         match function.kind() {
             "scoped_identifier" => {
                 let path: String = self.text(function).split_whitespace().collect();
-                match &arguments[..] {
-                    [url] if FREE.contains(&path.as_str()) => Some((Some("GET"), *url)),
+                let path = path.trim_start_matches("::");
+                if FREE.contains(&path)
+                    && let [url] = arguments[..]
+                {
+                    return Some(("reqwest", Some("GET"), url));
+                }
+                match (path.strip_prefix("ureq::")?, &arguments[..]) {
+                    (builder, [url]) if URL_BUILDERS.contains(&builder) => {
+                        Some(("ureq", builder_method(builder), *url))
+                    }
+                    ("request", [method, url]) => Some(("ureq", self.method(*method), *url)),
                     _ => None,
                 }
             }
             "field_expression" => {
                 let field = self.text(function.child_by_field_name("field")?);
-                if !self.client(function.child_by_field_name("value")?) {
-                    return None;
-                }
+                let client = self.client(function.child_by_field_name("value")?)?;
+                let builders: &[&str] = match client {
+                    Type::Reqwest => &BUILDERS,
+                    Type::Agent => &URL_BUILDERS,
+                    Type::AgentBuilder | Type::Request => return None,
+                };
                 match (field, &arguments[..]) {
-                    (builder, [url]) if BUILDERS.contains(&builder) => Some((verb(builder), *url)),
+                    (builder, [url]) if builders.contains(&builder) => {
+                        Some((client.krate(), builder_method(builder), *url))
+                    }
                     ("request", [method, url]) => {
-                        let method: String = self.text(*method).split_whitespace().collect();
-                        Some((path_verb(method.trim_start_matches('&')), *url))
+                        Some((client.krate(), self.method(*method), *url))
                     }
                     _ => None,
                 }
@@ -358,17 +490,112 @@ impl<'a> Document<'a> {
         }
     }
 
-    /// Every name a `use` declaration binds, and whether it is the client: rooted at
-    /// `reqwest` and naming `Client`, aliased or not (`Client`, `Client as Http`). A glob
-    /// binds no name it can be known by.
-    fn imports(&self, declaration: Node<'a>) -> Vec<(&'a str, bool)> {
+    /// A method argument (#1274): a path ending in `Method::M`, looked through `&`, or a string
+    /// literal that is exactly one of the methods, uppercase as HTTP spells them. Anything
+    /// else (`Method::from_bytes(..)`, `.parse()`, a variable) is `None`.
+    fn method(&self, argument: Node<'a>) -> Option<&'static str> {
+        if let Some(text) = self.literal(argument) {
+            return METHODS.iter().copied().find(|method| *method == text);
+        }
+        let text: String = self.text(argument).split_whitespace().collect();
+        let mut parts = text.trim_start_matches('&').rsplit("::");
+        let last = parts.next()?;
+        let method = METHODS.iter().copied().find(|method| *method == last)?;
+        (parts.next() == Some("Method")).then_some(method)
+    }
+
+    /// The method and URI of a `hyper::Request` builder chain (#1274), read at the chain's
+    /// outermost call: `Request::builder()` with its `.method(..)`, `GET` without one, and
+    /// its `.uri(..)`; or `Request::get(uri)` and the other constructors, each a method. The
+    /// last `.method(..)` or `.uri(..)` of the chain wins. A chain without a URI, such as a
+    /// builder bound to a name and finished later, is not read.
+    #[allow(clippy::type_complexity)]
+    fn hyper(
+        &self,
+        call: Node<'a>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<(&'static str, Option<&'static str>, Node<'a>)>> {
+        if !outermost(call) {
+            return Ok(None);
+        }
+        let mut method = None;
+        let mut uri = None;
+        let mut node = call;
+        loop {
+            check()?;
+            match node.kind() {
+                "call_expression" => {
+                    let Some(function) = node.child_by_field_name("function") else {
+                        return Ok(None);
+                    };
+                    let arguments = Self::arguments(node);
+                    match function.kind() {
+                        "field_expression" => {
+                            let (Some(field), Some(value)) = (
+                                function.child_by_field_name("field"),
+                                function.child_by_field_name("value"),
+                            ) else {
+                                return Ok(None);
+                            };
+                            match (self.text(field), &arguments[..]) {
+                                ("method", [argument]) if method.is_none() => {
+                                    method = Some(self.method(*argument));
+                                }
+                                ("uri", [argument]) if uri.is_none() => uri = Some(*argument),
+                                _ => {}
+                            }
+                            node = value;
+                        }
+                        "scoped_identifier" => {
+                            let (Some(path), Some(name)) = (
+                                function.child_by_field_name("path"),
+                                function.child_by_field_name("name"),
+                            ) else {
+                                return Ok(None);
+                            };
+                            if self.client_type(path) != Some(Type::Request) {
+                                return Ok(None);
+                            }
+                            let (made, written) = match (self.text(name), &arguments[..]) {
+                                ("builder", []) => (Some("GET"), None),
+                                (builder, [argument]) if URL_BUILDERS.contains(&builder) => {
+                                    (builder_method(builder), Some(*argument))
+                                }
+                                _ => return Ok(None),
+                            };
+                            return Ok(uri
+                                .or(written)
+                                .map(|uri| ("hyper", method.unwrap_or(made), uri)));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                "try_expression" | "parenthesized_expression" => match node.named_child(0) {
+                    Some(inner) => node = inner,
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// Every name a `use` declaration binds, and the client type it names: a name rooted at
+    /// a client crate whose imported item is that crate's client type (`Client`, or the
+    /// alias of `Client as Http`, from `reqwest`). A glob binds no name it can be known by.
+    fn imports(&self, declaration: Node<'a>) -> Vec<(&'a str, Option<Type>)> {
         let Some(argument) = declaration.child_by_field_name("argument") else {
             return Vec::new();
         };
         let path: String = self.text(argument).split_whitespace().collect();
-        let rooted = path.trim_start_matches("::").starts_with("reqwest::");
-        let client =
-            |original: &str| rooted && (original == "Client" || original.ends_with("::Client"));
+        let path = path.trim_start_matches("::");
+        let root = path.split("::").next().filter(|_| path.contains("::"));
+        let client = |original: &str| {
+            let last = original.rsplit("::").next().unwrap_or(original);
+            IMPORTED
+                .iter()
+                .find(|(krate, name, _)| root == Some(*krate) && *name == last)
+                .map(|(.., client)| *client)
+        };
         let mut names = Vec::new();
         let mut stack = vec![argument];
         while let Some(node) = stack.pop() {
@@ -376,7 +603,7 @@ impl<'a> Document<'a> {
                 "use_as_clause" => {
                     let original = node.child_by_field_name("path").map(|p| self.text(p));
                     if let Some(alias) = node.child_by_field_name("alias") {
-                        names.push((self.text(alias), original.is_some_and(client)));
+                        names.push((self.text(alias), original.and_then(client)));
                     }
                 }
                 "scoped_identifier" => {
@@ -397,43 +624,41 @@ impl<'a> Document<'a> {
         names
     }
 
-    /// Whether a written type is the `reqwest` client, seen through references:
-    /// `reqwest::Client`, `reqwest::blocking::Client`, or a name a top-level reqwest import
-    /// gives the client and nothing else in the document declares.
-    fn client_type(&self, ty: Node<'_>) -> bool {
+    /// The client type a written type is, seen through references: a full path
+    /// ([`PATHS`]), or a name a top-level import gives a client type and nothing else in the
+    /// document declares.
+    fn client_type(&self, ty: Node<'_>) -> Option<Type> {
         let mut ty = ty;
         while ty.kind() == "reference_type" {
-            let Some(inner) = ty.child_by_field_name("type") else {
-                return false;
-            };
-            ty = inner;
+            ty = ty.child_by_field_name("type")?;
         }
         let text: String = self.text(ty).split_whitespace().collect();
         let text = text.trim_start_matches("::");
-        matches!(text, "reqwest::Client" | "reqwest::blocking::Client")
-            || self.clients.contains(text)
+        PATHS
+            .iter()
+            .find(|(path, _)| *path == text)
+            .map(|(_, client)| *client)
+            .or_else(|| self.clients.get(text).copied())
     }
 
-    /// Whether a receiver is unambiguously a `reqwest` client (#910). Precision wins over
-    /// recall: a missed call is acceptable, a false one is not. The receiver is a
-    /// constructor chain ([`Self::constructed`]); `self.<field>` inside a top-level `impl`
-    /// of the top-level struct that declares the field, when that is the one field of its
-    /// name in the document, has the client type, the struct's name is declared once and
-    /// imported nowhere, and the document has no top-level glob import; or a name
-    /// bound once in its function, by a parameter or `let` written with the client type,
+    /// The client a receiver unambiguously is (#910): a `reqwest` client or a `ureq` agent.
+    /// Precision wins over recall: a missed call is acceptable, a false one is not. The
+    /// receiver is a constructor chain ([`Self::constructed`]); `self.<field>` inside a
+    /// top-level `impl` of the top-level struct that declares the field, when that is the
+    /// one field of its name in the document, has a client type, the struct's name is
+    /// declared once and imported nowhere, and the document has no top-level glob import; or
+    /// a name bound once in its function, by a parameter or `let` written with a client type,
     /// before the call. Its name says nothing.
-    fn client(&self, receiver: Node<'a>) -> bool {
+    fn client(&self, receiver: Node<'a>) -> Option<Type> {
         match receiver.kind() {
             "identifier" => self.bound_client(receiver),
             "field_expression" => {
-                let owner = receiver
+                let (owner, client) = *receiver
                     .child_by_field_name("field")
-                    .and_then(|field| self.fields.get(self.text(field)));
-                let (Some(owner), Some(value)) = (owner, receiver.child_by_field_name("value"))
-                else {
-                    return false;
-                };
-                value.kind() == "self" && self.impl_type(receiver) == Some(*owner)
+                    .and_then(|field| self.fields.get(self.text(field)))?;
+                let value = receiver.child_by_field_name("value")?;
+                (value.kind() == "self" && self.impl_type(receiver) == Some(owner))
+                    .then_some(client)
             }
             _ => self.constructed(receiver),
         }
@@ -459,11 +684,11 @@ impl<'a> Document<'a> {
         None
     }
 
-    /// Whether a name is bound exactly once in its enclosing function, before the use, by a
-    /// parameter or `let` written with the client type. Any other binding of the name in the
-    /// function (a rebinding, pattern, closure parameter, import or named item such as a
+    /// The client type of a name bound exactly once in its enclosing function, before the
+    /// use, by a parameter or `let` written with that type. Any other binding of the name in
+    /// the function (a rebinding, pattern, closure parameter, import or named item such as a
     /// block's `const`), or any glob import in the function, makes it ambiguous.
-    fn bound_client(&self, name: Node<'a>) -> bool {
+    fn bound_client(&self, name: Node<'a>) -> Option<Type> {
         let mut function = name.parent();
         while let Some(node) = function {
             if node.kind() == "function_item" {
@@ -471,9 +696,7 @@ impl<'a> Document<'a> {
             }
             function = node.parent();
         }
-        let Some(function) = function else {
-            return false;
-        };
+        let function = function?;
         let inside: Vec<_> = self
             .bindings
             .get(self.text(name))
@@ -489,75 +712,62 @@ impl<'a> Document<'a> {
             .iter()
             .any(|glob| function.start_byte() <= glob.start && glob.end <= function.end_byte());
         let [pattern] = inside[..] else {
-            return false;
+            return None;
         };
         if glob {
-            return false;
+            return None;
         }
-        let Some(binding) = pattern
-            .parent()
-            .filter(|_| pattern.kind() == "identifier" && pattern.end_byte() <= name.start_byte())
-        else {
-            return false;
-        };
-        matches!(binding.kind(), "parameter" | "let_declaration")
-            && binding
-                .child_by_field_name("type")
-                .is_some_and(|ty| self.client_type(ty))
+        let binding = pattern.parent().filter(|_| {
+            pattern.kind() == "identifier" && pattern.end_byte() <= name.start_byte()
+        })?;
+        if !matches!(binding.kind(), "parameter" | "let_declaration") {
+            return None;
+        }
+        self.client_type(binding.child_by_field_name("type")?)
+            .filter(|client| *client != Type::Request)
     }
 
-    /// Whether an expression yields a `reqwest` client by construction, with `Client` a
-    /// client type ([`Self::client_type`]): `Client::new()`, or `Client::builder()`, any builder methods, `.build()` and then `?`,
-    /// `.unwrap()` or `.expect(..)`; each optionally followed by `.clone()`. Any other method
-    /// may change the type, so the chain is then not a client.
-    fn constructed(&self, expression: Node<'a>) -> bool {
+    /// The client an expression yields by construction, from a client type
+    /// ([`Self::client_type`]):
+    /// - `reqwest`: `Client::new()`, or `Client::builder()`, any builder methods, `.build()`
+    ///   and then `?`, `.unwrap()` or `.expect(..)`;
+    /// - `ureq` (#1274): `ureq::agent()`, `Agent::new()`, `Agent::new_with_defaults()`,
+    ///   `Agent::new_with_config(..)`, or `AgentBuilder::new()`, any builder methods and
+    ///   `.build()`;
+    ///
+    /// each optionally followed by `.clone()`. Any other method may change the type, so the
+    /// chain is then not a client.
+    fn constructed(&self, expression: Node<'a>) -> Option<Type> {
         // The steps from the receiver back to the constructor.
         let mut steps = Vec::new();
         let mut node = expression;
-        let root = loop {
+        let (client, root) = loop {
             match node.kind() {
                 "call_expression" => {
-                    let Some(function) = node.child_by_field_name("function") else {
-                        return false;
-                    };
+                    let function = node.child_by_field_name("function")?;
                     match function.kind() {
                         "field_expression" => {
-                            let (Some(field), Some(value)) = (
-                                function.child_by_field_name("field"),
-                                function.child_by_field_name("value"),
-                            ) else {
-                                return false;
-                            };
-                            steps.push(self.text(field));
-                            node = value;
+                            steps.push(self.text(function.child_by_field_name("field")?));
+                            node = function.child_by_field_name("value")?;
                         }
                         "scoped_identifier" => {
-                            let (Some(path), Some(name)) = (
-                                function.child_by_field_name("path"),
-                                function.child_by_field_name("name"),
-                            ) else {
-                                return false;
-                            };
-                            if !self.client_type(path) {
-                                return false;
+                            let path = function.child_by_field_name("path")?;
+                            let name = self.text(function.child_by_field_name("name")?);
+                            let written: String = self.text(path).split_whitespace().collect();
+                            if written.trim_start_matches("::") == "ureq" && name == "agent" {
+                                break (Type::Agent, "new");
                             }
-                            break self.text(name);
+                            break (self.client_type(path)?, name);
                         }
-                        _ => return false,
+                        _ => return None,
                     }
                 }
                 "try_expression" => {
                     steps.push("?");
-                    match node.named_child(0) {
-                        Some(inner) => node = inner,
-                        None => return false,
-                    }
+                    node = node.named_child(0)?;
                 }
-                "parenthesized_expression" => match node.named_child(0) {
-                    Some(inner) => node = inner,
-                    None => return false,
-                },
-                _ => return false,
+                "parenthesized_expression" => node = node.named_child(0)?,
+                _ => return None,
             }
         };
         #[derive(PartialEq)]
@@ -566,21 +776,27 @@ impl<'a> Document<'a> {
             Builder,
             Built,
         }
-        let mut made = match root {
-            "new" => Made::Client,
-            "builder" => Made::Builder,
-            _ => return false,
+        let (mut made, made_type) = match (client, root) {
+            (Type::Reqwest, "new") => (Made::Client, Type::Reqwest),
+            (Type::Reqwest, "builder") => (Made::Builder, Type::Reqwest),
+            (Type::Agent, "new" | "new_with_defaults" | "new_with_config") => {
+                (Made::Client, Type::Agent)
+            }
+            (Type::AgentBuilder, "new") => (Made::Builder, Type::Agent),
+            _ => return None,
         };
         for step in steps.into_iter().rev() {
             made = match (made, step) {
+                // A ureq 2 `AgentBuilder::build` returns the agent itself.
+                (Made::Builder, "build") if made_type == Type::Agent => Made::Client,
                 (Made::Builder, "build") => Made::Built,
                 (Made::Builder, step) if step != "?" => Made::Builder,
                 (Made::Built, "?" | "unwrap" | "expect") => Made::Client,
                 (Made::Client, "clone") => Made::Client,
-                _ => return false,
+                _ => return None,
             };
         }
-        made == Made::Client
+        (made == Made::Client).then_some(made_type)
     }
 
     /// A string constant declared once at the top of the document, when the call is outside
@@ -737,6 +953,30 @@ impl<'a> Document<'a> {
 fn top_level(item: Node<'_>) -> bool {
     item.parent()
         .is_some_and(|parent| parent.kind() == "source_file")
+}
+
+/// Whether a call is the outermost of its method chain: no method is called on its result,
+/// through `?` or parentheses.
+fn outermost(call: Node<'_>) -> bool {
+    let mut current = call;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "try_expression" | "parenthesized_expression" => current = parent,
+            "field_expression" => {
+                return !(parent
+                    .child_by_field_name("value")
+                    .is_some_and(|value| value.id() == current.id())
+                    && parent.parent().is_some_and(|call| {
+                        call.kind() == "call_expression"
+                            && call
+                                .child_by_field_name("function")
+                                .is_some_and(|function| function.id() == parent.id())
+                    }));
+            }
+            _ => return true,
+        }
+    }
+    true
 }
 
 /// The path of an absolute URL or a rooted path, cut at `?` or `#`, with `{}` for each

@@ -634,7 +634,8 @@ impl EvidenceResponse {
             (false, _) => None,
             (true, Some(config)) => {
                 let base = crate::rules::prepare(config, &snapshot, &mut *check)?;
-                let interfaces = crate::rules::extract_interfaces(config, &base, &snapshot, check)?;
+                let interfaces =
+                    crate::rules::extract_interfaces(config, &base, &snapshot, &references, check)?;
                 let evaluated = crate::rules::evaluate_prepared(
                     config,
                     &base,
