@@ -638,7 +638,7 @@ test("no pull-request workflow runs the ratchet lane", () => {
     triggered.push(name);
     assert.ok(!lines.some((line) => /\bratchet\b/.test(line)), `${name} names the ratchet lane`);
   }
-  assert.deepEqual(triggered, ["release-candidates.yml", "rust.yml"]);
+  assert.deepEqual(triggered, ["release-candidates.yml", "rust-analyzer-driver.yml", "rust.yml"]);
 });
 
 test("verify cancellation rechecks recorded identities after descending, without PID fallback", () => {
