@@ -623,6 +623,41 @@ class Ratchet(unittest.TestCase):
         measured, _ = RR.summarize(payload(*TREE, self.within(1), unjudged=(("src/a.rs", 4),)))
         self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
 
+    # #1267: a production file no layer covers, under `unassigned = "forbid"`.
+    UNASSIGNED = row("deviates", 0, rule="$unassigned", source="src/new.rs", destination=None,
+                     layer=None)
+
+    def test_an_unassigned_file_is_a_rule_pair_with_a_null_destination(self):
+        measured, _ = RR.summarize(payload(*TREE, self.UNASSIGNED, unassigned=["src/new.rs"]))
+        self.assertEqual(measured["deviatingReferencesByRule"],
+                         {"$unassigned": {"src/new.rs": {"null": 0}}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (2, 4))
+        self.assertEqual(measured["unlayeredPaths"], ["src/new.rs"])
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("  new deviating pair: src/new.rs -> null [rule $unassigned] "
+                      "(0 references)", lines)
+        self.assertIn("  no layer of .trellis/rules.toml covers src/new.rs", lines)
+        # The record keeps it, and the same measurement holds against it.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, measured)
+            self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
+
+    def test_a_gone_unassigned_file_is_a_named_notice_never_lost_coverage(self):
+        # Mapping the file to a layer removes the instance; its references, now judged or
+        # unknown, never make it lost coverage, since it recorded none.
+        record, _ = RR.summarize(payload(*TREE, self.UNASSIGNED, unassigned=["src/new.rs"]))
+        measured, _ = RR.summarize(payload(
+            *TREE, row("unknown", 3, destination=None, source="src/new.rs")))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "lower")
+        self.assertIn("  src/new.rs -> null [rule $unassigned]: deviating references "
+                      "recorded 0, measured 0 (gone)", lines)
+        self.assertIn("  deviatingPairs: recorded 2, measured 1", lines)
+        self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
+
     def test_the_record_with_rule_pairs_round_trips(self):
         measured, _ = RR.summarize(payload(
             *TREE, row("deviates", 2, rule="db-only-from-storage"),

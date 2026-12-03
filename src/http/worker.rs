@@ -838,11 +838,15 @@ impl DaemonState {
         }
     }
 
-    /// Hold the worker at the start of its next step until the guard drops.
+    /// Hold the worker between iterations until the guard drops. Taking it
+    /// waits for the iteration in flight, including the gc, retention or
+    /// semantic unit that follows its step, so a held worker writes nothing.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn hold_worker_for_tests(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.worker_hold.write().unwrap()
+        self.worker_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Make the next retention unit due now, and run `hook` as it begins.
@@ -1360,6 +1364,15 @@ fn worker_loop_with_wait(
             state.fail_requested_gc();
             return;
         }
+        // A test hold covers the whole iteration: the step and the gc, retention
+        // or semantic unit after it. Those units write the index too (#1486).
+        // A test that panicked while holding it has already failed; its poison
+        // must not stop the worker.
+        #[cfg(feature = "test-support")]
+        let _held = state
+            .worker_hold
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         semantic.before_foreground(&state);
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.worker_step()));
         if step.is_err() {

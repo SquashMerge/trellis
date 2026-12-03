@@ -2537,6 +2537,8 @@ async fn maintenance_never_runs_ahead_of_accepted_fifo_work() {
     // Keep the activated worker at its gate while creating genuine retention
     // debt. This store's injected clock dates only these two publications;
     // the checkout worker still owns the real queue and maintenance lanes.
+    // The hold waits for the retention pass after startup, which `ready` does
+    // not cover; that pass must not release the debt under the hold (#1486).
     let held = scheduler.hold_worker_for_tests();
     store.set_retention_clock_for_tests(1_000, 0);
     let owner = scheduler.checkout_serving_owner().unwrap();
