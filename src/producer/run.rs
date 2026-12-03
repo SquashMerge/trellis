@@ -475,7 +475,7 @@ enum Used {
 
 /// How the leased part of a use ended.
 enum Driven {
-    Produced(Produced),
+    Produced(Box<Produced>),
     /// The run was cancelled mid-use; `kept` when the server acknowledged the cancel in time.
     Cancelled {
         kept: bool,
@@ -1097,7 +1097,7 @@ impl Run<'_> {
         match self.drive(&mut lease, driver, restarted) {
             Ok(Driven::Produced(produced)) => {
                 test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET");
-                Used::Produced(Box::new((produced, lease)))
+                Used::Produced(Box::new((*produced, lease)))
             }
             // Cancelled mid-use: the server is stopped, and that stop is not a failure (#1420),
             // unless it acknowledged an in-band cancel in time (#1419 A2).
@@ -1353,10 +1353,10 @@ impl Run<'_> {
             _ => None,
         };
         // rust-analyzer's driver analysed exactly the captured revision's texts (#1419).
-        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply {
-            if driver.is_rust() {
-                resident_use::check_documents(documents, &synced.manifest)?;
-            }
+        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
+            && driver.is_rust()
+        {
+            resident_use::check_documents(documents, &synced.manifest)?;
         }
         // Move the artifact into the run: the server never names the run's directory, so only
         // Trellis writes `out/index.scip` from here.
@@ -1384,12 +1384,12 @@ impl Run<'_> {
         let note = resident_use::note(&reply, &mode);
         self.recorder
             .update(|record| record.resident = Some(note))?;
-        Ok(Driven::Produced(Produced {
+        Ok(Driven::Produced(Box::new(Produced {
             diagnostics: None,
             frozen: false,
             driver: Some(driver.clone()),
             delta,
-        }))
+        })))
     }
 
     /// One request and its reply on the leased server. A cancel raised meanwhile asks the
