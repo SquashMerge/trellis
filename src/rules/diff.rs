@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const DIFF_VERSION: &str = "rules-diff:v1";
 
+/// The reserved rule of a production file in no layer (#1267).
+const UNASSIGNED: &str = super::declarations::UNASSIGNED;
+
 /// Evidence entries each pair keeps in the two evaluations a diff compares: the most the core
 /// retains per edge, so a pair whose sites are all listed shows whether any is semantic.
 pub(crate) const DIFF_EVIDENCE: usize = 50;
@@ -250,6 +253,13 @@ impl<'a> SideView<'a> {
 /// proved gone there: each condition the lacking side's evidence fails. Empty means the
 /// change is confirmed.
 fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static str> {
+    // #1267 (supervisor ruling within owner item 6): a `$unassigned` instance is definite. It
+    // follows only from the layer path globs and the file's stored module role, never from
+    // references or semantic evidence, so weaker evidence on the other side cannot hide it:
+    // it is new or fixed unconditionally.
+    if key.rule == UNASSIGNED {
+        return Vec::new();
+    }
     let entry = &has.entries[key];
     // #1269: a dependency declaration follows from the manifests alone, never from the source
     // file's references or semantic evidence, so weaker evidence on the other side cannot

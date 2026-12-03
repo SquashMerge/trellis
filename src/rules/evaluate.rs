@@ -532,6 +532,7 @@ pub(crate) fn evaluate_prepared<'a>(
         join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
     }
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
+    select_unassigned(base, &filter, &assignments, &mut instances, check)?;
     let declared = super::dependency_declarations::DeclarationRows {
         config,
         filter: &filter,
@@ -1018,6 +1019,33 @@ fn select_prepared(
                     rows.push(row.clone());
                 }
             }
+        }
+    }
+    Ok(())
+}
+/// The `$unassigned` instances (#1267) of the production files the filter selects that no
+/// layer assigns. Layer assignment stays checkout-wide; the filter only narrows the instances.
+fn select_unassigned(
+    base: &RulesBase,
+    filter: &[GlobSet],
+    assignments: &BTreeMap<&str, Option<&str>>,
+    instances: &mut Vec<Value>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for row in base
+        .documents
+        .iter()
+        .filter_map(|document| document.unassigned.as_ref())
+    {
+        check()?;
+        let path = row["target"]["path"]
+            .as_str()
+            .context("store_unavailable: rule target path absent")?;
+        let layer = assignments
+            .get(path)
+            .context("store_unavailable: rules file module absent")?;
+        if layer.is_none() && glob_matches(filter, path) {
+            instances.push(row.clone());
         }
     }
     Ok(())

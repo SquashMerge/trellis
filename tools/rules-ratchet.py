@@ -24,7 +24,11 @@ A pair of `$layers` is its source path and its destination path. A pair of any o
 (#1266) is kept apart, in maps keyed by its rule, then its source path, then its
 destination as JSON (`null` for a declaration rule): no `$layers` pair and no other rule's
 pair can share its identity. So a `$layers` deviation and an access-rule deviation on one
-file pair are two pairs.
+file pair are two pairs. A `$unassigned` instance (#1267), a production file no layer
+covers under `[layer_policy] unassigned = "forbid"`, is such a pair too: its rule, its
+file's path and `null`, with no references. A new one fails as a new deviating pair and
+raises `deviatingPairs`; it never adds deviating references, and a gone one is a notice,
+never lost coverage.
 
 The run fails when deviating pairs, deviating references, partial files or unlayered
 files rise above the record, and when a deviating pair is measured that the record does
@@ -530,11 +534,16 @@ def compare(record, measured):
         lines += [f"  {change(key)}" for key in KEYS if measured[key] != record[key]]
         for key, what, mark in PAIR_MAPS:
             was, measured_pairs = pairs(record, key), pairs(measured, key)
+            # A pair with no references, a `$unassigned` file's (#1267), changes only by
+            # being there or not, so a pair on one side only is named whatever its count.
             lines += [f"  {label(pair)}{mark}: {what} recorded "
                       f"{was.get(pair, 0)}, measured {references}"
+                      + ("" if was.get(pair, 0) != references
+                         else " (gone)" if pair in was else " (new)")
                       for pair, references in sorted(
                           {**{pair: 0 for pair in was}, **measured_pairs}.items())
-                      if was.get(pair, 0) != references]
+                      if was.get(pair, 0) != references
+                      or (pair in was) != (pair in measured_pairs)]
         lines += [f"  unknown references from {source}: recorded {references}, measured "
                   f"{measured[BY_SOURCE].get(source, 0)}"
                   for source, references in record[BY_SOURCE].items()

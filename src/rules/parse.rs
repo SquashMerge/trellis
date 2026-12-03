@@ -222,6 +222,8 @@ pub fn parse(text: &str) -> Result<Config> {
     let raw = decode(text)?;
     let peers = parse_policy(text, raw.layer_policy.peers)?;
     let shared_outbound = parse_policy(text, raw.layer_policy.shared_outbound)?;
+    let forbid_unassigned =
+        parse_policy(text, raw.layer_policy.unassigned)?.is_some_and(|policy| policy == "forbid");
     let mut patterns = 0;
     let (external_deny, declaration_deny) =
         external_selectors(text, &raw.external_policy.deny, &mut patterns, true)?;
@@ -253,6 +255,7 @@ pub fn parse(text: &str) -> Result<Config> {
         exceptions,
         peers,
         shared_outbound,
+        forbid_unassigned,
         external_deny,
         declaration_deny,
         apps,
