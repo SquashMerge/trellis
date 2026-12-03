@@ -1105,8 +1105,8 @@ fn router() -> Router {
         );
         let shot = snapshot(&[("web/app.js", &client)]);
         let mut spent = Work::new(usize::MAX);
-        let found = extract_all(&shot, &[], &Default::default(), &mut spent, &mut || Ok(()))
-            .unwrap();
+        let found =
+            extract_all(&shot, &[], &Default::default(), &mut spent, &mut || Ok(())).unwrap();
         let expanded = 200 * 10_000;
         assert!(found.calls.iter().any(|call| {
             call.path_template
