@@ -283,7 +283,8 @@ pub(crate) struct ArchitectureCore {
     /// Every build manifest's app-detection outcome, before any rules file hides some.
     app_candidates: Result<crate::apps::Candidates, CoreFailure>,
     /// Server routes and client calls, computed only when detected plus authored apps number
-    /// two or more ([`interfaces_extracted`]), with or without a rules file (#851).
+    /// two or more, or the rules file has a resource rule ([`interfaces_extracted`]), with or
+    /// without a rules file (#851, #1273).
     interfaces: Option<Result<crate::interfaces::Extraction, CoreFailure>>,
     /// Finished summaries; one per valid role, aggregate and workbench choice.
     summaries: Mutex<BTreeMap<SummaryKey, Arc<serde_json::Value>>>,
@@ -378,6 +379,19 @@ impl ArchitectureCore {
         match &self.interfaces {
             Some(interfaces) => interfaces.as_ref().map_err(CoreFailure::error),
             None => anyhow::bail!("store_unavailable: architecture interfaces part"),
+        }
+    }
+    /// What rules evaluation reads of the interfaces (#1273): the extraction when `config`
+    /// has a resource rule, which this core extracted with its test calls, and `None`
+    /// otherwise, so a file without one never depends on the interfaces part.
+    pub(crate) fn rules_interfaces(
+        &self,
+        config: &Config,
+    ) -> Result<Option<&crate::interfaces::Extraction>> {
+        if config.has_resource_rules() {
+            self.interfaces().map(Some)
+        } else {
+            Ok(None)
         }
     }
     /// Metrics rows for a read that can compute its own if this core failed them.
@@ -840,6 +854,7 @@ impl ArchitectureCore {
                                 &mut work,
                                 parts.as_deref(),
                                 versions.as_deref(),
+                                config.is_some_and(Config::has_resource_rules),
                                 check,
                             )
                             .map(|(extraction, parts)| {
@@ -1681,11 +1696,15 @@ impl ArchitectureCore {
                 calls,
                 matched,
                 callees,
+                test_calls,
+                test_matched,
             }) => json!({
                 "routes": routes.iter().map(|route| format!("{route:?}")).collect::<Vec<_>>(),
                 "calls": calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
                 "matched": matched.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>(),
                 "callees": callees,
+                "testCalls": test_calls.iter().map(|call| format!("{call:?}")).collect::<Vec<_>>(),
+                "testMatched": test_matched.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>(),
             }),
             Err(error) => failure(error),
         });
@@ -1885,15 +1904,18 @@ fn kept<T>(outcome: Result<T>) -> Result<std::result::Result<T, CoreFailure>> {
     }
 }
 
-/// How many manifests detect an app.
 /// Whether a core extracts interfaces (#788): when its detected plus authored apps number two
-/// or more. Otherwise its extraction is empty without being read (#851).
+/// or more, or (#1273) its rules file has a resource rule, which reads client calls within
+/// one app too. Otherwise its extraction is empty without being read (#851).
 pub(crate) fn interfaces_extracted(
     config: Option<&Config>,
     candidates: &crate::apps::Candidates,
 ) -> bool {
     detected_apps(candidates) + config.map_or(0, Config::authored_app_count) >= 2
+        || config.is_some_and(Config::has_resource_rules)
 }
+
+/// How many manifests detect an app.
 
 fn detected_apps(candidates: &crate::apps::Candidates) -> usize {
     candidates

@@ -107,6 +107,18 @@ pub(crate) enum ClientPrefix {
     Joined,
 }
 
+/// Whether a client call is test code (#1273). #788 consumers read production calls only;
+/// rules read the others when the rules file has a resource rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallRole {
+    Production,
+    /// In a test file or a test declaration (Decision 0011).
+    Test,
+    /// A Rust site under `#[cfg(feature = "test-support")]` and nothing else that makes it
+    /// test: test for #788, and for rules only when `test_features` names `test-support`.
+    TestSupport,
+}
+
 /// One call a client makes to a server route: a request wrapper, `fetch`, axios, a Rust
 /// `reqwest` call (#858), which is always [`ClientPrefix::Written`], a Python `requests`
 /// or `httpx` call (#856), which is [`ClientPrefix::Joined`] only through an httpx base URL,
@@ -125,6 +137,9 @@ pub(crate) struct ClientCall {
     pub(crate) lines: Lines,
     pub(crate) call_id: Option<String>,
     pub(crate) caller: Option<Caller>,
+    /// Why `caller` is `None`, as rule evidence reports it (#1273).
+    pub(crate) caller_reason: Option<&'static str>,
+    pub(crate) role: CallRole,
 }
 
 /// The route a client call reached, and how firmly. Never `Unresolved`.
@@ -144,6 +159,11 @@ pub(crate) struct Extraction {
     pub(crate) matched: Vec<Option<Match>>,
     /// The client callees read: the built-in wrappers, `fetch`, axios and configured wrappers.
     pub(crate) callees: Vec<String>,
+    /// The test client calls (#1273), extracted only for a rules file with a resource rule.
+    /// No #788 consumer reads them.
+    pub(crate) test_calls: Vec<ClientCall>,
+    /// One entry per test call, as `matched` is per call.
+    pub(crate) test_matched: Vec<Option<Match>>,
 }
 
 /// The routes and client calls of a snapshot, with each call matched to at most one route.
@@ -157,7 +177,7 @@ pub(crate) fn extract(
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Extraction> {
-    Ok(extract_keeping(snapshot, wrappers, apps, work, None, None, check)?.0)
+    Ok(extract_keeping(snapshot, wrappers, apps, work, None, None, false, check)?.0)
 }
 
 /// One extractor's output and Work, for a digest of everything it reads (#1315).
@@ -249,6 +269,9 @@ fn part<T: Clone>(
 
 /// [`extract`], reusing the parts of `kept` whose inputs are unchanged and keeping this
 /// extraction's parts, when `versions` gives each snapshot document's stored version (#1315).
+/// With `keep_tests` (#1273), the test client calls are extracted too, into
+/// [`Extraction::test_calls`]; the production calls and routes are the same either way.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_keeping(
     snapshot: &Snapshot,
     wrappers: &[crate::rules::InterfaceWrapper],
@@ -256,10 +279,21 @@ pub(crate) fn extract_keeping(
     work: &mut Work,
     kept: Option<&KeptInterfaces>,
     versions: Option<&[String]>,
+    keep_tests: bool,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Extraction, Option<KeptInterfaces>)> {
+    // #1273: whether test calls are kept is an input of every client extractor's part.
+    let tests = if keep_tests { "tests" } else { "" };
     let digest = |domain: &str, reads: &dyn Fn(&DocumentInput) -> bool, extra: &str| {
-        versions.map(|versions| inputs(snapshot, versions, domain, reads, extra))
+        versions.map(|versions| {
+            inputs(
+                snapshot,
+                versions,
+                domain,
+                reads,
+                &format!("{extra}{tests}"),
+            )
+        })
     };
     let (mut routes, rust_routes) = part(
         kept.map(|kept| &kept.rust_routes),
@@ -300,7 +334,7 @@ pub(crate) fn extract_keeping(
                 })
                 .map(|f| f.route)
                 .collect();
-            let calls = calls::extract(&world, &configured, apps, &mut budget)?;
+            let calls = calls::extract(&world, &configured, apps, keep_tests, &mut budget)?;
             Ok((found, calls))
         },
     )?;
@@ -310,12 +344,12 @@ pub(crate) fn extract_keeping(
         kept.map(|kept| &kept.rust_calls),
         digest(
             "interfaces:rust-calls:v1",
-            &|doc| rust_calls::reads(snapshot, doc),
+            &|doc| rust_calls::reads(snapshot, doc, keep_tests),
             "",
         ),
         work,
         check,
-        |work, mut check| rust_calls::extract(snapshot, work, &mut check),
+        |work, mut check| rust_calls::extract(snapshot, keep_tests, work, &mut check),
     )?;
     calls.extend(rust_client_calls);
     let ((python_routes, python_calls), python) = part(
@@ -328,7 +362,7 @@ pub(crate) fn extract_keeping(
         work,
         check,
         |work, mut check| {
-            let sources = python::Sources::new(snapshot, work, &mut check)?;
+            let sources = python::Sources::new(snapshot, keep_tests, work, &mut check)?;
             let python = python::Python::new(snapshot, &sources, work, &mut check)?;
             Ok((
                 python_routes::extract(&python, work, &mut check)?,
@@ -343,11 +377,16 @@ pub(crate) fn extract_keeping(
         digest("interfaces:java:v1", &|doc| doc.key.language == "java", ""),
         work,
         check,
-        |work, mut check| java::extract(snapshot, work, &mut check),
+        |work, mut check| java::extract(snapshot, keep_tests, work, &mut check),
     )?;
     routes.extend(java_routes);
     calls.extend(java_calls);
+    // #1273: test calls are kept apart, so every #788 reader sees exactly the production calls.
+    let (calls, test_calls): (Vec<ClientCall>, Vec<ClientCall>) = calls
+        .into_iter()
+        .partition(|call| call.role == CallRole::Production);
     let matched = calls::resolve(&routes, &calls, work, check)?;
+    let test_matched = calls::resolve(&routes, &test_calls, work, check)?;
     let mut callees: Vec<String> = calls::built_in().into_iter().map(|w| w.callee).collect();
     callees.extend(["fetch".to_owned(), "axios".to_owned()]);
     for wrapper in wrappers {
@@ -368,6 +407,8 @@ pub(crate) fn extract_keeping(
             calls,
             matched,
             callees,
+            test_calls,
+            test_matched,
         },
         kept,
     ))

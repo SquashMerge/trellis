@@ -281,14 +281,17 @@ def is_external(row):
 
 def destination_json(row):
     """A rule other than `$layers`'s destination key (#1266): its portable destination as
-    JSON with sorted keys, `{language, path}` for a module, the package tuple for a package
-    and `null` for a declaration rule."""
+    JSON with sorted keys, `{language, path}` for a module, the package tuple for a package,
+    `{kind, method, pathTemplate}` for an endpoint (#1273) and `null` for a declaration
+    rule."""
     destination = row["destination"]
     if destination is None:
         portable = None
     elif destination.get("kind") == "externalPackage":
         portable = {key: destination[key]
                     for key in ("kind", "language", "package", "standardLibrary")}
+    elif destination.get("kind") == "endpoint":
+        portable = {key: destination[key] for key in ("kind", "method", "pathTemplate")}
     else:
         portable = {"language": destination["language"], "path": destination["path"]}
     return json.dumps(portable, sort_keys=True, separators=(",", ":"))
@@ -299,6 +302,13 @@ def is_within(row):
     whose source and destination are in one layer."""
     return (not row["rule"].startswith("$") and row["sourceLayer"] is not None
             and row["sourceLayer"] == row.get("destinationLayer"))
+
+
+def is_resource(pair):
+    """Whether a pair's destination is a resource (#1273): an endpoint, whose deviation is
+    shared by every owner of it."""
+    # `destination_json` sorts keys, so an endpoint's key starts with its kind.
+    return len(pair) == 3 and pair[2].startswith('{"kind":"endpoint",')
 
 
 def source_of(pair):
@@ -448,15 +458,25 @@ def lost_coverage(record, measured):
     lines = []
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
-        for pair, references in pairs(record, key).items():
+        was = pairs(record, key)
+        for pair, references in was.items():
             if now.get(pair, 0) >= references:
                 continue
             source = source_of(pair)
             reasons = []
-            before, after = record[BY_SOURCE][source], measured[BY_SOURCE].get(source, 0)
-            if after > before:
-                reasons.append(f"unknown references from {source}: recorded {before}, "
-                               f"measured {after} ({after - before:+d})")
+            # #1273: a resource pair also loses coverage through any other recorded owner of
+            # the same resource under the same rule, whose deviation it shares.
+            sources = [source]
+            if is_resource(pair):
+                sources += sorted({other[1] for other in was
+                                   if len(other) == 3 and other[0] == pair[0]
+                                   and other[2] == pair[2] and other[1] != source})
+            for owner in sources:
+                before = record[BY_SOURCE].get(owner, 0)
+                after = measured[BY_SOURCE].get(owner, 0)
+                if after > before:
+                    reasons.append(f"unknown references from {owner}: recorded {before}, "
+                                   f"measured {after} ({after - before:+d})")
             if len(pair) == 3 and source in record[UNJUDGED]:
                 before = record[UNJUDGED][source]
                 after = measured[UNJUDGED].get(source, 0)

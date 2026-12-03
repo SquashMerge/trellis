@@ -999,6 +999,9 @@ pub(super) struct Doc<'t> {
     pub(super) server: bool,
     /// May make `requests` or `httpx` calls.
     pub(super) client: bool,
+    /// A test file (#1273), read only for its client calls: it registers no route, and no
+    /// other document resolves a name through it.
+    pub(super) test: bool,
 }
 
 impl<'t> Doc<'t> {
@@ -1010,9 +1013,12 @@ impl<'t> Doc<'t> {
     }
 }
 
-/// The parse trees of the candidate Python documents of a snapshot.
+/// The parse trees of the candidate Python documents of a snapshot: the production ones,
+/// then (#1273) the test files that may make client calls, when test calls are kept.
 pub(super) struct Sources {
     trees: Vec<(usize, Tree, bool, bool)>,
+    tests: Vec<(usize, Tree)>,
+    pub(super) keep_tests: bool,
 }
 
 /// Whether the document is production Python with evidence.
@@ -1028,12 +1034,27 @@ impl Sources {
     /// a package `__init__.py`.
     pub(super) fn new(
         snapshot: &Snapshot,
+        keep_tests: bool,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut trees = Vec::new();
+        let mut tests = Vec::new();
         for (at, doc) in snapshot.documents.iter().enumerate() {
             check()?;
+            if keep_tests
+                && doc.key.language == "python"
+                && !snapshot.evidence_gaps.contains_key(&doc.key)
+                && test_file(doc)
+            {
+                let text = &doc.file.text;
+                charge(work, text.len())?;
+                if text.contains("requests") || text.contains("httpx") {
+                    charge(work, text.len())?;
+                    tests.push((at, parse(doc, &tree_sitter_python::LANGUAGE.into(), check)?));
+                }
+                continue;
+            }
             if !production(snapshot, doc) {
                 continue;
             }
@@ -1053,13 +1074,19 @@ impl Sources {
             let tree = parse(doc, &tree_sitter_python::LANGUAGE.into(), check)?;
             trees.push((at, tree, server, client));
         }
-        Ok(Self { trees })
+        Ok(Self {
+            trees,
+            tests,
+            keep_tests,
+        })
     }
 }
 
 /// The production Python documents of a snapshot, the parsed ones with their bindings.
 pub(super) struct Python<'t> {
     pub(super) docs: Vec<Doc<'t>>,
+    /// Whether test client calls are kept (#1273).
+    pub(super) keep_tests: bool,
     /// Every production Python document path.
     paths: BTreeSet<&'t str>,
     /// The parsed ones, as indexes into `docs`.
@@ -1101,10 +1128,27 @@ impl<'t> Python<'t> {
                 names,
                 server: *server,
                 client: *client,
+                test: false,
+            });
+        }
+        // #1273: test files come last and are never in `parsed`, so production documents keep
+        // their indexes and never resolve a name through one.
+        for (at, tree) in &sources.tests {
+            let input = &snapshot.documents[*at];
+            let root = tree.root_node();
+            let names = Names::new(root, &input.file.text, work, check)?;
+            docs.push(Doc {
+                input,
+                root,
+                names,
+                server: false,
+                client: true,
+                test: true,
             });
         }
         Ok(Self {
             docs,
+            keep_tests: sources.keep_tests,
             paths,
             parsed,
         })

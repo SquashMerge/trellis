@@ -3,8 +3,8 @@
 //! are read in `rust_calls` and matched here.
 use super::js::{Base, Budget, Prop, Value, World, arguments, unwrap, verb};
 use super::{
-    ANY, ClientCall, ClientPrefix, Confidence, LineIndex, Match, Route, Seg, charge, test_file,
-    test_span,
+    ANY, CallRole, ClientCall, ClientPrefix, Confidence, LineIndex, Match, Route, Seg, charge,
+    test_file, test_span,
 };
 use crate::native_evidence::{Call, Range};
 use crate::references::{DocumentInput, callers::Callers, work::Work};
@@ -104,11 +104,13 @@ enum Path {
     Read(String, ClientPrefix),
 }
 
-/// The client calls of every production JavaScript and TypeScript document.
+/// The client calls of every production JavaScript and TypeScript document, and with
+/// `keep_tests` (#1273) the test calls too, each with its role.
 pub(super) fn extract(
     world: &World<'_>,
     configured: &[Scoped],
     apps: &BTreeMap<String, String>,
+    keep_tests: bool,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<ClientCall>> {
     let mut found = Vec::new();
@@ -121,7 +123,8 @@ pub(super) fn extract(
     for at in 0..world.snapshot.documents.len() {
         budget.step(1)?;
         let doc = world.doc(at);
-        if !world.readable(at) || test_file(doc) {
+        let test_doc = test_file(doc);
+        if !world.readable(at) || (test_doc && !keep_tests) {
             continue;
         }
         let mut wrappers: Vec<Wrapper> = configured
@@ -155,6 +158,8 @@ pub(super) fn extract(
             root: tree.root_node(),
             wrappers: &wrappers,
             axios,
+            test_doc,
+            keep_tests,
         }
         .collect(&mut found, budget)?;
     }
@@ -201,6 +206,9 @@ struct Document<'w, 's> {
     root: Node<'w>,
     wrappers: &'w [Wrapper],
     axios: bool,
+    /// The document's file module is test code (#1273).
+    test_doc: bool,
+    keep_tests: bool,
 }
 
 impl<'w> Document<'w, '_> {
@@ -211,12 +219,18 @@ impl<'w> Document<'w, '_> {
     fn collect(&self, found: &mut Vec<ClientCall>, budget: &mut Budget<'_>) -> Result<()> {
         let lines = LineIndex::new(&self.doc.file.text);
         let callers = Callers::new(self.doc, budget.check)?;
-        let mut sites: Vec<(&Call, Node<'w>, Form)> = Vec::new();
+        let mut sites: Vec<(&Call, Node<'w>, Form, CallRole)> = Vec::new();
         for call in &self.doc.calls {
             budget.step(1)?;
-            if !candidate(self.doc, call, self.wrappers, self.axios)
-                || test_span(self.doc, &call.range)
-            {
+            if !candidate(self.doc, call, self.wrappers, self.axios) {
+                continue;
+            }
+            let role = if self.test_doc || test_span(self.doc, &call.range) {
+                CallRole::Test
+            } else {
+                CallRole::Production
+            };
+            if role != CallRole::Production && !self.keep_tests {
                 continue;
             }
             let Some(node) = self.call_node(&call.range).filter(|node| !node.has_error()) else {
@@ -229,11 +243,11 @@ impl<'w> Document<'w, '_> {
                 if !matches!(form, Form::Wrapper(_)) && self.inside_wrapper(&call.range) {
                     continue;
                 }
-                sites.push((call, node, form));
+                sites.push((call, node, form, role));
             }
         }
         sites.sort_by_key(|(call, ..)| (call.range.start, call.range.end));
-        for (call, node, form) in sites {
+        for (call, node, form, role) in sites {
             let arguments = arguments(node);
             let (path, method) = self.read(&form, &arguments, budget)?;
             let (template, segments, prefix) = match path {
@@ -244,6 +258,7 @@ impl<'w> Document<'w, '_> {
                     (Some(template), Some(segments), prefix)
                 }
             };
+            let (caller, caller_reason) = callers.get(Some(&call.id), &call.range);
             found.push(ClientCall {
                 method: method.map(str::to_owned),
                 path_template: template,
@@ -253,7 +268,9 @@ impl<'w> Document<'w, '_> {
                 lines: lines.lines(&call.range),
                 range: call.range.clone(),
                 call_id: Some(call.id.clone()),
-                caller: callers.get(Some(&call.id), &call.range).0,
+                caller,
+                caller_reason,
+                role,
             });
         }
         Ok(())
@@ -1714,7 +1731,7 @@ impl Api { fn g(&self) { self.client.get("/two-structs"); } }
     fn an_exhausted_budget_while_reading_reqwest_calls_is_typed() {
         let shot = snapshot(&[("client/src/lib.rs", REQWEST_CLIENT)]);
         let mut work = Work::new(REQWEST_CLIENT.len() - 1);
-        let error = crate::interfaces::rust_calls::extract(&shot, &mut work, &mut || Ok(()))
+        let error = crate::interfaces::rust_calls::extract(&shot, false, &mut work, &mut || Ok(()))
             .err()
             .unwrap();
         assert_eq!(error.to_string(), crate::interfaces::BUDGET);
@@ -1722,13 +1739,13 @@ impl Api { fn g(&self) { self.client.get("/two-structs"); } }
         let substituted = "http://localhost:8080/health".len() + 4 * "http://localhost:8080".len();
         let mut work = Work::new(REQWEST_CLIENT.len() + substituted);
         assert_eq!(
-            crate::interfaces::rust_calls::extract(&shot, &mut work, &mut || Ok(()))
+            crate::interfaces::rust_calls::extract(&shot, false, &mut work, &mut || Ok(()))
                 .unwrap()
                 .len(),
             13
         );
         let mut work = Work::new(REQWEST_CLIENT.len() + substituted - 1);
-        let error = crate::interfaces::rust_calls::extract(&shot, &mut work, &mut || Ok(()))
+        let error = crate::interfaces::rust_calls::extract(&shot, false, &mut work, &mut || Ok(()))
             .err()
             .unwrap();
         assert_eq!(error.to_string(), crate::interfaces::BUDGET);
@@ -1761,17 +1778,20 @@ impl Api { fn g(&self) { self.client.get("/two-structs"); } }
         let shot = snapshot(&[("client/src/lib.rs", &client)]);
         let error = crate::interfaces::rust_calls::extract(
             &shot,
+            false,
             &mut Work::new(client.len() * 4),
             &mut || Ok(()),
         )
         .err()
         .unwrap();
         assert_eq!(error.to_string(), crate::interfaces::BUDGET);
-        let calls =
-            crate::interfaces::rust_calls::extract(&shot, &mut Work::new(usize::MAX), &mut || {
-                Ok(())
-            })
-            .unwrap();
+        let calls = crate::interfaces::rust_calls::extract(
+            &shot,
+            false,
+            &mut Work::new(usize::MAX),
+            &mut || Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             calls[0].path_template.as_ref().unwrap().len(),
             1 + 50 * 1000

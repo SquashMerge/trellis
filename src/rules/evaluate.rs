@@ -272,7 +272,9 @@ fn evaluate_with_layers_workers<'a>(
     workers: usize,
 ) -> Result<Evaluation<'a>> {
     let base = prepare_with_workers(config, snapshot, paths, check, workers)?;
-    evaluate_prepared(config, &base, refs, paths, check)
+    // #1273: a resource rule reads the snapshot's interfaces, extracted for this request.
+    let interfaces = super::centralize::extract(config, &base, snapshot, check)?;
+    evaluate_prepared(config, &base, refs, interfaces.as_ref(), paths, check)
 }
 
 /// The references of `snapshot` that the evaluation of each of `configs` can use: with every
@@ -434,6 +436,7 @@ fn prepare_with_workers(
         before_document: None,
     }
     .run(&documents, &mut work, workers, check)?;
+    let file_modules = super::centralize::file_modules(config, snapshot, &mut work, check)?;
     Ok(RulesBase {
         limit,
         source_set: source_set.map(str::to_owned),
@@ -443,19 +446,26 @@ fn prepare_with_workers(
         apps: apps.0,
         unread_manifests: apps.1,
         call_oracle,
+        file_modules,
     })
 }
 
 /// Layer and external policy over `refs`, joined with the prepared declaration rows of the
-/// documents `paths` selects.
+/// documents `paths` selects. A file with a resource rule (#1273) also reads `interfaces`,
+/// the revision's extraction with its test calls; any other file ignores it.
 pub(crate) fn evaluate_prepared<'a>(
     config: &'a Config,
     base: &RulesBase,
     refs: &'a Projection,
+    interfaces: Option<&crate::interfaces::Extraction>,
     paths: &[String],
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
     let filter = path_filter(config, paths)?;
+    ensure!(
+        !config.has_resource_rules() || interfaces.is_some(),
+        "store_unavailable: rules interface evidence absent"
+    );
     // #1266: `within` judges every call site, so it needs the projection's call classes.
     ensure!(
         !config.has_within() || refs.calls.is_some(),
@@ -528,6 +538,20 @@ pub(crate) fn evaluate_prepared<'a>(
     if !config.layers.is_empty() {
         join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
     }
+    // #1273: resource instances, beside `$layers`, `$external` and the access rules.
+    let unresolved_endpoints = match interfaces.filter(|_| config.has_resource_rules()) {
+        Some(interfaces) => super::centralize::evaluate(
+            config,
+            base,
+            interfaces,
+            &filter,
+            &mut instances,
+            &mut test_only,
+            &mut work,
+            check,
+        )?,
+        None => 0,
+    };
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
     select_unassigned(base, &filter, &assignments, &mut instances, check)?;
     let sort_rows = |rows: &mut Vec<Value>| {
@@ -566,7 +590,13 @@ pub(crate) fn evaluate_prepared<'a>(
     }
     if !config.access_rules.is_empty() {
         let unproven = unjudged.values().map(|(_, calls)| calls).sum();
-        limitations.push(access_limitation(refs, &filter, unproven, check)?);
+        let endpoints = config
+            .access_index
+            .selects_endpoints()
+            .then_some(unresolved_endpoints);
+        limitations.push(access_limitation(
+            refs, &filter, unproven, endpoints, check,
+        )?);
     }
     // #1475: the per-source figures behind the limitation's call count, for the CLI;
     // MCP leaves the field out.
@@ -682,11 +712,13 @@ fn assign_external<'a>(
 /// Only the CLI prints it; MCP leaves it out.
 pub(crate) const UNJUDGED_CALLS: &str = "unjudgedCalls";
 
-/// The one limitation of access rules (#1266): what they did not judge.
+/// The one limitation of access rules (#1266): what they did not judge. With an endpoint
+/// selector (#1273), it also counts the production client calls with no proved endpoint.
 fn access_limitation(
     refs: &Projection,
     filter: &[GlobSet],
     unproven: usize,
+    endpoints: Option<usize>,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<String> {
     let mut unresolved = 0usize;
@@ -702,10 +734,14 @@ fn access_limitation(
             unresolved += 1;
         }
     }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let endpoints = endpoints.map_or(String::new(), |n| {
+        format!(", {n} unresolved endpoint call{}", plural(n))
+    });
     Ok(format!(
-        "Access rules: {unresolved} unresolved reference{} and {unproven} call{} whose inheritance could not be proved, from the selected sources, were not judged.",
-        if unresolved == 1 { "" } else { "s" },
-        if unproven == 1 { "" } else { "s" },
+        "Access rules: {unresolved} unresolved reference{}{endpoints} and {unproven} call{} whose inheritance could not be proved, from the selected sources, were not judged.",
+        plural(unresolved),
+        plural(unproven),
     ))
 }
 
@@ -1061,7 +1097,13 @@ pub fn explain(
     destination: Option<&Value>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Value> {
-    if let Some(destination) = destination.filter(|d| {
+    if let Some(destination) = destination.filter(|d| d["kind"] == "endpoint") {
+        // #1273: an endpoint destination is exactly `{kind, method, pathTemplate}`.
+        ensure!(
+            super::valid_endpoint(destination),
+            "invalid_request: malformed endpoint destination"
+        );
+    } else if let Some(destination) = destination.filter(|d| {
         d.get("kind").is_some() || d.get("package").is_some() || d.get("standardLibrary").is_some()
     }) {
         let identity: crate::references::external::ExternalIdentity =

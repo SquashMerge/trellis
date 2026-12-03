@@ -48,6 +48,8 @@ fn call(id: &str, method: Option<&str>, template: Option<&str>, path: &str) -> C
         lines: Lines { start: 1, end: 1 },
         call_id: Some(id.into()),
         caller: None,
+        caller_reason: Some("syntax_only"),
+        role: super::CallRole::Production,
     }
 }
 
@@ -91,6 +93,8 @@ fn extraction() -> Extraction {
             found(0, Confidence::Exact),
         ],
         callees: vec![],
+        test_calls: vec![],
+        test_matched: vec![],
     }
 }
 

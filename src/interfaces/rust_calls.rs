@@ -3,7 +3,8 @@
 use super::calls::client_segments;
 use super::js::verb;
 use super::{
-    ClientCall, LineIndex, charge, comment, routes::path_verb, test_span, under_test_support,
+    CallRole, ClientCall, LineIndex, charge, comment, routes::path_verb, test_span,
+    under_test_support,
 };
 use crate::native_evidence::Range;
 use crate::references::{DocumentInput, callers::Callers, walk, work::Work};
@@ -19,29 +20,36 @@ const FREE: [&str; 2] = ["reqwest::get", "reqwest::blocking::get"];
 /// Stands for a substitution while a URL is assembled.
 pub(super) const UNKNOWN: char = '\0';
 
-/// The `reqwest` calls of every production Rust document.
+/// The `reqwest` calls of every production Rust document, and with `keep_tests` (#1273) the
+/// test calls too, each with its role.
 pub(super) fn extract(
     snapshot: &crate::references::Snapshot,
+    keep_tests: bool,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<ClientCall>> {
     let mut found = Vec::new();
     for doc in &snapshot.documents {
         check()?;
-        if !candidate(doc) || snapshot.evidence_gaps.contains_key(&doc.key) || super::test_file(doc)
-        {
+        if !reads(snapshot, doc, keep_tests) {
             continue;
         }
         charge(work, doc.file.text.len())?;
         let tree = super::parse(doc, &tree_sitter_rust::LANGUAGE.into(), check)?;
-        collect(doc, tree.root_node(), &mut found, work, check)?;
+        collect(doc, tree.root_node(), keep_tests, &mut found, work, check)?;
     }
     Ok(found)
 }
 
 /// Whether `extract` reads this document.
-pub(super) fn reads(snapshot: &crate::references::Snapshot, doc: &DocumentInput) -> bool {
-    candidate(doc) && !snapshot.evidence_gaps.contains_key(&doc.key) && !super::test_file(doc)
+pub(super) fn reads(
+    snapshot: &crate::references::Snapshot,
+    doc: &DocumentInput,
+    keep_tests: bool,
+) -> bool {
+    candidate(doc)
+        && !snapshot.evidence_gaps.contains_key(&doc.key)
+        && (keep_tests || !super::test_file(doc))
 }
 
 /// Whether a Rust document can make `reqwest` calls.
@@ -53,6 +61,7 @@ fn candidate(doc: &DocumentInput) -> bool {
 fn collect(
     doc: &DocumentInput,
     root: Node<'_>,
+    keep_tests: bool,
     found: &mut Vec<ClientCall>,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
@@ -214,6 +223,7 @@ fn collect(
         ..document
     };
     let lines = LineIndex::new(document.source);
+    let test_doc = super::test_file(doc);
     let callers = Callers::new(doc, check)?;
     let mut calls = Vec::new();
     for node in sites {
@@ -222,7 +232,17 @@ fn collect(
             start: node.start_byte(),
             end: node.end_byte(),
         };
-        if node.has_error() || test_span(doc, &range) || under_test_support(node, document.source) {
+        if node.has_error() {
+            continue;
+        }
+        let role = if test_doc || test_span(doc, &range) {
+            CallRole::Test
+        } else if under_test_support(node, document.source) {
+            CallRole::TestSupport
+        } else {
+            CallRole::Production
+        };
+        if role != CallRole::Production && !keep_tests {
             continue;
         }
         let Some((method, url)) = document.request(node) else {
@@ -237,6 +257,7 @@ fn collect(
             .iter()
             .find(|call| call.range == range)
             .map(|call| call.id.clone());
+        let (caller, caller_reason) = callers.get(call_id.as_deref(), &range);
         calls.push(ClientCall {
             prefix: super::ClientPrefix::Written,
             method: method.map(str::to_owned),
@@ -244,7 +265,9 @@ fn collect(
             path_template: template,
             document: doc.key.clone(),
             lines: lines.lines(&range),
-            caller: callers.get(call_id.as_deref(), &range).0,
+            caller,
+            caller_reason,
+            role,
             call_id,
             range,
         });

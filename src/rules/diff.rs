@@ -77,6 +77,9 @@ struct SideView<'a> {
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
     workspace: Option<&'a str>,
+    /// #1273: the source files of each resource identity's instances, by rule and portable
+    /// destination: the co-owners a resource change's evidence is compared for.
+    resources: BTreeMap<(String, String), BTreeSet<DocumentPath>>,
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -96,11 +99,20 @@ fn external(destination: &Value) -> bool {
     destination["kind"] == "externalPackage"
 }
 
+/// Whether a destination is a resource (#1273): an endpoint.
+fn resource(destination: &Value) -> bool {
+    destination["kind"] == "endpoint"
+}
+
 /// A destination without its source set or SID: `{language,path}` for a module, the package
-/// tuple for an external package, null for an unresolved reference.
+/// tuple for an external package, null for an unresolved reference. An endpoint (#1273) is
+/// portable as it is.
 fn portable_destination(destination: &Value) -> Result<Value> {
     Ok(if destination.is_null() {
         Value::Null
+    } else if resource(destination) {
+        json!({"kind":"endpoint","method":text(destination, "method")?,
+            "pathTemplate":text(destination, "pathTemplate")?})
     } else if external(destination) {
         json!({"kind":"externalPackage","language":destination["language"],
             "package":destination["package"],"standardLibrary":destination["standardLibrary"]})
@@ -139,6 +151,7 @@ fn worse(a: &'static str, b: &'static str) -> &'static str {
 impl<'a> SideView<'a> {
     fn of(side: &DiffSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
         let mut entries: BTreeMap<Key, Entry<'a>> = BTreeMap::new();
+        let mut resources: BTreeMap<(String, String), BTreeSet<DocumentPath>> = BTreeMap::new();
         let mut unknown = BTreeMap::new();
         let (mut unknown_all, mut unknown_first_party) = (0u64, 0u64);
         let mut semantic = false;
@@ -186,6 +199,12 @@ impl<'a> SideView<'a> {
             semantic |= listed_semantic;
             let listed = instance["evidence"].as_array().map_or(0, Vec::len) as u64;
             let may_be_semantic = listed_semantic || listed < references;
+            if resource(destination) {
+                resources
+                    .entry((key.rule.clone(), key.destination.clone()))
+                    .or_default()
+                    .insert((language.clone(), path.clone()));
+            }
             if status == "unknown" && !excepted {
                 unknown_all += references;
                 if !external(destination) {
@@ -224,6 +243,7 @@ impl<'a> SideView<'a> {
             standing: side.standing,
             semantic,
             workspace: side.workspace,
+            resources,
         })
     }
 
@@ -268,13 +288,28 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let destination_partial = !destination.is_null()
         && !external(destination)
         && path_of(destination).is_ok_and(|path| lacks.partial.contains(&path));
-    if lacks.partial.contains(&source) || destination_partial {
+    // #1273: a resource change is judged on its source and on every co-owner: each file with
+    // a counted site of the identity on the side that has the instance. A partner whose call
+    // became unresolved, or a route that went away, cannot make a deviation look fixed.
+    let owners: Vec<&DocumentPath> = has
+        .resources
+        .get(&(key.rule.clone(), key.destination.clone()))
+        .into_iter()
+        .flatten()
+        .chain([&source])
+        .collect();
+    if owners.iter().any(|file| lacks.partial.contains(*file)) || destination_partial {
         reasons.push("partialFile");
     }
-    if lacks.unknown_from(&source) > has.unknown_from(&source) {
+    if owners
+        .iter()
+        .any(|file| lacks.unknown_from(file) > has.unknown_from(file))
+    {
         reasons.push("unknownRise");
     }
-    if entry.may_be_semantic
+    // Resource sites are syntax only, so producer evidence never weakens them.
+    if !resource(destination)
+        && entry.may_be_semantic
         && let Some(lacking) = lacks.standing.get(&source)
         && *lacking
             < has

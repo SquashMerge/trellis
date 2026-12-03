@@ -304,7 +304,14 @@ impl EvidenceResponse {
             (true, Some(config)) => {
                 let base = core.rules(config)?;
                 let whole = core.references(&[], config.test_features(), 5, check)?;
-                let evaluated = crate::rules::evaluate_prepared(config, base, &whole, &[], check)?;
+                let evaluated = crate::rules::evaluate_prepared(
+                    config,
+                    base,
+                    &whole,
+                    core.rules_interfaces(config)?,
+                    &[],
+                    check,
+                )?;
                 Some(crate::rules::path_apps(
                     Some(config),
                     base.apps(),
@@ -330,6 +337,7 @@ impl EvidenceResponse {
                     config,
                     core.rules(config)?,
                     references,
+                    core.rules_interfaces(config)?,
                     &parsed.paths,
                     &mut check,
                 )?
@@ -374,7 +382,14 @@ impl EvidenceResponse {
         let assignment = match config {
             Some(config) => {
                 let base = core.rules(config)?;
-                let evaluated = crate::rules::evaluate_prepared(config, base, &whole, &[], check)?;
+                let evaluated = crate::rules::evaluate_prepared(
+                    config,
+                    base,
+                    &whole,
+                    core.rules_interfaces(config)?,
+                    &[],
+                    check,
+                )?;
                 crate::rules::AppAssignment::new(
                     Some(config),
                     base.apps().to_vec(),
@@ -619,8 +634,15 @@ impl EvidenceResponse {
             (false, _) => None,
             (true, Some(config)) => {
                 let base = crate::rules::prepare(config, &snapshot, &mut *check)?;
-                let evaluated =
-                    crate::rules::evaluate_prepared(config, &base, &references, &[], check)?;
+                let interfaces = crate::rules::extract_interfaces(config, &base, &snapshot, check)?;
+                let evaluated = crate::rules::evaluate_prepared(
+                    config,
+                    &base,
+                    &references,
+                    interfaces.as_ref(),
+                    &[],
+                    check,
+                )?;
                 Some(crate::rules::path_apps(
                     Some(config),
                     base.apps(),
@@ -802,8 +824,14 @@ impl EvidenceResponse {
             anyhow::bail!("store_unavailable: architecture summary state");
         };
         let references = core.references(&[], config.test_features(), 5, check)?;
-        let evaluated =
-            crate::rules::evaluate_prepared(config, core.rules(config)?, &references, &[], check)?;
+        let evaluated = crate::rules::evaluate_prepared(
+            config,
+            core.rules(config)?,
+            &references,
+            core.rules_interfaces(config)?,
+            &[],
+            check,
+        )?;
         payload["evidenceTier"] = references.data["evidenceTier"].clone();
         payload["partialFiles"] = references.data["partialFiles"].clone();
         let references_coverage = &references.coverage;
@@ -1076,8 +1104,14 @@ impl EvidenceResponse {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         let references = core.references(&[], config.test_features(), 5, check)?;
-        let evaluated =
-            crate::rules::evaluate_prepared(config, core.rules(config)?, &references, &[], check)?;
+        let evaluated = crate::rules::evaluate_prepared(
+            config,
+            core.rules(config)?,
+            &references,
+            core.rules_interfaces(config)?,
+            &[],
+            check,
+        )?;
         let layers =
             crate::architecture_details::Layers::new(&evaluated.layers, &evaluated.data).with_apps(
                 crate::rules::AppScope::new(config, core.rules(config)?.apps()),

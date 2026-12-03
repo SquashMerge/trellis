@@ -724,7 +724,7 @@
                   "const": 1
                 },
                 "toolVersion": {
-                  "const": 40
+                  "const": 41
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -14410,6 +14410,37 @@
                 "ambiguous",
                 null
               ]
+            },
+            "request": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pathTemplate": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "confidence": {
+                  "enum": [
+                    "exact",
+                    "template",
+                    "wrapperInferred",
+                    "unresolved"
+                  ]
+                }
+              },
+              "required": [
+                "method",
+                "pathTemplate",
+                "confidence"
+              ]
             }
           },
           "required": [
@@ -14533,6 +14564,9 @@
               "$ref": "#/$defs/Texts"
             },
             "referenceCount": {
+              "$ref": "#/$defs/UInt"
+            },
+            "owners": {
               "$ref": "#/$defs/UInt"
             },
             "omittedEvidence": {
@@ -14905,6 +14939,26 @@
             }
           ]
         },
+        "Endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "endpoint"
+            },
+            "method": {
+              "$ref": "#/$defs/Text"
+            },
+            "pathTemplate": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "required": [
+            "kind",
+            "method",
+            "pathTemplate"
+          ]
+        },
         "Destination": {
           "oneOf": [
             {
@@ -14912,6 +14966,9 @@
             },
             {
               "$ref": "#/$defs/ExternalIdentity"
+            },
+            {
+              "$ref": "#/$defs/Endpoint"
             }
           ]
         },
@@ -16201,6 +16258,26 @@
             }
           ]
         },
+        "Endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "endpoint"
+            },
+            "method": {
+              "$ref": "#/$defs/Text"
+            },
+            "pathTemplate": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "required": [
+            "kind",
+            "method",
+            "pathTemplate"
+          ]
+        },
         "Destination": {
           "type": "object",
           "oneOf": [
@@ -16211,6 +16288,10 @@
             {
               "type": "object",
               "$ref": "#/$defs/ExternalIdentity"
+            },
+            {
+              "type": "object",
+              "$ref": "#/$defs/Endpoint"
             }
           ]
         }
@@ -17013,6 +17094,37 @@
                 "ambiguous",
                 null
               ]
+            },
+            "request": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pathTemplate": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "confidence": {
+                  "enum": [
+                    "exact",
+                    "template",
+                    "wrapperInferred",
+                    "unresolved"
+                  ]
+                }
+              },
+              "required": [
+                "method",
+                "pathTemplate",
+                "confidence"
+              ]
             }
           },
           "required": [
@@ -17136,6 +17248,9 @@
               "$ref": "#/$defs/Texts"
             },
             "referenceCount": {
+              "$ref": "#/$defs/UInt"
+            },
+            "owners": {
               "$ref": "#/$defs/UInt"
             },
             "omittedEvidence": {
@@ -17459,6 +17574,26 @@
             }
           ]
         },
+        "Endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "endpoint"
+            },
+            "method": {
+              "$ref": "#/$defs/Text"
+            },
+            "pathTemplate": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "required": [
+            "kind",
+            "method",
+            "pathTemplate"
+          ]
+        },
         "Destination": {
           "oneOf": [
             {
@@ -17466,6 +17601,9 @@
             },
             {
               "$ref": "#/$defs/ExternalIdentity"
+            },
+            {
+              "$ref": "#/$defs/Endpoint"
             }
           ]
         },
@@ -20068,6 +20206,26 @@
             "standardLibrary"
           ]
         },
+        "Endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "endpoint"
+            },
+            "method": {
+              "$ref": "#/$defs/Text"
+            },
+            "pathTemplate": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "required": [
+            "kind",
+            "method",
+            "pathTemplate"
+          ]
+        },
         "Destination": {
           "oneOf": [
             {
@@ -20075,6 +20233,9 @@
             },
             {
               "$ref": "#/$defs/ExternalIdentity"
+            },
+            {
+              "$ref": "#/$defs/Endpoint"
             }
           ]
         },
@@ -20122,6 +20283,9 @@
                 "package",
                 "standardLibrary"
               ]
+            },
+            {
+              "$ref": "#/$defs/Endpoint"
             },
             {
               "type": "null"

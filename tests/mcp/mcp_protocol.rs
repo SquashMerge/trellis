@@ -6584,7 +6584,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 40,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 41,
             "{reply}"
         );
     }
@@ -14112,8 +14112,9 @@ fn invalid_tool_arguments_name_the_failing_field_and_its_shape() {
             json!({"schemaVersion":1,"rule":"$layers","target":identity,
                 "destination":{"language":"rust","path":"src/b.rs"}}),
             "`destination` must be the destination object from a trellis_rules_check \
-                instance: {sourceSetId, language, path, sid} or {kind:\"externalPackage\", \
-                sourceSetId, language, package, standardLibrary}",
+                instance: {sourceSetId, language, path, sid}, {kind:\"externalPackage\", \
+                sourceSetId, language, package, standardLibrary} or {kind:\"endpoint\", method, \
+                pathTemplate}",
         ),
         (
             "trellis_rules_check",

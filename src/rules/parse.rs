@@ -218,7 +218,10 @@ pub fn parse(text: &str) -> Result<Config> {
     // #1268: the `production = false` layers are one more access rule, `$non_production`.
     access_rules.extend(super::access::non_production(&layers));
     let access_ids: BTreeSet<String> = access_rules.iter().map(|rule| rule.id.clone()).collect();
-    let exceptions = parse_exceptions(text, raw.exceptions, &ids, &access_ids)?;
+    // #1273: centralize rules follow the access rules and share the one ID set.
+    let centralize = super::centralize::parse(text, raw.centralize, &mut ids)?;
+    let centralize_ids: BTreeSet<String> = centralize.iter().map(|rule| rule.id.clone()).collect();
+    let exceptions = parse_exceptions(text, raw.exceptions, &ids, &access_ids, &centralize_ids)?;
     Ok(Config {
         text: text.into(),
         content_hash: hex::encode(Sha256::digest(text.as_bytes())),
@@ -227,6 +230,7 @@ pub fn parse(text: &str) -> Result<Config> {
         rules,
         access_index: super::access::AccessIndex::new(&access_rules),
         access_rules,
+        centralize,
         exceptions,
         peers,
         shared_outbound,
@@ -275,6 +279,7 @@ fn decode(text: &str) -> Result<Raw> {
         raw.roles.len(),
         raw.rules.len(),
         raw.access_rules.len(),
+        raw.centralize.len(),
         raw.exceptions.len(),
         raw.apps.len(),
     ]
@@ -644,10 +649,21 @@ fn parse_exceptions(
     raw: Vec<Spanned<RawException>>,
     ids: &BTreeSet<String>,
     access: &BTreeSet<String>,
+    centralize: &BTreeSet<String>,
 ) -> Result<Vec<Exception>> {
     let mut exceptions = Vec::new();
     let mut exception_keys = BTreeSet::new();
     for raw in raw {
+        // #1273 (owner ruling 2026-12-03, OQ-4): centralize rules take no exceptions in v1.
+        if centralize.contains(raw.get_ref().rule.get_ref()) {
+            return Err(error(
+                text,
+                raw.get_ref().rule.span(),
+                "reference",
+                "token",
+                "centralize rules take no exceptions",
+            ));
+        }
         exceptions.push(parse_exception(
             text,
             &raw,
