@@ -4,6 +4,7 @@ use super::{
     COLLECTION_LIMIT, ExternalSelector, Layer, PATTERN_LIMIT, RawAccessRule, RawAccessSelector,
     error, parse::pattern,
 };
+use crate::references::item_path::{self, PathSelection};
 use anyhow::Result;
 use globset::GlobSet;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,9 @@ use toml::Spanned;
 pub(super) enum AccessSelector {
     /// One literal external package identity.
     Package(ExternalSelector),
+    /// A module or item path inside one Rust package (#1270): its segments, raw identifiers
+    /// without `r#`.
+    Path(ExternalSelector, Vec<String>),
     /// Every proved non-standard-library package of one npm scope, such as `@tauri-apps`.
     Scope { language: String, scope: String },
     /// The native modules assigned to a layer.
@@ -59,6 +63,9 @@ pub(super) struct AccessRule {
     /// The reserved `$non_production` rule (#1268): a source in a `production = false`
     /// layer, which is a layer it selects, is not evaluated, so it has no instance.
     pub(super) non_production: bool,
+    /// The Rust packages the rule selects only by path (#1270), each with its paths: an edge
+    /// into one is an instance only through its sites under them.
+    pub(super) paths: BTreeMap<ExternalSelector, PathSelection>,
 }
 
 /// The reserved rule of the `production = false` layers (#1268).
@@ -83,6 +90,7 @@ pub(super) fn non_production(layers: &BTreeMap<String, Layer>) -> Option<AccessR
         within: false,
         declare_only_in: None,
         non_production: true,
+        paths: BTreeMap::new(),
     })
 }
 
@@ -106,12 +114,12 @@ impl AccessIndex {
             for selector in &rule.select {
                 let list = match selector {
                     AccessSelector::Layer(layer) => index.layers.entry(layer.clone()),
-                    AccessSelector::Package(package) => {
-                        index
-                            .packages
-                            .entry(package.clone())
-                            .or_default()
-                            .push(position);
+                    AccessSelector::Package(package) | AccessSelector::Path(package, _) => {
+                        let list = index.packages.entry(package.clone()).or_default();
+                        // A rule's several paths in one package select it once.
+                        if list.last() != Some(&position) {
+                            list.push(position);
+                        }
                         continue;
                     }
                     AccessSelector::Scope { language, scope } => {
@@ -245,6 +253,20 @@ fn parse_access_rule(
     for selector in &select {
         selected.insert(parse_selector(text, selector, layers, patterns)?);
     }
+    // #1270: a path selects sites, and a declaration has none.
+    if declare_only_in.is_some()
+        && let Some(path) = select
+            .iter()
+            .find_map(|selector| selector.get_ref().path.as_ref())
+    {
+        return Err(error(
+            text,
+            path.span(),
+            "selector",
+            "token",
+            "path is not accepted in a declare_only_in rule",
+        ));
+    }
     if let (Some(_), Some(forbid)) = (&allow_only_from, &forbid_from) {
         return Err(schema(
             forbid.span(),
@@ -352,6 +374,7 @@ fn parse_access_rule(
             "access rule reason must not be blank",
         ));
     }
+    let paths = package_paths(&selected);
     Ok(AccessRule {
         id: id.into_inner(),
         select: selected.into_iter().collect(),
@@ -359,7 +382,33 @@ fn parse_access_rule(
         within: within.is_some(),
         declare_only_in,
         non_production: false,
+        paths,
     })
+}
+
+/// The Rust packages a rule selects only by path, each with its paths (#1270). A package the
+/// rule also selects whole is selected whole.
+fn package_paths(selected: &BTreeSet<AccessSelector>) -> BTreeMap<ExternalSelector, PathSelection> {
+    let mut paths: BTreeMap<&ExternalSelector, BTreeSet<Vec<String>>> = BTreeMap::new();
+    for selector in selected {
+        if let AccessSelector::Path(package, path) = selector
+            && !selected.contains(&AccessSelector::Package(package.clone()))
+        {
+            paths.entry(package).or_default().insert(path.clone());
+        }
+    }
+    paths
+        .into_iter()
+        .map(|(package, paths)| {
+            let selection = PathSelection::new(
+                package.language.clone(),
+                package.package.clone(),
+                package.stdlib,
+                paths,
+            );
+            (package.clone(), selection)
+        })
+        .collect()
 }
 
 /// A `declare_only_in` list (#1269): member package names, nonempty and within bounds, for a
@@ -435,7 +484,34 @@ fn parse_selector(
         npm_scope,
         stdlib,
         layer,
+        path,
     } = selector.get_ref();
+    // #1270: a path names a module or item of a Rust package, nothing else.
+    let path = match path {
+        None => None,
+        Some(path) => {
+            let at = |span: std::ops::Range<usize>, message: &str| {
+                error(text, span, "selector", "token", message)
+            };
+            if package.is_none() || language.as_deref() != Some("rust") {
+                return Err(at(
+                    path.span(),
+                    "path is accepted only on a package selector with language = \"rust\"",
+                ));
+            }
+            if path.get_ref().is_empty() {
+                return Err(at(path.span(), "path must not be empty"));
+            }
+            let mut segments = Vec::with_capacity(path.get_ref().len());
+            for segment in path.get_ref() {
+                let Some(name) = item_path::segment(segment.get_ref()) else {
+                    return Err(at(segment.span(), "each path segment is a Rust identifier"));
+                };
+                segments.push(name);
+            }
+            Some(segments)
+        }
+    };
     match (package, npm_scope, layer) {
         (None, None, Some(layer)) => {
             if language.is_some() || stdlib.is_some() {
@@ -464,11 +540,15 @@ fn parse_selector(
             if !crate::references::external::valid_package(language, package, *stdlib) {
                 return Err(invalid("invalid canonical external package identity"));
             }
-            Ok(AccessSelector::Package(ExternalSelector {
+            let package = ExternalSelector {
                 language: language.clone(),
                 package: package.clone(),
                 stdlib: *stdlib,
-            }))
+            };
+            Ok(match path {
+                Some(path) => AccessSelector::Path(package, path),
+                None => AccessSelector::Package(package),
+            })
         }
         (None, Some(scope), None) => {
             let script = language

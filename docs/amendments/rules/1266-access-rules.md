@@ -39,6 +39,8 @@ allow_only_from = ["ipc", "app/web/src/ipc/**"]
 | `within` | Optional, only when every `select` entry is `{layer}`. The one value is `"forbid_calls"`. |
 | `reason` | Optional, nonblank. Documentation only; it is not echoed in results. |
 
+*Amended by [#1270: module and item paths in access rules](1270-path-selectors.md): a Rust `{language,package,stdlib}` selector may add `path`, a module or item inside the package; an edge into a package a rule selects only by path is an instance through its sites under the paths alone, and `unknown` when it has only sites that may or may not lie under them.*
+
 A rule has a mode, `within`, or both. `npm_scope` and `layer` are not accepted in
 `[external_policy] deny` or a layer's `external`. Every violation is a located
 `invalid_rules` error: unknown layers and IDs, and a mode that lists a selected layer, are

@@ -274,6 +274,8 @@ struct RawAccessSelector {
     npm_scope: Option<String>,
     stdlib: Option<bool>,
     layer: Option<String>,
+    /// A module or item path inside a Rust package (#1270).
+    path: Option<Spanned<Vec<Spanned<String>>>>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -449,6 +451,18 @@ impl Config {
     /// every call site classified.
     pub(crate) fn has_within(&self) -> bool {
         self.access_rules.iter().any(|rule| rule.within)
+    }
+
+    /// The paths each access rule selects in a Rust package it selects only by path (#1270),
+    /// sorted and distinct: a projection for this file's evaluation matches each edge's
+    /// sites against them before sampling.
+    pub(crate) fn path_selections(&self) -> Vec<crate::references::item_path::PathSelection> {
+        let selections: BTreeSet<_> = self
+            .access_rules
+            .iter()
+            .flat_map(|rule| rule.paths.values().cloned())
+            .collect();
+        selections.into_iter().collect()
     }
 
     /// Whether `[layer_policy] unassigned = "forbid"` makes each production file in no layer
@@ -787,6 +801,8 @@ pub(crate) struct RulesBase {
     call_oracle: Option<inheritance::CallOracle>,
     /// The Cargo dependency declarations the declaration policy judges (#1269).
     declarations: dependency_declarations::Prepared,
+    /// The paths the file's access rules select in Rust packages (#1270), sorted.
+    path_selections: Vec<crate::references::item_path::PathSelection>,
 }
 
 /// One document's prepared declaration rows: production and test-only.
@@ -814,6 +830,7 @@ impl RulesBase {
             unread_manifests,
             call_oracle,
             declarations,
+            path_selections,
         } = self;
         json!({
             "limit": limit,
@@ -835,6 +852,10 @@ impl RulesBase {
             "unreadManifests": unread_manifests,
             "callOracle": call_oracle.as_ref().map(inheritance::CallOracle::canonical),
             "declarations": declarations.canonical(),
+            "pathSelections": path_selections
+                .iter()
+                .map(|s| json!([s.language, s.package, s.standard_library, s.paths]))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -844,6 +865,14 @@ impl RulesBase {
         self.call_oracle
             .as_ref()
             .map(|oracle| oracle as &dyn crate::references::CallClassifier)
+    }
+
+    /// What a projection for this file's evaluation judges per site (#1266, #1270).
+    pub(crate) fn site_rules(&self) -> crate::references::SiteRules<'_> {
+        crate::references::SiteRules {
+            calls: self.call_classifier(),
+            paths: &self.path_selections,
+        }
     }
 
     /// The effective apps for this snapshot (#794): authored apps by name, then the detected
@@ -873,6 +902,9 @@ mod app_scope_tests;
 
 #[cfg(test)]
 mod access_tests;
+
+#[cfg(test)]
+mod path_selector_tests;
 
 #[cfg(test)]
 mod dependency_declarations_tests;
