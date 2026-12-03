@@ -36,7 +36,9 @@ pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
 pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
-pub(crate) use evaluate::{UNJUDGED_CALLS, evaluate_prepared, evaluate_with_layers, prepare};
+pub(crate) use evaluate::{
+    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_with_layers, prepare,
+};
 pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]
 use evaluate::{portable_source_set, semantic_evidence};

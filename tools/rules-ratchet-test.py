@@ -843,6 +843,25 @@ class Ratchet(unittest.TestCase):
             row("unknown", 1, destination=None, source="web/c.js")))
         self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
 
+    def test_an_access_only_endpoint_pair_that_falls_on_unresolved_calls_is_lost_coverage(self):
+        # #1500 review: with no `[[centralize]]`, a forbidden caller whose call became
+        # unreadable leaves no unknown row; its unresolved endpoint calls are its source's
+        # unknown evidence.
+        access = row("deviates", 1, rule="items-via-api", source="web/page.js",
+                     destination=self.ENDPOINT, layer="web")
+        record, _ = RR.summarize({**payload(*TREE, access), "unresolvedEndpointCalls": []})
+        measured, _ = RR.summarize({**payload(*TREE), "unresolvedEndpointCalls": [
+            {"target": {**NATIVE, "path": "web/page.js"}, "calls": 1}]})
+        # The calls are no instance, so no total counts them.
+        self.assertEqual(measured["unknownReferences"], record["unknownReferences"])
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  web/page.js -> {self.ENDPOINT_JSON} [rule items-via-api]: deviating "
+                      "references recorded 1, measured 0; unknown references from "
+                      "web/page.js: recorded 0, measured 1 (+1)", lines)
+        refused, _ = RR.update_refusal(RR.recorded(record), measured, False)
+        self.assertTrue(refused)
+
     def test_a_module_pairs_partner_never_counts(self):
         # Only resource pairs share their deviation; another source of a module pair of
         # the same rule says nothing about this one.

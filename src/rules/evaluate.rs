@@ -553,7 +553,7 @@ pub(crate) fn evaluate_prepared<'a>(
             &mut work,
             check,
         )?,
-        None => 0,
+        None => Vec::new(),
     };
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
     select_unassigned(base, &filter, &assignments, &mut instances, check)?;
@@ -619,10 +619,12 @@ pub(crate) fn evaluate_prepared<'a>(
     }
     if !config.access_rules.is_empty() {
         let unproven = unjudged.values().map(|(_, calls)| calls).sum();
-        let endpoints = config
-            .access_index
-            .selects_endpoints()
-            .then_some(unresolved_endpoints);
+        let endpoints = config.access_index.selects_endpoints().then(|| {
+            unresolved_endpoints
+                .iter()
+                .map(|source| source["calls"].as_u64().unwrap_or(0) as usize)
+                .sum()
+        });
         limitations.push(access_limitation(
             refs, &filter, unproven, endpoints, check,
         )?);
@@ -649,10 +651,16 @@ pub(crate) fn evaluate_prepared<'a>(
             .iter()
             .filter(|row| scope.bucket(&assignments, row).is_none()),
     );
-    Ok(Evaluation {
-        data: json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
+    let mut data = json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
         "counts":counts(&instances),"apps":app_counts,"noApp":{"counts":no_app},"testCounts":counts(&test_only),"instances":instances,"testOnly":test_only,"unassigned":unassigned,"unassignedFileCount":unassigned_files,"externalPackages":external_packages,
-        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
+        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]});
+    // #1273: with an endpoint selector, each source's unresolved endpoint calls, for the CLI,
+    // the rules diff and the ratchet; MCP leaves the field out.
+    if config.access_index.selects_endpoints() {
+        data[UNRESOLVED_ENDPOINT_CALLS] = json!(unresolved_endpoints);
+    }
+    Ok(Evaluation {
+        data,
         layers: assignments,
     })
 }
@@ -740,6 +748,12 @@ fn assign_external<'a>(
 /// source with one, in identity order. Their sum is the access limitation's call count.
 /// Only the CLI prints it; MCP leaves it out.
 pub(crate) const UNJUDGED_CALLS: &str = "unjudgedCalls";
+
+/// The check payload's per-source count of production client calls with no proved endpoint
+/// (#1273): `[{target, calls}]`, present only when an access rule selects an endpoint. Their
+/// sum is the access limitation's endpoint count. The rules diff and the ratchet read them as
+/// their sources' unknown evidence; MCP leaves the field out.
+pub(crate) const UNRESOLVED_ENDPOINT_CALLS: &str = "unresolvedEndpointCalls";
 
 /// The one limitation of access rules (#1266): what they did not judge. With an endpoint
 /// selector (#1273), it also counts the production client calls with no proved endpoint.

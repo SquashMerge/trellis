@@ -589,6 +589,8 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     if let Some(data) = envelope["data"].as_object_mut() {
         data.remove(crate::rules::UNJUDGED_CALLS);
         data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1273: and each source's unresolved endpoint calls.
+        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
     }
     if name == "trellis_references" {
         envelope["data"]["groupBy"] = json!(match &group {
@@ -2615,10 +2617,15 @@ mod tests {
     #[test]
     fn rules_pages_leave_out_the_unjudged_calls() {
         let (instances, test_only) = buried_deviations();
-        let whole = rules_envelope(instances, test_only);
+        let mut whole = rules_envelope(instances, test_only);
+        // #1273: nor each source's unresolved endpoint calls.
+        whole["data"][crate::rules::UNRESOLVED_ENDPOINT_CALLS] = json!([{"target":
+            {"sourceSetId":"app","language":"javascript","path":"web/a.js",
+            "sid":format!("sid:v1:{}", "a".repeat(32))},"calls":1}]);
         for field in [
             crate::rules::UNJUDGED_CALLS,
             crate::rules::UNPROVED_MANIFESTS,
+            crate::rules::UNRESOLVED_ENDPOINT_CALLS,
         ] {
             assert!(whole["data"][field].is_array(), "{field}");
         }
@@ -2629,6 +2636,10 @@ mod tests {
                 assert!(data.get(crate::rules::UNJUDGED_CALLS).is_none(), "{name}");
                 assert!(
                     data.get(crate::rules::UNPROVED_MANIFESTS).is_none(),
+                    "{name}"
+                );
+                assert!(
+                    data.get(crate::rules::UNRESOLVED_ENDPOINT_CALLS).is_none(),
                     "{name}"
                 );
             }
@@ -2826,11 +2837,13 @@ mod tests {
                 check: &base,
                 standing: &standing,
                 workspace: None,
+                guards: None,
             },
             crate::rules::DiffSide {
                 check: &head,
                 standing: &standing,
                 workspace: None,
+                guards: None,
             },
             &mut || Ok(()),
         )

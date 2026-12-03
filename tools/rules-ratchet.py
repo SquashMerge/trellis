@@ -194,6 +194,9 @@ DESCRIPTION = {
             "unknown references than unknownReferencesBySource records for it, or, for "
             "a pair of a rule other than $layers, more calls a within = \"forbid_calls\" "
             "access rule did not judge than unjudgedCallsBySource records for it (#1475). "
+            "A pair whose destination is an endpoint (#1273) is lost coverage too when "
+            "the source file of another recorded pair of its rule and endpoint has more "
+            "unknown references than recorded. "
             "A Cargo dependency declaration's pair (a package destination with no "
             "references, #1269) that is gone while a Cargo manifest it needs, the root "
             "manifest or one declarationManifestsByPackage records for its package (any, "
@@ -206,7 +209,9 @@ DESCRIPTION = {
             "instance with status deviates, a pair a reviewed exception in "
             ".trellis/rules.toml approves, which no total counts; "
             "unknownReferencesBySource is the unknown sum for each source file of a "
-            "recorded deviating or excepted pair. unjudgedCallsBySource is, for each "
+            "recorded deviating or excepted pair, with the production client calls an "
+            "endpoint access rule could not resolve from it, from the "
+            "unresolvedEndpointCalls of rules check (#1273). unjudgedCallsBySource is, for each "
             "source file of a recorded pair of a within rule (a rule other than $layers "
             "whose source and destination layers are one layer), the number of its "
             "production calls a within rule did not judge, from the unjudgedCalls of "
@@ -405,6 +410,12 @@ def summarize(payload):
     for row in unknown:
         source = row["target"]["path"]
         by_source[source] = by_source.get(source, 0) + row["referenceCount"]
+    # #1273: a production client call an endpoint access rule could not resolve is unknown
+    # evidence of its source too, so an endpoint pair that falls as its call becomes
+    # unreadable or unmatched is lost coverage. It is no instance, so it is not in the totals.
+    for entry in payload.get("unresolvedEndpointCalls", []):
+        source = entry["target"]["path"]
+        by_source[source] = by_source.get(source, 0) + entry["calls"]
     unjudged = {}
     for entry in payload["unjudgedCalls"]:
         source = entry["target"]["path"]

@@ -1488,6 +1488,7 @@ defaults to 5 sample sites per edge; MCP references and the prompt use the same 
 1–50; neither sample limit changes exact site counts or rule results.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
 *Amended by [#1475: the ratchet counts calls not judged](amendments/rules/1475-ratchet-unjudged-calls.md): the CLI's check JSON also gives each source's calls a `within` access rule did not judge, as `unjudgedCalls`; the MCP tools leave it out.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): with an endpoint selector, the CLI's check JSON also gives each source's unresolved endpoint calls, as `unresolvedEndpointCalls`; the MCP tools leave it out.*
 
 ## Work bounds and located failures
 

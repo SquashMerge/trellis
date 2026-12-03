@@ -2,7 +2,7 @@
 //! any, unknown rows, test sites, endpoint access selectors, the diff and the wire shapes.
 use super::super::access_tests::{check, check_paths, snapshot};
 use super::super::diff::{DiffSide, SemanticStanding};
-use super::super::{diagnostic, parse};
+use super::super::{UNRESOLVED_ENDPOINT_CALLS, diagnostic, parse};
 use super::*;
 
 const LAYERS: &str = r#"version = 1
@@ -790,11 +790,13 @@ fn diff_of(base: &Value, head: &Value) -> Value {
             check: base,
             standing: &standing,
             workspace: None,
+            guards: None,
         },
         DiffSide {
             check: head,
             standing: &standing,
             workspace: None,
+            guards: None,
         },
         &mut || Ok(()),
     )
@@ -1066,4 +1068,219 @@ if (!input(explainInput)) throw Error('explain input: ' + JSON.stringify(input.e
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// An endpoint access rule with no `[[centralize]]`: only `web/api/**` may call the item route.
+fn access_only() -> String {
+    format!(
+        "{LAYERS}[layers.api]\norder = 3\npaths = [\"web/api/**\"]\n[[access_rules]]\nid = \"items-via-api\"\nselect = [{{resource = \"endpoint\", path_template = \"/api/items/{{id}}\"}}]\nallow_only_from = [\"api\"]\n"
+    )
+}
+
+fn access_changes(diff: &Value, field: &str) -> Vec<(String, Value)> {
+    diff[field]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["rule"] == "items-via-api")
+        .map(|row| {
+            (
+                row["source"]["path"].as_str().unwrap().to_owned(),
+                row["reasons"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_access_only_endpoint_deviation_that_becomes_unresolved_is_not_fixed() {
+    // #1500 review: without `[[centralize]]`, a forbidden caller whose call becomes unreadable
+    // or loses its route is uncertain, never fixed. Each source's unresolved endpoint calls are
+    // the diff's unknown evidence.
+    let text = access_only();
+    let base = check(
+        &text,
+        &snapshot(&[("srv/app.js", SERVER), ("web/page.js", GET_ITEM)]),
+    );
+    assert_eq!(base[UNRESOLVED_ENDPOINT_CALLS], json!([]), "{base}");
+    for head_files in [
+        vec![
+            ("srv/app.js", SERVER),
+            (
+                "web/page.js",
+                "export function load(url) { return fetch(url); }\n",
+            ),
+        ],
+        vec![
+            (
+                "srv/app.js",
+                "const express = require(\"express\");\nconst app = express();\n",
+            ),
+            ("web/page.js", GET_ITEM),
+        ],
+    ] {
+        let head = check(&text, &snapshot(&head_files));
+        let calls = head[UNRESOLVED_ENDPOINT_CALLS].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{head}");
+        assert_eq!(calls[0]["target"]["path"], "web/page.js");
+        assert_eq!(calls[0]["calls"], 1);
+        // No access row, and no centralize row, carries it.
+        assert!(
+            rows(&head, "instances", "items-via-api").is_empty(),
+            "{head}"
+        );
+        let diff = diff_of(&base, &head);
+        assert!(access_changes(&diff, "fixed").is_empty(), "{diff}");
+        assert_eq!(
+            access_changes(&diff, "unconfirmed"),
+            vec![("web/page.js".to_owned(), json!(["unknownRise"]))],
+            "{diff}"
+        );
+    }
+    // A file without an endpoint selector reports no such field (acceptance 7).
+    let plain = check(
+        &centralize("file", "any"),
+        &snapshot(&[("srv/app.js", SERVER)]),
+    );
+    assert!(plain.get(UNRESOLVED_ENDPOINT_CALLS).is_none());
+}
+
+#[test]
+fn a_scoped_diff_guards_with_co_owners_outside_its_scope() {
+    // #1500 review: the guards are checkout-wide whatever sources the diff reports.
+    let text = centralize("file", "any");
+    let base_all = check(
+        &text,
+        &snapshot(&[
+            ("srv/app.js", SERVER),
+            ("web/a.js", GET_ITEM),
+            ("web/b.js", GET_ITEM),
+        ]),
+    );
+    let scope = ["web/a.js".to_owned()];
+    let base_scoped = check_paths(
+        &text,
+        &snapshot(&[
+            ("srv/app.js", SERVER),
+            ("web/a.js", GET_ITEM),
+            ("web/b.js", GET_ITEM),
+        ]),
+        &scope,
+    );
+    let standing = no_standing(&["web/a.js", "web/b.js"]);
+    let scoped_diff = |base: (&Value, Option<&Value>), head: (&Value, Option<&Value>)| {
+        super::super::diff(
+            DiffSide {
+                check: base.0,
+                standing: &standing,
+                workspace: None,
+                guards: base.1,
+            },
+            DiffSide {
+                check: head.0,
+                standing: &standing,
+                workspace: None,
+                guards: head.1,
+            },
+            &mut || Ok(()),
+        )
+        .unwrap()
+    };
+    for (partner, reason) in [
+        (
+            "export function load(url) { return fetch(url); }\n",
+            "unknownRise",
+        ),
+        ("function broken( {\n", "partialFile"),
+    ] {
+        let files = [
+            ("srv/app.js", SERVER),
+            ("web/a.js", GET_ITEM),
+            ("web/b.js", partner),
+        ];
+        let head_all = check(&text, &snapshot(&files));
+        let head_scoped = check_paths(&text, &snapshot(&files), &scope);
+        // The scoped rows alone would confirm a fix: b.js is not in them.
+        let unguarded = scoped_diff((&base_scoped, None), (&head_scoped, None));
+        assert_eq!(changed(&unguarded, "fixed").len(), 1, "{unguarded}");
+        let guarded = scoped_diff(
+            (&base_scoped, Some(&base_all)),
+            (&head_scoped, Some(&head_all)),
+        );
+        assert!(changed(&guarded, "fixed").is_empty(), "{guarded}");
+        let unconfirmed = changed(&guarded, "unconfirmed");
+        assert_eq!(unconfirmed.len(), 1, "{guarded}");
+        assert_eq!(unconfirmed[0].0, "web/a.js");
+        assert!(
+            unconfirmed[0]
+                .1
+                .as_array()
+                .unwrap()
+                .contains(&json!(reason)),
+            "{guarded}"
+        );
+        // Only the scoped source is reported.
+        assert!(guarded.to_string().contains("web/a.js"));
+        assert!(
+            changed(&guarded, "unconfirmed")
+                .iter()
+                .all(|(path, _)| path == "web/a.js")
+        );
+    }
+}
+
+#[test]
+fn a_written_trace_is_a_read_and_stays_unreadable_for_interfaces() {
+    // #1273 ruled TRACE a read (OQ-6); #788 readers still see no method for it.
+    let python = "import requests\n\ndef probe():\n    requests.request(\"TRACE\", \"http://localhost:8080/api/items/1\")\n";
+    let script =
+        "export function probe() { return fetch(\"/api/items/1\", { method: \"TRACE\" }); }\n";
+    let files = [
+        ("srv/app.js", SERVER),
+        ("web/a.js", POST_ITEM),
+        ("tools/probe.py", python),
+        ("web/probe.js", script),
+    ];
+    let shot = snapshot(&files);
+    // Under `access = "write"` a known read is left out, unknown or not.
+    let data = check(&centralize("file", "write"), &shot);
+    assert_eq!(
+        rows(&data, "instances", "one-owner"),
+        expect(&[("web/a.js", "POST /api/items", "conforms", json!(1))]),
+        "{data}"
+    );
+    // Under `any` it is an unmatched call, whose request names its method.
+    let data = check(&centralize("file", "any"), &shot);
+    for path in ["tools/probe.py", "web/probe.js"] {
+        let row = data["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["rule"] == "one-owner" && row["target"]["path"] == path)
+            .unwrap_or_else(|| panic!("{path}: {data}"));
+        assert_eq!(row["status"], "unknown");
+        assert_eq!(row["unresolved"], json!(["endpoint_unmatched"]), "{row}");
+        assert_eq!(row["evidence"][0]["request"]["method"], "TRACE");
+    }
+    // The extraction keeps TRACE out of `method`, as #788 always read it.
+    let config = parse(&centralize("file", "any")).unwrap();
+    let extraction = crate::interfaces::extract_keeping(
+        &shot,
+        config.interface_wrappers(),
+        &BTreeMap::new(),
+        &mut Work::new(usize::MAX),
+        None,
+        None,
+        false,
+        &mut || Ok(()),
+    )
+    .unwrap()
+    .0;
+    let traced: Vec<_> = extraction
+        .calls
+        .iter()
+        .filter(|call| call.other_method.is_some())
+        .collect();
+    assert_eq!(traced.len(), 2);
+    assert!(traced.iter().all(|call| call.method.is_none()));
 }

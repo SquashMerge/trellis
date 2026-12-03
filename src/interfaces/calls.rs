@@ -270,6 +270,7 @@ impl<'w> Document<'w, '_> {
                 call_id: Some(call.id.clone()),
                 caller,
                 caller_reason,
+                other_method: None,
                 role,
             });
         }
@@ -433,7 +434,7 @@ impl<'w> Document<'w, '_> {
                     MethodAt::Argument(at) => match arguments.get(at) {
                         None => Some("GET"),
                         Some(method) => match self.world.eval(self.at, *method, budget)? {
-                            Value::Str(text) => verb(&text),
+                            Value::Str(text) => super::client_verb(&text),
                             _ => None,
                         },
                     },
@@ -565,7 +566,7 @@ impl<'w> Document<'w, '_> {
             Prop::Absent => Some("GET"),
             Prop::Unknown => None,
             Prop::Found(value) => match self.world.eval(doc, value, budget)? {
-                Value::Str(text) => verb(&text),
+                Value::Str(text) => super::client_verb(&text),
                 _ => None,
             },
         })

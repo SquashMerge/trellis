@@ -50,6 +50,10 @@ pub(crate) struct DiffSide<'a> {
     /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
     /// sides are revisions of one checkout. Its explain hints name it.
     pub(crate) workspace: Option<&'a str>,
+    /// #1273: this side's checkout-wide check when the read is scoped (`paths` or `app`):
+    /// the source of every guard, since a resource's co-owners may lie outside the scope.
+    /// `None` when `check` is already checkout-wide.
+    pub(crate) guards: Option<&'a Value>,
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
@@ -97,9 +101,74 @@ struct SideView<'a> {
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
     workspace: Option<&'a str>,
-    /// #1273: the source files of each resource identity's instances, by rule and portable
+    /// What the change guards compare, checkout-wide (#1273).
+    guards: Guards,
+}
+
+/// What a side's guards compare (#1273), from its checkout-wide check: each source file's
+/// unknown evidence, its partial files and each resource identity's co-owners.
+#[derive(Default)]
+struct Guards {
+    /// First-party unknown references from each source file, and (#1273) the production
+    /// client calls an endpoint access rule could not resolve from it.
+    unknown: BTreeMap<DocumentPath, u64>,
+    partial: BTreeSet<DocumentPath>,
+    /// The source files of each resource identity's instances, by rule and portable
     /// destination: the co-owners a resource change's evidence is compared for.
     resources: BTreeMap<(String, String), BTreeSet<DocumentPath>>,
+}
+
+impl Guards {
+    fn of(checked: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
+        let mut guards = Self::default();
+        for instance in checked["instances"]
+            .as_array()
+            .context("store_unavailable: rules diff: instances absent")?
+        {
+            check()?;
+            let source = path_of(&instance["target"])?;
+            let destination = &instance["destination"];
+            if resource(destination) {
+                guards
+                    .resources
+                    .entry((
+                        text(instance, "rule")?.to_owned(),
+                        portable_destination(destination)?.to_string(),
+                    ))
+                    .or_default()
+                    .insert(source.clone());
+            }
+            if instance["status"] == "unknown"
+                && instance["excepted"] != true
+                && !external(destination)
+            {
+                *guards.unknown.entry(source).or_insert(0) +=
+                    instance["referenceCount"].as_u64().unwrap_or(0);
+            }
+        }
+        for entry in checked[super::UNRESOLVED_ENDPOINT_CALLS]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            check()?;
+            *guards
+                .unknown
+                .entry(path_of(&entry["target"])?)
+                .or_insert(0) += entry["calls"].as_u64().unwrap_or(0);
+        }
+        guards.partial = checked["partialFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(path_of)
+            .collect::<Result<_>>()?;
+        Ok(guards)
+    }
+
+    fn unknown_from(&self, source: &DocumentPath) -> u64 {
+        self.unknown.get(source).copied().unwrap_or(0)
+    }
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -171,7 +240,6 @@ fn worse(a: &'static str, b: &'static str) -> &'static str {
 impl<'a> SideView<'a> {
     fn of(side: &DiffSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
         let mut entries: BTreeMap<Key, Entry<'a>> = BTreeMap::new();
-        let mut resources: BTreeMap<(String, String), BTreeSet<DocumentPath>> = BTreeMap::new();
         let mut unknown = BTreeMap::new();
         let (mut unknown_all, mut unknown_first_party) = (0u64, 0u64);
         let mut semantic = false;
@@ -219,12 +287,6 @@ impl<'a> SideView<'a> {
             semantic |= listed_semantic;
             let listed = instance["evidence"].as_array().map_or(0, Vec::len) as u64;
             let may_be_semantic = listed_semantic || listed < references;
-            if resource(destination) {
-                resources
-                    .entry((key.rule.clone(), key.destination.clone()))
-                    .or_default()
-                    .insert((language.clone(), path.clone()));
-            }
             let definite = external(destination) && references == 0 && listed == 0;
             if status == "unknown" && !excepted {
                 unknown_all += references;
@@ -295,7 +357,7 @@ impl<'a> SideView<'a> {
             standing: side.standing,
             semantic,
             workspace: side.workspace,
-            resources,
+            guards: Guards::of(side.guards.unwrap_or(side.check), check)?,
         })
     }
 
@@ -388,23 +450,29 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let destination = &entry.instance["destination"];
     let destination_partial = !destination.is_null()
         && !external(destination)
-        && path_of(destination).is_ok_and(|path| lacks.partial.contains(&path));
+        && path_of(destination).is_ok_and(|path| lacks.guards.partial.contains(&path));
     // #1273: a resource change is judged on its source and on every co-owner: each file with
-    // a counted site of the identity on the side that has the instance. A partner whose call
-    // became unresolved, or a route that went away, cannot make a deviation look fixed.
+    // a counted site of the identity on the side that has the instance, across the checkout
+    // whatever the read's scope. A partner whose call became unresolved, or a route that
+    // went away, cannot make a deviation look fixed.
     let owners: Vec<&DocumentPath> = has
+        .guards
         .resources
         .get(&(key.rule.clone(), key.destination.clone()))
         .into_iter()
         .flatten()
         .chain([&source])
         .collect();
-    if owners.iter().any(|file| lacks.partial.contains(*file)) || destination_partial {
+    if owners
+        .iter()
+        .any(|file| lacks.guards.partial.contains(*file))
+        || destination_partial
+    {
         reasons.push("partialFile");
     }
     if owners
         .iter()
-        .any(|file| lacks.unknown_from(file) > has.unknown_from(file))
+        .any(|file| lacks.guards.unknown_from(file) > has.guards.unknown_from(file))
     {
         reasons.push("unknownRise");
     }

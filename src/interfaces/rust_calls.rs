@@ -267,6 +267,7 @@ fn collect(
             lines: lines.lines(&range),
             caller,
             caller_reason,
+            other_method: None,
             role,
             call_id,
             range,
@@ -349,7 +350,13 @@ impl<'a> Document<'a> {
                     (builder, [url]) if BUILDERS.contains(&builder) => Some((verb(builder), *url)),
                     ("request", [method, url]) => {
                         let method: String = self.text(*method).split_whitespace().collect();
-                        Some((path_verb(method.trim_start_matches('&')), *url))
+                        let method = method.trim_start_matches('&');
+                        // #1273: `Method::TRACE` is read, apart from the matched methods.
+                        let trace = method
+                            .strip_suffix("Method::TRACE")
+                            .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
+                            .then_some(super::TRACE);
+                        Some((path_verb(method).or(trace), *url))
                     }
                     _ => None,
                 }
