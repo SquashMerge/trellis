@@ -126,6 +126,7 @@ impl DocumentEvaluation<'_> {
                 rows_by_document.push(Arc::new(DocumentRuleRows {
                     instances: rows.instances,
                     test_only: rows.test_only,
+                    unassigned: rows.unassigned,
                 }));
                 request.result(request.check())?;
             }
@@ -137,6 +138,7 @@ impl DocumentEvaluation<'_> {
 pub(super) struct DocumentRows {
     instances: Vec<Value>,
     test_only: Vec<Value>,
+    unassigned: Option<Value>,
     pub(super) work: Work,
 }
 
@@ -241,9 +243,36 @@ pub(super) fn evaluate_document(
     Ok(DocumentRows {
         instances,
         test_only,
+        unassigned: unassigned_row(config, doc)?,
         work,
     })
 }
+
+/// The `$unassigned` instance of `doc`'s file module (#1267), when the file forbids
+/// unassigned files and the module's stored role is not test. It deviates; evaluation reports
+/// it only when no layer assigns the file. Its target is the file module and its evidence the
+/// module's own declaration, as a declaration rule's is.
+fn unassigned_row(
+    config: &Config,
+    doc: &crate::references::DocumentInput,
+) -> Result<Option<Value>> {
+    if !config.forbid_unassigned {
+        return Ok(None);
+    }
+    let module = doc
+        .declarations
+        .iter()
+        .find(|d| d.kind == "module" && d.ancestors.is_empty())
+        .context("store_unavailable: rules file module absent")?;
+    Ok((module.role != DeclarationRole::Test).then(|| {
+        json!({"rule":UNASSIGNED,"target":identity(module),"destination":null,"sourceLayer":null,"destinationLayer":null,
+            "status":"deviates","excepted":false,"exceptionReason":null,"constraints":[],"evidence":[native_evidence(module)],
+            "unresolved":[],"referenceCount":0})
+    }))
+}
+
+/// The reserved rule of a production file in no layer (#1267).
+pub(super) const UNASSIGNED: &str = "$unassigned";
 
 /// One semantic constraint of a selected declaration (#523): its status, the reason it is
 /// unknown, and its evidence. A call counts when its selected binding is direct (or a

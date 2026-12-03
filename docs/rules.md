@@ -48,6 +48,7 @@ Omitting `[layer_policy]` or either key is equivalent to setting that key to
 `"forbid"`. Set `peers = "allow"` or `shared_outbound = "allow"` explicitly to
 allow that direction. An exact reviewed exception can approve an individual pair
 without changing its underlying deviation status.
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): `unassigned = "forbid"` makes each production file in no layer a deviating `$unassigned` instance.*
 
 An integer `order` is explicit: lower means higher, equal integers are peers.
 (#783: with two or more detected apps, `order` is compared only within an app.
@@ -1940,6 +1941,7 @@ identities they observed, and never narrows layer assignment;
 ruling 2026-10-31, #559). Empty
 or absent layers disables `$layers` instances,
 not this informational list, ordinary declaration rules or references.
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): under `unassigned = "forbid"` each listed production module is also a deviating `$unassigned` instance with a null destination.*
 
 Counts are independent for production and tests. `comparable` includes exceptions;
 excepted instances are excluded from the three status totals while their status
