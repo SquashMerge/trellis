@@ -226,6 +226,21 @@ impl Deps {
     }
 }
 
+/// A failure of the acquiring run's own state while it prepares a server, such as a moved head
+/// or a busy store (#1417). `prepare` returns it wrapped in this type: nothing was started, so the
+/// start is abandoned without counting a failure, and the acquisition refuses with
+/// [`Refusal::RunFailed`] carrying the run's typed error line.
+#[derive(Debug)]
+pub struct RunStateError(pub String);
+
+impl std::fmt::Display for RunStateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunStateError {}
+
 // --- Acquisition ---
 
 /// Fills a new server's directory and returns its command.
@@ -269,6 +284,9 @@ pub enum Refusal {
     NotReady,
     /// The run was cancelled while it waited.
     Cancelled,
+    /// The run's own state failed while it prepared a server that never started: its typed
+    /// error line. No failure is counted.
+    RunFailed(String),
 }
 
 impl Refusal {
@@ -283,6 +301,7 @@ impl Refusal {
             Self::StartFailed(reason) => format!("resident: start failed ({reason})"),
             Self::NotReady => "resident: not ready".to_owned(),
             Self::Cancelled => "resident: cancelled".to_owned(),
+            Self::RunFailed(line) => format!("resident: run failed ({line})"),
         }
     }
 }
@@ -778,7 +797,9 @@ impl ResidentOwner {
                         deadline,
                         cancel,
                     };
-                    launch_server(&core, &start, prepare, handshake);
+                    if let Some(refusal) = launch_server(&core, &start, prepare, handshake) {
+                        return Err(refusal);
+                    }
                     launched = Some(id);
                     st = core.lock();
                     continue;
@@ -1003,7 +1024,12 @@ fn abandon_start(core: &Core, start: &Start<'_>, reason: StopReason, spawned: Op
 /// is done, before anything is spawned, and the deadline once more when the spawned server is
 /// installed; a run cancelled after the spawn leaves the warm-up running (owner ruling,
 /// 2026-11-30). A failure counts toward the back-off.
-fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshake: Handshake) {
+fn launch_server(
+    core: &Arc<Core>,
+    start: &Start<'_>,
+    prepare: Prepare,
+    handshake: Handshake,
+) -> Option<Refusal> {
     let deps = &core.deps;
     let (producer, id) = (start.producer, start.id);
     let record = |state: &str, process: Option<ProcessIdentity>| ServerRecord {
@@ -1022,32 +1048,45 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
     });
     let spec = match prepared {
         Ok(spec) => spec,
+        // The run's own state failed before anything started: not the server's failure.
+        Err(error) if error.downcast_ref::<RunStateError>().is_some() => {
+            let line = error.to_string();
+            let class = line.split(':').next().unwrap_or_default().to_owned();
+            let reason = StopReason::requested(&format!("stopped: run failed ({class})"));
+            abandon_start(core, start, reason, None);
+            return Some(Refusal::RunFailed(line));
+        }
         Err(error) => {
             let code = super::run::typed_code(&error).0;
             let reason = StopReason::failure(format!("start failed: {code}"));
-            return abandon_start(core, start, reason, None);
+            abandon_start(core, start, reason, None);
+            return None;
         }
     };
     if let Some(reason) = start_refused(core, start) {
-        return abandon_start(core, start, reason, None);
+        abandon_start(core, start, reason, None);
+        return None;
     }
     // From here a crash may leave a process the record cannot name: a sweep keeps it.
     if let Err(error) = deps.dirs.write_record(&record(SPAWNING, None)) {
         let code = super::run::typed_code(&error).0;
         let reason = StopReason::failure(format!("start failed: {code}"));
-        return abandon_start(core, start, reason, None);
+        abandon_start(core, start, reason, None);
+        return None;
     }
     // The marker's durable write takes time: the owning check is repeated after it,
     // immediately before the spawn.
     if let Some(reason) = start_refused(core, start) {
-        return abandon_start(core, start, reason, None);
+        abandon_start(core, start, reason, None);
+        return None;
     }
     let mut process = match deps.spawner.spawn(&spec) {
         Ok(process) => process,
         Err(error) => {
             let code = super::run::typed_code(&error).0;
             let reason = StopReason::failure(format!("start failed: {code}"));
-            return abandon_start(core, start, reason, None);
+            abandon_start(core, start, reason, None);
+            return None;
         }
     };
     if let Err(error) = deps
@@ -1057,7 +1096,8 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
         let code = super::run::typed_code(&error).0;
         let stopped = process.stop();
         let reason = StopReason::failure(format!("start failed: {code}"));
-        return abandon_start(core, start, reason, Some(stopped));
+        abandon_start(core, start, reason, Some(stopped));
+        return None;
     }
     let io = process.take_io();
     let mut st = core.lock();
@@ -1067,7 +1107,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
         drop(st);
         let stopped = process.stop();
         release_dir(deps, producer, id, &stopped);
-        return;
+        return None;
     };
     server.identity = Some(process.identity());
     server.process = Some(process);
@@ -1087,7 +1127,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
     drop(st);
     core.notify();
     if expired {
-        return;
+        return None;
     }
 
     let Some(mut io) = io else {
@@ -1097,7 +1137,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
             id,
             StopReason::failure("start failed: pipes"),
         );
-        return;
+        return None;
     };
     let starter = core.clone();
     let (producer_name, server_id) = (producer.to_owned(), id.to_owned());
@@ -1143,6 +1183,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
             StopReason::failure("start failed: handshake thread"),
         );
     }
+    None
 }
 
 /// Remove a stopped server's directory only when its group is proven empty. A group that

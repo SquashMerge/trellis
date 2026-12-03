@@ -44,7 +44,9 @@ How a run ends with its server:
 - **A head change the run itself detects** at its use or publish boundary (while it syncs the
   worktree, or writes and publishes the batch), or a busy store found there, ends the run with
   that typed failure, `stale_basis` or the storage code, with no batch-command fallback; the next
-  run retries. It is not a failure of the server, which is discarded.
+  run retries. It is not a failure of the server, which is discarded. When it happens while the run
+  prepares a new server's worktree, before the server starts, there is no server: the start is
+  abandoned, and no failure and no back-off are charged.
 - **A newer head that makes the automatic owner supersede the run**, including while the resident
   reply is awaited, ends it `cancelled: superseded`: not a failure, no fallback, and the server is
   discarded. A run whose import is already accepted is no longer cancellable; it keeps the server

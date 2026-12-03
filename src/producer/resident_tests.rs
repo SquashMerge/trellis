@@ -844,6 +844,42 @@ fn a_failed_prepare_is_a_failed_start_and_leaves_no_directory() {
     );
 }
 
+/// A prepare that fails on the acquiring run's own state (a moved head, a busy store) started
+/// nothing: the acquisition refuses with the run's typed line, and no failure or back-off is
+/// charged (#1417 review).
+#[test]
+fn a_run_state_failure_in_prepare_counts_no_failure() {
+    let h = H::new();
+    let mut request = request("k");
+    request.prepare = Box::new(|_| {
+        Err(anyhow::Error::new(RunStateError(
+            "stale_basis: head revision changed".to_owned(),
+        )))
+    });
+    assert_eq!(
+        h.owner
+            .acquire_server(request, &AtomicBool::new(false))
+            .err(),
+        Some(Refusal::RunFailed(
+            "stale_basis: head revision changed".to_owned()
+        ))
+    );
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["nextStartAt"], Value::Null, "{status}");
+    assert_eq!(
+        status["lastExit"]["reason"],
+        "stopped: run failed (stale_basis)"
+    );
+    assert_eq!(
+        fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
+        0
+    );
+    // The next acquisition starts at once: there is no back-off.
+    assert!(h.acquire("k").is_ok());
+}
+
 // --- Owning transitions (review of #1446) ---
 
 #[test]

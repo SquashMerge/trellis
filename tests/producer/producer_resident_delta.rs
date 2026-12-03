@@ -19,6 +19,8 @@ const PRESLOT: &str = "preslot.sock";
 const USED: &str = "used.sock";
 /// The automatic owner, just before it supersedes a run for a newer head.
 const PRESUPERSEDE: &str = "presupersede.sock";
+/// A cold start's prepare, before it reads the run's revision: no server is started yet.
+const PREPARE: &str = "prepare.sock";
 /// Quiet, minimum interval and backstop, in milliseconds.
 const FAST: (u64, u64, u64) = (50, 0, 200);
 
@@ -34,6 +36,7 @@ fn world_with(hooks: &[&'static str], faults: &[&str]) -> World {
             USE => ("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET", USE),
             USED => ("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET", USED),
             PRESUPERSEDE => ("TRELLIS_TEST_AUTORUN_PRESUPERSEDE_SOCKET", PRESUPERSEDE),
+            PREPARE => ("TRELLIS_TEST_PRODUCER_RESIDENT_PREPARE_SOCKET", PREPARE),
             _ => ("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT),
         })
         .collect();
@@ -529,4 +532,92 @@ fn a_typed_publish_failure_after_a_completed_use_discards_the_server() {
     // Storage contention holds the producer for a retry; each retry fails the same way, so the
     // reason stays and no failure is ever counted.
     assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}
+
+/// No server was started, so nothing is charged to one: the stop is recorded with the run's
+/// class, and there is no failure and no back-off.
+fn assert_no_server_failure(world: &World, class: &str) {
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the abandoned start is recorded", || {
+        status = resident(world);
+        status["lastExit"]["reason"] == format!("stopped: run failed ({class})")
+    });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["nextStartAt"], Value::Null, "{status}");
+    assert_ne!(status["state"], "backoff", "{status}");
+}
+
+/// A cold start (no server yet) whose run finds the head moved while it prepares the server's
+/// worktree: the owner is held just before it would supersede the run, so the run detects the
+/// move itself. The run ends `stale_basis` with no fallback, and no failure or back-off is
+/// charged to the server that never started.
+#[test]
+fn a_head_move_during_a_cold_prepare_is_the_runs_typed_failure() {
+    let world = world(&[PREPARE, PRESUPERSEDE]);
+    opted_in(&world);
+    mode(&world, Some(world.artifact(|_| {})), json!({}));
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(PREPARE);
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function second() { g(); }\n",
+    );
+    world.wait_hook(PRESUPERSEDE);
+    // The next run's use hangs, so nothing else ends a server meanwhile.
+    mode(
+        &world,
+        None,
+        json!({"hang": world.stub_dir.path().join("hung")}),
+    );
+    world.release_hook(PREPARE);
+    let records = ended(&world, 1);
+    world.release_hook(PRESUPERSEDE);
+    assert_eq!(records[0]["outcome"], "stale_basis", "{}", records[0]);
+    assert_eq!(
+        records[0]["errorCode"],
+        "stale_basis: head revision changed"
+    );
+    assert_eq!(
+        records[0]["resident"],
+        Value::Null,
+        "no fallback note: {}",
+        records[0]
+    );
+    // Neither the driver nor the batch command ran for it.
+    assert!(requests(&world).is_empty());
+    assert_no_server_failure(&world, "stale_basis");
+}
+
+/// A cold start whose prepare meets a busy store: the run ends with that typed error and no
+/// fallback, and no failure or back-off is charged to a server.
+#[test]
+fn a_busy_store_during_a_cold_prepare_is_the_runs_typed_failure() {
+    let world = world_with(&[], &["TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PREPARE"]);
+    opted_in(&world);
+    mode(&world, Some(world.artifact(|_| {})), json!({}));
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(
+        records[0]["errorCode"],
+        "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PREPARE",
+        "{}",
+        records[0]
+    );
+    assert_eq!(
+        records[0]["resident"],
+        Value::Null,
+        "no fallback note: {}",
+        records[0]
+    );
+    assert!(requests(&world).is_empty());
+    assert_no_server_failure(&world, "storage_busy");
 }

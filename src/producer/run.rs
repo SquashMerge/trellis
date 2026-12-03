@@ -941,20 +941,38 @@ impl Run<'_> {
             let cancel = self.active.cancel.clone();
             Box::new(move |dir: &Path| -> Result<ProducerSpec> {
                 resident_use::prepare_dirs(dir)?;
-                let synced = store.with_native_reader(store.index_baseline()?, |reader| {
-                    ensure!(
-                        reader.header()?.revision.id == revision,
-                        "stale_basis: head revision changed"
-                    );
-                    worktree::sync_server(
-                        reader,
-                        &rules,
-                        dir,
-                        None,
-                        row.target.languages(),
-                        &revision,
-                        &cancel,
-                    )
+                // A moved head or a busy store here is the run's own typed error, not a
+                // failure of a server that never started (#1417 review).
+                let synced = (|| {
+                    test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_PREPARE_SOCKET");
+                    if test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PREPARE") {
+                        anyhow::bail!(
+                            "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PREPARE"
+                        );
+                    }
+                    store.with_native_reader(store.index_baseline()?, |reader| {
+                        ensure!(
+                            reader.header()?.revision.id == revision,
+                            "stale_basis: head revision changed"
+                        );
+                        worktree::sync_server(
+                            reader,
+                            &rules,
+                            dir,
+                            None,
+                            row.target.languages(),
+                            &revision,
+                            &cancel,
+                        )
+                    })
+                })()
+                .map_err(|error| {
+                    let (class, line) = typed_code(&error);
+                    if RUN_ERRORS.contains(&class.as_str()) {
+                        anyhow::Error::new(resident::RunStateError(line))
+                    } else {
+                        error
+                    }
                 })?;
                 resident_use::write_manifest(dir, &synced.manifest)?;
                 let text = dir
@@ -991,6 +1009,9 @@ impl Run<'_> {
             Ok(lease) => lease,
             Err(Refusal::NotRetained(_)) => return Used::NotRetained,
             Err(Refusal::Cancelled) => return Used::Cancelled,
+            // The run's own state failed while it prepared a server that never started: its
+            // typed error, with no fallback and no failure counted.
+            Err(Refusal::RunFailed(line)) => return Used::Error(anyhow::anyhow!(line)),
             Err(refusal) => return Used::Fallback(refusal.code()),
         };
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_LEASED_SOCKET");
