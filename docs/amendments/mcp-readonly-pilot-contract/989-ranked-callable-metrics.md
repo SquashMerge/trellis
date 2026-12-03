@@ -3,10 +3,10 @@
 - **Issue:** [#989](https://github.com/SquashMerge/trellis/issues/989)
 - **Owner ruling:** [2026-11-29 product scope](https://github.com/SquashMerge/trellis/issues/989): rank existing measured callables across revision, app and directory, with inclusive thresholds, counts and pagination, through CLI and MCP; no new scoring or CI enforcement.
 - **Date:** 2026-11-29
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-29 scope ruling on #989 (confirmed 2026-12-02: all four metrics) and the supervisor's review rulings (pinned continuation, rules-input restart semantics).
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [Shared schema and limits](../../mcp-readonly-pilot-contract.md#shared-schema-and-limits), [Apps and app filters](../../mcp-readonly-pilot-contract.md#amendment-851-apps-in-describe-an-app-filter-and-trellis_endpoints), [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [Aggregation and unavailability](../../metrics.md#aggregation-and-unavailability), [Rows shared with Architecture](../../metrics.md#rows-shared-with-architecture-556)
 
-This proposal records the additive wire contract, not ratification of that contract.
+This ratified amendment records the additive wire contract.
 The owner ruling settles product scope; it does not approve a change to the existing
 response or catalog caps, scoring, topology, or CI failure policy.
 
@@ -82,8 +82,10 @@ counts every actually emitted row. Whole-scope partialFiles remain outside the
 page, unaffected by role, threshold or offset.
 
 Continue with the same arguments, `expectedBasis: evidenceBasis` from the first
-page, and `offset: nextOffset`. Keep that basis for every continuation; never
-combine pages from different bases. The server resolves that retained pin or
+page, and `offset: nextOffset`. A nonzero `offset` without `expectedBasis` (MCP)
+or `--pin` (CLI) is rejected with a typed `invalid_request` (surfaced as
+`invalid_argument` by CLI argument validation). Keep that basis for every
+continuation; never combine pages from different bases. The server resolves that retained pin or
 returns the existing typed `revision_conflict` / `store_unavailable` failure.
 The basis pins code, not live rules. For app scope, any rules edit invalidates
 accumulated pages: discard them and restart at offset zero using the new rules.
