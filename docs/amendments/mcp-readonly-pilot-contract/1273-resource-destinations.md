@@ -26,8 +26,13 @@ RuleInstance += owners?:UInt     // [[centralize]] rows that have an endpoint
 - **`trellis_rules_diff`** gains the variant in `Destination` (its `nextCall`) and in
   `PortableDestination`: an endpoint is portable as it is.
 - `trellis_endpoints`, `trellis_references` and `trellis_show` are unchanged.
+- **`trellis_rules_for`** ([#1376](1376-rules-for.md)) lists an endpoint access rule's
+  `selects` entry as the rules file spells it,
+  `{resource:"endpoint",path_template,method}` with `method` null when none is written, so
+  its `Selector` gains that closed variant.
 
-The compact catalog grows by 1,638 bytes. The legacy `tools/list` frame is 230,407 bytes and
-the modern one 230,464, under the 245,760-byte budget
-([#1455](1455-catalog-budget.md)). `toolVersion` is **41** (previously 40,
-[#1266](1266-access-rule-destinations.md)).
+toolVersion 42 after #1502: with `trellis_rules_for` on main, this change takes the next
+version. The compact catalog grows by 1,860 bytes over main at #1502 (1,638 for the rules
+tools and 222 for the `trellis_rules_for` selector). The legacy `tools/list` frame is 239,836
+bytes and the modern one 239,893, under the 253,952-byte budget
+([#1376](1376-rules-for.md)). `toolVersion` is **42** (previously 41, #1376).

@@ -26,33 +26,48 @@ fn layer_status(
     let (Some(s), Some(t)) = (source, target) else {
         return ("unknown", vec!["layer_unassigned".into()]);
     };
+    match layer_verdict(config, scope, s, t) {
+        ("unknown", key) => ("unknown", vec![key.into()]),
+        (status, _) => (status, vec![]),
+    }
+}
+
+/// The `$layers` verdict of a reference from layer `s` to layer `t`, and the policy key that
+/// decides it (#1376): `same_layer`, `order`, `peers`, `shared`, `shared_outbound`, `may_use`
+/// or `cross_app`. Only `cross_app` is `unknown`.
+pub(super) fn layer_verdict(
+    config: &Config,
+    scope: &AppScope,
+    s: &str,
+    t: &str,
+) -> (&'static str, &'static str) {
     let from = &config.layers[s];
     let to = &config.layers[t];
     if s == t {
-        return ("conforms", vec![]);
+        return ("conforms", "same_layer");
     }
     if !scope.share(s, t) {
         // #1131: a use one app declares of another's layers is judged; any other stays
         // interface evidence.
         return match scope.declared_use(s, t) {
-            Some(true) => ("conforms", vec![]),
-            Some(false) => ("deviates", vec![]),
-            None => ("unknown", vec!["cross_app".into()]),
+            Some(true) => ("conforms", "may_use"),
+            Some(false) => ("deviates", "may_use"),
+            None => ("unknown", "cross_app"),
         };
     }
     if to.order.is_none() {
-        return ("conforms", vec![]);
+        return ("conforms", "shared");
     }
-    let policy = match (from.order, to.order) {
-        (Some(a), Some(b)) if a < b => return ("conforms", vec![]),
-        (Some(a), Some(b)) if a > b => return ("deviates", vec![]),
-        (Some(_), Some(_)) => config.peers.as_deref(),
-        _ => config.shared_outbound.as_deref(),
+    let (policy, key) = match (from.order, to.order) {
+        (Some(a), Some(b)) if a < b => return ("conforms", "order"),
+        (Some(a), Some(b)) if a > b => return ("deviates", "order"),
+        (Some(_), Some(_)) => (config.peers.as_deref(), "peers"),
+        _ => (config.shared_outbound.as_deref(), "shared_outbound"),
     };
     if policy == Some("allow") {
-        ("conforms", vec![])
+        ("conforms", key)
     } else {
-        ("deviates", vec![])
+        ("deviates", key)
     }
 }
 pub(super) fn portable_source_set<'a>(

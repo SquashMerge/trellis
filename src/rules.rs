@@ -22,6 +22,7 @@ mod evaluate;
 mod glob_language;
 mod inheritance;
 mod parse;
+mod rules_for;
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,
@@ -44,6 +45,8 @@ pub use evaluate::{evaluate, explain, project_for_rules};
 use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
+pub(crate) use rules_for::{PathFacts, rules_for};
+pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 
 pub const RULES_PATH: &str = ".trellis/rules.toml";
 /// The reserved rule of a Cargo dependency declaration of a denied package (#1269).
@@ -934,6 +937,9 @@ mod non_production_tests;
 
 #[cfg(test)]
 mod unassigned_tests;
+
+#[cfg(test)]
+mod rules_for_tests;
 
 #[cfg(test)]
 pub(crate) mod inheritance_tests;

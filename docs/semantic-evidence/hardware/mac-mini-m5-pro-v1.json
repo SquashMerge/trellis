@@ -302,15 +302,18 @@
       "targetPins": [
         {
           "target": "aarch64-apple-darwin",
-          "executableHash": "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf"
+          "executableHash": "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf",
+          "version": "1.99.1 (58cf8f9c 2026-10-13)"
         },
         {
           "target": "aarch64-unknown-linux-gnu",
-          "executableHash": "8b04261f15b2967c5bd1b3060e1ddc39c6e29c5f45ae7b389b05e4c0237aa446"
+          "executableHash": "8b04261f15b2967c5bd1b3060e1ddc39c6e29c5f45ae7b389b05e4c0237aa446",
+          "version": "1.99.1 (58cf8f9 2026-10-13)"
         },
         {
           "target": "x86_64-unknown-linux-gnu",
-          "executableHash": "e800226d398f8f8f501319b887bf04da8e14da877a2df382dc1bf6e4748b9839"
+          "executableHash": "e800226d398f8f8f501319b887bf04da8e14da877a2df382dc1bf6e4748b9839",
+          "version": "1.99.1 (58cf8f9 2026-10-13)"
         }
       ],
       "runtime": "Rust 1.99.1 toolchain",

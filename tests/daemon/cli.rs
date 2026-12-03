@@ -4777,3 +4777,88 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
     );
     drop(daemon);
 }
+
+/// #1376: `rules for` answers existing and new paths from the rules file and the paths, with
+/// the head's stored roles; an invalid rules file prints its located error and fails, a
+/// missing one and a bad path fail typed, with no payload.
+#[test]
+fn rules_for_answers_paths_before_an_edit() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod high; mod low;\n").unwrap();
+    fs::write(root.join("src/high.rs"), "pub fn target() {}\n").unwrap();
+    fs::write(root.join("src/low.rs"), "pub fn run() {}\n").unwrap();
+    let rules = root.join(".trellis/rules.toml");
+    fs::write(
+        &rules,
+        "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n\
+         [layers.low]\norder = 2\npaths = [\"src/low*.rs\"]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let indexed: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    let rules_for = |paths: &[&str]| -> (std::process::Output, Value) {
+        let mut cli = isolated_command(&home);
+        cli.args(["rules", "for", "--format", "json", "--workspace"])
+            .arg(&root);
+        for path in paths {
+            cli.args(["--path", path]);
+        }
+        let output = cli.output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output, value)
+    };
+    let (output, answer) = rules_for(&["src/low.rs", "src/low_next.rs"]);
+    crate::child::assert_cli_success(&output, "rules for");
+    let payload = &answer["payload"];
+    assert_eq!(payload["rulesForVersion"], "rules-for:v1");
+    assert_eq!(
+        payload["indexRevision"],
+        indexed["publishedRevision"]["indexRevision"]
+    );
+    let paths = payload["paths"].as_array().unwrap();
+    assert_eq!(paths[0]["indexed"], true);
+    assert_eq!(paths[0]["role"], "production");
+    assert_eq!(paths[1]["indexed"], false);
+    assert_eq!(paths[1]["role"], "unknown");
+    for path in paths {
+        assert_eq!(path["layer"]["name"], "low", "{answer}");
+        assert_eq!(
+            path["references"][1],
+            serde_json::json!({"status":"deviates","key":"order","layers":["high"]})
+        );
+    }
+
+    for bad in [&["src/*.rs"][..], &["src/a.rs", "src/a.rs"][..]] {
+        let (output, _) = rules_for(bad);
+        assert!(!output.status.success(), "{bad:?}");
+        assert!(output.stdout.is_empty(), "no partial result");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid_request: paths"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fs::write(&rules, "version = 2\n").unwrap();
+    let (output, invalid) = rules_for(&["src/low.rs"]);
+    assert!(!output.status.success());
+    assert_eq!(invalid["error"]["code"], "invalid_rules", "{invalid}");
+    assert_eq!(invalid["error"]["kind"], "schema");
+
+    fs::remove_file(&rules).unwrap();
+    let (output, _) = rules_for(&["src/low.rs"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "no partial result");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("rules_not_found"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop(daemon);
+}
