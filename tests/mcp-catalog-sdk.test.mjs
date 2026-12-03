@@ -62,7 +62,7 @@ test("the fourteen-tool order and unchanged schemas are explicit", () => {
     "trellis_rules_explain", "trellis_show", "trellis_endpoints", "trellis_rules_diff",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 40);
+  assert.equal(describe.toolVersion.const, 41);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -233,6 +233,45 @@ test("outgoing calls accept a closed includeExternal; incoming calls do not", ()
   }
   for (const includeExternal of [null, 1, "true"]) assert.equal(outgoing({ ...valid, includeExternal }), false);
   assert.equal(incoming({ ...valid, includeExternal: true }), false);
+});
+
+// #944: a compact outgoing call has no site label or name hints, and compact incoming
+// scope rows may be fewer than five but never none; the full shapes still validate.
+test("compact call items drop hints and labels; compact incoming keeps at least one scope row", () => {
+  const outgoing = tools.find(tool => tool.name === "trellis_outgoing_calls").outputSchema;
+  const item = ajv.compile({ $defs: outgoing.$defs, $ref: "#/$defs/CallItem" });
+  const compact = {
+    callId: `occ:v2:${"b".repeat(32)}`, ownerSyntaxId: `sid:v1:${"a".repeat(32)}`, ordinal: 0, doc: 0,
+    lines: { start: 3, end: 3 }, range: { start: 40, end: 50 }, calleeRange: { start: 40, end: 43 },
+    calleeText: "new", calleeTextTruncated: false, disposition: "unresolved", targetId: null,
+    boundaryReason: "missingEvidence", evidenceTier: "syntax", freshness: "fresh", staleBecause: [],
+    projection: null, historicalFreshness: null,
+  };
+  assert.ok(item(compact), JSON.stringify(item.errors));
+  const full = { ...compact, binding: null, semanticBasisRef: null, displayKey: "src/a.rs#run@byte:40:new",
+    nativeCandidates: { items: [], omitted: 3, complete: false } };
+  assert.ok(item(full), JSON.stringify(item.errors));
+  assert.equal(item({ ...compact, nativeCandidates: { items: [], omitted: 3, complete: true } }), false);
+  for (const name of ["callId", "lines", "calleeText", "disposition"]) {
+    const { [name]: _, ...missing } = compact;
+    assert.equal(item(missing), false, name);
+  }
+  const incoming = tools.find(tool => tool.name === "trellis_incoming_calls").outputSchema;
+  const scope = ajv.compile({ $defs: incoming.$defs,
+    ...incoming.oneOf[0].properties.data.properties.scopeCoverage });
+  const counts = { selected: 2, complete: 2, partial: 0, failed: 0, unselected: 0 };
+  const row = (language) => ({ language, nativeCoverageTier: "syntax", coverage: counts,
+    semantic: { available: false, producerId: null, freshness: "unavailable", coverage: counts, note: null,
+      reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 } } });
+  const languages = ["java", "rust", "python", "javascript", "typescript"];
+  assert.ok(scope([row("javascript")]), JSON.stringify(scope.errors));
+  assert.ok(scope(languages.map(row)), JSON.stringify(scope.errors));
+  assert.equal(scope([]), false);
+  assert.equal(scope([...languages, "rust"].map(row)), false);
+  // The lookup-candidates answer keeps its five rows.
+  const alternatives = ajv.compile({ $defs: incoming.$defs,
+    ...incoming.oneOf[1].properties.data.properties.scopeCoverage });
+  assert.equal(alternatives([row("javascript")]), false);
 });
 
 // #818: the advertised input schema admits exactly the per-view argument shapes the server does.
