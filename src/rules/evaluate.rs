@@ -403,6 +403,8 @@ fn prepare_with_workers(
         )
     };
     validate_apps(config, &apps.0)?;
+    // #1269: the declarations the dependency-declaration policy judges.
+    let declarations = super::dependency_declarations::prepare(config, snapshot, &mut work, check)?;
     // #1266: `within` classifies every call site by its caller's supertype closure.
     let call_oracle = if config.has_within() {
         Some(super::inheritance::build(
@@ -443,6 +445,7 @@ fn prepare_with_workers(
         apps: apps.0,
         unread_manifests: apps.1,
         call_oracle,
+        declarations,
     })
 }
 
@@ -530,6 +533,18 @@ pub(crate) fn evaluate_prepared<'a>(
     }
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
     select_unassigned(base, &filter, &assignments, &mut instances, check)?;
+    let declared = super::dependency_declarations::DeclarationRows {
+        config,
+        filter: &filter,
+        assignments: &assignments,
+    }
+    .push(
+        &base.declarations,
+        &mut instances,
+        &mut test_only,
+        &mut work,
+        check,
+    )?;
     let sort_rows = |rows: &mut Vec<Value>| {
         rows.sort_by_cached_key(|row| {
             (
@@ -542,8 +557,16 @@ pub(crate) fn evaluate_prepared<'a>(
     sort_rows(&mut instances);
     sort_rows(&mut test_only);
     check()?;
-    let external_packages = package_closure(
+    // #1269: only declaration rows add descriptors; without them the references' stand.
+    let merged = super::dependency_declarations::with_declared(
         external_packages,
+        declared,
+        &base.declarations,
+        &mut work,
+        check,
+    )?;
+    let external_packages = package_closure(
+        merged.as_deref().unwrap_or(external_packages),
         &instances,
         &test_only,
         &unassigned,
@@ -563,6 +586,12 @@ pub(crate) fn evaluate_prepared<'a>(
     let partial = partial_files.as_array().map_or(0, Vec::len);
     if partial > 0 {
         limitations.push(crate::syntax_bounds::limitation(partial));
+    }
+    let unproved_manifests = base.declarations.unproved();
+    if !unproved_manifests.is_empty() {
+        limitations.push(super::dependency_declarations::limitation(
+            unproved_manifests.len(),
+        ));
     }
     if !config.access_rules.is_empty() {
         let unproven = unjudged.values().map(|(_, calls)| calls).sum();
@@ -593,7 +622,7 @@ pub(crate) fn evaluate_prepared<'a>(
     Ok(Evaluation {
         data: json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
         "counts":counts(&instances),"apps":app_counts,"noApp":{"counts":no_app},"testCounts":counts(&test_only),"instances":instances,"testOnly":test_only,"unassigned":unassigned,"unassignedFileCount":unassigned_files,"externalPackages":external_packages,
-        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
+        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
         layers: assignments,
     })
 }
