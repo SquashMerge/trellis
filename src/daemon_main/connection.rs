@@ -109,6 +109,10 @@ pub(crate) fn dispatch_connection(
             let result = events_pending_result(&request, &registry, &runtime);
             write_daemon_reply(&mut stream, &result_reply(request.id, result))
         }
+        Route::EventsHookStatus => {
+            let result = events_hook_status_result(&request, &registry, &runtime);
+            write_daemon_reply(&mut stream, &result_reply(request.id, result))
+        }
         Route::Read(kind, policy) => read_connection(
             stream,
             &ReadCtx {
@@ -387,6 +391,32 @@ fn events_pending_result(
         "events": mcp::event_prompt::render(&poll.events),
         "registered": poll.registered,
         "ready": poll.ready,
+    }))
+}
+
+/// `trellis doctor` (#1378, amendment A2): whether the checkout's events hook fires. The
+/// payload is closed: `{workspace}`, resolved read-only as `events_pending` resolves it. The
+/// reply is `{hookSessions, newestPollAgeSec}` from the in-memory hook sessions: nothing is
+/// registered, expired or evicted, and no checkout is activated or attached.
+fn events_hook_status_result(
+    request: &protocol::Request,
+    registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<serde_json::Value> {
+    let workspace = request
+        .payload
+        .as_object()
+        .filter(|payload| payload.keys().all(|key| key == "workspace"))
+        .and_then(|payload| payload.get("workspace"))
+        .and_then(serde_json::Value::as_str)
+        .context("invalid_request: events_hook_status takes only workspace")?;
+    let identity = registry::event_checkout(std::path::Path::new(workspace))
+        .map_err(|error| anyhow::anyhow!("workspace_selection_failed: {}", error.reason()))?;
+    let (sessions, newest) =
+        runtime.block_on(async { registry.lock().await.hook_status(&identity) });
+    Ok(serde_json::json!({
+        "hookSessions": sessions,
+        "newestPollAgeSec": newest,
     }))
 }
 

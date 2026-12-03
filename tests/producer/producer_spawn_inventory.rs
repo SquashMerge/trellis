@@ -399,6 +399,10 @@ fn production_scope_excludes_test_code() {
 fn spawn_sites_are_closed_inventory() {
     // (file, program expression) -> number of `Command::new(` sites.
     let expected: BTreeMap<(&str, &str), usize> = BTreeMap::from([
+        // The installed `claude` CLI found on PATH, run only by an explicit, confirmed
+        // `trellis install --global` or `uninstall --global` for Claude Code (#1378, owner
+        // ruling 2026-12-03, recommendations 5 and 9).
+        (("src/agent_install/mod.rs", "program"), 1),
         (("src/daemon/registry.rs", "executable"), 1),
         (("src/git_status.rs", "&self.executable"), 1),
         (("src/main.rs", "&compiler"), 1),
@@ -1074,5 +1078,22 @@ fn no_production_code_reaps_children_it_did_not_spawn() {
     assert!(
         owner[0].1.contains("WNOWAIT"),
         "the leader's exit is observed without reaping it"
+    );
+}
+
+/// `trellis install` (#1378) runs the `claude` CLI only from the explicit install, uninstall
+/// and doctor commands: no other production code names the installer.
+#[test]
+fn agent_install_is_reached_only_from_its_cli_commands() {
+    let mut referencing: Vec<String> = production(|_| true, false)
+        .into_iter()
+        .filter(|(file, _)| !file.starts_with("src/agent_install/"))
+        .filter(|(_, text)| text.contains("agent_install"))
+        .map(|(file, _)| file)
+        .collect();
+    referencing.sort();
+    assert_eq!(
+        referencing,
+        ["src/cli/agents.rs", "src/lib.rs", "src/main.rs"]
     );
 }

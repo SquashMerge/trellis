@@ -1,0 +1,15 @@
+// project servers
+{
+  /* shared */
+  "mcpServers": {
+    "other": { "command": "x", }, // keep me
+    "trellis": {
+      "command": "/opt/trellis/bin/trellis",
+      "args": [
+        "mcp",
+        "--workspace",
+        "/work/repo"
+      ]
+    },
+  },
+}
