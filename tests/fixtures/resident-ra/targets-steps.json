@@ -1,0 +1,194 @@
+[
+ {
+  "id": 0,
+  "kind": "ext",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 run()."
+  ],
+  "files": {
+   "tests/other.rs": [
+    [
+     30,
+     30,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 1,
+  "kind": "duplet",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 main()."
+  ],
+  "files": {
+   "src/main.rs": [
+    [
+     43,
+     43,
+     "\n    let total = fixture::run();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 2,
+  "kind": "two",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 util/helper().",
+   "rust-analyzer cargo fixture 0.1.0 main()."
+  ],
+  "files": {
+   "src/util.rs": [
+    [
+     24,
+     24,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ],
+   "src/main.rs": [
+    [
+     11,
+     11,
+     "\n    let _trellis_cl = |s: &str| s.trim().len();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 3,
+  "kind": "closure",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 common/shared()."
+  ],
+  "files": {
+   "tests/common/mod.rs": [
+    [
+     24,
+     24,
+     "\n    let _trellis_cl = |s: &str| s.trim().len();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 4,
+  "kind": "ext",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 library_runs()."
+  ],
+  "files": {
+   "tests/it.rs": [
+    [
+     40,
+     40,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 5,
+  "kind": "ctor",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 local_run()."
+  ],
+  "files": {
+   "tests/other.rs": [
+    [
+     79,
+     79,
+     "\n    let _trellis_ct = Some(0u8);"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 6,
+  "kind": "ctor",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 run()."
+  ],
+  "files": {
+   "src/lib.rs": [
+    [
+     36,
+     36,
+     "\n    let _trellis_ct = Some(0u8);"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 7,
+  "kind": "ext",
+  "functions": [
+   "rust-analyzer cargo fixture 0.1.0 util/helper()."
+  ],
+  "files": {
+   "src/util.rs": [
+    [
+     24,
+     24,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 8,
+  "kind": "signature",
+  "expect": "escalate",
+  "files": {
+   "src/lib.rs": [
+    [
+     15,
+     34,
+     "pub fn run() -> u64"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 9,
+  "kind": "add function",
+  "expect": "escalate",
+  "files": {
+   "src/lib.rs": [
+    [
+     62,
+     62,
+     "\npub fn added() -> u32 {\n    run()\n}\n"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 10,
+  "kind": "block-local impl",
+  "expect": "escalate",
+  "files": {
+   "src/lib.rs": [
+    [
+     36,
+     36,
+     "\n    struct Local;\n    impl Local {\n        fn f(&self) {}\n    }"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 11,
+  "kind": "local macro_rules",
+  "expect": "escalate",
+  "files": {
+   "src/lib.rs": [
+    [
+     36,
+     36,
+     "\n    macro_rules! m { () => {} }"
+    ]
+   ]
+  }
+ }
+]

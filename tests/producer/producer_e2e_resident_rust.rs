@@ -51,13 +51,16 @@ fn harness(availability: Availability) -> Option<String> {
         .arg(&out)
         .arg("--scratch")
         .arg(scratch.path().join("work"));
+    // Body-only edit steps, and must-escalate cases, on the targets and packages fixtures.
     for name in ["targets", "packages", "dispatch", "inheritance"] {
-        command.arg("--corpus").arg(format!(
-            "{name}={}",
-            fixtures
-                .join(format!("scip-rust-analyzer-{name}/workspace"))
-                .display()
-        ));
+        let workspace = fixtures.join(format!("scip-rust-analyzer-{name}/workspace"));
+        let steps = fixtures.join(format!("resident-ra/{name}-steps.json"));
+        let spec = if steps.is_file() {
+            format!("{name}={}:{}", workspace.display(), steps.display())
+        } else {
+            format!("{name}={}", workspace.display())
+        };
+        command.arg("--corpus").arg(spec);
     }
     command.arg("--corpus").arg(format!(
         "producers-rust={}",
@@ -123,8 +126,9 @@ fn edit(checkout: &support::Checkout, path: &str, text: &str) {
 
 /// `value` without what names a batch, a capture or an answer rather than the evidence.
 fn evidence(value: &Value) -> Value {
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 10] = [
         "provenance",
+        "provenanceId",
         "semanticBases",
         "semanticBasisRef",
         "basisRef",

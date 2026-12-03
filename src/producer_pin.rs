@@ -349,12 +349,27 @@ pub fn rust_driver_qualified(pin: &PinnedProducer, driver_sha256: &str) -> bool 
 /// Whether `pin` declares a qualified delta mode (#1416), so a Trellis run of it may submit a
 /// delta batch. A pin qualifies only with a recorded equality-harness result for it, which the
 /// pin's `deltaMode` record carries (#1417 A3), and only for the driver compiled into this
-/// build: a driver change ships with a new harness record. The test-support build qualifies the
-/// synthetic stand-in, so delta runs can be tested without a real delta producer.
+/// build: a driver change ships with a new harness record. rust-analyzer's (#1419 A4) names a
+/// released driver for this build's target, for the pin's rust-analyzer; the run checks the
+/// installed driver's hash against it. The test-support build qualifies the synthetic stand-in,
+/// so delta runs can be tested without a real delta producer, and rust-analyzer when a test
+/// names its driver binary in `TRELLIS_TEST_RA_DRIVER` (the one environment read, test-support
+/// only).
 pub fn delta_qualified(pin: &PinnedProducer) -> bool {
     #[cfg(feature = "test-support")]
-    if pin.trust_origin == SYNTHETIC_TRUST_ORIGIN {
+    if pin.trust_origin == SYNTHETIC_TRUST_ORIGIN
+        || (pin.name == "rust-analyzer" && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some())
+    {
         return true;
+    }
+    if pin.name == "rust-analyzer" {
+        return rust_delta_mode(pin).is_some_and(|mode| {
+            mode.rust_analyzer_version == pin.version
+                && mode.qualification.result == "passed"
+                && mode
+                    .driver_sha256
+                    .contains_key(env!("TRELLIS_BUILD_TARGET"))
+        });
     }
     delta_mode(pin).is_some_and(|mode| {
         mode.driver_sha256 == SCIP_TYPESCRIPT_DRIVER_SHA256 && mode.qualification.result == "passed"

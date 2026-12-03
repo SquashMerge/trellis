@@ -11,6 +11,7 @@ on:
     paths:
       - 'drivers/rust-analyzer/**'
       - 'tools/resident-ra/**'
+      - 'tests/fixtures/resident-ra/**'
       - '.github/workflows/rust-analyzer-driver.yml'
   push:
     tags: ['ra-driver-*']
@@ -22,8 +23,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   FIXTURES: >-
-    --corpus targets=tests/fixtures/scip-rust-analyzer-targets/workspace
-    --corpus packages=tests/fixtures/scip-rust-analyzer-packages/workspace
+    --corpus targets=tests/fixtures/scip-rust-analyzer-targets/workspace:tests/fixtures/resident-ra/targets-steps.json
+    --corpus packages=tests/fixtures/scip-rust-analyzer-packages/workspace:tests/fixtures/resident-ra/packages-steps.json
     --corpus dispatch=tests/fixtures/scip-rust-analyzer-dispatch/workspace
     --corpus inheritance=tests/fixtures/scip-rust-analyzer-inheritance/workspace
 jobs:
