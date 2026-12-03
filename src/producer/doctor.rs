@@ -326,8 +326,7 @@ fn rust_resident_driver(producer: ProducerName) -> Option<Prerequisite> {
         return None;
     }
     let pin = Target::Real(producer).pin()?;
-    let row = profiles::row(Target::Real(producer), TrustProfile::Trusted).ok()?;
-    let (present, detail) = match super::resident_use::driver(&row, &pin) {
+    let (present, detail) = match detect::rust_resident_driver(&pin) {
         Ok(_) => (
             true,
             "a qualified trellis-rust-analyzer-driver is installed beside trellis".to_owned(),

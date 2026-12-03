@@ -818,7 +818,8 @@ impl ResidentOwner {
                     continue;
                 }
                 Some(server) if server.key != key => {
-                    if server.phase.is_busy() {
+                    // A busy server whose stop is already asked for is waited out: it is going.
+                    if server.phase.is_busy() && server.stop.is_none() {
                         return Err(Refusal::Busy);
                     }
                     if server.stop.is_none() {
@@ -845,7 +846,9 @@ impl ResidentOwner {
                             end: None,
                         });
                     }
-                    Phase::Busy { .. } => return Err(Refusal::Busy),
+                    // A use ended with a stop the monitor has not carried out yet, such as a
+                    // discarded lease (#1419: a restart after an inputs change): wait for it.
+                    Phase::Busy { .. } if server.stop.is_none() => return Err(Refusal::Busy),
                     _ => {}
                 },
             }

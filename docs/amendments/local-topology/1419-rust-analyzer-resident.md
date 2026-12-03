@@ -36,4 +36,6 @@ harness checks for every pin.
 - **Inputs change.** When a use's sync changes the server's inputs (a manifest, the lockfile or
   the settings file), the run stops the server, not as a failure
   (`stopped: inputs changed`), and starts a new one once, whose first use records
-  `resident: full (inputs changed)`.
+  `resident: full (inputs changed)`. An acquisition that finds a server whose stop is already
+  asked for waits for that stop instead of refusing as busy, so the restart, and the build data
+  the stop keeps, follow it.

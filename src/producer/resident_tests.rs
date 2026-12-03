@@ -650,6 +650,22 @@ fn a_discarded_lease_stops_the_server_without_a_failure() {
     assert_eq!(status["consecutiveFailures"], 0);
 }
 
+/// A restart (#1419: an inputs change) discards the lease and acquires at once: the
+/// acquisition waits for the stop the monitor has not carried out yet, and starts a new server,
+/// rather than refusing as busy.
+#[test]
+fn an_acquisition_right_after_a_discard_waits_for_the_stop_and_starts_anew() {
+    let h = H::new();
+    let lease = h.acquire("k").unwrap();
+    let first = lease.server_id().to_owned();
+    lease.discard("stopped: inputs changed");
+    let lease = h.acquire("k").expect("a new server, not busy");
+    assert_ne!(lease.server_id(), first);
+    assert_eq!(h.spawner.count(), 2);
+    lease.complete();
+    assert_eq!(h.status()["consecutiveFailures"], 0);
+}
+
 #[test]
 fn a_warm_up_outlives_the_cancelled_acquisition_that_started_it() {
     let h = Arc::new(H::new());

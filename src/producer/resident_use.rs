@@ -46,12 +46,9 @@ const PROTOCOL: u64 = 1;
 pub const PROJECT_REFERENCES: &str = "resident: project references unsupported";
 
 /// rust-analyzer's driver binary, beside `trellis` and in a server's `driver/` (#1419).
-pub const RUST_DRIVER_FILE: &str = "trellis-rust-analyzer-driver";
+pub use super::detect::RUST_DRIVER_FILE;
 /// The name of rust-analyzer's driver entry in a resident batch's `generation.runtime`.
 pub const RUST_DRIVER_RUNTIME: &str = "trellis-rust-analyzer-driver";
-/// The run record's notes when rust-analyzer keeps its batch command (#1419 design §7).
-pub const NO_DRIVER: &str = "resident: no driver";
-pub const NOT_QUALIFIED: &str = "resident: not qualified";
 /// How long a server may take to acknowledge an in-band cancel before it is stopped (A2).
 pub const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -106,36 +103,6 @@ pub fn rust_row(target: Target) -> bool {
     }
 }
 
-/// The installed rust-analyzer driver: `trellis-rust-analyzer-driver` beside the running
-/// `trellis`, or, in a test-support build, `TRELLIS_TEST_RA_DRIVER`.
-fn installed_rust_driver() -> Option<PathBuf> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = std::env::var_os("TRELLIS_TEST_RA_DRIVER") {
-        return Some(PathBuf::from(path));
-    }
-    let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join(RUST_DRIVER_FILE))
-}
-
-/// The SHA-256 of a regular file.
-fn file_sha256(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut file = fs::File::open(path).ok()?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1 << 16];
-    loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    Some(hex::encode(hash.finalize()))
-}
-
 /// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
 /// rust-analyzer's needs an installed driver whose SHA-256 the pin's delta mode qualifies for
 /// this target (#1419 design §6: without a passing record the resident row is not used).
@@ -143,13 +110,7 @@ pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'
     if !rust_row(row.target) {
         return Ok(Driver::TypeScript);
     }
-    let path = installed_rust_driver().ok_or(NO_DRIVER)?;
-    let sha256 = file_sha256(&path).ok_or(NO_DRIVER)?;
-    let test_driver =
-        cfg!(feature = "test-support") && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some();
-    if !test_driver && !crate::producer_pin::rust_driver_qualified(pin, &sha256) {
-        return Err(NOT_QUALIFIED);
-    }
+    let (path, sha256) = super::detect::rust_resident_driver(pin)?;
     Ok(Driver::RustAnalyzer { path, sha256 })
 }
 
