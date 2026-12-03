@@ -167,6 +167,8 @@ pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. I
   repaired: a declaration it shows again is not new.
 - When the descriptor cites no manifest, the prerequisites are unknown, and any manifest in
   the lacking side's `unprovedManifests` makes the change unconfirmed.
+- The check reads the cited set only for a changed declaration pair and only when the lacking
+  side lists an unproved manifest, so a clean change costs nothing more.
 
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
@@ -182,11 +184,14 @@ new declaration deviation fails as a new deviating pair and raises `deviatingPai
 never adds deviating references. A recorded declaration pair, a package destination with 0
 references, that is gone is lost coverage when one of its prerequisite manifests is in the
 measurement's `unprovedManifests` and not in the record's: the declaration vanished
-unjudged, not fixed. The record keeps, for each declaration pair's source,
-`declarationManifestsBySource`: the manifests its package's descriptor cites and the root
-manifest, as the diff reads them. A record without that list for a source counts any newly
-unproved manifest. The record keeps `unprovedManifests` and `declarationManifestsBySource`
-only when they are not empty, so a record without them reads as before. Any other gone
+unjudged, not fixed. The root manifest is always a prerequisite. The others are recorded once
+a package, in `declarationManifestsByPackage`, keyed by the destination JSON: the manifests
+the package's descriptor cites, as the diff reads them, so the record grows with the
+manifests, not with members times manifests. A package whose descriptor cites no manifest is
+recorded as `null`, which means any newly unproved manifest counts; so does a package the
+record does not list. The record keeps `unprovedManifests` and
+`declarationManifestsByPackage` only when they are not empty, so a record without them reads
+as before. Any other gone
 declaration pair is a notice. A pair with a package destination is never a `within` pair,
 even when its two layers are one.
 

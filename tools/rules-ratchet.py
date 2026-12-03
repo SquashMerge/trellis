@@ -19,10 +19,11 @@ So is a Cargo dependency declaration (#1269), a `$declarations` instance or a
 `declare_only_in` access rule's: it judges which workspace members may declare a package.
 Its source is the member's crate-root file and it has no references, so a new one fails
 as a new deviating pair and raises `deviatingPairs`. A gone one is lost coverage only when a
-Cargo manifest it needs newly proves nothing: the record keeps, for each declaration pair's
-source, the manifests its package's descriptor cites and the root manifest
-(`declarationManifestsBySource`), and the measurement's `unprovedManifests` from rules check.
-Without a recorded list, any newly unproved manifest counts.
+Cargo manifest it needs newly proves nothing. It needs the root manifest and the manifests
+its package's descriptor cites, which the record keeps once a package
+(`declarationManifestsByPackage`); the measurement has `unprovedManifests` from rules check.
+A package whose descriptor cites none is recorded as null: any newly unproved manifest
+counts, as it does for a package the record does not list.
 
 A pair of `$layers` is its source path and its destination path. A pair of any other rule
 (#1266) is kept apart, in maps keyed by its rule, then its source path, then its
@@ -155,10 +156,12 @@ WITHIN = "withinSources"
 # #1269: the paths of the captured Cargo manifests whose declarations rules check could not
 # judge, from its `unprovedManifests`. The record keeps the list only when it is not empty.
 UNPROVED = "unprovedManifests"
-# #1269: the Cargo manifests the declaration pairs of each source file need, as
-# {source path: [manifest paths]}: every manifest its package's descriptor cites, which holds
-# the declaring member's own, and the root manifest. Kept only when there is one.
-NEEDS = "declarationManifestsBySource"
+# #1269: the Cargo manifests the declaration pairs of each package need, besides the root
+# manifest, which every one needs: {destination JSON: [manifest paths] or null}, the manifests
+# the package's descriptor cites (the declaring members' own among them), recorded once a
+# package. null, or a package not listed, means no manifest was cited: any newly unproved
+# manifest may be one. Kept only when there is one.
+NEEDS = "declarationManifestsByPackage"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
@@ -192,10 +195,10 @@ DESCRIPTION = {
             "a pair of a rule other than $layers, more calls a within = \"forbid_calls\" "
             "access rule did not judge than unjudgedCallsBySource records for it (#1475). "
             "A Cargo dependency declaration's pair (a package destination with no "
-            "references, #1269) that is gone while a Cargo manifest it needs by "
-            "declarationManifestsBySource, the manifests its package's descriptor cites "
-            "and the root manifest (any, when not recorded), is in the unprovedManifests of "
-            "rules check and not in this record's is lost coverage too. "
+            "references, #1269) that is gone while a Cargo manifest it needs, the root "
+            "manifest or one declarationManifestsByPackage records for its package (any, "
+            "when the package has null or no entry), is in the unprovedManifests of rules "
+            "check and not in this record's is lost coverage too. "
             "Any other rise in unknown references is a notice, and so is any other change "
             "in an excepted pair, a new one included. unknownReferences is the sum of "
             "referenceCount over the population's instances with status unknown that "
@@ -420,12 +423,14 @@ def summarize(payload):
 
 
 def declaration_manifests(payload, rows):
-    """{source path: [manifest paths]} for the declaration rows among `rows` (#1269)."""
-    def identity(value):
-        return json.dumps(value, sort_keys=True)
+    """{destination JSON: [manifest paths] or None} for the packages of the declaration rows
+    among `rows` (#1269): the manifests each package's descriptor cites, once a package, or
+    None when it cites none. The root manifest is implied."""
     cited = {}
     for package in payload.get("externalPackages", []):
-        cited.setdefault(identity(package["identity"]), set()).update(
+        identity = package["identity"]
+        key = destination_json({"destination": identity})
+        cited.setdefault(key, set()).update(
             item["path"] for item in package.get("evidence", []) if item.get("kind") == "manifest")
     needs = {}
     for row in rows:
@@ -433,9 +438,9 @@ def declaration_manifests(payload, rows):
         if (row["rule"] == "$layers" or row["referenceCount"] != 0 or destination is None
                 or destination.get("kind") != "externalPackage"):
             continue
-        needs.setdefault(row["target"]["path"], set()).update(
-            {"Cargo.toml", *cited.get(identity(destination), ())})
-    return {source: sorted(paths) for source, paths in sorted(needs.items())}
+        key = destination_json(row)
+        needs[key] = sorted(cited[key]) if cited.get(key) else None
+    return dict(sorted(needs.items()))
 
 
 DEVIATIONS = ("deviatingPairs", "deviatingReferences")
@@ -497,14 +502,21 @@ def lost_coverage(record, measured):
     # #1269: the manifests that newly prove nothing.
     newly = set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))
     needs = record.get(NEEDS, {})
+
+    def lost_prerequisites(pair):
+        """The newly unproved manifests a gone declaration pair needs: the root manifest,
+        and its package's recorded manifests, or any when none is recorded."""
+        cited = needs.get(pair[2])
+        if cited is None:
+            return newly
+        return newly & {"Cargo.toml", *cited}
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
         for pair, references in pairs(record, key).items():
             source = source_of(pair)
             lost = set()
             if is_declaration_pair(pair, references) and pair not in now:
-                # Without its recorded prerequisites, any newly unproved manifest may be one.
-                lost = newly & set(needs[source]) if source in needs else newly
+                lost = lost_prerequisites(pair)
             if now.get(pair, 0) >= references and not lost:
                 continue
             reasons = []
@@ -672,8 +684,9 @@ def read_record(path):
                         and all(isinstance(path, str) for path in record[UNPROVED])))
             or not (NEEDS not in record
                     or (isinstance(record[NEEDS], dict) and record[NEEDS]
-                        and all(isinstance(paths, list) and paths
-                                and all(isinstance(path, str) for path in paths)
+                        and all(paths is None or (isinstance(paths, list) and paths
+                                                  and all(isinstance(path, str)
+                                                          for path in paths))
                                 for paths in record[NEEDS].values())))):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")

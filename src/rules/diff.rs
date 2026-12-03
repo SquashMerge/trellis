@@ -278,17 +278,26 @@ impl<'a> SideView<'a> {
         self.entries.get(key).is_some_and(|entry| entry.excepted)
     }
 
-    /// The Cargo manifests a declaration of `destination` needs on this side (#1269): every
-    /// manifest its descriptor cites, which holds the declaring member's own, and its source
-    /// set's root manifest. `None` when the descriptor cites none.
-    fn prerequisites(&self, destination: &Value) -> Option<BTreeSet<String>> {
-        let mut manifests = self
+    /// Whether a manifest a declaration of `destination` (as `has` describes it) needs
+    /// proved nothing on this side (#1269). It needs the root manifest and every manifest its
+    /// package's descriptor cites, which holds the declaring member's own; when the
+    /// descriptor cites none, any manifest that proved nothing may be one. The cited set is
+    /// borrowed, and read only when this side has a manifest that proved nothing.
+    fn lost_prerequisite(&self, has: &SideView<'_>, destination: &Value) -> bool {
+        if self.unproved_manifests.is_empty() {
+            return false;
+        }
+        match has
             .package_manifests
             .get(&destination.to_string())
-            .filter(|manifests| !manifests.is_empty())?
-            .clone();
-        manifests.insert("Cargo.toml".to_owned());
-        Some(manifests)
+            .filter(|cited| !cited.is_empty())
+        {
+            Some(cited) => {
+                self.unproved_manifests.contains("Cargo.toml")
+                    || !cited.is_disjoint(&self.unproved_manifests)
+            }
+            None => true,
+        }
     }
 
     fn unknown_from(&self, source: &DocumentPath) -> u64 {
@@ -313,12 +322,7 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     // cannot hide it: it is new or fixed when the member's manifest is proved on that side
     // too. A manifest that proved nothing there leaves the declaration unknown there.
     if entry.definite {
-        // Without the pair's prerequisites, any manifest that proved nothing there may be one.
-        let unproved = match has.prerequisites(&entry.instance["destination"]) {
-            Some(needed) => !needed.is_disjoint(&lacks.unproved_manifests),
-            None => !lacks.unproved_manifests.is_empty(),
-        };
-        return if unproved {
+        return if lacks.lost_prerequisite(has, &entry.instance["destination"]) {
             vec!["unknown"]
         } else {
             Vec::new()

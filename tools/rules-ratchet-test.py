@@ -354,7 +354,7 @@ class Ratchet(unittest.TestCase):
             "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
             "unknownReferencesBySource": {"src/http.rs": 2}, "unjudgedCallsBySource": {},
             "withinSources": [], "unlayeredPaths": [], "unprovedManifests": [],
-        "declarationManifestsBySource": {}}, (2, 0)))
+        "declarationManifestsByPackage": {}}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
         # #1393, as src/architecture_core/dependencies.rs was: every instance from a file no
@@ -553,9 +553,10 @@ class Ratchet(unittest.TestCase):
             "$declarations": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}},
             "axum-only-in-daemon": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}}})
         self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 4))
-        # What the pair needs: the manifest its package's descriptor cites, and the root's.
-        self.assertEqual(measured["declarationManifestsBySource"],
-                         {"crates/app/src/lib.rs": ["Cargo.toml", "crates/app/Cargo.toml"]})
+        # What the pairs need besides the root manifest: the manifests their package's
+        # descriptor cites, once for the package.
+        self.assertEqual(measured["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["crates/app/Cargo.toml"]})
         # One layer on both ends is no `within` pair: its destination is a package.
         self.assertEqual(measured["withinSources"], [])
         record, _ = RR.summarize(payload(*TREE))
@@ -602,8 +603,8 @@ class Ratchet(unittest.TestCase):
         # is no descendant of the manifest's directory, but the pair still needs it.
         source = "crates/shared/lib.rs"
         record, _ = RR.summarize(self.declared(*TREE, self.declaration(source=source)))
-        self.assertEqual(record["declarationManifestsBySource"],
-                         {source: ["Cargo.toml", "crates/app/Cargo.toml"]})
+        self.assertEqual(record["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["crates/app/Cargo.toml"]})
         verdict, lines, refused = self.lost(record, ("crates/app/Cargo.toml",))
         self.assertEqual((verdict, refused), ("fail", True))
         self.assertIn(f"  {source} -> {self.AXUM_JSON} [rule $declarations]: deviating "
@@ -613,7 +614,7 @@ class Ratchet(unittest.TestCase):
     def test_without_recorded_prerequisites_any_unproved_manifest_is_lost_coverage(self):
         record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
         record = RR.recorded(record)
-        del record["declarationManifestsBySource"]
+        del record["declarationManifestsByPackage"]
         measured, _ = RR.summarize(self.declared(*TREE, unproved=("crates/other/Cargo.toml",)))
         self.assertEqual(RR.compare(record, measured)[0], "fail")
 
@@ -629,7 +630,34 @@ class Ratchet(unittest.TestCase):
         # A record with none keeps neither key, so an older record reads as before.
         clean, _ = RR.summarize(payload(*TREE))
         self.assertNotIn("unprovedManifests", RR.recorded(clean))
-        self.assertNotIn("declarationManifestsBySource", RR.recorded(clean))
+        self.assertNotIn("declarationManifestsByPackage", RR.recorded(clean))
+
+    def test_a_package_citing_no_manifest_is_recorded_as_any(self):
+        # Attribution is absent: the record says so (null), never root-only, so any newly
+        # unproved manifest makes the gone pair lost coverage.
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration(), manifest=None))
+        self.assertEqual(record["declarationManifestsByPackage"], {self.AXUM_JSON: None})
+        self.assertEqual(self.lost(record, ("crates/other/Cargo.toml",))[:1], ("fail",))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, record)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
+
+    def test_prerequisite_data_grows_linearly_with_members_sharing_a_package(self):
+        # N members each declare axum: the descriptor cites N manifests, and the record keeps
+        # them once for the package, not once a source.
+        for members in (16, 32, 64):
+            manifests = [f"crates/m{n}/Cargo.toml" for n in range(members)]
+            measured = self.declared(*TREE, *(self.declaration(source=f"crates/m{n}/src/lib.rs")
+                                              for n in range(members)))
+            measured["externalPackages"][0]["evidence"] = [
+                {"kind": "manifest", "path": path, "section": "dependencies"}
+                for path in manifests]
+            record, _ = RR.summarize(measured)
+            needs = RR.recorded(record)["declarationManifestsByPackage"]
+            self.assertEqual(sum(len(paths) for paths in needs.values()), members)
+            # A clean removal from every member, with no unproved manifest, is a notice.
+            self.assertEqual(self.lost(record, ())[:1], ("lower",))
 
     def test_an_excepted_access_pair_joins_the_excepted_map(self):
         # #1266: an excepted access-rule pair is checked for lost coverage like a
