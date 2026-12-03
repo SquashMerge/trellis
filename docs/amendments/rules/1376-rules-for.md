@@ -3,7 +3,7 @@
 - **Issue:** [#1376](https://github.com/SquashMerge/trellis/issues/1376)
 - **Owner ruling:** Part 1, `rules_for(paths)`, ships first on its own `toolVersion` bump, as a new MCP tool `trellis_rules_for` and the CLI `trellis rules for --path …`, with the design's input and output shapes. Its verdicts come from `.trellis/rules.toml` and the paths alone; the head is read only for `evidenceBasis` and each existing file's stored role; app-name validity is left to `rules check` as a documented limitation (owner, 2026-12-03; recorded on [#1376](https://github.com/SquashMerge/trellis/issues/1376))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1376 rulings (new tool `trellis_rules_for`, Q2, Q12, the 253,952-byte test budget), with the reference-rules-only and `conditional` clarifications confirmed in review.
 - **Amends:** [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [CLI JSON](../../rules.md#cli-json)
 
 `rules for` answers "what governs this file?" before an agent edits it or adds it. For
