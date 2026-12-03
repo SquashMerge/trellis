@@ -127,10 +127,10 @@ A selected pinned source that parses with a tree-sitter `ERROR` or `MISSING`, ev
 
 ## Aggregation and unavailability
 
-Proposed separate ranked callable rows, thresholds and prepage counts: [#989](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).
-
 Select from canonical order `loc,sloc,commentLines,cyclomatic,cognitive,maxNesting,halstead,maintainabilityIndex,fanOut,fanIn,parameters,exits`. For every numeric leaf (including Halstead derived values, MI and exits), `sum`, `max` or `mean` folds declaration scores, never means of file means and never recalculates derived metrics from aggregate inputs. Round fractional means to six decimals. Empty aggregates have null numeric leaves; fanIn remains unavailable. An unavailable constituent yields null with its specific reason, never zero substitution. An empty revision has empty arrays; an existing empty file or directory succeeds with count zero. Revision and directory process every selected declaration but omit declaration rows; file returns all its declarations, and declaration returns its uniquely selected `(sourceSetId,path,sid)` row. File and directory rows follow byte ordering. Revision includes all files and directory ancestors, including each source-set root. No on-disk empty-directory inference. The complete serialized success envelope has a 64 MiB limit and fails atomically with `response_too_large` if exceeded.
 
+
+*Amended by [#989: ranked callable metrics](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).*
 
 ## Browser transport and highest cognitive callables
 
@@ -191,9 +191,9 @@ keeps its original callable-population meaning. See [Treemap](treemap.md).
 
 ## Rows shared with Architecture (#556)
 
-Proposed ranked traversal and explicit prepared-pin equivalence: [#989](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).
-
 When the checkout's [Architecture build](architecture-view.md#one-computation-per-revision-556)
 has been published for the requested revision, a metrics read of any scope takes its rows from
 that build instead of reading and measuring the documents again. The answer is the same, and a
 failed or missing build leaves the read to compute its own rows.
+
+*Amended by [#989: ranked callable metrics](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).*
