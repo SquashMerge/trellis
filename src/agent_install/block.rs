@@ -72,8 +72,10 @@ fn marker(line: &str) -> Result<Option<(String, bool)>, String> {
 pub fn blocks(text: &str) -> Result<Vec<Located>, String> {
     let mut found: Vec<Located> = Vec::new();
     let mut open: Option<(String, usize, usize)> = None;
-    let mut at = 0;
-    for raw in text.split_inclusive('\n') {
+    // A byte order mark belongs to the file, not to its first line.
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut at = bom;
+    for raw in text[bom..].split_inclusive('\n') {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let line = line.strip_suffix('\r').unwrap_or(line);
         let line_start = at;

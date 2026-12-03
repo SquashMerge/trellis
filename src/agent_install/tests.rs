@@ -43,7 +43,7 @@ fn kinds() -> Vec<FixtureKind> {
             also: &[],
             edit: Edit::JsonServer {
                 container: vec!["mcpServers"],
-                value: json!({"command": trellis, "args": args()}),
+                value: stdio.clone(),
             },
         },
         FixtureKind {
@@ -179,7 +179,7 @@ fn with_entry(edit: &Edit, mut value: Value) -> Value {
                 None => list.push(json!({"hooks": [hook]})),
             }
         }
-        Edit::Block { .. } => {}
+        Edit::Block { .. } | Edit::RemoveJsonServer { .. } => {}
     }
     value
 }

@@ -190,7 +190,7 @@ fn install_rerun_and_uninstall_converge_and_restore_the_files() {
     let trellis = world.bin.join("trellis");
     assert_eq!(
         mcp["mcpServers"]["trellis"],
-        json!({"command": trellis, "args": ["mcp", "--workspace", world.checkout]})
+        json!({"type": "stdio", "command": trellis, "args": ["mcp", "--workspace", world.checkout]})
     );
     assert!(world.read("AGENTS.md").starts_with(agents));
     assert!(
@@ -377,5 +377,66 @@ fn detected_clients_are_listed_in_the_preview() {
             .iter()
             .any(|w| w.as_str().unwrap().contains("target/")),
         "{plan:#}"
+    );
+}
+
+/// Review of #1503: `--json` without `--yes` prints the plan, with the files, flags and
+/// commands, and refuses with `confirmation_required`: it never asks and never applies.
+#[test]
+fn json_without_yes_prints_the_plan_and_applies_nothing() {
+    let world = World::new();
+    let before = world.tree();
+    let output = world.run(&["install", "--agents", "cursor", "--json"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("confirmation_required"),
+        "{}",
+        stderr(&output)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["confirmationRequired"], true, "{plan:#}");
+    assert_eq!(plan["applied"], Value::Null);
+    let files: Vec<&str> = plan["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files.len(), 2, "{plan:#}");
+    assert!(plan["files"][0]["diff"].as_str().unwrap().contains("+"));
+    assert_eq!(world.tree(), before, "nothing applied");
+}
+
+/// Re-review of #1503 (Prime's probe): uninstall with `--agents` omitted finds OpenCode
+/// registered in a config install didn't prefer once a `.opencode/` config appears.
+#[test]
+fn default_uninstall_finds_opencode_in_every_config() {
+    let world = World::new();
+    let output = world.run(&["install", "--agents", "opencode", "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(world.checkout.join("opencode.json").exists());
+    fs::create_dir_all(world.checkout.join(".opencode")).unwrap();
+    fs::write(
+        world.checkout.join(".opencode/opencode.json"),
+        "{\"model\": \"x\"}\n",
+    )
+    .unwrap();
+    let plan = world.json(&["uninstall", "--dry-run", "--json"]);
+    assert_eq!(plan["agents"], json!(["opencode"]), "{plan:#}");
+    let files: Vec<&str> = plan["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        files
+            .iter()
+            .any(|path| path.ends_with("/opencode.json") && !path.contains(".opencode/")),
+        "{files:?}"
+    );
+    assert!(
+        files.iter().any(|path| path.ends_with("AGENTS.md")),
+        "{files:?}"
     );
 }

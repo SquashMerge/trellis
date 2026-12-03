@@ -4,6 +4,7 @@
       "command": "a"
     },
     "trellis": {
+      "type": "stdio",
       "command": "/opt/trellis/bin/trellis",
       "args": [
         "mcp",

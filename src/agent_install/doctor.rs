@@ -4,8 +4,8 @@
 //! compares registered paths and never executes a registered command; it writes nothing and
 //! needs no daemon.
 use super::{
-    Action, Client, Env, Item, ItemKind, ItemState, Request, Scope, block, claude_reads_agents_md,
-    plan, registered_trellis,
+    Action, Client, Env, Item, ItemKind, ItemState, Request, Scope, claude_imports_agents_md,
+    claude_route_blocker, plan, registered_trellis,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -105,12 +105,17 @@ fn client_report(
             Client::Claude => {
                 if scope == Scope::Project
                     && let Some(checkout) = checkout
-                    && !claude_reads_agents_md(checkout)
-                    && super::read_text(&checkout.join("AGENTS.md"))
-                        .and_then(|text| block::find(&text, block::TOOLS).ok().flatten())
-                        .is_some()
                 {
-                    notes.push("a CLAUDE.md that doesn't import AGENTS.md makes the AGENTS.md block invisible to Claude Code; install writes .claude/rules/trellis.md instead".into());
+                    match claude_route_blocker(checkout, &env.home) {
+                        Some(file) => notes.push(format!(
+                            "{} makes Claude Code skip AGENTS.md, so its instructions are in .claude/rules/trellis.md",
+                            file.display()
+                        )),
+                        None if !claude_imports_agents_md(checkout, &env.home) => notes.push(
+                            "Claude Code reads AGENTS.md directly only from v2.1.277, with the default Project instructions setting and its built-in AGENTS.md plugin enabled; doctor can't check those. Otherwise import it from a CLAUDE.md (@AGENTS.md)".into(),
+                        ),
+                        None => {}
+                    }
                 }
                 if hook_present && claude_hooks_disabled(env, checkout) {
                     notes.push(
@@ -183,8 +188,21 @@ pub fn report(env: &Env, checkout: Option<&Path>, running: &Path, hook: HookStat
                 .iter()
                 .filter(|item| item.client == client)
                 .collect();
-            let (report, client_clean) =
+            let (mut report, mut client_clean) =
                 client_report(client, scope, &items, env, checkout, running, &errors);
+            // Another config that the client prefers registers a different entry.
+            for (_, path) in planned.shadowed.iter().filter(|(c, _)| *c == client) {
+                if let Some(notes) = report["notes"].as_array_mut() {
+                    notes.push(json!(format!(
+                        "{} also registers trellis and may take precedence",
+                        path.display()
+                    )));
+                }
+                if report["installed"] == true {
+                    client_clean = false;
+                    report["clean"] = json!(false);
+                }
+            }
             clean &= client_clean;
             clients.push(report);
         }

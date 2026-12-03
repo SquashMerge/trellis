@@ -24,7 +24,8 @@ trellis doctor                                 # read-only report
   those changes would be committed and shared. It then asks once. `--yes` skips the question
   (scripts must also name `--agents`); without a terminal and without `--yes` it refuses with
   `confirmation_required`. `--dry-run` prints the plan and exits. `--json` prints the plan,
-  and the result, as JSON.
+  and the result, as JSON; without `--yes` it prints the plan and refuses with
+  `confirmation_required`, so JSON mode never asks and never applies.
 - **Which clients.** `--agents` takes `claude`, `codex`, `cursor`, `copilot` and `opencode`,
   comma-separated. Without it, install uses the clients it detects from the checkout
   (`.claude/`, `.codex/`, `AGENTS.md`, `.cursor/`, `.vscode/`, `opencode.json[c]`,
@@ -35,8 +36,9 @@ trellis doctor                                 # read-only report
   1 MiB, or, in project scope, a symlink that leads out of the checkout.
 - **Safe writes.** Each file is replaced atomically and keeps its mode. Comments, key order,
   indentation, CRLF line endings and a byte order mark outside the Trellis entry are kept.
-  If a file changed after the plan was made (say the client saved its settings meanwhile),
-  install stops with `config_changed`; rerun it.
+  If a file changed after the plan was made (say the client saved its settings meanwhile), or
+  its path no longer leads to the planned file inside the checkout (say a directory was
+  replaced), install stops with `config_changed` before writing that file; rerun it.
 - **Idempotent.** A rerun with nothing to change prints "Nothing to change." and writes
   nothing. After a Trellis upgrade or a new binary path, a rerun updates the entries in place.
 - **What it registers.** The `trellis` on your `PATH`, by absolute path, because GUI clients
@@ -51,15 +53,28 @@ trellis doctor                                 # read-only report
 
 | Client | MCP server | Instructions | `--hooks` |
 |---|---|---|---|
-| Claude Code | `.mcp.json`, `mcpServers.trellis`. User scope: runs `claude mcp add-json --scope user trellis '<json>'` (or prints it when `claude` isn't installed). | The `AGENTS.md` block when Claude reads `AGENTS.md` (no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`, or a `CLAUDE.md` that links to or imports `@AGENTS.md`). Otherwise `.claude/rules/trellis.md`, a file Trellis owns. Install never creates a `CLAUDE.md`. User scope: `~/.claude/rules/trellis.md`. | `.claude/settings.local.json`. User scope: `~/.claude/settings.json`, with `--workspace "$CLAUDE_PROJECT_DIR"`. |
+| Claude Code | `.mcp.json`, `mcpServers.trellis` with `type: "stdio"`, shared with Copilot. User scope: runs `claude mcp add-json --scope user trellis '<json>'` (or prints it when `claude` isn't installed). | The `AGENTS.md` block when Claude reads `AGENTS.md`: no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the checkout or any directory above it, or one of the checkout's that links to `AGENTS.md` or imports it with `@AGENTS.md` (outside code spans and fenced or indented code; an import that can't be proved doesn't count). Otherwise `.claude/rules/trellis.md`, a file Trellis owns, which always loads. Install never creates a `CLAUDE.md`. User scope: `~/.claude/rules/trellis.md`. | `.claude/settings.local.json`. User scope: `~/.claude/settings.json`, with `--workspace "$CLAUDE_PROJECT_DIR"`. |
 | Codex | `.codex/config.toml`, `[mcp_servers.trellis]`. Codex reads it only in trusted projects. User scope: `$CODEX_HOME/config.toml` (default `~/.codex`). | The `AGENTS.md` block. User scope: `$CODEX_HOME/AGENTS.md`. Warns when `AGENTS.override.md` shadows it, or when the block starts past Codex's 32 KiB `project_doc_max_bytes`. | `.codex/hooks.json`, or inline `[[hooks.UserPromptSubmit]]` in `config.toml` when that file already declares `[hooks]`. User scope: `$CODEX_HOME/hooks.json`, without `--workspace` (Codex runs hooks in the session's directory). Trust the hook in Codex's `/hooks`. |
 | Cursor | `.cursor/mcp.json`, `mcpServers.trellis` with `type: "stdio"`. No user scope. | The `AGENTS.md` block. | None. |
-| Copilot (VS Code) | `.vscode/mcp.json`, `servers.trellis` with `type: "stdio"`. No user scope. | The `AGENTS.md` block. | None. |
-| OpenCode | `opencode.json`, `opencode.jsonc` or `.opencode/opencode.json[c]` (the first that exists), `mcp.servers.trellis` with `type: "local"`. User scope: `$XDG_CONFIG_HOME/opencode/` (default `~/.config/opencode/`). | The `AGENTS.md` block. User scope: `~/.config/opencode/AGENTS.md`; install warns when creating it switches off OpenCode's fallback to `~/.claude/CLAUDE.md`. | None. |
+| Copilot (VS Code) | The workspace-root `.mcp.json`, `mcpServers.trellis` with `type: "stdio"`: the same entry Claude Code uses. An entry an earlier install wrote to `.vscode/mcp.json` is moved: install and uninstall remove it there, shown in the preview. No user scope. | The `AGENTS.md` block. | None. |
+| OpenCode | `mcp.servers.trellis` with `type: "local"`, in the checkout's config OpenCode merges last: `.opencode/opencode.json[c]` if it exists, else `opencode.json[c]`, else a new `opencode.json`. User scope: `$XDG_CONFIG_HOME/opencode/` (default `~/.config/opencode/`). | The `AGENTS.md` block. User scope: `~/.config/opencode/AGENTS.md`; install warns when creating it switches off OpenCode's fallback to `~/.claude/CLAUDE.md`. | None. |
+
+Copilot follows VS Code's current MCP reference (dated 12/2/2026): `.vscode/mcp.json` belongs
+to VS Code's Local harness, which is deprecated and to be removed in February 2027, while the
+Copilot harness reads the workspace-root `.mcp.json` directly (owner ruling, 2026-12-03).
 
 Cursor and Copilot have no user scope here, because their user files have no way to name the
 checkout. Hooks exist only for Claude Code and Codex: Cursor's and Copilot's prompt hooks
 can't add context to the prompt the way Trellis needs, and OpenCode's hooks are plugins.
+
+**What the files can't show.** Claude Code reads `AGENTS.md` directly only from v2.1.277,
+with its default instruction setting; doctor says so when the block relies on that. OpenCode
+merges every config it finds, and `.opencode/` configs (including ones above the checkout)
+override direct ones; install and doctor report a config OpenCode prefers that registers a
+different `trellis` server, and a `opencode.json`/`opencode.jsonc` pair in one directory,
+whose order isn't documented. Uninstall removes Trellis entries from every OpenCode config of
+the scope, and an entry in any of them counts when uninstall picks clients by default or
+decides whether the shared `AGENTS.md` block is still needed.
 
 User scope (`--global`) leaves out `--workspace` and relies on the client starting the server
 in the checkout you open. `trellis doctor` can't check that.
@@ -96,7 +111,16 @@ exceptions:
    deleted. So a file that was empty before install disappears.
 2. A file that had no final line ending gains one, where install appended to its end
    (instruction files and Codex's `config.toml`).
-3. A pre-existing empty `mcpServers: {}` (or `servers`, `mcp.servers`, `hooks`) is removed.
+3. A pre-existing empty `mcpServers: {}` (or `servers`, `mcp.servers`, `hooks`) is removed,
+   unless it holds a comment.
+
+Claude Code and Copilot share the `.mcp.json` entry. Uninstalling one of them keeps it while
+the other may still use it (detected in the checkout, `.claude/`, `CLAUDE.md` or `.vscode/`, or
+its CLI on `PATH`), and the preview says so; uninstall both to remove it.
+
+Uninstall never removes user content: comments stay, and a hook group with fields, handlers or
+comments of its own keeps them; only the Trellis handler in it goes. For Claude Code it looks at both
+instruction routes, so a block written before a `CLAUDE.md` appeared is still removed.
 
 Install keeps no record of what it did, so a Trellis entry that was there before install (for
 example one you added by hand) is removed, not restored. Claude Code's user-scope server is

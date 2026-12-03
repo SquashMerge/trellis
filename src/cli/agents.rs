@@ -144,7 +144,16 @@ pub(crate) fn agents_command(action: Action, args: &AgentArgs, hooks: bool) -> R
     if plan.is_empty() || args.dry_run {
         return finish(args, &request, Some(&plan), detected, &notes, None);
     }
+    if args.json && !args.yes {
+        // JSON is for scripts: print the plan and refuse; a script applies it with --yes.
+        finish(args, &request, Some(&plan), detected, &notes, None)?;
+        bail!(
+            "{CONFIRMATION_REQUIRED}: --json prints the plan without asking; pass --yes to apply \
+             it; nothing was written"
+        );
+    }
     if !args.json {
+        // The preview, with tracked files flagged, comes before the question.
         write_stdout(&preview(&request, &plan, detected, &notes))?;
     }
     if !args.yes {
@@ -222,6 +231,8 @@ fn finish(
         value["dryRun"] = serde_json::json!(args.dry_run);
         value["nothingToChange"] = serde_json::json!(empty);
         value["applied"] = serde_json::to_value(applied)?;
+        value["confirmationRequired"] =
+            serde_json::json!(!empty && !args.dry_run && applied.is_none());
         let mut text = serde_json::to_string_pretty(&value)?;
         text.push('\n');
         return write_stdout(&text);

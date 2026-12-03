@@ -254,6 +254,8 @@ pub struct Plan {
     pub errors: Vec<FileError>,
     pub warnings: Vec<String>,
     pub next_steps: Vec<String>,
+    /// Config files that make a client use another Trellis entry than the one planned.
+    pub shadowed: Vec<(Client, PathBuf)>,
 }
 
 impl Plan {
@@ -270,6 +272,9 @@ enum Edit {
         container: Vec<&'static str>,
         value: Value,
     },
+    /// A `trellis` entry in the JSON object at `container` that no client should keep (VS
+    /// Code's legacy `.vscode/mcp.json`): both directions remove it.
+    RemoveJsonServer { container: Vec<&'static str> },
     /// Codex's `[mcp_servers.trellis]`.
     TomlServer { command: String, args: Vec<String> },
     /// The `tools` block.
@@ -290,7 +295,9 @@ enum Format {
 impl Edit {
     fn format(&self) -> Format {
         match self {
-            Edit::JsonServer { .. } | Edit::JsonHook { .. } => Format::Json,
+            Edit::JsonServer { .. } | Edit::RemoveJsonServer { .. } | Edit::JsonHook { .. } => {
+                Format::Json
+            }
             Edit::TomlServer { .. } | Edit::TomlHook { .. } => Format::Toml,
             Edit::Block { .. } => Format::Markdown,
         }
@@ -310,6 +317,18 @@ impl Edit {
                     .cloned();
                 let command = found.as_ref().and_then(registered_command);
                 (compare(found, value), command)
+            }
+            Edit::RemoveJsonServer { container } => {
+                let found = json_text_value(text)?
+                    .pointer(&pointer(container, "trellis"))
+                    .cloned();
+                let command = found.as_ref().and_then(registered_command);
+                let state = if found.is_some() {
+                    ItemState::Different
+                } else {
+                    ItemState::Absent
+                };
+                (state, command)
             }
             Edit::TomlServer { command, args } => {
                 let found = toml_ops::server(text)?;
@@ -361,6 +380,7 @@ impl Edit {
                 }
                 jsonc_edit::set(&base, &path, value.clone())
             }
+            Edit::RemoveJsonServer { container } => remove_json_server(text, container),
             Edit::TomlServer { command, args } => toml_ops::set_server(text, command, args),
             Edit::Block { content } => block::upsert(text, block::TOOLS, content),
             Edit::JsonHook { hook } => {
@@ -374,19 +394,8 @@ impl Edit {
 
     fn uninstall(&self, text: &str) -> Result<String, String> {
         match self {
-            Edit::JsonServer { container, .. } => {
-                if json_text_value(text)?
-                    .pointer(&pointer(container, "trellis"))
-                    .is_none()
-                {
-                    return Ok(text.to_owned());
-                }
-                let mut path: Vec<jsonc_edit::Seg> = container
-                    .iter()
-                    .map(|key| jsonc_edit::Seg::Key(key))
-                    .collect();
-                path.push(jsonc_edit::Seg::Key("trellis"));
-                jsonc_edit::remove(text, &path, 0)
+            Edit::JsonServer { container, .. } | Edit::RemoveJsonServer { container } => {
+                remove_json_server(text, container)
             }
             Edit::TomlServer { .. } => toml_ops::remove_server(text),
             Edit::Block { .. } => block::remove(text, block::TOOLS),
@@ -401,6 +410,23 @@ impl Edit {
             }
         }
     }
+}
+
+/// `text` without the `trellis` entry in the object at `container`, pruning containers left
+/// empty.
+fn remove_json_server(text: &str, container: &[&'static str]) -> Result<String, String> {
+    if json_text_value(text)?
+        .pointer(&pointer(container, "trellis"))
+        .is_none()
+    {
+        return Ok(text.to_owned());
+    }
+    let mut path: Vec<jsonc_edit::Seg> = container
+        .iter()
+        .map(|key| jsonc_edit::Seg::Key(key))
+        .collect();
+    path.push(jsonc_edit::Seg::Key("trellis"));
+    jsonc_edit::remove(text, &path, 0)
 }
 
 /// A JSON Pointer to `key` in the object at `container`.
@@ -480,40 +506,166 @@ impl Layout<'_> {
     }
 }
 
-/// The first of `candidates` that exists, else the first.
-fn first_existing(candidates: Vec<PathBuf>) -> PathBuf {
-    candidates
-        .iter()
-        .find(|path| std::fs::symlink_metadata(path).is_ok())
-        .cloned()
-        .unwrap_or_else(|| candidates[0].clone())
-}
-
 fn read_text(path: &Path) -> Option<String> {
     let real = files::resolve(path).ok()?;
     let snapshot = files::read(&real).ok()??;
     String::from_utf8(snapshot.bytes).ok()
 }
 
-/// Whether Claude Code reads the checkout's `AGENTS.md`: no `CLAUDE.md`, `.claude/CLAUDE.md`
-/// or `CLAUDE.local.md`, or a `CLAUDE.md` that links to `AGENTS.md` or imports it.
-pub fn claude_reads_agents_md(checkout: &Path) -> bool {
-    let claude_md = checkout.join("CLAUDE.md");
-    let others = [
-        checkout.join(".claude/CLAUDE.md"),
-        checkout.join("CLAUDE.local.md"),
-    ];
-    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    if !exists(&claude_md) {
-        return !others.iter().any(|path| exists(path));
+/// Claude Code's instruction files that count against its `AGENTS.md` fallback, in one
+/// directory.
+const CLAUDE_FILES: [&str; 3] = ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
+
+/// The `@path` imports in a Claude instruction file's `text`. Claude Code skips fenced code
+/// blocks and code spans; this follows CommonMark for both (a fence closes with a run of the
+/// same character at least as long, a code span with a backtick run of exactly the opening
+/// length). It errs towards finding no import, which routes Claude to the owned rules file
+/// that always loads: it skips indented code, and a line with a backtick run that has no
+/// match on the line (a span may continue on the next line).
+fn claude_imports(text: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let run = |c: char| trimmed.chars().take_while(|x| *x == c).count();
+        if indent <= 3 {
+            match fence {
+                Some((c, n)) if run(c) >= n && trimmed[run(c)..].trim().is_empty() => {
+                    fence = None;
+                    continue;
+                }
+                None => {
+                    let opener = ['`', '~'].into_iter().find(|c| run(*c) >= 3);
+                    if let Some(c) = opener {
+                        fence = Some((c, run(c)));
+                        continue;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if fence.is_some() || indent >= 4 || line.starts_with('\t') {
+            continue;
+        }
+        let Some(outside) = outside_code_spans(line) else {
+            continue;
+        };
+        for token in outside.split_whitespace() {
+            if let Some(path) = token.strip_prefix('@')
+                && !path.is_empty()
+            {
+                imports.push(path.to_owned());
+            }
+        }
     }
-    let agents = files::resolve(&checkout.join("AGENTS.md")).ok();
-    if files::resolve(&claude_md).ok().is_some() && files::resolve(&claude_md).ok() == agents {
+    imports
+}
+
+/// `line` with its code spans blanked, or `None` when a backtick run has no matching run of
+/// the same length on the line.
+fn outside_code_spans(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] != '`' {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let length = chars[at..].iter().take_while(|c| **c == '`').count();
+        let mut search = at + length;
+        let mut close = None;
+        while search < chars.len() {
+            if chars[search] == '`' {
+                let other = chars[search..].iter().take_while(|c| **c == '`').count();
+                if other == length {
+                    close = Some(search + other);
+                    break;
+                }
+                search += other;
+            } else {
+                search += 1;
+            }
+        }
+        at = close?;
+        out.push(' ');
+    }
+    Some(out)
+}
+
+/// Whether the Claude instruction file `file` reaches the checkout's `AGENTS.md`: it is a
+/// link to it, or imports it directly.
+fn claude_file_reaches_agents_md(file: &Path, agents: Option<&PathBuf>, home: &Path) -> bool {
+    let Some(agents) = agents else {
+        return false;
+    };
+    if files::resolve(file).ok().as_ref() == Some(agents) {
         return true;
     }
-    read_text(&claude_md).is_some_and(|text| {
-        text.lines()
-            .any(|line| matches!(line.trim(), "@AGENTS.md" | "@./AGENTS.md"))
+    let Some(text) = read_text(file) else {
+        return false;
+    };
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    claude_imports(&text).iter().any(|import| {
+        let trimmed = import.trim_end_matches([',', ';', ':', ')', '.']);
+        [import.as_str(), trimmed].iter().any(|candidate| {
+            let path = match candidate.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => dir.join(candidate),
+            };
+            files::resolve(&path).ok().as_ref() == Some(agents)
+        })
+    })
+}
+
+/// Whether Claude Code reads the checkout's `AGENTS.md`, as far as the files show. It does
+/// when none of `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` is in the checkout or
+/// any directory above it (the user's `~/.claude/CLAUDE.md` doesn't count), or when one of
+/// the checkout's links to `AGENTS.md` or imports it. Anything else routes Claude to the owned
+/// `.claude/rules/trellis.md`, which always loads. Direct `AGENTS.md` reading also needs
+/// Claude Code v2.1.277 or later and the default instruction setting, which no file shows;
+/// doctor reports that.
+pub fn claude_reads_agents_md(checkout: &Path, home: &Path) -> bool {
+    claude_route_blocker(checkout, home).is_none()
+}
+
+/// Whether one of the checkout's Claude files links to or imports `AGENTS.md`, so Claude
+/// reads it through that file whatever its version or settings.
+pub fn claude_imports_agents_md(checkout: &Path, home: &Path) -> bool {
+    let agents = files::resolve(&checkout.join("AGENTS.md")).ok();
+    CLAUDE_FILES
+        .iter()
+        .map(|name| checkout.join(name))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .any(|file| claude_file_reaches_agents_md(&file, agents.as_ref(), home))
+}
+
+/// The file that makes Claude Code skip the checkout's `AGENTS.md`, if any.
+pub fn claude_route_blocker(checkout: &Path, home: &Path) -> Option<PathBuf> {
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let agents = files::resolve(&checkout.join("AGENTS.md")).ok();
+    let own: Vec<PathBuf> = CLAUDE_FILES
+        .iter()
+        .map(|name| checkout.join(name))
+        .filter(|path| exists(path))
+        .collect();
+    if own
+        .iter()
+        .any(|file| claude_file_reaches_agents_md(file, agents.as_ref(), home))
+    {
+        return None;
+    }
+    if let Some(first) = own.into_iter().next() {
+        return Some(first);
+    }
+    checkout.ancestors().skip(1).find_map(|dir| {
+        CLAUDE_FILES
+            .iter()
+            .map(|name| dir.join(name))
+            .filter(|path| *path != home.join(".claude/CLAUDE.md"))
+            .find(|path| exists(path))
     })
 }
 
@@ -554,25 +706,33 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 layout.project(".mcp.json"),
                 Edit::JsonServer {
                     container: vec!["mcpServers"],
-                    value: json!({"command": trellis, "args": args}),
+                    value: stdio.clone(),
                 },
             ));
-            let reads_agents = claude_reads_agents_md(checkout);
+            let blocker = claude_route_blocker(checkout, &layout.env.home);
             let rules = layout.project(".claude/rules/trellis.md");
-            if reads_agents {
-                out.push(want(
-                    ItemKind::Instructions,
-                    layout.project("AGENTS.md"),
-                    block.clone(),
-                ));
-            } else if request.action == Action::Install {
-                plan.warnings.push(
-                    "Claude Code: a CLAUDE.md that doesn't import AGENTS.md makes Claude skip AGENTS.md, so its instructions go in .claude/rules/trellis.md".into(),
-                );
-            }
-            // Uninstall removes the owned rules file whichever route install took.
-            if !reads_agents || request.action == Action::Uninstall {
-                out.push(want(ItemKind::Instructions, rules, block.clone()));
+            let agents = layout.project("AGENTS.md");
+            match (&blocker, request.action) {
+                // Uninstall looks at both routes: the one install took may differ from today's.
+                (_, Action::Uninstall) => {
+                    out.push(want(ItemKind::Instructions, agents, block.clone()));
+                    out.push(want(ItemKind::Instructions, rules, block.clone()));
+                }
+                (None, Action::Install) => {
+                    if !claude_imports_agents_md(checkout, &layout.env.home) {
+                        plan.warnings.push(
+                            "Claude Code reads AGENTS.md directly only from v2.1.277 with its default instruction setting; on older versions import it from a CLAUDE.md".into(),
+                        );
+                    }
+                    out.push(want(ItemKind::Instructions, agents, block.clone()));
+                }
+                (Some(file), Action::Install) => {
+                    plan.warnings.push(format!(
+                        "Claude Code: {} makes Claude skip AGENTS.md, so its instructions go in .claude/rules/trellis.md",
+                        file.display()
+                    ));
+                    out.push(want(ItemKind::Instructions, rules, block.clone()));
+                }
             }
             if hooks_wanted {
                 let command =
@@ -668,12 +828,23 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
             ));
         }
         (Client::Copilot, Scope::Project) => {
+            // Owner ruling B (2026-12-03): Copilot's harness reads the workspace-root
+            // `.mcp.json`, the entry Claude Code uses; `.vscode/mcp.json` belongs to VS Code's
+            // deprecated Local harness.
+            out.push(want(
+                ItemKind::Mcp,
+                layout.project(".mcp.json"),
+                Edit::JsonServer {
+                    container: vec!["mcpServers"],
+                    value: stdio.clone(),
+                },
+            ));
+            // An entry an earlier install wrote there is migrated (install) or removed.
             out.push(want(
                 ItemKind::Mcp,
                 layout.project(".vscode/mcp.json"),
-                Edit::JsonServer {
+                Edit::RemoveJsonServer {
                     container: vec!["servers"],
-                    value: stdio.clone(),
                 },
             ));
             out.push(want(
@@ -683,28 +854,39 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
             ));
         }
         (Client::Opencode, scope) => {
-            let candidates = match scope {
-                Scope::Project => vec![
-                    layout.project("opencode.json"),
-                    layout.project("opencode.jsonc"),
-                    layout.project(".opencode/opencode.json"),
-                    layout.project(".opencode/opencode.jsonc"),
-                ],
-                Scope::Global => vec![
-                    layout.opencode_dir().join("opencode.json"),
-                    layout.opencode_dir().join("opencode.jsonc"),
-                ],
-            };
             let mut command = vec![trellis.clone()];
             command.extend(args.iter().cloned());
-            out.push(want(
-                ItemKind::Mcp,
-                first_existing(candidates),
-                Edit::JsonServer {
-                    container: vec!["mcp", "servers"],
-                    value: json!({"type": "local", "command": command}),
-                },
-            ));
+            let value = json!({"type": "local", "command": command});
+            let edit = Edit::JsonServer {
+                container: vec!["mcp", "servers"],
+                value: value.clone(),
+            };
+            let candidates = opencode_files(layout);
+            let existing: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|path| std::fs::symlink_metadata(path).is_ok())
+                .cloned()
+                .collect();
+            match request.action {
+                // Uninstall removes the entry from every OpenCode file of the scope.
+                Action::Uninstall => {
+                    for path in &existing {
+                        out.push(want(ItemKind::Mcp, path.clone(), edit.clone()));
+                    }
+                    if existing.is_empty() {
+                        out.push(want(ItemKind::Mcp, candidates[0].clone(), edit.clone()));
+                    }
+                }
+                Action::Install => {
+                    // The file OpenCode merges last among the scope's own, so its entry wins.
+                    let target = existing
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| candidates[candidates.len() - 1].clone());
+                    opencode_precedence(layout, &target, &existing, &value, plan);
+                    out.push(want(ItemKind::Mcp, target, edit));
+                }
+            }
             let agents = match scope {
                 Scope::Project => layout.project("AGENTS.md"),
                 Scope::Global => layout.opencode_dir().join("AGENTS.md"),
@@ -724,6 +906,103 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
         (Client::Cursor | Client::Copilot, Scope::Global) => {}
     }
     out
+}
+
+/// A scope's OpenCode config files, the one OpenCode merges last (highest precedence) first:
+/// `.opencode/` overrides the checkout's direct config. Which of `opencode.json` and
+/// `opencode.jsonc` in one directory wins isn't documented; both are reported.
+fn opencode_files(layout: &Layout) -> Vec<PathBuf> {
+    match layout.scope {
+        Scope::Project => vec![
+            layout.project(".opencode/opencode.jsonc"),
+            layout.project(".opencode/opencode.json"),
+            layout.project("opencode.jsonc"),
+            layout.project("opencode.json"),
+        ],
+        Scope::Global => vec![
+            layout.opencode_dir().join("opencode.jsonc"),
+            layout.opencode_dir().join("opencode.json"),
+        ],
+    }
+}
+
+/// OpenCode's `mcp.servers.trellis` in `path`, if the file has one.
+fn opencode_entry(path: &Path) -> Option<Value> {
+    let text = read_text(path)?;
+    json_text_value(&text)
+        .ok()?
+        .pointer("/mcp/servers/trellis")
+        .cloned()
+}
+
+/// Report what makes OpenCode use another `trellis` entry than the one install writes to
+/// `target`: a config OpenCode merges after it (a `.opencode/` config above the checkout for
+/// project scope; any project config for user scope) that registers a different entry, and a
+/// same-directory `opencode.json`/`opencode.jsonc` pair, whose order isn't documented.
+/// Lower-precedence duplicates in the scope are reported too; uninstall removes them.
+fn opencode_precedence(
+    layout: &Layout,
+    target: &Path,
+    existing: &[PathBuf],
+    desired: &Value,
+    plan: &mut Plan,
+) {
+    for path in existing.iter().filter(|path| path.as_path() != target) {
+        let same_dir = path.parent() == target.parent();
+        if same_dir {
+            plan.warnings.push(format!(
+                "OpenCode: both {} and {} exist; which one OpenCode prefers isn't documented, so install writes to {}",
+                target.display(),
+                path.display(),
+                target.display()
+            ));
+        }
+        if opencode_entry(path).is_some() {
+            plan.warnings.push(format!(
+                "OpenCode: {} also registers trellis; uninstall removes it",
+                path.display()
+            ));
+            if same_dir {
+                plan.shadowed.push((Client::Opencode, path.clone()));
+            }
+        }
+    }
+    let mut above: Vec<PathBuf> = Vec::new();
+    match (layout.scope, layout.checkout) {
+        (Scope::Project, Some(checkout)) => {
+            if !target.starts_with(checkout.join(".opencode")) {
+                for dir in checkout.ancestors().skip(1) {
+                    above.push(dir.join(".opencode/opencode.jsonc"));
+                    above.push(dir.join(".opencode/opencode.json"));
+                }
+            }
+        }
+        (Scope::Global, Some(checkout)) => {
+            for dir in checkout.ancestors() {
+                for name in [
+                    ".opencode/opencode.jsonc",
+                    ".opencode/opencode.json",
+                    "opencode.jsonc",
+                    "opencode.json",
+                ] {
+                    above.push(dir.join(name));
+                }
+            }
+        }
+        _ => {}
+    }
+    for path in above {
+        if let Some(entry) = opencode_entry(&path)
+            && &entry != desired
+        {
+            plan.warnings.push(format!(
+                "OpenCode: {} registers a different trellis server and takes precedence over {}, so OpenCode uses that one",
+                path.display(),
+                target.display()
+            ));
+            plan.shadowed.push((Client::Opencode, path));
+        }
+    }
 }
 
 /// Claude Code's user-scope MCP entry, as `~/.claude.json` holds it (top-level `mcpServers`;
@@ -855,29 +1134,63 @@ fn shared_block_kept(layout: &Layout, request: &Request, path: &Path) -> bool {
         .filter(|client| !request.clients.contains(client))
         .filter(|client| {
             *client != Client::Claude
-                || claude_reads_agents_md(layout.checkout.unwrap_or(Path::new("/")))
+                || claude_reads_agents_md(
+                    layout.checkout.unwrap_or(Path::new("/")),
+                    &layout.env.home,
+                )
         })
         .collect();
     if others.is_empty() {
         return false;
     }
+    // The uninstall wants name every file an entry may live in (every OpenCode config of the
+    // scope, not only the one install prefers).
     let probe = Request {
-        action: Action::Install,
+        action: Action::Uninstall,
         clients: others.clone(),
         hooks: false,
         ..request.clone()
     };
     let mut scratch = Plan::default();
+    // The shared `.mcp.json` entry doesn't count for a client when this uninstall removes it.
+    let mcp_json = layout.project(".mcp.json");
+    let mcp_json_removed = (request.clients.contains(&Client::Claude)
+        || request.clients.contains(&Client::Copilot))
+        && shared_mcp_kept(layout, request, &mcp_json).is_none();
     others.into_iter().any(|client| {
         wants(client, layout, &probe, &mut scratch)
             .into_iter()
             .filter(|want| want.kind == ItemKind::Mcp)
+            .filter(|want| !(mcp_json_removed && want.path == mcp_json))
             .any(|want| {
                 read_text(&want.path)
                     .and_then(|text| want.edit.state(&text).ok())
                     .is_some_and(|(state, _)| state != ItemState::Absent)
             })
     })
+}
+
+/// Claude Code and Copilot share the checkout's `.mcp.json` entry (owner ruling B,
+/// 2026-12-03). Uninstalling one of them keeps it while the other may still use it: the other
+/// is detected in the checkout or on `PATH` (as install detects clients). Returns that client.
+fn shared_mcp_kept(layout: &Layout, request: &Request, path: &Path) -> Option<Client> {
+    if request.action != Action::Uninstall
+        || layout.scope != Scope::Project
+        || path != layout.project(".mcp.json")
+    {
+        return None;
+    }
+    let other = match (
+        request.clients.contains(&Client::Claude),
+        request.clients.contains(&Client::Copilot),
+    ) {
+        (true, false) => Client::Copilot,
+        (false, true) => Client::Claude,
+        _ => return None,
+    };
+    detect(layout.env, layout.checkout)
+        .contains(&other)
+        .then_some(other)
 }
 
 fn plan_file(
@@ -905,6 +1218,14 @@ fn plan_file(
         None => String::new(),
     };
     let keep_shared = shared_block_kept(layout, request, path);
+    let keep_shared_mcp = shared_mcp_kept(layout, request, path);
+    if let Some(other) = keep_shared_mcp {
+        plan.warnings.push(format!(
+            "{} keeps its trellis entry: {} shares it and may still use it here; uninstall both to remove it",
+            path.display(),
+            other.display()
+        ));
+    }
     let mut text = original.clone();
     for want in wants.iter() {
         let invalid = |error: String| {
@@ -915,16 +1236,26 @@ fn plan_file(
             }
         };
         let (state, command) = want.edit.state(&original).map_err(invalid)?;
-        plan.items.push(Item {
-            client: want.client,
-            kind: want.kind,
-            path: path.to_owned(),
-            state,
-            command,
-        });
+        // A legacy location that holds nothing is not an entry of the client's.
+        let legacy_absent =
+            matches!(want.edit, Edit::RemoveJsonServer { .. }) && state == ItemState::Absent;
+        if !legacy_absent {
+            plan.items.push(Item {
+                client: want.client,
+                kind: want.kind,
+                path: path.to_owned(),
+                state,
+                command,
+            });
+        }
         text = match request.action {
             Action::Install => want.edit.install(&text),
             Action::Uninstall if keep_shared && matches!(want.edit, Edit::Block { .. }) => Ok(text),
+            Action::Uninstall
+                if keep_shared_mcp.is_some() && matches!(want.edit, Edit::JsonServer { .. }) =>
+            {
+                Ok(text)
+            }
             Action::Uninstall => want.edit.uninstall(&text),
         }
         .map_err(invalid)?;
@@ -949,6 +1280,10 @@ fn plan_file(
         real: real.to_owned(),
         before,
         after,
+        confine: match layout.scope {
+            Scope::Project => layout.checkout.map(Path::to_path_buf),
+            Scope::Global => None,
+        },
     });
     Ok(())
 }
@@ -1056,7 +1391,7 @@ pub fn detect(env: &Env, checkout: Option<&Path>) -> Vec<Client> {
     Client::ALL
         .into_iter()
         .filter(|client| match client {
-            Client::Claude => marker(".claude") || on_path(&["claude"]),
+            Client::Claude => marker(".claude") || marker("CLAUDE.md") || on_path(&["claude"]),
             Client::Codex => marker(".codex") || marker("AGENTS.md") || on_path(&["codex"]),
             Client::Cursor => marker(".cursor") || on_path(&["cursor", "cursor-agent"]),
             Client::Copilot => marker(".vscode") || on_path(&["copilot"]),
@@ -1070,10 +1405,13 @@ pub fn detect(env: &Env, checkout: Option<&Path>) -> Vec<Client> {
         .collect()
 }
 
-/// The clients with any Trellis entry in the scope: what uninstall removes by default.
+/// The clients with any Trellis entry in the scope: what uninstall removes by default. Its
+/// plan is never applied.
 pub fn installed(env: &Env, request: &Request) -> Vec<Client> {
+    // An uninstall plan looks at every file an entry may live in, such as each OpenCode
+    // config of the scope.
     let probe = Request {
-        action: Action::Install,
+        action: Action::Uninstall,
         clients: Client::ALL.to_vec(),
         hooks: true,
         ..request.clone()
