@@ -665,3 +665,39 @@ fn a_copied_rust_driver_must_have_the_verified_hash() {
     .unwrap_err();
     assert_eq!(error.to_string(), "resident: driver hash mismatch");
 }
+
+/// The resident ready check compares the driver's version, which the toolchain's own
+/// rust-analyzer reports, with the host target's pinned text (#1498): on every pinned target, a
+/// driver reporting that target's version is accepted and the other text is refused.
+#[test]
+fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
+    let pin = crate::producer_pin::pinned_producer_by_id("rust-analyzer").unwrap();
+    let host = crate::producer_pin::pinned_producer_by_id("rust-analyzer")
+        .and_then(|pin| {
+            pin.target_pin(&crate::scip_admission::host_target())
+                .map(|target| target.version.clone())
+        })
+        .expect("the host target is pinned");
+    assert_eq!(pin.version, host, "the pin is the host target's");
+    let sha = "d".repeat(64);
+    let line = |version: &str| {
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
+    };
+    for target in &pin.target_pins {
+        let accepted = check_rust_ready(&line(&target.version), &sha, &target.version);
+        assert!(accepted.is_ok(), "{}", target.target);
+    }
+    let other = pin
+        .target_pins
+        .iter()
+        .map(|target| target.version.clone())
+        .find(|version| *version != pin.version);
+    if let Some(other) = other {
+        assert_eq!(
+            check_rust_ready(&line(&other), &sha, &pin.version)
+                .unwrap_err()
+                .to_string(),
+            "resident: rust-analyzer version mismatch"
+        );
+    }
+}

@@ -13,11 +13,14 @@ rust-analyzer's `semanticProducers[]` entry may record a `deltaMode`:
 {harnessVersion, recordedOn, corpora, steps, result}}`. `driverSourceSha256` is the hash of
 `drivers/rust-analyzer` (manifest, lockfile, the `ide` patch and every source file) that
 build.rs computes; `driverSha256` names the released driver binary for each target it is
-qualified on; `rustAnalyzerVersion` is the pin's version.
+qualified on; `rustAnalyzerVersion` is the pin's version text as one of its pinned targets
+reports it (the text differs between targets of one release, [#1498](https://github.com/SquashMerge/trellis/issues/1498)).
 
 - **Qualified.** A Trellis build uses rust-analyzer's resident row only when the installed
-  driver's SHA-256 is `driverSha256` for the build's target, `rustAnalyzerVersion` is the pin's,
-  and `result` is `passed`. A unit test fails when `driverSourceSha256` differs from the
+  driver's SHA-256 is `driverSha256` for the build's target, `rustAnalyzerVersion` is the
+  pin's version text on one of its targets, and `result` is `passed`. The resident ready check
+  and the batch admission compare a driver's reported version with the host target's pinned
+  text. A unit test fails when `driverSourceSha256` differs from the
   checked-in driver sources, so a driver change ships only with a new release and harness record.
 - **Harness.** `tools/resident-ra/harness.py` qualifies one driver binary per pin and target: a
   full emission byte-identical to `rust-analyzer scip`, as a whole index, at the start and at the

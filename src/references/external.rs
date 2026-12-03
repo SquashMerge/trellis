@@ -1163,33 +1163,12 @@ impl RustPackages {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut result = Self::default();
-        let mut captured: BTreeMap<(&str, &str), &ManifestInput> = BTreeMap::new();
-        for manifest in manifests {
-            super::owner_step(work, check)?;
-            ensure!(
-                captured
-                    .insert((&manifest.source_set_id, &manifest.path), manifest)
-                    .is_none(),
-                "store_unavailable: duplicate architecture manifest"
-            );
-        }
+        let captured = Captured::new(manifests, work, check)?;
         for member in workspace.crate_manifests() {
             super::owner_step(work, check)?;
-            let path = if member.dir.is_empty() {
-                "Cargo.toml".to_owned()
-            } else {
-                format!("{}/Cargo.toml", member.dir)
-            };
-            let Some(&manifest) = captured.get(&(member.source_set, path.as_str())) else {
+            let Some((manifest, root)) = captured.member(&member)? else {
                 continue;
             };
-            let root = captured.get(&(member.source_set, "Cargo.toml")).copied();
-            for input in std::iter::once(manifest).chain(root) {
-                ensure!(
-                    input.bytes.is_some() == input.content_hash.is_some(),
-                    "store_unavailable: architecture manifest content"
-                );
-            }
             let mut bound: BTreeMap<String, Bound> = BTreeMap::new();
             for (section, dependencies) in super::cargo_workspace::dependency_tables(member.table) {
                 for (key, value) in dependencies {
@@ -1282,6 +1261,145 @@ impl RustPackages {
             RustBinding::Conflict => None,
         }
     }
+}
+
+/// The captured manifests by source set and path.
+struct Captured<'m>(BTreeMap<(&'m str, &'m str), &'m ManifestInput>);
+impl<'m> Captured<'m> {
+    fn new(
+        manifests: &'m [ManifestInput],
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let mut captured = BTreeMap::new();
+        for manifest in manifests {
+            super::owner_step(work, check)?;
+            ensure!(
+                captured
+                    .insert(
+                        (manifest.source_set_id.as_str(), manifest.path.as_str()),
+                        manifest
+                    )
+                    .is_none(),
+                "store_unavailable: duplicate architecture manifest"
+            );
+        }
+        Ok(Self(captured))
+    }
+
+    /// The member's own manifest and its source set's root manifest, when captured.
+    fn member(
+        &self,
+        member: &super::cargo_workspace::CrateManifest<'_>,
+    ) -> Result<Option<(&'m ManifestInput, Option<&'m ManifestInput>)>> {
+        let path = if member.dir.is_empty() {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{}/Cargo.toml", member.dir)
+        };
+        let Some(&manifest) = self.0.get(&(member.source_set, path.as_str())) else {
+            return Ok(None);
+        };
+        let root = self.0.get(&(member.source_set, "Cargo.toml")).copied();
+        for input in std::iter::once(manifest).chain(root) {
+            ensure!(
+                input.bytes.is_some() == input.content_hash.is_some(),
+                "store_unavailable: architecture manifest content"
+            );
+        }
+        Ok(Some((manifest, root)))
+    }
+}
+
+/// The registry and git packages one proved Cargo workspace member declares (#1269).
+#[derive(Clone, Debug)]
+pub(crate) struct RustMember {
+    pub source_set_id: String,
+    /// The member's package name.
+    pub package: String,
+    /// The crate root files it owns alone, its library root first.
+    pub roots: Vec<String>,
+    /// Each declaration, as the package and whether its table is a dev table (test role).
+    /// A key in several tables is one declaration per table.
+    pub declarations: Vec<(ExternalPackage, bool)>,
+}
+
+/// The Cargo dependency declarations of a snapshot's workspace members (#1269).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RustDeclarations {
+    /// The package name of every proved member, with or without a crate root it owns.
+    pub members: std::collections::BTreeSet<String>,
+    /// The members that own a crate root alone, with their declarations.
+    pub owners: Vec<RustMember>,
+    /// The captured manifests a package or member needs that prove nothing, by source set and
+    /// path: their declarations cannot be judged.
+    pub unproved: Vec<(String, String)>,
+}
+
+/// The packages each proved member of the #772 workspace model declares (#1269), in its
+/// normal, dev and build tables, either spelling, also under `[target.<cfg>]`. Inherited
+/// entries resolve as [`RustPackages`] reads them. Path dependencies and declarations this
+/// parser cannot prove are none; a root `[workspace.dependencies]` entry alone is none.
+pub(crate) fn rust_declarations(
+    manifests: &[ManifestInput],
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<RustDeclarations> {
+    let workspace = super::cargo_workspace::Workspace::new(manifests, work, check)?;
+    let captured = Captured::new(manifests, work, check)?;
+    let mut result = RustDeclarations {
+        members: workspace
+            .member_packages()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        owners: Vec::new(),
+        unproved: workspace.unproved().to_vec(),
+    };
+    for member in workspace.crate_manifests() {
+        super::owner_step(work, check)?;
+        let Some((manifest, root)) = captured.member(&member)? else {
+            continue;
+        };
+        let mut declarations = Vec::new();
+        for (section, dependencies) in super::cargo_workspace::declaration_tables(member.table) {
+            let test =
+                section.ends_with("dev-dependencies") || section.ends_with("dev_dependencies");
+            for (key, value) in dependencies {
+                super::owner_step(work, check)?;
+                if let Declared::Package(package) = declared(
+                    manifest,
+                    root,
+                    &section,
+                    key,
+                    value,
+                    member.dir,
+                    member.inherited,
+                ) {
+                    declarations.push((package, test));
+                }
+            }
+        }
+        let roots = member
+            .library
+            .into_iter()
+            .chain(
+                member
+                    .roots
+                    .iter()
+                    .copied()
+                    .filter(|root| Some(*root) != member.library),
+            )
+            .map(str::to_owned)
+            .collect();
+        result.owners.push(RustMember {
+            source_set_id: member.source_set.to_owned(),
+            package: member.package.to_owned(),
+            roots,
+            declarations,
+        });
+    }
+    Ok(result)
 }
 
 /// What one dependency entry of a member declares. `workspace = true` takes the root's

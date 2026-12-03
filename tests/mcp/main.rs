@@ -14,6 +14,7 @@ mod graph_fixtures;
 mod semantic_batch_support;
 
 mod apps_endpoints;
+mod declaration_rules;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;
