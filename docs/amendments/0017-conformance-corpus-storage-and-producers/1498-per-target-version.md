@@ -1,9 +1,9 @@
 # Amendment (#1498): a target pin records the version its binary reports
 
 - **Issue:** [#1498](https://github.com/SquashMerge/trellis/issues/1498)
-- **Owner ruling:** the issue asks for the expected tool version per target in `targetPins`, compared against the running target's value at admission ([#1498](https://github.com/SquashMerge/trellis/issues/1498))
+- **Owner ruling:** none new; this implements the existing per-target pin rule (Decision 0017, Amendment 6) and the recorded-version rule (Amendment 8) for the Linux texts ([#1498](https://github.com/SquashMerge/trellis/issues/1498))
 - **Date:** 2026-12-03
-- **Ratification:** proposed
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it applies Decision 0017 Amendments 6 and 8 to the Linux targets and adds no new rule.
 - **Amends:** [Decision 0017, Amendment 6](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-6-2026-10-31-one-rust-analyzer-pin-per-target), items 1 and 2, and [Amendment 8](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-8-2026-11-15-a-run-records-the-version-its-verified-binary-reports), items 2 and 3
 
 Amendment 6 pinned one rust-analyzer hash per target but kept one version text, the one the
@@ -22,7 +22,9 @@ and their artifacts carry it in `ToolInfo.version`, so those batches were refuse
    admission compares it, and the artifact's `ToolInfo.version`, with that target's text. On a
    target with no pin, the reference host's text and hash apply, as before.
 3. **Amendment 8 still applies.** A Trellis run on a hash-verified executable records the text
-   that binary reported. On a pinned target that text is the target's pin.
+   that binary reported, with no further check of that text against the pin. (For the 1.99.1
+   binaries recorded below, the reported text and the target's pin agree; that is an observation,
+   not an admission check.)
 4. **Values.** The 1.99.1 texts were recorded by running each target's binary on 2026-12-03:
    `rustup run 1.99.1 rust-analyzer --version` on `aarch64-apple-darwin`, and
    `rustup component add rust-analyzer && rust-analyzer --version` in the `rust:1.99.1`
