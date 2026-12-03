@@ -79,7 +79,7 @@ applies:
 Missing evidence therefore never makes a deviation look fixed, and a producer catching up
 never makes one look new.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance rests on no evidence, so it is new or fixed unconditionally, never unconfirmed.*
-*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration follows from the manifests, so it is new or fixed unconditionally, never unconfirmed.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration follows from the manifests, so it is new or fixed when its member's manifest is proved on both sides, and unconfirmed otherwise.*
 
 ## Answer
 

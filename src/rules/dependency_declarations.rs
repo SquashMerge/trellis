@@ -1,14 +1,25 @@
 //! The Rust dependency-declaration policy (#1269): `declarations = true` on an
-//! `[external_policy] deny` entry, and the `declare_only_in` access-rule mode. A Cargo
-//! dependency declaration of a workspace member is an instance whose target is the member's
-//! proved crate-root module, whose destination is the declared package and whose evidence is
-//! empty: the declaration itself travels as the package's `ManifestEvidence`.
+//! `[external_policy] deny` entry, and the `declare_only_in` access-rule mode. A workspace
+//! member that declares a judged package in its `Cargo.toml` gives one instance per rule and
+//! role, whose target is the member's proved crate-root module, whose destination is the
+//! package and whose evidence is empty: the declarations travel as the package's
+//! `ManifestEvidence`. A manifest that proves nothing is reported, never silently dropped.
 use super::{Config, DECLARATIONS, ExternalSelector, error, glob_matches};
-use crate::references::{Snapshot, external::ExternalPackage, work::Work};
+use crate::references::{
+    Snapshot,
+    external::{ExternalEvidence, ExternalPackage},
+    work::Work,
+};
 use anyhow::{Context, Result, ensure};
 use globset::GlobSet;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// The check payload's captured Cargo manifests whose declarations could not be judged
+/// (#1269): `[{sourceSetId, path}]`, in source-set and path order, empty without a
+/// declaration policy. The rules diff and the ratchet read it from the CLI payload; MCP
+/// leaves it out and answers the limitation.
+pub(crate) const UNPROVED_MANIFESTS: &str = "unprovedManifests";
 
 /// The declarations of one package by one member's crate root, in one role.
 #[derive(Debug)]
@@ -28,7 +39,7 @@ pub(crate) struct Declaration {
 
 impl Declaration {
     /// Every field, for comparing two results (#1301).
-    pub(crate) fn canonical(&self) -> Value {
+    fn canonical(&self) -> Value {
         let Self {
             target,
             member,
@@ -39,6 +50,31 @@ impl Declaration {
         } = self;
         json!({"target":target,"member":member,"selector":[selector.language,selector.package,selector.stdlib],
             "identity":identity,"descriptor":descriptor,"test":test})
+    }
+}
+
+/// What the declaration policy reads from one snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct Prepared {
+    declarations: Vec<Declaration>,
+    /// The manifests that prove nothing, as `{sourceSetId, path}`.
+    unproved: Vec<Value>,
+}
+
+impl Prepared {
+    /// Every field, for comparing two results (#1301).
+    pub(crate) fn canonical(&self) -> Value {
+        let Self {
+            declarations,
+            unproved,
+        } = self;
+        json!({"declarations":declarations.iter().map(Declaration::canonical).collect::<Vec<_>>(),
+            "unproved":unproved})
+    }
+
+    /// The manifests whose declarations could not be judged, for the payload.
+    pub(super) fn unproved(&self) -> &[Value] {
+        &self.unproved
     }
 }
 
@@ -67,16 +103,17 @@ impl Config {
 }
 
 /// The declarations the policy judges, with each `declare_only_in` name checked against the
-/// snapshot's proved Cargo workspace members. A member gives instances only when it owns a
-/// crate root alone whose file is indexed: its library root, else its binary root.
+/// snapshot's proved Cargo workspace members, and the manifests that prove nothing. A member
+/// gives instances only when it owns a crate root alone whose file is indexed: its library
+/// root, else its binary root.
 pub(super) fn prepare(
     config: &Config,
     snapshot: &Snapshot,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<Vec<Declaration>> {
+) -> Result<Prepared> {
     if !config.has_declaration_policy() {
-        return Ok(Vec::new());
+        return Ok(Prepared::default());
     }
     let declared =
         crate::references::external::rust_declarations(&snapshot.manifests, work, check)?;
@@ -111,7 +148,7 @@ pub(super) fn prepare(
             );
         }
     }
-    let mut result = Vec::new();
+    let mut declarations = Vec::new();
     for member in declared.owners {
         check()?;
         let Some(target) = member
@@ -121,10 +158,14 @@ pub(super) fn prepare(
         else {
             continue;
         };
-        // One instance a package and role, its declarations' evidence merged.
+        // One instance a package and role, its declarations' evidence gathered and then
+        // sorted and deduplicated once.
         let mut merged: BTreeMap<(ExternalSelector, bool), ExternalPackage> = BTreeMap::new();
         for (package, test) in member.declarations {
-            ensure!(work.charge(1), "bounded_work: rules declaration budget");
+            ensure!(
+                work.charge(1 + package.evidence.len()),
+                "bounded_work: rules declaration budget"
+            );
             let selector = ExternalSelector {
                 language: package.identity.language.clone(),
                 package: package.identity.package.clone(),
@@ -135,18 +176,16 @@ pub(super) fn prepare(
             }
             match merged.entry((selector, test)) {
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let evidence = &mut entry.get_mut().evidence;
-                    evidence.extend(package.evidence);
-                    evidence.sort();
-                    evidence.dedup();
+                    entry.get_mut().evidence.extend(package.evidence);
                 }
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(package);
                 }
             }
         }
-        for ((selector, test), package) in merged {
-            result.push(Declaration {
+        for ((selector, test), mut package) in merged {
+            sort_evidence(&mut package.evidence, work)?;
+            declarations.push(Declaration {
                 target: target.clone(),
                 member: member.package.clone(),
                 selector,
@@ -156,7 +195,36 @@ pub(super) fn prepare(
             });
         }
     }
-    Ok(result)
+    let unproved = declared
+        .unproved
+        .into_iter()
+        .map(|(source_set, path)| json!({"sourceSetId":source_set,"path":path}))
+        .collect();
+    Ok(Prepared {
+        declarations,
+        unproved,
+    })
+}
+
+/// Sorts and deduplicates `evidence`, charging its comparisons.
+fn sort_evidence(evidence: &mut Vec<ExternalEvidence>, work: &mut Work) -> Result<()> {
+    let n = evidence.len();
+    ensure!(
+        work.charge(n.saturating_mul(n.max(2).ilog2() as usize + 1)),
+        "bounded_work: rules declaration budget"
+    );
+    evidence.sort();
+    evidence.dedup();
+    Ok(())
+}
+
+/// The one limitation of the declaration policy when a manifest proves nothing (#1269).
+pub(super) fn limitation(unproved: usize) -> String {
+    format!(
+        "Declaration rules: {unproved} Cargo manifest{} could not be read or proved as a workspace package; {} declarations were not judged.",
+        if unproved == 1 { "" } else { "s" },
+        if unproved == 1 { "its" } else { "their" },
+    )
 }
 
 /// Where the declaration rows of one evaluation go, and what they read.
@@ -166,25 +234,29 @@ pub(super) struct DeclarationRows<'a, 'e> {
     pub(super) assignments: &'e BTreeMap<&'a str, Option<&'a str>>,
 }
 
+/// The declared packages' manifest evidence, by package identity: each item by its own JSON,
+/// so that merging is one lookup an item.
+pub(super) type Declared = BTreeMap<String, BTreeMap<String, Value>>;
+
 impl DeclarationRows<'_, '_> {
     /// The `$declarations` and `declare_only_in` rows of the declarations whose crate root
     /// the filter selects, pushed to `instances` or, for a dev-table declaration,
-    /// `test_only`. Returns the descriptors of their packages, by identity.
+    /// `test_only`. Returns the manifest evidence of their packages.
     pub(super) fn push(
         &self,
-        declarations: &[Declaration],
+        prepared: &Prepared,
         instances: &mut Vec<Value>,
         test_only: &mut Vec<Value>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<BTreeMap<String, Value>> {
+    ) -> Result<Declared> {
         let Self {
             config,
             filter,
             assignments,
         } = *self;
-        let mut descriptors: BTreeMap<String, Value> = BTreeMap::new();
-        for declaration in declarations {
+        let mut declared = Declared::new();
+        for declaration in &prepared.declarations {
             check()?;
             let path = declaration.target["path"]
                 .as_str()
@@ -231,65 +303,77 @@ impl DeclarationRows<'_, '_> {
             if rows.is_empty() {
                 continue;
             }
-            merge_descriptor(&mut descriptors, &declaration.descriptor);
+            let items = declaration.descriptor["evidence"]
+                .as_array()
+                .context("store_unavailable: declaration evidence absent")?;
+            ensure!(
+                work.charge(items.len()),
+                "bounded_work: rules declaration budget"
+            );
+            let evidence = declared
+                .entry(declaration.identity.to_string())
+                .or_default();
+            for item in items {
+                evidence
+                    .entry(item.to_string())
+                    .or_insert_with(|| item.clone());
+            }
             if declaration.test {
                 test_only.extend(rows);
             } else {
                 instances.extend(rows);
             }
         }
-        Ok(descriptors)
+        Ok(declared)
     }
 }
 
-/// Adds `descriptor`'s evidence to the descriptor of its identity in `descriptors`.
-fn merge_descriptor(descriptors: &mut BTreeMap<String, Value>, descriptor: &Value) {
-    let key = descriptor["identity"].to_string();
-    match descriptors.get_mut(&key) {
-        Some(existing) => add_evidence(existing, descriptor),
-        None => {
-            descriptors.insert(key, descriptor.clone());
-        }
-    }
-}
-
-/// Adds each evidence item of `from` that `into` does not have to `into`.
-fn add_evidence(into: &mut Value, from: &Value) {
-    let Some(items) = into["evidence"].as_array_mut() else {
-        return;
-    };
-    for item in from["evidence"].as_array().into_iter().flatten() {
-        if !items.contains(item) {
-            items.push(item.clone());
-        }
-    }
-}
-
-/// The references' package descriptors with the declarations' manifest evidence added, and
-/// the descriptors of declared packages no reference reaches.
+/// The references' package descriptors with the declarations' manifest evidence added after
+/// their own, and the descriptors of declared packages no reference reaches; `None` when there
+/// is nothing to add.
 pub(super) fn with_declared(
     packages: &[Value],
-    mut declared: BTreeMap<String, Value>,
+    mut declared: Declared,
+    prepared: &Prepared,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<Vec<Value>> {
+) -> Result<Option<Vec<Value>>> {
     if declared.is_empty() {
-        return Ok(packages.to_vec());
+        return Ok(None);
     }
     let mut result = Vec::with_capacity(packages.len() + declared.len());
     for package in packages {
         check()?;
+        let key = package["identity"].to_string();
+        let Some(mut evidence) = declared.remove(&key) else {
+            result.push(package.clone());
+            continue;
+        };
+        let mut package = package.clone();
+        let items = package["evidence"]
+            .as_array_mut()
+            .context("store_unavailable: external package evidence absent")?;
         ensure!(
-            work.charge(1),
+            work.charge(items.len() + evidence.len()),
             "bounded_work: rules external package closure budget"
         );
-        let key = package["identity"].to_string();
-        let mut package = package.clone();
-        if let Some(descriptor) = declared.remove(&key) {
-            add_evidence(&mut package, &descriptor);
+        for item in items.iter() {
+            evidence.remove(&item.to_string());
         }
+        items.extend(evidence.into_values());
         result.push(package);
     }
-    result.extend(declared.into_values());
-    Ok(result)
+    // A declared package no reference reaches: the declarations' descriptor, its evidence
+    // in item order.
+    for declaration in &prepared.declarations {
+        check()?;
+        let key = declaration.identity.to_string();
+        let Some(evidence) = declared.remove(&key) else {
+            continue;
+        };
+        let mut descriptor = declaration.descriptor.clone();
+        descriptor["evidence"] = Value::Array(evidence.into_values().collect());
+        result.push(descriptor);
+    }
+    Ok(Some(result))
 }

@@ -92,6 +92,21 @@ pub(super) struct CrateManifest<'a> {
 #[derive(Default, Debug)]
 pub(super) struct Workspace {
     sets: BTreeMap<String, SourceSet>,
+    /// Each captured manifest a package or member needs that proves nothing (#1269), by source
+    /// set and path: a root manifest that is unreadable, does not parse, has an unreadable
+    /// `[workspace]` or a `[package]` that is not a proved package, and a member manifest
+    /// that the root's `members` match and that is unreadable, does not parse or is not a
+    /// proved package.
+    unproved: Vec<(String, String)>,
+}
+
+/// The path of the manifest in `dir`.
+fn manifest_path(dir: &str) -> String {
+    if dir.is_empty() {
+        ROOT.to_owned()
+    } else {
+        format!("{dir}/{ROOT}")
+    }
 }
 
 fn parse(manifest: &ManifestInput, work: &mut Work) -> Result<Option<toml::Table>> {
@@ -444,6 +459,8 @@ impl Workspace {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut by_set: BTreeMap<&str, BTreeMap<&str, &ManifestInput>> = BTreeMap::new();
+        // The directories of the captured manifests whose content is unreadable.
+        let mut unreadable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for manifest in manifests {
             super::owner_step(work, check)?;
             let dir = match manifest.path.strip_suffix(ROOT) {
@@ -459,15 +476,32 @@ impl Workspace {
                     .entry(&manifest.source_set_id)
                     .or_default()
                     .insert(dir, manifest);
+            } else {
+                unreadable
+                    .entry(&manifest.source_set_id)
+                    .or_default()
+                    .push(dir);
             }
         }
         let mut result = Self::default();
-        for (source_set, manifests) in by_set {
+        let mut unproved: Vec<(String, String)> = Vec::new();
+        let sets: std::collections::BTreeSet<&str> =
+            by_set.keys().chain(unreadable.keys()).copied().collect();
+        let none = BTreeMap::new();
+        for source_set in sets {
             check()?;
+            let manifests = by_set.get(source_set).unwrap_or(&none);
+            let unread = unreadable.get(source_set).map_or(&[][..], Vec::as_slice);
+            let mut unprove =
+                |dir: &str| unproved.push((source_set.to_owned(), manifest_path(dir)));
             let Some(root_manifest) = manifests.get("") else {
+                if unread.contains(&"") {
+                    unprove("");
+                }
                 continue;
             };
             let Some(root) = parse(root_manifest, work)? else {
+                unprove("");
                 continue;
             };
             let nested: Vec<&str> = manifests
@@ -476,8 +510,15 @@ impl Workspace {
                 .filter(|d| !d.is_empty())
                 .collect();
             let Some(dirs) = member_dirs(&root, &nested) else {
+                unprove("");
                 continue;
             };
+            // Unreadable member manifests prove nothing; `member_dirs` read the root above.
+            let unread_nested: Vec<&str> =
+                unread.iter().copied().filter(|d| !d.is_empty()).collect();
+            for dir in member_dirs(&root, &unread_nested).unwrap_or_default() {
+                unprove(dir);
+            }
             // Every retained package manifest, member or not, names target roots: a file two
             // of them name can be compiled under two editions.
             let mut claims: BTreeMap<String, usize> = BTreeMap::new();
@@ -490,10 +531,15 @@ impl Workspace {
             if let Some(mut member) = member("", &root, &root) {
                 member.uniform_paths = uniform_paths(&root, &root);
                 tables.push((member, root.clone()));
+            } else if root.contains_key("package") {
+                unprove("");
             }
             for &dir in &nested {
                 super::owner_step(work, check)?;
                 let Some(table) = parse(manifests[dir], work)? else {
+                    if dirs.contains(&dir) {
+                        unprove(dir);
+                    }
                     continue;
                 };
                 for path in target_roots(dir, &table) {
@@ -502,11 +548,14 @@ impl Workspace {
                 }
                 discovered.extend(target_dirs(dir, &table));
                 absolute |= absolute_target(&table);
-                if dirs.contains(&dir)
-                    && let Some(mut member) = member(dir, &table, &root)
-                {
-                    member.uniform_paths = uniform_paths(&table, &root);
-                    tables.push((member, table));
+                if dirs.contains(&dir) {
+                    match member(dir, &table, &root) {
+                        Some(mut member) => {
+                            member.uniform_paths = uniform_paths(&table, &root);
+                            tables.push((member, table));
+                        }
+                        None => unprove(dir),
+                    }
                 }
             }
             ensure!(
@@ -634,6 +683,7 @@ impl Workspace {
             }
             result.sets.insert(source_set.to_owned(), set);
         }
+        result.unproved = unproved;
         Ok(result)
     }
 
@@ -670,6 +720,11 @@ impl Workspace {
             }
         }
         result
+    }
+
+    /// The captured manifests a package or member needs that prove nothing (#1269).
+    pub(super) fn unproved(&self) -> &[(String, String)] {
+        &self.unproved
     }
 
     /// The package names of every proved member, crate roots or not (#1269).

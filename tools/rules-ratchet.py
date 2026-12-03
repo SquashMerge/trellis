@@ -148,6 +148,9 @@ DECLARATIONS = "$declarations"
 # only those.
 UNJUDGED = "unjudgedCallsBySource"
 WITHIN = "withinSources"
+# #1269: the paths of the captured Cargo manifests whose declarations rules check could not
+# judge, from its `unprovedManifests`. The record keeps the list only when it is not empty.
+UNPROVED = "unprovedManifests"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
@@ -163,7 +166,8 @@ DESCRIPTION = {
                   "unresolved destinations. Standard-library and external packages are "
                   "not counted, including bare JavaScript imports of Node builtins "
                   "and of packages the nearest package.json declares (#1088), except "
-                  "in an access rule's instance (#1266), which is counted. Nor are "
+                  "in an access rule's instance (#1266) and a Cargo dependency "
+                  "declaration's (#1269), which are counted. Nor are "
                   "the instances whose source is one of the twelve synthetic cohort "
                   "templates, tools/synthetic-cohorts/templates/{small,medium,large}/"
                   "{java.java,javascript.js,python.py,rust.rs}: they are fixtures, not "
@@ -179,6 +183,10 @@ DESCRIPTION = {
             "unknown references than unknownReferencesBySource records for it, or, for "
             "a pair of a rule other than $layers, more calls a within = \"forbid_calls\" "
             "access rule did not judge than unjudgedCallsBySource records for it (#1475). "
+            "A Cargo dependency declaration's pair (a package destination with no "
+            "references, #1269) that is gone while a Cargo manifest in its source's "
+            "directory or an ancestor's is in the unprovedManifests of rules check and "
+            "not in this record's is lost coverage too. "
             "Any other rise in unknown references is a notice, and so is any other change "
             "in an excepted pair, a new one included. unknownReferences is the sum of "
             "referenceCount over the population's instances with status unknown that "
@@ -397,6 +405,7 @@ def summarize(payload):
         WITHIN: sorted({row["target"]["path"] for row in (*deviating, *excepted)
                         if is_within(row)}),
         UNLAYERED: unlayered,
+        UNPROVED: sorted({entry["path"] for entry in payload.get(UNPROVED, [])}),
     }, (len(instances) - len(internal), len(internal) - len(first_party))
 
 
@@ -440,10 +449,12 @@ def recorded(figures):
                             for source, destinations in sorted(sources.items())}
                      for rule, sources in sorted(figures.get(key, {}).items())}
     sources = sorted(pair_sources(figures))
+    unproved = {UNPROVED: figures[UNPROVED]} if figures.get(UNPROVED) else {}
     return {**{key: figures[key] for key in KEYS}, **maps,
             BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources},
             UNJUDGED: {source: figures[UNJUDGED].get(source, 0)
-                       for source in sorted(within_sources(figures))}}
+                       for source in sorted(within_sources(figures))},
+            **unproved}
 
 
 def lost_coverage(record, measured):
@@ -454,13 +465,21 @@ def lost_coverage(record, measured):
     counts are what a reference that became unresolvable, or a call that became
     unproven, looks like; they do not prove it is the same reference."""
     lines = []
+    # #1269: the manifests that newly prove nothing, by directory (`""` for the root).
+    newly = [path[:-len("Cargo.toml")].rstrip("/")
+             for path in set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))]
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
         for pair, references in pairs(record, key).items():
-            if now.get(pair, 0) >= references:
-                continue
             source = source_of(pair)
+            gone_declaration = (is_declaration_pair(pair, references) and pair not in now
+                                and any(not d or source.startswith(d + "/") for d in newly))
+            if now.get(pair, 0) >= references and not gone_declaration:
+                continue
             reasons = []
+            if gone_declaration:
+                reasons.append(f"a Cargo manifest that may declare it, under "
+                               f"{source.rsplit('/', 1)[0]}, newly proves nothing")
             before, after = record[BY_SOURCE][source], measured[BY_SOURCE].get(source, 0)
             if after > before:
                 reasons.append(f"unknown references from {source}: recorded {before}, "
@@ -476,6 +495,15 @@ def lost_coverage(record, measured):
                              f"{references}, measured {now.get(pair, 0)}; "
                              + "; ".join(reasons))
     return lines
+
+
+def is_declaration_pair(pair, references):
+    """Whether a recorded pair is a Cargo dependency declaration's (#1269): a rule other than
+    `$layers`, a package destination and no references, which no reference edge has."""
+    if len(pair) != 3 or references != 0:
+        return False
+    destination = json.loads(pair[2])
+    return isinstance(destination, dict) and destination.get("kind") == "externalPackage"
 
 
 def unknown_change(record, measured):
@@ -607,7 +635,10 @@ def read_record(path):
             or not counts(record.get(UNJUDGED))
             or not set(record[UNJUDGED]) <= {source_of(pair) for key in (BY_PAIR, EXCEPTED)
                                              for pair in pairs(record, key)
-                                             if len(pair) == 3}):
+                                             if len(pair) == 3}
+            or not (UNPROVED not in record
+                    or (isinstance(record[UNPROVED], list) and record[UNPROVED]
+                        and all(isinstance(path, str) for path in record[UNPROVED])))):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")
     return record

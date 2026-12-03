@@ -1331,6 +1331,9 @@ pub(crate) struct RustDeclarations {
     pub members: std::collections::BTreeSet<String>,
     /// The members that own a crate root alone, with their declarations.
     pub owners: Vec<RustMember>,
+    /// The captured manifests a package or member needs that prove nothing, by source set and
+    /// path: their declarations cannot be judged.
+    pub unproved: Vec<(String, String)>,
 }
 
 /// The packages each proved member of the #772 workspace model declares (#1269), in its
@@ -1351,6 +1354,7 @@ pub(crate) fn rust_declarations(
             .map(str::to_owned)
             .collect(),
         owners: Vec::new(),
+        unproved: workspace.unproved().to_vec(),
     };
     for member in workspace.crate_manifests() {
         super::owner_step(work, check)?;

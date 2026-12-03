@@ -77,6 +77,9 @@ struct SideView<'a> {
     unknown_all: u64,
     unknown_first_party: u64,
     partial: BTreeSet<DocumentPath>,
+    /// #1269: the directories of the Cargo manifests that proved nothing on this side, `""`
+    /// for the root manifest.
+    unproved_manifests: Vec<String>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
     workspace: Option<&'a str>,
@@ -221,12 +224,25 @@ impl<'a> SideView<'a> {
             .flatten()
             .map(path_of)
             .collect::<Result<_>>()?;
+        let unproved_manifests = side.check[super::UNPROVED_MANIFESTS]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|manifest| {
+                let path = text(manifest, "path")?;
+                Ok(match path.strip_suffix("Cargo.toml") {
+                    Some(dir) => dir.trim_end_matches('/').to_owned(),
+                    None => path.to_owned(),
+                })
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
             entries,
             unknown,
             unknown_all,
             unknown_first_party,
             partial,
+            unproved_manifests,
             standing: side.standing,
             semantic,
             workspace: side.workspace,
@@ -242,6 +258,18 @@ impl<'a> SideView<'a> {
 
     fn excepted(&self, key: &Key) -> bool {
         self.entries.get(key).is_some_and(|entry| entry.excepted)
+    }
+
+    /// Whether a manifest that proved nothing on this side could hold the declarations of the
+    /// crate rooted at `path` (#1269): one in its directory or an ancestor's, the root
+    /// manifest included.
+    fn manifest_unproved(&self, path: &str) -> bool {
+        self.unproved_manifests.iter().any(|dir| {
+            dir.is_empty()
+                || path
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     fn unknown_from(&self, source: &DocumentPath) -> u64 {
@@ -262,10 +290,15 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     }
     let entry = &has.entries[key];
     // #1269: a dependency declaration follows from the manifests alone, never from the source
-    // file's references or semantic evidence, so weaker evidence on the other side cannot
-    // hide it: it is new or fixed unconditionally.
+    // file's references or semantic evidence, so weaker source evidence on the other side
+    // cannot hide it: it is new or fixed when the member's manifest is proved on that side
+    // too. A manifest that proved nothing there leaves the declaration unknown there.
     if entry.definite {
-        return Vec::new();
+        return if lacks.manifest_unproved(&key.source_path) {
+            vec!["unknown"]
+        } else {
+            Vec::new()
+        };
     }
     let source = (key.source_language.clone(), key.source_path.clone());
     let mut reasons = Vec::new();

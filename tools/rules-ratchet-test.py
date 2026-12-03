@@ -353,7 +353,7 @@ class Ratchet(unittest.TestCase):
             "exceptedReferencesByPair": {"src/http.rs": {"src/storage.rs": 5}},
             "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
             "unknownReferencesBySource": {"src/http.rs": 2}, "unjudgedCallsBySource": {},
-            "withinSources": [], "unlayeredPaths": []}, (2, 0)))
+            "withinSources": [], "unlayeredPaths": [], "unprovedManifests": []}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
         # #1393, as src/architecture_core/dependencies.rs was: every instance from a file no
@@ -560,6 +560,45 @@ class Ratchet(unittest.TestCase):
         verdict, _ = RR.compare(RR.recorded(record), measured)
         self.assertEqual(verdict, "lower")
         self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
+
+    def unproved(self, *paths):
+        """`payload` with `paths` as the manifests whose declarations were not judged."""
+        def build(*instances):
+            measured = payload(*instances)
+            measured["unprovedManifests"] = [{"sourceSetId": "source-set:v1:0", "path": path}
+                                             for path in paths]
+            return measured
+        return build
+
+    def test_a_declaration_gone_with_its_manifest_proof_is_lost_coverage(self):
+        # #1269: the member's manifest (or the root's, for an inherited entry) stopped
+        # parsing, so the declaration vanished unjudged; that is no fix.
+        record, _ = RR.summarize(payload(*TREE, self.declaration()))
+        for manifest in ("crates/app/Cargo.toml", "Cargo.toml"):
+            measured, _ = RR.summarize(self.unproved(manifest)(*TREE))
+            verdict, lines = RR.compare(RR.recorded(record), measured)
+            self.assertEqual(verdict, "fail", manifest)
+            self.assertIn(f"  crates/app/src/lib.rs -> {self.AXUM_JSON} [rule $declarations]: "
+                          "deviating references recorded 0, measured 0; a Cargo manifest that "
+                          "may declare it, under crates/app/src, newly proves nothing", lines)
+            refused, _ = RR.update_refusal(RR.recorded(record), measured, False)
+            self.assertTrue(refused, manifest)
+        # Another member's manifest says nothing about this one: the removal is a fix.
+        measured, _ = RR.summarize(self.unproved("crates/other/Cargo.toml")(*TREE))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
+    def test_an_unproved_manifest_already_recorded_is_no_new_loss(self):
+        record, _ = RR.summarize(self.unproved("crates/app/Cargo.toml")(*TREE, self.declaration()))
+        self.assertEqual(RR.recorded(record)["unprovedManifests"], ["crates/app/Cargo.toml"])
+        measured, _ = RR.summarize(self.unproved("crates/app/Cargo.toml")(*TREE))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, record)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
+        # A record with none keeps no key, so an older record reads as before.
+        clean, _ = RR.summarize(payload(*TREE))
+        self.assertNotIn("unprovedManifests", RR.recorded(clean))
 
     def test_an_excepted_access_pair_joins_the_excepted_map(self):
         # #1266: an excepted access-rule pair is checked for lost coverage like a

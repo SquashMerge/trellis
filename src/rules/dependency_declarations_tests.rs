@@ -557,3 +557,149 @@ fn explain_selects_a_declaration_by_its_destination() {
     let error = explain(data, DECLARATIONS, &row["target"], None, &mut || Ok(())).unwrap_err();
     assert_eq!(error.to_string(), "not_found: rule instance");
 }
+
+/// An empty `declare_only_in` is a located `invalid_rules` error: a rule must name a member.
+#[test]
+fn an_empty_declare_only_in_is_a_located_error() {
+    let text = JS_ENGINE.replace("[\"combined\"]", "[]");
+    let error = parse(&text).err().expect("expected invalid rules");
+    let d = diagnostic(&error).unwrap();
+    assert_eq!(d["code"], "invalid_rules");
+    assert_eq!(d["kind"], "schema", "{d}");
+    assert_eq!(d["line"], 5, "{d}");
+    assert_eq!(d["message"], "declare_only_in must not be empty");
+}
+
+const WORKSPACE: &str =
+    "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\naxum = \"0.7\"\n";
+const LIB: &str = "crates/app/src/lib.rs";
+
+/// A workspace whose member `app` has `tables`, and whose root manifest is `root`.
+fn declaring(root: &str, tables: &str) -> Snapshot {
+    let manifest = member("app", tables);
+    snapshot(&[
+        ("Cargo.toml", root),
+        ("crates/app/Cargo.toml", manifest.as_str()),
+        (LIB, "pub fn run() {}\n"),
+    ])
+}
+
+/// The rules diff of the checks of two snapshots under `DENY`.
+fn diff_of(base: &Snapshot, head: &Snapshot) -> Value {
+    let (base, head) = (check(DENY, base), check(DENY, head));
+    let standing = BTreeMap::new();
+    diff(
+        DiffSide {
+            check: &base,
+            standing: &standing,
+            workspace: None,
+        },
+        DiffSide {
+            check: &head,
+            standing: &standing,
+            workspace: None,
+        },
+        &mut || Ok(()),
+    )
+    .unwrap()
+}
+
+/// A member or root manifest that proves nothing is reported, in the limitations and in the
+/// CLI payload's `unprovedManifests`, never silently dropped.
+#[test]
+fn a_manifest_that_proves_nothing_is_reported() {
+    let broken = declaring(WORKSPACE, "[dependencies]\naxum = \"0.7\"\nbroken = = 1\n");
+    let data = check(DENY, &broken);
+    assert_eq!(rows(&data, "instances", DECLARATIONS), vec![]);
+    assert_eq!(
+        data[UNPROVED_MANIFESTS]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["crates/app/Cargo.toml"]
+    );
+    let limitations = data["limitations"].as_array().unwrap();
+    assert!(
+        limitations.contains(&json!("Declaration rules: 1 Cargo manifest could not be read or proved as a workspace package; its declarations were not judged.")),
+        "{limitations:?}"
+    );
+    // A member manifest with no package name proves nothing either; so does a root whose
+    // `[workspace]` cannot be read.
+    for (root, tables, unproved) in [
+        (WORKSPACE, "", "crates/app/Cargo.toml"),
+        (
+            "[workspace]\nmembers = 1\n",
+            "[dependencies]\naxum = \"0.7\"\n",
+            "Cargo.toml",
+        ),
+    ] {
+        let manifest = if tables.is_empty() {
+            "[package]\nversion = \"0.1.0\"\n".to_owned()
+        } else {
+            member("app", tables)
+        };
+        let snapshot = snapshot(&[
+            ("Cargo.toml", root),
+            ("crates/app/Cargo.toml", manifest.as_str()),
+            (LIB, "pub fn run() {}\n"),
+        ]);
+        let data = check(DENY, &snapshot);
+        assert_eq!(data[UNPROVED_MANIFESTS][0]["path"], unproved, "{data}");
+    }
+    // Without a declaration policy nothing is read, and the list is empty.
+    let data = check("version = 1\n", &broken);
+    assert_eq!(data[UNPROVED_MANIFESTS], json!([]));
+    assert!(
+        !data["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().starts_with("Declaration rules"))
+    );
+}
+
+/// A declaration that disappears because its member's manifest (direct) or the root's
+/// (inherited) stopped proving anything is unconfirmed, not fixed, and one that reappears
+/// when the manifest is repaired is unconfirmed, not new. A clean removal is fixed.
+#[test]
+fn a_declaration_lost_with_its_manifest_proof_is_unconfirmed() {
+    let direct = declaring(WORKSPACE, "[dependencies]\naxum = \"0.7\"\n");
+    let inherited = declaring(WORKSPACE, "[dependencies]\naxum = { workspace = true }\n");
+    let cases = [
+        (
+            &direct,
+            declaring(WORKSPACE, "[dependencies]\naxum = \"0.7\"\nbroken = = 1\n"),
+        ),
+        (
+            &inherited,
+            declaring(
+                &format!("{WORKSPACE}broken = = 1\n"),
+                "[dependencies]\naxum = { workspace = true }\n",
+            ),
+        ),
+    ];
+    for (proved, unproved) in cases {
+        let answer = diff_of(proved, &unproved);
+        assert_eq!(answer["counts"]["fixed"], 0, "{answer}");
+        assert_eq!(answer["counts"]["unconfirmed"], 1, "{answer}");
+        let change = &answer["unconfirmed"][0];
+        assert_eq!(change["rule"], DECLARATIONS);
+        assert_eq!(change["source"]["path"], LIB);
+        assert_eq!(change["direction"], "disappeared");
+        assert_eq!(change["reasons"], json!(["unknown"]));
+        let answer = diff_of(&unproved, proved);
+        assert_eq!(answer["counts"]["new"], 0, "{answer}");
+        assert_eq!(
+            answer["unconfirmed"][0]["direction"], "appeared",
+            "{answer}"
+        );
+        assert_eq!(answer["unconfirmed"][0]["reasons"], json!(["unknown"]));
+    }
+    // The control: the entry is removed from a manifest that still proves its member.
+    let removed = declaring(WORKSPACE, "[dependencies]\nserde = \"1\"\n");
+    let answer = diff_of(&direct, &removed);
+    assert_eq!(answer["counts"]["fixed"], 1, "{answer}");
+    assert_eq!(answer["counts"]["unconfirmed"], 0, "{answer}");
+}

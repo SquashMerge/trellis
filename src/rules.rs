@@ -30,6 +30,7 @@ pub(crate) use apps::{
 use apps::{LayerMatcher, effective_apps, validate_apps};
 #[cfg(test)]
 use declarations::evaluate_document;
+pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
 pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
@@ -779,7 +780,7 @@ pub(crate) struct RulesBase {
     /// What classifies call sites for `within` access rules (#1266), when the file has one.
     call_oracle: Option<inheritance::CallOracle>,
     /// The Cargo dependency declarations the declaration policy judges (#1269).
-    declarations: Vec<dependency_declarations::Declaration>,
+    declarations: dependency_declarations::Prepared,
 }
 
 /// One document's prepared declaration rows: production and test-only.
@@ -827,10 +828,7 @@ impl RulesBase {
             "apps": apps,
             "unreadManifests": unread_manifests,
             "callOracle": call_oracle.as_ref().map(inheritance::CallOracle::canonical),
-            "declarations": declarations
-                .iter()
-                .map(dependency_declarations::Declaration::canonical)
-                .collect::<Vec<_>>(),
+            "declarations": declarations.canonical(),
         })
     }
 

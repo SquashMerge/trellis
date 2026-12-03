@@ -3,6 +3,7 @@
 - **Issue:** [#1269](https://github.com/SquashMerge/trellis/issues/1269)
 - **Owner ruling:** F1b, option A: `declarations = true` on a `deny` entry adds declaration checking, and `declare_only_in` is a third access-rule mode, with member package names. The instance target is the declaring member's proved crate-root module (lib, else bin), the destination is the externalPackage, the evidence is `[]` and the manifest location comes via the package's ManifestEvidence, with no wire change. Folded in: a root `[workspace.dependencies]` entry alone isn't a declaration; excluded and non-member packages aren't checked; `declarations` is rejected on layer `external` selectors and with `stdlib = true`; a dev-table declaration has the test role, as a declaration-site rule; inherited, renamed and target-table forms are covered. package.json declarations are deferred (owner ruling 2026-11-20, item 4, on the Combine rules-language request; recorded on [#1269](https://github.com/SquashMerge/trellis/issues/1269))
 - **Date:** 2026-11-20
+- **Supervisor ruling:** on the review of [PR #1492](https://github.com/SquashMerge/trellis/pull/1492), 2026-12-02: a manifest that proves nothing is reported, not silent; a declaration change is definite only when the member's manifest is proved on both sides, and unconfirmed otherwise; a declaration pair lost with its manifest's proof is lost coverage in the ratchet; `declare_only_in` must be a nonempty list
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [External package policy](../../rules.md#external-package-policy), [Check and explain data](../../rules.md#check-and-explain-data), [Access rules](1266-access-rules.md#amendment-1266-access-rules), [Ratchet](1266-access-rules.md#ratchet), [Identity](1373-rules-diff.md#identity), [Classification](1373-rules-diff.md#classification)
 
@@ -26,17 +27,21 @@ declare_only_in = ["combined"]
 declaration checking to the ordinary ban: each observed edge to the package is still a
 `$external` instance, and each declaration of the package by a workspace member is also a
 `deviates` instance of the reserved rule **`$declarations`**. `false`, or no key, is the
-plain ban. The key is accepted only on a `deny` entry for a Rust package with
+plain ban. Precisely: each workspace member that declares the package gives one
+`$declarations` instance per role, whatever number of entries declare it. The key is accepted
+only on a `deny` entry for a Rust package with
 `stdlib = false`. On a layer's `external` selector, beside `stdlib = true` or on another
 language it is a located `invalid_rules` `selector` error, whatever its value. `$declarations`
 is reserved with every `$` rule ID ([#1263](1263-reserve-dollar-prefix.md)), as `$external`
 is.
 
 **`declare_only_in`.** It is a third access-rule mode, beside `allow_only_from` and
-`forbid_from` ([#1266](1266-access-rules.md)). Its value is a nonempty list of **member
-package names**, at most 1,024; repeats deduplicate. Each declaration of a selected package
-by a member is one instance of the rule. The instance `conforms` when the member is listed and
-`deviates` otherwise. The rule judges declarations only, never a reference edge.
+`forbid_from` ([#1266](1266-access-rules.md)). Its value is a **nonempty** list of **member
+package names**, at most 1,024; repeats deduplicate. An empty list is an error: a rule that
+lets no member declare a package is a `declarations = true` ban, which says so. Each member
+that declares a selected package gives one instance of the rule per package and role. The
+instance `conforms` when the member is listed and `deviates` otherwise. The rule judges
+declarations only, never a reference edge.
 
 Every violation is a located `invalid_rules` error:
 
@@ -77,7 +82,8 @@ A root `[workspace.dependencies]` entry alone is not a declaration: only a membe
 when it has `[package]` and the matched members that `exclude` does not name. An excluded
 package and any other nested package are not checked.
 
-**Representation, with no wire change.** One instance per rule, member, package and role:
+**Representation.** One instance per rule, member, package and role, however many entries
+of the member's manifest declare the package in that role:
 
 - `target`: the member's proved crate-root module, its library root, else its binary root
   `src/main.rs`. Only a root the member owns alone, as #1265 proves it, whose file is indexed,
@@ -93,8 +99,24 @@ in `externalPackages`, one `ManifestEvidence` row per declaration ([Public JSON
 payloads](../../rules.md#public-json-payloads)). An inherited declaration has two, as #1265
 gives it. They are added to the rows the references already have. Check and explain
 describe every instance's destination, so a package that is declared but never used is
-described too. Two declarations of one package by one member in one role are one instance,
-with both rows: for example, a package in two tables, or under a plain and a renamed key.
+described too. All the member's entries for the package in that role are rows of its one
+instance: for example, a package in two tables, or under a plain and a renamed key.
+
+**A manifest that proves nothing.** With a declaration policy, a captured manifest that a
+package or member needs and that proves nothing is reported, never silently dropped. That
+is a root `Cargo.toml` that is unreadable, does not parse, has an unreadable `[workspace]` or
+has a `[package]` that is not a proved package. It is also a member manifest, one the root's
+`members` match and `exclude` does not name, that is unreadable, does not parse or is not a
+proved package. Its declarations cannot be judged and give no instance. Instead:
+
+- one limitation counts these manifests: "Declaration rules: N Cargo manifest(s) could not
+  be read or proved as a workspace package; their declarations were not judged.";
+- the CLI's check payload lists them as `unprovedManifests:[{sourceSetId,path}]`, in
+  source-set and path order, empty without a declaration policy. Like `unjudgedCalls`
+  ([#1475](1475-ratchet-unjudged-calls.md)), MCP leaves the field out and answers only the
+  limitation. The rules diff and the ratchet read it. The MCP wire is unchanged.
+
+The list is checkout-wide; a source filter does not narrow it.
 
 **Role.** The role is a declaration-site rule: a declaration in a dev table has the test role.
 Its instance is in `testOnly`, with `unresolved:["test_only"]`, and never fails the check.
@@ -125,14 +147,22 @@ schema or description changes.
 
 **Rules diff.** A declaration instance is a pair, identified by its rule, its crate root's
 `{language,path}` and its portable package destination ([#1373](1373-rules-diff.md#identity)).
-A declaration change is never unconfirmed. The instance follows from the captured manifests
-and the crate root's proof, never from the crate root's references or semantic evidence. So the
-guards that hold back an evidence-derived pair (`partialFile`, `unknownRise`, `unknown` and
-`semanticEvidence`) cannot hide it. A declaration that appears is `new`, and one that
-disappears is `fixed`. The diff recognizes one by its shape: an external package destination
-with no references and no evidence, which no reference edge has. A member manifest that
-stops parsing proves no member, so its declarations disappear on that side, as a package
-that stops being proved does.
+The instance follows from the captured manifests and the crate root's proof, never from the
+crate root's references or semantic evidence. So the guards that hold back an evidence-derived
+pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. Instead:
+
+- When the side that lacks the instance has no manifest in `unprovedManifests` in the crate
+  root's directory or an ancestor's (the root manifest is every path's ancestor), its
+  absence there is proved: a declaration that appears is `new`, and one that disappears is
+  `fixed`.
+- Otherwise the member's declarations could not be judged on that side, so the change is
+  `unconfirmed` with the reason `unknown`. That holds for a member manifest or a root
+  manifest that stops parsing (a direct or an inherited declaration), and for one that is
+  repaired: a declaration it shows again is not new.
+
+The diff recognizes a declaration instance by its shape: an external package destination
+with no references and no evidence, which no reference edge has. This narrows the supervisor's
+first ruling, which made every declaration change definite.
 
 **Ratchet.** `tools/rules-ratchet.py` counts declaration instances, a `$declarations` one
 included. It counts them in `deviatingReferencesByRule` under their rule, the crate root's path
@@ -141,7 +171,12 @@ unchanged. `$declarations` is the one `$` rule with a package destination that i
 an access rule, it judges which members may declare a package, and leaving it out would
 blind the ratchet to the deviation the policy exists for. `$external` rows stay uncounted. A
 new declaration deviation fails as a new deviating pair and raises `deviatingPairs`. It
-never adds deviating references and is never lost coverage. A pair with a package
-destination is never a `within` pair, even when its two layers are one.
+never adds deviating references. A recorded declaration pair, a package destination with 0
+references, that is gone is lost coverage when a manifest in its source's directory or an
+ancestor's is in the measurement's `unprovedManifests` and not in the record's: the
+declaration vanished unjudged, not fixed. The record keeps `unprovedManifests`, a list of
+paths, only when it is not empty, so a record without one reads as before. Any other gone
+declaration pair is a notice. A pair with a package destination is never a `within` pair,
+even when its two layers are one.
 
 **Not covered.** `package.json` declarations are deferred to a later follow-up.
