@@ -3,7 +3,7 @@
 - **Issue:** [#1417](https://github.com/SquashMerge/trellis/issues/1417)
 - **Owner ruling:** option 2, exact order replay; the resident emitter stays byte-identical to the scip-typescript CLI, a delta is closed only when replay proves it, and the replay set is capped; module augmentations escalate to a full run; a head move or busy store mid-use is a typed failure (owner, 2026-12-02; side rulings by the supervisor, 2026-12-02, recorded on [#1417](https://github.com/SquashMerge/trellis/issues/1417))
 - **Date:** 2026-12-02
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's rulings on #1417 (2026-12-01 design questions 1–8; 2026-12-02 option 2, order replay; 2026-12-02 option 1, admitted-evidence equality) and the supervisor's clarifications within them.
 - **Amends:** [Batch admission (#61)](../../semantic-evidence/contract-v1.md#batch-admission-61-amendment-owner-ruling-2026-10-26)
 
 scip-typescript 0.4.0 names an anonymous type-literal member, or an object-literal property, with
@@ -20,8 +20,9 @@ resident scip-typescript driver as follows. It adds to the attestation; it relax
   values and it reaches no node of a changed or deleted file; it then contributes its recorded
   fills. Every other document is indexed again at its position, with the table so far, and the
   cascade continues. The documents indexed again join the step set.
-- **Cap.** A step that would index more than a quarter of the project's documents, and at least
-  64, escalates to a full emission (`replay cap`).
+- **Cap.** A step indexes at most max(64, ⌈documents/4⌉) documents, where documents is the
+  number of documents in the project. A step that would index more escalates to a full emission
+  (`replay cap`).
 - **Escalations.** As in the design: a change that affects global scope (except a global script
   whose shape is unchanged), an unknown base, an empty delta and a step that affects every
   document. In addition, a step that adds, removes or edits a module augmentation escalates.
@@ -53,7 +54,11 @@ How a run ends with its server:
   reply is awaited, ends it `cancelled: superseded`: not a failure, no fallback, and the server is
   discarded. A run whose import is already accepted is no longer cancellable; it keeps the server
   if that import publishes.
-- **Any other failed use** (a refused start, a driver error, a failed artifact handoff) fails the
-  server and falls back to the batch command in the same run. The handoff stages the artifact and
-  moves it into the run's `out/` last, and a fallback clears what a failed handoff left, so the
-  batch command always starts from a fresh `out/`.
+- **An acquisition refused for policy or back-off reasons** (the runtime closing, the server busy
+  with another use, a back-off after earlier failures, a battery or load gate) falls back to the
+  batch command in the same run. No failure is charged: there was no server to fail.
+- **A genuine failure** (a start that fails or is not ready in time, a driver error, any other
+  failed sync, a failed artifact handoff) is charged to the server, which counts towards its
+  back-off, and the run falls back to the batch command in the same run. The handoff stages the
+  artifact and moves it into the run's `out/` last, and a fallback clears what a failed handoff
+  left, so the batch command always starts from a fresh `out/`.

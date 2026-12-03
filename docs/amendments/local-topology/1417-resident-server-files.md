@@ -3,7 +3,7 @@
 - **Issue:** [#1417](https://github.com/SquashMerge/trellis/issues/1417)
 - **Owner ruling:** the #1417 design was approved with its proposed amendments (owner, 2026-12-01; recorded on [#1417](https://github.com/SquashMerge/trellis/issues/1417))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's rulings on #1417 (2026-12-01 design questions 1–8; 2026-12-02 option 2, order replay; 2026-12-02 option 1, admitted-evidence equality) and the supervisor's clarifications within them.
 - **Amends:** [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities)
 
 This extends the T02 paragraph of [#1420: resident producer servers](1420-resident-producer-servers.md).
@@ -19,8 +19,12 @@ directory `resident/<producer>/<serverId>/` may hold:
   emission, and the manifest of every file Trellis wrote there.
 
 Only the run that holds the server's lease writes them. A run brings the worktree to its own
-captured revision before each use, from Trellis's captured bytes, and a failed sync fails the
-lease, which discards the server. A delta run materializes no `<run>/worktree`.
+captured revision before each use, from Trellis's captured bytes. A failed sync discards the
+server, and whether it counts as the server's failure follows
+[#1417: scip-typescript deltas replay emission order](../contract-v1/1417-order-replay.md): a
+typed run error (`stale_basis` or a busy store) and a supersession end the lease without a
+failure; only a genuine start, driver or handoff fault counts as one. A delta run materializes no
+`<run>/worktree`.
 
 An automatic run that tried a resident server records how it went in `run.json`'s `resident`:
 `resident: delta`, `resident: full (<reason>)` (`first use`, `not qualified`, `reconciliation`,

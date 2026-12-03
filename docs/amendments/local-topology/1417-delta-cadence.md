@@ -3,7 +3,7 @@
 - **Issue:** [#1417](https://github.com/SquashMerge/trellis/issues/1417)
 - **Owner ruling:** resident delta runs get lower floors, quiet 2 s and `minIntervalSecs` 5 s (owner, 2026-12-01, design question 3; reading confirmed by the supervisor on 2026-12-02: these are the table's defaults, and the `minIntervalSecs` floor is 5 s)
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's rulings on #1417 (2026-12-01 design questions 1–8; 2026-12-02 option 2, order replay; 2026-12-02 option 1, admitted-evidence equality) and the supervisor's clarifications within them.
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 An `[auto.<producer>]` table with `resident = true`, for a producer whose resident row emits delta

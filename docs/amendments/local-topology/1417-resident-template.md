@@ -3,7 +3,7 @@
 - **Issue:** [#1417](https://github.com/SquashMerge/trellis/issues/1417)
 - **Owner ruling:** existing approvals cover the resident mode, and a driver change needs no re-approval (owner, 2026-12-01, design question 2; recorded on [#1417](https://github.com/SquashMerge/trellis/issues/1417))
 - **Date:** 2026-12-01
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-02 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's rulings on #1417 (2026-12-01 design questions 1–8; 2026-12-02 option 2, order replay; 2026-12-02 option 1, admitted-evidence equality) and the supervisor's clarifications within them.
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 This also amends the "Approval and trust" rule of [#1420: resident producer servers](1420-resident-producer-servers.md).
