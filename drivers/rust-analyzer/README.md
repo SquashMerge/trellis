@@ -15,8 +15,10 @@ a full `rust-analyzer scip .` per edit. Its full emission is byte-identical to t
   published `.crate`, after checking its SHA-256.
 - It is its own Cargo workspace. Trellis's `cargo build` and its CI lanes never compile it.
 
-A toolchain re-pin moves `ra_ap_*` to the matching release, updates `RUST_ANALYZER` in
-`src/main.rs`, and re-qualifies the driver.
+A toolchain re-pin moves `ra_ap_*` to the matching release and re-qualifies the driver. The
+driver reports the toolchain's own `rust-analyzer --version`, which differs between targets of
+one release (macOS and Linux builds abbreviate the commit hash differently), so its full
+emission equals that target's CLI byte for byte.
 
 ## Build, release and pin
 

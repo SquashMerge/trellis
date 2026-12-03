@@ -1275,6 +1275,7 @@ impl Run<'_> {
             changed: &synced.changed,
             added: &synced.added,
             deleted: &synced.deleted,
+            others: &synced.others,
         };
         let use_id = Uuid::new_v4().simple().to_string();
         let exchanged =
@@ -1282,10 +1283,12 @@ impl Run<'_> {
         let mut reply = match exchanged {
             Exchanged::Done(reply) => reply,
             Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
-            // Nothing reached the server: rust-analyzer's is as it was (#1419 A2).
+            // Nothing reached the server. rust-analyzer's is kept only when this use left its
+            // worktree as `worktree.json` records it; a sync it never heard of would leave the
+            // two apart (#1419 A2).
             Exchanged::NotSent => {
                 return Ok(Driven::Cancelled {
-                    kept: driver.is_rust(),
+                    kept: driver.is_rust() && !synced.touched(),
                 });
             }
         };
@@ -1305,12 +1308,13 @@ impl Run<'_> {
                 }
                 Exchanged::Done(reply) => reply,
                 Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
-                Exchanged::NotSent => {
-                    return Ok(Driven::Cancelled {
-                        kept: driver.is_rust(),
-                    });
-                }
+                // The driver answered the first request: it is not as `worktree.json` says.
+                Exchanged::NotSent => return Ok(Driven::Cancelled { kept: false }),
             };
+        }
+        if let Reply::Reload { .. } = &reply {
+            ensure!(driver.is_rust(), "resident: unrequested reload reply");
+            return Ok(Driven::InputsChanged);
         }
         if let Reply::Cancelled { revision: at } = &reply {
             // The server acknowledged the cancel in time (A2): it holds the step's documents,
@@ -1352,12 +1356,6 @@ impl Run<'_> {
             (Reply::Delta { .. }, Mode::Full(_)) => anyhow::bail!("resident: unrequested delta"),
             _ => None,
         };
-        // rust-analyzer's driver analysed exactly the captured revision's texts (#1419).
-        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
-            && driver.is_rust()
-        {
-            resident_use::check_documents(documents, &synced.manifest)?;
-        }
         // Move the artifact into the run: the server never names the run's directory, so only
         // Trellis writes `out/index.scip` from here.
         let artifact = server.join(resident_use::output_path(&use_id));
@@ -1369,6 +1367,16 @@ impl Run<'_> {
             bytes <= limits.artifact_bytes,
             "limit_exceeded: producer artifact bytes"
         );
+        // rust-analyzer's driver analysed exactly the captured revision's texts, and echoed one
+        // for every document of its artifact (#1419).
+        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
+            && driver.is_rust()
+        {
+            let emitted =
+                batch::scan_artifact(&fs::read(&artifact).context("resident: read artifact")?)?
+                    .documents;
+            resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
+        }
         let mut manifest = synced.manifest;
         manifest.emitted = Some(revision);
         resident_use::write_manifest(&server, &manifest)?;

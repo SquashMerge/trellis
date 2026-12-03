@@ -16,6 +16,9 @@ and answers `cancelled`, naming the revision it is at, or `null` when it holds n
 - **Acknowledged within 2 s:** the server is kept, and the use is not a failure. The run writes
   the server's `worktree.json` at its revision, with the driver's revision as the last
   emission's when they are the same, so the next use asks for a delta from it, or for a full
-  emission otherwise. A cancel before the request is sent leaves such a server as it was.
+  emission otherwise.
+- **Cancelled before the request was sent:** the server is kept only when the use's sync left
+  the worktree as `worktree.json` records it. A sync that changed it, which the driver never
+  heard of, discards the server, not as a failure.
 - **Otherwise** (no answer within 2 s, or the request already answered with an emission): the
   server is stopped as before, not as a failure.

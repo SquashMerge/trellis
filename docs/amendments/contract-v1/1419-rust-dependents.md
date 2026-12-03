@@ -25,7 +25,9 @@ without error before and after, keeps its shape, is a module of at least one cra
 crates of local `lib`, `bin`, `test`, `example` or `bench` targets (not a build script, not a
 proc-macro crate), and every macro call in each changed body expands, recursively and before and
 after the step, to no item. A step that adds or deletes a document, or fails any of
-these, escalates to a full emission from the warm server. The history per base, an unknown
+these, escalates to a full emission from the warm server. A step that changes an input of a
+build script or a proc macro needs a new server instead, which runs them again (see
+[#1419: rust-analyzer's resident row runs the released driver](../local-topology/1419-rust-analyzer-resident.md)). The history per base, an unknown
 base, and the empty and everything-affected rules are #1417's. The driver emits a document
 alone with the inherent-impl duplicate set of the last full emission's earlier documents, as the
 CLI would have built it.

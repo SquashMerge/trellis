@@ -425,6 +425,9 @@ pub struct Step<'a> {
     pub changed: &'a [String],
     pub added: &'a [String],
     pub deleted: &'a [String],
+    /// Documents of other languages the step changed, added or deleted: rust-analyzer's driver
+    /// asks for a new server when one is a build script's input.
+    pub others: &'a [String],
 }
 
 /// One request: `id`, the revision the worktree holds, the run's project root URI (the
@@ -441,6 +444,7 @@ pub fn request(id: &str, revision: &str, project_root: &str, op: &Op, step: Step
         "changed": step.changed,
         "added": step.added,
         "deleted": step.deleted,
+        "others": step.others,
     });
     match op {
         Op::Full => value["op"] = json!("full"),
@@ -472,14 +476,15 @@ pub fn output_path(id: &str) -> String {
 
 /// How a use ended, as the driver replied. `engine` is the analysis engine's version the
 /// driver loaded: TypeScript's, or rust-analyzer's. `documents` are the echoed hashes of the
-/// texts the driver analysed, by path (rust-analyzer's driver).
+/// texts the driver analysed, by path: rust-analyzer's driver always sends them, scip-typescript's
+/// none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
     /// A full emission: asked for, or escalated from a delta for `reason`.
     Full {
         reason: Option<String>,
         engine: String,
-        documents: Vec<(String, String)>,
+        documents: Option<Vec<(String, String)>>,
     },
     /// A closed delta: `reemitted` documents' output can differ from the base's; `emitted` are
     /// the ones the artifact holds.
@@ -487,12 +492,15 @@ pub enum Reply {
         engine: String,
         reemitted: BTreeSet<String>,
         emitted: BTreeSet<String>,
-        documents: Vec<(String, String)>,
+        documents: Option<Vec<(String, String)>>,
     },
     /// The driver is not at the `from` revision: the run asks for a full emission instead.
     StateMismatch,
     /// The use was cancelled in band (A2); the driver is at `revision`, or knows no emission.
     Cancelled { revision: Option<String> },
+    /// rust-analyzer's driver: the step changes an input of a build script or a proc macro, so
+    /// a new server must load the workspace (#1419). The driver applied nothing.
+    Reload { reason: String },
 }
 
 #[derive(Deserialize)]
@@ -543,14 +551,20 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
         "resident: reply to another request"
     );
     let engine = raw.typescript.or(raw.rust_analyzer).unwrap_or_default();
-    let documents = raw
-        .documents
-        .unwrap_or_default()
-        .into_iter()
-        .map(|document| (document.path, document.sha256))
-        .collect();
+    let documents = raw.documents.map(|documents| {
+        documents
+            .into_iter()
+            .map(|document| (document.path, document.sha256))
+            .collect()
+    });
     match (raw.kind.as_str(), raw.mode.as_deref()) {
         ("stateMismatch", None) => Ok(Reply::StateMismatch),
+        ("reload", None) => Ok(Reply::Reload {
+            reason: raw
+                .reason
+                .map(|reason| reason.chars().take(128).collect())
+                .unwrap_or_default(),
+        }),
         ("cancelled", None) => Ok(Reply::Cancelled {
             revision: raw
                 .revision
@@ -610,9 +624,15 @@ pub fn receive(output: &mut dyn BufRead, id: &str) -> Result<Reply> {
     parse_reply(&line, id)
 }
 
-/// Check rust-analyzer's echoed hashes: every text it analysed is the captured revision's,
-/// as the worktree manifest records it (#1419 design §3). A mismatch fails the lease.
-pub fn check_documents(documents: &[(String, String)], manifest: &ServerManifest) -> Result<()> {
+/// Check rust-analyzer's echoed hashes: the reply has them, they cover every document of the
+/// artifact (`emitted`), and every text the driver analysed is the captured revision's, as the
+/// worktree manifest records it (#1419 design §3). Anything else fails the lease.
+pub fn check_documents(
+    documents: Option<&[(String, String)]>,
+    emitted: &BTreeSet<String>,
+    manifest: &ServerManifest,
+) -> Result<()> {
+    let documents = documents.ok_or_else(|| anyhow!("resident: no analysed-text echo"))?;
     for (path, sha256) in documents {
         ensure!(
             manifest
@@ -622,6 +642,11 @@ pub fn check_documents(documents: &[(String, String)], manifest: &ServerManifest
             "resident: analysed text differs from the captured revision"
         );
     }
+    let echoed: BTreeSet<&str> = documents.iter().map(|(path, _)| path.as_str()).collect();
+    ensure!(
+        emitted.iter().all(|path| echoed.contains(path.as_str())),
+        "resident: emitted document without an echo"
+    );
     Ok(())
 }
 

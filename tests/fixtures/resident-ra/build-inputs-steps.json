@@ -1,0 +1,58 @@
+[
+ {
+  "id": 0,
+  "kind": "build-script input (names.txt)",
+  "expect": "reload",
+  "files": {
+   "gen/names.txt": [
+    [
+     0,
+     13,
+     "generated_uno"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 1,
+  "kind": "build script",
+  "expect": "reload",
+  "files": {
+   "gen/build.rs": [
+    [
+     332,
+     347,
+     "pub fn {name}_v2()"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 2,
+  "kind": "proc macro",
+  "expect": "reload",
+  "files": {
+   "pm/src/lib.rs": [
+    [
+     106,
+     114,
+     "made_uno"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 3,
+  "kind": "ordinary body",
+  "files": {
+   "app/src/lib.rs": [
+    [
+     37,
+     37,
+     "\n    let _extra = gen::plain();"
+    ]
+   ]
+  },
+  "expect": "delta"
+ }
+]

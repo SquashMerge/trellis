@@ -13,9 +13,14 @@
 //! - `delta`: move from `from` to `revision` and emit the documents changed since `base`, or
 //!   escalate to a full emission when the dependents rule cannot bound the step.
 //! - `cancel` (`{op: "cancel", id}`): stop the request in flight; it answers `cancelled`.
+//! - `reload`: the answer to a request whose step changes an input of a build script or a
+//!   proc macro (a build script's or proc-macro crate's source, a path a build script names with
+//!   `rerun-if-changed`, any file of a package whose build script names none, or any file of a
+//!   proc-macro package or its local dependencies). The driver applies nothing; Trellis starts a
+//!   new server, which runs the build scripts and builds the proc macros again, as the CLI would.
 //!
-//! Every `done` reply echoes the SHA-256 of each document text it analysed, so Trellis can check
-//! it against the captured revision. End of input exits 0; a malformed request or an internal
+//! Every `done` reply echoes the SHA-256 of the text of every document it emitted, and of every
+//! other document it analysed, so Trellis can check it against the captured revision. End of input exits 0; a malformed request or an internal
 //! failure answers `error` and exits 2.
 
 mod emit;
@@ -40,9 +45,35 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use syntax::{AstNode, ast};
 use vfs::{AbsPathBuf, FileId, VfsPath};
 
-/// The pinned toolchain's rust-analyzer, as `rust-analyzer --version` and the CLI's SCIP
-/// metadata name it.
-pub const RUST_ANALYZER: &str = "1.99.1 (58cf8f9c 2026-10-13)";
+/// The toolchain's rust-analyzer version, as `rust-analyzer --version` prints it and the CLI
+/// writes it into its SCIP metadata. The toolchain's own binary is asked once, at load: the
+/// string differs between targets of the same release (its commit hash is abbreviated
+/// differently on macOS and Linux), and a full emission must equal that target's CLI.
+static RUST_ANALYZER: OnceLock<String> = OnceLock::new();
+
+pub fn rust_analyzer_version() -> &'static str {
+    RUST_ANALYZER.get().map(String::as_str).unwrap_or_default()
+}
+
+/// `rust-analyzer --version` of the toolchain `rustup run` put first on `PATH`.
+fn toolchain_rust_analyzer() -> Result<String> {
+    let output = std::process::Command::new("rust-analyzer")
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("run the toolchain's rust-analyzer --version")?;
+    if !output.status.success() {
+        bail!("the toolchain's rust-analyzer --version failed");
+    }
+    let text = String::from_utf8(output.stdout).context("rust-analyzer --version is not UTF-8")?;
+    let version = text
+        .trim()
+        .strip_prefix("rust-analyzer ")
+        .filter(|version| !version.is_empty() && version.len() <= 128)
+        .ok_or_else(|| anyhow!("unexpected rust-analyzer --version: {}", text.trim()))?;
+    Ok(version.to_owned())
+}
 const PROTOCOL: u64 = 1;
 const MAX_LINE: usize = 1024 * 1024;
 /// Revisions whose step sets the driver keeps, as #1417's driver does.
@@ -91,6 +122,12 @@ fn main() {
     let Some(driver_sha256) = arg("--driver-sha256") else {
         fail(None, "usage", "--driver-sha256 is required");
     };
+    match toolchain_rust_analyzer() {
+        Ok(version) => {
+            let _ = RUST_ANALYZER.set(version);
+        }
+        Err(error) => fail(None, "load", &format!("{error:#}")),
+    }
     let mut driver = match Driver::load(arg("--config-path")) {
         Ok(driver) => driver,
         Err(error) => fail(None, "load", &format!("{error:#}")),
@@ -99,7 +136,7 @@ fn main() {
         "v": PROTOCOL,
         "type": "ready",
         "driverSha256": driver_sha256,
-        "rustAnalyzer": RUST_ANALYZER,
+        "rustAnalyzer": rust_analyzer_version(),
     }));
     let (sender, receiver) = mpsc::channel();
     let reader = sender.clone();
@@ -174,6 +211,8 @@ struct Request {
     changed: Vec<String>,
     added: Vec<String>,
     deleted: Vec<String>,
+    /// The step's other (not Rust) documents: changed, added or deleted.
+    others: Vec<String>,
     from: Option<String>,
     base: Option<String>,
 }
@@ -234,6 +273,10 @@ fn parse(line: &str) -> Option<Request> {
         changed: relative_paths(&value["changed"])?,
         added: relative_paths(&value["added"])?,
         deleted: relative_paths(&value["deleted"])?,
+        others: match &value["others"] {
+            Value::Null => Vec::new(),
+            others => relative_paths(others)?,
+        },
         from: text(&value["from"]),
         base: text(&value["base"]),
     };
@@ -268,7 +311,149 @@ struct Driver {
     /// The workspace's targets by root file: a document belongs to a delta only through targets
     /// of these kinds.
     targets: FxHashMap<AbsPathBuf, TargetKind>,
+    /// What the loaded build scripts and proc macros depend on.
+    build_inputs: BuildInputs,
     state: Option<Emission>,
+}
+
+/// The inputs of the workspace's build scripts and proc macros, which only a new server
+/// (running the build scripts and building the proc macros again) picks up.
+#[derive(Default)]
+struct BuildInputs {
+    /// Directories any of whose files is an input.
+    dirs: Vec<AbsPathBuf>,
+    /// Files or directories a build script names with `rerun-if-changed`.
+    paths: Vec<AbsPathBuf>,
+}
+
+impl BuildInputs {
+    fn contains(&self, path: &vfs::AbsPath) -> bool {
+        self.dirs
+            .iter()
+            .chain(&self.paths)
+            .any(|input| path.starts_with(input))
+    }
+}
+
+/// The build inputs of `cargo`'s local packages. A build script's are its package's
+/// `rerun-if-changed` paths, read from Cargo's build output under the target directory, or its
+/// whole package when it names none (Cargo's default), and its local build dependencies. A
+/// proc-macro package's are all its files and its local dependencies'.
+fn build_inputs(cargo: &project_model::CargoWorkspace, target_dir: &vfs::AbsPath) -> BuildInputs {
+    let mut inputs = BuildInputs::default();
+    let root = |package: project_model::Package| cargo[package].manifest.parent().to_path_buf();
+    // `project_model` does not export its dependency kind; its `Debug` names are `Normal`,
+    // `Dev` and `Build`.
+    let kind = |dependency: &project_model::PackageDependency| format!("{:?}", dependency.kind);
+    let local_closure =
+        |start: project_model::Package, kinds: &[&str], inputs: &mut BuildInputs| {
+            let mut stack = vec![start];
+            let mut seen = FxHashSet::default();
+            while let Some(package) = stack.pop() {
+                if !seen.insert(package) {
+                    continue;
+                }
+                for dependency in &cargo[package].dependencies {
+                    if cargo[dependency.pkg].is_local
+                        && (package != start || kinds.contains(&kind(dependency).as_str()))
+                        && kind(dependency) != "Dev"
+                    {
+                        inputs.dirs.push(root(dependency.pkg));
+                        stack.push(dependency.pkg);
+                    }
+                }
+            }
+        };
+    for package in cargo.packages() {
+        let data = &cargo[package];
+        if !data.is_local {
+            continue;
+        }
+        let kinds: Vec<TargetKind> = data
+            .targets
+            .iter()
+            .map(|&target| cargo[target].kind)
+            .collect();
+        if kinds.contains(&TargetKind::Lib {
+            is_proc_macro: true,
+        }) {
+            inputs.dirs.push(root(package));
+            local_closure(package, &["Normal", "Build"], &mut inputs);
+        }
+        if kinds.contains(&TargetKind::BuildScript) {
+            let declared = rerun_if_changed(target_dir, &data.name, &root(package));
+            if declared.is_empty() {
+                inputs.dirs.push(root(package));
+            }
+            inputs.paths.extend(declared);
+            local_closure(package, &["Build"], &mut inputs);
+        }
+    }
+    inputs
+}
+
+/// The paths `name`'s build script output names with `rerun-if-changed`, from every
+/// `<target>/[<triple>/]<profile>/build/<name>-<hash>/output`, resolved against the package root.
+fn rerun_if_changed(
+    target_dir: &vfs::AbsPath,
+    name: &str,
+    package_root: &vfs::AbsPath,
+) -> Vec<AbsPathBuf> {
+    let mut found = Vec::new();
+    let mut build_dirs = Vec::new();
+    let level = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let target: &std::path::Path = target_dir.as_ref();
+    for first in level(target) {
+        build_dirs.push(first.join("build"));
+        for second in level(&first) {
+            build_dirs.push(second.join("build"));
+        }
+    }
+    let prefix = format!("{name}-");
+    for build in build_dirs {
+        for dir in level(&build) {
+            let Some(file_name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_package = file_name.strip_prefix(&prefix).is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if !is_package {
+                continue;
+            }
+            let Ok(output) = std::fs::read_to_string(dir.join("output")) else {
+                continue;
+            };
+            for line in output.lines() {
+                let path = line
+                    .strip_prefix("cargo::rerun-if-changed=")
+                    .or_else(|| line.strip_prefix("cargo:rerun-if-changed="));
+                if let Some(path) = path {
+                    let path = std::path::Path::new(path);
+                    let absolute = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        std::path::Path::new(package_root.as_str()).join(path)
+                    };
+                    if let Ok(absolute) = AbsPathBuf::try_from(absolute.to_string_lossy().as_ref())
+                    {
+                        found.push(absolute.normalize());
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 impl Driver {
@@ -307,7 +492,13 @@ impl Driver {
         workspace.set_build_scripts(build_scripts);
         let folders = ProjectFolders::new(std::slice::from_ref(&workspace), &[], None);
         let mut targets = FxHashMap::default();
+        let target_dir = std::env::var("CARGO_TARGET_DIR")
+            .ok()
+            .and_then(|dir| AbsPathBuf::try_from(dir.as_str()).ok())
+            .unwrap_or_else(|| root.join("target"));
+        let mut inputs = BuildInputs::default();
         if let ProjectWorkspaceKind::Cargo { cargo, .. } = &workspace.kind {
+            inputs = build_inputs(cargo, &target_dir);
             for package in cargo.packages() {
                 if !cargo[package].is_local {
                     continue;
@@ -326,6 +517,7 @@ impl Driver {
             load: folders.load,
             source_root_config: folders.source_root_config,
             targets,
+            build_inputs: inputs,
             state: None,
         })
     }
@@ -421,6 +613,10 @@ impl Driver {
         let Some(request) = parse(line) else {
             fail(None, "request", "invalid request");
         };
+        if let Some(reason) = self.reload_reason(&request) {
+            send(json!({"v": PROTOCOL, "id": request.id, "type": "reload", "reason": reason}));
+            return;
+        }
         let result = match request.op {
             Op::Full => self.full(&request, None, receiver, sender),
             Op::Delta => self.delta(&request, receiver, sender),
@@ -477,9 +673,11 @@ impl Driver {
         if end {
             std::process::exit(0);
         }
+        // A cancel received before the result wins, even over a completed emission: the
+        // reply is then `cancelled`, as the request asked.
         match result {
+            _ if cancel.load(Ordering::SeqCst) => Ok(None),
             Ok(emitted) => Ok(Some(emitted)),
-            Err(_) if cancel.load(Ordering::SeqCst) => Ok(None),
             Err(panic) => {
                 let message = panic
                     .downcast_ref::<String>()
@@ -573,7 +771,7 @@ impl Driver {
             "id": request.id,
             "type": "done",
             "mode": "full",
-            "rustAnalyzer": RUST_ANALYZER,
+            "rustAnalyzer": rust_analyzer_version(),
             "emitted": emitted_paths,
             "documents": documents,
         });
@@ -696,8 +894,10 @@ impl Driver {
         if written.is_empty() {
             return self.full(request, Some("empty delta".to_owned()), receiver, sender);
         }
+        // Every document of the delta, cached output included, and every changed one.
         let mut analysed: Vec<FileId> = changed.iter().copied().collect();
         analysed.extend(missing);
+        analysed.extend(affected.iter().copied());
         let documents = self.hashes(&analysed, &paths)?;
         self.write_output(
             request,
@@ -713,7 +913,7 @@ impl Driver {
             "id": request.id,
             "type": "done",
             "mode": "delta",
-            "rustAnalyzer": RUST_ANALYZER,
+            "rustAnalyzer": rust_analyzer_version(),
             "reemitted": reemitted,
             "emitted": emitted,
             "documents": documents,
@@ -802,6 +1002,53 @@ impl Driver {
             }
         }
         Ok(changed)
+    }
+
+    /// Why the step needs a new server: it changes an input of a build script or a proc macro,
+    /// which this server ran or built once, at load.
+    fn reload_reason(&self, request: &Request) -> Option<String> {
+        let paths = request
+            .changed
+            .iter()
+            .chain(&request.added)
+            .chain(&request.deleted)
+            .chain(&request.others);
+        for relative in paths {
+            if self.build_inputs.contains(&self.absolute(relative)) {
+                return Some(format!("build input {relative}"));
+            }
+        }
+        for relative in &request.changed {
+            let Some(file_id) = self.file_id(relative) else {
+                continue;
+            };
+            let Ok(crates) = self.host.analysis().crates_for(file_id) else {
+                return Some("cancelled".to_owned());
+            };
+            let db = self.host.raw_database();
+            for krate in crates {
+                let data = krate.data(db);
+                let kind = self
+                    .vfs
+                    .file_path(data.root_file_id)
+                    .as_path()
+                    .and_then(|path| self.targets.get(&path.to_path_buf()));
+                if data.is_proc_macro
+                    || matches!(
+                        kind,
+                        Some(
+                            TargetKind::BuildScript
+                                | TargetKind::Lib {
+                                    is_proc_macro: true
+                                }
+                        )
+                    )
+                {
+                    return Some(format!("build script or proc macro {relative}"));
+                }
+            }
+        }
+        None
     }
 
     /// The edition of the crates `file_id` belongs to, when every one of them is a lib, bin,

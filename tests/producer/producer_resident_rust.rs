@@ -165,6 +165,164 @@ fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
     });
 }
 
+/// An artifact whose documents the driver did not all echo is refused like a wrong echo: no
+/// field at all, or a document of the artifact left out (#1419 review).
+fn an_unechoed_artifact_fails_the_use(driver: Value) {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    let fallback = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("fallback".into());
+    });
+    let mut driver = driver;
+    driver["delta"] = json!({"emit": artifact, "reemitted": [path]});
+    mode(&world, Some(fallback), driver);
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    let note = records[1]["resident"].as_str().unwrap();
+    assert!(
+        note == "resident: failed (no analysed-text echo)"
+            || note == "resident: failed (emitted document without an echo)",
+        "{note}"
+    );
+    trellis::testing::wait_until("the server failed", || {
+        resident(&world)["consecutiveFailures"] == 1
+    });
+}
+
+#[test]
+fn a_reply_without_an_echo_fails_the_use() {
+    an_unechoed_artifact_fails_the_use(json!({"noEcho": true}));
+}
+
+#[test]
+fn an_emitted_document_without_its_echo_fails_the_use() {
+    an_unechoed_artifact_fails_the_use(json!({"missingEcho": "javascript/u00001.js"}));
+}
+
+/// A driver that asks for a new server (a build-script or proc-macro input changed) is stopped,
+/// not as a failure, and the run's use goes to a new server.
+#[test]
+fn a_reload_reply_starts_a_new_server() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    let full = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("reloaded".into());
+    });
+    mode(
+        &world,
+        None,
+        json!({"reloadOnce": world.stub_dir.path().join("reloaded"), "full": {"emit": full}}),
+    );
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function edited() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (inputs changed)");
+    let status = resident(&world);
+    assert_eq!(
+        status["lastExit"]["reason"], "stopped: inputs changed",
+        "{status}"
+    );
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+}
+
+/// A run cancelled after its sync rewrote the worktree but before its request reached the
+/// driver leaves the worktree ahead of `worktree.json` and of the driver: the server is
+/// discarded, not as a failure, and the next run starts a new one on the reverted tree.
+#[test]
+fn a_cancel_before_the_request_after_a_sync_discards_the_server() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    let edited = "javascript/u00001.js";
+    let original = fs::read_to_string(world.checkout.root.join(edited)).unwrap();
+    edit(&world, edited, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    // The run is past its sync, blocked before it sends the request: cancel it there.
+    let run_id = world.status()["activeRun"]["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = world.producer("cancel", &["--run", &run_id]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    world.release_hook(USE);
+    rearm(&world, USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "cancelled", "{}", records[1]);
+    let mut status = Value::Null;
+    trellis::testing::wait_until("the server was discarded", || {
+        status = resident(&world);
+        status["lastExit"]["reason"] == "stopped: use cancelled"
+    });
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert!(requests(&world).len() == 1, "nothing reached the driver");
+
+    // The edit is reverted and another made: a new server serves them, from a worktree
+    // written from scratch.
+    let full = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("after-revert".into());
+    });
+    mode(&world, None, json!({"full": {"emit": full}}));
+    edit(&world, edited, &original);
+    // The revert alone is the selected base's revision, which is not due: move on from it.
+    edit(
+        &world,
+        "javascript/u00002.js",
+        "function third() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    world.release_hook(USE);
+    let records = ended(&world, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(records[2]["resident"], "resident: full (first use)");
+}
+
 #[test]
 fn an_acknowledged_cancel_keeps_the_server_at_the_cancelled_revision() {
     let world = world(&[USE], &[]);

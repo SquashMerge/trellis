@@ -30,9 +30,20 @@ harness checks for every pin.
   Otherwise an automatic run keeps the batch command and records `resident: no driver` or
   `resident: not qualified`. `producer doctor` reports the driver as a `residentDelta`
   prerequisite, which does not change the producer's state.
-- **Echoed texts.** Each `done` reply names the SHA-256 of every document text the driver
-  analysed for it. Each must be the captured revision's, as the server's `worktree.json` records
-  it; any other fails the use, which falls back to the batch command.
+- **Echoed texts.** Each `done` reply must name the SHA-256 of every document text the driver
+  analysed for it, every document of its artifact included (a delta's retained outputs too).
+  Each must be the captured revision's, as the server's `worktree.json` records it. A missing
+  echo, a document of the artifact without one, or another text fails the use, which falls
+  back to the batch command.
+- **Build inputs.** The server ran the build scripts and built the proc macros once, at start.
+  A request names the step's Rust documents and its other documents; when one is an input of a
+  build script or a proc macro (a build script's or proc-macro crate's source, a path a build
+  script names with `rerun-if-changed`, any file of a package whose build script names none, or
+  any file of a proc-macro package or its local dependencies), the driver applies nothing and
+  answers `reload`, and the run restarts the server as for an inputs change.
+- **Version.** The driver reports, and writes into its metadata, the toolchain's own
+  `rust-analyzer --version`, which differs between targets of one release (the commit hash is
+  abbreviated differently); the ready line's version must be the pin's.
 - **Inputs change.** When a use's sync changes the server's inputs (a manifest, the lockfile or
   the settings file), the run stops the server, not as a failure
   (`stopped: inputs changed`), and starts a new one once, whose first use records

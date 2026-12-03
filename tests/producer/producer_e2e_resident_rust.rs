@@ -66,6 +66,14 @@ fn harness(availability: Availability) -> Option<String> {
         "producers-rust={}",
         real::fixture_dir("rust").display()
     ));
+    // Build-script and proc-macro inputs, which only a new server picks up.
+    command.arg("--corpus").arg(format!(
+        "build-inputs={}:{}",
+        fixtures.join("resident-ra/build-inputs").display(),
+        fixtures
+            .join("resident-ra/build-inputs-steps.json")
+            .display()
+    ));
     command.envs(real::real_producer_env());
     let output = command.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -148,3 +148,25 @@ def evidence(b):
     occ = sorted((tuple(o["range"]), o["symbol"], o["roles"], tuple(o["enclosing"])) for o in d["occ"])
     sym = sorted((s["symbol"], s["kind"], s["display"], s["enclosing"]) for s in d["sym"])
     return d["path"], occ, sym
+
+
+def metadata(b):
+    """An index Metadata message's fields, for a mismatch report."""
+    m = {"version": 0, "tool": None, "toolVersion": None, "arguments": [], "projectRoot": None,
+         "encoding": 0}
+    for f, v in fields(b):
+        if f == 1:
+            m["version"] = v
+        elif f == 2:
+            for g, x in fields(v):
+                if g == 1:
+                    m["tool"] = bytes(x).decode(errors="replace")
+                elif g == 2:
+                    m["toolVersion"] = bytes(x).decode(errors="replace")
+                elif g == 3:
+                    m["arguments"].append(bytes(x).decode(errors="replace"))
+        elif f == 3:
+            m["projectRoot"] = bytes(v).decode(errors="replace")
+        elif f == 4:
+            m["encoding"] = v
+    return m

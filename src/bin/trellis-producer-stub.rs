@@ -350,23 +350,55 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
             let object = reply.as_object_mut().expect("reply");
             object.remove("typescript");
             object.insert("rustAnalyzer".to_owned(), json!(version));
+            if mode["noEcho"] == true {
+                return;
+            }
+            // Every document the worktree holds: those `worktree.json` lists and those the
+            // request adds, as the worktree has them now.
+            let manifest: Value = fs::read(server.join("worktree.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(Value::Null);
+            let mut paths: Vec<String> = manifest["documents"]
+                .as_object()
+                .map(|documents| documents.keys().cloned().collect())
+                .unwrap_or_default();
+            paths.extend(
+                request["added"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            paths.sort();
+            paths.dedup();
             let mut documents = Vec::new();
-            for path in request["changed"]
-                .as_array()
-                .into_iter()
-                .chain(request["added"].as_array())
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                let bytes = fs::read(path).expect("worktree document");
+            for path in paths {
+                if mode["missingEcho"].as_str() == Some(path.as_str()) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else { continue };
                 let mut sha = sha256_hex(&bytes);
-                if mode["badEcho"] == true {
+                if mode["badEcho"] == true
+                    && request["changed"]
+                        .as_array()
+                        .is_some_and(|changed| changed.iter().any(|item| item == &path))
+                {
                     sha = "0".repeat(64);
                 }
                 documents.push(json!({"path": path, "sha256": sha}));
             }
             object.insert("documents".to_owned(), json!(documents));
         };
+        if let Some(marker) = mode["reloadOnce"].as_str()
+            && rust
+            && !Path::new(marker).exists()
+        {
+            fs::write(marker, []).expect("reload marker");
+            send(json!({"v": 1, "id": id, "type": "reload", "reason": "stub"}));
+            continue;
+        }
         let copy = |entry: &Value| {
             if let Some(source) = entry["emit"].as_str() {
                 fs::copy(source, &output).expect("emit");

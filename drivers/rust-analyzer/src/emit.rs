@@ -218,14 +218,14 @@ pub fn emit(job: &Job) -> Emitted {
     }
 }
 
-/// The CLI's metadata, with the tool version of the pinned toolchain's rust-analyzer and the
+/// The CLI's metadata, with the tool version the toolchain's rust-analyzer reports and the
 /// project root the request names.
 pub fn metadata(project_root: &str) -> scip_types::Metadata {
     scip_types::Metadata {
         version: scip_types::ProtocolVersion::UnspecifiedProtocolVersion.into(),
         tool_info: Some(scip_types::ToolInfo {
             name: "rust-analyzer".to_owned(),
-            version: crate::RUST_ANALYZER.to_owned(),
+            version: crate::rust_analyzer_version().to_owned(),
             arguments: vec![],
             special_fields: Default::default(),
         })

@@ -67,11 +67,11 @@ fn replies_are_typed_and_bound_to_their_request() {
     let done = |value: Value| parse_reply(&value.to_string(), "u1");
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","typescript":"5.9.3","emitted":["a.ts"]})).unwrap(),
-        Reply::Full { reason: None, engine: "5.9.3".into(), documents: vec![] }
+        Reply::Full { reason: None, engine: "5.9.3".into(), documents: None }
     );
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","reason":"global scope","typescript":"5.9.3","emitted":[]})).unwrap(),
-        Reply::Full { reason: Some("global scope".into()), engine: "5.9.3".into(), documents: vec![] }
+        Reply::Full { reason: Some("global scope".into()), engine: "5.9.3".into(), documents: None }
     );
     let delta = done(json!({"v":1,"id":"u1","type":"done","mode":"delta","typescript":"5.9.3","reemitted":["a.ts","b.ts"],"emitted":["a.ts"]})).unwrap();
     let Reply::Delta {
@@ -155,6 +155,7 @@ fn requests_carry_the_delta_and_name_the_output_under_out() {
         changed: &changed,
         added: &[],
         deleted: &deleted,
+        others: &[],
     };
     let full = request("u1", "r1", "file:///run/worktree", &Op::Full, step);
     assert_eq!(full["op"], "full");
@@ -401,7 +402,7 @@ fn the_record_notes_how_the_use_went() {
     let full = Reply::Full {
         reason: None,
         engine: "t".into(),
-        documents: vec![],
+        documents: None,
     };
     assert_eq!(
         note(&full, &Mode::Full("first use")),
@@ -410,7 +411,7 @@ fn the_record_notes_how_the_use_went() {
     let escalated = Reply::Full {
         reason: Some("global scope".into()),
         engine: "t".into(),
-        documents: vec![],
+        documents: None,
     };
     let asked = Mode::Delta {
         from: "r".into(),
@@ -428,7 +429,7 @@ fn the_record_notes_how_the_use_went() {
         engine: "t".into(),
         reemitted: BTreeSet::new(),
         emitted: BTreeSet::new(),
-        documents: vec![],
+        documents: None,
     };
     assert_eq!(note(&delta, &asked), "resident: delta");
 }
@@ -499,7 +500,7 @@ fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
             engine: "1.99.1".into(),
             reemitted: BTreeSet::from(["src/lib.rs".to_owned()]),
             emitted: BTreeSet::from(["src/lib.rs".to_owned()]),
-            documents: vec![("src/lib.rs".into(), "a".repeat(64))],
+            documents: Some(vec![("src/lib.rs".into(), "a".repeat(64))]),
         }
     );
     assert_eq!(
@@ -513,6 +514,17 @@ fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
         Reply::Cancelled { revision: None }
     );
     assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"reload","reason":"build input build.rs"})).unwrap(),
+        Reply::Reload {
+            reason: "build input build.rs".into()
+        }
+    );
+    // A reply without the field has no echo, which `check_documents` refuses.
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[]})).unwrap(),
+        Reply::Full { reason: None, engine: "1.99.1".into(), documents: None }
+    );
+    assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"documents":[{"path":"a.rs"}]}))
             .unwrap_err()
             .to_string(),
@@ -521,7 +533,7 @@ fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
 }
 
 #[test]
-fn every_echoed_text_must_be_the_captured_revisions() {
+fn every_echoed_text_must_be_the_captured_revisions_and_cover_the_artifact() {
     let manifest = ServerManifest {
         version: 1,
         revision: "r1".into(),
@@ -537,20 +549,30 @@ fn every_echoed_text_must_be_the_captured_revisions() {
         .collect(),
         inputs: Default::default(),
     };
-    check_documents(&[("src/lib.rs".into(), "a".repeat(64))], &manifest).unwrap();
-    let error = |documents: &[(String, String)]| {
-        check_documents(documents, &manifest)
+    let emitted = |paths: &[&str]| -> BTreeSet<String> {
+        paths.iter().map(|path| (*path).to_owned()).collect()
+    };
+    let lib = vec![("src/lib.rs".to_owned(), "a".repeat(64))];
+    check_documents(Some(&lib), &emitted(&["src/lib.rs"]), &manifest).unwrap();
+    let error = |documents: Option<&[(String, String)]>, artifact: &[&str]| {
+        check_documents(documents, &emitted(artifact), &manifest)
             .unwrap_err()
             .to_string()
     };
     assert_eq!(
-        error(&[("src/lib.rs".into(), "b".repeat(64))]),
+        error(Some(&[("src/lib.rs".into(), "b".repeat(64))]), &[]),
         "resident: analysed text differs from the captured revision"
     );
     // A text Trellis did not write is not the captured revision's either.
     assert_eq!(
-        error(&[("src/other.rs".into(), "a".repeat(64))]),
+        error(Some(&[("src/other.rs".into(), "a".repeat(64))]), &[]),
         "resident: analysed text differs from the captured revision"
+    );
+    // No echo at all, or none for a document of the artifact.
+    assert_eq!(error(None, &[]), "resident: no analysed-text echo");
+    assert_eq!(
+        error(Some(&lib), &["src/lib.rs", "src/main.rs"]),
+        "resident: emitted document without an echo"
     );
 }
 

@@ -27,6 +27,7 @@ env:
     --corpus packages=tests/fixtures/scip-rust-analyzer-packages/workspace:tests/fixtures/resident-ra/packages-steps.json
     --corpus dispatch=tests/fixtures/scip-rust-analyzer-dispatch/workspace
     --corpus inheritance=tests/fixtures/scip-rust-analyzer-inheritance/workspace
+    --corpus build-inputs=tests/fixtures/resident-ra/build-inputs:tests/fixtures/resident-ra/build-inputs-steps.json
 jobs:
   check:
     if: github.event_name == 'pull_request'
@@ -52,12 +53,14 @@ jobs:
       - name: Equality harness on the fixtures
         run: >-
           python3 -I tools/resident-ra/harness.py --driver target-driver/release/trellis-rust-analyzer-driver
-          --toolchain 1.99.1 --out harness.json --scratch "$RUNNER_TEMP/harness" $FIXTURES
+          --toolchain 1.99.1 --out harness/harness.json --mismatch-dir harness/mismatches
+          --scratch "$RUNNER_TEMP/harness" $FIXTURES
+      # The result and the first mismatching artifacts, driver's and CLI's, when there are any.
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: harness-pull-request
-          path: harness.json
+          path: harness/
           if-no-files-found: ignore
 
   release:
@@ -101,7 +104,8 @@ jobs:
       - name: Equality harness on the fixtures
         run: >-
           python3 -I tools/resident-ra/harness.py --driver target-driver/${{ matrix.target }}/release/trellis-rust-analyzer-driver
-          --toolchain 1.99.1 --out harness-${{ matrix.target }}.json --scratch "$RUNNER_TEMP/harness" $FIXTURES
+          --toolchain 1.99.1 --out harness-${{ matrix.target }}.json --mismatch-dir mismatches-${{ matrix.target }}
+          --scratch "$RUNNER_TEMP/harness" $FIXTURES
       - name: Name the binary by target
         shell: bash
         run: |
