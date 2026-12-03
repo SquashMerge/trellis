@@ -367,9 +367,9 @@ impl<'w> Document<'w, '_> {
         if !matches!(form, Form::Wrapper(_) | Form::Fetch) {
             return Ok(None);
         }
-        // Spelling alone does not prove a transport. Conservatively require its
-        // root to be unbound and used only as a direct call target in this document.
-        // This intentionally rejects even unrelated same-name bindings in other scopes.
+        // Global fetch roots must be unbound. A named wrapper transport may
+        // instead have one same-document const binding, with every other use
+        // a direct call. Reject aliases, writes and unrelated same-name bindings.
         let function = unwrap(function);
         let root = match function.kind() {
             "identifier" => function,
@@ -379,6 +379,7 @@ impl<'w> Document<'w, '_> {
             },
             _ => return Ok(None),
         };
+        let mut transport_binding = None;
         let mut stack = vec![self.root];
         while let Some(part) = stack.pop() {
             budget.step(1)?;
@@ -387,6 +388,27 @@ impl<'w> Document<'w, '_> {
                 "identifier" | "shorthand_property_identifier_pattern"
             ) && self.text(part) == self.text(root)
             {
+                if matches!(form, Form::Wrapper(_))
+                    && part.parent().is_some_and(|parent| {
+                        parent.kind() == "variable_declarator"
+                            && parent.child_by_field_name("name") == Some(part)
+                            && parent.child_by_field_name("value").is_some()
+                            && parent.end_byte() <= declaration.start_byte()
+                            && parent.parent().and_then(|p| p.parent()).is_some_and(|scope| {
+                                scope.start_byte() <= root.start_byte()
+                                    && root.end_byte() <= scope.end_byte()
+                            })
+                            && parent
+                                .parent()
+                                .and_then(|p| p.child(0))
+                                .is_some_and(|keyword| keyword.kind() == "const")
+                    })
+                {
+                    if transport_binding.replace(part).is_some() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 let target = match part.parent() {
                     Some(parent)
                         if parent.kind() == "member_expression"
@@ -1201,7 +1223,7 @@ fn router() -> Router { Router::new().route("/api/{*rest}", get(h)) }
     }
 
     #[test]
-    fn herdr_mod_checkout_sequence_rejects_bound_transport() {
+    fn herdr_mod_checkout_sequence_uses_the_literal_suffix() {
         let client = include_str!("../../herdr-mod/src/client.js");
         let found = run(&[
             (
@@ -1213,15 +1235,16 @@ fn router() -> Router {
             ),
             ("herdr-mod/src/client.js", client),
         ]);
-        // The real request is a locally bound transport selector, not an
-        // unbound transport. Its spelling must not authorize propagation.
+        // A unique const transport selector is allowed for named wrappers.
         assert!(client.contains("const request = viaExec ? viaCli : viaFetch;"));
-        assert!(client.contains("checkout(rootKey, \"sequence\","));
-        assert!(found.calls.iter().all(|call| {
-            !client[call.range.start..call.range.end]
+        let (call, matched) = found.calls.iter().zip(&found.matched).find(|(call, _)| {
+            client[call.range.start..call.range.end]
                 .starts_with("checkout(rootKey, \"sequence\",")
-        }));
-        assert!(found.matched.iter().all(Option::is_none));
+        }).expect("source-proven checkout call site");
+        assert_eq!(call.path_template.as_deref(), Some("/api/checkouts/{}/sequence"));
+        // Supplied body leaves the method unreadable; neither verb may match.
+        assert_eq!(call.method, None);
+        assert!(matched.is_none());
         // Retain the pre-existing direct body evidence; rejecting propagation
         // must not make the test pass merely because extraction found nothing.
         assert!(found.calls.iter().any(|call| {
