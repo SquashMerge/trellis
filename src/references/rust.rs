@@ -5,6 +5,7 @@ use super::*;
 
 mod digest;
 pub(super) mod kept;
+pub(super) mod reach;
 
 type RouteKey = (usize, String);
 type Route = BTreeSet<RouteKey>;
@@ -4175,6 +4176,16 @@ pub(super) fn extract(
 ) -> Result<Vec<RawSite>> {
     let mut result = Vec::new();
     walk(tree.root_node(), check, &mut |node, check| {
+        // #1271: a `#[path]` module and an `include!` reach a module by its file path.
+        let reach = match node.kind() {
+            "attribute_item" => reach::path_attribute(doc, node),
+            "macro_invocation" => reach::include(doc, node),
+            _ => None,
+        };
+        if let Some(site) = reach {
+            ensure!(result.len() < SITES, "bounded_work: reference site count");
+            result.push(site);
+        }
         if opaque(node) {
             return Ok(true);
         }

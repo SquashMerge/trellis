@@ -884,6 +884,9 @@ mod dependency_declarations_tests;
 mod non_production_tests;
 
 #[cfg(test)]
+mod path_reach_tests;
+
+#[cfg(test)]
 mod unassigned_tests;
 
 #[cfg(test)]
