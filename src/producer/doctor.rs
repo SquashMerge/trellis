@@ -524,16 +524,20 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
 
 /// Fill each producer's `coverageWarning` from the run records of the checkout at
 /// `workspace`, read from its producer state without the daemon or the index. State that
-/// cannot be read adds nothing: doctor still reports.
+/// cannot be read adds nothing: doctor still reports. The records are read from storage, which
+/// owns them and executes nothing, not through a producer sibling: doctor reaches only
+/// detection and the profiles (`producer_spawn_inventory`).
 pub fn add_checkout_coverage(report: &mut Report, workspace: &Path) {
-    let runs = (|| -> anyhow::Result<Vec<super::state::RunRecord>> {
+    let runs = (|| -> anyhow::Result<Vec<crate::store::producer_state::RunRecord>> {
         use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
         let roots = TopologyRoots::production()?;
         let identity = WorkspaceIdentity::discover_unattached(Some(workspace), workspace)?;
-        Ok(match super::state::StateDir::existing(&roots, &identity)? {
-            Some(state) => state.runs()?,
-            None => Vec::new(),
-        })
+        Ok(
+            match crate::store::producer_state::StateDir::existing(&roots, &identity)? {
+                Some(state) => state.runs()?,
+                None => Vec::new(),
+            },
+        )
     })()
     .unwrap_or_default();
     add_coverage(report, &runs);
@@ -541,7 +545,7 @@ pub fn add_checkout_coverage(report: &mut Report, workspace: &Path) {
 
 /// Fill each producer's `coverageWarning` from the checkout's run records, newest first
 /// (#1511): the warning of its newest imported run. Records that cannot be read add nothing.
-pub fn add_coverage(report: &mut Report, runs: &[super::state::RunRecord]) {
+pub fn add_coverage(report: &mut Report, runs: &[crate::store::producer_state::RunRecord]) {
     for entry in &mut report.producers {
         entry.coverage_warning = runs
             .iter()
