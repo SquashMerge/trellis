@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1376 rulings (part 2 as a `patch` input on `trellis_rules_diff` and `trellis rules diff --patch`; design questions 2–12 as recommended), with the review-time refinements (base64 CLI transport, ignore-file refusal, server-owned diagnostics) confirmed in review, as confirmed in Prime's source review.
 - **Amends:** [MCP read-only pilot: first-release wire contract](../../mcp-readonly-pilot-contract.md#mcp-read-only-pilot-first-release-wire-contract), [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129)
 
-`toolVersion` is **45** (previously 42, #1273; 43 and 44 are taken by changes in flight).
+`toolVersion` is **45** (previously 44, #1270).
 The other fourteen tools, their schemas and their answers are unchanged.
 
 - **Input.** `trellis_rules_diff` takes exactly one of `base` and `patch`:
@@ -48,5 +48,5 @@ and is the base the patch's rules hunks apply to.
   `patch` input and its exclusivity, the `proposal` output object, the `patch_conflict` code
   and the description sentence.
 - **The frames.** With the largest request ID, the modern `tools/list` frame grows from
-  239,893 to 240,790 bytes, and the legacy frame from 239,836 to 240,733: 13,162 bytes under
+  240,126 to 241,023 bytes, and the legacy frame from 240,069 to 240,966: 12,929 bytes under
   the 253,952-byte budget ([#1376 part 1](1376-rules-for.md#budget)).

@@ -336,6 +336,9 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         prefix["data"]["semanticBases"] = json!(bases);
         prefix["data"]["coverage"] = json!(coverage.into_values().collect::<Vec<_>>());
         prefix["data"]["provenance"] = json!(proofs);
+        // #944: compact lists only the searched language's scope row; the full answer
+        // lists all five, whatever the prefix.
+        prefix["data"]["scopeCoverage"] = page["data"]["scopeCoverage"].clone();
         prefix["truncationReason"] = json!("response_bytes");
         prefix
     };
@@ -433,7 +436,12 @@ fn compact_fits_twenty_semantic_callers_under_25_kib() {
     // Twenty full callers overflow the cap; compact returns them all.
     assert_eq!(full["truncationReason"], "response_bytes");
     assert_eq!(page["truncationReason"], "limit");
-    assert_eq!(page["data"]["scopeCoverage"], full["data"]["scopeCoverage"]);
+    // #944: compact keeps only the searched language's scope row.
+    assert_eq!(full["data"]["scopeCoverage"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        page["data"]["scopeCoverage"],
+        json!([full["data"]["scopeCoverage"][1]])
+    );
 }
 
 /// #665: a rooted graph in the live shape of `DaemonState::enqueue_index`. The root
@@ -1548,4 +1556,220 @@ fn coverage_document_page_fits_the_final_answer_with_search_configuration() {
         .len();
     assert!(early_shown > shown, "{early_shown}");
     assert!(line_bytes(&id, &early_final, true) > target);
+}
+
+/// The complete JSON-RPC line of one tool's envelope, as the byte fit counts it.
+fn tool_frame_bytes(name: &str, envelope: &Value) -> usize {
+    let frame = json!({"jsonrpc":"2.0","id":1,
+        "result":crate::mcp::tools::result(name, envelope.clone(), true)});
+    serde_json::to_vec(&frame).unwrap().len() + 1
+}
+
+/// What compact sent before #944 for the same emitted prefix: the full answer without
+/// its proof detail (#528), so with the hints, site labels and every scope row.
+fn compact_before_944(full: &Value, items: &str) -> Value {
+    let mut before = full.clone();
+    super::compact_data(&mut before["data"], items);
+    before
+}
+
+/// #944: `calls` syntax-only calls in the shape of `run_call`'s, one owner calling the
+/// generic names that swamped the dogfood answer, each with eight same-name native
+/// declarations elsewhere as hints and more left unexamined.
+fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines {
+    use crate::store::mcp_read::{
+        McpOutgoingCall, McpOutgoingCallWithLines, McpOutgoingCandidate, McpOutgoingWithLines,
+    };
+    const NAMES: [&str; 8] = [
+        "new", "default", "clone", "parent", "join", "push", "len", "map_err",
+    ];
+    let owner_path = "src/mcp/projection.rs";
+    let owner = declaration(owner_path, 0, "run_call", 100);
+    let selected = McpDeclarationWithLines {
+        selected: McpDeclaration {
+            declaration: owner.clone(),
+            content_hash: hex(7, 64),
+            coverage: vec![native_coverage(owner_path)],
+            provenance: vec![native_proof(owner_path, 0)],
+            pin: serde_json::from_value(json!({
+                "indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":6}))
+            .unwrap(),
+        },
+        source: McpItemSource {
+            stable_lookup_key: Some("src/mcp/projection.rs::run_call".into()),
+            document: version(owner_path, 0),
+            lines: Some(McpLines {
+                start: 2158,
+                end: 2248,
+            }),
+        },
+    };
+    let calls = (0..calls)
+        .map(|i| {
+            let name = NAMES[i % NAMES.len()];
+            let start = 200 + 40 * i;
+            let call: crate::native_evidence::Call = serde_json::from_value(json!({
+                "id":format!("occ:v2:{}", hex(i + 3, 32)),"ownerSyntaxId":owner.syntax_id,
+                "ordinal":i,"document":document(owner_path),"revisionId":REVISION,
+                "range":{"start":start,"end":start + 30},
+                "calleeRange":{"start":start + 10,"end":start + 10 + name.len()},
+                "spelling":name,"regionIds":[],
+                "provenanceId":format!("native-proof:v1:{}", hex(7, 64))}))
+            .unwrap();
+            let hints: Vec<(String, usize)> = (0..8)
+                .map(|j| {
+                    let file = 100 + (i % NAMES.len()) * 8 + j;
+                    (format!("src/module_{j}/{name}_impl.rs"), file)
+                })
+                .collect();
+            McpOutgoingCallWithLines {
+                selected: McpOutgoingCall {
+                    call,
+                    content_hash: hex(7, 64),
+                    callee_text: Some(name.into()),
+                    callee_text_truncated: false,
+                    candidates: hints
+                        .iter()
+                        .map(|(path, file)| McpOutgoingCandidate {
+                            declaration: declaration(path, *file, name, 1000 * file),
+                            coverage: native_coverage(path),
+                            provenance: native_proof(path, *file),
+                        })
+                        .collect(),
+                    omitted: Some(12),
+                },
+                source: McpItemSource {
+                    stable_lookup_key: None,
+                    document: version(owner_path, 0),
+                    lines: Some(McpLines {
+                        start: 2160 + i as u64,
+                        end: 2160 + i as u64,
+                    }),
+                },
+                candidate_documents: hints
+                    .iter()
+                    .map(|(path, file)| version(path, *file))
+                    .collect(),
+            }
+        })
+        .collect();
+    McpOutgoingWithLines {
+        owner: selected,
+        calls,
+        has_more: false,
+        external_omitted: None,
+    }
+}
+
+fn project_outgoing(calls: usize, compact: bool) -> Value {
+    super::outgoing(
+        &json!(1),
+        outgoing_answer(calls),
+        &crate::store::McpSemantic::syntax_only(crate::graph_query::NO_PRODUCER_NOTE, calls),
+        &Default::default(),
+        compact,
+        std::path::Path::new("/Users/someone/projects/trellis"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// #944: per field, compact outgoing calls leave out the byte-offset site label and the
+/// optional name hints the full answer carries; everything else about each call, the
+/// warnings and completeness are the full answer's, and the document table lists only
+/// the calls' own document.
+#[test]
+fn compact_outgoing_drops_site_labels_and_name_hints() {
+    for calls in [crate::mcp::CALL_DEFAULT_LIMIT, 50] {
+        let full = project_outgoing(calls, false);
+        let compact = project_outgoing(calls, true);
+        let full_calls = full["data"]["calls"].as_array().unwrap();
+        let compact_calls = compact["data"]["calls"].as_array().unwrap();
+        assert_eq!(full_calls.len(), calls);
+        assert_eq!(compact_calls.len(), calls);
+        for (full_call, compact_call) in full_calls.iter().zip(compact_calls) {
+            let label = full_call["displayKey"].as_str().unwrap();
+            assert!(
+                label.starts_with("src/mcp/projection.rs#run_call@byte:"),
+                "{label}"
+            );
+            assert!(full_call["nativeCandidates"].is_object());
+            let mut kept = full_call.as_object().unwrap().clone();
+            for field in [
+                "displayKey",
+                "nativeCandidates",
+                "doc",
+                "binding",
+                "semanticBasisRef",
+            ] {
+                kept.remove(field);
+            }
+            let mut compact_fields = compact_call.as_object().unwrap().clone();
+            assert_eq!(compact_fields.remove("doc"), Some(json!(0)));
+            assert_eq!(compact_fields, kept, "calls={calls}");
+        }
+        assert_eq!(
+            compact["data"]["documents"],
+            json!([{"ref":0,"document":document("src/mcp/projection.rs"),
+                "revisionId":REVISION,"contentHash":hex(7, 64),
+                "provenanceId":format!("native-proof:v1:{}", hex(7, 64))}])
+        );
+        for field in [
+            "warnings",
+            "partial",
+            "truncated",
+            "truncationReason",
+            "semanticStatus",
+        ] {
+            assert_eq!(compact[field], full[field], "{field}");
+        }
+    }
+    // The default page fills hints to the page target; fifty calls leave none room.
+    let full = project_outgoing(crate::mcp::CALL_DEFAULT_LIMIT, false);
+    assert!(
+        full["data"]["calls"][0]["nativeCandidates"]["items"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 1
+    );
+    assert!(full["data"]["documents"].as_array().unwrap().len() > 1);
+}
+
+/// #944: the bytes compact calls save on realistic shapes. Outgoing: the default page,
+/// whose hints fill the page target, and fifty calls, which leave hints no room but still
+/// carry a label and an empty hint list each. Incoming: a default page of semantic Rust
+/// callers, which no longer repeat four empty language rows.
+#[test]
+fn compact_call_lists_are_smaller_than_before() {
+    for calls in [crate::mcp::CALL_DEFAULT_LIMIT, 50] {
+        let full = project_outgoing(calls, false);
+        let before = tool_frame_bytes(
+            "trellis_outgoing_calls",
+            &compact_before_944(&full, "calls"),
+        );
+        let after = tool_frame_bytes("trellis_outgoing_calls", &project_outgoing(calls, true));
+        eprintln!("#944 outgoing {calls} calls: before {before} B, after {after} B");
+        assert!(after * 100 <= before * 85, "{calls}: {after} vs {before}");
+        assert!(
+            before - after >= 100 * calls,
+            "{calls}: {after} vs {before}"
+        );
+    }
+    // The full answer fits the default page, so both modes emit the same callers.
+    let callers = crate::mcp::CALL_DEFAULT_LIMIT;
+    let full = project(callers, false);
+    assert_eq!(full["data"]["callers"].as_array().unwrap().len(), callers);
+    let before = tool_frame_bytes(
+        "trellis_incoming_calls",
+        &compact_before_944(&full, "callers"),
+    );
+    let after = tool_frame_bytes("trellis_incoming_calls", &project(callers, true));
+    eprintln!("#944 incoming {callers} callers: before {before} B, after {after} B");
+    let row = serde_json::to_vec(&full["data"]["scopeCoverage"][0])
+        .unwrap()
+        .len();
+    assert!(before - after >= 4 * row, "{after} vs {before}");
 }

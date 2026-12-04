@@ -246,13 +246,13 @@
     {
       "name": "scip-java",
       "status": "recorded",
-      "version": "0.12.3",
+      "version": "0.0.0-SNAPSHOT",
       "installedAtCapture": true,
-      "capturedOn": "2026-09-27",
-      "installMethod": "coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java",
-      "artifactDigest": "sha256:5bef376c8960f1b25fcbf1156bb3f61b4d3f338d94b6bbd1a474d2db957a36ff",
-      "executableHash": "5bef376c8960f1b25fcbf1156bb3f61b4d3f338d94b6bbd1a474d2db957a36ff",
-      "runtime": "coursier-managed Temurin javac selected by the build config jvm field: 17.0.20.1 by default, 25.0.4.1 verified with jvm 25; system OpenJDK 25.0.3",
+      "capturedOn": "2026-12-04",
+      "installMethod": "https://github.com/scip-code/scip-java/releases/download/v0.14.2/scip-java-v0.14.2",
+      "artifactDigest": "sha256:6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
+      "executableHash": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
+      "runtime": "scip-java 0.14.2 (org.scip-code:scip-java), upstream's release launcher, one file for every target; it reports its version as 0.0.0-SNAPSHOT (an upstream packaging defect), which is the pinned version text; runs on the JDK Trellis resolves and passes as JAVA_HOME",
       "positionEncoding": "utf16"
     },
     {

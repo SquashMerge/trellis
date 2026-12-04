@@ -1,6 +1,6 @@
 use super::detect::{
-    Declared, Environment, Exe, SitePackages, Unavailable, resolve, resolve_base, resolve_rust_on,
-    rustup_toolchain, site_packages,
+    Declared, Environment, Exe, SitePackages, Unavailable, UnavailableKind, release_major, resolve,
+    resolve_base, resolve_build_tool, resolve_rust_on, rustup_toolchain, select_jdk, site_packages,
 };
 use super::profiles::{Stub, Target};
 use super::{ProducerName, TrustProfile};
@@ -301,17 +301,27 @@ fn site_packages_of_a_venv_or_an_interpreters_prefix() {
     assert_eq!(site_packages(&in_venv), None);
 }
 
+/// A JDK home at `dir` whose `release` names `version`.
+fn jdk(dir: &Path, version: &str) -> PathBuf {
+    write_exe(&dir.join("bin/java"), &MACHO);
+    fs::write(
+        dir.join("release"),
+        format!("IMPLEMENTOR=\"Test\"\nJAVA_VERSION=\"{version}\"\n"),
+    )
+    .unwrap();
+    fs::canonicalize(dir).unwrap()
+}
+
 #[test]
 fn scip_java_verifies_the_executable_hash() {
     let tmp = tempfile::tempdir().unwrap();
     let launcher = tmp.path().join("bin/scip-java");
     write_exe(&launcher, b"launcher bytes");
-    let jdk = tmp.path().join("jdk");
-    write_exe(&jdk.join("bin/java"), &MACHO);
+    let home = jdk(&tmp.path().join("jdk"), "21.0.5");
     let path = format!(
         "{}:{}",
         launcher.parent().unwrap().display(),
-        jdk.join("bin").display()
+        home.join("bin").display()
     );
     let declared = declared(&path, tmp.path());
     let mut pinned = pin(ProducerName::ScipJava);
@@ -323,11 +333,112 @@ fn scip_java_verifies_the_executable_hash() {
     pinned.executable_hash = hex::encode(Sha256::digest(b"launcher bytes"));
     let found = resolve_base(target, &pinned, &declared, None, None).unwrap();
     assert_eq!(found.verification.method, "executableSha256");
-    assert_eq!(found.java.as_ref().unwrap().dir, jdk.join("bin"));
-    assert!(found.java_home.is_none());
-    fs::write(jdk.join("release"), "JAVA_VERSION=17\n").unwrap();
-    let found = resolve_base(target, &pinned, &declared, None, None).unwrap();
-    assert_eq!(found.java_home, Some(fs::canonicalize(&jdk).unwrap()));
+    assert_eq!(found.java.as_ref().unwrap().dir, home.join("bin"));
+    assert_eq!(found.java_home, Some(home));
+}
+
+/// #1510: with no JDK at `JAVA_HOME` or on the declared PATH, a verified scip-java is a typed
+/// prerequisite failure. A `java` outside any JDK home, like macOS's `/usr/bin/java` stub, is
+/// not a JDK.
+#[test]
+fn scip_java_without_a_jdk_is_a_typed_prerequisite_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let launcher = tmp.path().join("bin/scip-java");
+    write_exe(&launcher, b"launcher bytes");
+    write_exe(&tmp.path().join("stub/java"), b"#!/bin/sh\n");
+    let path = format!(
+        "{}:{}",
+        launcher.parent().unwrap().display(),
+        tmp.path().join("stub").display()
+    );
+    let mut pinned = pin(ProducerName::ScipJava);
+    pinned.executable_hash = hex::encode(Sha256::digest(b"launcher bytes"));
+    let target = Target::Real(ProducerName::ScipJava);
+    let error =
+        resolve_base(target, &pinned, &declared(&path, tmp.path()), None, None).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert_eq!(
+        error.0,
+        "no JDK: set JAVA_HOME or put a JDK's java on the declared PATH"
+    );
+    assert!(
+        error
+            .into_error()
+            .to_string()
+            .starts_with("producer_unavailable: no JDK")
+    );
+}
+
+fn declared_with_java_home(path: &str, home: &Path, java_home: &Path) -> Declared {
+    Declared::new(&Environment {
+        path: path.to_owned(),
+        home: home.display().to_string(),
+        java_home: Some(java_home.display().to_string()),
+        ..Environment::default()
+    })
+    .unwrap()
+}
+
+/// #1510: the configured `JAVA_HOME` wins over the PATH; a declared toolchain picks the first
+/// JDK of its release, `JAVA_HOME` first; a toolchain no JDK has, or a `JAVA_HOME` that is not
+/// a JDK, is a typed prerequisite failure.
+#[test]
+fn the_jdk_is_the_toolchain_s_then_java_home_then_the_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jdk17 = jdk(&tmp.path().join("jdk17"), "17.0.12");
+    let jdk21 = jdk(&tmp.path().join("jdk21"), "21.0.5");
+    let jdk25 = jdk(&tmp.path().join("jdk25"), "25.0.3");
+    let path = format!(
+        "{}:{}",
+        jdk21.join("bin").display(),
+        jdk25.join("bin").display()
+    );
+    let on_path = declared(&path, tmp.path());
+    assert_eq!(select_jdk(&on_path, None).unwrap().home, jdk21);
+    assert_eq!(select_jdk(&on_path, Some(25)).unwrap().home, jdk25);
+    assert_eq!(select_jdk(&on_path, Some(21)).unwrap().major, Some(21));
+
+    let configured = declared_with_java_home(&path, tmp.path(), &jdk17);
+    assert_eq!(select_jdk(&configured, None).unwrap().home, jdk17);
+    assert_eq!(select_jdk(&configured, Some(25)).unwrap().home, jdk25);
+    let error = select_jdk(&configured, Some(11)).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert!(
+        error.0.starts_with("no JDK 11, the Gradle toolchain"),
+        "{error}"
+    );
+
+    let not_a_jdk = declared_with_java_home(&path, tmp.path(), tmp.path());
+    let error = select_jdk(&not_a_jdk, None).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert!(error.0.contains("is not a JDK"), "{error}");
+}
+
+#[test]
+fn a_release_file_names_the_feature_release() {
+    assert_eq!(release_major("JAVA_VERSION=\"21.0.5\"\n"), Some(21));
+    assert_eq!(release_major("A=1\nJAVA_VERSION=\"25\"\n"), Some(25));
+    assert_eq!(release_major("JAVA_VERSION=\"1.8.0_402\"\n"), Some(8));
+    assert_eq!(release_major("JAVA_VERSION=\"26-ea\"\n"), Some(26));
+    assert_eq!(release_major("IMPLEMENTOR=\"x\"\n"), None);
+}
+
+/// #1510: a trusted scip-java run without a wrapper takes `gradle` or `mvn` from the declared
+/// PATH, recorded as a runtime executable; without one it is a typed prerequisite failure.
+#[test]
+fn a_build_tool_resolves_on_the_declared_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_exe(&tmp.path().join("tools/gradle"), b"#!/bin/sh\n");
+    let declared = declared(&tmp.path().join("tools").display().to_string(), tmp.path());
+    let gradle = resolve_build_tool("gradle", &declared).unwrap();
+    assert_eq!(gradle.name, "gradle");
+    assert_eq!(gradle.exe.dir, tmp.path().join("tools"));
+    let error = resolve_build_tool("mvn", &declared).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert_eq!(
+        error.0,
+        "no mvn wrapper in the checkout and no mvn on the declared PATH"
+    );
 }
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -506,6 +617,14 @@ fn environment_is_bounded_and_defaults_come_from_home() {
         "/home/dev/.cache/coursier/v1"
     };
     assert_eq!(declared.coursier_cache, Path::new(coursier));
+    // #1510: the Trellis-owned Gradle and Maven homes live beside the Coursier caches.
+    let producers = if cfg!(target_os = "macos") {
+        "/home/dev/Library/Caches/Trellis/producers"
+    } else {
+        "/home/dev/.cache/trellis/producers"
+    };
+    assert_eq!(declared.build_tool_home, Path::new(producers));
+    assert_eq!(declared.java_home, None);
 
     let long = Environment {
         path: "/a:".repeat(129),
@@ -522,6 +641,11 @@ fn environment_is_bounded_and_defaults_come_from_home() {
         ..good.clone()
     };
     assert!(relative_home.validate().is_err());
+    let relative_java_home = Environment {
+        java_home: Some("jdk".into()),
+        ..good.clone()
+    };
+    assert!(relative_java_home.validate().is_err());
     let relative_cache = Environment {
         cargo_home: Some("cargo".into()),
         ..good

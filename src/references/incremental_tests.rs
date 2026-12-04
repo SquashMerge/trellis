@@ -1180,9 +1180,18 @@ fn a_reused_callers_classes_follow_a_changed_supertype_document() {
     let classes = |base: &ReferenceBase, snapshot: &Snapshot| {
         let oracle = crate::rules::call_oracle_for_tests(snapshot);
         let projection = base
-            .select_classified(&[], None, None, &[], 5, Some(oracle.as_ref()), &mut || {
-                Ok(())
-            })
+            .select_classified(
+                &[],
+                None,
+                None,
+                &[],
+                5,
+                SiteRules {
+                    calls: Some(oracle.as_ref()),
+                    paths: &[],
+                },
+                &mut || Ok(()),
+            )
             .unwrap();
         let calls = projection.calls.unwrap();
         let (index, _) = projection.data["production"]
