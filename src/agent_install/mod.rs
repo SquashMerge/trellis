@@ -574,16 +574,25 @@ fn claude_imports(text: &str) -> Vec<String> {
 }
 
 /// `text` (one paragraph) with its code spans blanked. A backtick run opens a span closed by
-/// the next run of exactly the same length; with none, the run is literal. A backslash before
-/// a backtick escapes it.
+/// the next run of exactly the same length; with none, the run is literal. A backtick after
+/// an odd run of backslashes is escaped and opens nothing; backslash escapes don't apply
+/// inside a span.
 fn outside_code_spans(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < chars.len() {
-        if chars[at] == '\\' && chars.get(at + 1) == Some(&'`') {
-            out.push_str("\\`");
-            at += 2;
+        // Outside a span, a backslash escapes the next character, so a backtick is escaped
+        // only after an odd run of backslashes (`\\` is an escaped backslash). Inside a span
+        // backslashes are literal; the search below skips spans whole, so it never sees them.
+        if chars[at] == '\\' {
+            let run = chars[at..].iter().take_while(|c| **c == '\\').count();
+            out.extend(std::iter::repeat_n('\\', run));
+            at += run;
+            if run % 2 == 1 && chars.get(at) == Some(&'`') {
+                out.push('`');
+                at += 1;
+            }
             continue;
         }
         if chars[at] != '`' {

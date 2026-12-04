@@ -45,7 +45,8 @@ row to it, and this rule bounds what they may write instead.
   (such as each OpenCode config), not only the one install prefers. Uninstall removes Trellis
   entries from all of them, and from every route install may have used (Claude Code's `AGENTS.md` block and `.claude/rules/trellis.md`). Claude's routing
   counts `CLAUDE.md` files above the checkout and reads imports as Claude does (CommonMark code
-  spans, which may cross line endings within a paragraph, and fences skipped); an import it can't prove routes Claude to the owned rules file,
+  spans, which may cross line endings within a paragraph, and fences skipped; a backtick
+  after an odd run of backslashes is escaped); an import it can't prove routes Claude to the owned rules file,
   which always loads. Where client behaviour depends on what the files can't show (a client
   version or setting), doctor says so.
 - **No command from a config file.** They, and `trellis doctor`, never execute a command read

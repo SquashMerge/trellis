@@ -760,8 +760,14 @@ fn claude_imports_skip_code_spans_of_any_length_and_fences() {
         // ... but not across a blank line, which ends the paragraph: the opening run is
         // literal and the import is real.
         ("Mention ``\n\n@AGENTS.md\n\n`` later\n", true),
-        // An escaped backtick opens nothing.
+        // An escaped backtick opens nothing ...
         ("\\`x @AGENTS.md\n", true),
+        // ... but backslashes pair up: only an odd run escapes the backtick (Prime's probe).
+        ("\\` @AGENTS.md `\n", true),
+        ("\\\\` @AGENTS.md `\n", false),
+        ("\\\\\\` @AGENTS.md `\n", true),
+        // Backslashes inside a span are literal: this span closes on the last backtick.
+        ("`a \\` @AGENTS.md\n", true),
         // An indented line continuing a paragraph is still text.
         ("Read this:\n    @AGENTS.md\n", true),
     ] {
@@ -785,6 +791,29 @@ fn claude_imports_skip_code_spans_of_any_length_and_fences() {
         &world.request(Action::Install, &[Client::Claude]),
     );
     assert_eq!(changed(&plan), [".mcp.json", "trellis.md"]);
+
+    // One, two and three backslashes before the backtick, through routing and doctor's
+    // import check: only an even run leaves the backtick to open a span around the import.
+    for (backslashes, imports) in [(1, true), (2, false), (3, true)] {
+        let text = format!("{}` @AGENTS.md `\n", "\\".repeat(backslashes));
+        world.write("CLAUDE.md", &text);
+        assert_eq!(
+            claude_imports_agents_md(&world.checkout, &world.env.home),
+            imports,
+            "{text:?}"
+        );
+        assert_eq!(
+            claude_reads_agents_md(&world.checkout, &world.env.home),
+            imports,
+            "{text:?}"
+        );
+        let plan = super::plan(
+            &world.env,
+            &world.request(Action::Install, &[Client::Claude]),
+        );
+        let route = if imports { "AGENTS.md" } else { "trellis.md" };
+        assert_eq!(changed(&plan), [".mcp.json", route], "{text:?}");
+    }
 
     // The multiline span (the bot's and Prime's probe), through routing and doctor.
     world.write("CLAUDE.md", "Mention ``\n@AGENTS.md\n`` only.\n");
