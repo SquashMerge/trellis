@@ -666,4 +666,15 @@ fn names_a_document_reads_only_up_to_the_first_document() {
         &header[..header.len() - 1]
     )));
     assert!(!batch::names_a_document(&write("group.scip", &[0x0b])));
+    // A document length past 64 bits (2^64 + 3) is not read as its low bits (3).
+    let mut overflow = header.clone();
+    overflow.extend_from_slice(&[
+        0x12, 0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+    ]);
+    overflow.extend_from_slice(&[0x0a, 0x01, b'a']);
+    assert!(!batch::names_a_document(&write("overflow.scip", &overflow)));
+    // The same frame with its true length names a document.
+    let mut honest = header.clone();
+    honest.extend_from_slice(&[0x12, 0x03, 0x0a, 0x01, b'a']);
+    assert!(batch::names_a_document(&write("honest.scip", &honest)));
 }

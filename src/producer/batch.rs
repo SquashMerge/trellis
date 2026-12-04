@@ -174,11 +174,15 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
 /// is not well-formed up to there, names none.
 pub fn names_a_document(path: &Path) -> bool {
     use std::io::{BufReader, Read, Seek, SeekFrom};
+    /// A varint, refused as [`varint`] refuses it: past 64 bits, or more than ten bytes.
     fn varint(reader: &mut impl Read) -> Option<u64> {
         let mut value = 0_u64;
         for shift in (0..64).step_by(7) {
             let mut byte = [0_u8];
             reader.read_exact(&mut byte).ok()?;
+            if shift == 63 && byte[0] > 1 {
+                return None;
+            }
             value |= u64::from(byte[0] & 0x7f) << shift;
             if byte[0] & 0x80 == 0 {
                 return Some(value);
