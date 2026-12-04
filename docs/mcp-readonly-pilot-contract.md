@@ -1112,6 +1112,7 @@ instance keeps exact `referenceCount`, status and constraints, and adds
 edges, instances or counts. An out-of-range integer fails `range_too_large`. The
 `trellis rules check` CLI keeps every evidence entry.
 *Amended by [#1266: explain takes any instance's destination](amendments/mcp-readonly-pilot-contract/1266-access-rule-destinations.md): `destination` is valid with any rule.*
+*Amended by [#1273: endpoint destinations in the rules tools](amendments/mcp-readonly-pilot-contract/1273-resource-destinations.md): `Destination` gains an endpoint variant, rule evidence a `request` and centralize instances `owners`; `toolVersion` 41.*
 
 **Paging (#448).** `paths` selects sources before anything is measured, so unrelated
 modules never consume response bytes. Each tool's arrays form one ordered sequence:

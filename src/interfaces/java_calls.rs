@@ -5,7 +5,7 @@ use super::calls::client_segments;
 use super::java::{Document, Views, unparenthesize};
 use super::routes::join;
 use super::rust_calls::{UNKNOWN, path};
-use super::{ClientCall, ClientPrefix, charge, test_span};
+use super::{CallRole, ClientCall, ClientPrefix, charge, test_file, test_span};
 use crate::references::{callers::Callers, walk, work::Work};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -21,6 +21,16 @@ const BOOT_CLIENT: [&str; 2] = [
     "org.springframework.boot.restclient",
 ];
 const VERBS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+
+/// A method written as an exact upper-case name: one of `VERBS`, or `TRACE` (#1273), which
+/// extraction keeps apart from the matched method.
+fn client_verb(name: &str) -> Option<&'static str> {
+    VERBS
+        .iter()
+        .copied()
+        .chain([super::TRACE])
+        .find(|verb| *verb == name)
+}
 /// The `RestTemplate` methods that take the URL first, and the method each sends.
 const REST_TEMPLATE: [(&str, &str); 10] = [
     ("getForObject", "GET"),
@@ -57,6 +67,7 @@ enum Base {
 pub(super) fn extract(
     clients: &[usize],
     views: &Views<'_>,
+    keep_tests: bool,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<ClientCall>> {
@@ -79,11 +90,20 @@ pub(super) fn extract(
             receivers: HashMap::new(),
         };
         let callers = Callers::new(view.doc, check)?;
+        let test_doc = test_file(view.doc);
         let mut calls = Vec::new();
         for node in sites {
             check()?;
             let range = Document::range(node);
-            if node.has_error() || test_span(view.doc, &range) {
+            if node.has_error() {
+                continue;
+            }
+            let role = if test_doc || test_span(view.doc, &range) {
+                CallRole::Test
+            } else {
+                CallRole::Production
+            };
+            if role != CallRole::Production && !keep_tests {
                 continue;
             }
             let Some((method, path, prefix)) = reader.call(node, work, check)? else {
@@ -95,6 +115,7 @@ pub(super) fn extract(
                 .iter()
                 .find(|call| call.range == range)
                 .map(|call| call.id.clone());
+            let (caller, caller_reason) = callers.get(call_id.as_deref(), &range);
             calls.push(ClientCall {
                 method: method.map(str::to_owned),
                 segments: path.as_deref().map(client_segments),
@@ -102,7 +123,10 @@ pub(super) fn extract(
                 prefix,
                 document: view.doc.key.clone(),
                 lines: view.lines.lines(&range),
-                caller: callers.get(call_id.as_deref(), &range).0,
+                caller,
+                caller_reason,
+                other_method: None,
+                role,
                 call_id,
                 range,
             });
@@ -238,7 +262,7 @@ impl<'a> Reader<'_, 'a> {
                     let verb = self
                         .view
                         .literal(*verb)
-                        .and_then(|text| VERBS.iter().copied().find(|v| *v == text.as_ref()));
+                        .and_then(|text| client_verb(text.as_ref()));
                     method.get_or_insert(verb);
                 }
                 (Some("uri"), [only]) => {
@@ -325,7 +349,7 @@ impl<'a> Reader<'_, 'a> {
         {
             return None;
         }
-        VERBS.iter().copied().find(|verb| *verb == field)
+        client_verb(field)
     }
 
     /// What a call's receiver reads as: a `RestTemplate` or `WebClient`, and its base.

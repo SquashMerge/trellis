@@ -58,6 +58,11 @@ fn selector(selector: &AccessSelector) -> Value {
         AccessSelector::Scope { language, scope } => {
             json!({"language":language,"npm_scope":scope})
         }
+        // #1273: an endpoint, as the rules file spells it.
+        AccessSelector::Endpoint {
+            method,
+            path_template,
+        } => json!({"resource":"endpoint","path_template":path_template,"method":method}),
     }
 }
 
