@@ -1019,8 +1019,9 @@ fn python_module_parts<'p>(roots: &[String], path: &'p str) -> Option<Vec<&'p st
 /// - **Ambiguous sources.** Two sources whose module paths meet (`pkg/foo.bar.py` and
 ///   `pkg/foo/bar.py`, `a/b.c-d.py` and `a/b/c-d.py`, a source under a root and one at the top
 ///   with the same path below it) would name one module. When exactly one of them (with its
-///   `.pyi` stub) is importable, every other gets a unique name no import can spell, derived
-///   from its path; otherwise all of them do. Admission binds that name to that document
+///   `.pyi` stub) is importable, every other gets its path-bound identity
+///   ([`crate::scip_raw::ambiguous_module_name`]), which holds a `/` no path-derived name can;
+///   otherwise all of them do. Admission binds that name to that document
 ///   alone, so the document is admitted under an identity nothing else has, and nothing
 ///   aliases. (Excluding it instead would leave a source with no claims, and the import then
 ///   asserts no external target in the language at all.)
@@ -1074,6 +1075,10 @@ pub fn pyrefly_module_names(
             .push(path);
     }
     let mut names: BTreeMap<&str, String> = BTreeMap::new();
+    // A source below `src` that the rule roots at the checkout: Pyrefly would name it from `src`.
+    let below_src = |path: &str| {
+        src && path.starts_with("src/") && crate::scip_raw::python_root(&roots, path).is_empty()
+    };
     for (module, stems) in &modules {
         let importable = |paths: &Vec<&str>| {
             python_module_parts(&roots, paths[0])
@@ -1086,11 +1091,13 @@ pub fn pyrefly_module_names(
                 .map(|(stem, _)| stem)
                 .collect();
             for (stem, paths) in stems {
-                if kept.len() == 1 && kept[0] == stem {
-                    continue;
-                }
                 for path in paths {
-                    names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+                    if kept.len() != 1 || kept[0] != stem {
+                        names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+                    } else if below_src(path) {
+                        // The importable one keeps its name, from the checkout.
+                        names.insert(path, module.clone());
+                    }
                 }
             }
             continue;
@@ -1099,17 +1106,18 @@ pub fn pyrefly_module_names(
             continue;
         };
         let parts = python_module_parts(&roots, paths[0]).unwrap_or_default();
-        // Pyrefly names a source below `src` from that root; one the rule roots at the checkout
-        // (`src/__init__.py`, `src/my-tool/x.py`) is named from there explicitly.
-        let below_src = src
-            && paths[0].starts_with("src/")
-            && crate::scip_raw::python_root(&roots, paths[0]).is_empty();
-        if parts
+        let plain = parts
             .iter()
-            .all(|part| part.is_ascii() && !part.contains('.'))
-            && (below_src || !parts.iter().all(|part| identifier(part)))
-        {
-            for path in paths {
+            .all(|part| part.is_ascii() && !part.contains('.'));
+        // Pyrefly names a source below `src` from that root, so one the rule roots at the
+        // checkout (`src/__init__.py`, `src/my-tool/x.py`, `src/foo.bar.py`) always gets an
+        // override: its checkout-relative name, or, when a component holds a `.`, its
+        // path-bound identity, since that dotted name could be another module's.
+        let below = below_src(paths[0]);
+        for path in paths {
+            if below && !plain {
+                names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+            } else if plain && (below || !parts.iter().all(|part| identifier(part))) {
                 names.insert(path, module.clone());
             }
         }

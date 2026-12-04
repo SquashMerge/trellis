@@ -490,6 +490,75 @@ fn pyrefly_ambiguous_modules(availability: Availability) -> Option<String> {
     Some(line)
 }
 
+/// Prime2 on #1514: a src layout (`src/keep.py`) whose dotted `src/foo.bar.py` Pyrefly would
+/// name `foo.bar` from `src`, as it names `foo/bar.py`, and a hyphenated file named like that
+/// source's path-bound identity. Every document is admitted, the caller binds only `foo/bar.py`,
+/// and its builtin call stays external.
+fn pyrefly_mixed_src_dotted(availability: Availability) -> Option<String> {
+    let lookalike = format!(
+        "{}.py",
+        trellis::scip_raw::ambiguous_module_name("src/foo.bar.py").replace('/', "-")
+    );
+    let lookalike_path = lookalike.clone();
+    let (coverage, calls) = pyrefly_imported(availability, move |root| {
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("pyproject.toml", "[project]\nname = \"mixed\"\n");
+        write("src/keep.py", "KEEP = 1\n");
+        write("src/foo.bar.py", "def pong():\n    return 2\n");
+        write("foo/__init__.py", "");
+        write("foo/bar.py", "def pong():\n    return 1\n");
+        write(&lookalike, "def ping():\n    return 3\n");
+        write("caller.py", "from foo.bar import pong\n\nprint(pong())\n");
+    })?;
+    for path in [
+        "src/keep.py",
+        "src/foo.bar.py",
+        "foo/__init__.py",
+        "foo/bar.py",
+        lookalike_path.as_str(),
+        "caller.py",
+    ] {
+        assert!(
+            coverage.contains(&(path.to_owned(), "complete".to_owned(), None)),
+            "{path}: {coverage:?}"
+        );
+    }
+    let from_caller: Vec<_> = calls
+        .iter()
+        .filter(|(caller, _, _)| caller == "caller.py")
+        .collect();
+    assert_eq!(
+        from_caller,
+        [
+            &("caller.py".to_owned(), "external".to_owned(), None),
+            &(
+                "caller.py".to_owned(),
+                "resolved".to_owned(),
+                Some("foo/bar.py".to_owned())
+            ),
+        ],
+        "{calls:?}"
+    );
+    let line = "E2E-EVIDENCE producer=pyrefly mixedSrcDotted=admitted lookalike=admitted callerBinds=foo/bar.py,builtins:external".to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn pyrefly_mixed_src_and_dotted_file_are_admitted() {
+    pyrefly_mixed_src_dotted(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn pyrefly_mixed_src_and_dotted_file_are_admitted_strict() {
+    assert!(pyrefly_mixed_src_dotted(Availability::Required).is_some());
+}
+
 #[test]
 fn pyrefly_ambiguous_modules_get_unique_identities() {
     pyrefly_ambiguous_modules(Availability::SkipIfUnavailable);

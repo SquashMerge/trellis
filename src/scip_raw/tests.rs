@@ -198,22 +198,41 @@ fn python_markers_bind_to_the_declared_module_root() {
     assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_some());
     occurrence.symbol = marker("pkg.a");
     assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_none());
-    // An ambiguous document's unique name binds to that document's path alone.
-    let unique = marker(&ambiguous_module_name("pkg/foo.bar.py"));
-    assert!(admitted_module_marker(
-        &flat,
-        "python",
-        "pkg/foo.bar.py",
-        &unique
-    ));
-    assert!(!admitted_module_marker(
-        &flat,
-        "python",
-        "pkg/foo/bar.py",
-        &unique
-    ));
-    assert!(module_marker_shape("python", "pkg/foo.bar.py", &unique));
-    assert!(!module_marker_shape("python", "pkg/foo/bar.py", &unique));
+    // An ambiguous document's path-bound identity binds to that document's path alone, and no
+    // path-derived name can be it: it holds a `/`.
+    let identity = ambiguous_module_name("pkg/foo.bar.py");
+    assert!(identity.starts_with("trellis-ambiguous/") && identity.len() == 50);
+    let unique = marker(&identity);
+    for (path, symbol, admitted) in [
+        ("pkg/foo.bar.py", unique.clone(), true),
+        ("pkg/foo/bar.py", unique.clone(), false),
+    ] {
+        assert_eq!(
+            admitted_module_marker(&flat, "python", path, &symbol),
+            admitted,
+            "{path}"
+        );
+        assert_eq!(
+            module_marker_shape("python", path, &symbol),
+            admitted,
+            "{path}"
+        );
+    }
+    // A hyphenated file named like that identity keeps its own natural name, which is not the
+    // identity and binds to it alone.
+    let lookalike = identity.replace('/', "-");
+    let lookalike_path = format!("{lookalike}.py");
+    for (path, symbol, admitted) in [
+        (lookalike_path.as_str(), marker(&lookalike), true),
+        (lookalike_path.as_str(), unique.clone(), false),
+        ("pkg/foo.bar.py", marker(&lookalike), false),
+    ] {
+        assert_eq!(
+            admitted_module_marker(&flat, "python", path, &symbol),
+            admitted,
+            "{path}"
+        );
+    }
     // The import's shape check, on admitted claims, accepts the path below any ancestor.
     assert!(module_marker_shape(
         "python",

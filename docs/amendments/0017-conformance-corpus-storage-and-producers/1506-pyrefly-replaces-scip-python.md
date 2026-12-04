@@ -62,7 +62,8 @@
    source, longest first, then `src` when the convention applies, then the checkout root, with
    Pyrefly's own search-path heuristics off, so Pyrefly's names and the rule agree. A source
    below `src` that the convention does not root there is named from the checkout through
-   `--module-names`. A declared root that holds a document wins over the convention.
+   `--module-names` (item 5's names below). A declared root that holds a document wins over
+   the convention.
 
    Pyrefly names a source no import can name `__unknown__`, so such documents share symbols
    and their marker names no document. The plan passes `--module-names` with a generated file:
@@ -72,10 +73,15 @@
    `pkg/foo/bar.py`; or a source under a root, `src` included, and one at the top with the same
    path below it)
    would name one module: when exactly one of them, with its `.pyi` stub, is importable, every
-   other gets a unique name no import can spell, `trellis-ambiguous-` and the first 32 hex
-   digits of the SHA-256 of its path; otherwise all of them do. Admission accepts that name as
-   a Python marker only for the document whose path it is derived from, so the document is
+   other gets its path-bound identity, `trellis-ambiguous/` and the first 32 hex digits of the
+   SHA-256 of its path; otherwise all of them do. A `/` can be in no path component, so no
+   import and no name derived from any path can be that identity. Admission accepts it as a
+   Python marker only for the document whose path it is derived from, so the document is
    admitted under an identity nothing else has, its symbols are its own, and nothing aliases.
+   A source below `src` that the convention roots at the checkout always gets an override,
+   since Pyrefly would name it from `src`: its checkout-relative name, or its path-bound
+   identity when a component holds a `.` (`src/foo.bar.py`, which Pyrefly would name
+   `foo.bar`).
    (Excluding such documents instead would leave a source with no claims, and the import then
    asserts no external target for any document of the language: on a 1,100-file project, eight
    colliding test files would have turned every external Python use into an unresolved one.)

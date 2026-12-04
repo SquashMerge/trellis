@@ -170,13 +170,15 @@ pub fn src_rooted(path: &str) -> bool {
     }
 }
 
-/// The module a Python source at `path` gets when its module path is ambiguous (#1506): `-`
-/// keeps any import from spelling it, and the hash of the path makes it the document's alone, so
-/// admission binds it to exactly that document.
+/// The module a Python source at `path` gets when no module name derived from its path is safe
+/// (#1506): `trellis-ambiguous/` and the first 32 hex digits of the SHA-256 of the path. A `/`
+/// can be in no path component, so no import, and no name the plan or Pyrefly derives from a
+/// path, can be this name; the hash makes it this document's alone, and admission binds it to
+/// exactly that document.
 pub fn ambiguous_module_name(path: &str) -> String {
     use sha2::{Digest, Sha256};
     format!(
-        "trellis-ambiguous-{}",
+        "trellis-ambiguous/{}",
         &hex::encode(Sha256::digest(path.as_bytes()))[..32]
     )
 }

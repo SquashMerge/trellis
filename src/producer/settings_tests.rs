@@ -1616,9 +1616,9 @@ fn pyrefly_module_names_never_alias_a_module() {
         (names, plan)
     };
     let ambiguous = |names: &Value, path: &str| {
-        names[path]
-            .as_str()
-            .is_some_and(|name| name.starts_with("trellis-ambiguous-") && name.len() == 50)
+        names[path].as_str().is_some_and(|name| {
+            name == crate::scip_raw::ambiguous_module_name(path) && name.contains('/')
+        })
     };
     // `pkg/foo.bar.py` and the importable `pkg/foo/bar.py`: the importable one keeps it.
     let (found, _) = names(
@@ -1675,6 +1675,36 @@ fn pyrefly_module_names_never_alias_a_module() {
     assert!(found.get("src/pkg/b.py").is_none(), "{found}");
     assert_eq!(found["src/__init__.py"], "src");
     assert_eq!(found["src/my-tool/x.py"], "src.my-tool.x");
+    // Prime2 on #1514: a src layout (`src/keep.py`) with a dotted `src/foo.bar.py`, which
+    // Pyrefly would name `foo.bar` from `src`, as it names `foo/bar.py`: it gets its path-bound
+    // identity; `foo/bar.py` keeps its own name.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/keep.py",
+            "src/foo.bar.py",
+            "foo/__init__.py",
+            "foo/bar.py",
+        ],
+    );
+    assert!(ambiguous(&found, "src/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // The path-bound identity is disjoint from every name a path gives: a hyphenated file named
+    // like another source's identity gets its own, different name.
+    let lookalike = crate::scip_raw::ambiguous_module_name("pkg/foo.bar.py").replace('/', "-");
+    let lookalike_path = format!("{lookalike}.py");
+    let (found, _) = names(
+        &[],
+        &[
+            "pkg/foo.bar.py",
+            "pkg/foo/bar.py",
+            "pkg/foo/__init__.py",
+            &lookalike_path,
+        ],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found[lookalike_path.as_str()], lookalike.as_str());
+    assert_ne!(found["pkg/foo.bar.py"], found[lookalike_path.as_str()]);
     // Under a declared `src` root, a source there and one at the top with the same path below
     // it meet; neither is preferred, so neither keeps the name.
     let src = [(
