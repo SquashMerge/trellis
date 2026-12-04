@@ -21197,7 +21197,7 @@
               "additionalProperties": false,
               "properties": {
                 "language": {
-                  "$ref": "#/$defs/Language"
+                  "const": "rust"
                 },
                 "package": {
                   "$ref": "#/$defs/Text"

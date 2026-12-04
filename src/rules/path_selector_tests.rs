@@ -259,6 +259,48 @@ fn a_reexport_stays_unknown_with_its_reason() {
     );
 }
 
+/// #1512 review: a re-export through an alias of a package path, and a `pub` glob through a
+/// crate-root alias (of the root or of a module below it), stay unknown with the re-export
+/// reason, never a generic one.
+#[test]
+fn a_reexport_through_an_alias_or_a_glob_stays_unknown_with_its_reason() {
+    for (platform, spelling) in [
+        (
+            "use std::fs as disk;\npub use disk as io;\n",
+            "crate::adapters::platform::io::read",
+        ),
+        (
+            "use std as s;\npub use s::*;\n",
+            "crate::adapters::platform::fs::read",
+        ),
+        (
+            "use std as s;\npub use s::fs::*;\n",
+            "crate::adapters::platform::read",
+        ),
+    ] {
+        let text = format!("pub fn f() {{\n    let _ = {spelling}(\"x\");\n}}\n");
+        let snapshot = crate_with(
+            &[("io", &text)],
+            &[
+                ("src/adapters/mod.rs", "pub mod platform;\n"),
+                ("src/adapters/platform.rs", platform),
+            ],
+        );
+        let data = no_io(&snapshot);
+        assert!(
+            rows(&data, "instances", RULE)
+                .iter()
+                .all(|(source, _, _)| source != "src/domain/io.rs"),
+            "{platform}: {data}"
+        );
+        assert_eq!(
+            reason(&snapshot, "src/domain/io.rs", spelling),
+            THROUGH_REEXPORT,
+            "{platform}"
+        );
+    }
+}
+
 #[test]
 fn a_macro_scope_stays_unknown_with_its_reason() {
     let text = "use std::fs;\npub fn f() {\n    unknown_macro!();\n    let _ = fs::read(\"x\");\n}\npub fn g() {\n    unknown_macro!();\n    let _ = std::fs::read(\"y\");\n}\n";
@@ -464,4 +506,24 @@ fn each_invalid_path_fails_at_its_key() {
     // A path that is not a list of strings is a decode error.
     let text = rule(&format!("{{{rust},path='fs'}}"), forbid);
     assert_eq!(invalid(&text).0, "schema");
+}
+
+#[test]
+fn a_unicode_identifier_segment_matches_its_site() {
+    // #1512 review: `x` and a combining acute accent is one XID identifier, in a selected path
+    // and in a site's path alike.
+    let text =
+        "pub fn f() {\n    let _ = std::fs::x\u{301}(\"x\");\n    let _ = std::fs::x(\"y\");\n}\n";
+    let data = check(
+        &format!(
+            "{LAYERS}[[access_rules]]\nid='r'\nselect=[{{language='rust',package='std',stdlib=true,path=['fs','x\u{301}']}}]\nforbid_from=['core']\n"
+        ),
+        &crate_with(&[("io", text)], &[]),
+    );
+    let found = row(&data, "r", "src/domain/io.rs", "std");
+    assert_eq!(
+        sites(found),
+        vec![(2, "std::fs::x\u{301}".into())],
+        "{data}"
+    );
 }

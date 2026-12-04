@@ -42,12 +42,18 @@ pub(crate) enum PathMatch {
 /// `super` and `Self`, which name no item of a package.
 pub(crate) fn segment(text: &str) -> Option<String> {
     let name = text.strip_prefix("r#").unwrap_or(text);
+    (identifier(name) && !matches!(name, "_" | "crate" | "self" | "super" | "Self"))
+        .then(|| name.to_owned())
+}
+
+/// Whether `name` has the shape of a Rust identifier, as rustc reads one: an `XID_Start`
+/// character or `_`, then `XID_Continue` characters. `_` alone has the shape.
+pub(crate) fn identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    let first = chars.next()?;
-    ((first == '_' || first.is_alphabetic())
-        && chars.all(|c| c == '_' || c.is_alphanumeric())
-        && !matches!(name, "_" | "crate" | "self" | "super" | "Self"))
-    .then(|| name.to_owned())
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || unicode_ident::is_xid_start(first))
+        && chars.all(unicode_ident::is_xid_continue)
 }
 
 /// Whether `site` lies under `selected`. Both are already normalized, so the comparison is
@@ -201,8 +207,12 @@ mod tests {
         assert_eq!(segment("r#type").as_deref(), Some("type"));
         assert_eq!(segment("_private").as_deref(), Some("_private"));
         assert_eq!(segment("TcpListener").as_deref(), Some("TcpListener"));
+        // Unicode identifiers are XID ones, combining marks included.
+        assert_eq!(segment("x\u{301}").as_deref(), Some("x\u{301}"));
+        assert_eq!(segment("r#\u{e9}t\u{e9}").as_deref(), Some("\u{e9}t\u{e9}"));
         for bad in [
             "", "_", "r#", "1fs", "fs::read", "f s", "self", "crate", "super", "Self", "*",
+            "\u{301}x", "x-y",
         ] {
             assert_eq!(segment(bad), None, "{bad:?}");
         }

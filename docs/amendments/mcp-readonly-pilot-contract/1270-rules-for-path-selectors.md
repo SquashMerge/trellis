@@ -8,10 +8,13 @@
 
 `trellis_rules_for` lists each access rule's `selects` entries as the rules file spells them.
 A Rust package selector with a `path` ([#1270](../rules/1270-path-selectors.md)) is listed as
-`{language,package,stdlib,path}`, with `path` its segments, raw identifiers without `r#`. Listing
+`{language:"rust",package,stdlib,path}`, with `path` its segments, raw identifiers without `r#`. Listing
 it as `{language,package,stdlib}` would claim the whole package, so the `Selector` schema gains
 that closed variant, after the endpoint one.
 
 No other tool, schema or answer changes: the check, explain and diff tools keep the
 `rules:v2` shape, and the new unknown reasons are values of the existing free-text
-`unresolved` and `reason` fields. toolVersion 44 after #1500/#1505: #1505 takes 43. `toolVersion` is **44** (previously 43, #1505).
+`unresolved` and `reason` fields. The variant's `language` is the constant `"rust"`. With it, the legacy `tools/list` frame is
+240,107 bytes and the modern one 240,164, under the 253,952-byte budget
+([#1376](1376-rules-for.md)). toolVersion 44 after #1500/#1505: #1505 takes 43. `toolVersion`
+is **44** (previously 43, #1505).

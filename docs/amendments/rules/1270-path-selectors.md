@@ -30,7 +30,7 @@ error:
 | Condition | `kind` | Location |
 | --- | --- | --- |
 | `path = []` | `selector` | the list |
-| A segment that is not a Rust identifier: a raw one (`r#fs`) is read as the plain one; `_` alone, `crate`, `self`, `super` and `Self` name no item of a package | `selector` | the segment |
+| A segment that is not a Rust identifier (an `XID_Start` character or `_`, then `XID_Continue` characters, as rustc reads one): a raw one (`r#fs`) is read as the plain one; `_` alone, `crate`, `self`, `super` and `Self` name no item of a package | `selector` | the segment |
 | `path` with a `language` other than `rust`, or on an `npm_scope`, `layer` or endpoint (#1273) selector | `selector` | the list |
 | `path` in a rule with `declare_only_in` | `selector` | the list |
 | `path` in `[external_policy] deny` or a layer's `external` | `schema` | the key (an unknown field) |
@@ -82,6 +82,11 @@ its references and showing them as its evidence. An edge with neither emits noth
   the same way. At most four imports are followed, as for item aliases; past that the site stays
   unknown as before.
 
+A glob over a crate-root alias of a dependency (`use std as s; pub use s::*;`) is read as a
+glob over that dependency where a first segment's package is attributed: like the glob it
+aliases, it does not keep another path's first segment from the extern prelude. Only that one
+named import is read.
+
 `use ::std::fs;` is still not read: such an import is skipped and its scope cut, as before.
 
 **Named reasons.** A path that may reach a package but is not proved to stays unknown with
@@ -91,7 +96,7 @@ instance, never assumed to match a selected path or not:
 | Reason | When |
 | --- | --- |
 | `rust_path_through_glob` | A glob over a path into a package, in a scope of the lookup that binds the first segment by no item or named import, could bring it in (`use std::*; fs::read(..)`). The glob import site itself, mapped to its package, is unknown for a selected path below the glob's. |
-| `rust_path_through_reexport` | A prefix of the path names a module of the checkout that binds the next segment by an import of a package's path, through a glob over one, or by an import whose own path does so: a re-export (`crate::platform::fs::read(..)` after `pub use std::fs;`), or a `crate::`, `self::` or `super::` path to a private import. |
+| `rust_path_through_reexport` | A prefix of the path names a module of the checkout that binds the next segment by an import of a package's path, through a `pub` glob over one, or by an import whose own path does so, aliases included: a re-export (`crate::platform::fs::read(..)` after `pub use std::fs;`, `crate::platform::io::read(..)` after `use std::fs as disk; pub use disk as io;`, `crate::platform::read(..)` after `use std as s; pub use s::fs::*;`), or a `crate::`, `self::` or `super::` path to a private import. |
 | `rust_path_through_macro` | The lookup of the first segment passes a scope a macro's expansion could bind it in: a macro call, or an attribute the catalog does not read. |
 
 A site that resolved before resolves as before; only its reason changes when it stays

@@ -3086,10 +3086,26 @@ impl RustResolver<'_> {
                     let source_set = &docs[document].key.source_set_id;
                     let root = self.root(at).expect("proved root");
                     let root_path = &docs[self.scopes[root].document].key.path;
+                    // #1270: a glob over a crate-root alias of a dependency (`use std as s;
+                    // pub use s::*;`) is a glob over that dependency: one named import of the
+                    // scope, read no further.
+                    let package = |name: &String| {
+                        !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
+                            && packages.resolve(source_set, root_path, name).is_some()
+                    };
                     let declared_external = !import.uncertain
                         && import.path.first().is_some_and(|name| {
-                            !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
-                                && packages.resolve(source_set, root_path, name).is_some()
+                            package(name) || {
+                                let mut named = self.scopes[at].imports.named(name);
+                                match (named.next(), named.next()) {
+                                    (Some(alias), None) => {
+                                        !alias.uncertain
+                                            && !alias.star
+                                            && alias.path.first().is_some_and(package)
+                                    }
+                                    _ => false,
+                                }
+                            }
                         });
                     if !declared_external {
                         return Ok(true);
@@ -3782,9 +3798,11 @@ impl RustResolver<'_> {
             }
         }
     }
-    /// Whether some module could re-export `name` from a package (#1270): an import whose
-    /// path starts with a name its crate's extern prelude binds binds `name`, or some module
-    /// has a `pub` glob over such a path. Read from the catalog once per build.
+    /// Whether some module could re-export `name` from a package (#1270), conservatively: a
+    /// name some import binds whose path starts with a name its crate's extern prelude binds,
+    /// or whose path spells a name already found, through aliases and re-exports of any
+    /// length; or any name, once a `pub` glob's path starts with or spells such a name. Read
+    /// from the catalog once per build.
     fn may_reexport(
         &mut self,
         name: &str,
@@ -3792,23 +3810,48 @@ impl RustResolver<'_> {
         docs: &[&DocumentInput],
     ) -> bool {
         if self.execution.imported.is_none() {
-            let mut names = BTreeSet::new();
+            // The imports whose path's first segment the extern prelude binds seed the names;
+            // an import whose path spells a found name adds its own, until nothing changes.
+            let mut pending: Vec<(Option<&str>, bool, &[String])> = Vec::new();
+            let mut names: BTreeSet<String> = BTreeSet::new();
             let mut public_glob = false;
             for (index, scope) in self.catalog.scopes.iter().enumerate() {
                 for import in &scope.imports.all {
-                    let external = import.path.first().is_some_and(|first| {
-                        !matches!(first.as_str(), "crate" | "self" | "super")
-                            && self.prelude_binding(index, first, packages, docs).is_some()
-                    });
-                    if !external {
+                    let Some(first) = import.path.first() else {
+                        continue;
+                    };
+                    let bound = if import.star {
+                        None
+                    } else {
+                        import.binding_name()
+                    };
+                    let glob = import.star && import.public;
+                    if bound.is_none() && !glob {
                         continue;
                     }
-                    if import.star {
-                        public_glob |= import.public;
-                    } else if let Some(name) = import.binding_name() {
-                        names.insert(name.to_owned());
+                    let seed = !matches!(first.as_str(), "crate" | "self" | "super")
+                        && self.prelude_binding(index, first, packages, docs).is_some();
+                    if seed {
+                        names.extend(bound.map(str::to_owned));
+                        public_glob |= glob;
+                    } else {
+                        pending.push((bound, glob, &import.path));
                     }
                 }
+            }
+            let mut changed = true;
+            while changed && !public_glob {
+                changed = false;
+                pending.retain(|(bound, glob, path)| {
+                    if !path.iter().any(|segment| names.contains(segment)) {
+                        return true;
+                    }
+                    if let Some(bound) = bound {
+                        changed |= names.insert((*bound).to_owned());
+                    }
+                    public_glob |= *glob;
+                    false
+                });
             }
             self.execution.imported = Some((names, public_glob));
         }
@@ -4586,8 +4629,8 @@ fn plain_name(doc: &DocumentInput, name: Node<'_>) -> String {
 /// An identifier, a raw one without its `r#`; `None` for anything else.
 fn identifier(value: &str) -> Option<String> {
     let name = value.strip_prefix("r#").unwrap_or(value);
-    (!name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric()))
-        .then(|| name.to_owned())
+    // #1270 review: rustc's identifier shape (`XID_Start` or `_`, then `XID_Continue`).
+    item_path::identifier(name).then(|| name.to_owned())
 }
 /// The module path of a restricted visibility other than `pub(crate)` (#1209): `pub(self)`
 /// and `pub(super)` read as `pub(in self)` and `pub(in super)`. Only a path that starts with
