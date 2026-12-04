@@ -1,4 +1,9 @@
 //! Closed, ordered protocol-only MCP catalog. No store-derived schemas or remote references.
+//!
+//! `tests/fixtures/mcp/catalog.json` is the reviewed golden of `entries()`. After a catalog
+//! change, or to settle a merge conflict in it, run `tools/bless-mcp-fixtures`: it sets
+//! `TRELLIS_BLESS_MCP_CATALOG=1` for `exact_full_catalog_and_bounds`, which rewrites the
+//! fixture from `entries()` (pretty-printed, keys sorted, trailing newline). Review the diff.
 use serde_json::{Value, json};
 
 /// Keep the full catalog in this module; the separately reviewed fixture checks the exact value.
@@ -155,8 +160,18 @@ mod tests {
 
     #[test]
     fn exact_full_catalog_and_bounds() {
-        let golden: Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/mcp/catalog.json")).unwrap();
+        let golden: Value = if std::env::var_os("TRELLIS_BLESS_MCP_CATALOG").is_some() {
+            // serde_json's map keeps keys sorted, so the blessed bytes are deterministic.
+            let golden = Value::Array(entries());
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/mcp/catalog.json"
+            );
+            std::fs::write(path, serde_json::to_string_pretty(&golden).unwrap() + "\n").unwrap();
+            golden
+        } else {
+            serde_json::from_str(include_str!("../../tests/fixtures/mcp/catalog.json")).unwrap()
+        };
         assert_eq!(entries(), golden.as_array().unwrap().to_vec());
         assert_eq!(
             NAMES.map(str::to_owned).to_vec(),
