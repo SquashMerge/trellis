@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Edit steps for the resident Pyrefly harness (#1508), drawn from a corpus's own Python files.
+
+Each step is one edit to one file, applied to the base tree and reverted afterwards, in the
+harness's step format: `{"id", "kind", "replace": {path: [[old, new]]}, "expect": "delta"}`. The
+edits are those the #1507 spike measured: a statement added to a function body, an early
+`return` that changes an inferred return type, a defaulted parameter added, a return annotation
+changed, a function's docstring replaced, and a module constant's type changed. `old` is a whole
+line that occurs once in its file. The choice is seeded, so a corpus gives the same steps every
+time.
+
+usage: edits.py WORKTREE OUT.json COUNT [SEED]
+"""
+import ast
+from pathlib import Path
+import json
+import random
+import sys
+
+KINDS = ("body", "inferred-return", "signature-param", "signature-return", "docstring",
+         "module-constant-type")
+
+
+def candidates(root, path):
+    """Every edit this file allows, by kind."""
+    relative = str(path.relative_to(root))
+    try:
+        source = path.read_text()
+        tree = ast.parse(source)
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return {}
+    lines = source.splitlines(keepends=True)
+    found = {kind: [] for kind in KINDS}
+
+    def unique(line):
+        return line.strip() and source.count(line) == 1
+
+    def step(kind, old, new, where):
+        found[kind].append({"kind": kind, "replace": {relative: [[old, new]]}, "where": where})
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.body:
+            continue
+        if node.name.startswith("__") or any(
+                isinstance(d, ast.Name) and d.id == "overload" for d in node.decorator_list):
+            continue
+        where = "{0}:{1}".format(relative, node.name)
+        first = node.body[0]
+        has_doc = (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                   and isinstance(first.value.value, str))
+        statement = node.body[1] if has_doc and len(node.body) > 1 else first
+        if not (statement is first and has_doc):
+            line = lines[statement.lineno - 1]
+            indent = " " * statement.col_offset
+            if unique(line) and line[:statement.col_offset].strip() == "":
+                step("body", line, '{0}_trellis_probe = len("x")\n{1}'.format(indent, line), where)
+                if node.returns is None:
+                    step("inferred-return", line,
+                         "{0}if len(__name__) > 999:\n{0}    return 0\n{1}".format(indent, line), where)
+        if node.returns is not None and node.returns.lineno == node.returns.end_lineno:
+            line = lines[node.returns.lineno - 1]
+            segment = ast.get_source_segment(source, node.returns)
+            if segment and unique(line) and line.count("-> " + segment) == 1:
+                step("signature-return", line, line.replace("-> " + segment, "-> object"), where)
+        arguments = node.args
+        if (arguments.args and not arguments.posonlyargs and not arguments.vararg
+                and not arguments.kwonlyargs and not arguments.kwarg):
+            last = arguments.args[-1]
+            end = arguments.defaults[-1] if arguments.defaults else (last.annotation or last)
+            line = lines[end.end_lineno - 1]
+            if unique(line) and last.lineno == end.end_lineno:
+                encoded = line.encode()
+                column = end.end_col_offset
+                new = (encoded[:column] + b", _trellis_probe: int = 0" + encoded[column:]).decode()
+                step("signature-param", line, new, where)
+        if has_doc and first.lineno == first.end_lineno:
+            line = lines[first.lineno - 1]
+            if unique(line):
+                step("docstring", line, '{0}"""Probe docstring."""\n'.format(" " * first.col_offset), where)
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+                and node.lineno == node.end_lineno and not isinstance(node.value.value, bool)
+                and isinstance(node.value.value, (int, str))):
+            line = lines[node.lineno - 1]
+            segment = ast.get_source_segment(source, node.value)
+            if segment and unique(line) and line.count(segment) == 1:
+                replaced = '"probe"' if isinstance(node.value.value, int) else "0"
+                step("module-constant-type", line, line.replace(segment, replaced),
+                     "{0}:{1}".format(relative, node.targets[0].id))
+    return found
+
+
+def generate(root, count, seed):
+    root = Path(root)
+    pool = {kind: [] for kind in KINDS}
+    for path in sorted(root.rglob("*.py")):
+        for kind, found in candidates(root, path).items():
+            pool[kind].extend(found)
+    rng = random.Random(seed)
+    steps, used = [], set()
+    # Round-robin over the kinds, so every kind the corpus has is represented.
+    while len(steps) < count and any(pool.values()):
+        for kind in KINDS:
+            choices = [s for s in pool[kind] if s["where"] not in used]
+            if not choices or len(steps) >= count:
+                continue
+            chosen = rng.choice(choices)
+            pool[kind].remove(chosen)
+            used.add(chosen["where"])
+            chosen["id"] = "{0}-{1}".format(len(steps) + 1, kind)
+            chosen["expect"] = "delta"
+            steps.append(chosen)
+        pool = {kind: [s for s in found if s["where"] not in used] for kind, found in pool.items()}
+    return steps
+
+
+def main():
+    root, out, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    seed = int(sys.argv[4]) if len(sys.argv) > 4 else 1508
+    steps = generate(root, count, seed)
+    Path(out).write_text(json.dumps(steps, indent=1) + "\n")
+    print("{0} steps".format(len(steps)))
+
+
+if __name__ == "__main__":
+    main()

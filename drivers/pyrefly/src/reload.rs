@@ -31,7 +31,10 @@ pub const PYTEST_CONFIG_NAMES: &[&str] = &[
 /// one of the loaded configs or a file they extend (`configs`), a `.pth` file, or a file in a
 /// site-packages directory (`site_packages`).
 pub fn reason(path: &Path, configs: &[PathBuf], site_packages: &[PathBuf]) -> Option<String> {
-    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
     let named = ConfigFile::CONFIG_FILE_NAMES.contains(&name)
         || ConfigFile::ADDITIONAL_ROOT_FILE_NAMES.contains(&name)
         || PYTEST_CONFIG_NAMES.contains(&name)
@@ -73,7 +76,10 @@ pub fn fingerprint(site_packages: &[PathBuf], typeshed_versions: Option<&Path>) 
         entries.sort();
         for entry in entries {
             put(&stat(&entry));
-            let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            let name = entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
             if name.ends_with(".dist-info") {
                 for file in ["METADATA", "RECORD"] {
                     put(&stat(&entry.join(file)));
@@ -93,7 +99,10 @@ pub fn fingerprint(site_packages: &[PathBuf], typeshed_versions: Option<&Path>) 
 
 /// A path's name, kind, size and modification time, without following a symbolic link.
 fn stat(path: &Path) -> String {
-    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             use std::os::unix::fs::MetadataExt;
@@ -104,7 +113,12 @@ fn stat(path: &Path) -> String {
             } else {
                 "f"
             };
-            format!("{name}\0{kind}\0{}\0{}.{}", meta.len(), meta.mtime(), meta.mtime_nsec())
+            format!(
+                "{name}\0{kind}\0{}\0{}.{}",
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec()
+            )
         }
         Err(error) => format!("{name}\0missing {}", error.kind()),
     }
@@ -139,7 +153,12 @@ mod tests {
         ] {
             assert!(reason(Path::new(path), &[], &[]).is_some(), "{path}");
         }
-        for path in ["/w/pkg/core.py", "/w/conftest.py", "/w/README.md", "/w/setup.py"] {
+        for path in [
+            "/w/pkg/core.py",
+            "/w/conftest.py",
+            "/w/README.md",
+            "/w/setup.py",
+        ] {
             assert_eq!(reason(Path::new(path), &[], &[]), None, "{path}");
         }
     }
@@ -153,11 +172,18 @@ mod tests {
             Some("config: extended")
         );
         assert_eq!(
-            reason(Path::new("/w/.venv/lib/site-packages/x/__init__.py"), &configs, &site)
-                .as_deref(),
+            reason(
+                Path::new("/w/.venv/lib/site-packages/x/__init__.py"),
+                &configs,
+                &site
+            )
+            .as_deref(),
             Some("site-packages")
         );
-        assert_eq!(reason(Path::new("/w/conf/other.toml"), &configs, &site), None);
+        assert_eq!(
+            reason(Path::new("/w/conf/other.toml"), &configs, &site),
+            None
+        );
     }
 
     #[test]
@@ -186,7 +212,10 @@ mod tests {
         std::fs::write(&versions, "os: 3.1-\n").unwrap();
         assert_ne!(third, fingerprint(&roots, Some(&versions)));
         // A missing directory is a value of its own, not an error.
-        assert_ne!(fingerprint(&[dir.join("gone")], None), fingerprint(&[], None));
+        assert_ne!(
+            fingerprint(&[dir.join("gone")], None),
+            fingerprint(&[], None)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

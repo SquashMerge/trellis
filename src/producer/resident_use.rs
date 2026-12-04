@@ -200,8 +200,13 @@ pub fn command(
             }
             argv
         }
-        Target::Real(producer) if NativeDriver::of(producer) == Some(NativeDriver::Pyrefly) => {
-            let mut argv = vec![driver, "--driver-sha256".to_owned(), sha256, "--".to_owned()];
+        Target::Real(ProducerName::Pyrefly) => {
+            let mut argv = vec![
+                driver,
+                "--driver-sha256".to_owned(),
+                sha256,
+                "--".to_owned(),
+            ];
             argv.extend(pyrefly_check_args(&batch.argv)?);
             argv
         }

@@ -297,8 +297,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
         .expect("server directory")
         .to_path_buf();
     let mut lines = std::io::stdin().lock().lines();
-    while let Some(Ok(line)) = lines.next() {
-        let mode = driver_mode(mode_file);
+    let log_line = |mode: &Value, line: &str| {
         if let Some(log) = mode["log"].as_str() {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -307,6 +306,10 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                 .expect("driver log");
             writeln!(file, "{line}").expect("driver log");
         }
+    };
+    while let Some(Ok(line)) = lines.next() {
+        let mode = driver_mode(mode_file);
+        log_line(&mode, &line);
         let request: Value = serde_json::from_str(&line).expect("request");
         let id = request["id"].clone();
         // A cancel that arrives with nothing in flight is ignored, as the driver does.
@@ -327,6 +330,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                 let Ok(line) = line else {
                     std::process::exit(0)
                 };
+                log_line(&mode, &line);
                 let cancel: Value = serde_json::from_str(&line).expect("cancel");
                 if cancel["op"] == "cancel" && cancel["id"] == id {
                     let revision = match &mode["cancelRevision"] {

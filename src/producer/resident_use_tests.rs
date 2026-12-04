@@ -470,7 +470,13 @@ fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analy
     let line = |sha: &str, version: &str| {
         json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
     };
-    check_native_ready(&line(&sha, pinned), NativeDriver::RustAnalyzer, &sha, pinned).unwrap();
+    check_native_ready(
+        &line(&sha, pinned),
+        NativeDriver::RustAnalyzer,
+        &sha,
+        pinned,
+    )
+    .unwrap();
     let error = |line: &str| {
         check_native_ready(line, NativeDriver::RustAnalyzer, &sha, pinned)
             .unwrap_err()
@@ -652,7 +658,12 @@ fn a_copied_rust_driver_must_have_the_verified_hash() {
     )
     .unwrap();
     assert_eq!(
-        fs::read(server.join("driver").join(NativeDriver::RustAnalyzer.file())).unwrap(),
+        fs::read(
+            server
+                .join("driver")
+                .join(NativeDriver::RustAnalyzer.file())
+        )
+        .unwrap(),
         b"driver bytes"
     );
     let other = scratch.path().join("other");
@@ -702,9 +713,14 @@ fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
         .find(|version| *version != pin.version);
     if let Some(other) = other {
         assert_eq!(
-            check_native_ready(&line(&other), NativeDriver::RustAnalyzer, &sha, &pin.version)
-                .unwrap_err()
-                .to_string(),
+            check_native_ready(
+                &line(&other),
+                NativeDriver::RustAnalyzer,
+                &sha,
+                &pin.version
+            )
+            .unwrap_err()
+            .to_string(),
             "resident: rust-analyzer version mismatch"
         );
     }
@@ -725,8 +741,13 @@ fn pyreflys_ready_line_names_the_verified_driver_and_the_pinned_pyrefly() {
     let sha = "e".repeat(64);
     let line = |value: Value| value.to_string();
     let good = json!({"v": 1, "type": "ready", "driverSha256": sha, "pyrefly": "1.6.0-dev.2"});
-    let ready = check_native_ready(&line(good.clone()), NativeDriver::Pyrefly, &sha, "1.6.0-dev.2")
-        .unwrap();
+    let ready = check_native_ready(
+        &line(good.clone()),
+        NativeDriver::Pyrefly,
+        &sha,
+        "1.6.0-dev.2",
+    )
+    .unwrap();
     assert_eq!(ready.engine, "1.6.0-dev.2");
     let error = |value: Value| {
         check_native_ready(&line(value), NativeDriver::Pyrefly, &sha, "1.6.0-dev.2")
@@ -762,7 +783,8 @@ fn pyreflys_replies_carry_its_version_and_echoed_hashes() {
             documents: Some(vec![("pkg/a.py".into(), "a".repeat(64))]),
         }
     );
-    let reload = json!({"v":1,"id":"u1","type":"reload","reason":"config: pyproject.toml (pyproject.toml)"});
+    let reload =
+        json!({"v":1,"id":"u1","type":"reload","reason":"config: pyproject.toml (pyproject.toml)"});
     assert_eq!(
         parse_reply(&reload.to_string(), "u1").unwrap(),
         Reply::Reload {
@@ -803,7 +825,10 @@ fn pyreflys_check_arguments_are_the_batch_commands_without_its_output() {
         ]
     );
     let mut inline = batch.clone();
-    inline.splice(4..6, ["--report-scip={serverDir}/out/index.scip".to_owned()]);
+    inline.splice(
+        4..6,
+        ["--report-scip={serverDir}/out/index.scip".to_owned()],
+    );
     assert_eq!(
         pyrefly_check_args(&inline).unwrap(),
         pyrefly_check_args(&batch).unwrap()
@@ -833,12 +858,11 @@ fn pyreflys_driver_entry_and_stub_flag() {
     assert_eq!(driver.file(), "trellis-pyrefly-driver");
     assert_eq!(runtime_entry(&driver).name, "trellis-pyrefly-driver");
     assert_eq!(runtime_entry(&driver).sha256, "e".repeat(64));
-    // No producer is Pyrefly until #1506 makes it the Python producer; rust-analyzer is its own.
     for producer in ProducerName::ALL {
         let expected = match producer {
             ProducerName::RustAnalyzer => Some(NativeDriver::RustAnalyzer),
-            _ if producer.name() == "pyrefly" => Some(NativeDriver::Pyrefly),
-            _ => None,
+            ProducerName::Pyrefly => Some(NativeDriver::Pyrefly),
+            ProducerName::ScipJava | ProducerName::ScipTypescript => None,
         };
         assert_eq!(NativeDriver::of(producer), expected, "{producer:?}");
         assert_eq!(native_row(Target::Real(producer)), expected);

@@ -1,0 +1,120 @@
+"""The resident Pyrefly harness fails closed (#1508): delta checks never pass on a missing
+comparison, a document whose admitted evidence changed outside a delta fails while a
+presentation-only change is recorded, the batch row's module names are reproduced, and the edit
+generator gives valid, seeded steps. Run with
+`python3 -m unittest discover -s tools/resident-pyrefly -p 'test_*.py'`."""
+import ast
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+import edits  # noqa: E402
+
+
+def varint(n):
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def field(number, payload):
+    return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+
+def document(path, symbol="s", doc=None):
+    """A Document: its path and one symbol information, with documentation when given."""
+    info = field(1, symbol.encode()) + (field(3, doc.encode()) if doc else b"")
+    return field(1, path.encode()) + field(3, info)
+
+
+class CheckTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def artifact(self, documents):
+        path = self.dir / "out.scip"
+        path.write_bytes(field(1, b"") + b"".join(field(2, d) for d in documents))
+        return path
+
+    def corpus(self):
+        corpus = harness.Corpus.__new__(harness.Corpus)
+        corpus.name = "probe"
+        corpus.record = {"failures": []}
+        return corpus
+
+    def test_a_delta_never_passes_on_a_missing_comparison(self):
+        corpus = self.corpus()
+        cli = {"a.py": document("a.py"), "b.py": document("b.py")}
+        reply = {"artifact": self.artifact([cli["a.py"]]), "emitted": ["a.py", "b.py"], "reemitted": ["a.py", "b.py"]}
+        corpus.check_delta(reply, cli, cli, "step")
+        failures = corpus.record["failures"]
+        self.assertTrue(any("re-emitted without its output" in f for f in failures), failures)
+        self.assertTrue(any("the artifact holds" in f for f in failures), failures)
+
+    def test_inherited_presentation_is_recorded_and_evidence_fails(self):
+        base = {"a.py": document("a.py"), "b.py": document("b.py", doc="old")}
+        reply = {"artifact": self.artifact([base["a.py"]]), "emitted": ["a.py"], "reemitted": ["a.py"]}
+        # b.py's hover text changed in the CLI's output: presentation only (C3 a).
+        corpus = self.corpus()
+        counts = corpus.check_delta(reply, dict(base, **{"b.py": document("b.py", doc="new")}), base, "step")
+        self.assertEqual(corpus.record["failures"], [])
+        self.assertEqual(counts["presentationOnlyInherited"], ["b.py"])
+        self.assertEqual(counts["bytesEqual"], 1)
+        # b.py's symbol changed: the delta is not closed.
+        corpus = self.corpus()
+        corpus.check_delta(reply, dict(base, **{"b.py": document("b.py", symbol="t")}), base, "step")
+        self.assertTrue(any("b.py changed outside the delta" in f for f in corpus.record["failures"]))
+
+    def test_a_reemitted_document_passes_on_evidence_and_fails_otherwise(self):
+        cli = {"a.py": document("a.py", doc="cli")}
+        corpus = self.corpus()
+        reply = {"artifact": self.artifact([document("a.py", doc="driver")]), "emitted": ["a.py"],
+                 "reemitted": ["a.py"]}
+        counts = corpus.check_delta(reply, cli, cli, "step")
+        self.assertEqual((counts["bytesEqual"], counts["evidenceEqual"]), (0, 1))
+        corpus = self.corpus()
+        reply["artifact"] = self.artifact([document("a.py", symbol="other")])
+        corpus.check_delta(reply, cli, cli, "step")
+        self.assertTrue(corpus.record["failures"])
+
+
+class ModuleNameTests(unittest.TestCase):
+    """The same names as #1506's `settings::unimportable_module_name`."""
+
+    def test_unimportable_paths_get_their_dotted_path(self):
+        self.assertEqual(harness.unimportable_module_name("tools/verify-61-gate.py"), "tools.verify-61-gate")
+        self.assertEqual(harness.unimportable_module_name("a/class/b.py"), "a.class.b")
+        self.assertEqual(harness.unimportable_module_name("x-y/__init__.py"), "x-y")
+        for path in ("pkg/core.py", "pkg/__init__.py", "README.md", "_p/m2.py"):
+            self.assertIsNone(harness.unimportable_module_name(path), path)
+
+
+class EditTests(unittest.TestCase):
+    def test_generated_steps_are_seeded_unique_and_parse(self):
+        root = Path(tempfile.mkdtemp())
+        (root / "m.py").write_text(
+            'LIMIT = 3\n\n\ndef f(a: int, b: int = 1) -> int:\n    """Docs."""\n    return a + b\n\n\n'
+            "def g(x):\n    y = x\n    return y\n")
+        first = edits.generate(root, 6, 7)
+        self.assertEqual(first, edits.generate(root, 6, 7))
+        self.assertEqual(len({s["where"] for s in first}), len(first))
+        source = (root / "m.py").read_text()
+        for step in first:
+            (old, new), = step["replace"]["m.py"]
+            self.assertEqual(source.count(old), 1, step)
+            ast.parse(source.replace(old, new))
+            self.assertEqual(step["expect"], "delta")
+        self.assertTrue({"body", "signature-param", "module-constant-type"} <= {s["kind"] for s in first})
+        json.dumps(first)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -150,7 +150,7 @@ class PackagingTests(unittest.TestCase):
                              [("trellis", 0o755), ("LICENSE", 0o644), (ra_name, 0o755), (py_name, 0o755)])
         files = release.archived_files(archive)
         self.assertEqual((files[ra_name], files[py_name]), (b"ra driver", b"pyrefly driver"))
-        only = release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "py",
+        only = release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "out-py",
                                [(py_name, py, digest(b"pyrefly driver"))])
         self.assertEqual(release.archived_files(only)[py_name], b"pyrefly driver")
 

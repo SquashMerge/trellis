@@ -142,7 +142,10 @@ fn main() {
     let protocol = unsafe {
         let fd = libc::dup(1);
         if fd < 0 || libc::dup2(2, 1) < 0 {
-            let _ = writeln!(std::io::stderr(), "driver: cannot separate the protocol output");
+            let _ = writeln!(
+                std::io::stderr(),
+                "driver: cannot separate the protocol output"
+            );
             std::process::exit(2);
         }
         File::from_raw_fd(fd)
@@ -209,7 +212,9 @@ struct CancelState {
 
 impl Cancels {
     fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn cancel(&self, id: &str) {
@@ -492,7 +497,8 @@ impl Driver {
             affected.extend(solved.iter().cloned());
         }
         warm.history.retain(|(known, _)| known != revision);
-        warm.history.push_back((revision.to_owned(), BTreeSet::new()));
+        warm.history
+            .push_back((revision.to_owned(), BTreeSet::new()));
         while warm.history.len() > MAX_HISTORY {
             warm.history.pop_front();
         }
@@ -556,17 +562,20 @@ impl Driver {
             t.set_evict_answers_after_scip_hook(true);
             self.cancels.install(t.get_cancellation_handle());
         }
-        transaction
+        transaction.as_mut().run(&loaded, Require::Everything, None);
+        if transaction
             .as_mut()
-            .run(&loaded, Require::Everything, None);
-        if transaction.as_mut().get_cancellation_handle().is_cancelled()
+            .get_cancellation_handle()
+            .is_cancelled()
             || self.is_cancelled_now()
         {
             transaction.as_mut().set_solutions_hook(None);
             return Ok(None);
         }
-        let loaded_paths: BTreeSet<&Path> =
-            loaded.iter().map(|handle| handle.path().as_path()).collect();
+        let loaded_paths: BTreeSet<&Path> = loaded
+            .iter()
+            .map(|handle| handle.path().as_path())
+            .collect();
         let mut echoed = BTreeMap::new();
         for path in modified {
             if let Some(handle) = loaded.iter().find(|handle| handle.path().as_path() == path)
@@ -601,12 +610,10 @@ impl Driver {
     /// as with #1419's driver: the reply is then `cancelled`, as asked).
     fn is_cancelled_now(&self) -> bool {
         let state = self.cancels.lock();
-        state.running.as_ref().is_some_and(|(id, _)| {
-            state
-                .requested
-                .iter()
-                .any(|requested| requested == id)
-        })
+        state
+            .running
+            .as_ref()
+            .is_some_and(|(id, _)| state.requested.iter().any(|requested| requested == id))
     }
 
     fn write_output(&self, request: &Request, bytes: &[u8]) -> Result<()> {
@@ -657,13 +664,20 @@ impl Driver {
         if parts.documents.is_empty() {
             bail!("no files got indexed");
         }
-        let emitted: Vec<&str> = parts.documents.iter().map(|(path, _)| path.as_str()).collect();
+        let emitted: Vec<&str> = parts
+            .documents
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
         let metadata = stream::metadata(&request.project_root, pyrefly::VERSION)?;
         self.write_output(
             request,
             &stream::join(
                 &metadata,
-                parts.documents.iter().map(|(_, document)| document.as_slice()),
+                parts
+                    .documents
+                    .iter()
+                    .map(|(_, document)| document.as_slice()),
                 &parts.tail,
             ),
         )?;
@@ -736,7 +750,9 @@ impl Driver {
         let from = request.from.as_deref().unwrap_or_default();
         let Some(warm) = self.state.as_ref().filter(|warm| warm.revision == from) else {
             let revision = self.state.as_ref().map(|warm| warm.revision.clone());
-            send(json!({"v": PROTOCOL, "id": request.id, "type": "stateMismatch", "revision": revision}));
+            send(
+                json!({"v": PROTOCOL, "id": request.id, "type": "stateMismatch", "revision": revision}),
+            );
             return Ok(());
         };
         if let Some(reason) = self.reload_reason(warm, request) {
@@ -753,7 +769,9 @@ impl Driver {
             let warm = self.state.as_mut().expect("checked above");
             warm.pending = modified;
             Self::advance(warm, &request.revision, &BTreeSet::new());
-            send(json!({"v": PROTOCOL, "id": request.id, "type": "cancelled", "revision": request.revision}));
+            send(
+                json!({"v": PROTOCOL, "id": request.id, "type": "cancelled", "revision": request.revision}),
+            );
             return Ok(());
         };
         let parts = stream::split(&ran.bytes)?;
@@ -882,8 +900,14 @@ mod tests {
         assert!(arguments(&strings(&["--driver-sha256", "ab"])).is_err());
         assert!(arguments(&strings(&["--", "--skip-interpreter-query"])).is_err());
         assert!(
-            arguments(&strings(&["--driver-sha256", "ab", "--", "--report-scip", "x.scip"]))
-                .is_err()
+            arguments(&strings(&[
+                "--driver-sha256",
+                "ab",
+                "--",
+                "--report-scip",
+                "x.scip"
+            ]))
+            .is_err()
         );
         assert!(arguments(&strings(&["--driver-sha256", "ab", "--", "--no-such-flag"])).is_err());
     }

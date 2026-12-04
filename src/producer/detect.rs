@@ -764,16 +764,13 @@ pub enum NativeDriver {
     Pyrefly,
 }
 
-/// Pyrefly's producer name (#1506 makes Pyrefly the Python producer).
-pub const PYREFLY: &str = "pyrefly";
-
 impl NativeDriver {
     /// The native driver of `producer`, if it has one.
     pub fn of(producer: ProducerName) -> Option<Self> {
         match producer {
             ProducerName::RustAnalyzer => Some(Self::RustAnalyzer),
-            _ if producer.name() == PYREFLY => Some(Self::Pyrefly),
-            _ => None,
+            ProducerName::Pyrefly => Some(Self::Pyrefly),
+            ProducerName::ScipJava | ProducerName::ScipTypescript => None,
         }
     }
 
@@ -798,7 +795,7 @@ impl NativeDriver {
     pub fn producer(self) -> (&'static str, &'static str) {
         match self {
             Self::RustAnalyzer => ("rust-analyzer", "rust-analyzer scip"),
-            Self::Pyrefly => (PYREFLY, "pyrefly check --report-scip"),
+            Self::Pyrefly => ("pyrefly", "pyrefly check --report-scip"),
         }
     }
 

@@ -673,10 +673,7 @@ mod tests {
     #[test]
     fn a_native_delta_mode_names_the_checked_in_driver_sources() {
         for (name, _, source_sha256) in NATIVE_DRIVERS {
-            // Pyrefly is pinned once it is the Python producer (#1506).
-            let Some(pin) = pinned_producer_by_id(name) else {
-                continue;
-            };
+            let pin = pinned_producer_by_id(name).unwrap();
             let Some(mode) = native_delta_mode_of(&pin) else {
                 // Not qualified: the producer's resident row is not used at all.
                 assert!(!native_driver_qualified(&pin, &"0".repeat(64)), "{name}");

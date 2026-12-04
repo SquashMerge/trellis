@@ -1,4 +1,4 @@
-"""Minimal SCIP protobuf reader for the resident rust-analyzer harness (#1419; no dependencies).
+"""Minimal SCIP protobuf reader for the resident drivers' harnesses (#1419, #1508; no dependencies).
 
 Documents are compared as the exact bytes of each Document message inside the Index, so
 "equal" means byte-identical per document."""
@@ -66,7 +66,7 @@ def load(path):
 
 
 def occurrence(b):
-    o = {"range": [], "symbol": "", "roles": 0, "enclosing": []}
+    o = {"range": [], "symbol": "", "roles": 0, "syntax": 0, "enclosing": []}
     for f, v in fields(b):
         if f == 1:
             o["range"] = packed(v)
@@ -74,18 +74,23 @@ def occurrence(b):
             o["symbol"] = bytes(v).decode()
         elif f == 3:
             o["roles"] = v
+        elif f == 5:
+            o["syntax"] = v
         elif f == 7:
             o["enclosing"] = packed(v)
     return o
 
 
 def symbol_info(b):
-    s = {"symbol": "", "doc": [], "kind": 0, "display": "", "signature": "", "enclosing": ""}
+    s = {"symbol": "", "doc": [], "relationships": [], "kind": 0, "display": "", "signature": "",
+         "enclosing": ""}
     for f, v in fields(b):
         if f == 1:
             s["symbol"] = bytes(v).decode()
         elif f == 3:
             s["doc"].append(bytes(v).decode())
+        elif f == 4:
+            s["relationships"].append(relationship(v))
         elif f == 5:
             s["kind"] = v
         elif f == 6:
@@ -97,6 +102,17 @@ def symbol_info(b):
         elif f == 8:
             s["enclosing"] = bytes(v).decode()
     return s
+
+
+def relationship(b):
+    """(target symbol, is_reference, is_implementation, is_type_definition, is_definition)."""
+    r = ["", 0, 0, 0, 0]
+    for f, v in fields(b):
+        if f == 1:
+            r[0] = bytes(v).decode()
+        elif 2 <= f <= 5:
+            r[f - 1] = v
+    return tuple(r)
 
 
 def document(b):
@@ -141,12 +157,14 @@ def explain(a, b):
 
 
 def evidence(b):
-    """A Document's admitted evidence (#1417 A5): its occurrences and symbols in canonical
-    order, without the presentation text Decision 0002 keeps out of every fact digest
-    (documentation, signature documentation, diagnostics)."""
+    """A Document's admitted evidence (#1417 A5): its occurrences, symbols and relationships in
+    canonical order, with the fields Decision 0002 digests, and without the presentation text it
+    keeps out of every fact digest (documentation, signature documentation, diagnostics)."""
     d = document(b)
-    occ = sorted((tuple(o["range"]), o["symbol"], o["roles"], tuple(o["enclosing"])) for o in d["occ"])
-    sym = sorted((s["symbol"], s["kind"], s["display"], s["enclosing"]) for s in d["sym"])
+    occ = sorted((tuple(o["range"]), o["symbol"], o["roles"], o["syntax"], tuple(o["enclosing"]))
+                 for o in d["occ"])
+    sym = sorted((s["symbol"], s["kind"], s["display"], s["enclosing"], tuple(sorted(s["relationships"])))
+                 for s in d["sym"])
     return d["path"], occ, sym
 
 

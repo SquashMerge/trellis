@@ -51,7 +51,9 @@ fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 
 /// One length-delimited field at `at`: its tag byte and payload range.
 fn field(bytes: &[u8], at: &mut usize) -> Result<(u8, std::ops::Range<usize>)> {
-    let tag = *bytes.get(*at).ok_or_else(|| anyhow::anyhow!("truncated SCIP stream"))?;
+    let tag = *bytes
+        .get(*at)
+        .ok_or_else(|| anyhow::anyhow!("truncated SCIP stream"))?;
     *at += 1;
     if tag & 7 != 2 {
         bail!("unexpected SCIP field tag {tag}");
@@ -220,7 +222,14 @@ mod tests {
     fn a_stream_without_metadata_or_truncated_is_refused() {
         let bytes = stream("file:///w/", &["a.py"], false);
         let parts = split(&bytes).unwrap();
-        assert!(split(&join(&[], parts.documents.iter().map(|(_, d)| d.as_slice()), &[])).is_err());
+        assert!(
+            split(&join(
+                &[],
+                parts.documents.iter().map(|(_, d)| d.as_slice()),
+                &[]
+            ))
+            .is_err()
+        );
         assert!(split(&bytes[..bytes.len() - 1]).is_err());
         assert!(split(&[]).is_err());
     }
