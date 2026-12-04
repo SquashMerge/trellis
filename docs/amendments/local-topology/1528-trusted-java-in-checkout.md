@@ -3,7 +3,7 @@
 - **Issue:** [#1528](https://github.com/SquashMerge/trellis/issues/1528), following [#1510](https://github.com/SquashMerge/trellis/issues/1510)
 - **Owner ruling:** A: run trusted Java builds in the user's real checkout, which is how scip-java expects to run; don't extend the synthetic worktree (B) and don't leave the limit in place (C) (owner, 2026-12-04, recorded on [#1528](https://github.com/SquashMerge/trellis/issues/1528))
 - **Date:** 2026-12-04
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-04 ruling A (trusted Java in the real checkout; build-tool `clean` disclosed, not overridden), with the launcher-eligibility and pre-spawn recheck rulings confirmed in Prime2's source review.
 - **Amends:** [T09 — Semantic producer orchestration (#21)](../../local-topology.md#t09--semantic-producer-orchestration-21), [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision)
 - **Supersedes:** item 6 of [Amendment #1510](../0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md), for the wrapper and build-input supply
 
