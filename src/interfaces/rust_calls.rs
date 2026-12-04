@@ -1,7 +1,8 @@
 //! Rust client calls (#858, #1274): `reqwest`, `ureq` and `hyper` requests whose URL is a
 //! literal, a `format!` with a readable path, or a same-document string constant. Anything
 //! else is an unreadable path. Rules read a call only when its crate is a proved external
-//! package of the document's own crate ([`proved`]); #788 readers show every call.
+//! package of the document's own crate ([`proved`], [`extract`]); #788 readers show every
+//! call.
 use super::calls::client_segments;
 use super::{CallRole, ClientCall, LineIndex, charge, comment, test_span, under_test_support};
 use crate::native_evidence::Range;
@@ -70,19 +71,28 @@ const PATHS: [(&str, Type); 6] = [
     ("hyper::http::Request", Type::Request),
 ];
 
-/// The proved-identity gate of rule sites (#1274), the one place it is decided (owner ruling
-/// 2026-12-03: rules only, so #788 readers still show an unproved call): whether the client crate
-/// `name` is, in `doc`, the external package of that name. The document's crate, reached
-/// through a proved module chain, must bind it by its own manifest (#1265), and nothing in
-/// the document may declare the name itself (an item, an import, or an `extern crate` alias),
-/// which could make a path through it name something else.
+/// The proved-identity gate of rule sites (#1274), what one call decides of it (owner ruling
+/// 2026-12-03: rules only, so #788 readers still show an unproved call): whether the client
+/// crate `name` is, at `call` in `doc`, the external package of that name. Trellis does not
+/// resolve Rust names here; it withholds the proof whenever the binding is not decided
+/// (supervisor ruling 2026-12-04). The document's crate, reached through a proved module
+/// chain, must be proved to be of edition 2018 or later, where a path's first segment starts
+/// in its own scope and the extern prelude comes after it, and must bind the package by its
+/// own manifest (#1265). No scope around the call may hold a glob import that could bring
+/// another module of the name into scope ([`Scan::globs`]). [`extract`] then withholds the
+/// proof from every call of a crate that spells the name anywhere it could bind it
+/// ([`Scan::spelled`]).
 fn proved(
     crates: &RustCrates,
     doc: &DocumentInput,
-    declared: &BTreeMap<&str, usize>,
     name: &str,
+    call: Node<'_>,
+    globs: &BTreeSet<usize>,
 ) -> bool {
-    crates.binds(&doc.key, name) && !declared.contains_key(name)
+    crates.root(&doc.key).is_some_and(|(_, modern)| modern)
+        && crates.binds(&doc.key, name)
+        && !std::iter::successors(call.parent(), Node::parent)
+            .any(|scope| globs.contains(&scope.id()))
 }
 
 /// A method as a builder names it, after uppercasing: `None` for `connect`.
@@ -92,7 +102,10 @@ fn builder_method(name: &str) -> Option<&'static str> {
 }
 
 /// The client calls of every production Rust document, and with `keep_tests` (#1273) the
-/// test calls too, each with its role. `crates` proves each call's crate ([`proved`]).
+/// test calls too, each with its role. `crates` proves each call's crate ([`proved`]). A
+/// crate-wide part of that proof (#1274) reads every document of the crate that spells a
+/// client crate's name, read for its calls or not: a call is not proved when any of them
+/// spells its crate's name where the name could bind something else ([`Scan::spelled`]).
 pub(super) fn extract(
     snapshot: &crate::references::Snapshot,
     crates: &RustCrates,
@@ -101,46 +114,226 @@ pub(super) fn extract(
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<ClientCall>> {
     let mut found = Vec::new();
+    // The client crate names each crate may bind otherwise, by source set and crate root.
+    let mut spelled: BTreeMap<(&str, &str), BTreeSet<&'static str>> = BTreeMap::new();
     for doc in &snapshot.documents {
         check()?;
-        if !reads(snapshot, doc, keep_tests) {
+        if !candidate(doc) {
+            continue;
+        }
+        let read = reads(snapshot, doc, keep_tests);
+        let root = crates
+            .root(&doc.key)
+            .map(|(root, _)| (doc.key.source_set_id.as_str(), root));
+        if !read && root.is_none() {
+            continue;
+        }
+        if snapshot.evidence_gaps.contains_key(&doc.key) {
+            // Never read: every client crate name it spells may bind something else.
+            if let Some(root) = root {
+                spelled.entry(root).or_default().extend(
+                    CRATES
+                        .into_iter()
+                        .filter(|name| doc.file.text.contains(name)),
+                );
+            }
             continue;
         }
         charge(work, doc.file.text.len())?;
         let tree = super::parse(doc, &tree_sitter_rust::LANGUAGE.into(), check)?;
-        collect(
-            doc,
-            tree.root_node(),
-            crates,
-            keep_tests,
-            &mut found,
-            work,
-            check,
-        )?;
+        let scan = scan(&doc.file.text, tree.root_node(), check)?;
+        if let Some(root) = root {
+            spelled.entry(root).or_default().extend(&scan.spelled);
+        }
+        if read {
+            collect(
+                doc,
+                tree.root_node(),
+                crates,
+                &scan.globs,
+                keep_tests,
+                &mut found,
+                work,
+                check,
+            )?;
+        }
     }
-    Ok(found)
+    Ok(found
+        .into_iter()
+        .map(|(mut call, name)| {
+            let source_set = call.document.source_set_id.as_str();
+            call.proved &= crates.root(&call.document).is_some_and(|(root, _)| {
+                !spelled
+                    .get(&(source_set, root))
+                    .is_some_and(|names| names.contains(name))
+            });
+            call
+        })
+        .collect())
 }
 
-/// What `extract` reads of `crates` (#1315): each read document's bound client crates.
-pub(super) fn proof_inputs(
-    snapshot: &crate::references::Snapshot,
-    crates: &RustCrates,
-    keep_tests: bool,
-) -> String {
+/// What `extract` reads of `crates` (#1315, #1274): the crate root, edition proof and bound
+/// client crates of each document it may scan ([`candidate`]).
+pub(super) fn proof_inputs(snapshot: &crate::references::Snapshot, crates: &RustCrates) -> String {
     let mut inputs = String::new();
-    for doc in &snapshot.documents {
-        if reads(snapshot, doc, keep_tests) {
+    for doc in snapshot.documents.iter().filter(|doc| candidate(doc)) {
+        if let Some((root, modern)) = crates.root(&doc.key) {
+            inputs.push_str(&format!(
+                "{}\0{}\0{root}\0{modern}",
+                doc.key.source_set_id, doc.key.path
+            ));
             for name in CRATES {
                 if crates.binds(&doc.key, name) {
-                    inputs.push_str(&format!(
-                        "{}\0{}\0{name}\n",
-                        doc.key.source_set_id, doc.key.path
-                    ));
+                    inputs.push_str(&format!("\0{name}"));
                 }
             }
+            inputs.push('\n');
         }
     }
     inputs
+}
+
+/// What one document's syntax does to the client crates' names (#1274), read over its whole
+/// tree, parse errors included, without the walk's bounds.
+#[derive(Default)]
+struct Scan {
+    /// The client crate names the document spells anywhere but as the first segment of a
+    /// path ([`path_root`]) or the crate of an `extern crate`, or inside a parse error: an
+    /// item, an import or alias, a grouped `self`, a parameter or anything else that may
+    /// bind the name. Raw identifiers count by their name.
+    spelled: BTreeSet<&'static str>,
+    /// The scopes, by node id, that hold a glob import which could bring a module of a
+    /// client crate's name into scope: any glob but one into `std`, `core` or `alloc`, or an
+    /// inline module's `use super::*`, whose source is the module around it, itself read.
+    globs: BTreeSet<usize>,
+}
+
+/// Reads one document's [`Scan`].
+fn scan(source: &str, root: Node<'_>, check: &mut impl FnMut() -> Result<()>) -> Result<Scan> {
+    let mut scan = Scan::default();
+    let mut cursor = root.walk();
+    loop {
+        check()?;
+        let node = cursor.node();
+        let mut descend = true;
+        if node.is_error() {
+            let text = source.get(node.byte_range()).unwrap_or(source);
+            scan.spelled
+                .extend(CRATES.into_iter().filter(|name| text.contains(name)));
+            descend = false;
+        } else {
+            match node.kind() {
+                "identifier" | "type_identifier" => {
+                    let text = source.get(node.byte_range()).unwrap_or("");
+                    let text = text.strip_prefix("r#").unwrap_or(text);
+                    if let Some(name) = CRATES.into_iter().find(|name| *name == text)
+                        && !path_root(node, source)
+                    {
+                        scan.spelled.insert(name);
+                    }
+                }
+                "use_declaration" if !standard_glob(node, source) && has_glob(node) => {
+                    scan.globs.extend(node.parent().map(|scope| scope.id()));
+                }
+                _ => {}
+            }
+        }
+        if descend && cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return Ok(scan);
+            }
+        }
+    }
+}
+
+/// Whether an identifier is where a client crate's name names the crate and binds nothing:
+/// the first segment of a `use` path followed by `::`, the first segment of any other path
+/// (`ureq::get`, `::ureq::get`), a name followed by `::` in a macro's tokens, or the crate of
+/// an `extern crate`.
+fn path_root(node: Node<'_>, source: &str) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let mut tree = parent;
+    while matches!(
+        tree.kind(),
+        "scoped_identifier" | "scoped_use_list" | "use_list" | "use_as_clause" | "use_wildcard"
+    ) {
+        match tree.parent() {
+            Some(up) => tree = up,
+            None => break,
+        }
+    }
+    if tree.kind() == "use_declaration" {
+        let Some(argument) = tree.child_by_field_name("argument") else {
+            return false;
+        };
+        let written = source.get(argument.byte_range()).unwrap_or("");
+        let lead = written.len()
+            - written
+                .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+                .len();
+        return node.start_byte() == argument.start_byte() + lead
+            && source
+                .get(node.end_byte()..)
+                .is_some_and(|rest| rest.trim_start().starts_with("::"));
+    }
+    match parent.kind() {
+        "scoped_identifier" | "scoped_type_identifier" => parent
+            .child_by_field_name("path")
+            .is_none_or(|path| path.id() == node.id()),
+        "token_tree" | "token_tree_pattern" => {
+            node.next_sibling().is_some_and(|next| next.kind() == "::")
+                && node.prev_sibling().is_none_or(|prev| prev.kind() != "::")
+        }
+        "extern_crate_declaration" => parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name.id() == node.id()),
+        _ => false,
+    }
+}
+
+/// Whether a `use` declaration imports a glob.
+fn has_glob(declaration: Node<'_>) -> bool {
+    let mut stack = vec![declaration];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "use_wildcard" {
+            return true;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether every glob a `use` declaration imports leaves the client crates' names alone: a
+/// path into `std`, `core` or `alloc`, or an inline module's `use super::*`, which reads the
+/// module around it, whose own globs are then around the same calls.
+fn standard_glob(declaration: Node<'_>, source: &str) -> bool {
+    let Some(argument) = declaration.child_by_field_name("argument") else {
+        return false;
+    };
+    let written: String = source
+        .get(argument.byte_range())
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    let written = written.trim_start_matches("::");
+    ["std::", "core::", "alloc::"]
+        .iter()
+        .any(|standard| written.starts_with(standard))
+        || (written == "super::*"
+            && declaration
+                .parent()
+                .filter(|list| list.kind() == "declaration_list")
+                .and_then(|list| list.parent())
+                .is_some_and(|module| module.kind() == "mod_item"))
 }
 
 /// Whether `extract` reads this document.
@@ -154,19 +347,22 @@ pub(super) fn reads(
         && (keep_tests || !super::test_file(doc))
 }
 
-/// Whether a Rust document can make client calls: it spells a client crate's name.
-fn candidate(doc: &DocumentInput) -> bool {
+/// Whether a Rust document can make client calls, or bind a client crate's name: it spells
+/// one.
+pub(super) fn candidate(doc: &DocumentInput) -> bool {
     doc.key.language == "rust" && CRATES.iter().any(|name| doc.file.text.contains(name))
 }
 
-/// The client calls of one document, in source order.
+/// The client calls of one document, in source order, each with its crate. `undecided` are
+/// the document's [`Scan::globs`].
 #[allow(clippy::too_many_arguments)]
 fn collect(
     doc: &DocumentInput,
     root: Node<'_>,
     crates: &RustCrates,
+    undecided: &BTreeSet<usize>,
     keep_tests: bool,
-    found: &mut Vec<ClientCall>,
+    found: &mut Vec<(ClientCall, &'static str)>,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<()> {
@@ -375,23 +571,26 @@ fn collect(
             .find(|call| call.range == range)
             .map(|call| call.id.clone());
         let (caller, caller_reason) = callers.get(call_id.as_deref(), &range);
-        calls.push(ClientCall {
-            prefix: super::ClientPrefix::Written,
-            method: method.map(str::to_owned),
-            segments: template.as_deref().map(client_segments),
-            path_template: template,
-            document: doc.key.clone(),
-            lines: lines.lines(&range),
-            caller,
-            caller_reason,
-            other_method: None,
-            proved: proved(crates, doc, &declared, krate),
-            role,
-            call_id,
-            range,
-        });
+        calls.push((
+            ClientCall {
+                prefix: super::ClientPrefix::Written,
+                method: method.map(str::to_owned),
+                segments: template.as_deref().map(client_segments),
+                path_template: template,
+                document: doc.key.clone(),
+                lines: lines.lines(&range),
+                caller,
+                caller_reason,
+                other_method: None,
+                proved: proved(crates, doc, krate, node, undecided),
+                role,
+                call_id,
+                range,
+            },
+            krate,
+        ));
     }
-    calls.sort_by_key(|call| (call.range.start, call.range.end));
+    calls.sort_by_key(|(call, _)| (call.range.start, call.range.end));
     found.extend(calls);
     Ok(())
 }

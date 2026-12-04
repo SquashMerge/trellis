@@ -235,7 +235,7 @@ fn lists_cli_calls(store: &Store, pin: IndexPin) {
 #[test]
 fn rust_client_calls_are_endpoint_sites_through_the_core() {
     let (_state, _root, store, pin) = rust_clients(
-        "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n[dependencies]\nreqwest = \"0.12\"\n",
+        "[package]\nname = \"cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreqwest = \"0.12\"\n",
     );
     let check = read(&store, "check", json!({"expectedBasis":pin}));
     let endpoint = json!({"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"});

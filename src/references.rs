@@ -76,8 +76,8 @@ pub struct Projection {
 pub(crate) struct RustCrates {
     packages: external::RustPackages,
     /// Each Rust document a unique, witnessed module chain reaches from one crate root, by
-    /// key: that root's path.
-    roots: BTreeMap<DocumentKey, String>,
+    /// key: that root's path, and whether that crate is proved to be of edition 2018 or later.
+    roots: BTreeMap<DocumentKey, (String, bool)>,
 }
 
 impl RustCrates {
@@ -88,7 +88,12 @@ impl RustCrates {
                 .rust
                 .crate_roots()
                 .into_iter()
-                .map(|(document, root)| (docs[document].key.clone(), docs[root].key.path.clone()))
+                .map(|(document, root, modern)| {
+                    (
+                        docs[document].key.clone(),
+                        (docs[root].key.path.clone(), modern),
+                    )
+                })
                 .collect(),
         }
     }
@@ -97,7 +102,7 @@ impl RustCrates {
     /// a registry or git dependency the crate's own manifest declares under it (#1265). A
     /// document no proved crate root reaches binds nothing.
     pub(crate) fn binds(&self, document: &DocumentKey, name: &str) -> bool {
-        let Some(root) = self.roots.get(document) else {
+        let Some((root, _)) = self.roots.get(document) else {
             return false;
         };
         matches!(
@@ -107,12 +112,22 @@ impl RustCrates {
         )
     }
 
-    /// Each document's crate root, for a canonical comparison.
+    /// The crate root `document`'s proved module chain reaches, by path, and whether that
+    /// crate is proved to be of edition 2018 or later; `None` when no proved chain reaches it.
+    pub(crate) fn root(&self, document: &DocumentKey) -> Option<(&str, bool)> {
+        self.roots
+            .get(document)
+            .map(|(root, modern)| (root.as_str(), *modern))
+    }
+
+    /// Each document's crate root and edition proof, for a canonical comparison.
     fn canonical(&self) -> Value {
         json!(
             self.roots
                 .iter()
-                .map(|(key, root)| json!([key.source_set_id, key.language, key.path, root]))
+                .map(|(key, (root, modern))| {
+                    json!([key.source_set_id, key.language, key.path, root, modern])
+                })
                 .collect::<Vec<_>>()
         )
     }

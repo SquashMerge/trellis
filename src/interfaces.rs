@@ -204,7 +204,8 @@ pub(crate) fn extract(
 }
 
 /// Makes each crate of `shot` (a `src/lib.rs` or `src/main.rs`, at the top or under a
-/// directory) a Cargo workspace member whose manifest binds every client crate (#1274).
+/// directory) a Cargo workspace member of edition 2021 whose manifest binds every client crate
+/// (#1274).
 #[cfg(test)]
 pub(crate) fn bind_client_crates(shot: &mut Snapshot) {
     use sha2::Digest;
@@ -230,7 +231,7 @@ pub(crate) fn bind_client_crates(shot: &mut Snapshot) {
     }
     let package = |name: &str| {
         format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nreqwest = \"0.12\"\nureq = \"2\"\nhyper = \"1\"\n"
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreqwest = \"0.12\"\nureq = \"2\"\nhyper = \"1\"\n"
         )
     };
     let members: Vec<String> = crates
@@ -286,8 +287,10 @@ struct KeptPart<T> {
 
 /// The extractors' outputs of an earlier build (#1315), each reused while the inputs it
 /// reads are unchanged: the Rust route and client extractors read only the documents their
-/// own predicates select (the client extractor also its documents' crate bindings), and the JavaScript/TypeScript, Python and Java extractors
-/// their language's documents. Matching always runs again.
+/// own predicates select (the client extractor every Rust document that spells a client
+/// crate's name, and those documents' crate roots, editions and bindings), and the
+/// JavaScript/TypeScript, Python and Java extractors their language's documents. Matching
+/// always runs again.
 #[derive(Clone, Default)]
 pub(crate) struct KeptInterfaces {
     rust_routes: Option<KeptPart<Vec<Route>>>,
@@ -441,8 +444,8 @@ pub(crate) fn extract_keeping(
         kept.map(|kept| &kept.rust_calls),
         digest(
             "interfaces:rust-calls:v2",
-            &|doc| rust_calls::reads(snapshot, doc, keep_tests),
-            &rust_calls::proof_inputs(snapshot, crates, keep_tests),
+            &rust_calls::candidate,
+            &rust_calls::proof_inputs(snapshot, crates),
         ),
         work,
         check,

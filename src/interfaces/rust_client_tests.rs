@@ -6,17 +6,19 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 /// `files` with no manifest.
 fn bare(files: &[(&str, &str)]) -> Snapshot {
-    let root = tempfile::tempdir().unwrap();
+    bare_in(tempfile::tempdir().unwrap().path(), files)
+}
+
+/// `files`, written over what `root` already holds, with no manifest.
+fn bare_in(root: &std::path::Path, files: &[(&str, &str)]) -> Snapshot {
     for (path, text) in files {
-        let path = root.path().join(path);
+        let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    let identity =
-        crate::store::topology::WorkspaceIdentity::discover(Some(root.path()), root.path())
-            .unwrap();
+    let identity = crate::store::topology::WorkspaceIdentity::discover(Some(root), root).unwrap();
     let (graph, native) = crate::indexer::index_workspace_with_native(
-        &crate::indexer::IndexOptions::new(root.path().to_owned()),
+        &crate::indexer::IndexOptions::new(root.to_owned()),
         &identity.record_id,
         &Arc::new(AtomicBool::new(false)),
         |_| {},
@@ -76,8 +78,12 @@ fn bound(files: &[(&str, &str)]) -> Snapshot {
 
 /// `files` with these manifests, `(path, text)`.
 fn with_manifests(files: &[(&str, &str)], manifests: &[(&str, &str)]) -> Snapshot {
+    add_manifests(bare(files), manifests)
+}
+
+/// `shot` with these manifests too, `(path, text)`.
+fn add_manifests(mut shot: Snapshot, manifests: &[(&str, &str)]) -> Snapshot {
     use sha2::Digest;
-    let mut shot = bare(files);
     let source_set = shot.documents[0].key.source_set_id.clone();
     for (path, text) in manifests {
         shot.manifests
@@ -516,4 +522,268 @@ fn a_test_call_goes_to_the_test_calls() {
         ]
     );
     assert!(kept.test_matched.iter().all(Option::is_some));
+}
+
+/// The manifests of a workspace whose one member, `client`, has these `[package]` lines after
+/// its name and these dependencies.
+fn client_manifests(package: &str, dependencies: &str) -> [(&'static str, String); 2] {
+    [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"client\"]\n".to_owned(),
+        ),
+        (
+            "client/Cargo.toml",
+            format!(
+                "[package]\nname = \"client\"\nversion = \"0.1.0\"\n{package}[dependencies]\n{dependencies}"
+            ),
+        ),
+    ]
+}
+
+/// The manifests as `with_manifests` takes them.
+fn borrowed<'a>(manifests: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    manifests
+        .iter()
+        .map(|(path, text)| (*path, text.as_str()))
+        .collect()
+}
+
+/// #1274 (PR #1509 review, supervisor ruling 2026-12-04): Trellis does not resolve Rust names
+/// for the identity proof; it withholds the proof whenever a crate's manifest binds the
+/// package but the call's path may still name something else. Each case is a recognized call
+/// that `trellis_endpoints` still lists, is not proved, and gives no rule row, not even an
+/// unknown one: wildcard imports at the top level and in a function (of a crate module and of
+/// another crate), a raw-identifier module, grouped `self` imports, a module of the name
+/// anywhere in the crate, and edition 2015 crates, where a `use` path starts at the crate
+/// root.
+#[test]
+fn an_undecided_client_binding_gives_no_rule_site_but_still_lists() {
+    let fake = "pub mod ureq { pub fn get(_: &str) {} }\n";
+    let edition_2015 = client_manifests("", "ureq = \"2\"\n");
+    let explicit_2015 = client_manifests("edition = \"2015\"\n", "ureq = \"2\"\n");
+    let cases: Vec<(&str, Snapshot)> = vec![
+        (
+            "a top-level glob of a crate module (cross-file)",
+            bound(&[
+                (
+                    "client/src/lib.rs",
+                    "mod fake;\nuse fake::*;\npub fn load() { ureq::get(\"/api/items/42\"); }\n",
+                ),
+                ("client/src/fake.rs", fake),
+            ]),
+        ),
+        (
+            "a function-local glob of a crate module (cross-file)",
+            bound(&[
+                (
+                    "client/src/lib.rs",
+                    "mod fake;\npub fn load() {\n    use crate::fake::*;\n    ureq::get(\"/api/items/42\");\n}\n",
+                ),
+                ("client/src/fake.rs", fake),
+            ]),
+        ),
+        (
+            "a top-level glob of another crate",
+            bound(&[(
+                "client/src/lib.rs",
+                "use sdk::*;\npub fn load() { ureq::get(\"/api/items/42\"); }\n",
+            )]),
+        ),
+        (
+            "a function-local glob of another crate",
+            bound(&[(
+                "client/src/lib.rs",
+                "pub fn load() {\n    use sdk::prelude::*;\n    ureq::get(\"/api/items/42\");\n}\n",
+            )]),
+        ),
+        (
+            "a raw-identifier module of the name",
+            bound(&[(
+                "client/src/lib.rs",
+                "mod r#ureq { pub fn get(_: &str) {} }\npub fn load() { ureq::get(\"/api/items/42\"); }\n",
+            )]),
+        ),
+        (
+            "a grouped self import of a crate module",
+            bound(&[
+                (
+                    "client/src/lib.rs",
+                    "mod fake;\nuse crate::fake::ureq::{self};\npub fn load() { ureq::get(\"/api/items/42\"); }\n",
+                ),
+                ("client/src/fake.rs", fake),
+            ]),
+        ),
+        (
+            "a grouped self import of another crate's module",
+            bound(&[(
+                "client/src/lib.rs",
+                "use sdk::ureq::{self};\npub fn load() { ureq::get(\"/api/items/42\"); }\n",
+            )]),
+        ),
+        (
+            "a module of the name in another file of the crate",
+            bound(&[
+                ("client/src/lib.rs", "mod api;\nmod helpers;\n"),
+                (
+                    "client/src/api.rs",
+                    "pub fn load() { ureq::get(\"/api/items/42\"); }\n",
+                ),
+                ("client/src/helpers.rs", fake),
+            ]),
+        ),
+        (
+            "edition 2015, a child's import of the root's module",
+            with_manifests(
+                &[
+                    (
+                        "client/src/lib.rs",
+                        "mod ureq { pub struct Agent; impl Agent { pub fn get(&self, _: &str) {} } }\nmod child;\n",
+                    ),
+                    (
+                        "client/src/child.rs",
+                        "use ureq::Agent;\npub fn load(agent: Agent) { agent.get(\"/api/items/42\"); }\n",
+                    ),
+                ],
+                &borrowed(&explicit_2015),
+            ),
+        ),
+        (
+            "edition 2015, nothing else of the name",
+            with_manifests(
+                &[(
+                    "client/src/lib.rs",
+                    "pub fn load() { ureq::get(\"/api/items/42\"); }\n",
+                )],
+                &borrowed(&edition_2015),
+            ),
+        ),
+    ];
+    for (case, shot) in cases {
+        let found = run(&shot);
+        assert_eq!(calls(&found), ["GET /api/items/42"], "{case}");
+        assert!(!found.calls[0].proved, "{case}");
+        assert_eq!(rule_rows(&shot), Vec::<serde_json::Value>::new(), "{case}");
+    }
+    // The control: the same call with nothing undecided is proved and a rule site, beside a
+    // glob into `std`, an `extern crate` of the package itself, and a test module's
+    // `use super::*`, whose test call is proved too.
+    let shot = bound(&[(
+        "client/src/lib.rs",
+        "use std::collections::*;\nextern crate ureq;\npub fn load() { ureq::get(\"/api/items/42\"); }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn t() { ureq::get(\"/api/items/7\"); }\n}\n",
+    )]);
+    let found = extract_keeping(
+        &shot,
+        &[],
+        &Default::default(),
+        &super::rust_crates_for_tests(&shot),
+        &mut Work::new(usize::MAX),
+        None,
+        None,
+        true,
+        &mut || Ok(()),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(calls(&found), ["GET /api/items/42"]);
+    assert!(found.calls[0].proved);
+    assert_eq!(found.test_calls.len(), 1);
+    assert!(found.test_calls[0].proved);
+    let rows = rule_rows(&shot);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row["target"]["path"] == "client/src/lib.rs"),
+        "{rows:?}"
+    );
+}
+
+/// #1274 (PR #1509 review): the `interfaces:rust-calls:v2` digest covers what the proof reads,
+/// crate-wide. A kept extraction whose only change is a manifest's edition or dependency, the
+/// module chain, or another file of the crate that now declares the name, equals a fresh
+/// extraction, and the call's proof changes with it.
+#[test]
+fn a_kept_extraction_rereads_a_changed_proof_input() {
+    let call = "pub fn load() { ureq::get(\"/api/items/42\"); }\n";
+    let files = [
+        ("client/src/lib.rs", "mod api;\nmod helpers;\n"),
+        ("client/src/api.rs", call),
+        ("client/src/helpers.rs", "pub fn plain() {}\n"),
+    ];
+    let modern = client_manifests("edition = \"2021\"\n", "ureq = \"2\"\n");
+    let versions = |shot: &Snapshot| -> Vec<String> {
+        shot.documents
+            .iter()
+            .map(|doc| doc.file.hash.clone())
+            .collect()
+    };
+    let keeping = |shot: &Snapshot, kept: Option<&super::KeptInterfaces>| {
+        let mut work = Work::new(usize::MAX);
+        let (found, parts) = extract_keeping(
+            shot,
+            &[],
+            &Default::default(),
+            &super::rust_crates_for_tests(shot),
+            &mut work,
+            kept,
+            Some(&versions(shot)),
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        (found, parts.unwrap(), work.used)
+    };
+    type Change = (
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        [(&'static str, String); 2],
+        bool,
+    );
+    let changes: Vec<Change> = vec![
+        ("nothing", vec![], modern.clone(), true),
+        (
+            "the edition",
+            vec![],
+            client_manifests("", "ureq = \"2\"\n"),
+            false,
+        ),
+        (
+            "the dependency",
+            vec![],
+            client_manifests("edition = \"2021\"\n", "serde = \"1\"\n"),
+            false,
+        ),
+        (
+            "the module chain",
+            vec![("client/src/lib.rs", "mod helpers;\n")],
+            modern.clone(),
+            false,
+        ),
+        (
+            "another file of the crate",
+            vec![(
+                "client/src/helpers.rs",
+                "pub mod ureq { pub fn get(_: &str) {} }\n",
+            )],
+            modern.clone(),
+            false,
+        ),
+    ];
+    for (change, edits, manifests, proved) in changes {
+        let root = tempfile::tempdir().unwrap();
+        let before = add_manifests(bare_in(root.path(), &files), &borrowed(&modern));
+        let (found, kept, _) = keeping(&before, None);
+        assert!(found.calls[0].proved, "{change}");
+        let after = add_manifests(bare_in(root.path(), &edits), &borrowed(&manifests));
+        let (found, again, used) = keeping(&after, Some(&kept));
+        let (fresh, _, fresh_used) = keeping(&after, None);
+        assert_eq!(
+            (format!("{found:?}"), used),
+            (format!("{fresh:?}"), fresh_used),
+            "{change}"
+        );
+        assert_eq!(found.calls[0].proved, proved, "{change}");
+        let inputs = |kept: &super::KeptInterfaces| kept.rust_calls.as_ref().map(|p| p.inputs);
+        assert_eq!(inputs(&kept) == inputs(&again), proved, "{change}");
+    }
 }

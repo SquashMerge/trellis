@@ -1,8 +1,8 @@
 # Amendment (#1274): Rust HTTP clients as endpoint client sites
 
 - **Issue:** [#1274](https://github.com/SquashMerge/trellis/issues/1274)
-- **Owner ruling:** Rust `reqwest`, `ureq` and `hyper` request builders are endpoint client sites, each gated on a proved external identity from the calling crate's own Cargo bindings (#1265); literal and `format!` URLs, an absolute URL by its path, the method from the builder or a literal `Method::X` (owner request 2026-11-20, recorded on [#1274](https://github.com/SquashMerge/trellis/issues/1274)). The gate applies to rules only: `trellis_endpoints` and the other #788 readers keep every call they show (owner ruling B, 2026-12-03). Supervisor rulings within it, 2026-12-03: the hyper forms below, with `http::Request`, `axum::http::Request`, hyper 0.14 `Client::get(uri.parse())` and `hyper-util` left out; `TRACE` is read as a method and `CONNECT` is not; a string method is read when it is exactly an uppercase method; `Method::from_bytes`, `from_str` and `.parse()` are unresolved.
-- **Date:** 2026-12-03
+- **Owner ruling:** Rust `reqwest`, `ureq` and `hyper` request builders are endpoint client sites, each gated on a proved external identity from the calling crate's own Cargo bindings (#1265); literal and `format!` URLs, an absolute URL by its path, the method from the builder or a literal `Method::X` (owner request 2026-11-20, recorded on [#1274](https://github.com/SquashMerge/trellis/issues/1274)). The gate applies to rules only: `trellis_endpoints` and the other #788 readers keep every call they show (owner ruling B, 2026-12-03). Supervisor rulings within it, 2026-12-03: the hyper forms below, with `http::Request`, `axum::http::Request`, hyper 0.14 `Client::get(uri.parse())` and `hyper-util` left out; `TRACE` is read as a method and `CONNECT` is not; a string method is read when it is exactly an uppercase method; `Method::from_bytes`, `from_str` and `.parse()` are unresolved. Supervisor ruling within it, 2026-12-04 (PR #1509 review): no Rust name resolution for the proof; it is withheld whenever the binding is not decided, by the conservative rule below.
+- **Date:** 2026-12-04
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Apps and HTTP interfaces: data and extraction (#784, #788)](../../architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788)
 
@@ -15,14 +15,37 @@ readers (`trellis_endpoints`, the Architecture interface projection and Sequence
 exactly as before: `trellis_endpoints` and its output schema are unchanged, and it doesn't
 mark which calls are proved. A call is a [resource rule](../rules/1273-centralize.md) site
 (`[[centralize]]` or an endpoint access selector) only when its crate (`reqwest`, `ureq` or
-`hyper`) is, in the calling document, the external package of that name:
+`hyper`) is proved, at the call, to be the external package of that name. Trellis doesn't
+resolve Rust names for this proof. It withholds the proof whenever the binding can't be
+decided, so all of these must hold:
 
 - the document's crate binds the name to a registry or git package of that same name, by its
   own manifest, under [#1265](../rules/1265-cargo-member-packages.md). The crate root is the one
   a unique, witnessed module chain reaches the document from, as reference resolution reads
   it;
-- nothing in the document declares the name itself: no item (`mod reqwest`), import or
-  `extern crate .. as reqwest`.
+- that crate is proved to be of edition 2018 or later, as `use` path reading proves it
+  (#1162): a literal or inherited `[package] edition`. An edition 2015 crate, including one
+  with no `edition` key, is never proved, since its `use` paths start at the crate root;
+- no Rust document of that crate spells the name anywhere it could bind it. Every document of
+  the crate that spells the name is read for this, whether or not its calls are read (test
+  files included). A spelling binds nothing only as the first segment of a path followed by
+  `::` (`reqwest::get`, `::reqwest::get`, `use reqwest::Client`), as such a segment in a
+  macro's tokens, or as the crate of `extern crate reqwest`. Anything else withholds the
+  proof for the whole crate: an item of the name (`mod`, `fn`, `struct`, `enum`, `const`,
+  `static`, `type`, `trait`, a macro, a variant or a generic parameter), an import that binds
+  it (`use a::reqwest`, `use x as reqwest`, `use a::reqwest::{self}`), `extern crate x as
+  reqwest`, a binding of a local of that name, and any parse error, or a document with an
+  evidence gap, whose text holds the name. A raw identifier (`r#reqwest`) counts by its name;
+- no scope around the call, from its block out to its file, holds a glob import (`use a::*`)
+  that could bring a module of the name into scope. A glob into `std`, `core` or `alloc` can't,
+  and nor can an inline module's `use super::*`, whose source is the module around it: that
+  module's own globs are around the same call.
+
+The rule is conservative. It withholds proof from some calls Rust would bind to the package,
+such as a call in a file whose crate declares a `mod ureq` elsewhere, or a test module that is
+a file of its own with `use super::*`. It reads source syntax only: an item that a macro
+expands to from tokens that don't spell the name, or a file that `#[path]` or `include!`
+brings in without a module chain, is a documented limit, as for the edition proof (#1165).
 
 So, as #1265 lists, these calls are no rule site: a checkout with no root `[workspace]` or
 package, a crate that is not a member, a custom target root (`src/bin/`, `examples/`,
@@ -69,5 +92,7 @@ HTTP spells methods (`"PUT"`, never `"put"`). Anything else is unreadable: `Meth
 `Method::from_bytes(..)`, `Method::from_str(..)`, `.parse()` and any variable. An unreadable
 method never matches a route.
 
-**Work.** The client extractor's kept part (#1315) also digests each read document's bound
-client crates, so a manifest or module-chain change that moves a binding extracts it again.
+**Work.** The client extractor's kept part (#1315, `interfaces:rust-calls:v2`) digests every
+Rust document that spells a client crate's name, read for its calls or not, with each one's
+crate root, edition proof and bound client crates, and the manifests. A change to a manifest,
+a module chain, or another file of the crate extracts it again.
