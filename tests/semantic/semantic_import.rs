@@ -12,8 +12,25 @@ use trellis::{
     scip_raw::{CapturedScipInventory, ScipCaptureError},
     semantic_batch::testing,
     semantic_evidence as semantic,
-    semantic_import::{MeasuredFacts, join_inventory},
+    semantic_import::{JoinedFacts, MeasuredFacts},
 };
+
+/// The real join, admitted at `encoding`, except that a Python inventory, whose documents carry
+/// Pyrefly's Unicode scalar positions (#1506), is admitted at that encoding where a caller names
+/// the UTF-16 one the other admitted languages share.
+fn join_inventory(
+    inventory: &CapturedScipInventory,
+    native: &native::Artifact,
+    sources: &std::collections::BTreeMap<native::DocumentKey, Vec<u8>>,
+    encoding: u8,
+) -> anyhow::Result<JoinedFacts> {
+    let scalar = inventory
+        .claims
+        .iter()
+        .any(|claim| claim.envelope.position_encoding == 3);
+    let encoding = if encoding == 2 && scalar { 3 } else { encoding };
+    trellis::semantic_import::join_inventory(inventory, native, sources, encoding)
+}
 
 fn admit(
     capture: &Capture,
@@ -577,7 +594,8 @@ fn admitted_case_with_calls(
     let (path, producer_name, encoding) = match language {
         "java" => ("src/A.java", "scip-java", 2),
         "javascript" => ("src/A.js", "scip-typescript", 2),
-        "python" => ("src/A.py", "scip-python", 2),
+        // Pyrefly counts Unicode scalar values (#1506).
+        "python" => ("src/A.py", "pyrefly", 3),
         "rust" => ("src/A.rs", "rust-analyzer", 1),
         _ => panic!("unsupported test language"),
     };
@@ -590,24 +608,19 @@ fn admitted_case_with_calls(
         let mut occurrence = types::Occurrence::new();
         let prefix = &source[..start];
         let line = prefix.bytes().filter(|c| *c == b'\n').count();
-        let col = prefix.rsplit('\n').next().unwrap().encode_utf16().count();
-        let width = source[start..end].encode_utf16().count();
-        let col = if encoding == 1 {
-            prefix.rsplit('\n').next().unwrap().len()
-        } else {
-            col
+        let units = |text: &str| match encoding {
+            1 => text.len(),
+            3 => text.chars().count(),
+            _ => text.encode_utf16().count(),
         };
-        let width = if encoding == 1 { end - start } else { width };
+        let col = units(prefix.rsplit('\n').next().unwrap());
+        let width = units(&source[start..end]);
         occurrence.range = vec![line as i32, col as i32, (col + width) as i32];
         occurrence.symbol = symbol.into();
         occurrence.symbol_roles = roles;
         if semantic_calls.contains(&start) {
             let close = source[end..].find(')').unwrap() + end + 1;
-            let enclosing_width = if encoding == 1 {
-                close - start
-            } else {
-                source[start..close].encode_utf16().count()
-            };
+            let enclosing_width = units(&source[start..close]);
             occurrence.enclosing_range =
                 vec![line as i32, col as i32, (col + enclosing_width) as i32];
         }
@@ -693,9 +706,11 @@ fn admitted_files_case(
     (root, native, sources, inventory)
 }
 
-// First documents emitted by scip-typescript and scip-python for the producer
-// fixtures in issue #420. Preserve the actual marker roles, symbol, absent kind,
-// and (for TypeScript) enclosing range instead of inventing a module enum kind.
+// First documents emitted by scip-typescript (issue #420) and Pyrefly 1.6.0-dev.2 (#1506, with
+// `--report-scip-project-name trellis-workspace --report-scip-project-version 0`) for the
+// producer fixtures. Preserve the actual marker roles, symbol, absent kind, Pyrefly's
+// document position encoding, and (for TypeScript) enclosing range instead of inventing a
+// module enum kind.
 const JAVASCRIPT_MODULE_DOCUMENT: &str = concat!(
     "0a087372632f612e6a7312500a030000001241736369702d74797065736372697074206e706d207472656c6c69732d70",
     "726f64756365722d666978747572652d6a7320312e302e30207372632f60612e6a73602f18013a040000030012580a03",
@@ -715,13 +730,14 @@ const JAVASCRIPT_MODULE_DOCUMENT: &str = concat!(
 );
 
 const PYTHON_MODULE_DOCUMENT: &str = concat!(
-    "0a0f706b672f5f5f696e69745f5f2e7079123d0a030000001234736369702d707974686f6e20707974686f6e20747265",
-    "6c6c69732d776f726b7370616365203020706b672f5f5f696e69745f5f3a1801123c0a030000071233736369702d7079",
-    "74686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f56455253494f4e2e18011a44",
-    "0a34736369702d707974686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f5f5f69",
-    "6e69745f5f3a1a0c286d6f64756c652920706b671a510a33736369702d707974686f6e20707974686f6e207472656c6c",
-    "69732d776f726b7370616365203020706b672f56455253494f4e2e1a1a606060707974686f6e0a6275696c74696e732e",
-    "7374720a606060",
+    "2206707974686f6e0a0f706b672f5f5f696e69745f5f2e7079123d0a030000001234736369702d707974686f6e207079",
+    "74686f6e207472656c6c69732d776f726b7370616365203020706b672f5f5f696e69745f5f3a1801123c0a0300000712",
+    "33736369702d707974686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f56455253",
+    "494f4e2e18011a520a34736369702d707974686f6e20707974686f6e207472656c6c69732d776f726b73706163652030",
+    "20706b672f5f5f696e69745f5f3a1a1a606060707974686f6e0a286d6f64756c652920706b670a6060601a650a337363",
+    "69702d707974686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f56455253494f4e",
+    "2e1a2e606060707974686f6e0a28636f6e7374616e74292056455253494f4e3a204c69746572616c5b2731275d0a6060",
+    "603003",
 );
 
 fn real_module_document(language: &str) -> (scip::types::Document, &'static str, &'static str) {
@@ -732,7 +748,7 @@ fn real_module_document(language: &str) -> (scip::types::Document, &'static str,
             "scip-typescript",
             "export function greet(name) {\n  return \"hello \" + name;\n}\n",
         ),
-        "python" => (PYTHON_MODULE_DOCUMENT, "scip-python", "VERSION = \"1\"\n"),
+        "python" => (PYTHON_MODULE_DOCUMENT, "pyrefly", "VERSION = \"1\"\n"),
         _ => unreachable!(),
     };
     (
@@ -2110,7 +2126,7 @@ fn distinct_admitted_proofs_on_one_anchor_preserve_joins_and_ambiguity() {
 fn exact_callee_use_binds_with_or_without_matching_enclosing_range() {
     let source = "function f(){ f(); }";
     let offset = source.rfind('f').unwrap();
-    // No enclosing range, as scip-typescript, scip-java and scip-python emit (#444), and a
+    // No enclosing range, as scip-typescript, scip-java and Pyrefly emit (#444), and a
     // producer enclosing range that joins exactly to the same measured invocation.
     for enclosing in [&[][..], &[offset][..]] {
         let (_root, native, sources, inventory) = admitted_case_with_calls(

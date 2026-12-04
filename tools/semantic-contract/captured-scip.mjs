@@ -10,7 +10,7 @@ const profilePath = fileURLToPath(new URL("../../docs/semantic-evidence/hardware
 const languageOrder = ["java", "rust", "python", "javascript", "typescript"];
 // A captured manifest's source set is the four-language cohort: no TypeScript semantic captures exist (Decision 0017 Amendment 7).
 const sourceSetLanguages = languageOrder.slice(0, 4);
-const producers = { "scip-java": [["java"], 2], "scip-typescript": [["javascript", "typescript"], 2], "scip-python": [["python"], 2], "rust-analyzer": [["rust"], 1] };
+const producers = { "scip-java": [["java"], 2], "scip-typescript": [["javascript", "typescript"], 2], "pyrefly": [["python"], 3], "rust-analyzer": [["rust"], 1] };
 // Exact named SymbolInformation.Kind values in locked scip 0.10.0 (83 is absent).
 const symbolKinds = new Set([...Array(83).keys(), 84, 85, 86]);
 const limits = { manifest: 1024 * 1024, artifact: 64 * 1024 * 1024, source: 256 * 1024 * 1024, documents: 1000, candidates: 100000, relationships: 20000 };

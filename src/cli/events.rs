@@ -12,16 +12,48 @@ use trellis::{daemon::client, mcp::event_prompt};
 /// The whole exchange with the daemon, from connect to reply.
 const EVENTS_PENDING_BOUND: Duration = Duration::from_secs(2);
 
+/// The most a hook's JSON input may hold.
+const HOOK_INPUT_MAX_BYTES: u64 = 64 * 1024;
+
+/// The typed refusal of hook input without a valid `session_id`.
+const HOOK_INPUT_INVALID: &str = "invalid_request: the hook input must be a JSON object of at most 64 KiB whose session_id is 1 to 128 bytes of printable ASCII";
+
+/// The session ID in a client hook's JSON input (#1378, amendment A1).
+fn hook_input_session(input: impl std::io::Read) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input
+        .take(HOOK_INPUT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!(HOOK_INPUT_INVALID))?;
+    ensure!(
+        bytes.len() as u64 <= HOOK_INPUT_MAX_BYTES,
+        HOOK_INPUT_INVALID
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(HOOK_INPUT_INVALID))?;
+    let session = value
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|session| event_prompt::valid_session_id(session))
+        .ok_or_else(|| anyhow::anyhow!(HOOK_INPUT_INVALID))?;
+    Ok(session.to_owned())
+}
+
 pub(crate) fn events_pending(args: &EventsPendingArgs) -> Result<()> {
     use std::io::Write;
+    let session = match &args.session {
+        Some(session) => session.clone(),
+        None => hook_input_session(std::io::stdin().lock())?,
+    };
     ensure!(
-        event_prompt::valid_session_id(&args.session),
+        event_prompt::valid_session_id(&session),
         event_prompt::SESSION_INVALID
     );
     let (_roots, identity) = args.workspace.resolve_unattached()?;
     let request = daemon_request(
         "events_pending",
-        serde_json::json!({"session": args.session, "workspace": identity.root}),
+        serde_json::json!({"session": session, "workspace": identity.root}),
     );
     let socket = socket_path()?;
     // One deadline bounds the whole exchange: the one connect (a single non-blocking attempt,
@@ -60,4 +92,43 @@ pub(crate) fn events_pending(args: &EventsPendingArgs) -> Result<()> {
     stdout.write_all(&out)?;
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod hook_input_tests {
+    use super::*;
+
+    #[test]
+    fn the_session_comes_from_the_hook_inputs_session_id() {
+        let input = br#"{"session_id":"abc-123","cwd":"/x","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+        assert_eq!(hook_input_session(&input[..]).unwrap(), "abc-123");
+    }
+
+    #[test]
+    fn input_without_a_valid_session_id_is_invalid_request() {
+        let long = format!(r#"{{"session_id":"{}"}}"#, "s".repeat(129));
+        let oversized = format!(
+            r#"{{"session_id":"a","pad":"{}"}}"#,
+            "x".repeat(HOOK_INPUT_MAX_BYTES as usize)
+        );
+        for input in [
+            "",
+            "not json",
+            "[]",
+            r#"{"cwd":"/x"}"#,
+            r#"{"session_id":7}"#,
+            r#"{"session_id":""}"#,
+            "{\"session_id\":\"a\\u0007b\"}",
+            long.as_str(),
+            oversized.as_str(),
+        ] {
+            let error = hook_input_session(input.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("invalid_request: "),
+                "{input:.40}: {error}"
+            );
+        }
+    }
 }

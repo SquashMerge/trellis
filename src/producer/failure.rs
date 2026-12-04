@@ -17,7 +17,7 @@ pub const MAX_LINE_BYTES: usize = 512;
 fn node_launched(producer: &str) -> bool {
     matches!(
         producer,
-        "scip-python" | "scip-typescript" | crate::scip_admission::STUB_PRODUCER
+        "scip-typescript" | crate::scip_admission::STUB_PRODUCER
     )
 }
 

@@ -17,6 +17,6 @@ normalization: unlike rustc, Trellis reads a composed and a decomposed spelling 
 No other tool, schema or answer changes: the check, explain and diff tools keep the
 `rules:v2` shape, and the new unknown reasons are values of the existing free-text
 `unresolved` and `reason` fields. The variant's `language` is the constant `"rust"`. With it, the legacy `tools/list` frame is
-240,107 bytes and the modern one 240,164, under the 253,952-byte budget
+240,069 bytes and the modern one 240,126, under the 253,952-byte budget
 ([#1376](1376-rules-for.md)). toolVersion 44 after #1500/#1505: #1505 takes 43. `toolVersion`
 is **44** (previously 43, #1505).

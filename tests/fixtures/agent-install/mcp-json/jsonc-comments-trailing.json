@@ -1,0 +1,7 @@
+// project servers
+{
+  /* shared */
+  "mcpServers": {
+    "other": { "command": "x", }, // keep me
+  },
+}

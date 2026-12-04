@@ -2189,7 +2189,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1024,
-          "description": "1\u20131024 UTF-8 bytes; no trimming or normalization."
+          "description": "1–1024 UTF-8 bytes; no trimming or normalization."
         },
         "schemaVersion": {
           "const": 1
@@ -5135,8 +5135,6 @@
             "calleeRange",
             "calleeText",
             "calleeTextTruncated",
-            "displayKey",
-            "nativeCandidates",
             "disposition",
             "targetId",
             "boundaryReason",
@@ -6617,7 +6615,7 @@
       ],
       "type": "object"
     },
-    "description": "List the calls made inside one declaration, with semantic bindings and targets where a fresh imported producer covers the language, else syntax-only name hints. Default limit 6 (max 50). Each distinct semantic basis appears once in `semanticBases`, referenced by `semanticBasisRef` and provenance `basisRef`; `compact:true` omits bindings, coverage and provenance for a much smaller answer. With `compact:true`, calls bound to external symbols are left out and counted in `externalOmitted` unless `includeExternal:true`. Only a `fresh` binding proves its target; `possiblyStale` was right at import, and a `stale` one falls back to a syntax name hint."
+    "description": "List the calls made inside one declaration, with semantic bindings and targets where a fresh imported producer covers the language, else syntax-only name hints. Default limit 6 (max 50). Each distinct semantic basis appears once in `semanticBases`, referenced by `semanticBasisRef` and provenance `basisRef`; `compact:true` omits bindings, name hints, site labels, coverage and provenance. With `compact:true`, calls bound to external symbols are left out and counted in `externalOmitted` unless `includeExternal:true`. Only a `fresh` binding proves its target; `possiblyStale` was right at import, and a `stale` one falls back to a syntax name hint."
   },
   {
     "annotations": {
@@ -8225,7 +8223,7 @@
                     "$ref": "#/$defs/LanguageStatus"
                   },
                   "type": "array",
-                  "minItems": 5,
+                  "minItems": 1,
                   "maxItems": 5
                 },
                 "semanticBases": {
@@ -8481,7 +8479,7 @@
       ],
       "type": "object"
     },
-    "description": "Find call sites whose callee name matches one declaration (name match, not proof), each annotated with its semantic binding where one is selected. Callers whose fresh direct binding targets another same-name declaration are left out and counted in `boundElsewhereOmitted`. Each caller's `bindingMatch` says whether its binding is proven here (`boundHere`), names this or another declaration without proof (`pointsHere`, `pointsElsewhere`) or names none (`noTarget`); `bindingMatches` counts the listed callers per tag. Default limit 6 (max 50); production callers first. Each distinct semantic basis appears once in `semanticBases`; `compact:true` omits bindings, coverage and provenance, so 50 callers fit easily. A `pointsElsewhere` caller is not ruled out, and only `boundHere` is proof."
+    "description": "Find call sites whose callee name matches one declaration (name match, not proof), each annotated with its semantic binding where one is selected. Callers whose fresh direct binding targets another same-name declaration are left out and counted in `boundElsewhereOmitted`. Each caller's `bindingMatch` says whether its binding is proven here (`boundHere`), names this or another declaration without proof (`pointsHere`, `pointsElsewhere`) or names none (`noTarget`); `bindingMatches` counts the listed callers per tag. Default limit 6 (max 50); production callers first. Each distinct semantic basis appears once in `semanticBases`; `compact:true` omits bindings, coverage, provenance and empty-language rows. A `pointsElsewhere` caller is not ruled out, and only `boundHere` is proof."
   },
   {
     "annotations": {
