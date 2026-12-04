@@ -3,7 +3,7 @@
 - **Issue:** [#1270](https://github.com/SquashMerge/trellis/issues/1270)
 - **Owner ruling:** an optional `path` on Rust package selectors in `[[access_rules]]` (owner ruling 2026-11-20 on the Combine rules-language request; recorded in [#1270](https://github.com/SquashMerge/trellis/issues/1270)); the rules amendment is [#1270: module and item paths in access rules](../rules/1270-path-selectors.md)
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-20 ruling (item 4 of the Combine rules-language request, recorded in #1270), with the documented `use ::path` (#1513) and NFC limits, as confirmed in review.
 - **Amends:** [The tool](1376-rules-for.md#the-tool)
 
 `trellis_rules_for` lists each access rule's `selects` entries as the rules file spells them.

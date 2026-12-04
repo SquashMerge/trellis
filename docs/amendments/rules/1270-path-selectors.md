@@ -3,7 +3,7 @@
 - **Issue:** [#1270](https://github.com/SquashMerge/trellis/issues/1270)
 - **Owner ruling:** an optional `path` on Rust package selectors in `[[access_rules]]` only, matched per site in the reference projection before sampling, by segment prefix with raw identifiers normalized; the resolver follows leading `::` paths, uses through imported paths (`use … as` included) and explicit aliases of a crate root, up to the existing four alias edges; glob imports of a parent, re-exports and macro expansion stay `unknown` with a named reason; evidence shows the site's own spelling (owner ruling 2026-11-20 on the Combine rules-language request; recorded in [#1270](https://github.com/SquashMerge/trellis/issues/1270))
 - **Date:** 2026-11-20
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-20 ruling (item 4 of the Combine rules-language request, recorded in #1270), with the documented `use ::path` (#1513) and NFC limits, as confirmed in review.
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [External package policy](../../rules.md#external-package-policy), [Access rules](1266-access-rules.md#amendment-1266-access-rules)
 
 An external identity is a whole package, so "core does no filesystem, process or network
