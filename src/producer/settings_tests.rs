@@ -1655,6 +1655,26 @@ fn pyrefly_module_names_never_alias_a_module() {
     );
     assert_eq!(found["q-r/s.py"], "q-r.s");
     assert_eq!(found["2024/report.py"], "2024.report");
+    // A conventional src layout with nothing declared: a source there and one at the top with
+    // the same path below it meet, so neither keeps the name; a source below `src` that the
+    // convention does not root there is named from the checkout explicitly.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/pkg/a.py",
+            "pkg/a.py",
+            "src/pkg/b.py",
+            "src/__init__.py",
+            "src/my-tool/x.py",
+        ],
+    );
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+    assert_eq!(found["src/__init__.py"], "src");
+    assert_eq!(found["src/my-tool/x.py"], "src.my-tool.x");
     // Under a declared `src` root, a source there and one at the top with the same path below
     // it meet; neither is preferred, so neither keeps the name.
     let src = [(
@@ -1707,16 +1727,36 @@ fn pyrefly_search_paths_are_the_declared_module_roots() {
             "{trust:?}"
         );
     }
-    // No declared root: the checkout root alone.
-    let (plan, _) = planned_with_paths(
-        ProducerName::Pyrefly,
-        TrustProfile::Restricted,
-        &[],
-        &["src/pkg/a.py"],
-        &Overrides::default(),
-    )
-    .unwrap();
-    let argv = plan["command"]["argv"].as_array().unwrap();
-    assert_eq!(argv.iter().filter(|arg| *arg == "--search-path").count(), 1);
-    assert_eq!(arg(&plan, "--search-path"), Some("."));
+    // No declared root: a conventional src layout's `src`, then the checkout root; with no
+    // source there, the checkout root alone.
+    let search_paths = |paths: &[&str]| -> Vec<String> {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            &[("pyproject.toml", "[project]\nname = \"layout\"\n")],
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        argv.windows(2)
+            .filter(|pair| pair[0] == "--search-path")
+            .map(|pair| pair[1].to_owned())
+            .collect()
+    };
+    assert_eq!(
+        search_paths(&["src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py"]),
+        ["src", "."]
+    );
+    assert_eq!(search_paths(&["src/mod.py"]), ["src", "."]);
+    assert_eq!(
+        search_paths(&["src/__init__.py", "src/my-tool/x.py"]),
+        ["."]
+    );
+    assert_eq!(search_paths(&["pkg/a.py"]), ["."]);
 }

@@ -37,7 +37,8 @@
 4. **What its artifacts carry.** Pyrefly names its SCIP writer `scip-pyrefly` in
    `ToolInfo.name`; admission binds that name to the producer id `pyrefly`, and every other
    producer's to its id, as before. Its symbols keep the `scip-python` scheme and form,
-   module markers included, so the Python marker rule is unchanged. Each `Document` declares
+   module markers included, so the Python marker's shape and symbol scheme are unchanged; the
+   root a marker is bound to changes, as item 5 says. Each `Document` declares
    `UTF32CodeUnitOffsetFromLineStart`, so the pin's `positionEncoding` is `unicodeScalar`
    (amends Amendment 1 item 6 for Python). It sets no `Import` or `WriteAccess` role and no
    `SymbolInformation.kind`, as scip-python did not either, so the import's Python roles are
@@ -51,22 +52,33 @@
    `pyproject.toml` declares that contains it (uv workspace `members`, setuptools `package-dir`
    `""` and `packages.find.where`, the parent of each hatch wheel `packages` entry, Poetry
    `packages` `from`, and uv's build-backend `module-root`; the same roots the native Python
-   references use, #771), else below the checkout root, and nothing else. The plan derives the
-   same roots from the same retained file, in either profile, and passes them to Pyrefly as
-   `--search-path`, longest first, then the checkout root, with Pyrefly's own search-path
-   heuristics off, so Pyrefly's names and the rule agree. A src layout that declares no root
-   keeps checkout-relative names.
+   references use, #771); else below `src` when the document is an importable package or module
+   directly under a top-level `src/` (`src/<identifier>/…` or `src/<identifier>.py`, not
+   `src/__init__.py`), the conventional root pyright adds by default (supervisor ruling on
+   #1514, 2026-12-04); else below the checkout root; and nothing else. The rule reads only the
+   document's path and the captured `pyproject.toml`, so the plan derives the same roots from
+   the captured inventory and the same retained file, in either profile, through the same
+   function, and passes them to Pyrefly as `--search-path`: the declared roots that hold a
+   source, longest first, then `src` when the convention applies, then the checkout root, with
+   Pyrefly's own search-path heuristics off, so Pyrefly's names and the rule agree. A source
+   below `src` that the convention does not root there is named from the checkout through
+   `--module-names`. A declared root that holds a document wins over the convention.
 
    Pyrefly names a source no import can name `__unknown__`, so such documents share symbols
    and their marker names no document. The plan passes `--module-names` with a generated file:
    a source with a module path component that is not an identifier (and no `.` in it) gets its
    dotted module path, which no importable module can have. Sources whose module paths meet
    (Pyrefly names a dotted basename `pkg/foo.bar.py` as `pkg.foo.bar`, the module of
-   `pkg/foo/bar.py`; or a source under a root and one at the top with the same path below it)
+   `pkg/foo/bar.py`; or a source under a root, `src` included, and one at the top with the same
+   path below it)
    would name one module: when exactly one of them, with its `.pyi` stub, is importable, every
-   other gets a unique name no import can spell (`trellis-ambiguous-` and a hash of its path);
-   otherwise all of them do. Such a document's marker names no document, so admission excludes
-   it as `invalid_range` with no claims, and nothing aliases.
+   other gets a unique name no import can spell, `trellis-ambiguous-` and the first 32 hex
+   digits of the SHA-256 of its path; otherwise all of them do. Admission accepts that name as
+   a Python marker only for the document whose path it is derived from, so the document is
+   admitted under an identity nothing else has, its symbols are its own, and nothing aliases.
+   (Excluding such documents instead would leave a source with no claims, and the import then
+   asserts no external target for any document of the language: on a 1,100-file project, eight
+   colliding test files would have turned every external Python use into an unresolved one.)
 6. **Generation.** A Trellis run observes `producerVersion` and `producerExecutable`, with no
    runtime, as for scip-java and rust-analyzer; Amendment 8's recorded version applies to it.
 7. **Exit status.** `pyrefly check` exits 1 after writing its index when the check finds type

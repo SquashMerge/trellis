@@ -158,19 +158,24 @@ fn python_markers_bind_to_the_declared_module_root() {
         "tools/x.py",
         &marker("x")
     ));
-    // Without a declared root, the checkout-relative path only.
-    assert!(admitted_module_marker(
-        &flat,
-        "python",
-        "src/pkg/a.py",
-        &marker("src.pkg.a")
-    ));
-    assert!(!admitted_module_marker(
-        &flat,
-        "python",
-        "src/pkg/a.py",
-        &marker("pkg.a")
-    ));
+    // Without a declared root: a conventional src layout's package or module is rooted at
+    // `src`, as pyright roots it; anything else at the checkout.
+    for (path, module, admitted) in [
+        ("src/pkg/a.py", "pkg.a", true),
+        ("src/pkg/a.py", "src.pkg.a", false),
+        ("src/mod.py", "mod", true),
+        ("src/__init__.py", "src", true),
+        ("src/my-tool/x.py", "src.my-tool.x", true),
+        ("src/my-tool/x.py", "my-tool.x", false),
+        ("lib/src/pkg/a.py", "lib.src.pkg.a", true),
+        ("pkg/a.py", "pkg.a", true),
+    ] {
+        assert_eq!(
+            admitted_module_marker(&flat, "python", path, &marker(module)),
+            admitted,
+            "{path} {module}"
+        );
+    }
     // The longest declared root wins: a workspace member inside another root.
     let nested = roots("[tool.uv.workspace]\nmembers = [\"libs\", \"libs/inner\"]\n");
     assert!(admitted_module_marker(
@@ -193,6 +198,22 @@ fn python_markers_bind_to_the_declared_module_root() {
     assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_some());
     occurrence.symbol = marker("pkg.a");
     assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_none());
+    // An ambiguous document's unique name binds to that document's path alone.
+    let unique = marker(&ambiguous_module_name("pkg/foo.bar.py"));
+    assert!(admitted_module_marker(
+        &flat,
+        "python",
+        "pkg/foo.bar.py",
+        &unique
+    ));
+    assert!(!admitted_module_marker(
+        &flat,
+        "python",
+        "pkg/foo/bar.py",
+        &unique
+    ));
+    assert!(module_marker_shape("python", "pkg/foo.bar.py", &unique));
+    assert!(!module_marker_shape("python", "pkg/foo/bar.py", &unique));
     // The import's shape check, on admitted claims, accepts the path below any ancestor.
     assert!(module_marker_shape(
         "python",

@@ -140,7 +140,11 @@ pub fn python_source_roots(bytes: &[u8]) -> BTreeSet<String> {
     roots
 }
 
-/// The longest of `roots` (longest first) that is an ancestor directory of `path`, or `""`.
+/// The module root of a Python source at `path` (#1506): the longest of the declared `roots`
+/// (longest first) that is an ancestor directory of it; else `src` when the source is an
+/// importable package or module directly under a top-level `src/` ([`src_rooted`]), the root
+/// pyright adds by default; else `""`, the checkout root. It reads only the path, so the plan
+/// and admission derive the same root from the captured inventory.
 pub fn python_root<'r>(roots: &'r [String], path: &str) -> &'r str {
     roots
         .iter()
@@ -148,7 +152,41 @@ pub fn python_root<'r>(roots: &'r [String], path: &str) -> &'r str {
             path.strip_prefix(root.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
         })
-        .map_or("", String::as_str)
+        .map_or_else(|| if src_rooted(path) { "src" } else { "" }, String::as_str)
+}
+
+/// Whether a Python source is in an importable package or module directly under a top-level
+/// `src/`: `src/<identifier>/...` or `src/<identifier>.py(i)`, other than `src/__init__.py`.
+pub fn src_rooted(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("src/") else {
+        return false;
+    };
+    match rest.split_once('/') {
+        Some((package, _)) => python_identifier(package),
+        None => rest
+            .strip_suffix(".py")
+            .or_else(|| rest.strip_suffix(".pyi"))
+            .is_some_and(|module| module != "__init__" && python_identifier(module)),
+    }
+}
+
+/// The module a Python source at `path` gets when its module path is ambiguous (#1506): `-`
+/// keeps any import from spelling it, and the hash of the path makes it the document's alone, so
+/// admission binds it to exactly that document.
+pub fn ambiguous_module_name(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "trellis-ambiguous-{}",
+        &hex::encode(Sha256::digest(path.as_bytes()))[..32]
+    )
+}
+
+/// Whether a module path component is an ASCII identifier, as every name an import spells is.
+pub fn python_identifier(part: &str) -> bool {
+    part.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// `roots` ordered longest first, then by name, so the first that contains a path is the longest.
@@ -194,8 +232,7 @@ impl ModuleRoots {
         Self { packages, python }
     }
 
-    /// The path of a Python `document` below its module root: the longest declared source root
-    /// that contains it, else the checkout root (#1506).
+    /// The path of a Python `document` below its module root ([`python_root`], #1506).
     pub(crate) fn python_module_relative<'d>(&self, document: &'d str) -> &'d str {
         match python_root(&self.python, document) {
             "" => document,
@@ -313,6 +350,29 @@ module-root = "source"
         assert_eq!(roots.python_module_relative("plugins/a/m.py"), "m.py");
         assert_eq!(roots.python_module_relative("srcx/a.py"), "srcx/a.py");
         assert_eq!(roots.python_module_relative("tools/a.py"), "tools/a.py");
+        // A conventional src layout, with nothing declared.
+        let none = ModuleRoots::default();
+        assert_eq!(none.python_module_relative("src/pkg/a.py"), "pkg/a.py");
+        assert_eq!(none.python_module_relative("src/mod.pyi"), "mod.pyi");
+        assert_eq!(
+            none.python_module_relative("src/__init__.py"),
+            "src/__init__.py"
+        );
+        assert_eq!(
+            none.python_module_relative("src/my-tool/x.py"),
+            "src/my-tool/x.py"
+        );
+        assert_eq!(none.python_module_relative("src/2x.py"), "src/2x.py");
+        // A declared root holding the source wins over the convention.
+        let member = super::tests::roots(&[(
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = [\"src/pkg\"]\n",
+        )]);
+        assert_eq!(member.python_module_relative("src/pkg/m/a.py"), "m/a.py");
+        assert_eq!(
+            member.python_module_relative("src/other/a.py"),
+            "other/a.py"
+        );
         assert_eq!(
             longest_first(["a".to_owned(), "a/b".to_owned(), "c".to_owned()]),
             ["a/b", "a", "c"]

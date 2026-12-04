@@ -21,6 +21,7 @@ use super::TrustProfile;
 use super::profiles::{Generated, Rules};
 use super::tsconfig::CONFIG_UNRESOLVED;
 use super::worktree::{RetainedInputs, RootInput};
+use crate::scip_raw::python_identifier as identifier;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1003,30 +1004,14 @@ fn python_module_parts<'p>(roots: &[String], path: &'p str) -> Option<Vec<&'p st
     (!parts.is_empty()).then_some(parts)
 }
 
-/// Whether a module path component is a syntactic identifier, as every name an import spells is.
-fn identifier(part: &str) -> bool {
-    part.bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// The module Pyrefly gives a source whose module path is ambiguous (#1506): `-` keeps any
-/// import from spelling it, and the hash of the path keeps it unique.
-fn ambiguous_module_name(path: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "trellis-ambiguous-{}",
-        &hex::encode(Sha256::digest(path.as_bytes()))[..32]
-    )
-}
-
 /// Pyrefly's module roots and module names for the requested Python `paths` (#1506).
 ///
 /// - **Roots.** The source roots the retained root `pyproject.toml` declares, as admission reads
-///   them, that hold a requested source, longest first, then the checkout root. They are passed
-///   as `--search-path`, with Pyrefly's own search-path heuristics off, so Pyrefly names each
-///   source by its path below the longest root that holds it, as admission requires.
+///   them, that hold a requested source, longest first; then `src` when a source is an
+///   importable package or module directly under a top-level `src/` and no declared root holds
+///   it (a conventional src layout, the root pyright adds by default); then the checkout root.
+///   They are passed as `--search-path`, with Pyrefly's own search-path heuristics off, so
+///   Pyrefly names each source by its path below its root, as admission requires.
 /// - **Unimportable sources.** Pyrefly names a source no import can name `__unknown__`, shared
 ///   by every such document, and its marker names no document. A source with a module path
 ///   component that is not an identifier (and no `.` inside one) gets its dotted module path
@@ -1034,9 +1019,11 @@ fn ambiguous_module_name(path: &str) -> String {
 /// - **Ambiguous sources.** Two sources whose module paths meet (`pkg/foo.bar.py` and
 ///   `pkg/foo/bar.py`, `a/b.c-d.py` and `a/b/c-d.py`, a source under a root and one at the top
 ///   with the same path below it) would name one module. When exactly one of them (with its
-///   `.pyi` stub) is importable, every other gets a unique name no import can spell; otherwise
-///   all of them do. Such a name's marker names no document, so admission excludes the
-///   document as `invalid_range`, with no claim, and nothing aliases.
+///   `.pyi` stub) is importable, every other gets a unique name no import can spell, derived
+///   from its path; otherwise all of them do. Admission binds that name to that document
+///   alone, so the document is admitted under an identity nothing else has, and nothing
+///   aliases. (Excluding it instead would leave a source with no claims, and the import then
+///   asserts no external target in the language at all.)
 ///
 /// The names go in a generated `--module-names` file keyed by worktree path; with none, nothing
 /// is written.
@@ -1059,6 +1046,14 @@ pub fn pyrefly_module_names(
     }));
     for root in &roots {
         rules.args.push((PYREFLY_SEARCH_PATH, root.clone()));
+    }
+    // A conventional src layout (#1506): `src` after the declared roots, before the checkout.
+    let src = !roots.iter().any(|root| root == "src")
+        && paths
+            .iter()
+            .any(|path| crate::scip_raw::python_root(&roots, path) == "src");
+    if src {
+        rules.args.push((PYREFLY_SEARCH_PATH, "src".into()));
     }
     rules.args.push((PYREFLY_SEARCH_PATH, ".".into()));
     // Each module path, with the sources (by stem, so a `.py` and its `.pyi` are one) that have it.
@@ -1095,7 +1090,7 @@ pub fn pyrefly_module_names(
                     continue;
                 }
                 for path in paths {
-                    names.insert(path, ambiguous_module_name(path));
+                    names.insert(path, crate::scip_raw::ambiguous_module_name(path));
                 }
             }
             continue;
@@ -1104,10 +1099,15 @@ pub fn pyrefly_module_names(
             continue;
         };
         let parts = python_module_parts(&roots, paths[0]).unwrap_or_default();
+        // Pyrefly names a source below `src` from that root; one the rule roots at the checkout
+        // (`src/__init__.py`, `src/my-tool/x.py`) is named from there explicitly.
+        let below_src = src
+            && paths[0].starts_with("src/")
+            && crate::scip_raw::python_root(&roots, paths[0]).is_empty();
         if parts
             .iter()
             .all(|part| part.is_ascii() && !part.contains('.'))
-            && !parts.iter().all(|part| identifier(part))
+            && (below_src || !parts.iter().all(|part| identifier(part)))
         {
             for path in paths {
                 names.insert(path, module.clone());

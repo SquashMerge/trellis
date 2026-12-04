@@ -17,7 +17,10 @@ pub mod cargo_targets;
 pub mod module_roots;
 pub(crate) use cargo_targets::CargoTargetsContinuation;
 pub use cargo_targets::{CargoTarget, CargoTargets, CargoTargetsBuilder};
-pub use module_roots::{ModuleRoots, longest_first, python_root, python_source_roots};
+pub use module_roots::{
+    ModuleRoots, ambiguous_module_name, longest_first, python_identifier, python_root,
+    python_source_roots, src_rooted,
+};
 
 pub const DECODER_VERSION: &str = "scip-0.10.0/CapturedScipFactV1/2";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1251,22 +1254,25 @@ pub(crate) fn module_marker_shape(language: &str, path: &str, symbol: &str) -> b
     python_marker_module(language, symbol).map_or_else(
         || typescript_marker_shape(language, symbol),
         |module| {
-            python_document_module(path).is_some_and(|document| {
-                document == module || document.ends_with(&format!(".{module}"))
-            })
+            module == ambiguous_module_name(path)
+                || python_document_module(path).is_some_and(|document| {
+                    document == module || document.ends_with(&format!(".{module}"))
+                })
         },
     )
 }
 
 /// Whether `symbol` is a module marker of the document at `path` under `roots`: a Python
-/// marker names the document's path below its longest declared source root, else below the
-/// checkout root, and nothing else (#1506).
+/// marker names the document's path below its module root ([`python_root`]), or the unique
+/// name the plan gives a document whose module path is ambiguous, which is derived from this
+/// document's path alone ([`ambiguous_module_name`]); nothing else (#1506).
 fn admitted_module_marker(roots: &ModuleRoots, language: &str, path: &str, symbol: &str) -> bool {
     python_marker_module(language, symbol).map_or_else(
         || typescript_marker_shape(language, symbol),
         |module| {
-            python_document_module(roots.python_module_relative(path))
-                .is_some_and(|document| document == module)
+            module == ambiguous_module_name(path)
+                || python_document_module(roots.python_module_relative(path))
+                    .is_some_and(|document| document == module)
         },
     )
 }

@@ -352,19 +352,18 @@ fn pyrefly_imported(
     Some((coverage, calls))
 }
 
-/// Prime2 on #1514: a src layout's modules are named below `src`, the root its `pyproject.toml`
-/// declares, and admitted: the declaration and the cross-module call bind internally.
-fn pyrefly_src_layout(availability: Availability) -> Option<String> {
+/// Prime2 on #1514: a src layout's modules are named below `src` and admitted, the declaration
+/// and the cross-module call binding internally: `src` as the root `pyproject.toml` declares
+/// it, and Prime2's reproducer, a `pyproject.toml` with only `[project]`, where `src` is the
+/// conventional root pyright also adds.
+fn pyrefly_src_layout(availability: Availability, pyproject: &str) -> Option<String> {
     let (coverage, calls) = pyrefly_imported(availability, |root| {
         let write = |path: &str, text: &str| {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        write(
-            "pyproject.toml",
-            "[project]\nname = \"layout\"\n[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n",
-        );
+        write("pyproject.toml", pyproject);
         write("src/pkg/__init__.py", "");
         write("src/pkg/a.py", "def ping():\n    return 1\n");
         write(
@@ -393,26 +392,37 @@ fn pyrefly_src_layout(availability: Availability) -> Option<String> {
     };
     assert!(bound("src/pkg/b.py", "src/pkg/a.py"), "{calls:?}");
     assert!(bound("tools/flat.py", "src/pkg/b.py"), "{calls:?}");
-    let line = "E2E-EVIDENCE producer=pyrefly layout=src covered=4 boundCalls=src/pkg/b.py->src/pkg/a.py,tools/flat.py->src/pkg/b.py".to_owned();
+    let declared = pyproject.contains("package-dir");
+    let line = format!(
+        "E2E-EVIDENCE producer=pyrefly layout=src declared={declared} covered=4 boundCalls=src/pkg/b.py->src/pkg/a.py,tools/flat.py->src/pkg/b.py"
+    );
     println!("{line}");
     Some(line)
 }
 
+/// Prime2's reproducer: only `[project]`.
+const SRC_CONVENTIONAL: &str = "[project]\nname = \"layout\"\n";
+const SRC_DECLARED: &str =
+    "[project]\nname = \"layout\"\n[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n";
+
 #[test]
 fn pyrefly_src_layout_is_admitted() {
-    pyrefly_src_layout(Availability::SkipIfUnavailable);
+    pyrefly_src_layout(Availability::SkipIfUnavailable, SRC_CONVENTIONAL);
+    pyrefly_src_layout(Availability::SkipIfUnavailable, SRC_DECLARED);
 }
 
 #[test]
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
 fn pyrefly_src_layout_is_admitted_strict() {
-    assert!(pyrefly_src_layout(Availability::Required).is_some());
+    assert!(pyrefly_src_layout(Availability::Required, SRC_CONVENTIONAL).is_some());
+    assert!(pyrefly_src_layout(Availability::Required, SRC_DECLARED).is_some());
 }
 
 /// Prime2 on #1514: Pyrefly names a dotted basename as a dotted module, so `pkg/foo.bar.py`
 /// and `pkg/foo/bar.py` (and `a/b.c-d.py` and `a/b/c-d.py`) would name one module and define
-/// one `pong()`. The ambiguous sources are excluded with no claims, and the caller's call binds
-/// only the importable module.
+/// one `pong()`. The ambiguous sources are admitted under unique identities, the caller's call
+/// binds only the importable module, and its call to a builtin stays external: no source is
+/// left without claims.
 fn pyrefly_ambiguous_modules(availability: Availability) -> Option<String> {
     let (coverage, calls) = pyrefly_imported(availability, |root| {
         let write = |path: &str, text: &str| {
@@ -426,7 +436,10 @@ fn pyrefly_ambiguous_modules(availability: Availability) -> Option<String> {
         write("pkg/foo.bar.py", "def pong():\n    return 2\n");
         write("a/b/c-d.py", "def ping():\n    return 3\n");
         write("a/b.c-d.py", "def ping():\n    return 4\n");
-        write("caller.py", "from pkg.foo.bar import pong\n\npong()\n");
+        write(
+            "caller.py",
+            "from pkg.foo.bar import pong\n\nprint(pong())\n",
+        );
     })?;
     let state = |path: &str| {
         coverage
@@ -435,12 +448,19 @@ fn pyrefly_ambiguous_modules(availability: Availability) -> Option<String> {
             .map(|(_, state, diagnostic)| (state.clone(), diagnostic.clone()))
             .unwrap_or_else(|| panic!("{path}: {coverage:?}"))
     };
-    let excluded = ("partial".to_owned(), Some("invalid_range".to_owned()));
-    for path in ["pkg/foo.bar.py", "a/b.c-d.py", "a/b/c-d.py"] {
-        assert_eq!(state(path), excluded, "{path}: {coverage:?}");
-    }
-    for path in ["pkg/foo/bar.py", "caller.py", "pkg/__init__.py"] {
-        assert_eq!(state(path), ("complete".to_owned(), None), "{path}");
+    for path in [
+        "pkg/foo.bar.py",
+        "a/b.c-d.py",
+        "a/b/c-d.py",
+        "pkg/foo/bar.py",
+        "caller.py",
+        "pkg/__init__.py",
+    ] {
+        assert_eq!(
+            state(path),
+            ("complete".to_owned(), None),
+            "{path}: {coverage:?}"
+        );
     }
     let from_caller: Vec<_> = calls
         .iter()
@@ -448,26 +468,36 @@ fn pyrefly_ambiguous_modules(availability: Availability) -> Option<String> {
         .collect();
     assert_eq!(
         from_caller,
-        [&(
-            "caller.py".to_owned(),
-            "resolved".to_owned(),
-            Some("pkg/foo/bar.py".to_owned())
-        )],
+        [
+            &("caller.py".to_owned(), "external".to_owned(), None),
+            &(
+                "caller.py".to_owned(),
+                "resolved".to_owned(),
+                Some("pkg/foo/bar.py".to_owned())
+            ),
+        ],
         "{calls:?}"
     );
-    let line = "E2E-EVIDENCE producer=pyrefly ambiguousExcluded=pkg/foo.bar.py,a/b.c-d.py,a/b/c-d.py callerBinds=pkg/foo/bar.py".to_owned();
+    // Each ambiguous `pong()`/`ping()` is its own document's: no call binds to them.
+    assert!(
+        !calls.iter().any(|(_, _, target)| target
+            .as_deref()
+            .is_some_and(|t| t.contains('-') || t.ends_with("foo.bar.py"))),
+        "{calls:?}"
+    );
+    let line = "E2E-EVIDENCE producer=pyrefly ambiguousUnique=pkg/foo.bar.py,a/b.c-d.py,a/b/c-d.py callerBinds=pkg/foo/bar.py,builtins:external".to_owned();
     println!("{line}");
     Some(line)
 }
 
 #[test]
-fn pyrefly_ambiguous_modules_are_excluded() {
+fn pyrefly_ambiguous_modules_get_unique_identities() {
     pyrefly_ambiguous_modules(Availability::SkipIfUnavailable);
 }
 
 #[test]
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
-fn pyrefly_ambiguous_modules_are_excluded_strict() {
+fn pyrefly_ambiguous_modules_get_unique_identities_strict() {
     assert!(pyrefly_ambiguous_modules(Availability::Required).is_some());
 }
 
