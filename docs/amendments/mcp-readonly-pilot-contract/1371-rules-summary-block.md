@@ -3,7 +3,7 @@
 - **Issue:** [#1371](https://github.com/SquashMerge/trellis/issues/1371)
 - **Owner ruling:** the owner kept #1371 in the 0.3 build order (2026-11-30); its acceptance criteria are the scope, which the supervisor narrowed on 2026-12-03 to the prompt step, the marker convention and this amendment, without the optional `trellis rules summary` command
 - **Date:** 2026-11-30
-- **Ratification:** proposed, for ratification under the owner's amendment-ratification delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements #1371's acceptance criteria as scoped, with the #783/#1131 dependency scope and #1378's Claude routing, as confirmed in review.
 - **Amends:** [One no-argument proposal prompt](../../mcp-readonly-pilot-contract.md#one-no-argument-proposal-prompt), [Amendment (#770)](../../mcp-readonly-pilot-contract.md#amendment-770-a-bounded-prompt-reference-view), [Proposal workflow](../../rules.md#proposal-workflow)
 
 Once `.trellis/rules.toml` exists, an agent that edits the checkout learns its layers only
