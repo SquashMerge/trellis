@@ -10868,6 +10868,29 @@ fn validate_reconcile_inventory(db: &Connection) -> Result<()> {
             }
         }
     }
+    // The `tsconfig.<name>.json` project configs (#1511), at the root and above each
+    // JavaScript or TypeScript source; a non-regular one is not admitted.
+    let mut script_dirs = BTreeSet::from([String::new()]);
+    for source in &source_paths {
+        let script = Path::new(source)
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| crate::capture_records::SCRIPT_EXTENSIONS.contains(&x));
+        if script {
+            for dir in Path::new(source).ancestors().skip(1) {
+                script_dirs.insert(dir.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for key in &actual {
+        let Some(path) = key.strip_prefix("config:") else {
+            continue;
+        };
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if crate::capture_records::is_project_config_name(name) && script_dirs.contains(dir) {
+            expected.insert(key.clone());
+        }
+    }
     expected.insert(
         executable.ok_or_else(|| {
             ControlIntegrity("incompatible_index: missing executable input".into())

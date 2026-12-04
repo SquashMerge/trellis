@@ -460,6 +460,7 @@ pub(crate) fn settings_for(
             let project =
                 super::tsconfig::apply(rules, inputs, workspace, overrides.typescript_project)?;
             let references = super::tsconfig::references(inputs, &project)?;
+            super::tsconfig::cover_entry_projects(rules, inputs, &project, &references)?;
             Ok(vec![project, references])
         }
         Target::Real(RustAnalyzer) => {
@@ -657,6 +658,14 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 }
             };
             let last = runs.iter().find(|record| record.producer == target.name());
+            // The newest imported run's coverage, with its low-coverage warning (#1511).
+            let coverage = runs
+                .iter()
+                .find(|record| {
+                    record.producer == target.name()
+                        && record.outcome.as_deref() == Some("imported")
+                })
+                .and_then(|record| record.coverage.clone());
             json!({
                 "name": target.name(),
                 "languages": target.languages(),
@@ -667,6 +676,7 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 },
                 "mode": mode(last),
                 "lastRun": last.map(last_run),
+                "coverage": coverage,
                 "pickup": null,
             })
         })

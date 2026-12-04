@@ -81,3 +81,91 @@ fn a_stub_run_submits_a_full_batch_then_a_delta() {
     let report = &second["import"]["report"];
     assert!(report.is_object(), "{second}");
 }
+
+/// #1511: a delta's coverage counts its inherited documents as the base left them. A base
+/// that covers one document of many warns; a delta that re-emits that one document inherits
+/// every other document's exclusion, so it covers as little and still warns.
+#[test]
+fn a_delta_on_a_low_coverage_base_still_warns() {
+    let world = World::new();
+    let path = "javascript/u00001.js";
+    // Enough sources that one is under a quarter of them.
+    for n in 0..7 {
+        fs::write(
+            world.checkout.root.join(format!("javascript/extra{n}.js")),
+            format!("function extra{n}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let output = world
+        .checkout
+        .cli()
+        .args(["index", "--workspace"])
+        .arg(&world.checkout.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let fixture = crate::semantic_batch_support::BatchFixture::from_published(
+        &world.index_db(),
+        &world.checkout.root,
+    )
+    .synthetic();
+    let sources = fixture.paths("javascript").len() as u64;
+    assert!(sources >= 8, "{sources}");
+    let base = edit_scip(
+        &fixture.scip_bytes("javascript", &[DocSpec::new(path)]),
+        |index| {
+            index.metadata.as_mut().unwrap().project_root = String::new();
+        },
+    );
+    let base_path = world.stub_dir.path().join("base.scip");
+    fs::write(&base_path, base).unwrap();
+    world.mode(json!({"emit": base_path}));
+    let first = imported(&world);
+    assert_eq!(first["coverage"]["documents"], 1, "{first}");
+    assert_eq!(first["coverage"]["sources"], sources, "{first}");
+    assert!(first["coverage"]["warning"].is_string(), "{first}");
+
+    fs::write(
+        world.checkout.root.join(path),
+        "function edited() { g(); }\n",
+    )
+    .unwrap();
+    let output = world
+        .checkout
+        .cli()
+        .args(["index", "--workspace"])
+        .arg(&world.checkout.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let fixture = crate::semantic_batch_support::BatchFixture::from_published(
+        &world.index_db(),
+        &world.checkout.root,
+    )
+    .synthetic();
+    let doc = DocSpec::new(path)
+        .occurrence(&[0, 9, 15], &[], "pkg edited.", 1)
+        .symbol("pkg edited.", 17, &[]);
+    let artifact = edit_scip(&fixture.scip_bytes("javascript", &[doc]), |index| {
+        index.metadata.as_mut().unwrap().project_root = String::new();
+    });
+    let artifact_path = world.stub_dir.path().join("delta.scip");
+    fs::write(&artifact_path, artifact).unwrap();
+    world.mode(json!({"emit": artifact_path, "delta": {"reemitted": [path]}}));
+    let second = imported(&world);
+    let (_, delta_base, _) = head_selection(&world);
+    assert!(delta_base.is_some(), "the second run is a delta");
+    assert_eq!(second["coverage"]["documents"], 1, "{second}");
+    assert_eq!(second["coverage"]["sources"], sources, "{second}");
+    assert!(second["coverage"]["warning"].is_string(), "{second}");
+    // Status shows the newest imported run's coverage.
+    let status = world.status();
+    let entry = status["producers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["coverage"].is_object())
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(entry["coverage"], second["coverage"]);
+}

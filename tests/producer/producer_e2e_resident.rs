@@ -222,3 +222,69 @@ fn automatic_runs_use_the_resident_driver() {
 fn automatic_runs_use_the_resident_driver_strict() {
     assert!(resident_runs(Availability::Required).is_some());
 }
+
+/// #1511: an Angular-style checkout's automatic runs. Its root references an app and a spec
+/// project, so the resident driver, which serves one program, does not serve it: each
+/// automatic run uses the batch command, says why, and covers every app and spec file.
+fn multi_project_runs(availability: Availability) -> Option<String> {
+    let fixture = repo().join("tests/fixtures/typescript-angular");
+    let (name, value) = support::auto_intervals(50, 0, 200);
+    let checkout = support::start_checkout(
+        |root| real::copy_tree(&fixture, root),
+        &[
+            (
+                trellis::testing::NATIVE_WATCHER_ENV.to_owned(),
+                "on".to_owned(),
+            ),
+            (name, value),
+        ],
+    );
+    let plan =
+        availability.resolve(PRODUCER, real::plan(&checkout, PRODUCER, "restricted", &[]))?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        PRODUCER,
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
+
+    edit(
+        &checkout,
+        "src/app/hero.service.ts",
+        "export interface Hero { id: number; name: string }\nexport class HeroService {\n  list(): Hero[] {\n    return [];\n  }\n}\n",
+    );
+    let records = ended(&checkout, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0]["resident"], "resident: project references unsupported",
+        "{}",
+        records[0]
+    );
+    assert_eq!(records[0]["coverage"]["documents"], 6, "{}", records[0]);
+    assert_eq!(
+        records[0]["coverage"]["warning"],
+        Value::Null,
+        "{}",
+        records[0]
+    );
+    let line = "E2E-EVIDENCE producer=scip-typescript resident=projectReferences fallback=batch documents=6".to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn multi_project_checkouts_fall_back_to_the_batch_command() {
+    multi_project_runs(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn multi_project_checkouts_fall_back_to_the_batch_command_strict() {
+    assert!(multi_project_runs(Availability::Required).is_some());
+}
