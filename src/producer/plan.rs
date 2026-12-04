@@ -260,13 +260,19 @@ pub fn build(parts: &Parts<'_>) -> Value {
         .into_iter()
         .map(|(name, path)| json!({"name": name, "path": path.to_string_lossy()}))
         .collect();
+    // A run in the checkout (#1528) starts there; any other in its controlled worktree.
+    let cwd = if profiles::runs_in_checkout(row) {
+        parts.workspace.to_owned()
+    } else {
+        format!("{run}/worktree")
+    };
     json!({
         "workspace": parts.workspace,
         "producer": producer_json(*row, parts.pin, parts.resolution),
         "trustProfile": row.trust,
         "command": {
             "argv": spec.argv,
-            "cwd": format!("{run}/worktree"),
+            "cwd": cwd,
             "env": spec.env,
         },
         "settings": parts.settings,

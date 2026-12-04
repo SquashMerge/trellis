@@ -17,6 +17,8 @@
 
    *Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md).*
 
+   *Amended by [#1528: trusted scip-java runs in the real checkout](../../amendments/local-topology/1528-trusted-java-in-checkout.md).*
+
 ## Rationale for decision 2
 
 scip-java alone is 128 MB. Under the [T00 threat model](../../local-topology.md#t00--threat-model) nobody tampers with the repository from inside the user's account, so storing producer bytes adds clone and review cost without adding safety. The [reference hardware profile](../hardware/mac-mini-m5-pro-v1.json) already pins each semantic producer by version and artifact digest. It now also records each producer's contract-form `executableHash`.

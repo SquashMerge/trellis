@@ -983,9 +983,9 @@ fn named<'a>(settings: &'a [settings::Setting], name: &str) -> &'a settings::Set
         .unwrap_or_else(|| panic!("no {name}: {settings:?}"))
 }
 
-/// #1510: a trusted Gradle run gets the checkout's wrapper, supplied into the worktree with
-/// `gradlew` executable and every file listed with its hash; without a complete wrapper the
-/// `gradle` on the declared PATH runs it.
+/// #1510, #1528: a trusted Gradle run uses the checkout's wrapper, listed with each file's hash;
+/// the run is in the checkout, so nothing is supplied. Without a complete wrapper the `gradle`
+/// on the declared PATH runs it.
 #[test]
 fn a_trusted_gradle_run_uses_the_checkout_s_wrapper() {
     let wrapper: [(&str, &[u8]); 3] = [
@@ -1000,33 +1000,32 @@ fn a_trusted_gradle_run_uses_the_checkout_s_wrapper() {
     let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
     assert_eq!(launcher.value, "gradlew");
     assert_eq!(launcher.source, settings::Source::Project);
-    let listed: Vec<&str> = launcher.from.iter().map(|o| o.path.as_str()).collect();
+    let listed: Vec<(&str, &str)> = launcher
+        .from
+        .iter()
+        .map(|o| (o.path.as_str(), o.sha256.as_str()))
+        .collect();
     assert_eq!(
         listed,
         [
-            "gradlew",
-            "gradle/wrapper/gradle-wrapper.jar",
-            "gradle/wrapper/gradle-wrapper.properties"
-        ]
-    );
-    let supplied: Vec<(&str, bool, bool)> = rules
-        .generated
-        .iter()
-        .map(|file| (file.path.as_str(), file.executable, file.default_only))
-        .collect();
-    assert_eq!(
-        supplied,
-        [
-            ("worktree/gradlew", true, true),
-            ("worktree/gradle/wrapper/gradle-wrapper.jar", false, true),
             (
-                "worktree/gradle/wrapper/gradle-wrapper.properties",
-                false,
-                true
+                "gradlew",
+                "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf"
             ),
+            (
+                "gradle/wrapper/gradle-wrapper.jar",
+                "fcab7fcc2b4cffd9bb45003bfc2e468a04ef6f77ca8200a7341f027631584d25"
+            ),
+            (
+                "gradle/wrapper/gradle-wrapper.properties",
+                "f242b423941d738b3999ac3afb72f76df36f9c0f767a29cc46e5a3e367c8296d"
+            )
         ]
     );
-    assert_eq!(rules.generated[1].bytes, b"PK");
+    assert!(rules.generated.is_empty(), "{:?}", rules.generated);
+    // Only the build tool's argument: nothing names a build input.
+    assert_eq!(rules.args, [("--build-tool", "Gradle".to_owned())]);
+    assert!(settings.iter().all(|s| s.name != "java.buildInputs"));
 
     // Without the jar the wrapper cannot run, so the PATH's gradle does.
     let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper[..1]).unwrap();
@@ -1051,150 +1050,16 @@ fn a_trusted_maven_run_uses_the_checkout_s_wrapper() {
         ],
     )
     .unwrap();
-    assert_eq!(
-        named(&settings, settings::JAVA_BUILD_LAUNCHER).value,
-        "mvnw"
-    );
-    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(
-        supplied,
-        // The wrapper, then the rest of `.mvn/` with the build inputs.
-        [
-            "worktree/mvnw",
-            "worktree/.mvn/wrapper/maven-wrapper.properties",
-            "worktree/.mvn/wrapper/maven-wrapper.jar"
-        ]
-    );
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "mvnw");
+    let listed: Vec<&str> = launcher.from.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(listed, ["mvnw", ".mvn/wrapper/maven-wrapper.properties"]);
+    // The run is in the checkout (#1528): nothing is supplied.
+    assert!(rules.generated.is_empty(), "{:?}", rules.generated);
     let (settings, _) = java_in(&[("pom.xml", "x")], &[("mvnw", b"#!/bin/sh\n")]).unwrap();
     assert_eq!(named(&settings, settings::JAVA_BUILD_LAUNCHER).value, "mvn");
     // A Maven build reads no Gradle toolchain.
     assert!(settings.iter().all(|s| s.name != settings::JAVA_TOOLCHAIN));
-}
-
-/// #1510: a trusted Gradle run is supplied the build's own inputs from the checkout: every
-/// build, settings and properties file, the root `gradle/**` (catalogs and script plugins) and
-/// `buildSrc/**`, but
-/// nothing from build output, dependencies or hidden directories. A symlink inside the
-/// checkout is read through; one that leaves it refuses.
-#[test]
-fn a_trusted_gradle_run_gets_the_build_s_inputs() {
-    let checkout: [(&str, &[u8]); 13] = [
-        ("settings.gradle", b"include 'lib', 'app'\n"),
-        ("build.gradle", b"plugins { id 'java' }\n"),
-        ("lib/build.gradle.kts", b"plugins { java }\n"),
-        ("app/build.gradle", b"plugins { id 'demo.conventions' }\n"),
-        ("app/gradle.properties", b"a=1\n"),
-        ("gradle/libs.versions.toml", b"[versions]\nlib = \"1\"\n"),
-        ("gradle/docker.gradle", b"task docker {}\n"),
-        (
-            "buildSrc/build.gradle",
-            b"plugins { id 'groovy-gradle-plugin' }\n",
-        ),
-        (
-            "buildSrc/src/main/groovy/demo.conventions.gradle",
-            b"plugins { id 'java' }\n",
-        ),
-        ("buildSrc/build/libs/out.jar", b"output"),
-        ("node_modules/x/build.gradle", b"skipped"),
-        ("build/generated/build.gradle", b"skipped"),
-        (".idea/build.gradle", b"skipped"),
-    ];
-    let (settings, rules) = java_in(&[("build.gradle", "x")], &checkout).unwrap();
-    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(
-        supplied,
-        [
-            "worktree/app/build.gradle",
-            "worktree/app/gradle.properties",
-            "worktree/build.gradle",
-            "worktree/buildSrc/build.gradle",
-            "worktree/lib/build.gradle.kts",
-            "worktree/settings.gradle",
-            "worktree/gradle/docker.gradle",
-            "worktree/gradle/libs.versions.toml",
-            "worktree/buildSrc/src/main/groovy/demo.conventions.gradle",
-        ]
-    );
-    assert!(
-        rules
-            .generated
-            .iter()
-            .all(|f| f.default_only && !f.executable)
-    );
-    let inputs = named(&settings, settings::JAVA_BUILD_INPUTS);
-    assert_eq!(inputs.value["files"], 9);
-
-    // A build file symlinked inside the checkout is read through; one that leaves it refuses.
-    let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("real.gradle"), b"x\n").unwrap();
-    std::fs::create_dir(workspace.path().join("m")).unwrap();
-    std::os::unix::fs::symlink("../real.gradle", workspace.path().join("m/build.gradle")).unwrap();
-    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
-    let derive = |rules: &mut Rules| {
-        settings::java(
-            rules,
-            &inputs_of(&[("build.gradle", "x")]),
-            TrustProfile::Trusted,
-            None,
-            workspace.path(),
-        )
-    };
-    let mut rules = profiles::rules(&row);
-    derive(&mut rules).unwrap();
-    let linked = rules
-        .generated
-        .iter()
-        .find(|f| f.path == "worktree/m/build.gradle")
-        .unwrap();
-    assert_eq!(linked.bytes, b"x\n");
-    std::os::unix::fs::symlink("/etc/hosts", workspace.path().join("m/settings.gradle")).unwrap();
-    let error = derive(&mut profiles::rules(&row)).unwrap_err().to_string();
-    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
-    assert!(
-        error.contains("m/settings.gradle is a symlink that leaves the checkout"),
-        "{error}"
-    );
-}
-
-/// #1510: a trusted Maven run is supplied every `pom.xml` and `.mvn/**`.
-#[test]
-fn a_trusted_maven_run_gets_every_pom_and_mvn_config() {
-    let (_, rules) = java_in(
-        &[("pom.xml", "x")],
-        &[
-            ("pom.xml", b"<project/>"),
-            ("core/pom.xml", b"<project/>"),
-            (".mvn/maven.config", b"-B\n"),
-            ("target/pom.xml", b"skipped"),
-        ],
-    )
-    .unwrap();
-    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(
-        supplied,
-        [
-            "worktree/core/pom.xml",
-            "worktree/pom.xml",
-            "worktree/.mvn/maven.config"
-        ]
-    );
-}
-
-/// #1510: more build files than `MAX_BUILD_FILES` refuses, typed.
-#[test]
-fn too_many_build_files_refuse() {
-    let paths: Vec<String> = (0..=settings::MAX_BUILD_FILES)
-        .map(|n| format!("m{n}/build.gradle"))
-        .collect();
-    let checkout: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), &b"x"[..])).collect();
-    let error = java_in(&[("build.gradle", "x")], &checkout)
-        .unwrap_err()
-        .to_string();
-    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
-    assert!(
-        error.contains(&format!("more than {} ", settings::MAX_BUILD_FILES)),
-        "{error}"
-    );
 }
 
 /// #1510: a named pipe where a wrapper file belongs refuses at once instead of blocking the
@@ -2214,39 +2079,6 @@ fn a_toolchain_in_a_comment_or_string_does_not_count() {
         ),
         [21]
     );
-}
-
-/// #1510: one entry budget covers every search for build inputs, so a huge empty tree under
-/// `.mvn`, which the search for build files does not enter, still counts against it.
-#[test]
-fn a_deep_empty_tree_spends_the_shared_entry_budget() {
-    let workspace = tempfile::tempdir().unwrap();
-    let mut deep = workspace.path().join(".mvn");
-    for n in 0..150 {
-        deep = deep.join(format!("d{n}"));
-    }
-    std::fs::create_dir_all(&deep).unwrap();
-    let error = settings::build_inputs_within(
-        &mut Rules::default(),
-        JavaBuildTool::Maven,
-        workspace.path(),
-        100,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
-    assert!(
-        error.contains("entries to search for build inputs"),
-        "{error}"
-    );
-    // The same tree within a larger budget supplies nothing and passes.
-    settings::build_inputs_within(
-        &mut Rules::default(),
-        JavaBuildTool::Maven,
-        workspace.path(),
-        1000,
-    )
-    .unwrap();
 }
 
 /// #1510 (supervisor ruling): in a Groovy script any `/` in code, outside comments and ordinary

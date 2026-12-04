@@ -735,20 +735,30 @@ impl StageInput {
     }
 
     /// A Trellis-written batch read from its private generation directory. A pickup binds to
-    /// the workspace; a run binds to its controlled worktree under the run directory.
+    /// the workspace; a run binds to its controlled worktree under the run directory, or to
+    /// the workspace for a run in the checkout (#1528). The first spelling is the default.
     pub fn generated(
         workspace: &Path,
         origin: GenerationOrigin,
         generation_id: &str,
         generation_dir: &Path,
     ) -> std::result::Result<Self, ScipCaptureError> {
-        let bare = match origin {
-            GenerationOrigin::OwnerPickup => file_uri(workspace)?,
-            GenerationOrigin::TrellisRun => format!("{}/worktree", file_uri(generation_dir)?),
+        let workspace = file_uri(workspace)?;
+        let roots = match origin {
+            GenerationOrigin::OwnerPickup => vec![workspace],
+            GenerationOrigin::TrellisRun => {
+                vec![format!("{}/worktree", file_uri(generation_dir)?), workspace]
+            }
         };
         Ok(Self {
             input_root: generation_dir.to_owned(),
-            project_roots: vec![bare.clone(), format!("{bare}/")],
+            project_roots: roots
+                .into_iter()
+                .flat_map(|bare| {
+                    let slash = format!("{bare}/");
+                    [bare, slash]
+                })
+                .collect(),
             origin: origin.into(),
             generation_id: Some(generation_id.to_owned()),
         })

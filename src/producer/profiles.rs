@@ -233,6 +233,11 @@ pub fn command(
             if let Some(tool) = rules.arg("--build-tool") {
                 v.extend(["--build-tool".into(), tool.to_owned()]);
             }
+            // A run in the checkout (#1528) keeps scip-java's own intermediate files in the
+            // run's private `tmp/`, not under the checkout's build output directory.
+            if runs_in_checkout(row) {
+                v.extend(["--targetroot".into(), format!("{run}/tmp/scip-targetroot")]);
+            }
             argv = v;
             // The resolved JDK (#1510): scip-java 0.14 provisions none, and reads JAVA_HOME.
             // A trusted run without a wrapper in the checkout also finds `gradle` or `mvn`.
@@ -316,6 +321,22 @@ pub fn keeps_build_data(row: &Row) -> bool {
         Target::Stub => {
             cfg!(feature = "test-support")
                 && std::env::var("TRELLIS_TEST_PRODUCER_BUILD_DATA").as_deref() == Ok("1")
+        }
+    }
+}
+
+/// Whether runs of `row` execute in the checkout itself rather than in a controlled worktree
+/// (#1528, owner ruling A): trusted scip-java, whose Gradle or Maven build needs the real
+/// checkout (its `.git`, resources and build logic). The run binds the captured revision before
+/// the producer starts and checks it again after. A test-support daemon with
+/// `TRELLIS_TEST_PRODUCER_IN_CHECKOUT=1` runs the test stub there as well.
+pub fn runs_in_checkout(row: &Row) -> bool {
+    match (row.target, row.trust) {
+        (Target::Real(ProducerName::ScipJava), TrustProfile::Trusted) => true,
+        (Target::Real(_), _) => false,
+        (Target::Stub, _) => {
+            cfg!(feature = "test-support")
+                && std::env::var("TRELLIS_TEST_PRODUCER_IN_CHECKOUT").as_deref() == Ok("1")
         }
     }
 }
@@ -528,7 +549,7 @@ pub fn policies(row: &Row) -> Policies {
                 all.java_build_logic = policy(
                     Allow,
                     NotEnforced,
-                    "build files are included and their logic runs",
+                    "the build runs in the checkout itself (#1528), so its build files and their logic run and its build output directories are written as by the user's own build",
                 );
                 all.annotation_processors = policy(
                     Allow,

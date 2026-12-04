@@ -334,7 +334,10 @@ impl Descriptor {
             None => vec![workspace_uri.to_owned()],
             Some(generation) => match generation.origin {
                 GenerationOrigin::OwnerPickup => workspace_spellings(),
+                // A run in the checkout (#1528) binds to the workspace; any other to its own
+                // controlled worktree.
                 GenerationOrigin::TrellisRun => {
+                    let mut roots = workspace_spellings();
                     let retained = &self.metadata.project_root;
                     let bare = retained.strip_suffix('/').unwrap_or(retained);
                     let suffix = format!(
@@ -342,10 +345,9 @@ impl Descriptor {
                         generation.generation_id
                     );
                     if bare.starts_with("file:///") && bare.ends_with(&suffix) {
-                        vec![retained.clone()]
-                    } else {
-                        Vec::new()
+                        roots.push(retained.clone());
                     }
+                    roots
                 }
             },
         }

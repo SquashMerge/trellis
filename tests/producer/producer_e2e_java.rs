@@ -154,10 +154,11 @@ fn scip_java_build_tool_detection_matches_the_plan_strict() {
 
 const GRADLE: &str = "java-gradle";
 
-/// The trusted plan of the Gradle 9 fixture (#1510): the checkout's wrapper is supplied and
-/// runs the build, the root build file's JDK 25 toolchain selects the JDK passed as
-/// `JAVA_HOME`, and the Trellis-owned Gradle home is declared. Planning runs nothing.
-fn check_gradle_plan(plan: &serde_json::Value) {
+/// The trusted plan of the Gradle 9 fixture (#1510, #1528): the run is in the checkout, where
+/// the wrapper runs the build, so nothing is supplied; the root build file's JDK 25 toolchain
+/// selects the JDK passed as `JAVA_HOME`, and the Trellis-owned Gradle home is declared.
+/// Planning runs nothing.
+fn check_gradle_plan(plan: &serde_json::Value, checkout: &std::path::Path) {
     assert_eq!(plan["producer"]["verification"]["result"], "verified");
     let setting = |name: &str| {
         plan["settings"]
@@ -170,31 +171,28 @@ fn check_gradle_plan(plan: &serde_json::Value) {
     };
     assert_eq!(setting("java.buildTool")["value"], "Gradle");
     assert_eq!(setting("java.toolchain")["value"], 25);
-    assert_eq!(setting("java.buildLauncher")["value"], "gradlew");
-    // The wrapper and the build inputs the retained revision does not hold: buildSrc and the
-    // version catalog. Root and module build files are retained, so they keep their bytes.
-    let generated: Vec<&str> = plan["inputs"]["generatedConfig"]
+    let launcher = setting("java.buildLauncher");
+    assert_eq!(launcher["value"], "gradlew");
+    let wrapper: Vec<&str> = launcher["from"]
         .as_array()
         .unwrap()
         .iter()
         .map(|file| file["path"].as_str().unwrap())
         .collect();
-    for path in [
-        "worktree/gradlew",
-        "worktree/gradle/wrapper/gradle-wrapper.jar",
-        "worktree/gradle/wrapper/gradle-wrapper.properties",
-        "worktree/gradle/libs.versions.toml",
-        "worktree/buildSrc/build.gradle",
-        "worktree/buildSrc/src/main/groovy/demo.java-library-conventions.gradle",
-    ] {
-        assert!(generated.contains(&path), "{path}: {generated:?}");
-    }
-    assert!(
-        setting("java.buildInputs")["value"]["files"]
-            .as_u64()
-            .unwrap()
-            >= 6
+    assert_eq!(
+        wrapper,
+        [
+            "gradlew",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "gradle/wrapper/gradle-wrapper.properties"
+        ]
     );
+    assert_eq!(
+        plan["inputs"]["generatedConfig"],
+        serde_json::json!([]),
+        "{plan}"
+    );
+    assert_eq!(plan["command"]["cwd"], checkout.to_str().unwrap(), "{plan}");
     let env = &plan["command"]["env"];
     let java_home = env["JAVA_HOME"].as_str().unwrap();
     let release = std::fs::read_to_string(std::path::Path::new(java_home).join("release")).unwrap();
@@ -207,8 +205,79 @@ fn check_gradle_plan(plan: &serde_json::Value) {
         "{env}"
     );
     assert!(env.get("COURSIER_MODE").is_none(), "{env}");
-    assert_eq!(plan["command"]["argv"][4], "--build-tool");
-    assert_eq!(plan["command"]["argv"][5], "Gradle");
+    let argv = &plan["command"]["argv"];
+    assert_eq!(argv[4], "--build-tool");
+    assert_eq!(argv[5], "Gradle");
+    // scip-java's own intermediate files stay in the run's private tmp.
+    assert_eq!(argv[6], "--targetroot");
+    assert!(
+        argv[7].as_str().unwrap().ends_with("/tmp/scip-targetroot"),
+        "{argv}"
+    );
+}
+
+/// Make `root` a Git checkout with one commit, under a Git configuration of its own (#1528).
+fn git_commit_all(root: &std::path::Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "fixture"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+/// The digest of `root` without the build's own state (#1528): the `build/` and `.gradle/`
+/// directories a build writes in the checkout. Every other directory by name, and every other
+/// file with its bytes, size and mtime.
+fn captured_tree_digest(root: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    fn walk(root: &std::path::Path, dir: &std::path::Path, hasher: &mut Sha256) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir()
+                && matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("build" | ".gradle")
+                )
+            {
+                continue;
+            }
+            let relative = path.strip_prefix(root).unwrap().display().to_string();
+            // A directory's own size and mtime change when the build adds its `build/`.
+            if meta.is_dir() {
+                hasher.update(format!("{relative}\0dir\n"));
+                walk(root, &path, hasher);
+                continue;
+            }
+            hasher.update(format!(
+                "{relative}\0{}\0{}\0{}\n",
+                hex::encode(Sha256::digest(std::fs::read(&path).unwrap())),
+                meta.len(),
+                meta.mtime_nsec() + meta.mtime() * 1_000_000_000
+            ));
+        }
+    }
+    let mut hasher = Sha256::new();
+    walk(root, root, &mut hasher);
+    hex::encode(hasher.finalize())
 }
 
 /// The default variant: the trusted plan of the Gradle 9 fixture, with nothing run.
@@ -224,18 +293,24 @@ fn scip_java_trusted_gradle_plan_uses_the_wrapper_and_toolchain() {
     ) else {
         return;
     };
-    check_gradle_plan(&plan);
+    check_gradle_plan(&plan, &checkout.root);
 }
 
 /// #1510 evidence: `trellis producer install scip-java` downloads and verifies the pinned
 /// release launcher into the test's `HOME`, and a trusted run indexes the Gradle 9.9.3 / JDK 25
 /// fixture through its wrapper: a multi-project build whose `lib` module applies a `buildSrc`
-/// convention plugin and reads the root version catalog. The generated source the build writes under `build/` is
-/// dropped before admission and counted; the import covers every fixture source.
+/// convention plugin and reads the root version catalog. The generated sources the build writes
+/// under `build/` are dropped before admission and counted; the import covers every fixture
+/// source. #1528: the fixture is a Git checkout and its build reads `git rev-parse HEAD`, as
+/// gradle-git-properties does, so it indexes only in the real checkout. The run leaves every
+/// file outside the build's own `build/` and `.gradle/` as it was.
 fn gradle_install_and_import() -> String {
     use std::process::Command;
     let checkout = crate::support::start_checkout(
-        |root| real::copy_tree(&real::fixture_dir(GRADLE), root),
+        |root| {
+            real::copy_tree(&real::fixture_dir(GRADLE), root);
+            git_commit_all(root);
+        },
         &[],
     );
     let env = real::real_producer_env();
@@ -284,9 +359,9 @@ fn gradle_install_and_import() -> String {
         crate::child::failure(format_args!("scip-java plan failed"), &plan, None)
     );
     let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
-    check_gradle_plan(&plan);
+    check_gradle_plan(&plan, &checkout.root);
     let hash = plan["planSha256"].as_str().unwrap().to_owned();
-    let before = crate::support::workspace_tree_digest(&checkout.root);
+    let before = captured_tree_digest(&checkout.root);
     let output = command(&[
         "producer",
         "run",
@@ -324,8 +399,9 @@ fn gradle_install_and_import() -> String {
         )
     );
     assert_eq!(reply["outcome"], "imported", "{reply}");
+    // Generated.java and GitInfo.java.
     let omitted = &reply["buildOutputOmitted"];
-    assert!(omitted["documents"].as_u64().unwrap() >= 1, "{reply}");
+    assert!(omitted["documents"].as_u64().unwrap() >= 2, "{reply}");
     let report = &reply["import"]["report"];
     let artifacts = report["artifacts"].as_array().unwrap();
     let covered: u64 = artifacts
@@ -337,12 +413,20 @@ fn gradle_install_and_import() -> String {
     assert!(covered >= 3, "{report}");
     assert!(claims > 0, "{report}");
     assert_eq!(
-        crate::support::workspace_tree_digest(&checkout.root),
+        captured_tree_digest(&checkout.root),
         before,
-        "the run changed the workspace"
+        "the run changed the checkout outside the build's own output"
     );
+    // The build ran in the checkout: its output is there, scip-java's own files are not.
+    assert!(
+        checkout
+            .root
+            .join("build/generated/sources/git/demo/GitInfo.java")
+            .is_file()
+    );
+    assert!(!checkout.root.join("build/scip-targetroot").exists());
     let line = format!(
-        "E2E-EVIDENCE producer=scip-java version={} install=verified trustProfile=trusted buildLauncher=gradlew toolchain=25 state=done publishedRevision={} documents={covered} facts={claims} buildOutputOmitted={} treeDigestUnchanged=true",
+        "E2E-EVIDENCE producer=scip-java version={} install=verified trustProfile=trusted buildLauncher=gradlew toolchain=25 inCheckout=true gitHead=read state=done publishedRevision={} documents={covered} facts={claims} buildOutputOmitted={} treeDigestUnchanged=true",
         plan["producer"]["version"].as_str().unwrap(),
         reply["import"]["publishedRevision"],
         omitted["documents"],

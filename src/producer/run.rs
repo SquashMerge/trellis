@@ -45,6 +45,11 @@ use uuid::Uuid;
 
 /// How long a manual run waits for a preempted automatic run to release the slot (#660).
 pub const PREEMPT_WAIT: Duration = Duration::from_secs(30);
+/// A run in the checkout (#1528) whose checkout no longer held the captured tree when the
+/// producer was to start: the watcher had not yet published the edit.
+pub const STALE_BEFORE: &str = "stale_basis: the checkout differs from the captured revision";
+/// A run in the checkout whose checkout changed while the producer ran.
+pub const STALE_DURING: &str = "stale_basis: the checkout changed during the run";
 
 /// Asks one automatic run to end because the head moved on (#660). The owner raises it before
 /// it looks at the slot, so a run that installs later still finds it. The run marks it started
@@ -743,15 +748,29 @@ impl Run<'_> {
             }
         }
         let baseline = store.index_baseline()?;
-        let materialized = store.with_native_reader(baseline, |reader| {
+        // A run in the checkout (#1528) binds the captured tree instead of writing a worktree
+        // from it, and the checkout must still hold that tree before the producer starts.
+        let in_checkout = profiles::runs_in_checkout(&row);
+        let workspace = PathBuf::from(store.workspace_root());
+        let prepared_tree = store.with_native_reader(baseline, |reader| {
             ensure!(
                 reader.header()?.revision.id == revision,
                 "stale_basis: head revision changed"
             );
-            worktree::materialize(reader, rules, &self.dir, &self.active.cancel)
+            if in_checkout {
+                worktree::Binding::capture(reader, &self.active.cancel).map(Some)
+            } else {
+                worktree::materialize(reader, rules, &self.dir, &self.active.cancel).map(|_| None)
+            }
         });
-        if let Err(error) = materialized {
-            return Ok(self.finish_from_error(&error, None));
+        let binding = match prepared_tree {
+            Ok(binding) => binding,
+            Err(error) => return Ok(self.finish_from_error(&error, None)),
+        };
+        if let Some(binding) = &binding
+            && let Some(finish) = self.check_binding(binding, &workspace, STALE_BEFORE, None)
+        {
+            return Ok(finish);
         }
         for name in ["home", "tmp", "out", "logs"] {
             private_dir(&self.dir.join(name))?;
@@ -799,7 +818,11 @@ impl Run<'_> {
         }
         let spec = ProducerSpec {
             argv: command.argv.iter().map(OsString::from).collect(),
-            cwd: self.dir.join("worktree"),
+            cwd: if in_checkout {
+                workspace.clone()
+            } else {
+                self.dir.join("worktree")
+            },
             env: command.env.clone(),
             artifact: self.dir.join(ARTIFACT_PATH),
             log_dir: Some(self.dir.join("logs")),
@@ -903,6 +926,8 @@ impl Run<'_> {
         if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code)) {
             let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
                 format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
+            } else if failure::build_tool_busy(&self.active.producer, &diagnostics) {
+                format!("producer_failed: {}", failure::BUILD_TOOL_BUSY)
             } else {
                 "producer_failed".to_owned()
             };
@@ -921,6 +946,15 @@ impl Run<'_> {
                 Finish::failed("producer_output_missing", "producer_output_missing")
                     .with(&diagnostics),
             );
+        }
+
+        // The checkout must still hold the captured tree after the producer read it (#1528):
+        // an edit during the run would bind the artifact to the wrong revision.
+        if let Some(binding) = &binding
+            && let Some(finish) =
+                self.check_binding(binding, &workspace, STALE_DURING, Some(&diagnostics))
+        {
+            return Ok(finish);
         }
 
         // A group not proven empty may still hold a producer process that rewrites
@@ -943,6 +977,29 @@ impl Run<'_> {
             driver: None,
             delta,
         })
+    }
+
+    /// `None` while `workspace` still holds the captured tree `binding`; otherwise the run
+    /// ends `stale_basis` with `code` (#1528), and the differing path goes to the daemon's
+    /// stderr.
+    fn check_binding(
+        &self,
+        binding: &worktree::Binding,
+        workspace: &Path,
+        code: &str,
+        diagnostics: Option<&Diagnostics>,
+    ) -> Option<Finish> {
+        match binding.first_difference(workspace, &self.active.cancel) {
+            Ok(None) => None,
+            Ok(Some(path)) => {
+                let _ = writeln_stderr(&format!(
+                    "producer run {}: {code} ({path})",
+                    self.active.run_id
+                ));
+                Some(self.finish_from_error(&anyhow::anyhow!("{code}"), diagnostics))
+            }
+            Err(error) => Some(self.finish_from_error(&error, diagnostics)),
+        }
     }
 
     /// The run's resident attempt. rust-analyzer's server is stopped and started again once

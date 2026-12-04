@@ -656,3 +656,51 @@ fn only_rust_analyzer_keeps_build_data() {
         );
     }
 }
+
+/// #1528: only trusted scip-java runs in the checkout. Its plan starts there and passes
+/// scip-java a target root in the run's private `tmp/`; restricted scip-java and every other
+/// row keep the controlled worktree.
+#[test]
+fn only_trusted_scip_java_runs_in_the_checkout() {
+    for producer in [
+        ProducerName::ScipTypescript,
+        ProducerName::Pyrefly,
+        ProducerName::ScipJava,
+        ProducerName::RustAnalyzer,
+    ] {
+        for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+            let Ok(row) = profiles::row(Target::Real(producer), trust) else {
+                continue;
+            };
+            assert_eq!(
+                profiles::runs_in_checkout(&row),
+                producer == ProducerName::ScipJava && trust == TrustProfile::Trusted,
+                "{producer:?} {trust:?}"
+            );
+        }
+    }
+    let trusted = build_for(
+        ProducerName::ScipJava,
+        "revision:v2:a",
+        TrustProfile::Trusted,
+        8192,
+    );
+    assert_eq!(trusted["command"]["cwd"], "/w");
+    let argv = trusted["command"]["argv"].as_array().unwrap();
+    let at = argv.iter().position(|arg| arg == "--targetroot").unwrap();
+    assert_eq!(argv[at + 1], "/state/runs/{runId}/tmp/scip-targetroot");
+    let restricted = build_for(
+        ProducerName::ScipJava,
+        "revision:v2:a",
+        TrustProfile::Restricted,
+        8192,
+    );
+    assert_eq!(restricted["command"]["cwd"], "/state/runs/{runId}/worktree");
+    assert!(
+        restricted["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|arg| arg != "--targetroot")
+    );
+}
