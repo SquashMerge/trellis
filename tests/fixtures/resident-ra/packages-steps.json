@@ -1,0 +1,106 @@
+[
+ {
+  "id": 0,
+  "kind": "ext",
+  "functions": [
+   "rust-analyzer cargo beta 0.2.0 run()."
+  ],
+  "files": {
+   "crates/beta/src/lib.rs": [
+    [
+     21,
+     21,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 1,
+  "kind": "two",
+  "functions": [
+   "rust-analyzer cargo alpha 0.1.0 run().",
+   "rust-analyzer cargo beta 0.2.0 run()."
+  ],
+  "files": {
+   "crates/alpha/src/lib.rs": [
+    [
+     21,
+     21,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ],
+   "crates/beta/src/lib.rs": [
+    [
+     21,
+     21,
+     "\n    let _trellis_cl = |s: &str| s.trim().len();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 2,
+  "kind": "duplet",
+  "functions": [
+   "rust-analyzer cargo beta 0.2.0 both_libraries()."
+  ],
+  "files": {
+   "crates/beta/tests/uses.rs": [
+    [
+     59,
+     59,
+     "\n    let first = alpha::run();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 3,
+  "kind": "closure",
+  "functions": [
+   "rust-analyzer cargo alpha 0.1.0 run()."
+  ],
+  "files": {
+   "crates/alpha/src/lib.rs": [
+    [
+     21,
+     21,
+     "\n    let _trellis_cl = |s: &str| s.trim().len();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 4,
+  "kind": "ext",
+  "functions": [
+   "rust-analyzer cargo beta 0.2.0 both_libraries()."
+  ],
+  "files": {
+   "crates/beta/tests/uses.rs": [
+    [
+     29,
+     29,
+     "\n    let _trellis_ext = std::mem::size_of::<u64>();"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 5,
+  "kind": "ctor",
+  "functions": [
+   "rust-analyzer cargo alpha 0.1.0 run()."
+  ],
+  "files": {
+   "crates/alpha/src/lib.rs": [
+    [
+     21,
+     21,
+     "\n    let _trellis_ct = Some(0u8);"
+    ]
+   ]
+  }
+ }
+]

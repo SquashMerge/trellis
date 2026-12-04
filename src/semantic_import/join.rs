@@ -414,7 +414,7 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     let invocation =
         enclosing_invocation(admitted_encoding, store, &claim, &doc, roles, operation)?;
     // The measured call this use occurrence names (#444). SCIP has no call role, and
-    // scip-typescript, scip-java and scip-python never give a reference an enclosing range,
+    // scip-typescript, scip-java and Pyrefly never give a reference an enclosing range,
     // so the occurrence's exact span on one measured callee identifies the call by itself.
     // A producer-supplied enclosing range that exactly joins an invocation must join that
     // same call; one that joins none is absent, and the exact callee span alone decides.

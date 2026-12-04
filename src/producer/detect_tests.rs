@@ -1,5 +1,6 @@
 use super::detect::{
-    Declared, Environment, Unavailable, resolve, resolve_base, resolve_rust_on, rustup_toolchain,
+    Declared, Environment, Exe, SitePackages, Unavailable, resolve, resolve_base, resolve_rust_on,
+    rustup_toolchain, site_packages,
 };
 use super::profiles::{Stub, Target};
 use super::{ProducerName, TrustProfile};
@@ -90,15 +91,17 @@ fn npm_producer_verifies_package_version_and_prefers_adjacent_node() {
 fn npm_producer_falls_back_to_first_node_and_honors_executable() {
     let tmp = tempfile::tempdir().unwrap();
     let prefix = tmp.path().join("prefix");
-    let pin = pin(ProducerName::ScipPython);
-    npm(&prefix, "scip-python", &pin.version, true);
+    let pin = pin(ProducerName::ScipTypescript);
+    npm(&prefix, "scip-typescript", &pin.version, true);
     let nodes = tmp.path().join("nodes");
     write_exe(&nodes.join("node"), &MACHO);
     let declared = declared(&nodes.display().to_string(), tmp.path());
-    let main = prefix.join("lib/node_modules/@sourcegraph/scip-python/dist/main.js");
-    let found = base(ProducerName::ScipPython, &declared, Some(&main)).unwrap();
+    let main = prefix.join("lib/node_modules/@sourcegraph/scip-typescript/dist/main.js");
+    let found = base(ProducerName::ScipTypescript, &declared, Some(&main)).unwrap();
     assert_eq!(found.node.unwrap().dir, nodes);
-    assert!(reason(base(ProducerName::ScipPython, &declared, None)).contains("no scip-python"));
+    assert!(
+        reason(base(ProducerName::ScipTypescript, &declared, None)).contains("no scip-typescript")
+    );
 }
 
 #[test]
@@ -143,17 +146,79 @@ fn npm_producer_refuses_wrong_version_shim_and_non_native_node() {
     assert_eq!(reason(found), "node is not a native executable (shim?)");
 }
 
+/// The Pyrefly pin with its host-target entry naming `bytes`' hash, as a re-pin would record
+/// it (#1506).
+fn pyrefly_pin_for(bytes: &[u8]) -> PinnedProducer {
+    let mut pin = pin(ProducerName::Pyrefly);
+    let hash = hex::encode(Sha256::digest(bytes));
+    pin.target_pins = vec![TargetPin {
+        target: crate::scip_admission::host_target(),
+        executable_hash: hash.clone(),
+        version: pin.version.clone(),
+    }];
+    pin.executable_hash = hash;
+    pin
+}
+
+/// #1506: Pyrefly is one executable on the declared PATH, verified by the host target's hash.
+#[test]
+fn pyrefly_verifies_the_host_targets_executable_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let declared = declared(&bin.display().to_string(), tmp.path());
+    let pin = pyrefly_pin_for(b"pyrefly bytes");
+    let run = |pin: &PinnedProducer, executable: Option<&Path>| {
+        resolve_base(
+            Target::Real(ProducerName::Pyrefly),
+            pin,
+            &declared,
+            executable,
+            None,
+        )
+    };
+    assert_eq!(
+        run(&pin, None).unwrap_err(),
+        Unavailable(
+            "no pyrefly on the declared PATH".into(),
+            super::detect::UnavailableKind::Missing
+        )
+    );
+    write_exe(&bin.join("pyrefly"), b"pyrefly bytes");
+    let found = run(&pin, None).unwrap();
+    assert_eq!(found.verification.method, "executableSha256");
+    assert_eq!(found.verification.observed, pin.executable_hash);
+    assert_eq!(
+        found.launcher,
+        fs::canonicalize(bin.join("pyrefly")).unwrap()
+    );
+    assert!(found.node.is_none() && found.python3.is_none());
+    // Another binary, or the right one under another name, is checked by its bytes.
+    let other = tmp.path().join("elsewhere/pyrefly-renamed");
+    write_exe(&other, b"pyrefly bytes");
+    assert!(run(&pin, Some(&other)).is_ok());
+    write_exe(&bin.join("pyrefly"), b"other bytes");
+    assert!(reason(run(&pin, None)).starts_with("executable sha256 "));
+    // A target with no pin is refused, whatever the binary.
+    let mut unpinned = pin.clone();
+    unpinned.target_pins.clear();
+    assert_eq!(
+        reason(run(&unpinned, None)),
+        format!(
+            "no pyrefly pin for target {}",
+            crate::scip_admission::host_target()
+        )
+    );
+}
+
 #[test]
 fn trusted_python_needs_a_declared_python3() {
     let tmp = tempfile::tempdir().unwrap();
-    let prefix = tmp.path().join("prefix");
-    let pin = pin(ProducerName::ScipPython);
-    npm(&prefix, "scip-python", &pin.version, true);
-    write_exe(&prefix.join("bin/node"), &MACHO);
-    let bin = prefix.join("bin");
+    let bin = tmp.path().join("bin");
+    write_exe(&bin.join("pyrefly"), b"pyrefly bytes");
+    let pin = pyrefly_pin_for(b"pyrefly bytes");
     let run = |trust, declared: &Declared| {
         resolve(
-            Target::Real(ProducerName::ScipPython),
+            Target::Real(ProducerName::Pyrefly),
             trust,
             &pin,
             declared,
@@ -162,19 +227,78 @@ fn trusted_python_needs_a_declared_python3() {
         )
     };
     let without = declared(&bin.display().to_string(), tmp.path());
-    assert!(
-        run(TrustProfile::Restricted, &without)
-            .unwrap()
-            .python3
-            .is_none()
-    );
+    let restricted = run(TrustProfile::Restricted, &without).unwrap();
+    assert!(restricted.python3.is_none() && restricted.site_packages.is_none());
     assert_eq!(
         run(TrustProfile::Trusted, &without).unwrap_err().0,
         "no python3 on the declared PATH"
     );
-    write_exe(&bin.join("python3"), &MACHO);
-    let found = run(TrustProfile::Trusted, &without).unwrap();
-    assert_eq!(found.python3.unwrap().dir, bin);
+    // A virtual environment's python3 on the declared PATH: its site-packages is named.
+    let venv = tmp.path().join("checkout/.venv");
+    write_exe(&venv.join("bin/python3"), b"#!/bin/sh\n");
+    fs::write(venv.join("pyvenv.cfg"), "version_info = 3.12.4\n").unwrap();
+    fs::create_dir_all(venv.join("lib/python3.12/site-packages")).unwrap();
+    let path = format!("{}:{}", venv.join("bin").display(), bin.display());
+    let found = run(TrustProfile::Trusted, &declared(&path, tmp.path())).unwrap();
+    assert_eq!(found.python3.unwrap().dir, venv.join("bin"));
+    assert_eq!(
+        found.site_packages,
+        Some(SitePackages {
+            path: venv.join("lib/python3.12/site-packages"),
+            python_version: "3.12".into(),
+        })
+    );
+}
+
+fn python3_at(path: &Path, dir: &Path) -> Exe {
+    Exe {
+        path: path.to_path_buf(),
+        sha256: "ab".repeat(32),
+        dir: dir.to_path_buf(),
+    }
+}
+
+/// #1506: site-packages is read from the filesystem, never by running the interpreter.
+#[test]
+fn site_packages_of_a_venv_or_an_interpreters_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A venv's python3 links outside it; the declared PATH directory finds the venv.
+    let base = tmp.path().join("base");
+    write_exe(&base.join("bin/python3.13"), b"#!/bin/sh\n");
+    fs::create_dir_all(base.join("lib/python3.13/site-packages")).unwrap();
+    let venv = tmp.path().join("venv");
+    fs::create_dir_all(venv.join("bin")).unwrap();
+    fs::write(venv.join("pyvenv.cfg"), "home = base\n").unwrap();
+    fs::create_dir_all(venv.join("lib/python3.12/site-packages")).unwrap();
+    let in_venv = python3_at(&base.join("bin/python3.13"), &venv.join("bin"));
+    assert_eq!(
+        site_packages(&in_venv).unwrap(),
+        SitePackages {
+            path: venv.join("lib/python3.12/site-packages"),
+            python_version: "3.12".into(),
+        }
+    );
+    // Not a venv: the canonical executable's prefix, at the version its name gives.
+    fs::create_dir_all(base.join("lib/python3.12/site-packages")).unwrap();
+    let plain = python3_at(&base.join("bin/python3.13"), &tmp.path().join("bin"));
+    assert_eq!(
+        site_packages(&plain).unwrap().path,
+        base.join("lib/python3.13/site-packages")
+    );
+    // A name without the version: only one candidate decides.
+    let unversioned = python3_at(&base.join("bin/python3"), &tmp.path().join("bin"));
+    assert_eq!(site_packages(&unversioned), None);
+    fs::remove_dir_all(base.join("lib/python3.12")).unwrap();
+    assert_eq!(site_packages(&unversioned).unwrap().python_version, "3.13");
+    // A venv with two candidates names none; so does one without site-packages.
+    fs::create_dir_all(venv.join("lib/python3.11/site-packages")).unwrap();
+    assert_eq!(site_packages(&in_venv), None);
+    fs::remove_dir_all(venv.join("lib")).unwrap();
+    assert_eq!(site_packages(&in_venv), None);
+    // Directories that are not pythonX.Y are not candidates.
+    fs::create_dir_all(venv.join("lib/python2.7/site-packages")).unwrap();
+    fs::create_dir_all(venv.join("lib/pythonx/site-packages")).unwrap();
+    assert_eq!(site_packages(&in_venv), None);
 }
 
 #[test]
