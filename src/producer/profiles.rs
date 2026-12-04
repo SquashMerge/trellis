@@ -256,16 +256,11 @@ pub fn command(
                 // the account, not `HOME`, so a Maven build gets the Trellis-owned home there.
                 // `mvn` expands `MAVEN_OPTS` unquoted, so the properties go through
                 // `JDK_JAVA_OPTIONS`, which the `java` launcher parses with quotes.
-                if rules.arg("--build-tool") == Some("Maven") {
-                    let maven = maven_home(declared);
-                    env.insert(
-                        "JDK_JAVA_OPTIONS".into(),
-                        format!(
-                            "-Duser.home={} -Dmaven.repo.local={}",
-                            java_option_quoted(&text(&maven)),
-                            java_option_quoted(&text(&maven.join("repository")))
-                        ),
-                    );
+                // A home no quoting can pass was refused when the plan was prepared.
+                if rules.arg("--build-tool") == Some("Maven")
+                    && let Ok(options) = maven_java_options(declared)
+                {
+                    env.insert("JDK_JAVA_OPTIONS".into(), options);
                 }
             }
         }
@@ -326,13 +321,35 @@ pub fn keeps_build_data(row: &Row) -> bool {
 }
 
 /// `value` as one quoted `JDK_JAVA_OPTIONS` argument: in double quotes, or in single quotes when
-/// it holds a double quote. The launcher strips the quotes and keeps spaces.
-pub fn java_option_quoted(value: &str) -> String {
-    if value.contains('"') {
-        format!("'{value}'")
-    } else {
-        format!("\"{value}\"")
+/// it holds a double quote. The launcher strips the quotes and keeps spaces; it has no escape,
+/// so a value holding both quote characters has no quoting.
+pub fn java_option_quoted(value: &str) -> Option<String> {
+    match (value.contains('"'), value.contains('\'')) {
+        (true, true) => None,
+        (true, false) => Some(format!("'{value}'")),
+        (false, _) => Some(format!("\"{value}\"")),
     }
+}
+
+/// A Maven build's `JDK_JAVA_OPTIONS` (#1510): Java's `user.home` and `maven.repo.local` in the
+/// Trellis-owned Maven home. A home path that holds both `'` and `"` cannot be quoted, and is
+/// the typed refusal `invalid_request`.
+pub fn maven_java_options(declared: &Declared) -> anyhow::Result<String> {
+    let maven = maven_home(declared);
+    let quoted = |path: &Path| {
+        java_option_quoted(&text(path)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid_request: the Trellis Maven home {} holds both ' and \", which \
+                 JDK_JAVA_OPTIONS cannot quote; use a HOME without both",
+                maven.display()
+            )
+        })
+    };
+    Ok(format!(
+        "-Duser.home={} -Dmaven.repo.local={}",
+        quoted(&maven)?,
+        quoted(&maven.join("repository"))?
+    ))
 }
 
 /// The Trellis-owned Gradle user home of trusted scip-java runs (#1510).

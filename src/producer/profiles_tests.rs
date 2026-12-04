@@ -504,12 +504,27 @@ fn runtime_list_nonempty_iff_runtime_observed() {
 }
 
 /// #1510: a path with spaces stays one `JDK_JAVA_OPTIONS` argument; one with a double quote is
-/// single-quoted.
+/// single-quoted; one with both quote characters cannot be quoted, and a Maven home like that is
+/// refused, typed.
 #[test]
 fn java_options_are_quoted() {
     assert_eq!(
-        profiles::java_option_quoted("/Users/a b/Library/Caches"),
+        profiles::java_option_quoted("/Users/a b/Library/Caches").unwrap(),
         "\"/Users/a b/Library/Caches\""
     );
-    assert_eq!(profiles::java_option_quoted("/x\"y"), "'/x\"y'");
+    assert_eq!(profiles::java_option_quoted("/x\"y").unwrap(), "'/x\"y'");
+    assert_eq!(profiles::java_option_quoted("/x'y").unwrap(), "\"/x'y\"");
+    assert_eq!(profiles::java_option_quoted("/x'\"y"), None);
+    let both = Declared::new(&Environment {
+        path: "/usr/bin".into(),
+        home: "/home/o'b\"x".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let error = profiles::maven_java_options(&both).unwrap_err().to_string();
+    assert!(
+        error.starts_with("invalid_request: the Trellis Maven home"),
+        "{error}"
+    );
+    assert!(profiles::maven_java_options(&declared()).is_ok());
 }

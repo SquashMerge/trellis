@@ -343,11 +343,24 @@ pub struct WrittenBatch {
 /// `layout.buildDirectory = layout.projectDirectory.dir("x")`, and the `.set(...)` forms of the
 /// last two. Any other line that assigns `buildDir` or `layout.buildDirectory`, interpolation, an
 /// absolute path, `..`, or two different values make it unreadable, and `None` is returned. A
-/// comment or any other line adds nothing. Nothing is evaluated.
-pub fn configured_build_dir(text: &str) -> Option<String> {
+/// comment, a string or any other line adds nothing: the lines are read through the shared
+/// lexical pass ([`super::gradle_text::mask`]), so an assignment inside a comment or a
+/// triple-quoted string is not code. `kotlin` is true for a `build.gradle.kts`. Nothing is
+/// evaluated.
+pub fn configured_build_dir(text: &str, kotlin: bool) -> Option<String> {
+    let masked = super::gradle_text::mask(text, kotlin);
     let mut found: Option<String> = None;
-    for line in text.lines() {
+    for (code, line) in masked
+        .code
+        .split('\n')
+        .zip(masked.code_and_strings.split('\n'))
+    {
         let line = line.trim();
+        // The assigned name must be code, not text in a string.
+        let code = code.trim();
+        if !(code.starts_with("buildDir") || code.starts_with("layout.buildDirectory")) {
+            continue;
+        }
         let line = line.strip_suffix(';').unwrap_or(line).trim_end();
         let (literal_allowed, rest) = if let Some(rest) = line.strip_prefix("buildDir") {
             (true, rest)
@@ -422,7 +435,10 @@ pub fn build_output_dirs(inputs: &RetainedInputs) -> Vec<String> {
     let mut dirs: Vec<String> = BUILD_OUTPUT_DIRS.map(str::to_owned).to_vec();
     for input in &inputs.config {
         if matches!(input.path.as_str(), "build.gradle" | "build.gradle.kts")
-            && let Some(dir) = configured_build_dir(&String::from_utf8_lossy(&input.bytes))
+            && let Some(dir) = configured_build_dir(
+                &String::from_utf8_lossy(&input.bytes),
+                input.path.ends_with(".kts"),
+            )
             && !dirs.contains(&dir)
         {
             dirs.push(dir);

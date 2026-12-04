@@ -535,6 +535,13 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
     )?;
     let mut resolution = resolution;
     java_runtime(&settings, &declared, &mut resolution).map_err(detect::Unavailable::into_error)?;
+    // A Maven build passes its home to Java, which needs a home it can quote (#1510).
+    if settings
+        .iter()
+        .any(|setting| setting.name == "java.buildTool" && setting.value == "Maven")
+    {
+        profiles::maven_java_options(&declared)?;
+    }
     Ok(Prepared {
         row,
         pin,

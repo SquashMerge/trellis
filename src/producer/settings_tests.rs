@@ -1309,8 +1309,8 @@ fn the_gradle_toolchain_comes_from_the_root_build_file() {
     assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
     assert!(error.contains("toolchains 17 and 21"), "{error}");
 
-    assert!(settings::toolchain_releases("JavaLanguageVersion.of(version)").is_empty());
-    assert!(settings::toolchain_releases("JavaLanguageVersion.of(21 + 1)").is_empty());
+    assert!(settings::toolchain_releases("JavaLanguageVersion.of(version)", false).is_empty());
+    assert!(settings::toolchain_releases("JavaLanguageVersion.of(21 + 1)", false).is_empty());
 }
 
 /// The restricted profile omits the build files, so nothing is detected or passed, and
@@ -2155,4 +2155,96 @@ fn pyrefly_search_paths_are_the_declared_module_roots() {
         ["."]
     );
     assert_eq!(search_paths(&["pkg/a.py"]), ["."]);
+}
+
+/// #1510 (trellisbot P2): a toolchain in a comment or a string is not the build's. Only code
+/// counts, through the shared lexical pass.
+#[test]
+fn a_toolchain_in_a_comment_or_string_does_not_count() {
+    let releases = |text: &str, kotlin: bool| -> Vec<u32> {
+        settings::toolchain_releases(text, kotlin)
+            .into_iter()
+            .collect()
+    };
+    // Prime2's probe: a commented 17 and an active 25.
+    let probe = "// languageVersion = JavaLanguageVersion.of(17)\n\
+                 java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
+    assert_eq!(releases(probe, false), [25]);
+    assert_eq!(
+        releases(
+            "/*\n languageVersion = JavaLanguageVersion.of(17)\n*/\nJavaLanguageVersion.of(25)\n",
+            false
+        ),
+        [25]
+    );
+    assert_eq!(
+        releases(
+            "def doc = '''\nJavaLanguageVersion.of(17)\n'''\nJavaLanguageVersion.of(25)\n",
+            false
+        ),
+        [25]
+    );
+    assert_eq!(
+        releases(
+            "val doc = \"\"\"\nJavaLanguageVersion.of(17)\n\"\"\"\nJavaLanguageVersion.of(\"25\")\n",
+            true
+        ),
+        [25]
+    );
+    assert_eq!(
+        releases(
+            "println \"JavaLanguageVersion.of(17)\"\nJavaLanguageVersion.of(25)",
+            false
+        ),
+        [25]
+    );
+    // Kotlin block comments nest.
+    assert_eq!(
+        releases(
+            "/* outer /* inner */ JavaLanguageVersion.of(17) */\nJavaLanguageVersion.of(25)",
+            true
+        ),
+        [25]
+    );
+    // A `//` inside a string is not a comment.
+    assert_eq!(
+        releases(
+            "val url = \"https://x\"; java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }",
+            true
+        ),
+        [21]
+    );
+}
+
+/// #1510: one entry budget covers every search for build inputs, so a huge empty tree under
+/// `.mvn`, which the search for build files does not enter, still counts against it.
+#[test]
+fn a_deep_empty_tree_spends_the_shared_entry_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut deep = workspace.path().join(".mvn");
+    for n in 0..150 {
+        deep = deep.join(format!("d{n}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let error = settings::build_inputs_within(
+        &mut Rules::default(),
+        JavaBuildTool::Maven,
+        workspace.path(),
+        100,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(
+        error.contains("entries to search for build inputs"),
+        "{error}"
+    );
+    // The same tree within a larger budget supplies nothing and passes.
+    settings::build_inputs_within(
+        &mut Rules::default(),
+        JavaBuildTool::Maven,
+        workspace.path(),
+        1000,
+    )
+    .unwrap();
 }

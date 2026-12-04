@@ -1,0 +1,88 @@
+//! A bounded lexical pass over a Gradle build script (Groovy or Kotlin DSL), shared by the
+//! readers that take a literal from one (#1510): the JDK toolchain and the configured `buildDir`.
+//! It separates code from comments and strings, and evaluates nothing. Each view has the same
+//! bytes, and the same line breaks, at the same offsets as the script.
+
+/// Two views of a build script.
+pub struct Masked {
+    /// Comments and triple-quoted strings blanked; single-line string literals kept, so a reader
+    /// can take a literal argument.
+    pub code_and_strings: String,
+    /// Comments and every string blanked: what is code. A reader finds a call or an assignment
+    /// here, so text inside a comment or a string never counts.
+    pub code: String,
+}
+
+/// The views of `text`, a `build.gradle` (`kotlin` false) or a `build.gradle.kts` script.
+/// Comments are `//` to the end of the line and `/* ... */`, nested in Kotlin. Strings are
+/// `"""..."""`, Groovy's `'''...'''`, and `"..."` or `'...'` with backslash escapes, which end
+/// at the line's end. The pass is one linear scan, so it is bounded by the script's size.
+pub fn mask(text: &str, kotlin: bool) -> Masked {
+    let bytes = text.as_bytes();
+    let mut with_strings = bytes.to_vec();
+    let mut code = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for byte in &mut out[from..to] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    let starts = |at: usize, token: &[u8]| bytes[at..].starts_with(token);
+    let mut at = 0;
+    while at < bytes.len() {
+        if starts(at, b"//") {
+            let end = bytes[at..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(bytes.len(), |n| at + n);
+            blank(&mut with_strings, at, end);
+            blank(&mut code, at, end);
+            at = end;
+        } else if starts(at, b"/*") {
+            let mut depth = 1;
+            let mut end = at + 2;
+            while end < bytes.len() && depth > 0 {
+                if starts(end, b"*/") {
+                    depth -= 1;
+                    end += 2;
+                } else if kotlin && starts(end, b"/*") {
+                    depth += 1;
+                    end += 2;
+                } else {
+                    end += 1;
+                }
+            }
+            blank(&mut with_strings, at, end);
+            blank(&mut code, at, end);
+            at = end;
+        } else if starts(at, b"\"\"\"") || (!kotlin && starts(at, b"'''")) {
+            let quote = &bytes[at..at + 3];
+            let end = bytes[at + 3..]
+                .windows(3)
+                .position(|window| window == quote)
+                .map_or(bytes.len(), |n| at + 3 + n + 3);
+            blank(&mut with_strings, at, end);
+            blank(&mut code, at, end);
+            at = end;
+        } else if bytes[at] == b'"' || bytes[at] == b'\'' {
+            let quote = bytes[at];
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end] != quote && bytes[end] != b'\n' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            let end = (end + 1).min(bytes.len());
+            blank(&mut code, at, end);
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    // Only ASCII bytes were written, each over a whole span that began at an ASCII byte, so a
+    // multi-byte character is either kept whole or fully blanked.
+    let view = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    Masked {
+        code_and_strings: view(with_strings),
+        code: view(code),
+    }
+}

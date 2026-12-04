@@ -1186,7 +1186,10 @@ fn java_toolchain(inputs: &RetainedInputs) -> Result<Setting> {
         .iter()
         .filter(|input| matches!(input.path.as_str(), "build.gradle" | "build.gradle.kts"))
     {
-        let releases = toolchain_releases(&String::from_utf8_lossy(&input.bytes));
+        let releases = toolchain_releases(
+            &String::from_utf8_lossy(&input.bytes),
+            input.path.ends_with(".kts"),
+        );
         if !releases.is_empty() {
             from.push(Origin::of(input));
             found.extend(releases);
@@ -1223,15 +1226,15 @@ fn java_toolchain(inputs: &RetainedInputs) -> Result<Setting> {
     }
 }
 
-/// The releases `JavaLanguageVersion.of(<N>)` or `JavaLanguageVersion.of("<N>")` name in
-/// `text`.
-pub fn toolchain_releases(text: &str) -> BTreeSet<u32> {
+/// The releases `JavaLanguageVersion.of(<N>)` or `JavaLanguageVersion.of("<N>")` name in the
+/// code of `text`, a Groovy or (`kotlin`) Kotlin build script. A call inside a comment or a
+/// string does not count ([`super::gradle_text::mask`]).
+pub fn toolchain_releases(text: &str, kotlin: bool) -> BTreeSet<u32> {
     const CALL: &str = "JavaLanguageVersion.of(";
+    let masked = super::gradle_text::mask(text, kotlin);
     let mut out = BTreeSet::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(CALL) {
-        rest = &rest[at + CALL.len()..];
-        let argument = rest.trim_start();
+    for (at, _) in masked.code.match_indices(CALL) {
+        let argument = masked.code_and_strings[at + CALL.len()..].trim_start();
         let argument = argument.strip_prefix(['"', '\'']).unwrap_or(argument);
         let digits: String = argument.chars().take_while(char::is_ascii_digit).collect();
         let after = argument[digits.len()..]
@@ -1256,7 +1259,7 @@ pub const MAX_BUILD_FILES: usize = 512;
 pub const MAX_BUILD_TREE_FILES: usize = 2048;
 /// The most bytes of build inputs one plan supplies.
 pub const MAX_BUILD_INPUT_BYTES: u64 = 64 * 1024 * 1024;
-/// The most directory entries the search for build files looks at.
+/// The most directory entries the searches for build inputs look at, all together.
 pub const MAX_BUILD_WALK_ENTRIES: usize = 500_000;
 /// Directories the search for build files does not enter: VCS and tool state, dependencies and
 /// build output. Other hidden directories are skipped too.
@@ -1333,9 +1336,8 @@ fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
 /// following a symlinked directory and without entering hidden directories or
 /// `SKIPPED_BUILD_DIRS`. More than `MAX_BUILD_FILES` matches, or more than
 /// `MAX_BUILD_WALK_ENTRIES` entries looked at, refuses.
-fn find_build_files(workspace: &Path, names: &[&str]) -> Result<Vec<String>> {
+fn find_build_files(workspace: &Path, names: &[&str], budget: &mut usize) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    let mut seen = 0_usize;
     let mut pending = vec![String::new()];
     while let Some(dir) = pending.pop() {
         let entries = std::fs::read_dir(workspace.join(&dir))
@@ -1343,13 +1345,7 @@ fn find_build_files(workspace: &Path, names: &[&str]) -> Result<Vec<String>> {
         for entry in entries {
             let entry =
                 entry.map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
-            seen += 1;
-            ensure!(
-                seen <= MAX_BUILD_WALK_ENTRIES,
-                unresolved(format!(
-                    "the checkout has more than {MAX_BUILD_WALK_ENTRIES} entries to search for build files"
-                ))
-            );
+            charge(budget)?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
@@ -1381,6 +1377,18 @@ fn find_build_files(workspace: &Path, names: &[&str]) -> Result<Vec<String>> {
     Ok(found)
 }
 
+/// Charge one directory entry against the searches' shared budget (#1510).
+fn charge(budget: &mut usize) -> Result<()> {
+    ensure!(
+        *budget > 0,
+        unresolved(format!(
+            "the checkout has more than {MAX_BUILD_WALK_ENTRIES} entries to search for build inputs"
+        ))
+    );
+    *budget -= 1;
+    Ok(())
+}
+
 fn display_dir(dir: &str) -> &str {
     if dir.is_empty() { "the checkout" } else { dir }
 }
@@ -1388,7 +1396,12 @@ fn display_dir(dir: &str) -> &str {
 /// Every file under the checkout's directory `root` (`buildSrc`, `gradle` or `.mvn`), as relative paths,
 /// without following a symlinked directory and without entering `skip` below it. An absent
 /// directory has none; more than `MAX_BUILD_TREE_FILES` refuses.
-fn tree_files(workspace: &Path, root: &str, skip: &[&str]) -> Result<Vec<String>> {
+fn tree_files(
+    workspace: &Path,
+    root: &str,
+    skip: &[&str],
+    budget: &mut usize,
+) -> Result<Vec<String>> {
     match std::fs::symlink_metadata(workspace.join(root)) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Ok(Vec::new()),
@@ -1402,6 +1415,7 @@ fn tree_files(workspace: &Path, root: &str, skip: &[&str]) -> Result<Vec<String>
             .map_err(|error| unresolved(format!("{dir}: {error}")))?;
         for entry in entries {
             let entry = entry.map_err(|error| unresolved(format!("{dir}: {error}")))?;
+            charge(budget)?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 return Err(unresolved(format!(
                     "{dir} holds a file name that is not UTF-8"
@@ -1439,6 +1453,17 @@ fn tree_files(workspace: &Path, root: &str, skip: &[&str]) -> Result<Vec<String>
 /// retained bytes. Over `MAX_BUILD_FILES`, `MAX_BUILD_TREE_FILES` or `MAX_BUILD_INPUT_BYTES`
 /// refuses.
 fn build_inputs(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+    build_inputs_within(rules, tool, workspace, MAX_BUILD_WALK_ENTRIES)
+}
+
+/// [`build_inputs`] with `budget` directory entries for every search together.
+pub(crate) fn build_inputs_within(
+    rules: &mut Rules,
+    tool: JavaBuildTool,
+    workspace: &Path,
+    mut budget: usize,
+) -> Result<Setting> {
+    let budget = &mut budget;
     let paths: Vec<String> = match tool {
         JavaBuildTool::Gradle => {
             let mut paths = find_build_files(
@@ -1450,20 +1475,22 @@ fn build_inputs(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Res
                     "settings.gradle.kts",
                     "gradle.properties",
                 ],
+                budget,
             )?;
             // Version catalogs, script plugins a build applies with `apply from`, and the
             // daemon JVM criteria all live under the root `gradle/`.
-            paths.extend(tree_files(workspace, "gradle", &[])?);
+            paths.extend(tree_files(workspace, "gradle", &[], budget)?);
             paths.extend(tree_files(
                 workspace,
                 "buildSrc",
                 &["buildSrc/build", "buildSrc/.gradle"],
+                budget,
             )?);
             paths
         }
         _ => {
-            let mut paths = find_build_files(workspace, &["pom.xml"])?;
-            paths.extend(tree_files(workspace, ".mvn", &[])?);
+            let mut paths = find_build_files(workspace, &["pom.xml"], budget)?;
+            paths.extend(tree_files(workspace, ".mvn", &[], budget)?);
             paths
         }
     };

@@ -700,7 +700,7 @@ mod with_store {
 
     #[test]
     fn a_configured_build_dir_is_read_only_when_literal() {
-        let dir = |text: &str| batch::configured_build_dir(text);
+        let dir = |text: &str| batch::configured_build_dir(text, false);
         // The supported forms.
         assert_eq!(dir("buildDir = 'out'"), Some("out".into()));
         assert_eq!(dir("buildDir = \"out\";"), Some("out".into()));
@@ -737,7 +737,23 @@ mod with_store {
         assert_eq!(dir("buildDir = '../up'"), None);
         assert_eq!(dir("buildDir \"out\""), None);
         assert_eq!(dir("layout.buildDirectory = 'out'"), None);
-        assert_eq!(dir("buildDir = 'out' // comment"), None);
+        // A trailing comment is not part of the line's code.
+        assert_eq!(dir("buildDir = 'out' // comment"), Some("out".into()));
+        // Prime2's probes: an assignment in a block comment or a triple-quoted string is not
+        // code.
+        assert_eq!(dir("/*\nbuildDir = \"unused\"\n*/"), None);
+        assert_eq!(dir("def doc = \"\"\"\nbuildDir = \"unused\"\n\"\"\""), None);
+        assert_eq!(
+            dir("def doc = '''\nbuildDir = 'unused'\n'''\nbuildDir = 'out'"),
+            Some("out".into())
+        );
+        assert_eq!(
+            batch::configured_build_dir(
+                "/* a /* nested */\nlayout.buildDirectory = file(\"unused\") */\nlayout.buildDirectory.set(file(\"out\"))",
+                true
+            ),
+            Some("out".into())
+        );
         assert_eq!(dir("buildDir = 'a'\nbuildDir = 'b'"), None);
         assert_eq!(dir("buildDir = 'a'\nbuildDir = 'a'"), Some("a".into()));
         let dirs = ["build".to_owned(), "out/gen".to_owned()];
