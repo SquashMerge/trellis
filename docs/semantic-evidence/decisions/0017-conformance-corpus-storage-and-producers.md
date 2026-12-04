@@ -17,6 +17,8 @@
 
    *Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md).*
 
+   *Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md).*
+
 ## Rationale for decision 2
 
 scip-java alone is 128 MB. Under the [T00 threat model](../../local-topology.md#t00--threat-model) nobody tampers with the repository from inside the user's account, so storing producer bytes adds clone and review cost without adding safety. The [reference hardware profile](../hardware/mac-mini-m5-pro-v1.json) already pins each semantic producer by version and artifact digest. It now also records each producer's contract-form `executableHash`.
@@ -143,6 +145,8 @@ Item 5 pinned one rust-analyzer hash, the `aarch64-apple-darwin` binary, so `tre
 | `aarch64-unknown-linux-gnu` | `a0c3f11a153e5d5f12a6de6ceabd2def60c2793293e901a4a045946050456e2f` | `a0fd960a9ab36193ae9ba4310e5f780f6ca38fa86160fae739be4ac541b6d10c` |
 
 A rust-analyzer re-pin now records every target. `scip-java`'s launcher hash stays a known limitation, to verify during the release candidate.
+
+*Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md): scip-java is pinned to upstream's reproducible release launcher.*
 
 ## Amendment 7 (2026-11-07): TypeScript corpus
 

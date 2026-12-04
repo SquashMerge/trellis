@@ -1,0 +1,6 @@
+plugins {
+    id 'demo.java-library-conventions'
+}
+
+// From the root version catalog.
+version = libs.versions.demoLib.get()

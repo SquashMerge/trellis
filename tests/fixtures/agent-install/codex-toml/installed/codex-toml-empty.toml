@@ -1,0 +1,3 @@
+[mcp_servers.trellis]
+command = "/opt/trellis/bin/trellis"
+args = ["mcp", "--workspace", "/work/repo"]

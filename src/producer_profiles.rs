@@ -176,6 +176,8 @@ pub struct Generated {
     /// A default under `worktree/`: written only when the retained revision has no root input
     /// at that worktree path, which then wins.
     pub default_only: bool,
+    /// Written executable: a build tool wrapper script supplied from the checkout (#1510).
+    pub executable: bool,
 }
 
 /// The scip-typescript project config when the checkout has no root `tsconfig.json` (owner
@@ -202,6 +204,7 @@ fn pyrefly_project_config() -> Generated {
         path: "worktree/pyproject.toml".into(),
         bytes: PYREFLY_PROJECT_CONFIG.to_vec(),
         default_only: true,
+        executable: false,
     }
 }
 
@@ -260,6 +263,7 @@ pub fn rules(row: &Row) -> Rules {
                 path: "worktree/lsif-java.json".into(),
                 bytes: br#"{"dependencies":[]}"#.to_vec(),
                 default_only: false,
+                executable: false,
             }],
             args: Vec::new(),
         },
@@ -294,6 +298,7 @@ pub fn rules(row: &Row) -> Rules {
                 path: "worktree/tsconfig.json".into(),
                 bytes: SCIP_TYPESCRIPT_TSCONFIG.to_vec(),
                 default_only: true,
+                executable: false,
             }],
             args: Vec::new(),
         },

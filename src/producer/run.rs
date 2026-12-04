@@ -758,6 +758,17 @@ impl Run<'_> {
         for name in ["home", "tmp", "out", "logs"] {
             private_dir(&self.dir.join(name))?;
         }
+        // The Trellis-owned build tool homes a trusted scip-java run shares (#1510).
+        for dir in profiles::created_caches(&row, &prepared.declared) {
+            if let Err(error) = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+            {
+                let error = anyhow::Error::new(error).context(format!("create {}", dir.display()));
+                return Ok(self.finish_from_error(&error, None));
+            }
+        }
         if !command.bin_links.is_empty() {
             worktree::write_bin_links(&self.dir, &command.bin_links)?;
         }
@@ -1532,6 +1543,11 @@ impl Run<'_> {
             Ok(written) => written,
             Err(error) => return Ok(self.finish_from_error(&error, diagnostics.as_ref())),
         };
+        // The build output documents the batch dropped (#1510), reported with the run.
+        if let Some(omitted) = &written.build_output_omitted {
+            self.recorder
+                .update(|record| record.build_output_omitted = Some(omitted.clone()))?;
+        }
         if frozen && let Err(error) = self.preflight(&written) {
             return Ok(match &diagnostics {
                 Some(diagnostics) => self.preflight_finish(&error, diagnostics),
@@ -1833,6 +1849,7 @@ impl ProducerOwner {
             origin: active.origin,
             settings_sha256: Some(plan::settings_sha256(&prepared.settings)),
             resident: None,
+            build_output_omitted: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
         // activation) never takes it for a crash leftover (#1239).
@@ -1927,6 +1944,7 @@ impl ProducerOwner {
             })),
             "diagnostics": finish.diagnostics,
             "failure": failure,
+            "buildOutputOmitted": run.recorder.record.build_output_omitted,
         }))
     }
 }

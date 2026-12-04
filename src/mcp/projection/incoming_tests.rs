@@ -257,3 +257,108 @@ fn incoming_exact_wire_budget_and_first_item_refusal() {
         assert!(project(result, modern).is_none());
     }
 }
+
+fn project_compact(result: McpIncomingWithLines, compact: bool) -> Value {
+    incoming(
+        &json!(1),
+        result,
+        &crate::store::McpSemantic::syntax_only(crate::graph_query::NO_PRODUCER_NOTE, 0),
+        &Default::default(),
+        compact,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn scope_languages(envelope: &Value) -> Vec<&str> {
+    envelope["data"]["scopeCoverage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["language"].as_str().unwrap())
+        .collect()
+}
+
+/// #944: compact `scopeCoverage` leaves out the languages with no native tuple in the
+/// searched scope and keeps the searched language's row, even when it counts nothing; full
+/// keeps all five. A partial searched scope is still reported, in the row, the warning and
+/// `partial`, and an empty answer stays partial.
+#[test]
+fn compact_incoming_scope_drops_only_zero_tuple_languages() {
+    for (scope, compact_languages) in [
+        // The searched JavaScript scope only, as the store counts it.
+        (
+            [[0; 5], [0; 5], [0; 5], [2, 1, 1, 0, 4], [0; 5]],
+            &["javascript"][..],
+        ),
+        // A searched scope counting nothing still lists its own language.
+        ([[0; 5]; 5], &["javascript"][..]),
+        // A language with any tuple is never dropped.
+        (
+            [[0; 5], [0, 0, 0, 0, 1], [0; 5], [2, 1, 1, 0, 4], [0; 5]],
+            &["rust", "javascript"][..],
+        ),
+    ] {
+        for calls in [0, 1] {
+            let mut result = fixture(calls, false, 0);
+            result.scope = scope;
+            let full = project_compact(result, false);
+            let mut result = fixture(calls, false, 0);
+            result.scope = scope;
+            let compact = project_compact(result, true);
+            assert_eq!(
+                scope_languages(&full),
+                ["java", "rust", "python", "javascript", "typescript"]
+            );
+            assert_eq!(scope_languages(&compact), compact_languages);
+            for row in compact["data"]["scopeCoverage"].as_array().unwrap() {
+                let at = LANGUAGES
+                    .iter()
+                    .position(|l| *l == row["language"])
+                    .unwrap();
+                assert_eq!(*row, full["data"]["scopeCoverage"][at]);
+            }
+            for field in [
+                "warnings",
+                "partial",
+                "truncated",
+                "truncationReason",
+                "semanticStatus",
+            ] {
+                assert_eq!(compact[field], full[field], "{field}");
+            }
+            assert_eq!(compact["data"]["callers"].as_array().unwrap().len(), calls);
+            assert_eq!(compact["data"]["match"], full["data"]["match"]);
+        }
+    }
+    let mut result = fixture(0, false, 0);
+    result.scope[3] = [2, 1, 1, 0, 4];
+    let empty = project_compact(result, true);
+    assert_eq!(empty["partial"], true);
+    assert_eq!(empty["warnings"][0]["code"], "coverageIncomplete");
+    assert_eq!(empty["data"]["scopeCoverage"][0]["coverage"]["partial"], 1);
+}
+
+/// #944: compact callers keep every field but the proof detail; no caller field is a
+/// byte-offset label or a candidate list.
+#[test]
+fn compact_incoming_callers_keep_their_fields() {
+    let full = project_compact(fixture(2, false, 0), false);
+    let compact = project_compact(fixture(2, false, 0), true);
+    for (full, compact) in full["data"]["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(compact["data"]["callers"].as_array().unwrap())
+    {
+        let mut kept = full.as_object().unwrap().clone();
+        kept.remove("binding");
+        kept.remove("semanticBasisRef");
+        assert_eq!(compact.as_object().unwrap(), &kept);
+        assert_eq!(compact["callerDisplayKey"], "a.js#Owner");
+    }
+    assert_eq!(compact["data"]["documents"], full["data"]["documents"]);
+}

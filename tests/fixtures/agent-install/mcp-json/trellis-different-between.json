@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "a": {
+      "command": "a"
+    },
+    "trellis": {
+      "command": "/old/trellis",
+      "args": ["mcp"]
+    },
+    "b": {
+      "command": "b"
+    }
+  }
+}

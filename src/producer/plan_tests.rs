@@ -61,6 +61,7 @@ fn build_for(
         node: (!pyrefly).then(|| node.clone()),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: Some(Exe {
             path: PathBuf::from("/p/python3"),
@@ -371,6 +372,7 @@ fn prepared(cargo_toml: &str, edit: impl FnOnce(&mut Prepared)) -> Prepared {
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(exe("/r", "rustup", '7')),
         python3: None,
         site_packages: None,

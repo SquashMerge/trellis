@@ -73,3 +73,15 @@ pub struct Failure {
     pub peak_rss_bytes: u64,
     pub stderr_lines: Vec<String>,
 }
+
+/// Documents a scip-java artifact named under build output directories that Trellis dropped
+/// before admission (#1510): generated sources the checkout's inventory never holds, such as
+/// annotation-processor output under Gradle's `build/` or Maven's `target/`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildOutputOmission {
+    /// How many documents were dropped.
+    pub documents: u64,
+    /// The build output directory names that were matched, in the order they were checked.
+    pub directories: Vec<String>,
+}
