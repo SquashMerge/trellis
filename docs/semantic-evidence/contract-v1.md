@@ -496,6 +496,8 @@ A server route with `method` `ANY` answers every method. Such routes are express
 
 **Confidence wording.** `wrapperInferred` means the match needed a prefix the client adds to build the path. That prefix is a known wrapper's prefix, a configured wrapper's prefix, or an axios client's base URL. `template` also covers a match on an `ANY` route. Where a route that names the client's method and an `ANY` route have the same number of literal segments, the named-method route wins.
 
+*Amended by [#943: local wrapper arguments](../amendments/contract-v1/943-local-wrapper-arguments.md).*
+
 **Evidence, never proof.** Two things are not extracted: a route whose mount, prefix or path cannot be read, and a client call whose base URL is an absolute URL. Their absence, like an unmatched call, proves nothing.
 
 ## Interface evidence amendment: Rust actix-web and reqwest (#858)

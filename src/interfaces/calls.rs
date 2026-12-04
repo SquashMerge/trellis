@@ -96,6 +96,22 @@ enum Form {
     },
 }
 
+/// Declaration-only analysis, shared by all invocations in one document.
+struct LocalWrapper<'t> {
+    parameters: Vec<Node<'t>>,
+    path: Node<'t>,
+    form: Form,
+    method: Option<&'static str>,
+    forwarded: Vec<usize>,
+}
+
+#[derive(Default)]
+struct LocalIndex<'t> {
+    uses: BTreeMap<String, Vec<Node<'t>>>,
+    arrows: BTreeMap<String, ()>,
+    wrappers: BTreeMap<usize, Option<LocalWrapper<'t>>>,
+}
+
 /// What a client's path reads as.
 enum Path {
     Unreadable,
@@ -213,6 +229,23 @@ impl<'w> Document<'w, '_> {
     fn collect(&self, found: &mut Vec<ClientCall>, budget: &mut Budget<'_>) -> Result<()> {
         let lines = LineIndex::new(&self.doc.file.text);
         let callers = Callers::new(self.doc, budget.check)?;
+        let mut index = LocalIndex::default();
+        let mut stack = vec![self.root];
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if matches!(part.kind(), "identifier" | "shorthand_property_identifier_pattern") {
+                budget.step(self.text(part).len())?;
+                index.uses.entry(self.text(part).to_owned()).or_default().push(part);
+            }
+            if part.kind() == "variable_declarator"
+                && part.child_by_field_name("value").map(unwrap).is_some_and(|n| n.kind() == "arrow_function")
+                && let Some(name) = part.child_by_field_name("name").filter(|n| n.kind() == "identifier")
+            {
+                budget.step(self.text(name).len())?;
+                index.arrows.insert(self.text(name).to_owned(), ());
+            }
+            stack.extend(super::js::children(part));
+        }
         let mut sites = Vec::new();
         for call in &self.doc.calls {
             budget.step(1)?;
@@ -236,7 +269,7 @@ impl<'w> Document<'w, '_> {
                 }
                 let read = self.read(&form, &arguments(node), budget)?;
                 sites.push((call, read));
-            } else if let Some(read) = self.local_wrapper(node, function, budget)? {
+            } else if let Some(read) = self.local_wrapper(node, function, &mut index, budget)? {
                 sites.push((call, read));
             }
         }
@@ -271,9 +304,10 @@ impl<'w> Document<'w, '_> {
         &self,
         site: Node<'w>,
         callee: Node<'w>,
+        index: &mut LocalIndex<'w>,
         budget: &mut Budget<'_>,
     ) -> Result<Option<(Path, Option<&'static str>)>> {
-        if callee.kind() != "identifier" {
+        if callee.kind() != "identifier" || !index.arrows.contains_key(self.text(callee)) {
             return Ok(None);
         }
         let Value::Function {
@@ -303,6 +337,25 @@ impl<'w> Document<'w, '_> {
         if name.kind() != "identifier" || self.text(name) != self.text(callee) {
             return Ok(None);
         }
+        let key = declaration.start_byte();
+        if !index.wrappers.contains_key(&key) {
+            let analysis = self.analyse_wrapper(node, declaration, name, index, budget)?;
+            index.wrappers.insert(key, analysis);
+        }
+        let Some(analysis) = index.wrappers.get(&key).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        self.read_local(site, analysis, budget)
+    }
+
+    fn analyse_wrapper(
+        &self,
+        node: Node<'w>,
+        declaration: Node<'w>,
+        name: Node<'w>,
+        index: &LocalIndex<'w>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<LocalWrapper<'w>>> {
         let Some(parameters) = node.child_by_field_name("parameters") else {
             return Ok(None);
         };
@@ -380,13 +433,8 @@ impl<'w> Document<'w, '_> {
             _ => return Ok(None),
         };
         let mut transport_binding = None;
-        let mut stack = vec![self.root];
-        while let Some(part) = stack.pop() {
+        for &part in index.uses.get(self.text(root)).into_iter().flatten() {
             budget.step(1)?;
-            if matches!(
-                part.kind(),
-                "identifier" | "shorthand_property_identifier_pattern"
-            ) && self.text(part) == self.text(root)
             {
                 if matches!(form, Form::Wrapper(_))
                     && part.parent().is_some_and(|parent| {
@@ -425,29 +473,11 @@ impl<'w> Document<'w, '_> {
                     return Ok(None);
                 }
             }
-            stack.extend(super::js::children(part));
         }
-        let actual = arguments(site);
-        if actual.iter().any(|arg| arg.kind() == "spread_element") {
-            return Ok(None);
-        }
-        let requested = arguments(request);
-        let Some(path) = requested.first() else {
-            return Ok(None);
-        };
-        let Some(text) = self.bound_path(*path, &parameters, &actual, budget)? else {
-            return Ok(None);
-        };
-        // Reject aliases, shadowing, duplicate bindings and writes conservatively.
         // Only this binding and direct calls of its name may occur in the document.
-        let mut stack = vec![self.root];
-        while let Some(part) = stack.pop() {
+        for &part in index.uses.get(self.text(name)).into_iter().flatten() {
             budget.step(1)?;
-            if matches!(
-                part.kind(),
-                "identifier" | "shorthand_property_identifier_pattern"
-            ) && self.text(part) == self.text(name)
-                && part != name
+            if part != name
                 && !part.parent().is_some_and(|parent| {
                     parent.kind() == "call_expression"
                         && parent.child_by_field_name("function") == Some(part)
@@ -455,9 +485,13 @@ impl<'w> Document<'w, '_> {
             {
                 return Ok(None);
             }
-            stack.extend(super::js::children(part));
         }
+        let requested = arguments(request);
+        let Some(&path) = requested.first() else {
+            return Ok(None);
+        };
         let (_, mut method) = self.read(&form, &requested, budget)?;
+        let mut forwarded = Vec::new();
         // Spreads can shift the options position. Supplied forwarded parameters
         // outside the path may also select a method in the transport implementation.
         // Preserve the refined path, but never turn that uncertainty into a GET edge.
@@ -467,28 +501,52 @@ impl<'w> Document<'w, '_> {
         }
         while let Some(part) = stack.pop() {
             budget.step(1)?;
-            if part.kind() == "shorthand_property_identifier"
-                && parameters.iter().enumerate().any(|(at, parameter)| {
-                    self.text(*parameter) == self.text(part) && actual.get(at).is_some()
-                })
-            {
-                method = None;
-            }
-            if part.kind() == "identifier"
+            let parameter = if part.kind() == "shorthand_property_identifier" {
+                parameters.iter().position(|p| self.text(*p) == self.text(part))
+            } else if part.kind() == "identifier"
                 && let Value::Param(binding) = self.world.eval(self.at, part, budget)?
-                && parameters.iter().enumerate().any(|(at, parameter)| {
-                    binding.id.doc == self.at
-                        && binding.id.at == parameter.start_byte()
-                        && actual.get(at).is_some()
-                })
             {
-                method = None;
+                parameters.iter().position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
+            } else {
+                None
+            };
+            if let Some(at) = parameter {
+                forwarded.push(at);
             }
             stack.extend(super::js::children(part));
         }
+        Ok(Some(LocalWrapper {
+            parameters,
+            path,
+            form,
+            method,
+            forwarded,
+        }))
+    }
+
+    fn read_local(
+        &self,
+        site: Node<'w>,
+        analysis: &LocalWrapper<'w>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<(Path, Option<&'static str>)>> {
+        let actual = arguments(site);
+        if actual.iter().any(|arg| arg.kind() == "spread_element") {
+            return Ok(None);
+        }
+        let Some(text) = self.bound_path(analysis.path, &analysis.parameters, &actual, budget)? else {
+            return Ok(None);
+        };
+        let mut method = analysis.method;
+        for &at in &analysis.forwarded {
+            budget.step(1)?;
+            if actual.get(at).is_some() {
+                method = None;
+            }
+        }
         // A configured prefix cannot turn a foreign or unknown argument into a path.
         let path = match rooted(&text, ClientPrefix::Joined) {
-            Path::Read(text, prefix) => match &form {
+            Path::Read(text, prefix) => match &analysis.form {
                 Form::Wrapper(wrapper) => match &wrapper.prefix {
                     Some(added) => Path::Read(join(added, &text), prefix),
                     None => Path::Read(text, prefix),
@@ -1162,6 +1220,21 @@ fn router() -> Router {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn local_wrapper_many_sites_share_document_analysis() {
+        let mut client = String::from("const get = (p) => fetch(`/a/${p}`);\n");
+        for i in 0..400 {
+            client.push_str(&format!("get(\"{i}\");\n"));
+        }
+        client.push_str(&format!("/*{}*/", "x".repeat(95_000)));
+        let shot = snapshot(&[("web/app.js", &client)]);
+        let limit = crate::references::work::rules_limit(shot.documents.len(), client.len());
+        let mut work = Work::new(limit);
+        let found = extract_all(&shot, &[], &Default::default(), &mut work, &mut || Ok(())).unwrap();
+        assert_eq!(found.calls.iter().filter(|c| c.prefix == ClientPrefix::Joined).count(), 400);
+        assert!(work.used < limit);
     }
 
     #[test]
