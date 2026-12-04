@@ -24,7 +24,8 @@ pub struct Masked {
 /// `"""..."""`, Groovy's triple-single-quoted strings, and `"..."` or `'...'` with backslash
 /// escapes, which end at the line's end. In a Groovy script, any other `/` in code makes it
 /// [`Masked::uncertain`] (supervisor ruling, 2026-12-04): Groovy's slashy and dollar-slashy
-/// strings are not parsed. The pass is one linear scan, so it is bounded by the script's size.
+/// strings are not parsed. A `$/` in code is checked before comments, since `$//` and `$/*` open
+/// a dollar-slashy string. The pass is one linear scan, so it is bounded by the script's size.
 pub fn mask(text: &str, kotlin: bool) -> Masked {
     let bytes = text.as_bytes();
     let mut with_strings = bytes.to_vec();
@@ -40,6 +41,12 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
     let mut uncertain = false;
     let mut at = 0;
     while at < bytes.len() {
+        // A Groovy dollar-slashy opener comes before any comment: `$//` and `$/*` open a string,
+        // not a comment.
+        if !kotlin && starts(at, b"$/") {
+            uncertain = true;
+            break;
+        }
         if starts(at, b"//") {
             let end = bytes[at..]
                 .iter()

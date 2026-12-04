@@ -866,6 +866,9 @@ fn a_groovy_slash_in_code_disables_the_build_dir() {
         "def x = /* note */ /\nbuildDir = 'unused'\nend/\n",
         "def f() { return /\nbuildDir = 'unused'\nend/ }\n",
         "def s = $/ a $/$ buildDir = 'unused' /$\n",
+        // Prime2: `$//` and `$/*` open dollar-slashy strings, not comments.
+        "def x = $//\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\nend'/$\n",
+        "def x = $/* text */\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\nend'/$\n",
         // Division, intentionally uncertain too.
         "def half = total / 2\n",
     ] {

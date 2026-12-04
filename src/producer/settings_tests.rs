@@ -2269,6 +2269,9 @@ fn a_groovy_slash_in_code_disables_the_toolchain() {
         "def x = /* note */ /\nJavaLanguageVersion.of(17)\nend/\n",
         "def f() { return /\nJavaLanguageVersion.of(17)\nend/ }\n",
         "def s = $/ a $/$ JavaLanguageVersion.of(17) /$\n",
+        // Prime2: `$//` and `$/*` open dollar-slashy strings, not comments.
+        "def x = $//\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\nend'/$\n",
+        "def x = $/* text */\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\nend'/$\n",
         // Division, intentionally uncertain too.
         "def half = total / 2\n",
     ] {
