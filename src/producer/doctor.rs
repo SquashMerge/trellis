@@ -318,28 +318,28 @@ fn resident_driver_modules(
     })
 }
 
-/// rust-analyzer's resident driver (#1419): `trellis-rust-analyzer-driver` beside `trellis`,
-/// qualified for the pin on this target. Without it automatic runs keep the batch command, so
-/// its absence does not change the producer's state.
-fn rust_resident_driver(producer: ProducerName) -> Option<Prerequisite> {
-    if producer != ProducerName::RustAnalyzer {
-        return None;
-    }
+/// A native resident driver (rust-analyzer's, #1419; Pyrefly's, #1508): its released binary
+/// beside `trellis`, qualified for the pin on this target. Without it automatic runs keep the
+/// batch command, so its absence does not change the producer's state.
+fn native_resident_driver(producer: ProducerName) -> Option<Prerequisite> {
+    let driver = detect::NativeDriver::of(producer)?;
     let pin = Target::Real(producer).pin()?;
-    let (present, detail) = match detect::rust_resident_driver(&pin) {
+    let (name, batch) = driver.producer();
+    let file = driver.file();
+    let (present, detail) = match detect::native_resident_driver(driver, &pin) {
         Ok(_) => (
             true,
-            "a qualified trellis-rust-analyzer-driver is installed beside trellis".to_owned(),
+            format!("a qualified {file} is installed beside trellis"),
         ),
         Err(note) => (
             false,
             format!(
-                "{note}: automatic runs use `rust-analyzer scip`; resident deltas need the released trellis-rust-analyzer-driver beside trellis, qualified for this pin and target"
+                "{note}: automatic runs use `{batch}`; resident deltas need the released {file} beside trellis, qualified for this pin and target"
             ),
         ),
     };
     Some(Prerequisite {
-        name: "rust-analyzer resident driver".to_owned(),
+        name: format!("{name} resident driver"),
         present,
         needed_for: vec!["residentDelta"],
         detail,
@@ -360,7 +360,7 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
     let target = Target::Real(producer);
     let trust = check_profile(target);
     let mut prerequisites = prerequisites(producer, declared);
-    prerequisites.extend(rust_resident_driver(producer));
+    prerequisites.extend(native_resident_driver(producer));
     let pin = target.pin();
     let pinned = pin
         .as_ref()
