@@ -110,6 +110,7 @@ fn planned_with_paths(
         node: Some(exe("/n/node")),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(exe("/bin/rustup")),
         python3: None,
         site_packages: None,
@@ -945,6 +946,177 @@ fn java_maven_and_gradle_together_refuse_unless_overridden() {
         error.contains("--java-build-tool gradle, but the checkout has no root build.gradle"),
         "{error}"
     );
+}
+
+/// The trusted scip-java settings and rules over `files` in a checkout holding `checkout`
+/// (path, bytes) besides them (#1510).
+fn java_in(
+    files: &[(&str, &str)],
+    checkout: &[(&str, &[u8])],
+) -> anyhow::Result<(Vec<settings::Setting>, Rules)> {
+    let workspace = tempfile::tempdir().unwrap();
+    for (path, bytes) in checkout {
+        let at = workspace.path().join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, bytes).unwrap();
+    }
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let mut rules = profiles::rules(&row);
+    let settings = settings::java(
+        &mut rules,
+        &inputs(files),
+        TrustProfile::Trusted,
+        None,
+        workspace.path(),
+    )?;
+    Ok((settings, rules))
+}
+
+fn named<'a>(settings: &'a [settings::Setting], name: &str) -> &'a settings::Setting {
+    settings
+        .iter()
+        .find(|setting| setting.name == name)
+        .unwrap_or_else(|| panic!("no {name}: {settings:?}"))
+}
+
+/// #1510: a trusted Gradle run gets the checkout's wrapper, supplied into the worktree with
+/// `gradlew` executable and every file listed with its hash; without a complete wrapper the
+/// `gradle` on the declared PATH runs it.
+#[test]
+fn a_trusted_gradle_run_uses_the_checkout_s_wrapper() {
+    let wrapper: [(&str, &[u8]); 3] = [
+        ("gradlew", b"#!/bin/sh\n"),
+        ("gradle/wrapper/gradle-wrapper.jar", b"PK"),
+        (
+            "gradle/wrapper/gradle-wrapper.properties",
+            b"distributionUrl=x\n",
+        ),
+    ];
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper).unwrap();
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "gradlew");
+    assert_eq!(launcher.source, settings::Source::Project);
+    let listed: Vec<&str> = launcher.from.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(
+        listed,
+        [
+            "gradlew",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "gradle/wrapper/gradle-wrapper.properties"
+        ]
+    );
+    let supplied: Vec<(&str, bool, bool)> = rules
+        .generated
+        .iter()
+        .map(|file| (file.path.as_str(), file.executable, file.default_only))
+        .collect();
+    assert_eq!(
+        supplied,
+        [
+            ("worktree/gradlew", true, true),
+            ("worktree/gradle/wrapper/gradle-wrapper.jar", false, true),
+            (
+                "worktree/gradle/wrapper/gradle-wrapper.properties",
+                false,
+                true
+            ),
+        ]
+    );
+    assert_eq!(rules.generated[1].bytes, b"PK");
+
+    // Without the jar the wrapper cannot run, so the PATH's gradle does.
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper[..1]).unwrap();
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "gradle");
+    assert_eq!(launcher.source, settings::Source::Default);
+    assert!(rules.generated.is_empty());
+}
+
+/// #1510: Maven's wrapper is `mvnw` and every file of `.mvn/wrapper/`.
+#[test]
+fn a_trusted_maven_run_uses_the_checkout_s_wrapper() {
+    let (settings, rules) = java_in(
+        &[("pom.xml", "x")],
+        &[
+            ("mvnw", b"#!/bin/sh\n"),
+            (
+                ".mvn/wrapper/maven-wrapper.properties",
+                b"distributionUrl=x\n",
+            ),
+            (".mvn/wrapper/maven-wrapper.jar", b"PK"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        named(&settings, settings::JAVA_BUILD_LAUNCHER).value,
+        "mvnw"
+    );
+    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        supplied,
+        [
+            "worktree/mvnw",
+            "worktree/.mvn/wrapper/maven-wrapper.jar",
+            "worktree/.mvn/wrapper/maven-wrapper.properties"
+        ]
+    );
+    let (settings, _) = java_in(&[("pom.xml", "x")], &[("mvnw", b"#!/bin/sh\n")]).unwrap();
+    assert_eq!(named(&settings, settings::JAVA_BUILD_LAUNCHER).value, "mvn");
+    // A Maven build reads no Gradle toolchain.
+    assert!(settings.iter().all(|s| s.name != settings::JAVA_TOOLCHAIN));
+}
+
+/// #1510: a wrapper file that is a symlink, or over the cap, refuses instead of running
+/// something else.
+#[test]
+fn a_wrapper_that_is_not_a_regular_file_refuses() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("gradle/wrapper")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", workspace.path().join("gradlew")).unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let error = settings::java(
+        &mut profiles::rules(&row),
+        &inputs(&[("build.gradle", "x")]),
+        TrustProfile::Trusted,
+        None,
+        workspace.path(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(error.contains("gradlew"), "{error}");
+}
+
+/// #1510: the root Gradle build file's toolchain names the JDK release; none is `null`, and two
+/// different releases refuse.
+#[test]
+fn the_gradle_toolchain_comes_from_the_root_build_file() {
+    let groovy =
+        "java {\n    toolchain {\n        languageVersion = JavaLanguageVersion.of(21)\n    }\n}\n";
+    let (settings, _) = java_in(&[("build.gradle", groovy)], &[]).unwrap();
+    let toolchain = named(&settings, settings::JAVA_TOOLCHAIN);
+    assert_eq!(toolchain.value, 21);
+    assert_eq!(toolchain.source, settings::Source::Project);
+    assert_eq!(toolchain.from[0].path, "build.gradle");
+
+    let kotlin = "java { toolchain { languageVersion.set(JavaLanguageVersion.of(\"25\")) } }";
+    let (settings, _) = java_in(&[("build.gradle.kts", kotlin)], &[]).unwrap();
+    assert_eq!(named(&settings, settings::JAVA_TOOLCHAIN).value, 25);
+
+    let (settings, _) = java_in(&[("build.gradle", "plugins { id 'java' }")], &[]).unwrap();
+    let toolchain = named(&settings, settings::JAVA_TOOLCHAIN);
+    assert_eq!(toolchain.value, Value::Null);
+    assert_eq!(toolchain.source, settings::Source::Default);
+
+    let two = "a = JavaLanguageVersion.of(17)\nb = JavaLanguageVersion.of(21)\n";
+    let error = java_in(&[("build.gradle", two)], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(error.contains("toolchains 17 and 21"), "{error}");
+
+    assert!(settings::toolchain_releases("JavaLanguageVersion.of(version)").is_empty());
+    assert!(settings::toolchain_releases("JavaLanguageVersion.of(21 + 1)").is_empty());
 }
 
 /// The restricted profile omits the build files, so nothing is detected or passed, and

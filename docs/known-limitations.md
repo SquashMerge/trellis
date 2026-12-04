@@ -111,11 +111,13 @@ The embedding model is **not bundled**. Only an explicit `trellis model install`
 
 Trellis accepts only one exact version of each [producer](quickstart.md#install-the-producers). Producers are never bundled, and Trellis never installs one on its own: not the daemon, `producer plan`, `run` or `pickup`, or an automatic run. `trellis producer doctor` reports what is missing, and `trellis producer install <producer>` runs the one pinned install command only when you ask (#880). It does not cover:
 
-- prerequisites: Node, npm, a JDK, `coursier`, `rustup`, the pinned Rust toolchain and scip-java's own JDK in the coursier cache are yours to install; `producer install` refuses with `prerequisite_missing` without them;
+- prerequisites: Node, npm, a JDK, `curl`, `rustup` and the pinned Rust toolchain are yours to install, and for a trusted Java run without a Gradle or Maven wrapper in the checkout, `gradle` or `mvn`; `producer install` refuses with `prerequisite_missing` without them;
 - other versions or install methods, and shims: a version-manager shim stays `unverifiable` after an install, because the shim still comes first on `PATH`;
 - your `PATH`: npm and rustup put the launcher where they always do, and `scip-java` goes to `~/.local/bin/scip-java`. If that folder isn't on your `PATH`, doctor's hint says so, and you add it yourself.
 
-`scip-java` is checked by file hash, so a launcher built another way can be refused even at the right version.
+`scip-java` is checked by file hash, so a launcher built another way, for example with `coursier bootstrap`, is refused even at the right version: only upstream's release launcher matches. scip-java 0.14.2 reports its version as `0.0.0-SNAPSHOT`, an upstream packaging defect, so that is the version Trellis records for its runs.
+
+A trusted Java run gets the checkout's root sources, root config and Gradle or Maven wrapper, but not other build logic such as `buildSrc` or a `gradle/libs.versions.toml` version catalog, so a build that needs them fails.
 
 ### TypeScript configs shared through npm
 

@@ -1,15 +1,16 @@
 //! `trellis producer doctor` and `trellis producer install` (#880) through the real CLI.
 //!
 //! Every producer, runtime and package manager here is a fake on an isolated `PATH`, under a
-//! temporary `HOME`; no test runs a real package manager, rustup or coursier.
+//! temporary `HOME`; no test runs a real package manager, rustup or curl.
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
-use trellis::producer::{ProducerName, doctor};
+use trellis::producer::{ProducerName, doctor, install};
 
 /// A Mach-O header: resolution accepts it as a native `node` without running it.
 const MACHO: [u8; 8] = [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0];
@@ -144,13 +145,13 @@ impl Host {
         )
     }
 
-    /// The coursier archive cache the declared environment defaults to under `HOME`.
-    fn coursier_archive_cache(&self) -> PathBuf {
-        if cfg!(target_os = "macos") {
-            self.home().join("Library/Caches/Coursier/arc")
-        } else {
-            self.home().join(".cache/coursier/arc")
-        }
+    /// A JDK home on the declared `PATH` (#1510): `release` and an executable `bin/java`.
+    fn jdk(&self) -> PathBuf {
+        let home = self.root().join("jdk");
+        write_exe(&home.join("bin/java"), &MACHO);
+        fs::write(home.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+        std::os::unix::fs::symlink(home.join("bin/java"), self.bin().join("java")).unwrap();
+        home
     }
 
     fn doctor(&self) -> Value {
@@ -194,8 +195,26 @@ fn pinned_install_commands_come_from_the_profile_pins() {
     );
     assert_eq!(
         command(ProducerName::ScipJava),
-        "coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o \
-         /home/u/.local/bin/scip-java"
+        "curl https://github.com/scip-code/scip-java/releases/download/v0.14.2/scip-java-v0.14.2, \
+         then install it at /home/u/.local/bin/scip-java once its sha256 is \
+         6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc"
+    );
+    // #1510: the command comes from the pinned URL, whatever version text the pin records.
+    let Some(doctor::InstallCommand::Download(download)) =
+        doctor::pinned_install(ProducerName::ScipJava, Path::new("/home/u"))
+    else {
+        panic!("scip-java installs a download");
+    };
+    assert_eq!(
+        download.destination,
+        Path::new("/home/u/.local/bin/scip-java")
+    );
+    assert_eq!(
+        trellis::producer::profiles::Target::Real(ProducerName::ScipJava)
+            .pin()
+            .unwrap()
+            .version,
+        "0.0.0-SNAPSHOT"
     );
     assert_eq!(
         command(ProducerName::RustAnalyzer),
@@ -584,11 +603,11 @@ fn install_with_a_missing_prerequisite_refuses_typed_and_runs_nothing() {
     );
     assert_eq!(host.recorded(), None, "nothing ran");
 
-    // No coursier at all.
+    // No curl at all.
     let output = host.cli(&["producer", "install", "scip-java", "--yes"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        text(&output.stderr).contains("prerequisite_missing: coursier"),
+        text(&output.stderr).contains("prerequisite_missing: curl"),
         "{output:?}"
     );
 }
@@ -627,43 +646,117 @@ fn install_json_keeps_a_noisy_installers_output_off_stdout() {
     );
 }
 
-/// Prime2 #881 finding 2: an empty or partly unpacked cached JDK is not usable.
+/// #1510: scip-java's run prerequisite is a JDK, at `JAVA_HOME` or on the declared PATH; a
+/// `java` outside a JDK home is not one. A verified launcher without one is
+/// `prerequisiteMissing`.
 #[test]
-fn scip_java_jdk_prerequisite_needs_the_platform_java_executable() {
+fn scip_java_needs_a_jdk() {
     let host = Host::new(&["A.java"]);
-    let jdk = host
-        .coursier_archive_cache()
-        .join("https/github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.20.1%252B1")
-        .join("OpenJDK17U-jdk_hotspot_17.0.20.1_1.tar.gz/jdk-17.0.20.1+1");
-    let java = if cfg!(target_os = "macos") {
-        jdk.join("Contents/Home/bin/java")
-    } else {
-        jdk.join("bin/java")
-    };
-    let cached = |host: &Host| {
+    let jdk_need = |host: &Host| {
         let report = host.doctor();
         let entry = entry(&report, "scip-java");
         let need = entry["prerequisites"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|need| need["name"] == "scip-java JDK")
+            .find(|need| need["name"] == "JDK")
             .unwrap()
             .clone();
-        assert_eq!(need["neededFor"], json!(["restrictedRun"]));
-        need["present"].as_bool().unwrap()
+        assert_eq!(need["neededFor"], json!(["run"]));
+        need
     };
-    // Empty, as an interrupted unpack leaves it.
-    fs::create_dir_all(&jdk).unwrap();
-    assert!(!cached(&host), "an empty JDK directory is not usable");
-    // Partial: the home's bin directory without java, then a java that is not executable.
-    fs::create_dir_all(java.parent().unwrap()).unwrap();
-    assert!(!cached(&host), "a JDK without java is not usable");
-    fs::write(&java, b"").unwrap();
-    assert!(!cached(&host), "a non-executable java is not usable");
-    // Control: the platform java executable is there.
-    fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(cached(&host), "a complete JDK is usable");
+    let need = jdk_need(&host);
+    assert_eq!(need["present"], false);
+    assert_eq!(
+        need["detail"],
+        "no JDK: set JAVA_HOME or put a JDK's java on the declared PATH"
+    );
+    // A bare `java` is not a JDK.
+    write_exe(&host.bin().join("java"), b"#!/bin/sh\n");
+    assert_eq!(jdk_need(&host)["present"], false);
+    fs::remove_file(host.bin().join("java")).unwrap();
+    let home = host.jdk();
+    let need = jdk_need(&host);
+    assert_eq!(need["present"], true);
+    assert_eq!(need["detail"], home.display().to_string());
+}
+
+/// #1510: the pinned scip-java install fetches the release launcher with curl, https only and
+/// bounded, and installs nothing when the download is not the pinned bytes.
+#[test]
+fn install_scip_java_refuses_a_download_that_is_not_the_pin() {
+    let host = Host::new(&["A.java"]);
+    let local_bin = host.home().join(".local/bin");
+    // A fake curl that writes the wrong bytes to its --output.
+    host.recording_tool(
+        "curl",
+        "while [ \"$#\" -gt 0 ]; do if [ \"$1\" = --output ]; then printf 'wrong' > \"$2\"; fi; shift; done",
+    );
+    let output = host.cli(&["producer", "install", "scip-java", "--yes", "--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("install_failed: the download has sha256"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was installed"), "{stderr}");
+    let recorded = host.recorded().unwrap();
+    for flag in [
+        "--proto\n=https\n",
+        "--proto-redir\n=https\n",
+        "--max-filesize\n268435456\n",
+    ] {
+        assert!(recorded.contains(flag), "{recorded}");
+    }
+    assert!(
+        recorded.contains(
+            "https://github.com/scip-code/scip-java/releases/download/v0.14.2/scip-java-v0.14.2\n"
+        ),
+        "{recorded}"
+    );
+    assert!(!local_bin.join("scip-java").exists());
+    // The private download directory is gone.
+    assert_eq!(fs::read_dir(&local_bin).unwrap().count(), 0);
+}
+
+/// #1510: a download whose SHA-256 is the pin is made executable and moved into place.
+#[test]
+fn a_verified_download_is_installed_executable() {
+    let host = Host::new(&[]);
+    host.recording_tool(
+        "curl",
+        "while [ \"$#\" -gt 0 ]; do if [ \"$1\" = --output ]; then printf 'launcher' > \"$2\"; fi; shift; done",
+    );
+    let destination = host.home().join(".local/bin/scip-java");
+    let download = doctor::DownloadInstall {
+        url: "https://example.invalid/scip-java".into(),
+        sha256: hex::encode(sha2::Sha256::digest(b"launcher")),
+        destination: destination.clone(),
+    };
+    install::install_download(
+        &download,
+        &host.bin().join("curl"),
+        &install::ChildOutput::Stderr,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), b"launcher");
+    let mode = fs::metadata(&destination).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    // A failed fetch leaves the installed launcher as it was.
+    host.recording_tool("curl", "exit 22");
+    let error = install::install_download(
+        &download,
+        &host.bin().join("curl"),
+        &install::ChildOutput::Stderr,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("install_failed: `curl` exited"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"launcher");
 }
 
 /// Prime2 #881 finding 3: an explicit workspace that cannot be discovered, or an invalid
@@ -736,41 +829,32 @@ fn doctor_reports_discovery_and_environment_failures_and_exits_zero() {
     );
 }
 
-/// Owner ruling 2026-11-10: scip-java installs to `~/.local/bin/scip-java`, `~` expanded to
-/// the declared HOME without a shell.
+/// Owner ruling 2026-11-10: scip-java installs to `~/.local/bin/scip-java` under the
+/// declared HOME, creating `~/.local/bin` first; doctor hints when it is not on the PATH.
 #[test]
-fn install_scip_java_writes_to_the_expanded_local_bin() {
+fn install_scip_java_creates_the_local_bin_it_names() {
     let host = Host::new(&["A.java"]);
     let local_bin = host.home().join(".local/bin");
-    let launcher = local_bin.join("scip-java");
-    host.recording_tool(
-        "coursier",
-        &format!(
-            "printf '#!/bin/sh\\n' > '{0}' && /bin/chmod 755 '{0}'",
-            launcher.display()
-        ),
-    );
+    host.recording_tool("curl", "exit 22");
     let output = host.cli(&["producer", "install", "scip-java", "--yes", "--json"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        host.recorded().unwrap(),
-        format!(
-            "bootstrap\n--standalone\ncom.sourcegraph:scip-java_2.13:0.12.3\n-o\n{}\n\
-             -- RUSTUP_AUTO_INSTALL=\n",
-            launcher.display()
-        ),
-        "exactly the pinned argv, with ~ expanded"
-    );
+    assert!(!output.status.success(), "{output:?}");
     let stderr = text(&output.stderr);
     assert!(
         stderr.contains(&format!("(creates {} first)", local_bin.display())),
         "{stderr}"
     );
+    assert!(stderr.contains(&format!(
+        "install it at {}",
+        local_bin.join("scip-java").display()
+    )));
     assert!(local_bin.is_dir());
-    // ~/.local/bin is not on the declared PATH: doctor says so.
-    let after: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(after["state"], "missing", "{after}");
-    let hint = after["hint"].as_str().unwrap();
+
+    // A launcher already at ~/.local/bin, which is not on the declared PATH: doctor says so.
+    write_exe(&local_bin.join("scip-java"), b"#!/bin/sh\n");
+    let report = host.doctor();
+    let java = entry(&report, "scip-java");
+    assert_eq!(java["state"], "missing", "{java}");
+    let hint = java["hint"].as_str().unwrap();
     assert!(
         hint.contains(&format!(
             "{} is not on the declared PATH",
@@ -778,20 +862,4 @@ fn install_scip_java_writes_to_the_expanded_local_bin() {
         )),
         "{hint}"
     );
-
-    // Control: with ~/.local/bin on the PATH and already present, nothing is created, there
-    // is no hint, and doctor sees the launcher (this fake is not the pinned hash).
-    fs::remove_file(host.record()).unwrap();
-    fs::remove_file(&launcher).unwrap();
-    let path = format!("{}:{}", host.bin().display(), local_bin.display());
-    let output = host.cli_with(
-        &["producer", "install", "scip-java", "--yes", "--json"],
-        &path,
-        true,
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert!(!text(&output.stderr).contains("(creates"), "{output:?}");
-    let after: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(after["state"], "unverifiable", "{after}");
-    assert_eq!(after["hint"], Value::Null);
 }

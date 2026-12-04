@@ -448,6 +448,10 @@ function checkDocument(bytes, file) {
       if (["scip-java", "scip-typescript", "pyrefly", "rust-analyzer"].includes(producer.name) &&
           !own(producer, "positionEncoding"))
         fail(`${file}:$.semanticProducers[${index}].positionEncoding`, "missing field");
+      // #1510: scip-java installs upstream's release launcher, by an https URL with no spaces.
+      if (producer.name === "scip-java" &&
+          (!/^https:\/\/\S+$/.test(producer.installMethod)))
+        fail(`${file}:$.semanticProducers[${index}].installMethod`, "invalid format");
     }
   }
   return value;
@@ -649,6 +653,10 @@ function selfTest(documents) {
     shape("missing pyrefly encoding", /semanticProducers\[2\]\.positionEncoding: missing field/, (d) => {
       d.semanticProducers[2].name = "pyrefly";
       delete d.semanticProducers[2].positionEncoding;
+    });
+    shape("scip-java install not a URL", /semanticProducers\[1\]\.installMethod: invalid format/, (d) => {
+      d.semanticProducers[1].name = "scip-java";
+      d.semanticProducers[1].installMethod = "coursier bootstrap org.scip-code:scip-java:0.14.2";
     });
     shape("invalid encoding", /semanticProducers\[1\]\.positionEncoding: invalid format/, (d) => { d.semanticProducers[1].positionEncoding = "utf32"; });
     shape("missing digest", /semanticProducers\[1\]\.artifactDigest: missing field/, (d) => { delete d.semanticProducers[1].artifactDigest; });

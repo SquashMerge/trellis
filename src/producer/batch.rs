@@ -3,7 +3,9 @@
 //! admission path validates and publishes them unchanged.
 
 use super::profiles::{self, GenerationTable, Target};
+use super::worktree::RetainedInputs;
 use super::{PRODUCER_OUTPUT_INVALID, TrustProfile};
+use crate::producer_records::BuildOutputOmission;
 use crate::{
     native_evidence as native,
     scip_admission::PinnedProducer,
@@ -33,6 +35,11 @@ use std::{
 pub const ARTIFACT_PATH: &str = "out/index.scip";
 /// The frozen copy a batch names instead when the producer's group may still be running.
 pub const SNAPSHOT_PATH: &str = "snapshot/index.scip";
+/// The copy a batch names instead when it dropped build output documents (#1510).
+pub const FILTERED_PATH: &str = "filtered/index.scip";
+/// The build output directories of a scip-java artifact's generated sources (#1510): Gradle's
+/// `build/` and Maven's `target/`. A configured Gradle `buildDir` is added when it is readable.
+pub const BUILD_OUTPUT_DIRS: [&str; 2] = ["build", "target"];
 const BATCH_DIR: &str = "batch";
 /// Documents an artifact may name.
 const MAX_SCANNED_DOCUMENTS: usize = 100_000;
@@ -327,6 +334,123 @@ pub struct WrittenBatch {
     pub descriptor: PathBuf,
     pub descriptor_sha256: String,
     pub source_revision: String,
+    /// The build output documents dropped before admission (#1510), when any were.
+    pub build_output_omitted: Option<BuildOutputOmission>,
+}
+
+/// The Gradle `buildDir` the root `build.gradle` or `build.gradle.kts` text configures, when
+/// it is a plain literal relative directory (#1510): the first quoted string on a line that
+/// assigns `buildDir` or `layout.buildDirectory`. Interpolation, an absolute path, `..`, or two
+/// different values make it unreadable, and `None` is returned. Nothing is evaluated.
+pub fn configured_build_dir(text: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let assigns = ["buildDir", "layout.buildDirectory"].iter().any(|name| {
+            line.find(name).is_some_and(|at| {
+                let rest = line[at + name.len()..].trim_start();
+                (rest.starts_with('=') && !rest.starts_with("==")) || rest.starts_with(".set(")
+            })
+        });
+        if !assigns {
+            continue;
+        }
+        let value = quoted(line)?;
+        let value = value.trim_start_matches("./").trim_end_matches('/');
+        let readable = !value.is_empty()
+            && !value.starts_with('/')
+            && !value.contains(['$', '\\', '{', '}'])
+            && value
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..");
+        if !readable {
+            return None;
+        }
+        match &found {
+            Some(other) if other != value => return None,
+            _ => found = Some(value.to_owned()),
+        }
+    }
+    found
+}
+
+/// The first `"..."` or `'...'` literal of `line`.
+fn quoted(line: &str) -> Option<&str> {
+    let start = line.find(['"', '\''])?;
+    let quote = line[start..].chars().next()?;
+    let rest = &line[start + 1..];
+    let end = rest.find(quote)?;
+    Some(&rest[..end])
+}
+
+/// The build output directories of `inputs`' root Gradle build file: Gradle's `build`,
+/// Maven's `target`, and a readable configured `buildDir`.
+pub fn build_output_dirs(inputs: &RetainedInputs) -> Vec<String> {
+    let mut dirs: Vec<String> = BUILD_OUTPUT_DIRS.map(str::to_owned).to_vec();
+    for input in &inputs.config {
+        if matches!(input.path.as_str(), "build.gradle" | "build.gradle.kts")
+            && let Some(dir) = configured_build_dir(&String::from_utf8_lossy(&input.bytes))
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Whether `path` is under a directory `dir` of the checkout or of any module in it.
+pub fn under_build_output(path: &str, dirs: &[String]) -> bool {
+    dirs.iter().any(|dir| {
+        path.strip_prefix(dir.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+            || path.contains(&format!("/{dir}/"))
+    })
+}
+
+/// `artifact` without the `Document` messages (Index field 2) whose `relative_path` is in
+/// `drop`. Every other field keeps its exact bytes.
+pub fn without_documents(artifact: &[u8], drop: &BTreeSet<String>) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(artifact.len());
+    let mut at = 0;
+    while at < artifact.len() {
+        let start = at;
+        let tag = varint(artifact, &mut at)?;
+        match tag & 7 {
+            0 => {
+                varint(artifact, &mut at)?;
+            }
+            1 | 5 => {
+                let width = if tag & 7 == 1 { 8 } else { 4 };
+                ensure!(at + width <= artifact.len(), invalid("artifact wire"));
+                at += width;
+            }
+            2 => {
+                let len = usize::try_from(varint(artifact, &mut at)?)
+                    .map_err(|_| invalid("artifact wire"))?;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= artifact.len())
+                    .ok_or_else(|| invalid("artifact wire"))?;
+                let body = &artifact[at..end];
+                at = end;
+                if tag >> 3 == 2 {
+                    let mut path = None;
+                    for_each_field(body, |number, field| {
+                        if let (1, Field::Bytes(relative)) = (number, field) {
+                            path = Some(utf8(relative)?.to_owned());
+                        }
+                        Ok(())
+                    })?;
+                    if path.is_some_and(|path| drop.contains(&path)) {
+                        continue;
+                    }
+                }
+            }
+            _ => return Err(invalid("artifact wire")),
+        }
+        out.extend_from_slice(&artifact[start..at]);
+    }
+    Ok(out)
 }
 
 struct Pages {
@@ -441,19 +565,54 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
 /// one of the artifact's languages and the artifact omits it, and `notRequested` for any other
 /// language.
 pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<WrittenBatch> {
-    let (artifact, artifact_sha256) = read_artifact(spec.dir)?;
-    let artifact_path = if spec.snapshot {
-        let dir = spec.dir.join("snapshot");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-        write_new(&spec.dir.join(SNAPSHOT_PATH), &artifact)?;
-        SNAPSHOT_PATH
+    let (mut artifact, mut artifact_sha256) = read_artifact(spec.dir)?;
+    let mut scan = scan_artifact(&artifact)?;
+    // scip-java names the generated sources of a Gradle or Maven build, under build output
+    // directories the checkout's inventory never holds; they are dropped before admission and
+    // counted (#1510). A document the inventory holds is never dropped.
+    let mut build_output_omitted = None;
+    if spec.pin.name == "scip-java" {
+        let dirs = build_output_dirs(&RetainedInputs::read(reader)?);
+        let mut listed = BTreeSet::new();
+        let mut inventory = reader.inventory()?;
+        while let Some(document) = inventory.next_document()? {
+            listed.insert(document.key.path);
+        }
+        let drop: BTreeSet<String> = scan
+            .documents
+            .iter()
+            .filter(|path| !listed.contains(*path) && under_build_output(path, &dirs))
+            .cloned()
+            .collect();
+        if !drop.is_empty() {
+            artifact = without_documents(&artifact, &drop)?;
+            artifact_sha256 = hex::encode(Sha256::digest(&artifact));
+            scan.documents.retain(|path| !drop.contains(path));
+            build_output_omitted = Some(BuildOutputOmission {
+                documents: drop.len() as u64,
+                directories: dirs,
+            });
+        }
+    }
+    let frozen_path = if spec.snapshot {
+        Some(SNAPSHOT_PATH)
+    } else if build_output_omitted.is_some() {
+        Some(FILTERED_PATH)
     } else {
-        ARTIFACT_PATH
+        None
     };
-    let scan = scan_artifact(&artifact)?;
+    let artifact_path = match frozen_path {
+        Some(path) => {
+            let dir = spec.dir.join(path.split('/').next().expect("a directory"));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("create {}", dir.display()))?;
+            write_new(&spec.dir.join(path), &artifact)?;
+            path
+        }
+        None => ARTIFACT_PATH,
+    };
     // A delta's artifact holds only documents the producer says it re-emitted (#1417).
     if let Some(delta) = &spec.delta
         && !scan
@@ -639,6 +798,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         descriptor: path,
         descriptor_sha256: scip_raw::sha(&bytes),
         source_revision: descriptor.source_revision,
+        build_output_omitted,
     })
 }
 

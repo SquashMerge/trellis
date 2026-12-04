@@ -470,11 +470,45 @@ pub(crate) fn settings_for(
             super::settings::pyrefly_module_names(rules, &basis.requested_paths, inputs)?;
             Ok(settings)
         }
-        Target::Real(ScipJava) => {
-            super::settings::java(rules, inputs, row.trust, overrides.java_build_tool)
-        }
+        Target::Real(ScipJava) => super::settings::java(
+            rules,
+            inputs,
+            row.trust,
+            overrides.java_build_tool,
+            workspace,
+        ),
         Target::Stub => Ok(Vec::new()),
     }
+}
+
+/// What scip-java's settings select at run time (#1510): the JDK of a declared Gradle
+/// toolchain, and the `gradle` or `mvn` on the declared PATH when the checkout has no wrapper.
+/// Other producers' settings select nothing here.
+fn java_runtime(
+    settings: &[Setting],
+    declared: &Declared,
+    resolution: &mut Resolution,
+) -> Result<(), detect::Unavailable> {
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| &setting.value)
+    };
+    if let Some(release) = value(super::settings::JAVA_TOOLCHAIN).and_then(Value::as_u64) {
+        let release = u32::try_from(release).unwrap_or(u32::MAX);
+        let jdk = detect::select_jdk(declared, Some(release))?;
+        resolution.java = Some(jdk.java);
+        resolution.java_home = Some(jdk.home);
+    }
+    match value(super::settings::JAVA_BUILD_LAUNCHER).and_then(Value::as_str) {
+        Some("gradle") => {
+            resolution.build_tool = Some(detect::resolve_build_tool("gradle", declared)?)
+        }
+        Some("mvn") => resolution.build_tool = Some(detect::resolve_build_tool("mvn", declared)?),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Resolve and verify the producer and read the retained revision a plan binds to, and for
@@ -499,6 +533,8 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
         Path::new(store.workspace_root()),
         &request.settings,
     )?;
+    let mut resolution = resolution;
+    java_runtime(&settings, &declared, &mut resolution).map_err(detect::Unavailable::into_error)?;
     Ok(Prepared {
         row,
         pin,

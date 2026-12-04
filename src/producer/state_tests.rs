@@ -75,6 +75,7 @@ fn record(n: u32, state: RunState, daemon: DaemonIdentity) -> RunRecord {
         origin: RunOrigin::Manual,
         settings_sha256: None,
         resident: None,
+        build_output_omitted: None,
     }
 }
 
