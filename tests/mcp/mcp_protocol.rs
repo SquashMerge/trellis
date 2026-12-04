@@ -6591,7 +6591,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 42,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 44,
             "{reply}"
         );
     }
@@ -18674,14 +18674,14 @@ fn with_bindings(
     spec
 }
 
-/// #528 review: compact changes presentation, never the optional evidence chosen for the
-/// same required prefix. Six bound calls, each with eight long-path native hints: full and
-/// compact show the same hints and documents for the same six calls. Both requests name
-/// the same `includeExternal` policy (#665): the modes' different defaults change the
-/// envelope (`externalOmitted`) by a few bytes near the hint page target, which this test
-/// does not compare; `compact_outgoing_leaves_external_calls_out_unless_asked` covers them.
+/// #528 review, amended by #944: compact changes presentation, never the completeness of
+/// the same required prefix. Six bound calls, each with eight long-path native hints: the
+/// full answer shows hints and byte-offset site labels; compact shows neither, its document
+/// table lists only the calls' own document, and its warnings and `partial` are the full
+/// answer's for the same six calls. Both requests name the same `includeExternal` policy
+/// (#665); `compact_outgoing_leaves_external_calls_out_unless_asked` covers the defaults.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_outgoing_keeps_the_full_answers_hints_for_the_same_calls() {
+async fn compact_outgoing_drops_the_full_answers_hints_but_keeps_its_completeness() {
     let mut files = vec![(
         "src/lib.rs".to_owned(),
         "fn run() { foo(); foo(); foo(); foo(); foo(); foo(); }\n".to_owned(),
@@ -18720,23 +18720,78 @@ async fn compact_outgoing_keeps_the_full_answers_hints_for_the_same_calls() {
     let calls = |v: &Value| v["data"]["calls"].as_array().unwrap().clone();
     assert_eq!(calls(&full).len(), 6, "{full}");
     assert_eq!(calls(&compact).len(), 6, "{compact}");
-    let hints = |v: &Value| {
+    let ids = |v: &Value| {
         calls(v)
             .iter()
-            .map(|c| c["nativeCandidates"].clone())
+            .map(|c| c["callId"].clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(hints(&full), hints(&compact));
-    assert_eq!(full["data"]["documents"], compact["data"]["documents"]);
-    assert_eq!(full["warnings"], compact["warnings"]);
-    assert_eq!(full["partial"], compact["partial"]);
+    assert_eq!(ids(&full), ids(&compact));
+    for call in calls(&full) {
+        assert!(
+            call["displayKey"].as_str().unwrap().contains("@byte:"),
+            "{call}"
+        );
+        assert!(call["nativeCandidates"].is_object(), "{call}");
+    }
     // The page target bounds the optional hints of the full answer.
     assert!(
-        hints(&full)
+        calls(&full)
             .iter()
-            .any(|h| h["omitted"].as_u64().unwrap_or(0) > 0),
+            .any(|c| c["nativeCandidates"]["omitted"].as_u64().unwrap_or(0) > 0),
         "{full}"
     );
+    assert!(full["data"]["documents"].as_array().unwrap().len() > 1);
+    for call in calls(&compact) {
+        assert!(call.get("displayKey").is_none(), "{call}");
+        assert!(call.get("nativeCandidates").is_none(), "{call}");
+        assert_eq!(call["doc"], 0);
+        assert!(call["lines"].is_object() && call["calleeText"] == "foo");
+    }
+    let documents = compact["data"]["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 1, "{compact}");
+    assert_eq!(documents[0]["document"]["path"], "src/lib.rs");
+    assert_eq!(full["warnings"], compact["warnings"]);
+    assert_eq!(full["partial"], compact["partial"]);
+    mcp.finish();
+}
+
+/// #944: compact incoming calls list only the searched language's `scopeCoverage` row; the
+/// full answer keeps all five. Callers, completeness and warnings are the full answer's,
+/// and both answers validate against the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_incoming_lists_only_the_searched_languages_scope_row() {
+    let spec = with_bindings(
+        &[(
+            "src/lib.rs",
+            "fn run() { helper(); helper(); }\nfn helper() {}\n",
+        )],
+        vec![graph_fixtures::bind("run", 0, "helper")],
+    );
+    let mut mcp = GraphMcp::start(944, &[spec], Default::default()).await;
+    let full = mcp.call_tool("trellis_incoming_calls", mcp.args("helper", json!({})));
+    let compact = mcp.call_tool(
+        "trellis_incoming_calls",
+        mcp.args("helper", json!({"compact":true})),
+    );
+    let rows = |v: &Value| v["data"]["scopeCoverage"].as_array().unwrap().clone();
+    let full_rows = rows(&full);
+    assert_eq!(full_rows.len(), 5, "{full}");
+    assert_eq!(rows(&compact), [full_rows[1].clone()], "{compact}");
+    assert_eq!(full_rows[1]["language"], "rust");
+    assert!(full_rows[1]["coverage"]["selected"].as_u64().unwrap() > 0);
+    let callers = |v: &Value| {
+        v["data"]["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["callId"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(callers(&full).len(), 2, "{full}");
+    assert_eq!(callers(&full), callers(&compact));
+    assert_eq!(full["warnings"], compact["warnings"]);
+    assert_eq!(full["partial"], compact["partial"]);
     mcp.finish();
 }
 

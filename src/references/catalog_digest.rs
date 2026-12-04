@@ -131,6 +131,7 @@ impl Encoder {
             targets,
             proof,
             residual,
+            item,
         } = resolution;
         self.word(document);
         self.position(document, start);
@@ -141,6 +142,11 @@ impl Encoder {
         }
         self.indices(proof);
         self.optional_text(*residual);
+        self.flag(item.is_some());
+        if let Some(item) = item {
+            self.strings(&item.segments);
+            self.flag(item.star);
+        }
     }
 }
 

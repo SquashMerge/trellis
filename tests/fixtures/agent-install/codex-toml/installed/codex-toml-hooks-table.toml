@@ -1,0 +1,12 @@
+model = "gpt-5"
+
+[hooks]
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "notify"
+
+[mcp_servers.trellis]
+command = "/opt/trellis/bin/trellis"
+args = ["mcp", "--workspace", "/work/repo"]

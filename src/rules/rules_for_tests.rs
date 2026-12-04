@@ -570,3 +570,20 @@ fn an_endpoint_access_rule_applies_to_its_sources() {
     );
     assert_eq!(access("web/api/items.js")[0]["allowed"], true, "{answer}");
 }
+
+/// #1270: a Rust package selector with a `path` is listed with it, as the rules file spells it
+/// (a raw segment without `r#`), so it never reads as the whole package.
+#[test]
+fn a_rust_path_selector_is_listed_with_its_path() {
+    let text = "version=1\n[layers.core]\norder=2\npaths=['src/core/**']\n\
+        [[access_rules]]\nid='no-io'\nselect=[{language='rust',package='std',stdlib=true,path=['r#fs']},{language='rust',package='tokio',stdlib=false}]\nforbid_from=['core']\n";
+    let answer = ask(text, &["src/core/a.rs"]);
+    assert_eq!(
+        governance(&answer, "src/core/a.rs")["access"],
+        json!([{"rule":"no-io","as":"source","selects":[
+            {"language":"rust","package":"tokio","stdlib":false},
+            {"language":"rust","package":"std","stdlib":true,"path":["fs"]}],
+            "mode":"forbid_from","from":["core"],"allowed":false}]),
+        "{answer}"
+    );
+}
