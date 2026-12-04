@@ -2071,3 +2071,62 @@ fn a_descendant_of_a_widened_config_keeps_its_include() {
     // The base is not a followed project, so it is not widened, and `d` is unchanged.
     assert!(generated_json(&rules, "worktree/d/tsconfig.json").is_none());
 }
+
+/// #1511 review (Prime2's repro): a root that extends a chain of 17 retained
+/// `tsconfig.levelNN.json` files, which TypeScript 5.9.3 accepts, lists no entry files, so the
+/// plan reads none of the chain and does not refuse it. A project whose chain does not reach a
+/// widened config is not read either, even when another project is widened.
+#[test]
+fn an_unwidened_project_is_not_held_to_the_chain_bound() {
+    let levels = super::tsconfig::MAX_CHAIN_FILES + 1;
+    let mut owned: Vec<(String, String)> = (0..levels)
+        .map(|n| {
+            let text = if n + 1 < levels {
+                format!(r#"{{"extends": "./tsconfig.level{:02}.json"}}"#, n + 1)
+            } else {
+                r#"{"compilerOptions": {"strict": true}}"#.to_owned()
+            };
+            (format!("tsconfig.level{n:02}.json"), text)
+        })
+        .collect();
+    owned.push((
+        "tsconfig.json".to_owned(),
+        r#"{"extends": "./tsconfig.level00.json"}"#.to_owned(),
+    ));
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert!(rules.generated.iter().all(|file| file.default_only));
+    assert_eq!(plan["inputs"]["omitted"], json!([]));
+
+    // The same root, now referencing an entry-only app: the app is widened, and the root,
+    // whose chain never reaches it, is still not read.
+    owned.last_mut().unwrap().1 =
+        r#"{"extends": "./tsconfig.level00.json", "references": [{"path": "./app"}]}"#.to_owned();
+    owned.push((
+        "app/tsconfig.json".to_owned(),
+        r#"{"files": ["main.ts"]}"#.to_owned(),
+    ));
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/app/tsconfig.json").unwrap()["include"],
+        json!(["**/*"])
+    );
+    assert!(generated_json(&rules, "worktree/tsconfig.json").is_none());
+    // A chain that does reach a widened config is still bounded: the descendant must be read.
+    let mut reaching = owned.clone();
+    reaching[levels - 1].1 = r#"{"extends": "./app/tsconfig.json"}"#.to_owned();
+    let files: Vec<(&str, &str)> = reaching
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let error = typescript_refusal(&files);
+    assert!(error.contains("reads more than 16 files"), "{error}");
+}

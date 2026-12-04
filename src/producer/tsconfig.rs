@@ -943,8 +943,11 @@ struct Followed {
     entry_only: bool,
     /// Whether it sets `include` itself.
     own_include: bool,
-    /// Its effective `include` (its own, or the one it inherits), rebased to its directory.
+    /// Its effective `include` (its own, or the one it inherits), rebased to its directory;
+    /// read only for a widened project and one that inherits the widening.
     include: Option<Vec<String>>,
+    /// It sets no `include` and its `extends` chain reaches a widened config.
+    inherits_widening: bool,
 }
 
 /// Widen every followed project that lists entry files (#1511), and only those. scip-typescript
@@ -1004,32 +1007,51 @@ pub fn cover_entry_projects(
             Some(Value::Array(items)) => !items.is_empty(),
             Some(_) => return Err(refuse(format!("{path}: files is not an array"))),
         };
-        let (own_include, include) = match config.get("include") {
-            None | Some(Value::Null) => (
-                false,
-                IncludeWalk {
-                    inputs,
-                    generated: &before,
-                    reading: vec![path.clone()],
-                    reads: 0,
-                }
-                .inherited(&path, &config, "include")
-                .map_err(|reason| refuse(format!("{path}: {reason}")))?,
-            ),
-            Some(own) => (
-                true,
-                Some(strings(own).ok_or_else(|| {
-                    refuse(format!("{path}: include is not an array of strings"))
-                })?),
-            ),
-        };
         followed.push(Followed {
+            own_include: !matches!(config.get("include"), None | Some(Value::Null)),
             path,
             config,
             entry_only,
-            own_include,
-            include,
+            include: None,
+            inherits_widening: false,
         });
+    }
+    // Nothing to widen: every project is used as it is, and nothing more is read.
+    if !followed.iter().any(|project| project.entry_only) {
+        return Ok(());
+    }
+    let widened: std::collections::BTreeSet<String> = followed
+        .iter()
+        .filter(|project| project.entry_only)
+        .map(|project| project.path.clone())
+        .collect();
+    // The `include` each project had: read for a widened project, and for one that inherits it
+    // through an `extends` chain reaching a widened config. No other project is read further.
+    for project in &mut followed {
+        if project.own_include {
+            if project.entry_only {
+                let own = &project.config["include"];
+                project.include = Some(strings(own).ok_or_else(|| {
+                    refuse(format!(
+                        "{}: include is not an array of strings",
+                        project.path
+                    ))
+                })?);
+            }
+            continue;
+        }
+        project.inherits_widening = !project.entry_only
+            && reaches(inputs, &before, &project.path, &project.config, &widened);
+        if project.entry_only || project.inherits_widening {
+            project.include = IncludeWalk {
+                inputs,
+                generated: &before,
+                reading: vec![project.path.clone()],
+                reads: 0,
+            }
+            .inherited(&project.path, &project.config, "include")
+            .map_err(|reason| refuse(format!("{}: {reason}", project.path)))?;
+        }
     }
     for project in followed.iter().filter(|project| project.entry_only) {
         let mut include = project.include.clone().unwrap_or_default();
@@ -1053,7 +1075,7 @@ pub fn cover_entry_projects(
     loop {
         let mut changed = false;
         for project in &followed {
-            if project.entry_only || project.own_include || preserved.contains(&project.path) {
+            if !project.inherits_widening || preserved.contains(&project.path) {
                 continue;
             }
             let now = IncludeWalk {
@@ -1083,6 +1105,53 @@ pub fn cover_entry_projects(
             return Ok(());
         }
     }
+}
+
+/// Whether the `extends` chain of the config at `path` reaches one of `targets`: relative
+/// `extends` only, each config read once, so the walk ends within the worktree's configs
+/// without the chain bound. A base that cannot be read or parsed reaches nothing.
+fn reaches(
+    inputs: &RetainedInputs,
+    generated: &[Generated],
+    path: &str,
+    config: &Value,
+    targets: &std::collections::BTreeSet<String>,
+) -> bool {
+    let mut seen = std::collections::BTreeSet::from([path.to_owned()]);
+    let mut pending = vec![(path.to_owned(), config.clone())];
+    while let Some((path, config)) = pending.pop() {
+        let Ok(extends) = extends_of(&config) else {
+            continue;
+        };
+        for specifier in extends {
+            if !is_path(&specifier) || specifier.starts_with('/') {
+                continue;
+            }
+            let Some(joined) = join(parent(&path), &specifier) else {
+                continue;
+            };
+            let candidates = if joined.ends_with(".json") {
+                vec![joined]
+            } else {
+                vec![joined.clone(), format!("{joined}.json")]
+            };
+            let Some((base, bytes)) = candidates.into_iter().find_map(|candidate| {
+                worktree_bytes(inputs, generated, &candidate).map(|bytes| (candidate, bytes))
+            }) else {
+                continue;
+            };
+            if targets.contains(&base) {
+                return true;
+            }
+            if !seen.insert(base.clone()) {
+                continue;
+            }
+            if let Some(base_config) = parse_jsonc(&bytes).filter(Value::is_object) {
+                pending.push((base, base_config));
+            }
+        }
+    }
+    false
 }
 
 /// The bytes of the config at checkout-relative `path` as the worktree holds it: a file in
