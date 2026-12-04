@@ -4778,6 +4778,101 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
     drop(daemon);
 }
 
+/// #1376 part 2: `rules diff --patch` checks a proposed change before it is written: from a
+/// file and from stdin the same answer, the forbidden reference the patch adds as the one new
+/// deviation (which fails the command); a patch that does not apply fails typed, with no
+/// payload; and nothing is written.
+#[test]
+fn rules_diff_checks_a_patch_from_a_file_or_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod high; mod low;\n").unwrap();
+    fs::write(root.join("src/high.rs"), "pub fn target() {}\n").unwrap();
+    fs::write(root.join("src/low.rs"), "pub fn run() {}\n").unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n\
+         [layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let patch = "diff --git a/src/low.rs b/src/low.rs\n--- a/src/low.rs\n+++ b/src/low.rs\n@@ -1 +1 @@\n-pub fn run() {}\n+pub fn run() { crate::high::target(); }\n";
+    let file = temp.path().join("change.patch");
+    fs::write(&file, patch).unwrap();
+    let diff = |source: &std::path::Path, stdin: Option<&str>| {
+        let mut command = isolated_command(&home);
+        command
+            .args(["rules", "diff", "--format", "json", "--workspace"])
+            .arg(&root)
+            .arg("--patch")
+            .arg(source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // The CLI stops reading past its bound, so the rest of a long patch may meet a
+        // closed pipe.
+        if let Some(text) = stdin {
+            let _ = input.write_all(text.as_bytes());
+        }
+        drop(input);
+        child.wait_with_output().unwrap()
+    };
+    let from_file = diff(&file, None);
+    assert!(
+        !from_file.status.success(),
+        "a new deviation fails the command"
+    );
+    let value: Value = serde_json::from_slice(&from_file.stdout).unwrap();
+    let payload = &value["payload"];
+    assert_eq!(
+        payload["counts"],
+        serde_json::json!({"new":1,"fixed":0,"unconfirmed":0,"unchanged":0,"exceptions":0}),
+        "{value}"
+    );
+    assert_eq!(payload["new"][0]["source"]["path"], "src/low.rs");
+    assert_eq!(payload["new"][0]["destination"]["path"], "src/high.rs");
+    assert_eq!(payload["proposal"]["files"][0]["evaluated"], "source");
+    let from_stdin = diff(std::path::Path::new("-"), Some(patch));
+    assert!(!from_stdin.status.success());
+    let stdin_value: Value = serde_json::from_slice(&from_stdin.stdout).unwrap();
+    assert_eq!(stdin_value["payload"], value["payload"]);
+
+    let conflict = diff(
+        std::path::Path::new("-"),
+        Some(&patch.replace("-pub fn run() {}", "-pub fn walk() {}")),
+    );
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty(), "no partial result");
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("patch_conflict"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+    // A patch over the CLI's 512 KiB bound is refused before the daemon reads it.
+    let long = format!("{patch}+{}\n", "x".repeat(512 * 1024));
+    let over = diff(std::path::Path::new("-"), Some(&long));
+    assert!(!over.status.success());
+    assert!(
+        String::from_utf8_lossy(&over.stderr).contains("larger than 524288 bytes"),
+        "{}",
+        String::from_utf8_lossy(&over.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/low.rs")).unwrap(),
+        "pub fn run() {}\n"
+    );
+    drop(daemon);
+}
+
 /// #1376: `rules for` answers existing and new paths from the rules file and the paths, with
 /// the head's stored roles; an invalid rules file prints its located error and fails, a
 /// missing one and a bad path fail typed, with no payload.

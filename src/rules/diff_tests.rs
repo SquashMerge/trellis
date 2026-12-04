@@ -62,12 +62,14 @@ fn run(
             standing: base_standing,
             workspace: None,
             guards: None,
+            explain: true,
         },
         DiffSide {
             check: head,
             standing: head_standing,
             workspace: None,
             guards: None,
+            explain: true,
         },
         &mut || Ok(()),
     )
@@ -463,6 +465,7 @@ fn a_diff_across_worktrees_names_each_side_and_the_base_rules_file() {
         standing: &docs,
         workspace,
         guards: None,
+        explain: true,
     };
     let across = diff(
         side(&base, Some("/work/base")),
@@ -503,5 +506,90 @@ fn a_diff_across_worktrees_names_each_side_and_the_base_rules_file() {
         within["new"][0]["nextCall"]["arguments"]
             .get("workspace")
             .is_none()
+    );
+}
+
+/// #1376 part 2: against a proposal, which explain cannot read, a change points at the base's
+/// instance when there is one and has no pointer otherwise; a semantic deviation whose source
+/// lost a binding (standing `projected`) is unconfirmed, never fixed; and the answer names the
+/// proposal.
+#[test]
+fn a_proposal_side_is_conservative_and_its_hints_point_at_the_base() {
+    let base = checked(
+        1,
+        vec![
+            pair("src/low.rs", Some("src/high.rs"), "deviates", 1, true),
+            pair("src/gone.rs", Some("src/high.rs"), "deviates", 1, false),
+        ],
+        &[],
+    );
+    let head = checked(
+        1,
+        vec![pair(
+            "src/new.rs",
+            Some("src/high.rs"),
+            "deviates",
+            1,
+            false,
+        )],
+        &[],
+    );
+    let complete = standing(&[
+        ("src/low.rs", SemanticStanding::Complete),
+        ("src/gone.rs", SemanticStanding::None),
+        ("src/new.rs", SemanticStanding::None),
+    ]);
+    let lost = standing(&[
+        ("src/low.rs", SemanticStanding::Projected),
+        ("src/new.rs", SemanticStanding::None),
+    ]);
+    let mut answer = diff(
+        DiffSide {
+            check: &base,
+            standing: &complete,
+            workspace: None,
+            guards: None,
+            explain: true,
+        },
+        DiffSide {
+            check: &head,
+            standing: &lost,
+            workspace: None,
+            guards: None,
+            explain: false,
+        },
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(answer["counts"]["new"], 1);
+    assert!(answer["new"][0].get("nextCall").is_none(), "{answer}");
+    assert_eq!(answer["counts"]["fixed"], 1);
+    assert_eq!(answer["fixed"][0]["source"]["path"], "src/gone.rs");
+    assert_eq!(
+        answer["fixed"][0]["nextCall"]["arguments"]["target"]["path"],
+        "src/gone.rs"
+    );
+    assert_eq!(answer["counts"]["unconfirmed"], 1);
+    let unconfirmed = &answer["unconfirmed"][0];
+    assert_eq!(unconfirmed["source"]["path"], "src/low.rs");
+    assert_eq!(unconfirmed["direction"], "disappeared");
+    assert_eq!(unconfirmed["reasons"], json!(["semanticEvidence"]));
+    let limitations = answer["limitations"].as_array().unwrap().len();
+    super::diff::proposal_answer(
+        &mut answer,
+        json!({"path":".trellis/rules.toml"}),
+        json!({"digest":"0".repeat(64),"files":[]}),
+    );
+    assert_eq!(answer["rulesFile"], json!({"path":".trellis/rules.toml"}));
+    assert_eq!(answer["proposal"]["files"], json!([]));
+    assert!(
+        answer["limitations"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("The later side is the head with the patch applied")
+    );
+    assert_eq!(
+        answer["limitations"].as_array().unwrap().len(),
+        limitations + 1
     );
 }

@@ -286,6 +286,11 @@ export async function exercise(client, tools, workspace, query, deps = dependenc
   } else {
     missing('trellis_rules_diff', 'missing_basis');
   }
+  // #1376: a proposed change of one path indexing ignores, so the live smoke builds nothing;
+  // the answer is the head against itself, with the patch's one ignored file.
+  await call('trellis_rules_diff', {limit: 5, patch: 'diff --git a/.trellis-smoke/proposal.md '
+    + 'b/.trellis-smoke/proposal.md\nnew file mode 100644\n--- /dev/null\n'
+    + '+++ b/.trellis-smoke/proposal.md\n@@ -0,0 +1 @@\n+smoke\n'});
   // #1376: what governs the found symbol's file, and a file that does not exist yet.
   const newPath = '.trellis-smoke/new.rs';
   await call('trellis_rules_for', {paths: document ? [document.document.path, newPath] : [newPath]});

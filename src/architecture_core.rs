@@ -19,6 +19,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod dependencies;
+mod proposal;
+
+pub(crate) use proposal::{ProposalInputs, ProposedCore, inert, proposal_value, propose};
 
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -411,6 +414,23 @@ impl ArchitectureCore {
     }
     pub(crate) fn rules_hash(&self) -> Option<&str> {
         self.rules.as_ref().map(|part| part.content_hash.as_str())
+    }
+    /// #1376 part 2: each of `documents` stands no higher than `projected` in a proposal's
+    /// core, because it lost a semantic binding into a changed document.
+    pub(crate) fn cap_semantic_standing(
+        &mut self,
+        documents: &std::collections::BTreeSet<crate::rules::DocumentPath>,
+    ) {
+        use crate::rules::SemanticStanding;
+        if documents.is_empty() {
+            return;
+        }
+        let standing = Arc::make_mut(&mut self.semantic_standing);
+        for document in documents {
+            if let Some(standing) = standing.get_mut(document) {
+                *standing = (*standing).min(SemanticStanding::Projected);
+            }
+        }
     }
     pub(crate) fn summary(&self, key: &SummaryKey) -> Option<Arc<serde_json::Value>> {
         self.summaries

@@ -214,8 +214,9 @@ struct RulesArgs {
 enum RulesCommand {
     Check(RulesCheckArgs),
     /// New and fixed deviations between two retained revisions (#1373), under the
-    /// checkout's current rules file, or (#1459) between another worktree's head and this
-    /// checkout, each under its own rules file. Fails when the later revision adds a deviation.
+    /// checkout's current rules file, (#1459) between another worktree's head and this
+    /// checkout, each under its own rules file, or (#1376) between the head and a proposed
+    /// change given as a patch. Fails when the later side adds a deviation.
     Diff(RulesDiffArgs),
     /// What the reviewed rules say of each path before an edit (#1376): its layer, the layers
     /// it may and may not reference and why, the access rules, roles and exceptions that apply,
@@ -252,12 +253,17 @@ struct RulesDiffArgs {
     #[arg(long, default_value = "json", value_parser = ["json"])]
     format: String,
     /// The earlier revision, a full index generation:revision pair the index still retains.
-    #[arg(long, required_unless_present = "base_workspace")]
+    #[arg(long, required_unless_present_any = ["base_workspace", "patch"])]
     base: Option<String>,
     /// Another Git worktree whose head is the earlier side (#1459), evaluated under its own
     /// .trellis/rules.toml. The daemon indexes it as any checkout.
     #[arg(long, conflicts_with = "base")]
     base_workspace: Option<PathBuf>,
+    /// A proposed change (#1376): a git-format unified diff, as `git diff` prints it, read
+    /// from FILE, or from stdin for `-`, of at most 512 KiB. The head is the earlier side and
+    /// the head with the patch applied, in memory, the later; nothing is written.
+    #[arg(long, value_name = "FILE|-", conflicts_with_all = ["base", "base_workspace"])]
+    patch: Option<String>,
     /// The later revision, generation:revision; omitted means the admitted head.
     #[arg(long)]
     pin: Option<String>,

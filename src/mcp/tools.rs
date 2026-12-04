@@ -392,12 +392,13 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "schemaVersion",
             "workspace",
             "base",
+            "patch",
             "expectedBasis",
             "paths",
             "limit",
             "offset",
         ],
-        required: &["schemaVersion", "base"],
+        required: &["schemaVersion"],
         validate: diff_args,
         summary: Summary::Count(
             &[
@@ -464,6 +465,13 @@ fn field_message(name: &str, field: &str) -> &'static str {
         (_, "base") => {
             "`base` must be the evidenceBasis object of an earlier result: \
              {indexGeneration, indexRevision}"
+        }
+        (_, "patch") => {
+            "`patch` must be a git-format unified diff (`git diff` output) of 1 to 16384 bytes"
+        }
+        (_, "base|patch") => {
+            "Pass exactly one of `base`, an earlier evidenceBasis, or `patch`, a proposed \
+             change as a git-format unified diff"
         }
         (_, "base:string") => {
             "`base` must be a JSON object (got a string): the evidenceBasis object of an \
@@ -698,11 +706,22 @@ fn reference_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     page(o, r)
 }
-/// `trellis_rules_diff` (#1373): a required `base` pin, then the check's source globs and
-/// paging.
+/// `trellis_rules_diff` (#1373): exactly one of a `base` pin and (#1376 part 2) a proposed
+/// change's `patch`, then the check's source globs and paging. The patch is parsed in the
+/// read; here it is only a bounded string.
 fn diff_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
-    if !o.get("base").is_some_and(basis) {
-        return Err(r.object("base", "base:string"));
+    match (o.get("base"), o.get("patch")) {
+        (Some(base), None) if !basis(base) => return Err(r.object("base", "base:string")),
+        (Some(_), None) => {}
+        (None, Some(patch)) => {
+            let bounded = patch.as_str().is_some_and(|patch| {
+                !patch.is_empty() && patch.len() <= crate::rules::MCP_PATCH_BYTES
+            });
+            if !bounded {
+                return Err(r.bad("patch"));
+            }
+        }
+        _ => return Err(r.bad("base|patch")),
     }
     reference_args(o, r)
 }
@@ -1017,6 +1036,9 @@ fn details(code: &str) -> (&'static str, bool) {
             "Architecture is being computed for this revision; retry shortly",
             true,
         ),
+        // #1376 part 2: retryable only while the workspace catches up, which the envelope
+        // sets once it knows.
+        "patch_conflict" => ("The patch does not apply at the admitted head", false),
         _ => ("Store is unavailable", false),
     }
 }
