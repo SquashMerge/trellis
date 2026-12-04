@@ -64,10 +64,12 @@ Every other row, and restricted scip-java, is unchanged.
      compared before the run takes its slot. So just before the producer starts, the run derives
      `java.buildLauncher` again by the same rule and compares it with the approved setting: the
      launcher, the script's and companions' hashes, and an optional companion's absence. When
-     the PATH's `gradle` or `mvn` is the launcher, it must still resolve to the approved path and
-     hash. A difference, including a launcher that now refuses, ends the run `producer_failed`
+     the PATH's `gradle` or `mvn` is the launcher, it must still resolve to the approved tool:
+     the same canonical path, hash and declared PATH directory, from which the child's `PATH` is
+     built. A difference, including a launcher that now refuses, ends the run `producer_failed`
      with `errorCode` `plan_changed: the Java build launcher changed after the plan was
-     inspected`, and no producer starts.
+     inspected`, and no producer starts. A change between this pre-spawn recheck and the
+     producer's exec is not detected.
 3. **Binding: capture before, verify after.** In the same native-reader snapshot that checks
    the head is the run's `sourceRevision`, the run takes the captured tree: every retained
    document, and every retained config and dependency input, by length and SHA-256; an input

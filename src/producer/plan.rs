@@ -525,9 +525,11 @@ pub(crate) fn java_runtime(
 /// a rewrite after the plan was compared could change what runs. The setting is derived again
 /// by the same rule, [`super::settings::build_launcher`], and must equal the approved one: the
 /// launcher, the script's and companions' hashes and any optional companion's absence. When the
-/// PATH's `gradle` or `mvn` is the launcher, it must still resolve to the approved path and
-/// hash. Any difference, including a launcher that now refuses, is `plan_changed`. Settings
-/// without the setting (every other row) pass.
+/// PATH's `gradle` or `mvn` is the launcher, it must still resolve to the approved tool: the
+/// same path, hash and declared PATH directory, from which the child's PATH is built. Any
+/// difference, including a launcher that now refuses, is `plan_changed`. Settings without the
+/// setting (every other row) pass. A change between this recheck and the producer's exec is not
+/// detected.
 pub(crate) fn recheck_launcher(
     settings: &[Setting],
     resolution: &Resolution,
@@ -560,12 +562,9 @@ pub(crate) fn recheck_launcher(
         _ => return Ok(()),
     };
     let live = detect::resolve_build_tool(program, declared).map_err(|_| changed())?;
-    ensure!(
-        resolution.build_tool.as_ref().is_some_and(
-            |tool| tool.exe.path == live.exe.path && tool.exe.sha256 == live.exe.sha256
-        ),
-        changed()
-    );
+    // The whole tool: its name, canonical path, hash and the declared PATH directory it was
+    // found in, from which the child's PATH is built.
+    ensure!(resolution.build_tool.as_ref() == Some(&live), changed());
     Ok(())
 }
 

@@ -884,3 +884,74 @@ fn the_approved_java_launcher_is_rechecked_before_the_producer_starts() {
     // A row without the setting is not rechecked.
     plan::recheck_launcher(&[], &on_path.1, &declared, checkout.path()).unwrap();
 }
+
+/// #1528 (supervisor ruling): the child's PATH is built from the approved tool's declared PATH
+/// directory, so the same binary found through a different directory is `plan_changed` too.
+#[test]
+fn the_path_launcher_found_in_another_directory_is_plan_changed() {
+    use super::settings;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (first, later, real) = (
+        root.path().join("first"),
+        root.path().join("later"),
+        root.path().join("real"),
+    );
+    for dir in [&first, &later, &real] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let binary = real.join("gradle");
+    std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&binary, first.join("gradle")).unwrap();
+    let declared = Declared::new(&Environment {
+        path: format!("{}:{}", first.display(), later.display()),
+        home: "/h".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let inputs = RetainedInputs {
+        config: vec![RootInput {
+            path: "build.gradle".into(),
+            bytes: b"plugins { id 'java' }\n".to_vec(),
+        }],
+        dependencies: vec![],
+    };
+    // No wrapper: the PATH's gradle is the launcher.
+    let checkout = tempfile::tempdir().unwrap();
+    let settings = settings::java(
+        &mut profiles::rules(&row),
+        &inputs,
+        TrustProfile::Trusted,
+        None,
+        checkout.path(),
+    )
+    .unwrap();
+    let mut resolution = Resolution {
+        launcher: PathBuf::from("/opt/scip-java"),
+        verification: Verification {
+            method: "executableSha256",
+            observed: "0".repeat(64),
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        build_tool: None,
+        rustup: None,
+        python3: None,
+        site_packages: None,
+    };
+    plan::java_runtime(&settings, &declared, &mut resolution).unwrap();
+    plan::recheck_launcher(&settings, &resolution, &declared, checkout.path()).unwrap();
+    // The same canonical binary, now found in the later directory.
+    std::fs::remove_file(first.join("gradle")).unwrap();
+    std::os::unix::fs::symlink(&binary, later.join("gradle")).unwrap();
+    let error = plan::recheck_launcher(&settings, &resolution, &declared, checkout.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("plan_changed: the Java build launcher changed"),
+        "{error}"
+    );
+}
