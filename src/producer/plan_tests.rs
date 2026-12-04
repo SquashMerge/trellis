@@ -778,3 +778,109 @@ fn the_path_build_tool_is_a_listed_prerequisite_whenever_it_runs() {
     }
     assert!(runtime(Some(0o755)).is_empty());
 }
+
+/// #1528 (supervisor ruling): just before the producer starts, the approved `java.buildLauncher`
+/// is derived again and compared. A `chmod`, a rewritten wrapper file, a flip between the
+/// wrapper and the PATH tool, or a different PATH tool is `plan_changed`; an unchanged
+/// checkout passes, and rows without the setting pass.
+#[test]
+fn the_approved_java_launcher_is_rechecked_before_the_producer_starts() {
+    use super::settings;
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let bin = tempfile::tempdir().unwrap();
+    let gradle = bin.path().join("gradle");
+    std::fs::write(&gradle, b"#!/bin/sh\n").unwrap();
+    mode(&gradle, 0o755);
+    let declared = Declared::new(&Environment {
+        path: bin.path().to_str().unwrap().into(),
+        home: "/h".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let inputs = RetainedInputs {
+        config: vec![RootInput {
+            path: "build.gradle".into(),
+            bytes: b"plugins { id 'java' }\n".to_vec(),
+        }],
+        dependencies: vec![],
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let wrapper = checkout.path().join("gradle/wrapper");
+    std::fs::create_dir_all(&wrapper).unwrap();
+    std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK").unwrap();
+    std::fs::write(wrapper.join("gradle-wrapper.properties"), b"x=1\n").unwrap();
+    let script = checkout.path().join("gradlew");
+    std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+    // The plan's settings and resolution, as `prepare` derives them.
+    let approve = || {
+        let settings = settings::java(
+            &mut profiles::rules(&row),
+            &inputs,
+            TrustProfile::Trusted,
+            None,
+            checkout.path(),
+        )
+        .unwrap();
+        let mut resolution = Resolution {
+            launcher: PathBuf::from("/opt/scip-java"),
+            verification: Verification {
+                method: "executableSha256",
+                observed: "0".repeat(64),
+            },
+            node: None,
+            java: None,
+            java_home: None,
+            build_tool: None,
+            rustup: None,
+            python3: None,
+            site_packages: None,
+        };
+        plan::java_runtime(&settings, &declared, &mut resolution).unwrap();
+        (settings, resolution)
+    };
+    let recheck = |(settings, resolution): &(Vec<settings::Setting>, Resolution)| {
+        plan::recheck_launcher(settings, resolution, &declared, checkout.path())
+    };
+    let changed = |result: anyhow::Result<()>, what: &str| {
+        let error = result.expect_err(what).to_string();
+        assert!(
+            error.starts_with("plan_changed: the Java build launcher changed"),
+            "{what}: {error}"
+        );
+    };
+
+    // Wrapper approved: unchanged passes; chmod -x (wrapper to PATH) and a rewritten script or
+    // companion fail.
+    mode(&script, 0o755);
+    let wrapped = approve();
+    assert_eq!(wrapped.0[2].value, "gradlew");
+    recheck(&wrapped).unwrap();
+    mode(&script, 0o644);
+    changed(recheck(&wrapped), "wrapper to PATH");
+    mode(&script, 0o755);
+    std::fs::write(&script, b"#!/bin/sh\nexec evil\n").unwrap();
+    changed(recheck(&wrapped), "rewritten script");
+    std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+    std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK2").unwrap();
+    changed(recheck(&wrapped), "rewritten jar");
+    std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK").unwrap();
+    recheck(&wrapped).unwrap();
+
+    // PATH approved: chmod +x (PATH to wrapper) fails, and so does a different PATH tool.
+    mode(&script, 0o644);
+    let on_path = approve();
+    assert_eq!(on_path.0[2].value, "gradle");
+    recheck(&on_path).unwrap();
+    mode(&script, 0o755);
+    changed(recheck(&on_path), "PATH to wrapper");
+    mode(&script, 0o644);
+    std::fs::write(&gradle, b"#!/bin/sh\necho other\n").unwrap();
+    changed(recheck(&on_path), "another PATH gradle");
+
+    // A row without the setting is not rechecked.
+    plan::recheck_launcher(&[], &on_path.1, &declared, checkout.path()).unwrap();
+}

@@ -440,3 +440,112 @@ fn gradle_install_and_import() -> String {
 fn scip_java_gradle_install_and_import_strict() {
     gradle_install_and_import();
 }
+
+/// #1528 (supervisor ruling): `planSha256` binds the launcher, so a trusted run derives
+/// `java.buildLauncher` again just before the producer starts. The daemon is held right after
+/// it compared the plan (the PRESLOT hook); the wrapper's executable bit is flipped there, in
+/// either direction; the run then fails `plan_changed` and no producer starts. Planning and the
+/// refusal run nothing, so the default variant needs only scip-java and a JDK, and a stand-in
+/// `gradle` on the PATH (never run) lets the PATH launcher resolve.
+fn launcher_change_after_the_plan_comparison(availability: Availability) -> Option<()> {
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    use std::process::Stdio;
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let real_path = real::real_producer_env()
+        .into_iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, path)| path)
+        .unwrap();
+    for (what, approved_mode, changed_mode, approved) in [
+        ("wrapper to PATH", 0o755, 0o644, "gradlew"),
+        ("PATH to wrapper", 0o644, 0o755, "gradle"),
+    ] {
+        let hooks = tempfile::Builder::new()
+            .prefix("hook-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = hooks.path().join("preslot.sock");
+        let checkout = crate::support::start_checkout(
+            |root| real::copy_tree(&real::fixture_dir(GRADLE), root),
+            &[(
+                "TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET".to_owned(),
+                socket.display().to_string(),
+            )],
+        );
+        let gradlew = checkout.root.join("gradlew");
+        mode(&gradlew, approved_mode);
+        let bin = hooks.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("gradle"), b"#!/bin/sh\nexit 97\n").unwrap();
+        mode(&bin.join("gradle"), 0o755);
+        let path = format!("{}:{real_path}", bin.display());
+        let command = |verb: &str, extra: &[&str]| {
+            let mut command = real::producer_command(&checkout, verb, "scip-java", extra);
+            command.env("PATH", &path);
+            command
+        };
+        let output = command("plan", &["--trust", "trusted"]).output().unwrap();
+        let planned = if output.status.success() {
+            Ok(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
+        } else {
+            let text = String::from_utf8_lossy(&output.stderr).into_owned();
+            match text.split_once("producer_unavailable: ") {
+                Some((_, reason)) => Err(reason.trim().to_owned()),
+                None => panic!("{what}: plan failed: {text}"),
+            }
+        };
+        let plan = availability.resolve("scip-java", planned)?;
+        let launcher = plan["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|setting| setting["name"] == "java.buildLauncher")
+            .unwrap()
+            .clone();
+        assert_eq!(launcher["value"], approved, "{what}: {plan}");
+        let hash = plan["planSha256"].as_str().unwrap().to_owned();
+        let child = command("run", &["--trust", "trusted", "--plan-sha256", &hash])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = socket.with_extension("ready");
+        trellis::testing::wait_until("the run passed its plan comparison", || ready.exists());
+        mode(&gradlew, changed_mode);
+        UnixStream::connect(&socket).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{what}");
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{what}: {}", String::from_utf8_lossy(&output.stderr)));
+        assert_eq!(reply["state"], "failed", "{what}: {reply}");
+        assert!(
+            reply["errorCode"]
+                .as_str()
+                .unwrap()
+                .starts_with("plan_changed: the Java build launcher changed"),
+            "{what}: {reply}"
+        );
+        // No producer started: no process, no diagnostics.
+        assert_eq!(
+            reply["diagnostics"],
+            serde_json::Value::Null,
+            "{what}: {reply}"
+        );
+        assert!(!checkout.root.join("build").exists(), "{what}: a build ran");
+    }
+    println!("E2E-EVIDENCE producer=scip-java launcherRecheck=planChanged cases=2");
+    Some(())
+}
+
+#[test]
+fn scip_java_launcher_change_after_the_plan_comparison_is_plan_changed() {
+    launcher_change_after_the_plan_comparison(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn scip_java_launcher_change_after_the_plan_comparison_is_plan_changed_strict() {
+    assert!(launcher_change_after_the_plan_comparison(Availability::Required).is_some());
+}

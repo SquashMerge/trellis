@@ -59,6 +59,15 @@ Every other row, and restricted scip-java, is unchanged.
        #1510.
      This supersedes #1510 item 6's rule, which chose the PATH tool whenever a companion was
      absent and made the supplied copy executable.
+   - **Rechecked before the producer starts (supervisor ruling, 2026-12-04).** The wrapper and
+     its companions are live files that the captured tree does not hold, and `planSha256` is
+     compared before the run takes its slot. So just before the producer starts, the run derives
+     `java.buildLauncher` again by the same rule and compares it with the approved setting: the
+     launcher, the script's and companions' hashes, and an optional companion's absence. When
+     the PATH's `gradle` or `mvn` is the launcher, it must still resolve to the approved path and
+     hash. A difference, including a launcher that now refuses, ends the run `producer_failed`
+     with `errorCode` `plan_changed: the Java build launcher changed after the plan was
+     inspected`, and no producer starts.
 3. **Binding: capture before, verify after.** In the same native-reader snapshot that checks
    the head is the run's `sourceRevision`, the run takes the captured tree: every retained
    document, and every retained config and dependency input, by length and SHA-256; an input

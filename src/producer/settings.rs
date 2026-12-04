@@ -1365,7 +1365,7 @@ fn executable(workspace: &Path, script: &str) -> bool {
 /// which the plan resolves and lists in `runtimeExecutables`. The run is in the checkout, so
 /// nothing is supplied. A script that is not a regular file, or a symlink leaving the checkout,
 /// refuses as every checkout file read does.
-fn build_launcher(tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+pub(crate) fn build_launcher(tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
     let name = JAVA_BUILD_LAUNCHER;
     let (script, required, optional, program): (&str, &[&str], &[&str], &str) = match tool {
         JavaBuildTool::Gradle => (

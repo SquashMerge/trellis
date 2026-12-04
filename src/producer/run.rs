@@ -594,6 +594,7 @@ impl Run<'_> {
             | "storage_busy"
             | "rebuild_in_progress"
             | "producer_state_corrupt"
+            | PLAN_CHANGED
             | "invalid_request" => Finish::failed("producer_failed", line),
             _ => {
                 use std::io::Write;
@@ -813,6 +814,15 @@ impl Run<'_> {
             }
         }
 
+        // The launcher the plan approved must still be the one that would run (#1528).
+        if let Err(error) = plan::recheck_launcher(
+            &prepared.settings,
+            &prepared.resolution,
+            &prepared.declared,
+            &workspace,
+        ) {
+            return Ok(self.finish_from_error(&error, None));
+        }
         if !self.transition(RunState::Running)? {
             return Ok(self.cancel_finish(None));
         }
