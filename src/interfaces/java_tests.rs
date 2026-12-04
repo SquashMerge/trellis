@@ -830,12 +830,12 @@ fn every_java_scan_is_charged_and_a_stopped_check_ends_extraction() {
     // A parse and a bindings scan of each document, then a route scan and a call scan.
     let floor = 3 * (SPRING.len() + CLIENT.len());
     for limit in [SPRING.len() - 1, SPRING.len() + CLIENT.len(), floor] {
-        let error = super::java::extract(&shot, &mut Work::new(limit), &mut || Ok(()))
+        let error = super::java::extract(&shot, false, &mut Work::new(limit), &mut || Ok(()))
             .err()
             .unwrap();
         assert_eq!(error.to_string(), super::BUDGET, "{limit}");
     }
-    let error = super::java::extract(&shot, &mut Work::new(usize::MAX), &mut || {
+    let error = super::java::extract(&shot, false, &mut Work::new(usize::MAX), &mut || {
         anyhow::bail!("stopped")
     })
     .err()

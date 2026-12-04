@@ -798,6 +798,82 @@ class Ratchet(unittest.TestCase):
         measured, _ = RR.summarize(payload(*TREE, self.within(1), unjudged=(("src/a.rs", 4),)))
         self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
 
+    # #1273: two files that both call `GET /api/items/{id}` under `[[centralize]]`.
+    ENDPOINT = {"kind": "endpoint", "method": "GET", "pathTemplate": "/api/items/{id}"}
+    ENDPOINT_JSON = '{"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"}'
+
+    def owner(self, source, references, status="deviates"):
+        return row(status, references, rule="one-owner", source=source,
+                   destination=self.ENDPOINT, layer=None)
+
+    def test_an_endpoint_pair_is_keyed_by_its_method_and_template(self):
+        measured, _ = RR.summarize(payload(*TREE, self.owner("web/a.js", 2),
+                                           self.owner("web/b.js", 1)))
+        self.assertEqual(measured["deviatingReferencesByRule"]["one-owner"],
+                         {"web/a.js": {self.ENDPOINT_JSON: 2},
+                          "web/b.js": {self.ENDPOINT_JSON: 1}})
+        # A resource is no module: neither external nor a `within` pair.
+        self.assertEqual(measured["withinSources"], [])
+
+    def test_a_resource_pair_that_falls_on_a_partners_unknown_rise_is_lost_coverage(self):
+        # web/b.js's call became unresolved: web/a.js's deviation is gone with it, though
+        # web/a.js has no more unknown references.
+        record, _ = RR.summarize(payload(*TREE, self.owner("web/a.js", 2),
+                                         self.owner("web/b.js", 1)))
+        measured, _ = RR.summarize(payload(
+            *TREE, self.owner("web/a.js", 2, status="conforms"),
+            row("unknown", 1, rule="one-owner", source="web/b.js", destination=None,
+                layer=None)))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("lost coverage", lines[0])
+        self.assertIn(f"  web/a.js -> {self.ENDPOINT_JSON} [rule one-owner]: deviating "
+                      "references recorded 2, measured 0; unknown references from web/b.js: "
+                      "recorded 0, measured 1 (+1)", lines)
+        self.assertIn(f"  web/b.js -> {self.ENDPOINT_JSON} [rule one-owner]: deviating "
+                      "references recorded 1, measured 0; unknown references from web/b.js: "
+                      "recorded 0, measured 1 (+1)", lines)
+
+    def test_a_resource_pair_that_falls_with_no_owner_rise_is_a_notice(self):
+        # The second caller moved into web/a.js: the deviation is really fixed.
+        record, _ = RR.summarize(payload(*TREE, self.owner("web/a.js", 2),
+                                         self.owner("web/b.js", 1)))
+        measured, _ = RR.summarize(payload(
+            *TREE, self.owner("web/a.js", 3, status="conforms"),
+            row("unknown", 1, destination=None, source="web/c.js")))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
+    def test_an_access_only_endpoint_pair_that_falls_on_unresolved_calls_is_lost_coverage(self):
+        # #1500 review: with no `[[centralize]]`, a forbidden caller whose call became
+        # unreadable leaves no unknown row; its unresolved endpoint calls are its source's
+        # unknown evidence.
+        access = row("deviates", 1, rule="items-via-api", source="web/page.js",
+                     destination=self.ENDPOINT, layer="web")
+        record, _ = RR.summarize({**payload(*TREE, access), "unresolvedEndpointCalls": []})
+        measured, _ = RR.summarize({**payload(*TREE), "unresolvedEndpointCalls": [
+            {"target": {**NATIVE, "path": "web/page.js"}, "calls": 1}]})
+        # The calls are no instance, so no total counts them.
+        self.assertEqual(measured["unknownReferences"], record["unknownReferences"])
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  web/page.js -> {self.ENDPOINT_JSON} [rule items-via-api]: deviating "
+                      "references recorded 1, measured 0; unknown references from "
+                      "web/page.js: recorded 0, measured 1 (+1)", lines)
+        refused, _ = RR.update_refusal(RR.recorded(record), measured, False)
+        self.assertTrue(refused)
+
+    def test_a_module_pairs_partner_never_counts(self):
+        # Only resource pairs share their deviation; another source of a module pair of
+        # the same rule says nothing about this one.
+        destination = {**NATIVE, "path": "src/db.rs"}
+        record, _ = RR.summarize(payload(
+            *TREE, row("deviates", 2, rule="db", source="src/a.rs", destination=destination),
+            row("deviates", 1, rule="db", source="src/c.rs", destination=destination)))
+        measured, _ = RR.summarize(payload(
+            *TREE, row("deviates", 1, rule="db", source="src/c.rs", destination=destination),
+            row("unknown", 1, destination=None, source="src/c.rs")))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
     # #1267: a production file no layer covers, under `unassigned = "forbid"`.
     UNASSIGNED = row("deviates", 0, rule="$unassigned", source="src/new.rs", destination=None,
                      layer=None)

@@ -167,7 +167,7 @@ fn prepared_rows_select_what_a_scoped_evaluation_returns() {
     ] {
         let refs = crate::references::project(&snapshot, &paths, 5, &mut || Ok(())).unwrap();
         let scoped = evaluate(&config, &snapshot, &refs, &paths, &mut || Ok(())).unwrap();
-        let selected = evaluate_prepared(&config, &prepared, &refs, &paths, &mut || Ok(()))
+        let selected = evaluate_prepared(&config, &prepared, &refs, None, &paths, &mut || Ok(()))
             .unwrap()
             .data;
         assert_eq!(scoped, selected, "{paths:?}");
