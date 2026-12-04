@@ -201,6 +201,7 @@ impl Inproc {
             node: None,
             java: None,
             java_home: None,
+            build_tool: None,
             rustup: None,
             python3: None,
             site_packages: None,

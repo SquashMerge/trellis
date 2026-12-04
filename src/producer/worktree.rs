@@ -164,13 +164,18 @@ fn private_dirs(path: &Path) -> Result<()> {
 
 /// Written once each, never replacing an existing file.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_mode(path, bytes, 0o600)
+}
+
+/// `write_new` with `mode`: 0o700 for an executable wrapper script (#1510).
+fn write_new_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         private_dirs(parent)?;
     }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
     file.write_all(bytes)
@@ -222,7 +227,8 @@ pub fn materialize(
     for file in &rules.generated {
         check_cancel(cancel)?;
         if !replaced(file, |path| written.contains(path)) {
-            write_new(&run_dir.join(&file.path), &file.bytes)?;
+            let mode = if file.executable { 0o700 } else { 0o600 };
+            write_new_mode(&run_dir.join(&file.path), &file.bytes, mode)?;
         }
     }
     Ok(count)
