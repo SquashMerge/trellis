@@ -704,3 +704,77 @@ fn only_trusted_scip_java_runs_in_the_checkout() {
             .all(|arg| arg != "--targetroot")
     );
 }
+
+/// #1528: whenever the PATH's build tool is what scip-java will really run, the plan resolves
+/// it, hashes it and lists it in `runtimeExecutables`: with no wrapper script, and with one that
+/// is not executable (upstream runs the PATH tool then too). An executable wrapper lists none.
+#[test]
+fn the_path_build_tool_is_a_listed_prerequisite_whenever_it_runs() {
+    use super::settings;
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let gradle = bin.path().join("gradle");
+    std::fs::write(&gradle, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&gradle, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let declared = Declared::new(&Environment {
+        path: bin.path().to_str().unwrap().into(),
+        home: "/h".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let inputs = RetainedInputs {
+        config: vec![RootInput {
+            path: "build.gradle".into(),
+            bytes: b"plugins { id 'java' }\n".to_vec(),
+        }],
+        dependencies: vec![],
+    };
+    let runtime = |script_mode: Option<u32>| {
+        let checkout = tempfile::tempdir().unwrap();
+        if let Some(mode) = script_mode {
+            let wrapper = checkout.path().join("gradle/wrapper");
+            std::fs::create_dir_all(&wrapper).unwrap();
+            std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK").unwrap();
+            std::fs::write(wrapper.join("gradle-wrapper.properties"), b"x=1\n").unwrap();
+            let script = checkout.path().join("gradlew");
+            std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let settings = settings::java(
+            &mut profiles::rules(&row),
+            &inputs,
+            TrustProfile::Trusted,
+            None,
+            checkout.path(),
+        )
+        .unwrap();
+        let mut resolution = Resolution {
+            launcher: PathBuf::from("/opt/scip-java"),
+            verification: Verification {
+                method: "executableSha256",
+                observed: "0".repeat(64),
+            },
+            node: None,
+            java: None,
+            java_home: None,
+            build_tool: None,
+            rustup: None,
+            python3: None,
+            site_packages: None,
+        };
+        plan::java_runtime(&settings, &declared, &mut resolution).unwrap();
+        resolution.runtime_executables()
+    };
+    let expected = hex::encode(Sha256::digest(b"#!/bin/sh\n"));
+    for (what, mode) in [
+        ("no wrapper", None),
+        ("a wrapper that is not executable", Some(0o644)),
+    ] {
+        let listed = runtime(mode);
+        assert_eq!(listed.len(), 1, "{what}: {listed:?}");
+        assert_eq!(listed[0].name, "gradle", "{what}");
+        assert_eq!(listed[0].sha256, expected, "{what}");
+    }
+    assert!(runtime(Some(0o755)).is_empty());
+}

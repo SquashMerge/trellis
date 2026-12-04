@@ -192,18 +192,27 @@ pub enum Source {
     Default,
 }
 
-/// A project file a setting was read from, with its retained content hash.
+/// A project file a setting was read from, with its retained content hash; `null` for an
+/// optional file the setting found absent (#1528).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Origin {
     pub path: String,
-    pub sha256: String,
+    pub sha256: Option<String>,
 }
 
 impl Origin {
     pub fn of(input: &RootInput) -> Self {
         Self {
             path: input.path.clone(),
-            sha256: input.sha256(),
+            sha256: Some(input.sha256()),
+        }
+    }
+
+    /// A checkout file read with `bytes`.
+    fn read(path: &str, bytes: &[u8]) -> Self {
+        Self {
+            path: path.to_owned(),
+            sha256: Some(hex::encode(sha2::Sha256::digest(bytes))),
         }
     }
 }
@@ -1323,58 +1332,105 @@ fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// `java.buildLauncher` (#1510): the checkout's wrapper when it has one, with each wrapper
-/// file's hash in `from`; else `gradle` or `mvn`, which the plan resolves on the declared PATH.
-/// Gradle's wrapper is `gradlew` with `gradle/wrapper/gradle-wrapper.jar` and
-/// `gradle-wrapper.properties`; Maven's is `mvnw` with `.mvn/wrapper/maven-wrapper.properties`.
-/// The run is in the checkout (#1528), so the wrapper runs where it is; nothing is supplied.
+/// Whether the checkout's `script` is executable by this user, as Java's
+/// `Files.isExecutable` (`access(2)` with `X_OK`) decides.
+fn executable(workspace: &Path, script: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(workspace.join(script).as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated C string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// `java.buildLauncher` (#1510, #1528): what runs the build, decided exactly as pinned
+/// scip-java 0.14.2 decides it. Upstream runs the checkout's wrapper script when it is a regular
+/// file and executable, and otherwise the build tool on the `PATH`, without looking at the
+/// wrapper's other files:
+///
+/// - `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/GradleBuildTool.kt:82`:
+///   `if (Files.isRegularFile(gradleWrapper) && Files.isExecutable(gradleWrapper))`, else
+///   `"gradle"`;
+/// - `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/MavenBuildTool.kt:25`:
+///   `if (Files.isRegularFile(mvnw) && Files.isExecutable(mvnw)) mvnw.toString()`, else
+///   `"mvn"`.
+///
+/// So the script names the launcher iff it is an executable regular file. Its hash and its
+/// companions' are in `from`: Gradle's `gradle/wrapper/gradle-wrapper.jar` and
+/// `gradle-wrapper.properties`, and Maven's `.mvn/wrapper/maven-wrapper.properties`, which the
+/// script cannot run without, and Maven's optional `.mvn/wrapper/maven-wrapper.jar`, listed with
+/// a `null` hash when absent (the script then downloads it). An executable script missing a
+/// required companion refuses: the build would run an incomplete wrapper. A script that is not
+/// executable is not the wrapper, and the `gradle` or `mvn` on the declared PATH runs the build,
+/// which the plan resolves and lists in `runtimeExecutables`. The run is in the checkout, so
+/// nothing is supplied. A script that is not a regular file, or a symlink leaving the checkout,
+/// refuses as every checkout file read does.
 fn build_launcher(tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
     let name = JAVA_BUILD_LAUNCHER;
-    let (script, required, program): (&str, Vec<String>, &str) = match tool {
+    let (script, required, optional, program): (&str, &[&str], &[&str], &str) = match tool {
         JavaBuildTool::Gradle => (
             "gradlew",
-            vec![
-                "gradle/wrapper/gradle-wrapper.jar".into(),
-                "gradle/wrapper/gradle-wrapper.properties".into(),
+            &[
+                "gradle/wrapper/gradle-wrapper.jar",
+                "gradle/wrapper/gradle-wrapper.properties",
             ],
+            &[],
             "gradle",
         ),
         _ => (
             "mvnw",
-            vec![".mvn/wrapper/maven-wrapper.properties".into()],
+            &[".mvn/wrapper/maven-wrapper.properties"],
+            &[".mvn/wrapper/maven-wrapper.jar"],
             "mvn",
         ),
     };
-    let mut files = Vec::new();
-    for path in std::iter::once(script.to_owned()).chain(required) {
-        match checkout_file(workspace, &path)? {
-            Some(bytes) => files.push((path, bytes)),
-            None => {
-                return Ok(Setting {
-                    name,
-                    value: json!(program),
-                    source: Source::Default,
-                    from: Vec::new(),
-                    detail: format!(
-                        "the checkout has no complete {script} wrapper ({path} is absent), so the {program} on the declared PATH runs the build"
-                    ),
-                });
-            }
+    let on_path = |detail: String| Setting {
+        name,
+        value: json!(program),
+        source: Source::Default,
+        from: Vec::new(),
+        detail,
+    };
+    let Some(bytes) = checkout_file(workspace, script)? else {
+        return Ok(on_path(format!(
+            "the checkout has no {script}, so the {program} on the declared PATH runs the build"
+        )));
+    };
+    if !executable(workspace, script) {
+        return Ok(on_path(format!(
+            "the checkout's {script} is not executable, so scip-java runs the {program} on the declared PATH"
+        )));
+    }
+    let mut from = vec![Origin::read(script, &bytes)];
+    let mut missing = Vec::new();
+    for path in required {
+        match checkout_file(workspace, path)? {
+            Some(bytes) => from.push(Origin::read(path, &bytes)),
+            None => missing.push(*path),
         }
     }
-    let from = files
-        .iter()
-        .map(|(path, bytes)| Origin {
-            path: path.clone(),
-            sha256: hex::encode(sha2::Sha256::digest(bytes)),
-        })
-        .collect();
+    if !missing.is_empty() {
+        return Err(unresolved(format!(
+            "the checkout's {script} is executable, so scip-java runs it, but {} {} absent and the build would run an incomplete wrapper; restore the wrapper, or make {script} not executable to use the {program} on the declared PATH",
+            missing.join(" and "),
+            if missing.len() == 1 { "is" } else { "are" },
+        )));
+    }
+    for path in optional {
+        from.push(match checkout_file(workspace, path)? {
+            Some(bytes) => Origin::read(path, &bytes),
+            None => Origin {
+                path: (*path).to_owned(),
+                sha256: None,
+            },
+        });
+    }
     Ok(Setting {
         name,
         value: json!(script),
         source: Source::Project,
         from,
-        detail: format!("the checkout's {script} wrapper runs the build"),
+        detail: format!("the checkout's executable {script} wrapper runs the build"),
     })
 }
 
@@ -1399,10 +1455,7 @@ fn java_build_tool(
     // scip-java 0.14 also detects Gradle by a root `gradlew`, which the retained revision does
     // not hold, so the checkout's is read (#1510).
     let gradlew = match checkout_file(workspace, "gradlew")? {
-        Some(bytes) => vec![Origin {
-            path: "gradlew".into(),
-            sha256: hex::encode(sha2::Sha256::digest(&bytes)),
-        }],
+        Some(bytes) => vec![Origin::read("gradlew", &bytes)],
         None => Vec::new(),
     };
     let present = |tool: JavaBuildTool| -> Vec<Origin> {

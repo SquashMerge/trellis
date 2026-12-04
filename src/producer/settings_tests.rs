@@ -953,16 +953,29 @@ fn java_maven_and_gradle_together_refuse_unless_overridden() {
 }
 
 /// The trusted scip-java settings and rules over `files` in a checkout holding `checkout`
-/// (path, bytes) besides them (#1510).
+/// (path, bytes) besides them (#1510). A `gradlew` or `mvnw` there is executable.
 fn java_in(
     files: &[(&str, &str)],
     checkout: &[(&str, &[u8])],
 ) -> anyhow::Result<(Vec<settings::Setting>, Rules)> {
+    java_in_mode(files, checkout, 0o755)
+}
+
+/// `java_in` with `gradlew` and `mvnw` written with `mode` (#1528).
+fn java_in_mode(
+    files: &[(&str, &str)],
+    checkout: &[(&str, &[u8])],
+    mode: u32,
+) -> anyhow::Result<(Vec<settings::Setting>, Rules)> {
+    use std::os::unix::fs::PermissionsExt;
     let workspace = tempfile::tempdir().unwrap();
     for (path, bytes) in checkout {
         let at = workspace.path().join(path);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        std::fs::write(at, bytes).unwrap();
+        std::fs::write(&at, bytes).unwrap();
+        if matches!(*path, "gradlew" | "mvnw") {
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
     }
     let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
     let mut rules = profiles::rules(&row);
@@ -983,42 +996,56 @@ fn named<'a>(settings: &'a [settings::Setting], name: &str) -> &'a settings::Set
         .unwrap_or_else(|| panic!("no {name}: {settings:?}"))
 }
 
-/// #1510, #1528: a trusted Gradle run uses the checkout's wrapper, listed with each file's hash;
-/// the run is in the checkout, so nothing is supplied. Without a complete wrapper the `gradle`
-/// on the declared PATH runs it.
+// #1528: the launcher is decided exactly as pinned scip-java 0.14.2 decides it:
+// `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/GradleBuildTool.kt:82`,
+//     if (Files.isRegularFile(gradleWrapper) && Files.isExecutable(gradleWrapper))
+//         gradleWrapper.toString()
+//     else "gradle"
+// and `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/MavenBuildTool.kt:25`,
+//     if (Files.isRegularFile(mvnw) && Files.isExecutable(mvnw)) mvnw.toString()
+//     else "mvn"
+// Upstream never looks at the wrapper's other files.
+
+const GRADLE_WRAPPER: [(&str, &[u8]); 3] = [
+    ("gradlew", b"#!/bin/sh\n"),
+    ("gradle/wrapper/gradle-wrapper.jar", b"PK"),
+    (
+        "gradle/wrapper/gradle-wrapper.properties",
+        b"distributionUrl=x\n",
+    ),
+];
+
+fn hashes(setting: &settings::Setting) -> Vec<(&str, Option<&str>)> {
+    setting
+        .from
+        .iter()
+        .map(|o| (o.path.as_str(), o.sha256.as_deref()))
+        .collect()
+}
+
+/// #1528, case 1: an executable wrapper script is the launcher, as upstream runs it, and `from`
+/// hashes it and its companions. The run is in the checkout, so nothing is supplied. Maven's
+/// optional `maven-wrapper.jar` is listed absent when the checkout has none.
 #[test]
-fn a_trusted_gradle_run_uses_the_checkout_s_wrapper() {
-    let wrapper: [(&str, &[u8]); 3] = [
-        ("gradlew", b"#!/bin/sh\n"),
-        ("gradle/wrapper/gradle-wrapper.jar", b"PK"),
-        (
-            "gradle/wrapper/gradle-wrapper.properties",
-            b"distributionUrl=x\n",
-        ),
-    ];
-    let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper).unwrap();
+fn an_executable_wrapper_is_the_launcher() {
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &GRADLE_WRAPPER).unwrap();
     let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
     assert_eq!(launcher.value, "gradlew");
     assert_eq!(launcher.source, settings::Source::Project);
-    let listed: Vec<(&str, &str)> = launcher
-        .from
-        .iter()
-        .map(|o| (o.path.as_str(), o.sha256.as_str()))
-        .collect();
     assert_eq!(
-        listed,
+        hashes(launcher),
         [
             (
                 "gradlew",
-                "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf"
+                Some("a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf")
             ),
             (
                 "gradle/wrapper/gradle-wrapper.jar",
-                "fcab7fcc2b4cffd9bb45003bfc2e468a04ef6f77ca8200a7341f027631584d25"
+                Some("fcab7fcc2b4cffd9bb45003bfc2e468a04ef6f77ca8200a7341f027631584d25")
             ),
             (
                 "gradle/wrapper/gradle-wrapper.properties",
-                "f242b423941d738b3999ac3afb72f76df36f9c0f767a29cc46e5a3e367c8296d"
+                Some("f242b423941d738b3999ac3afb72f76df36f9c0f767a29cc46e5a3e367c8296d")
             )
         ]
     );
@@ -1027,39 +1054,102 @@ fn a_trusted_gradle_run_uses_the_checkout_s_wrapper() {
     assert_eq!(rules.args, [("--build-tool", "Gradle".to_owned())]);
     assert!(settings.iter().all(|s| s.name != "java.buildInputs"));
 
-    // Without the jar the wrapper cannot run, so the PATH's gradle does.
-    let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper[..1]).unwrap();
-    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
-    assert_eq!(launcher.value, "gradle");
-    assert_eq!(launcher.source, settings::Source::Default);
-    assert!(rules.generated.is_empty());
-}
-
-/// #1510: Maven's wrapper is `mvnw` and every file of `.mvn/wrapper/`.
-#[test]
-fn a_trusted_maven_run_uses_the_checkout_s_wrapper() {
-    let (settings, rules) = java_in(
-        &[("pom.xml", "x")],
-        &[
-            ("mvnw", b"#!/bin/sh\n"),
-            (
-                ".mvn/wrapper/maven-wrapper.properties",
-                b"distributionUrl=x\n",
-            ),
-            (".mvn/wrapper/maven-wrapper.jar", b"PK"),
-        ],
-    )
-    .unwrap();
+    let maven: [(&str, &[u8]); 3] = [
+        ("mvnw", b"#!/bin/sh\n"),
+        (
+            ".mvn/wrapper/maven-wrapper.properties",
+            b"distributionUrl=x\n",
+        ),
+        (".mvn/wrapper/maven-wrapper.jar", b"PK"),
+    ];
+    let (settings, rules) = java_in(&[("pom.xml", "x")], &maven).unwrap();
     let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
     assert_eq!(launcher.value, "mvnw");
-    let listed: Vec<&str> = launcher.from.iter().map(|o| o.path.as_str()).collect();
-    assert_eq!(listed, ["mvnw", ".mvn/wrapper/maven-wrapper.properties"]);
-    // The run is in the checkout (#1528): nothing is supplied.
+    let listed: Vec<(&str, bool)> = hashes(launcher)
+        .into_iter()
+        .map(|(path, sha)| (path, sha.is_some()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("mvnw", true),
+            (".mvn/wrapper/maven-wrapper.properties", true),
+            (".mvn/wrapper/maven-wrapper.jar", true)
+        ]
+    );
     assert!(rules.generated.is_empty(), "{:?}", rules.generated);
-    let (settings, _) = java_in(&[("pom.xml", "x")], &[("mvnw", b"#!/bin/sh\n")]).unwrap();
-    assert_eq!(named(&settings, settings::JAVA_BUILD_LAUNCHER).value, "mvn");
+    let (settings, _) = java_in(&[("pom.xml", "x")], &maven[..2]).unwrap();
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "mvnw");
+    assert_eq!(
+        hashes(launcher)[2],
+        (".mvn/wrapper/maven-wrapper.jar", None)
+    );
     // A Maven build reads no Gradle toolchain.
     assert!(settings.iter().all(|s| s.name != settings::JAVA_TOOLCHAIN));
+}
+
+/// #1528, case 2: upstream runs an executable script whatever its companions, so one missing a
+/// file it needs refuses, typed and named, instead of a plan that says PATH while the build
+/// runs an incomplete wrapper.
+#[test]
+fn an_executable_wrapper_missing_a_companion_refuses() {
+    for (files, checkout, absent) in [
+        (
+            [("build.gradle", "x")],
+            &GRADLE_WRAPPER[..2],
+            "gradle/wrapper/gradle-wrapper.properties is absent",
+        ),
+        (
+            [("build.gradle", "x")],
+            &GRADLE_WRAPPER[..1],
+            "gradle/wrapper/gradle-wrapper.jar and gradle/wrapper/gradle-wrapper.properties are absent",
+        ),
+        (
+            [("pom.xml", "x")],
+            &[("mvnw", &b"#!/bin/sh\n"[..])][..],
+            ".mvn/wrapper/maven-wrapper.properties is absent",
+        ),
+    ] {
+        let error = java_in(&files, checkout).unwrap_err().to_string();
+        assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+        assert!(
+            error.contains("is executable, so scip-java runs it"),
+            "{error}"
+        );
+        assert!(error.contains(absent), "{error}");
+        assert!(error.contains("incomplete wrapper"), "{error}");
+    }
+}
+
+/// #1528, case 3: a script that is not executable is not the wrapper, complete or not: upstream
+/// runs the build tool on the PATH, and the plan says so. So does a checkout with no script.
+#[test]
+fn a_wrapper_that_is_not_executable_leaves_the_path_tool() {
+    for checkout in [&GRADLE_WRAPPER[..], &GRADLE_WRAPPER[..1]] {
+        let (settings, rules) = java_in_mode(&[("build.gradle", "x")], checkout, 0o644).unwrap();
+        let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+        assert_eq!(launcher.value, "gradle");
+        assert_eq!(launcher.source, settings::Source::Default);
+        assert!(launcher.from.is_empty());
+        assert!(
+            launcher.detail.contains("gradlew is not executable"),
+            "{}",
+            launcher.detail
+        );
+        assert!(rules.generated.is_empty());
+    }
+    let (settings, _) =
+        java_in_mode(&[("pom.xml", "x")], &[("mvnw", b"#!/bin/sh\n")], 0o644).unwrap();
+    assert_eq!(named(&settings, settings::JAVA_BUILD_LAUNCHER).value, "mvn");
+    let (settings, _) = java_in(&[("build.gradle", "x")], &[]).unwrap();
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "gradle");
+    assert!(
+        launcher.detail.contains("has no gradlew"),
+        "{}",
+        launcher.detail
+    );
 }
 
 /// #1510: a named pipe where a wrapper file belongs refuses at once instead of blocking the

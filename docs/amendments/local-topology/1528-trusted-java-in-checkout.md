@@ -26,15 +26,39 @@ Every other row, and restricted scip-java, is unchanged.
      from config.
    - scip-java gets `--targetroot <run>/tmp/scip-targetroot`, so its own intermediate files stay
      in the run's private `tmp/`, not under the checkout's `build/` or `target/`.
-   - The build writes its output where it always does: `build/`, `target/`, `.gradle/` and a
-     configured `buildDir`. That is the user's normal build state. Trellis neither cleans nor
-     relies on it, and writes nothing else in the checkout.
+   - **The build cleans first.** Pinned scip-java's default build runs Gradle's `clean`
+     (`clean scipPrintDependencies scipCompileAll`, `GradleBuildTool.kt:96`) or Maven's
+     `clean verify` (`MavenBuildTool.kt:47–50`). So a trusted Java run runs the build tool's
+     `clean` in the checkout: existing build outputs (`build/`, `target/`, a configured
+     `buildDir`) are removed and rebuilt, as running scip-java yourself would. Trellis does not
+     change those arguments.
+   - The build then writes its output where it always does: `build/`, `target/`, `.gradle/` and
+     a configured `buildDir`. Trellis itself deletes nothing in the checkout, relies on nothing
+     the build leaves there, and writes nothing else in it.
 2. **Nothing is supplied.** Amendment #1510 item 6's *The wrapper* supply and *The build
    inputs* (`java.buildInputs`, the search, its bounds and its `generatedConfig` entries) are
-   withdrawn: the build reads the checkout. The wrapper is still detected for
-   `java.buildLauncher`, read as #1510 reads it, and its files are listed with their SHA-256 in
-   that setting's `from`, so `planSha256` still binds the launcher a manual run approved. The
-   plan's `generatedConfig` for this row is empty.
+   withdrawn: the build reads the checkout. The plan's `generatedConfig` for this row is empty.
+   - **The launcher (supervisor ruling, 2026-12-04).** `java.buildLauncher` follows pinned
+     scip-java 0.14.2's own rule exactly. Upstream runs the checkout's `gradlew` or `mvnw` iff
+     it is a regular file and executable (`Files.isRegularFile(…) && Files.isExecutable(…)`,
+     `GradleBuildTool.kt:82` and `MavenBuildTool.kt:25`), and otherwise `gradle` or `mvn`, and
+     never checks the wrapper's other files.
+     - An executable script names the launcher. Its SHA-256 and its companions' are in the
+       setting's `from`, so `planSha256` binds them: Gradle's
+       `gradle/wrapper/gradle-wrapper.jar` and `gradle-wrapper.properties`, Maven's
+       `.mvn/wrapper/maven-wrapper.properties`, and Maven's optional
+       `.mvn/wrapper/maven-wrapper.jar`, listed with a `null` hash when absent.
+     - An executable script missing a required companion refuses with
+       `producer_config_unresolved`, naming the absent files: the build would run an
+       incomplete wrapper.
+     - A script that is not executable is not the wrapper. The `gradle` or `mvn` on the declared
+       `PATH` runs the build, the setting says so, and the plan resolves, hashes and lists that
+       tool in `runtimeExecutables`, as it does when there is no script; without one it is
+       `producer_unavailable`.
+     - A script that is not a regular file, or a symlink that leaves the checkout, refuses as in
+       #1510.
+     This supersedes #1510 item 6's rule, which chose the PATH tool whenever a companion was
+     absent and made the supplied copy executable.
 3. **Binding: capture before, verify after.** In the same native-reader snapshot that checks
    the head is the run's `sourceRevision`, the run takes the captured tree: every retained
    document, and every retained config and dependency input, by length and SHA-256; an input

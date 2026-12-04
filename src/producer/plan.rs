@@ -488,9 +488,11 @@ pub(crate) fn settings_for(
 }
 
 /// What scip-java's settings select at run time (#1510): the JDK of a declared Gradle
-/// toolchain, and the `gradle` or `mvn` on the declared PATH when the checkout has no wrapper.
-/// Other producers' settings select nothing here.
-fn java_runtime(
+/// toolchain, and the `gradle` or `mvn` on the declared PATH whenever `java.buildLauncher` says
+/// scip-java runs it (#1528): the checkout has no wrapper script, or one that is not executable.
+/// That tool is resolved, hashed and listed in `runtimeExecutables`, or the plan is
+/// `producer_unavailable`. Other producers' settings select nothing here.
+pub(crate) fn java_runtime(
     settings: &[Setting],
     declared: &Declared,
     resolution: &mut Resolution,
