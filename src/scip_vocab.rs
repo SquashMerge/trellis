@@ -16,6 +16,14 @@ pub(crate) fn hexhash(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+/// The `ToolInfo.name` a producer writes into its artifact's metadata: its id, except Pyrefly,
+/// which names its SCIP writer `scip-pyrefly` (#1506).
+pub fn scip_tool_name(producer_id: &str) -> &str {
+    match producer_id {
+        "pyrefly" => "scip-pyrefly",
+        other => other,
+    }
+}
 pub(crate) fn admission(s: &str) -> ScipCaptureError {
     ScipCaptureError::InvalidAdmission(s.into())
 }

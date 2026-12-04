@@ -699,7 +699,7 @@ fn context_profile_uses_only_supported_real_run_authority() {
     for (name, producer) in [
         ("scip-java", ProducerName::ScipJava),
         ("scip-typescript", ProducerName::ScipTypescript),
-        ("scip-python", ProducerName::ScipPython),
+        ("pyrefly", ProducerName::Pyrefly),
         ("rust-analyzer", ProducerName::RustAnalyzer),
     ] {
         let descriptor = run(name, "trusted");
@@ -716,7 +716,7 @@ fn context_profile_uses_only_supported_real_run_authority() {
                 .is_ok()
         );
     }
-    let restricted = run("scip-python", "restricted");
+    let restricted = run("pyrefly", "restricted");
     assert_eq!(
         restricted.context_profile().unwrap().unwrap().trust,
         TrustProfile::Restricted

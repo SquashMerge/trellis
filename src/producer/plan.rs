@@ -112,6 +112,8 @@ pub struct Basis {
     pub dependency_hash: String,
     pub documents: u64,
     pub requested_documents: u64,
+    /// The paths of the documents in the producer's languages, in inventory order.
+    pub requested_paths: Vec<String>,
     pub inputs: RetainedInputs,
 }
 
@@ -121,6 +123,7 @@ pub fn read_basis(reader: &NativeReader<'_>, languages: &[&str]) -> Result<Basis
     let header = reader.header()?;
     let mut hasher = SourceManifestHasher::new(&header.source_set.id);
     let (mut documents, mut requested) = (0_u64, 0_u64);
+    let mut requested_paths = Vec::new();
     let mut inventory = reader.inventory()?;
     while let Some(document) = inventory.next_document()? {
         hasher.push(
@@ -129,7 +132,10 @@ pub fn read_basis(reader: &NativeReader<'_>, languages: &[&str]) -> Result<Basis
             &document.content_hash,
         );
         documents += 1;
-        requested += u64::from(languages.contains(&document.key.language.as_str()));
+        if languages.contains(&document.key.language.as_str()) {
+            requested += 1;
+            requested_paths.push(document.key.path.clone());
+        }
     }
     Ok(Basis {
         source_set_id: header.source_set.id,
@@ -141,6 +147,7 @@ pub fn read_basis(reader: &NativeReader<'_>, languages: &[&str]) -> Result<Basis
         dependency_hash: header.revision.dependency_hash,
         documents,
         requested_documents: requested,
+        requested_paths,
         inputs: RetainedInputs::read(reader)?,
     })
 }
@@ -442,11 +449,12 @@ pub fn build_data_key(prepared: &Prepared) -> Option<String> {
 pub(crate) fn settings_for(
     row: Row,
     rules: &mut Rules,
-    inputs: &RetainedInputs,
+    basis: &Basis,
     workspace: &Path,
     overrides: &Overrides,
 ) -> Result<Vec<Setting>> {
-    use super::ProducerName::{RustAnalyzer, ScipJava, ScipPython, ScipTypescript};
+    let inputs = &basis.inputs;
+    use super::ProducerName::{Pyrefly, RustAnalyzer, ScipJava, ScipTypescript};
     match row.target {
         Target::Real(ScipTypescript) => {
             let project =
@@ -457,7 +465,11 @@ pub(crate) fn settings_for(
         Target::Real(RustAnalyzer) => {
             super::settings::rust(rules, inputs, overrides.cargo_features.as_deref())
         }
-        Target::Real(ScipPython) => super::settings::python(rules, inputs, row.trust, overrides),
+        Target::Real(Pyrefly) => {
+            let settings = super::settings::python(rules, inputs, row.trust, overrides)?;
+            super::settings::pyrefly_module_names(rules, &basis.requested_paths)?;
+            Ok(settings)
+        }
         Target::Real(ScipJava) => {
             super::settings::java(rules, inputs, row.trust, overrides.java_build_tool)
         }
@@ -483,7 +495,7 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
     let settings = settings_for(
         row,
         &mut rules,
-        &basis.inputs,
+        &basis,
         Path::new(store.workspace_root()),
         &request.settings,
     )?;
@@ -593,7 +605,7 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 }
                 match (&pin, &base) {
                     (Some(pin), Ok(_))
-                        if target == Target::Real(super::ProducerName::ScipPython)
+                        if target == Target::Real(super::ProducerName::Pyrefly)
                             && trust == TrustProfile::Trusted =>
                     {
                         availability(&detect::resolve(target, trust, pin, &declared, None, stub))

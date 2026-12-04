@@ -20,6 +20,8 @@ scip-java alone is 128 MB. Under the [T00 threat model](../../local-topology.md#
 ## Mechanics
 
 - **Profile digest.** `semanticProducers[].executableHash` uses the contract's empty-prefix rule: the lowercase-hex SHA-256 of the exact executable bytes, with no domain. For a single-file producer (scip-java's standalone launcher, rust-analyzer), the executable is the installed file, whose plain SHA-256 equals the recorded `artifactDigest`. For an npm-distributed producer (scip-typescript, scip-python), the executable bytes are the registry tarball whose `sha512-` integrity is the recorded `artifactDigest`.
+
+  *Amended by [#1506: Pyrefly replaces scip-python as the Python producer](../../amendments/0017-conformance-corpus-storage-and-producers/1506-pyrefly-replaces-scip-python.md).*
 - **Pinned capture.** A capture row carries exactly one of `file` (stored bytes) or `pinned`, in the form `"<profile path relative to the repository>#<entry name>"`. Only kinds `executable` and `toolchain` may be pinned. The profile must lie under `docs/semantic-evidence/hardware/`. An executable pin names a `semanticProducers[].name` and matches its `executableHash`. A toolchain pin names a `toolchains[].name` and matches its `toolchainHash`.
 - **Checking.** The checker loads the named profile entry and requires its recorded digest to equal the capture's `hash`. It reads no producer bytes. These failures reject the fixture with the existing identity codes: a missing profile, a missing entry, a digest mismatch, or a pin outside the hardware directory. A verified pinned capture satisfies the captured-executable and captured-toolchain checks exactly as a stored one does.
 - **Toolchain entries.** The profile records no toolchain digests yet. Each corpus PR that pins a toolchain adds its `toolchains[]` entry.
@@ -37,6 +39,8 @@ Example and existing fixtures that store their bytes are unaffected.
 4. **unsupported.** It is no longer 20 per-anchor outcomes. It is a native-capability requirement: each language's corpus has at least one document that declares a native measurement family unavailable and carries producer facts in that document. `unsupported` is a per-document native property, so 20 anchors from one file would be padding by construction. The producer facts need not join in the unavailable family, and no per-anchor `unsupported` assertion is required. The checker counts `unsupported` by distinct document and revision, with a floor of one.
 5. **alias.** A reference at the alias name that resolves to the original declaration counts toward the alias role. It is authored at the measured alias name with roles `definition` and `alias` and the original declaration as its target. Python alias is not applicable to the floor, because `from m import a as b` gives no exact alias anchor. Java alias stays exempt, as in contract v1.
 6. **Position encoding.** Each fixture pins its producer's position encoding in `producers[].positionEncoding`, because SCIP indexes leave it unset. The trial observed UTF-16 code units for scip-typescript, scip-python and scip-java (`utf16`), and UTF-8 bytes for rust-analyzer (`utf8`). The checker already rejects a semantic anchor whose encoding differs from its producer's.
+
+   *Amended by [#1506: Pyrefly replaces scip-python as the Python producer](../../amendments/0017-conformance-corpus-storage-and-producers/1506-pyrefly-replaces-scip-python.md).*
 
 Everything else is unchanged: resolved, proven-external, callable-value negatives, the other reference roles, measured calls, scenarios, and type relationships for Java, JavaScript and Python.
 
@@ -117,6 +121,8 @@ Amendment 1's alias floor remains required for JavaScript and Rust, exempt for J
 Item 5 pinned one rust-analyzer hash, the `aarch64-apple-darwin` binary, so `trellis producer status`, `plan` and `run` refused a correct 1.98.1 install on the Linux targets 0.1 ships for.
 
 1. **Per-target pins.** rust-analyzer is pinned by one hash for each of `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. They are recorded in `targetPins` on its `semanticProducers[]` entry, an optional list of `{target, executableHash}` with unique targets. The entry's `executableHash` stays the reference host's value, and the `aarch64-apple-darwin` pin equals it. Fixture pins and the toolkit keep reading `executableHash`.
+
+   *Amended by [#1506: Pyrefly replaces scip-python as the Python producer](../../amendments/0017-conformance-corpus-storage-and-producers/1506-pyrefly-replaces-scip-python.md).*
 2. **Selection.** Trellis selects the pin of the host's target. The strict hash check is unchanged. A target with no pin is refused as `producer_unavailable: no rust-analyzer pin for target <target>`. The descriptor of a run records the selected hash, so `Producer.executableHash` names the bytes that ran. `trellis producer pickup` still checks the artifact's tool name and version, not a binary; on a target with no pin it records the reference host's value. Admission accepts only the host target's hash, or that reference value on a target with no pin, so a descriptor written on another target is refused with `producer profile pin`.
 
    *Amended by [#1498: a target pin records the version its binary reports](../../amendments/0017-conformance-corpus-storage-and-producers/1498-per-target-version.md).*
@@ -145,6 +151,8 @@ A rust-analyzer re-pin now records every target. `scip-java`'s launcher hash sta
 Amendment 6 pinned one rust-analyzer hash for each target but kept one version text, the one the `aarch64-apple-darwin` binary reports. A binary pinned for another target can report a different text for the same release, and the artifact it writes carries that text in `ToolInfo.version`. Its hash verified, and its batch was then refused as `invalid_artifact: tool binding`.
 
 1. **Recorded version.** When Trellis runs a producer whose executable it verified against the pinned hash (`producerExecutable` is observed: rust-analyzer and scip-java), the descriptor's `producer.version` is the `ToolInfo.version` of the artifact that executable wrote, or the pin's `version` when the artifact carries none. The descriptor and the artifact agree by construction.
+
+   *Amended by [#1506: Pyrefly replaces scip-python as the Python producer](../../amendments/0017-conformance-corpus-storage-and-producers/1506-pyrefly-replaces-scip-python.md).*
 2. **The pin is unchanged.** The executable hash stays the qualification gate, and the profile's shape and values do not change. The entry's `version` stays the reference host's capture: it names the toolchain to run, and it is the version of every batch item 1 does not cover.
 3. **Admission.** For a descriptor of item 1, every `producer` field except `version` must equal the pin exactly, the hash being the host target's; `version` must be non-empty. Every other descriptor (an external batch, an owner pickup, a run verified another way) must still equal the pin in every field. The artifact check of tool name and version against the descriptor is unchanged for every batch.
 

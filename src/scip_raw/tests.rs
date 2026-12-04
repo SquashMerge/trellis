@@ -938,6 +938,49 @@ fn scip_metadata_and_tool_context_reject_mismatches() {
         }
     }
 }
+/// #1506: Pyrefly names its SCIP writer `scip-pyrefly`; that name, and only it, binds to the
+/// producer id `pyrefly`. Every other producer's tool name is its id.
+#[test]
+fn pyrefly_tool_name_binds_to_its_producer_id() {
+    let doc = base_doc(vec![], 1);
+    let decode = |producer: &str, tool_name: &str| {
+        let tool = [message(1, tool_name.as_bytes()), message(2, b"1.0.0")].concat();
+        let metadata = [vec![0x20, 1], message(2, &tool)].concat();
+        let bytes = [message(1, &metadata), doc.clone()].concat();
+        let source = b"function f(){g();}\n";
+        let input = AuthenticatedScipInput {
+            artifact_hash: sha(&bytes),
+            artifact_bytes: &bytes,
+            producer_id: producer.into(),
+            profile_id: "synthetic-test-profile".into(),
+            profile_languages: vec!["javascript".into()],
+            source_set_id: "app".into(),
+            source_revision: "r1".into(),
+            source_manifest_hash: "pinned-source".into(),
+            decoder_version: DECODER_VERSION,
+            completion: Completion::Complete,
+            exclusions: vec![],
+            project_root_uri: "file:///synthetic".into(),
+            producer_version: "1.0.0".into(),
+            position_encoding: 1,
+            protocol_version: 0,
+            text_document_encoding: 1,
+            documents: vec![AuthenticatedScipDocument {
+                language: "javascript".into(),
+                relative_path: "src/A.js".into(),
+                source_bytes: source,
+                content_hash: sha(source),
+            }],
+        };
+        decode_authenticated(&input, &Arc::new(AtomicBool::new(false)))
+    };
+    let refused = |result: Result<CapturedScipInventory, ScipCaptureError>| matches!(result, Err(ScipCaptureError::InvalidArtifact(reason)) if reason == "tool binding");
+    decode("pyrefly", "scip-pyrefly").expect("Pyrefly's own tool name");
+    assert!(refused(decode("pyrefly", "pyrefly")));
+    assert!(refused(decode("pyrefly", "scip-python")));
+    assert!(refused(decode("scip-test", "scip-pyrefly")));
+    decode("scip-test", "scip-test").expect("any other producer's id");
+}
 #[test]
 fn scip_document_source_and_encoding_bindings() {
     let source = b"function f(){g();}\n";

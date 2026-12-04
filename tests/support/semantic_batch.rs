@@ -339,7 +339,7 @@ impl BatchFixture {
         metadata.project_root = format!("file://{}", self.root.display());
         metadata.text_document_encoding = EnumOrUnknown::from_i32(1);
         let mut tool = scip::types::ToolInfo::new();
-        tool.name = self.producer.name.clone();
+        tool.name = trellis::scip_admission::scip_tool_name(&self.producer.name).into();
         tool.version = self.producer.version.clone();
         metadata.tool_info = Some(tool).into();
         index.metadata = Some(metadata).into();
