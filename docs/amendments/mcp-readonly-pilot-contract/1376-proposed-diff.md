@@ -3,7 +3,7 @@
 - **Issue:** [#1376](https://github.com/SquashMerge/trellis/issues/1376)
 - **Owner ruling:** part 2 is a `patch` input on `trellis_rules_diff`, not a new tool; the MCP 16 KiB request line is unchanged; a patch that does not apply is a new failure code, `patch_conflict`, on this tool only (owner, 2026-12-03)
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1376 rulings (part 2 as a `patch` input on `trellis_rules_diff` and `trellis rules diff --patch`; design questions 2–12 as recommended), with the review-time refinements (base64 CLI transport, ignore-file refusal, server-owned diagnostics) confirmed in review, as confirmed in Prime's source review.
 - **Amends:** [MCP read-only pilot: first-release wire contract](../../mcp-readonly-pilot-contract.md#mcp-read-only-pilot-first-release-wire-contract), [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129)
 
 `toolVersion` is **45** (previously 42, #1273; 43 and 44 are taken by changes in flight).
