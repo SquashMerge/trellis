@@ -85,11 +85,13 @@
    errors. A run that exits 1 is a success only when the index exists and names a document;
    Pyrefly also exits 1 on an error of its own, which leaves no index or only its metadata, and
    that is `producer_failed`. Every other non-zero exit is `producer_failed`, as before.
-8. **Accepted gap.** On a 1,100-file project Pyrefly admits more internal and external uses
-   than scip-python and leaves far fewer unresolved, but resolves 2.9% fewer internal calls,
-   because it cannot resolve imports of an uninstalled uv workspace member; the owner accepted
-   that gap on 2026-12-04, with the follow-up in
-   [#1516](https://github.com/SquashMerge/trellis/issues/1516).
+8. **Accepted gap, since closed.** Before item 5's declared roots, Pyrefly on a 1,100-file
+   project admitted more internal and external uses than scip-python and left far fewer
+   unresolved, but resolved 2.9% fewer internal calls, because it could not resolve imports of
+   an uninstalled uv workspace member; the owner accepted that gap on 2026-12-04, with the
+   follow-up in [#1516](https://github.com/SquashMerge/trellis/issues/1516). With the
+   workspace members as module roots, the same tree admits 11% more internal calls than
+   scip-python (90,707 against 81,745), so the gap no longer occurs there.
 9. **scip-python is retired.** Its hardware-profile row, producer id, install command and
    profile rows are removed. Pre-release, nothing is migrated: Python evidence is produced by
    Pyrefly from the next run, and a `producers.toml` table for `scip-python` names an unknown
