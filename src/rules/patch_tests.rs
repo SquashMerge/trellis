@@ -365,3 +365,81 @@ fn a_cli_patch_arrives_as_base64_within_the_bound() {
         assert_eq!(error.to_string(), expected);
     }
 }
+
+/// Prime and trellisbot review: each hunk's new side must start where its old side does,
+/// moved by the earlier hunks' added and removed lines, in old-side order without overlap.
+/// Git 2.54's `git apply --check` (each case checked by hand) rejects only the overlap: it
+/// ignores new-side numbers and searches each hunk with an offset, so it accepts the
+/// others. The parser has no offset search and refuses every inconsistent header, as a located
+/// `invalid_request`: the header contradicts itself whatever the pinned bytes are, so it is
+/// not a `patch_conflict`, which says the patch does not apply at the head.
+#[test]
+fn hunk_new_sides_follow_their_old_sides_and_the_earlier_hunks() {
+    const BASE: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+    let section =
+        |hunks: &str| format!("diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n{hunks}");
+    // Controls git accepts: two replacements, and an insertion before a deletion, whose second
+    // hunk's new side is moved by the first's two added lines.
+    let replaced = section("@@ -1,2 +1,2 @@\n-l1\n+L1\n l2\n@@ -6,3 +6,3 @@\n l6\n-l7\n+L7\n l8\n");
+    assert_eq!(
+        parse(&replaced).unwrap().files[0]
+            .apply(Some(BASE))
+            .unwrap(),
+        "L1\nl2\nl3\nl4\nl5\nl6\nL7\nl8\nl9\n"
+    );
+    let moved = section("@@ -2,2 +2,4 @@\n l2\n+i\n+j\n l3\n@@ -6,3 +8,2 @@\n l6\n-l7\n l8\n");
+    assert_eq!(
+        parse(&moved).unwrap().files[0].apply(Some(BASE)).unwrap(),
+        "l1\nl2\ni\nj\nl3\nl4\nl5\nl6\nl8\nl9\n"
+    );
+    // A zero-context insertion and deletion: `-N,0` after line N, `+N,0` likewise.
+    let zero = section("@@ -1,0 +2,2 @@\n+i\n+j\n@@ -3 +4,0 @@\n-l3\n");
+    assert_eq!(
+        parse(&zero).unwrap().files[0].apply(Some(BASE)).unwrap(),
+        "l1\ni\nj\nl2\nl4\nl5\nl6\nl7\nl8\nl9\n"
+    );
+    let disagrees = "hunk new-side position disagrees with its old side and the earlier hunks";
+    for (hunks, line, reason) in [
+        // Prime's case: two replacements both claiming new line 1 (git accepts it).
+        (
+            "@@ -1,2 +1,2 @@\n-l1\n+L1\n l2\n@@ -6,3 +1,3 @@\n l6\n-l7\n+L7\n l8\n",
+            8,
+            disagrees,
+        ),
+        // The same without context (git accepts it with --unidiff-zero).
+        (
+            "@@ -1 +1 @@\n-l1\n+L1\n@@ -3 +1 @@\n-l3\n+L3\n",
+            7,
+            disagrees,
+        ),
+        // A new side far from the old (git accepts it).
+        ("@@ -1,2 +999,2 @@\n-l1\n+L1\n l2\n", 4, disagrees),
+        // A second hunk's new side not moved by the first's added lines.
+        (
+            "@@ -2,2 +2,4 @@\n l2\n+i\n+j\n l3\n@@ -6,3 +6,2 @@\n l6\n-l7\n l8\n",
+            9,
+            disagrees,
+        ),
+        // Hunks out of old-side order (git accepts them, by offset search).
+        (
+            "@@ -6,3 +6,3 @@\n l6\n-l7\n+L7\n l8\n@@ -1,2 +1,2 @@\n-l1\n+L1\n l2\n",
+            9,
+            "hunks overlap or are out of order",
+        ),
+        // Overlapping hunks (git rejects them).
+        (
+            "@@ -1,3 +1,3 @@\n-l1\n+L1\n l2\n l3\n@@ -2,3 +2,3 @@\n l2\n-l3\n+L3\n l4\n",
+            9,
+            "hunks overlap or are out of order",
+        ),
+    ] {
+        assert_eq!(
+            message(parse(&section(hunks)).unwrap_err()),
+            format!("invalid_request: patch line {line}: {reason}"),
+            "{hunks:?}"
+        );
+    }
+    // A new file starts at `+1` after `-0,0`; a deleted one ends at `+0,0`.
+    assert!(parse("diff --git a/n.py b/n.py\nnew file mode 100644\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1,2 @@\n+a\n+b\n").is_ok());
+    assert!(parse("diff --git a/n.py b/n.py\ndeleted file mode 100644\n--- a/n.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n").is_ok());
+}

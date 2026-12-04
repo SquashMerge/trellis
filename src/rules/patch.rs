@@ -338,6 +338,9 @@ pub(crate) fn parse_patch(text: &str, max_bytes: usize) -> Result<Patch> {
         }
         // Hunks.
         let mut parsed = Vec::new();
+        // Lines added minus lines removed by this section's earlier hunks: where each hunk's
+        // new side must start, given where its old side does.
+        let mut delta: i64 = 0;
         while i < lines.len() && lines[i].starts_with("@@") {
             let number = i + 1;
             ensure!(
@@ -411,6 +414,18 @@ pub(crate) fn parse_patch(text: &str, max_bytes: usize) -> Result<Patch> {
                     refuse(number, "hunks overlap or are out of order")
                 );
             }
+            // The new side starts where the old side does, moved by the earlier hunks, with
+            // git's convention for an empty side (`-0,0` or `+0,0`, and `-N,0` or `+N,0`
+            // after line N).
+            ensure!(
+                start_index(new_start, new_count) as i64
+                    == start_index(old_start, old_count) as i64 + delta,
+                refuse(
+                    number,
+                    "hunk new-side position disagrees with its old side and the earlier hunks"
+                )
+            );
+            delta += new_count as i64 - old_count as i64;
             parsed.push(Hunk {
                 old_start,
                 old_count,

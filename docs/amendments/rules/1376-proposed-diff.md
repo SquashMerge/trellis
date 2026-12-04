@@ -29,8 +29,9 @@ trellis rules diff --format json --workspace /absolute/checkout --patch FILE
   A rename is the deletion of its old path and the addition of its new one, as the diff
   detects no renames. Git's C-quoted paths are decoded strictly and must be UTF-8 and
   well-formed checkout-relative paths. Binary patches, copies, mode-only changes, two
-  sections that change one path, hunks out of order, hunk counts that disagree with the
-  body, and any backslash line other than the exact `\ No newline at end of file` are
+  sections that change one path, hunks out of order or overlapping, a hunk whose new-side
+  start is not its old-side start moved by the earlier hunks' added and removed lines, hunk
+  counts that disagree with the body, and any backslash line other than the exact `\ No newline at end of file` are
   refused as `invalid_request`, naming the patch line.
 - **Bounds.** The patch is at most 16,384 bytes on the MCP tool, which the request line bounds
   too, and 524,288 (512 KiB) on the CLI, which reads no further. The CLI sends it to the
