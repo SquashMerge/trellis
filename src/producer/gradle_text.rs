@@ -5,18 +5,24 @@
 
 /// Two views of a build script.
 pub struct Masked {
-    /// Comments and triple-quoted strings blanked; single-line string literals kept, so a reader
+    /// Comments and multi-line strings blanked; single-line string literals kept, so a reader
     /// can take a literal argument.
     pub code_and_strings: String,
     /// Comments and every string blanked: what is code. A reader finds a call or an assignment
     /// here, so text inside a comment or a string never counts.
     pub code: String,
+    /// A Groovy `/` that could open a slashy string (`/.../`), which the pass cannot tell from
+    /// division. The views are uncertain from there, so a reader infers no literal at all.
+    pub uncertain: bool,
 }
 
 /// The views of `text`, a `build.gradle` (`kotlin` false) or a `build.gradle.kts` script.
 /// Comments are `//` to the end of the line and `/* ... */`, nested in Kotlin. Strings are
-/// `"""..."""`, Groovy's `'''...'''`, and `"..."` or `'...'` with backslash escapes, which end
-/// at the line's end. The pass is one linear scan, so it is bounded by the script's size.
+/// `"""..."""`, Groovy's `'''...'''` and dollar-slashy `$/.../$`, and `"..."` or `'...'` with
+/// backslash escapes, which end at the line's end. A Groovy `/` where an expression may start (at
+/// the start of a line, or after an operator, a separator or an opening bracket) could open a
+/// slashy string, so the views are [`Masked::uncertain`] from there. The pass is one linear scan,
+/// so it is bounded by the script's size.
 pub fn mask(text: &str, kotlin: bool) -> Masked {
     let bytes = text.as_bytes();
     let mut with_strings = bytes.to_vec();
@@ -29,6 +35,15 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
         }
     };
     let starts = |at: usize, token: &[u8]| bytes[at..].starts_with(token);
+    // The end of the span from `at` closed by `close` after `open_len` bytes, or the script's
+    // end when nothing closes it.
+    let closed = |at: usize, open_len: usize, close: &[u8]| {
+        bytes[at + open_len..]
+            .windows(close.len())
+            .position(|window| window == close)
+            .map_or(bytes.len(), |n| at + open_len + n + close.len())
+    };
+    let mut uncertain = false;
     let mut at = 0;
     while at < bytes.len() {
         if starts(at, b"//") {
@@ -57,14 +72,20 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
             blank(&mut code, at, end);
             at = end;
         } else if starts(at, b"\"\"\"") || (!kotlin && starts(at, b"'''")) {
-            let quote = &bytes[at..at + 3];
-            let end = bytes[at + 3..]
-                .windows(3)
-                .position(|window| window == quote)
-                .map_or(bytes.len(), |n| at + 3 + n + 3);
+            let end = closed(at, 3, &bytes[at..at + 3]);
             blank(&mut with_strings, at, end);
             blank(&mut code, at, end);
             at = end;
+        } else if !kotlin && starts(at, b"$/") {
+            // Groovy's dollar-slashy string: `$/` opens it unambiguously, `/$` closes it.
+            let end = closed(at, 2, b"/$");
+            blank(&mut with_strings, at, end);
+            blank(&mut code, at, end);
+            at = end;
+        } else if !kotlin && bytes[at] == b'/' && may_start_expression(&bytes[..at]) {
+            // Possibly a slashy string, which only a parser could tell from division.
+            uncertain = true;
+            break;
         } else if bytes[at] == b'"' || bytes[at] == b'\'' {
             let quote = bytes[at];
             let mut end = at + 1;
@@ -84,5 +105,20 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
     Masked {
         code_and_strings: view(with_strings),
         code: view(code),
+        uncertain,
+    }
+}
+
+/// Whether an expression may start after `before`: at the start of the script or of a line, or
+/// after an operator, a separator or an opening bracket. After a name, a literal or a closing
+/// bracket, a `/` is division.
+fn may_start_expression(before: &[u8]) -> bool {
+    match before
+        .iter()
+        .rev()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r'))
+    {
+        None | Some(b'\n') => true,
+        Some(byte) => b"=([{,;:!&|?~+-*%<>^".contains(byte),
     }
 }

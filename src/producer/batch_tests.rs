@@ -852,3 +852,24 @@ fn names_a_document_reads_only_up_to_the_first_document() {
     honest.extend_from_slice(&[0x12, 0x03, 0x0a, 0x01, b'a']);
     assert!(batch::names_a_document(&write("honest.scip", &honest)));
 }
+
+/// #1510 (Prime2): a `buildDir` inside a dollar-slashy string is not code, and a possible slashy
+/// string makes the script uncertain, so no configured directory is inferred.
+#[test]
+fn slashy_strings_hide_or_disable_the_build_dir() {
+    let dollar = "def sample = $/\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/$\n\
+                  buildDir = 'out'\n";
+    assert_eq!(
+        batch::configured_build_dir(dollar, false),
+        Some("out".into())
+    );
+    let dollar_only = "def sample = $/\nbuildDir = 'unused'\n/$\n";
+    assert_eq!(batch::configured_build_dir(dollar_only, false), None);
+    let slashy = "def sample = /\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/\n\
+                  buildDir = 'out'\n";
+    assert_eq!(batch::configured_build_dir(slashy, false), None);
+    assert_eq!(
+        batch::configured_build_dir("def half = total / 2\nbuildDir = 'out'\n", false),
+        Some("out".into())
+    );
+}

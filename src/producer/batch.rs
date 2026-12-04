@@ -349,6 +349,10 @@ pub struct WrittenBatch {
 /// evaluated.
 pub fn configured_build_dir(text: &str, kotlin: bool) -> Option<String> {
     let masked = super::gradle_text::mask(text, kotlin);
+    // A possible slashy string makes the code uncertain: no configured directory is inferred.
+    if masked.uncertain {
+        return None;
+    }
     let mut found: Option<String> = None;
     for (code, line) in masked
         .code

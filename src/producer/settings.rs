@@ -1228,11 +1228,17 @@ fn java_toolchain(inputs: &RetainedInputs) -> Result<Setting> {
 
 /// The releases `JavaLanguageVersion.of(<N>)` or `JavaLanguageVersion.of("<N>")` name in the
 /// code of `text`, a Groovy or (`kotlin`) Kotlin build script. A call inside a comment or a
-/// string does not count ([`super::gradle_text::mask`]).
+/// string does not count, and a script the pass is uncertain about gives none
+/// ([`super::gradle_text::mask`]).
 pub fn toolchain_releases(text: &str, kotlin: bool) -> BTreeSet<u32> {
     const CALL: &str = "JavaLanguageVersion.of(";
     let masked = super::gradle_text::mask(text, kotlin);
     let mut out = BTreeSet::new();
+    // A possible slashy string makes the code uncertain, so no toolchain is inferred and the
+    // configured JAVA_HOME or the PATH's JDK runs the build.
+    if masked.uncertain {
+        return out;
+    }
     for (at, _) in masked.code.match_indices(CALL) {
         let argument = masked.code_and_strings[at + CALL.len()..].trim_start();
         let argument = argument.strip_prefix(['"', '\'']).unwrap_or(argument);

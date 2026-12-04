@@ -2248,3 +2248,36 @@ fn a_deep_empty_tree_spends_the_shared_entry_budget() {
     )
     .unwrap();
 }
+
+/// #1510 (Prime2): Groovy's dollar-slashy string is a string, and a `/` that could open a slashy
+/// string makes the script uncertain, so no toolchain is inferred at all.
+#[test]
+fn slashy_strings_hide_or_disable_the_toolchain() {
+    let releases = |text: &str| -> Vec<u32> {
+        settings::toolchain_releases(text, false)
+            .into_iter()
+            .collect()
+    };
+    let dollar = "def sample = $/\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/$\n\
+                  java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
+    assert_eq!(releases(dollar), [25]);
+    let slashy = "def sample = /\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/\n\
+                  java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
+    assert!(releases(slashy).is_empty());
+    // Division is not a slashy string.
+    let division = "def half = total / 2\nJavaLanguageVersion.of(25)\n";
+    assert_eq!(releases(division), [25]);
+    // Kotlin has no slashy strings.
+    assert_eq!(
+        settings::toolchain_releases("val x = 4 /\n2\nJavaLanguageVersion.of(21)", true)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [21]
+    );
+    // An uncertain root build file sets no toolchain, so JAVA_HOME or the PATH runs the build.
+    let (settings, _) = java_in(&[("build.gradle", slashy)], &[]).unwrap();
+    assert_eq!(
+        named(&settings, settings::JAVA_TOOLCHAIN).value,
+        Value::Null
+    );
+}
