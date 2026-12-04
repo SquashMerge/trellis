@@ -753,3 +753,56 @@ pub fn resolve(
     }
     Ok(resolution)
 }
+
+// --- rust-analyzer's resident driver (#1419) ---
+
+/// rust-analyzer's resident driver binary, beside `trellis`.
+pub const RUST_DRIVER_FILE: &str = "trellis-rust-analyzer-driver";
+/// The run record's notes when rust-analyzer keeps its batch command (#1419 design §7).
+pub const NO_DRIVER: &str = "resident: no driver";
+pub const NOT_QUALIFIED: &str = "resident: not qualified";
+
+/// The installed rust-analyzer driver: `trellis-rust-analyzer-driver` beside the running
+/// `trellis`, or, in a test-support build, `TRELLIS_TEST_RA_DRIVER`.
+fn installed_rust_driver() -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(path) = std::env::var_os("TRELLIS_TEST_RA_DRIVER") {
+        return Some(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(RUST_DRIVER_FILE))
+}
+
+/// The SHA-256 of a regular file, read without following its contents anywhere else.
+fn file_sha256(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Some(hex::encode(hash.finalize()))
+}
+
+/// rust-analyzer's installed resident driver and its SHA-256, when the pin's delta mode
+/// qualifies it for this target (#1419 A4), or the note of why it is not used. A test-support
+/// daemon's `TRELLIS_TEST_RA_DRIVER` stands in qualified. Nothing is executed.
+pub fn rust_resident_driver(
+    pin: &PinnedProducer,
+) -> std::result::Result<(PathBuf, String), &'static str> {
+    let path = installed_rust_driver().ok_or(NO_DRIVER)?;
+    let sha256 = file_sha256(&path).ok_or(NO_DRIVER)?;
+    let test_driver =
+        cfg!(feature = "test-support") && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some();
+    if !test_driver && !crate::producer_pin::rust_driver_qualified(pin, &sha256) {
+        return Err(NOT_QUALIFIED);
+    }
+    Ok((path, sha256))
+}

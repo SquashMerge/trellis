@@ -298,8 +298,22 @@ pub struct Synced {
     pub changed: Vec<String>,
     pub added: Vec<String>,
     pub deleted: Vec<String>,
+    /// Documents of other languages that changed, were added or were deleted, sorted: a build
+    /// script may read them (#1419).
+    pub others: Vec<String>,
     /// A config, dependency or generated file differs from the previous sync's.
     pub inputs_changed: bool,
+}
+
+impl Synced {
+    /// Whether the sync wrote or removed anything in the worktree.
+    pub fn touched(&self) -> bool {
+        !(self.changed.is_empty()
+            && self.added.is_empty()
+            && self.deleted.is_empty()
+            && self.others.is_empty()
+            && !self.inputs_changed)
+    }
 }
 
 /// Replace `path` with `bytes`, creating its private parents.
@@ -376,6 +390,8 @@ pub fn sync_server(
                     &mut synced.added
                 };
                 list.push(entry.path.to_owned());
+            } else {
+                synced.others.push(entry.path.to_owned());
             }
         }
         documents.insert(entry.path.to_owned(), value);
@@ -387,6 +403,8 @@ pub fn sync_server(
             remove_file(&worktree.join(path))?;
             if languages.contains(&language.as_str()) {
                 synced.deleted.push(path.clone());
+            } else {
+                synced.others.push(path.clone());
             }
         }
     }
@@ -428,6 +446,7 @@ pub fn sync_server(
     synced.changed.sort();
     synced.added.sort();
     synced.deleted.sort();
+    synced.others.sort();
     synced.manifest = ServerManifest {
         version: 1,
         revision: revision.to_owned(),
