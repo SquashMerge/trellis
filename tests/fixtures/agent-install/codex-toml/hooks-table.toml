@@ -1,0 +1,8 @@
+model = "gpt-5"
+
+[hooks]
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "notify"

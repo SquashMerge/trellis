@@ -164,6 +164,8 @@ The **Inspector** panel on the right shows the evidence for whatever you've sele
 
 `trellis mcp` is a read-only MCP server that talks over stdin and stdout. It needs no token, and it starts the daemon if it isn't running, so you don't need `serve` for it.
 
+**The quick way.** `trellis install --agents claude,codex` (or `cursor`, `copilot`, `opencode`) registers the server, adds a short Trellis usage block to the agent's instruction file and, with `--hooks`, the events hook below. It previews every change and asks first; `trellis uninstall` removes it again and `trellis doctor` checks it. See [Set up coding agents](agent-install.md) for what it writes for each client. The sections below do the same by hand.
+
 **Claude Code.** Put this in `.mcp.json` at the root of your repository. Replace
 both example paths with the absolute binary and checkout paths on your machine:
 
@@ -203,7 +205,7 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 
 Clients with MCP Events get Trellis's events pushed: evidence that became fresh, rules deviations that changed, and producers that need your attention. For a client without them, a prompt hook can add the same events to the agent's next prompt. `trellis events pending --session <id>` prints the events that session hasn't seen yet as short sentences, one per line, and then marks them delivered. With nothing new it prints nothing. Its first run for a session only registers it, so events from before then aren't reported. Sessions are kept in memory for an hour after their last poll. The command never starts the daemon and never starts a producer.
 
-**Claude Code.** Add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. The hook reads `session_id` from its JSON input with `jq`, and `|| true` makes sure a missing daemon never blocks your prompt:
+**Claude Code.** `trellis install --agents claude --hooks` adds this hook for you. By hand, add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. `--hook-input` reads `session_id` from the hook's JSON input on stdin, and `|| true` makes sure a missing daemon never blocks your prompt:
 
 ```json
 {
@@ -213,7 +215,7 @@ Clients with MCP Events get Trellis's events pushed: evidence that became fresh,
         "hooks": [
           {
             "type": "command",
-            "command": "/absolute/path/to/trellis events pending --session \"$(jq -r .session_id)\" --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "command": "/absolute/path/to/trellis events pending --hook-input --workspace /absolute/path/to/repo 2>/dev/null || true",
             "timeout": 10
           }
         ]
