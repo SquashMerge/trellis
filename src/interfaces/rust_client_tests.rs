@@ -554,9 +554,10 @@ fn borrowed<'a>(manifests: &'a [(&'static str, String)]) -> Vec<(&'static str, &
 /// package but the call's path may still name something else. Each case is a recognized call
 /// that `trellis_endpoints` still lists, is not proved, and gives no rule row, not even an
 /// unknown one: wildcard imports at the top level and in a function (of a crate module and of
-/// another crate), a raw-identifier module, grouped `self` imports, a module of the name
-/// anywhere in the crate, and edition 2015 crates, where a `use` path starts at the crate
-/// root.
+/// another crate), any glob whatever its path spells (a local `std` re-exporting another
+/// crate, and the standard library itself), a raw-identifier module, grouped `self` imports,
+/// a module of the name anywhere in the crate, and edition 2015 crates, where a `use` path
+/// starts at the crate root.
 #[test]
 fn an_undecided_client_binding_gives_no_rule_site_but_still_lists() {
     let fake = "pub mod ureq { pub fn get(_: &str) {} }\n";
@@ -595,6 +596,20 @@ fn an_undecided_client_binding_gives_no_rule_site_but_still_lists() {
             bound(&[(
                 "client/src/lib.rs",
                 "pub fn load() {\n    use sdk::prelude::*;\n    ureq::get(\"/api/items/42\");\n}\n",
+            )]),
+        ),
+        (
+            "a glob of a local `std` that re-exports another crate",
+            bound(&[(
+                "client/src/lib.rs",
+                "mod inner {\n    mod std { pub use reexports::*; }\n    use std::*;\n    pub fn load() { ureq::get(\"/api/items/42\"); }\n}\n",
+            )]),
+        ),
+        (
+            "a glob into the standard library",
+            bound(&[(
+                "client/src/lib.rs",
+                "use std::collections::*;\npub fn load() { ureq::get(\"/api/items/42\"); }\n",
             )]),
         ),
         (
@@ -665,12 +680,12 @@ fn an_undecided_client_binding_gives_no_rule_site_but_still_lists() {
         assert!(!found.calls[0].proved, "{case}");
         assert_eq!(rule_rows(&shot), Vec::<serde_json::Value>::new(), "{case}");
     }
-    // The control: the same call with nothing undecided is proved and a rule site, beside a
-    // glob into `std`, an `extern crate` of the package itself, and a test module's
-    // `use super::*`, whose test call is proved too.
+    // The control: the same call with nothing undecided is proved and a rule site, beside an
+    // `extern crate` of the package itself and a test module's `use super::*`, whose test
+    // call is proved too.
     let shot = bound(&[(
         "client/src/lib.rs",
-        "use std::collections::*;\nextern crate ureq;\npub fn load() { ureq::get(\"/api/items/42\"); }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn t() { ureq::get(\"/api/items/7\"); }\n}\n",
+        "extern crate ureq;\npub fn load() { ureq::get(\"/api/items/42\"); }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    fn t() { ureq::get(\"/api/items/7\"); }\n}\n",
     )]);
     let found = extract_keeping(
         &shot,

@@ -1,7 +1,7 @@
 # Amendment (#1274): Rust HTTP clients as endpoint client sites
 
 - **Issue:** [#1274](https://github.com/SquashMerge/trellis/issues/1274)
-- **Owner ruling:** Rust `reqwest`, `ureq` and `hyper` request builders are endpoint client sites, each gated on a proved external identity from the calling crate's own Cargo bindings (#1265); literal and `format!` URLs, an absolute URL by its path, the method from the builder or a literal `Method::X` (owner request 2026-11-20, recorded on [#1274](https://github.com/SquashMerge/trellis/issues/1274)). The gate applies to rules only: `trellis_endpoints` and the other #788 readers keep every call they show (owner ruling B, 2026-12-03). Supervisor rulings within it, 2026-12-03: the hyper forms below, with `http::Request`, `axum::http::Request`, hyper 0.14 `Client::get(uri.parse())` and `hyper-util` left out; `TRACE` is read as a method and `CONNECT` is not; a string method is read when it is exactly an uppercase method; `Method::from_bytes`, `from_str` and `.parse()` are unresolved. Supervisor ruling within it, 2026-12-04 (PR #1509 review): no Rust name resolution for the proof; it is withheld whenever the binding is not decided, by the conservative rule below.
+- **Owner ruling:** Rust `reqwest`, `ureq` and `hyper` request builders are endpoint client sites, each gated on a proved external identity from the calling crate's own Cargo bindings (#1265); literal and `format!` URLs, an absolute URL by its path, the method from the builder or a literal `Method::X` (owner request 2026-11-20, recorded on [#1274](https://github.com/SquashMerge/trellis/issues/1274)). The gate applies to rules only: `trellis_endpoints` and the other #788 readers keep every call they show (owner ruling B, 2026-12-03). Supervisor rulings within it, 2026-12-03: the hyper forms below, with `http::Request`, `axum::http::Request`, hyper 0.14 `Client::get(uri.parse())` and `hyper-util` left out; `TRACE` is read as a method and `CONNECT` is not; a string method is read when it is exactly an uppercase method; `Method::from_bytes`, `from_str` and `.parse()` are unresolved. Supervisor rulings within it, 2026-12-04 (PR #1509 review): no Rust name resolution for the proof; it is withheld whenever the binding is not decided, by the conservative rule below; any glob import around the call withholds it, whatever its path spells, except an inline module's `use super::*`.
 - **Date:** 2026-12-04
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Apps and HTTP interfaces: data and extraction (#784, #788)](../../architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788)
@@ -36,14 +36,17 @@ decided, so all of these must hold:
   it (`use a::reqwest`, `use x as reqwest`, `use a::reqwest::{self}`), `extern crate x as
   reqwest`, a binding of a local of that name, and any parse error, or a document with an
   evidence gap, whose text holds the name. A raw identifier (`r#reqwest`) counts by its name;
-- no scope around the call, from its block out to its file, holds a glob import (`use a::*`)
-  that could bring a module of the name into scope. A glob into `std`, `core` or `alloc` can't,
-  and nor can an inline module's `use super::*`, whose source is the module around it: that
-  module's own globs are around the same call.
+- no scope around the call, from its block out to its file, holds a glob import (`use a::*`),
+  which could bring a module of the name into scope. A glob's path proves nothing by its
+  spelling: `std`, `core` and `alloc` are names too, and a local `mod std { pub use x::*; }`
+  makes `use std::*` import another crate's `ureq`. The one exception is an inline module's
+  `use super::*`, whose source is the module around it: that module's own globs are around
+  the same call, so they are checked anyway.
 
 The rule is conservative. It withholds proof from some calls Rust would bind to the package,
-such as a call in a file whose crate declares a `mod ureq` elsewhere, or a test module that is
-a file of its own with `use super::*`. It reads source syntax only: an item that a macro
+such as a call in a file whose crate declares a `mod ureq` elsewhere, a call under any glob
+import, including one into the standard library (`use std::collections::*`), or a test
+module that is a file of its own with `use super::*`. It reads source syntax only: an item that a macro
 expands to from tokens that don't spell the name, or a file that `#[path]` or `include!`
 brings in without a module chain, is a documented limit, as for the edition proof (#1165).
 

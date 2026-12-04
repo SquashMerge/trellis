@@ -202,9 +202,10 @@ struct Scan {
     /// item, an import or alias, a grouped `self`, a parameter or anything else that may
     /// bind the name. Raw identifiers count by their name.
     spelled: BTreeSet<&'static str>,
-    /// The scopes, by node id, that hold a glob import which could bring a module of a
-    /// client crate's name into scope: any glob but one into `std`, `core` or `alloc`, or an
-    /// inline module's `use super::*`, whose source is the module around it, itself read.
+    /// The scopes, by node id, that hold a glob import, which could bring a module of a
+    /// client crate's name into scope. Its path's spelling proves nothing: even `std` can be
+    /// a local module (PR #1509 review). The one exception is an inline module's
+    /// `use super::*`, whose source is the module around it, itself a scope read here.
     globs: BTreeSet<usize>,
 }
 
@@ -232,7 +233,7 @@ fn scan(source: &str, root: Node<'_>, check: &mut impl FnMut() -> Result<()>) ->
                         scan.spelled.insert(name);
                     }
                 }
-                "use_declaration" if !standard_glob(node, source) && has_glob(node) => {
+                "use_declaration" if !parent_glob(node, source) && has_glob(node) => {
                     scan.globs.extend(node.parent().map(|scope| scope.id()));
                 }
                 _ => {}
@@ -312,10 +313,10 @@ fn has_glob(declaration: Node<'_>) -> bool {
     false
 }
 
-/// Whether every glob a `use` declaration imports leaves the client crates' names alone: a
-/// path into `std`, `core` or `alloc`, or an inline module's `use super::*`, which reads the
-/// module around it, whose own globs are then around the same calls.
-fn standard_glob(declaration: Node<'_>, source: &str) -> bool {
+/// Whether a `use` declaration is an inline module's `use super::*`, which reads the module
+/// around it, whose own globs are then around the same calls. No other glob leaves the
+/// client crates' names alone, whatever its path spells (supervisor ruling 2026-12-04).
+fn parent_glob(declaration: Node<'_>, source: &str) -> bool {
     let Some(argument) = declaration.child_by_field_name("argument") else {
         return false;
     };
@@ -324,16 +325,12 @@ fn standard_glob(declaration: Node<'_>, source: &str) -> bool {
         .unwrap_or("")
         .split_whitespace()
         .collect();
-    let written = written.trim_start_matches("::");
-    ["std::", "core::", "alloc::"]
-        .iter()
-        .any(|standard| written.starts_with(standard))
-        || (written == "super::*"
-            && declaration
-                .parent()
-                .filter(|list| list.kind() == "declaration_list")
-                .and_then(|list| list.parent())
-                .is_some_and(|module| module.kind() == "mod_item"))
+    written == "super::*"
+        && declaration
+            .parent()
+            .filter(|list| list.kind() == "declaration_list")
+            .and_then(|list| list.parent())
+            .is_some_and(|module| module.kind() == "mod_item")
 }
 
 /// Whether `extract` reads this document.
