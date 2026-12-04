@@ -241,13 +241,25 @@ impl<'w> Document<'w, '_> {
         let mut stack = vec![self.root];
         while let Some(part) = stack.pop() {
             budget.step(1)?;
-            if matches!(part.kind(), "identifier" | "shorthand_property_identifier_pattern") {
+            if matches!(
+                part.kind(),
+                "identifier" | "shorthand_property_identifier_pattern"
+            ) {
                 budget.step(self.text(part).len())?;
-                index.uses.entry(self.text(part).to_owned()).or_default().push(part);
+                index
+                    .uses
+                    .entry(self.text(part).to_owned())
+                    .or_default()
+                    .push(part);
             }
             if part.kind() == "variable_declarator"
-                && part.child_by_field_name("value").map(unwrap).is_some_and(|n| n.kind() == "arrow_function")
-                && let Some(name) = part.child_by_field_name("name").filter(|n| n.kind() == "identifier")
+                && part
+                    .child_by_field_name("value")
+                    .map(unwrap)
+                    .is_some_and(|n| n.kind() == "arrow_function")
+                && let Some(name) = part
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
             {
                 budget.step(self.text(name).len())?;
                 index.arrows.insert(self.text(name).to_owned(), ());
@@ -459,10 +471,13 @@ impl<'w> Document<'w, '_> {
                             && parent.child_by_field_name("name") == Some(part)
                             && parent.child_by_field_name("value").is_some()
                             && parent.end_byte() <= declaration.start_byte()
-                            && parent.parent().and_then(|p| p.parent()).is_some_and(|scope| {
-                                scope.start_byte() <= root.start_byte()
-                                    && root.end_byte() <= scope.end_byte()
-                            })
+                            && parent
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .is_some_and(|scope| {
+                                    scope.start_byte() <= root.start_byte()
+                                        && root.end_byte() <= scope.end_byte()
+                                })
                             && parent
                                 .parent()
                                 .and_then(|p| p.child(0))
@@ -519,11 +534,15 @@ impl<'w> Document<'w, '_> {
         while let Some(part) = stack.pop() {
             budget.step(1)?;
             let parameter = if part.kind() == "shorthand_property_identifier" {
-                parameters.iter().position(|p| self.text(*p) == self.text(part))
+                parameters
+                    .iter()
+                    .position(|p| self.text(*p) == self.text(part))
             } else if part.kind() == "identifier"
                 && let Value::Param(binding) = self.world.eval(self.at, part, budget)?
             {
-                parameters.iter().position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
+                parameters
+                    .iter()
+                    .position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
             } else {
                 None
             };
@@ -551,7 +570,8 @@ impl<'w> Document<'w, '_> {
         if actual.iter().any(|arg| arg.kind() == "spread_element") {
             return Ok(None);
         }
-        let Some(text) = self.bound_path(analysis.path, &analysis.parameters, &actual, budget)? else {
+        let Some(text) = self.bound_path(analysis.path, &analysis.parameters, &actual, budget)?
+        else {
             return Ok(None);
         };
         let mut method = analysis.method;
@@ -1240,18 +1260,79 @@ fn router() -> Router {
     }
 
     #[test]
+    fn local_wrapper_test_span_preserves_role() {
+        let client = "const get = (p) => fetch(p); function example() { get(\"/health\"); }";
+        let mut shot = snapshot(&[("web/app.js", client)]);
+        let doc = &mut shot.documents[0];
+        let site = doc
+            .calls
+            .iter()
+            .find(|c| callee_text(doc, c) == "get")
+            .unwrap()
+            .range
+            .clone();
+        let mut marked = 0;
+        for declaration in &mut doc.declarations {
+            if declaration.range.start <= site.start && site.end <= declaration.range.end {
+                declaration.role = crate::native_evidence::DeclarationRole::Test;
+                marked += 1;
+            }
+        }
+        assert!(marked > 0);
+        let ordinary = extract_all(
+            &shot,
+            &[],
+            &Default::default(),
+            &mut Work::new(usize::MAX),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            !ordinary
+                .calls
+                .iter()
+                .any(|c| c.prefix == ClientPrefix::Joined)
+        );
+        let (kept, _) = crate::interfaces::extract_keeping(
+            &shot,
+            &[],
+            &Default::default(),
+            &mut Work::new(usize::MAX),
+            None,
+            None,
+            true,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            kept.test_calls
+                .iter()
+                .any(|c| c.prefix == ClientPrefix::Joined && c.role == CallRole::Test)
+        );
+        assert!(!kept.calls.iter().any(|c| c.prefix == ClientPrefix::Joined));
+    }
+
+    #[test]
     fn local_wrapper_many_sites_share_document_analysis() {
         let mut client = String::from("const get = (p) => fetch(`/a/${p}`);\n");
         for i in 0..400 {
             client.push_str(&format!("get(\"{i}\");\n"));
         }
-        client.push_str(&format!("/*{}*/", "x".repeat(95_000)));
+        client.push_str(&"function pad() { return 1 + 2 + 3; }\n".repeat(900));
         let shot = snapshot(&[("web/app.js", &client)]);
         let limit = crate::references::work::rules_limit(shot.documents.len(), client.len());
         let mut work = Work::new(limit);
-        let found = extract_all(&shot, &[], &Default::default(), &mut work, &mut || Ok(())).unwrap();
-        assert_eq!(found.calls.iter().filter(|c| c.prefix == ClientPrefix::Joined).count(), 400);
-        assert!(work.used < limit);
+        let found =
+            extract_all(&shot, &[], &Default::default(), &mut work, &mut || Ok(())).unwrap();
+        assert_eq!(
+            found
+                .calls
+                .iter()
+                .filter(|c| c.prefix == ClientPrefix::Joined)
+                .count(),
+            400
+        );
+        assert!(work.used < limit / 10);
     }
 
     #[test]
@@ -1334,11 +1415,19 @@ fn router() -> Router {
         ]);
         // A unique const transport selector is allowed for named wrappers.
         assert!(client.contains("const request = viaExec ? viaCli : viaFetch;"));
-        let (call, matched) = found.calls.iter().zip(&found.matched).find(|(call, _)| {
-            client[call.range.start..call.range.end]
-                .starts_with("checkout(rootKey, \"sequence\",")
-        }).expect("source-proven checkout call site");
-        assert_eq!(call.path_template.as_deref(), Some("/api/checkouts/{}/sequence"));
+        let (call, matched) = found
+            .calls
+            .iter()
+            .zip(&found.matched)
+            .find(|(call, _)| {
+                client[call.range.start..call.range.end]
+                    .starts_with("checkout(rootKey, \"sequence\",")
+            })
+            .expect("source-proven checkout call site");
+        assert_eq!(
+            call.path_template.as_deref(),
+            Some("/api/checkouts/{}/sequence")
+        );
         // Supplied body leaves the method unreadable; neither verb may match.
         assert_eq!(call.method, None);
         assert!(matched.is_none());
@@ -1532,7 +1621,12 @@ const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);"#,
         ]);
         assert!(found.matched.iter().all(Option::is_none));
         assert_eq!(found.calls.len(), 1);
-        assert!(found.calls.iter().all(|call| call.prefix != ClientPrefix::Joined));
+        assert!(
+            found
+                .calls
+                .iter()
+                .all(|call| call.prefix != ClientPrefix::Joined)
+        );
     }
 
     #[test]
@@ -1573,8 +1667,7 @@ fn router() -> Router { Router::new().route("/health", get(h)) }
             ("", "request"),
             ("const request = viaExec ? viaCli : viaFetch;", "request"),
         ] {
-            let client =
-                format!("{setup} const call = (p) => {transport}(p); call(\"/health\");");
+            let client = format!("{setup} const call = (p) => {transport}(p); call(\"/health\");");
             let found = run(&[("src/http.rs", server), ("web/client.js", &client)]);
             assert_eq!(
                 found
