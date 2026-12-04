@@ -40,13 +40,6 @@ pub const PYTHON_PROJECT_NAME: &str = "trellis-workspace";
 pub const PYTHON_PROJECT_VERSION: &str = "0";
 /// The module names Pyrefly checks unimportable files under, under the run directory (#1506).
 pub const PYREFLY_MODULE_NAMES: &str = "producer-config/pyrefly-module-names.json";
-/// Python's keywords: a path component spelling one cannot be imported.
-const PYTHON_KEYWORDS: [&str; 35] = [
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
 /// The Pyrefly flags the two Python settings are passed as.
 pub const PYTHON_PROJECT_NAME_FLAG: &str = "--report-scip-project-name";
 pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
@@ -990,10 +983,14 @@ pub fn python(
     Ok(settings)
 }
 
-/// The dotted module name of a Python source at `path` that no import can name, because a
-/// component of its path is not an identifier, such as `tools/metrics-bench/run.py` or
-/// `scripts/gen-docs.py`; `None` for one that can be imported, and for one with a non-ASCII
-/// component, which is left to Pyrefly.
+/// The dotted module name of a Python source at `path` that no import can name and that no
+/// other module can be named: a component of its path is not a syntactic identifier, so it holds
+/// a character or starts with a digit that no module name from any import root can, such as
+/// `tools/metrics-bench/run.py` or `scripts/gen-docs.py`. `None` for a source whose components
+/// are all identifiers (a keyword component is left to Pyrefly, since a module named from
+/// another root could spell the same name), for one with a `.` inside a component, whose
+/// dotted name would be ambiguous (`pkg/foo.bar.py` and `pkg/foo/bar.py`), and for one with a
+/// non-ASCII component, which is left to Pyrefly.
 fn unimportable_module_name(path: &str) -> Option<String> {
     let stem = path
         .strip_suffix(".py")
@@ -1007,21 +1004,33 @@ fn unimportable_module_name(path: &str) -> Option<String> {
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
             && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && !PYTHON_KEYWORDS.contains(part)
     };
-    (!parts.is_empty() && parts.iter().all(|part| part.is_ascii()) && !parts.iter().all(identifier))
-        .then(|| parts.join("."))
+    (!parts.is_empty()
+        && parts
+            .iter()
+            .all(|part| part.is_ascii() && !part.contains('.'))
+        && !parts.iter().all(identifier))
+    .then(|| parts.join("."))
 }
 
 /// Pyrefly names a source no import can name `__unknown__`, in every document alike, and its
 /// `__unknown__` module marker names no document, so admission would exclude the document
 /// (#1506). The plan gives each such source its path as a dotted module name instead, the name
-/// scip-python gave it, in a generated `--module-names` file keyed by worktree path. No import
-/// can spell these names, so they shadow no importable module. With none, nothing is written.
+/// scip-python gave it, in a generated `--module-names` file keyed by worktree path. A name has
+/// a component no module name can have, so it shadows no importable module; a name two sources
+/// would share (`x-y.py` and `x-y.pyi`, or `x-y.py` and `x-y/__init__.py`) is given to
+/// neither, which Pyrefly then names `__unknown__`. With none, nothing is written.
 pub fn pyrefly_module_names(rules: &mut Rules, paths: &[String]) -> Result<()> {
-    let names: BTreeMap<&str, String> = paths
+    let mut sources: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for path in paths {
+        if let Some(name) = unimportable_module_name(path) {
+            sources.entry(name).or_default().push(path);
+        }
+    }
+    let names: BTreeMap<&str, &str> = sources
         .iter()
-        .filter_map(|path| Some((path.as_str(), unimportable_module_name(path)?)))
+        .filter(|(_, paths)| paths.len() == 1)
+        .map(|(name, paths)| (paths[0], name.as_str()))
         .collect();
     if !names.is_empty() {
         rules.generated.push(Generated {

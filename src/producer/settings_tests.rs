@@ -1522,7 +1522,8 @@ fn setup_cfg_multiline_options_do_not_refuse_metadata_fallback() {
 }
 
 /// #1506: a Python source no import can name gets its path as a dotted module name, in a
-/// generated `--module-names` file; importable sources and non-ASCII paths are left to Pyrefly.
+/// generated `--module-names` file; importable sources, a keyword component (`pkg/class/x.py`)
+/// and non-ASCII paths are left to Pyrefly.
 #[test]
 fn pyrefly_names_unimportable_sources_by_their_path() {
     let paths = [
@@ -1554,7 +1555,6 @@ fn pyrefly_names_unimportable_sources_by_their_path() {
         assert_eq!(
             names,
             json!({
-                "pkg/class/x.py": "pkg.class.x",
                 "stubs/odd-name.pyi": "stubs.odd-name",
                 "tools/gen-docs.py": "tools.gen-docs",
                 "tools/metrics-bench/run.py": "tools.metrics-bench.run",
@@ -1589,4 +1589,49 @@ fn pyrefly_names_unimportable_sources_by_their_path() {
             .any(|file| file.path == settings::PYREFLY_MODULE_NAMES)
     );
     assert_eq!(arg(&plan, "--module-names"), None);
+}
+
+/// trellisbot review on #1514: a generated name never aliases an importable module or another
+/// generated name. A `.` inside a component would make the dotted name ambiguous, so that
+/// source is left to Pyrefly; a name two sources would share is given to neither.
+#[test]
+fn pyrefly_module_names_never_alias_a_module() {
+    let names = |paths: &[&str]| -> Value {
+        let (_, rules) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            &[],
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        rules
+            .generated
+            .iter()
+            .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+            .map_or(json!({}), |file| {
+                serde_json::from_slice(&file.bytes).unwrap()
+            })
+    };
+    // `pkg/foo.bar.py` would be named as the importable `pkg/foo/bar.py` is.
+    assert_eq!(names(&["pkg/foo.bar.py", "pkg/foo/bar.py"]), json!({}));
+    // Two unimportable sources whose dotted paths meet: the one with a `.` in a component is
+    // left out, so the other keeps its name alone.
+    assert_eq!(
+        names(&["a/b.c-d.py", "a/b/c-d.py"]),
+        json!({"a/b/c-d.py": "a.b.c-d"})
+    );
+    // A source and its stub, or a module and a package of the same name, share a dotted name:
+    // neither gets it. Others keep theirs.
+    assert_eq!(
+        names(&[
+            "x-y.py",
+            "x-y.pyi",
+            "z-w.py",
+            "z-w/__init__.py",
+            "q-r/s.py",
+            "2024/report.py",
+        ]),
+        json!({"q-r/s.py": "q-r.s", "2024/report.py": "2024.report"})
+    );
 }
