@@ -40,6 +40,8 @@ pub const PYTHON_PROJECT_NAME: &str = "trellis-workspace";
 pub const PYTHON_PROJECT_VERSION: &str = "0";
 /// The module names Pyrefly checks unimportable files under, under the run directory (#1506).
 pub const PYREFLY_MODULE_NAMES: &str = "producer-config/pyrefly-module-names.json";
+/// The Pyrefly flag each module root is passed as (#1506).
+pub const PYREFLY_SEARCH_PATH: &str = "--search-path";
 /// The Pyrefly flags the two Python settings are passed as.
 pub const PYTHON_PROJECT_NAME_FLAG: &str = "--report-scip-project-name";
 pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
@@ -983,55 +985,135 @@ pub fn python(
     Ok(settings)
 }
 
-/// The dotted module name of a Python source at `path` that no import can name and that no
-/// other module can be named: a component of its path is not a syntactic identifier, so it holds
-/// a character or starts with a digit that no module name from any import root can, such as
-/// `tools/metrics-bench/run.py` or `scripts/gen-docs.py`. `None` for a source whose components
-/// are all identifiers (a keyword component is left to Pyrefly, since a module named from
-/// another root could spell the same name), for one with a `.` inside a component, whose
-/// dotted name would be ambiguous (`pkg/foo.bar.py` and `pkg/foo/bar.py`), and for one with a
-/// non-ASCII component, which is left to Pyrefly.
-fn unimportable_module_name(path: &str) -> Option<String> {
-    let stem = path
+/// The module path of a Python source below its module root (`roots` longest first), as
+/// components: the extension and a trailing `__init__` dropped (#1506). `None` for a source
+/// that is not a `.py` or `.pyi` file, or that names its root itself.
+fn python_module_parts<'p>(roots: &[String], path: &'p str) -> Option<Vec<&'p str>> {
+    let relative = match crate::scip_raw::python_root(roots, path) {
+        "" => path,
+        root => &path[root.len() + 1..],
+    };
+    let stem = relative
         .strip_suffix(".py")
-        .or_else(|| path.strip_suffix(".pyi"))?;
+        .or_else(|| relative.strip_suffix(".pyi"))?;
     let mut parts: Vec<&str> = stem.split('/').collect();
     if parts.last() == Some(&"__init__") {
         parts.pop();
     }
-    let identifier = |part: &&str| {
-        part.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    };
-    (!parts.is_empty()
-        && parts
-            .iter()
-            .all(|part| part.is_ascii() && !part.contains('.'))
-        && !parts.iter().all(identifier))
-    .then(|| parts.join("."))
+    (!parts.is_empty()).then_some(parts)
 }
 
-/// Pyrefly names a source no import can name `__unknown__`, in every document alike, and its
-/// `__unknown__` module marker names no document, so admission would exclude the document
-/// (#1506). The plan gives each such source its path as a dotted module name instead, the name
-/// scip-python gave it, in a generated `--module-names` file keyed by worktree path. A name has
-/// a component no module name can have, so it shadows no importable module; a name two sources
-/// would share (`x-y.py` and `x-y.pyi`, or `x-y.py` and `x-y/__init__.py`) is given to
-/// neither, which Pyrefly then names `__unknown__`. With none, nothing is written.
-pub fn pyrefly_module_names(rules: &mut Rules, paths: &[String]) -> Result<()> {
-    let mut sources: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+/// Whether a module path component is a syntactic identifier, as every name an import spells is.
+fn identifier(part: &str) -> bool {
+    part.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The module Pyrefly gives a source whose module path is ambiguous (#1506): `-` keeps any
+/// import from spelling it, and the hash of the path keeps it unique.
+fn ambiguous_module_name(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "trellis-ambiguous-{}",
+        &hex::encode(Sha256::digest(path.as_bytes()))[..32]
+    )
+}
+
+/// Pyrefly's module roots and module names for the requested Python `paths` (#1506).
+///
+/// - **Roots.** The source roots the retained root `pyproject.toml` declares, as admission reads
+///   them, that hold a requested source, longest first, then the checkout root. They are passed
+///   as `--search-path`, with Pyrefly's own search-path heuristics off, so Pyrefly names each
+///   source by its path below the longest root that holds it, as admission requires.
+/// - **Unimportable sources.** Pyrefly names a source no import can name `__unknown__`, shared
+///   by every such document, and its marker names no document. A source with a module path
+///   component that is not an identifier (and no `.` inside one) gets its dotted module path
+///   instead, the name admission expects; no importable module can have it.
+/// - **Ambiguous sources.** Two sources whose module paths meet (`pkg/foo.bar.py` and
+///   `pkg/foo/bar.py`, `a/b.c-d.py` and `a/b/c-d.py`, a source under a root and one at the top
+///   with the same path below it) would name one module. When exactly one of them (with its
+///   `.pyi` stub) is importable, every other gets a unique name no import can spell; otherwise
+///   all of them do. Such a name's marker names no document, so admission excludes the
+///   document as `invalid_range`, with no claim, and nothing aliases.
+///
+/// The names go in a generated `--module-names` file keyed by worktree path; with none, nothing
+/// is written.
+pub fn pyrefly_module_names(
+    rules: &mut Rules,
+    paths: &[String],
+    inputs: &RetainedInputs,
+) -> Result<()> {
+    let declared = inputs
+        .config
+        .iter()
+        .find(|input| input.path == PYPROJECT)
+        .map(|input| crate::scip_raw::python_source_roots(&input.bytes))
+        .unwrap_or_default();
+    let roots = crate::scip_raw::longest_first(declared.into_iter().filter(|root| {
+        paths.iter().any(|path| {
+            path.strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }));
+    for root in &roots {
+        rules.args.push((PYREFLY_SEARCH_PATH, root.clone()));
+    }
+    rules.args.push((PYREFLY_SEARCH_PATH, ".".into()));
+    // Each module path, with the sources (by stem, so a `.py` and its `.pyi` are one) that have it.
+    let mut modules: BTreeMap<String, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     for path in paths {
-        if let Some(name) = unimportable_module_name(path) {
-            sources.entry(name).or_default().push(path);
+        let Some(parts) = python_module_parts(&roots, path) else {
+            continue;
+        };
+        let stem = path
+            .strip_suffix(".pyi")
+            .or_else(|| path.strip_suffix(".py"))
+            .unwrap_or(path);
+        modules
+            .entry(parts.join("."))
+            .or_default()
+            .entry(stem)
+            .or_default()
+            .push(path);
+    }
+    let mut names: BTreeMap<&str, String> = BTreeMap::new();
+    for (module, stems) in &modules {
+        let importable = |paths: &Vec<&str>| {
+            python_module_parts(&roots, paths[0])
+                .is_some_and(|parts| parts.iter().all(|part| identifier(part)))
+        };
+        if stems.len() > 1 {
+            let kept: Vec<&&str> = stems
+                .iter()
+                .filter(|(_, paths)| importable(paths))
+                .map(|(stem, _)| stem)
+                .collect();
+            for (stem, paths) in stems {
+                if kept.len() == 1 && kept[0] == stem {
+                    continue;
+                }
+                for path in paths {
+                    names.insert(path, ambiguous_module_name(path));
+                }
+            }
+            continue;
+        }
+        let Some((_, paths)) = stems.iter().next() else {
+            continue;
+        };
+        let parts = python_module_parts(&roots, paths[0]).unwrap_or_default();
+        if parts
+            .iter()
+            .all(|part| part.is_ascii() && !part.contains('.'))
+            && !parts.iter().all(|part| identifier(part))
+        {
+            for path in paths {
+                names.insert(path, module.clone());
+            }
         }
     }
-    let names: BTreeMap<&str, &str> = sources
-        .iter()
-        .filter(|(_, paths)| paths.len() == 1)
-        .map(|(name, paths)| (paths[0], name.as_str()))
-        .collect();
     if !names.is_empty() {
         rules.generated.push(Generated {
             path: PYREFLY_MODULE_NAMES.into(),

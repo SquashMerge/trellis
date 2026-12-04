@@ -113,6 +113,103 @@ fn typescript_profile_binds_empty_and_exact_typescript_languages_only() {
         );
     }
 }
+/// #1506: a Python module marker names its document below the longest source root the
+/// captured root `pyproject.toml` declares, else below the checkout root, and nothing else.
+#[test]
+fn python_markers_bind_to_the_declared_module_root() {
+    let roots = |pyproject: &str| {
+        ModuleRoots::from_native_config(&[serde_json::json!({
+            "path": "pyproject.toml", "type": "present",
+            "bytes": hex::encode(pyproject), "byteLength": pyproject.len()
+        })])
+    };
+    let src = roots("[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n");
+    let flat = ModuleRoots::default();
+    let marker = |module: &str| format!("scip-python python p 0 `{module}`/__init__:");
+    // A src layout: the module path below `src`, and only that.
+    assert!(admitted_module_marker(
+        &src,
+        "python",
+        "src/pkg/a.py",
+        &marker("pkg.a")
+    ));
+    assert!(admitted_module_marker(
+        &src,
+        "python",
+        "src/pkg/__init__.py",
+        &marker("pkg")
+    ));
+    assert!(!admitted_module_marker(
+        &src,
+        "python",
+        "src/pkg/a.py",
+        &marker("src.pkg.a")
+    ));
+    // A source outside every declared root keeps its checkout-relative path.
+    assert!(admitted_module_marker(
+        &src,
+        "python",
+        "tools/x.py",
+        &marker("tools.x")
+    ));
+    assert!(!admitted_module_marker(
+        &src,
+        "python",
+        "tools/x.py",
+        &marker("x")
+    ));
+    // Without a declared root, the checkout-relative path only.
+    assert!(admitted_module_marker(
+        &flat,
+        "python",
+        "src/pkg/a.py",
+        &marker("src.pkg.a")
+    ));
+    assert!(!admitted_module_marker(
+        &flat,
+        "python",
+        "src/pkg/a.py",
+        &marker("pkg.a")
+    ));
+    // The longest declared root wins: a workspace member inside another root.
+    let nested = roots("[tool.uv.workspace]\nmembers = [\"libs\", \"libs/inner\"]\n");
+    assert!(admitted_module_marker(
+        &nested,
+        "python",
+        "libs/inner/m/a.py",
+        &marker("m.a")
+    ));
+    assert!(!admitted_module_marker(
+        &nested,
+        "python",
+        "libs/inner/m/a.py",
+        &marker("inner.m.a")
+    ));
+    // An empty marker that names no document under its root excludes the document.
+    let mut occurrence = types::Occurrence::new();
+    occurrence.range = vec![0, 0, 0];
+    occurrence.symbol_roles = 1;
+    occurrence.symbol = marker("src.pkg.a");
+    assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_some());
+    occurrence.symbol = marker("pkg.a");
+    assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_none());
+    // The import's shape check, on admitted claims, accepts the path below any ancestor.
+    assert!(module_marker_shape(
+        "python",
+        "src/pkg/a.py",
+        &marker("pkg.a")
+    ));
+    assert!(module_marker_shape(
+        "python",
+        "src/pkg/a.py",
+        &marker("src.pkg.a")
+    ));
+    assert!(!module_marker_shape(
+        "python",
+        "src/pkg/a.py",
+        &marker("kg.a")
+    ));
+}
 #[test]
 fn typescript_documents_carry_scip_typescript_module_markers() {
     let marker = "scip-typescript npm root 2.0.0 src/`a.ts`/";

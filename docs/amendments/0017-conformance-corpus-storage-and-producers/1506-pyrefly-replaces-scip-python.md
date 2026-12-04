@@ -45,15 +45,28 @@
    never reads. It sets the `Test` role, which admission accepts and the import does not read.
    Index-level `external_symbols`, whose hover Pyrefly takes from the earliest use, are
    validated and discarded as for every producer (Decision 0002).
-5. **Unimportable sources.** Pyrefly names every source that no import can name (a path
-   component that is not an identifier, such as `tools/gen-docs.py`) `__unknown__`, so such
-   documents share symbols and their module marker names no document; admission would exclude
-   them. The plan passes `--module-names` with a generated file that names each such source by
-   its path as a dotted name, which is what scip-python named it and what the Python marker rule
-   expects. It maps a source only when a path component is not a syntactic identifier, so no
-   module importable from any root can have the name, and never one with a `.` inside a
-   component, whose dotted name is ambiguous, nor a name two sources would share; those stay
-   Pyrefly's, and their documents are excluded as before. The marker rule is unchanged.
+5. **Module roots and names.** Pyrefly names a module by its path below an import root, so
+   the Python marker rule binds a marker to a verified root, not to the checkout alone: a
+   document's marker must name its path below the longest source root the captured root
+   `pyproject.toml` declares that contains it (uv workspace `members`, setuptools `package-dir`
+   `""` and `packages.find.where`, the parent of each hatch wheel `packages` entry, Poetry
+   `packages` `from`, and uv's build-backend `module-root`; the same roots the native Python
+   references use, #771), else below the checkout root, and nothing else. The plan derives the
+   same roots from the same retained file, in either profile, and passes them to Pyrefly as
+   `--search-path`, longest first, then the checkout root, with Pyrefly's own search-path
+   heuristics off, so Pyrefly's names and the rule agree. A src layout that declares no root
+   keeps checkout-relative names.
+
+   Pyrefly names a source no import can name `__unknown__`, so such documents share symbols
+   and their marker names no document. The plan passes `--module-names` with a generated file:
+   a source with a module path component that is not an identifier (and no `.` in it) gets its
+   dotted module path, which no importable module can have. Sources whose module paths meet
+   (Pyrefly names a dotted basename `pkg/foo.bar.py` as `pkg.foo.bar`, the module of
+   `pkg/foo/bar.py`; or a source under a root and one at the top with the same path below it)
+   would name one module: when exactly one of them, with its `.pyi` stub, is importable, every
+   other gets a unique name no import can spell (`trellis-ambiguous-` and a hash of its path);
+   otherwise all of them do. Such a document's marker names no document, so admission excludes
+   it as `invalid_range` with no claims, and nothing aliases.
 6. **Generation.** A Trellis run observes `producerVersion` and `producerExecutable`, with no
    runtime, as for scip-java and rust-analyzer; Amendment 8's recorded version applies to it.
 7. **Exit status.** `pyrefly check` exits 1 after writing its index when the check finds type

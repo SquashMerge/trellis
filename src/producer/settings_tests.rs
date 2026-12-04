@@ -1591,47 +1591,132 @@ fn pyrefly_names_unimportable_sources_by_their_path() {
     assert_eq!(arg(&plan, "--module-names"), None);
 }
 
-/// trellisbot review on #1514: a generated name never aliases an importable module or another
-/// generated name. A `.` inside a component would make the dotted name ambiguous, so that
-/// source is left to Pyrefly; a name two sources would share is given to neither.
+/// trellisbot review on #1514 and Prime2: Pyrefly itself names a dotted basename as a dotted
+/// module, so two sources whose module paths meet would name one module. When exactly one of
+/// them is importable it keeps the name; every other gets a unique name no import can spell,
+/// which admission then excludes. Sources and their `.pyi` stubs are one module.
 #[test]
 fn pyrefly_module_names_never_alias_a_module() {
-    let names = |paths: &[&str]| -> Value {
-        let (_, rules) = planned_with_paths(
+    let names = |files: &[(&str, &str)], paths: &[&str]| -> (Value, Value) {
+        let (plan, rules) = planned_with_paths(
             ProducerName::Pyrefly,
             TrustProfile::Restricted,
-            &[],
+            files,
             paths,
             &Overrides::default(),
         )
         .unwrap();
-        rules
+        let names = rules
             .generated
             .iter()
             .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
             .map_or(json!({}), |file| {
                 serde_json::from_slice(&file.bytes).unwrap()
-            })
+            });
+        (names, plan)
     };
-    // `pkg/foo.bar.py` would be named as the importable `pkg/foo/bar.py` is.
-    assert_eq!(names(&["pkg/foo.bar.py", "pkg/foo/bar.py"]), json!({}));
-    // Two unimportable sources whose dotted paths meet: the one with a `.` in a component is
-    // left out, so the other keeps its name alone.
-    assert_eq!(
-        names(&["a/b.c-d.py", "a/b/c-d.py"]),
-        json!({"a/b/c-d.py": "a.b.c-d"})
+    let ambiguous = |names: &Value, path: &str| {
+        names[path]
+            .as_str()
+            .is_some_and(|name| name.starts_with("trellis-ambiguous-") && name.len() == 50)
+    };
+    // `pkg/foo.bar.py` and the importable `pkg/foo/bar.py`: the importable one keeps it.
+    let (found, _) = names(
+        &[],
+        &["pkg/foo.bar.py", "pkg/foo/bar.py", "pkg/foo/__init__.py"],
     );
-    // A source and its stub, or a module and a package of the same name, share a dotted name:
-    // neither gets it. Others keep theirs.
-    assert_eq!(
-        names(&[
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // Neither importable: both get unique names, distinct from each other.
+    let (found, _) = names(&[], &["a/b.c-d.py", "a/b/c-d.py"]);
+    assert!(
+        ambiguous(&found, "a/b.c-d.py") && ambiguous(&found, "a/b/c-d.py"),
+        "{found}"
+    );
+    assert_ne!(found["a/b.c-d.py"], found["a/b/c-d.py"]);
+    // A source and its stub are one module and share the dotted name; a module and a package
+    // of one name are not.
+    let (found, _) = names(
+        &[],
+        &[
             "x-y.py",
             "x-y.pyi",
             "z-w.py",
             "z-w/__init__.py",
             "q-r/s.py",
             "2024/report.py",
-        ]),
-        json!({"q-r/s.py": "q-r.s", "2024/report.py": "2024.report"})
+        ],
     );
+    assert_eq!(found["x-y.py"], "x-y");
+    assert_eq!(found["x-y.pyi"], "x-y");
+    assert!(
+        ambiguous(&found, "z-w.py") && ambiguous(&found, "z-w/__init__.py"),
+        "{found}"
+    );
+    assert_eq!(found["q-r/s.py"], "q-r.s");
+    assert_eq!(found["2024/report.py"], "2024.report");
+    // Under a declared `src` root, a source there and one at the top with the same path below
+    // it meet; neither is preferred, so neither keeps the name.
+    let src = [(
+        "pyproject.toml",
+        "[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n",
+    )];
+    let (found, _) = names(&src, &["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py"]);
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+}
+
+/// #1506: the declared source roots that hold a requested source are passed to Pyrefly, longest
+/// first, then the checkout root, with its own search-path heuristics off; in either profile.
+#[test]
+fn pyrefly_search_paths_are_the_declared_module_roots() {
+    let pyproject = "[tool.uv.workspace]\nmembers = [\"plugins/x\", \"empty\"]\n\
+                     [tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n";
+    for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            trust,
+            &[("pyproject.toml", pyproject)],
+            &["src/pkg/a.py", "plugins/x/m/b.py", "tools/c.py"],
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let at = argv
+            .iter()
+            .position(|arg| *arg == "--disable-search-path-heuristics=true")
+            .unwrap();
+        assert_eq!(
+            argv[at + 1..at + 7],
+            [
+                "--search-path",
+                "plugins/x",
+                "--search-path",
+                "src",
+                "--search-path",
+                "."
+            ],
+            "{trust:?}"
+        );
+    }
+    // No declared root: the checkout root alone.
+    let (plan, _) = planned_with_paths(
+        ProducerName::Pyrefly,
+        TrustProfile::Restricted,
+        &[],
+        &["src/pkg/a.py"],
+        &Overrides::default(),
+    )
+    .unwrap();
+    let argv = plan["command"]["argv"].as_array().unwrap();
+    assert_eq!(argv.iter().filter(|arg| *arg == "--search-path").count(), 1);
+    assert_eq!(arg(&plan, "--search-path"), Some("."));
 }

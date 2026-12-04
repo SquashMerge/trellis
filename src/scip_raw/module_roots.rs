@@ -5,8 +5,12 @@
 //! nearest package root. The project root is the descriptor's bound workspace root. Package
 //! roots are the `package.json` files retained in the captured native config, never the
 //! symbol string.
+//!
+//! Python module markers resolve against the checkout root and the source roots the captured
+//! root `pyproject.toml` declares (#771, #1506): a document's module path is its path below the
+//! longest declared root that contains it, else below the checkout root.
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The npm package identity scip-typescript derives from one `package.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,16 +55,115 @@ impl Package {
     }
 }
 
-/// Package roots keyed by workspace-relative directory (`""` is the workspace root).
+/// Package roots keyed by workspace-relative directory (`""` is the workspace root), and the
+/// declared Python source roots, longest first.
 #[derive(Debug, Default, Clone)]
 pub struct ModuleRoots {
     packages: BTreeMap<String, Package>,
+    python: Vec<String>,
+}
+
+/// Literal source-root directories a root `pyproject.toml` declares (#771, #1506): uv workspace
+/// `members`, setuptools `package-dir` `""` and `packages.find.where`, the parent directories of
+/// hatch wheel `packages`, Poetry `packages` `from`, and uv's build-backend `module-root`. A
+/// malformed manifest, a non-string entry or an absolute, traversing or glob entry declares
+/// nothing. No nested manifest, installed distribution or `sys.path` is read.
+pub fn python_source_roots(bytes: &[u8]) -> BTreeSet<String> {
+    let Some(table) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+    else {
+        return BTreeSet::new();
+    };
+    let at = |path: &[&str]| -> Option<&toml::Value> {
+        let mut value = table.get(path[0]);
+        for key in &path[1..] {
+            value = value.and_then(|value| value.get(key));
+        }
+        value
+    };
+    let strings = |path: &[&str]| -> Vec<&str> {
+        match at(path) {
+            Some(toml::Value::Array(items)) => {
+                items.iter().filter_map(toml::Value::as_str).collect()
+            }
+            Some(toml::Value::String(item))
+                if matches!(path.last(), Some(&"" | &"module-root")) =>
+            {
+                vec![item]
+            }
+            _ => Vec::new(),
+        }
+    };
+    let poetry_from: Vec<&str> = match at(&["tool", "poetry", "packages"]) {
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.get("from").and_then(toml::Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut roots = BTreeSet::new();
+    for (entries, parent) in [
+        (strings(&["tool", "uv", "workspace", "members"]), false),
+        (strings(&["tool", "setuptools", "package-dir", ""]), false),
+        (
+            strings(&["tool", "setuptools", "packages", "find", "where"]),
+            false,
+        ),
+        (
+            strings(&["tool", "hatch", "build", "targets", "wheel", "packages"]),
+            true,
+        ),
+        (poetry_from, false),
+        (
+            strings(&["tool", "uv", "build-backend", "module-root"]),
+            false,
+        ),
+    ] {
+        for entry in entries {
+            let entry = entry.strip_prefix("./").unwrap_or(entry);
+            let entry = entry.strip_suffix('/').unwrap_or(entry);
+            let literal = entry.split('/').all(|segment| {
+                !matches!(segment, "" | "." | "..")
+                    && !segment.contains(['\\', ':', '*', '?', '[', ']', '{', '}', '!'])
+            });
+            let root = if parent {
+                entry.rsplit_once('/').map(|(root, _)| root)
+            } else {
+                Some(entry)
+            };
+            if let Some(root) = root.filter(|_| literal) {
+                roots.insert(root.to_owned());
+            }
+        }
+    }
+    roots
+}
+
+/// The longest of `roots` (longest first) that is an ancestor directory of `path`, or `""`.
+pub fn python_root<'r>(roots: &'r [String], path: &str) -> &'r str {
+    roots
+        .iter()
+        .find(|root| {
+            path.strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .map_or("", String::as_str)
+}
+
+/// `roots` ordered longest first, then by name, so the first that contains a path is the longest.
+pub fn longest_first(roots: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut roots: Vec<String> = roots.into_iter().collect();
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots.dedup();
+    roots
 }
 
 impl ModuleRoots {
     /// Reads the present `package.json` entries of a retained native config.
     pub fn from_native_config(config: &[Value]) -> Self {
         let mut packages = BTreeMap::new();
+        let mut python = Vec::new();
         for entry in config {
             let (Some(path), Some("present"), Some(bytes)) = (
                 entry["path"].as_str(),
@@ -69,6 +172,12 @@ impl ModuleRoots {
             ) else {
                 continue;
             };
+            if path == "pyproject.toml" {
+                if let Ok(bytes) = hex::decode(bytes) {
+                    python = longest_first(python_source_roots(&bytes));
+                }
+                continue;
+            }
             let dir = match path.strip_suffix("package.json") {
                 Some("") => "",
                 Some(dir) => match dir.strip_suffix('/') {
@@ -82,7 +191,16 @@ impl ModuleRoots {
             };
             packages.insert(dir.to_owned(), Package::from_manifest(&bytes));
         }
-        Self { packages }
+        Self { packages, python }
+    }
+
+    /// The path of a Python `document` below its module root: the longest declared source root
+    /// that contains it, else the checkout root (#1506).
+    pub(crate) fn python_module_relative<'d>(&self, document: &'d str) -> &'d str {
+        match python_root(&self.python, document) {
+            "" => document,
+            root => &document[root.len() + 1..],
+        }
     }
 
     /// The package and module path scip-typescript assigns to `document`: the nearest
@@ -156,6 +274,49 @@ mod tests {
 
     fn names(roots: &ModuleRoots, symbol: &str, document: &str) -> bool {
         roots.names_document(&scip::symbol::parse_symbol(symbol).unwrap(), document)
+    }
+
+    /// #1506: the declared Python source roots, and a path below the longest that holds it.
+    #[test]
+    fn python_source_roots_are_the_declared_literal_roots() {
+        let declared = r#"
+[tool.uv.workspace]
+members = ["plugins/a", "./plugins/b/", "packages/*", "../outside", "/abs", ".", "", 7]
+[tool.setuptools]
+package-dir = { "" = "src", "named" = "lib/named" }
+[tool.setuptools.packages.find]
+where = ["lib"]
+[tool.hatch.build.targets.wheel]
+packages = ["core", "pkgs/one/one"]
+[tool.poetry]
+packages = [{ include = "app", from = "py" }, { include = "other" }]
+[tool.uv.build-backend]
+module-root = "source"
+"#;
+        assert_eq!(
+            python_source_roots(declared.as_bytes())
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [
+                "lib",
+                "pkgs/one",
+                "plugins/a",
+                "plugins/b",
+                "py",
+                "source",
+                "src"
+            ]
+        );
+        assert!(python_source_roots(b"[tool.uv.workspace\nmembers = ['a']").is_empty());
+        let roots = roots(&[("pyproject.toml", declared)]);
+        assert_eq!(roots.python_module_relative("src/pkg/a.py"), "pkg/a.py");
+        assert_eq!(roots.python_module_relative("plugins/a/m.py"), "m.py");
+        assert_eq!(roots.python_module_relative("srcx/a.py"), "srcx/a.py");
+        assert_eq!(roots.python_module_relative("tools/a.py"), "tools/a.py");
+        assert_eq!(
+            longest_first(["a".to_owned(), "a/b".to_owned(), "c".to_owned()]),
+            ["a/b", "a", "c"]
+        );
     }
 
     #[test]

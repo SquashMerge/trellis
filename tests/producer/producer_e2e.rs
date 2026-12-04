@@ -278,6 +278,199 @@ fn pyrefly_type_errors(availability: Availability) -> Option<String> {
     Some(line)
 }
 
+/// Plan and run Pyrefly restricted on a checkout built by `setup`, and read the index the run
+/// published: the Python coverage `(path, state, diagnostic)` and the call bindings
+/// `(caller path, resolution, target path)`. `None` after the typed skip.
+#[allow(clippy::type_complexity)]
+fn pyrefly_imported(
+    availability: Availability,
+    setup: impl FnOnce(&std::path::Path),
+) -> Option<(
+    Vec<(String, String, Option<String>)>,
+    Vec<(String, String, Option<String>)>,
+)> {
+    let checkout = support::start_checkout(setup, &[]);
+    let plan = availability.resolve(
+        "pyrefly",
+        real::plan(&checkout, "pyrefly", "restricted", &[]),
+    )?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        "pyrefly",
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{}",
+            crate::child::failure(
+                format_args!("pyrefly run: no JSON on stdout ({error})"),
+                &output,
+                Some(&checkout.daemon_stderr()),
+            )
+        )
+    });
+    assert_eq!(reply["state"], "done", "{reply}");
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|name| name == "index.db") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        find(&checkout.home).expect("the run's index"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let rows = |sql: &str| -> Vec<(String, String, Option<String>)> {
+        let mut statement = db.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let coverage = rows(
+        "SELECT path,state,diagnostic FROM semantic_coverage WHERE language='python' AND \
+         selected=1 ORDER BY path",
+    );
+    let calls = rows(
+        "SELECT join_document_path,resolution,declared_internal_path FROM semantic_call_bindings \
+         ORDER BY 1,3",
+    );
+    Some((coverage, calls))
+}
+
+/// Prime2 on #1514: a src layout's modules are named below `src`, the root its `pyproject.toml`
+/// declares, and admitted: the declaration and the cross-module call bind internally.
+fn pyrefly_src_layout(availability: Availability) -> Option<String> {
+    let (coverage, calls) = pyrefly_imported(availability, |root| {
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "pyproject.toml",
+            "[project]\nname = \"layout\"\n[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n",
+        );
+        write("src/pkg/__init__.py", "");
+        write("src/pkg/a.py", "def ping():\n    return 1\n");
+        write(
+            "src/pkg/b.py",
+            "from pkg.a import ping\n\n\ndef run():\n    return ping()\n",
+        );
+        write("tools/flat.py", "from pkg.b import run\n\nrun()\n");
+    })?;
+    for path in [
+        "src/pkg/__init__.py",
+        "src/pkg/a.py",
+        "src/pkg/b.py",
+        "tools/flat.py",
+    ] {
+        assert!(
+            coverage.contains(&(path.to_owned(), "complete".to_owned(), None)),
+            "{path}: {coverage:?}"
+        );
+    }
+    let bound = |caller: &str, target: &str| {
+        calls.contains(&(
+            caller.to_owned(),
+            "resolved".to_owned(),
+            Some(target.to_owned()),
+        ))
+    };
+    assert!(bound("src/pkg/b.py", "src/pkg/a.py"), "{calls:?}");
+    assert!(bound("tools/flat.py", "src/pkg/b.py"), "{calls:?}");
+    let line = "E2E-EVIDENCE producer=pyrefly layout=src covered=4 boundCalls=src/pkg/b.py->src/pkg/a.py,tools/flat.py->src/pkg/b.py".to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn pyrefly_src_layout_is_admitted() {
+    pyrefly_src_layout(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn pyrefly_src_layout_is_admitted_strict() {
+    assert!(pyrefly_src_layout(Availability::Required).is_some());
+}
+
+/// Prime2 on #1514: Pyrefly names a dotted basename as a dotted module, so `pkg/foo.bar.py`
+/// and `pkg/foo/bar.py` (and `a/b.c-d.py` and `a/b/c-d.py`) would name one module and define
+/// one `pong()`. The ambiguous sources are excluded with no claims, and the caller's call binds
+/// only the importable module.
+fn pyrefly_ambiguous_modules(availability: Availability) -> Option<String> {
+    let (coverage, calls) = pyrefly_imported(availability, |root| {
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("pkg/__init__.py", "");
+        write("pkg/foo/__init__.py", "");
+        write("pkg/foo/bar.py", "def pong():\n    return 1\n");
+        write("pkg/foo.bar.py", "def pong():\n    return 2\n");
+        write("a/b/c-d.py", "def ping():\n    return 3\n");
+        write("a/b.c-d.py", "def ping():\n    return 4\n");
+        write("caller.py", "from pkg.foo.bar import pong\n\npong()\n");
+    })?;
+    let state = |path: &str| {
+        coverage
+            .iter()
+            .find(|(covered, _, _)| covered == path)
+            .map(|(_, state, diagnostic)| (state.clone(), diagnostic.clone()))
+            .unwrap_or_else(|| panic!("{path}: {coverage:?}"))
+    };
+    let excluded = ("partial".to_owned(), Some("invalid_range".to_owned()));
+    for path in ["pkg/foo.bar.py", "a/b.c-d.py", "a/b/c-d.py"] {
+        assert_eq!(state(path), excluded, "{path}: {coverage:?}");
+    }
+    for path in ["pkg/foo/bar.py", "caller.py", "pkg/__init__.py"] {
+        assert_eq!(state(path), ("complete".to_owned(), None), "{path}");
+    }
+    let from_caller: Vec<_> = calls
+        .iter()
+        .filter(|(caller, _, _)| caller == "caller.py")
+        .collect();
+    assert_eq!(
+        from_caller,
+        [&(
+            "caller.py".to_owned(),
+            "resolved".to_owned(),
+            Some("pkg/foo/bar.py".to_owned())
+        )],
+        "{calls:?}"
+    );
+    let line = "E2E-EVIDENCE producer=pyrefly ambiguousExcluded=pkg/foo.bar.py,a/b.c-d.py,a/b/c-d.py callerBinds=pkg/foo/bar.py".to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn pyrefly_ambiguous_modules_are_excluded() {
+    pyrefly_ambiguous_modules(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn pyrefly_ambiguous_modules_are_excluded_strict() {
+    assert!(pyrefly_ambiguous_modules(Availability::Required).is_some());
+}
+
 #[test]
 fn pyrefly_exit_one_with_an_index_is_done() {
     pyrefly_type_errors(Availability::SkipIfUnavailable);
