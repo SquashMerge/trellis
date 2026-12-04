@@ -404,6 +404,8 @@ class Corpus:
         _, docs, _, _ = scip_read.load(reply["artifact"])
         counts = {"bytesEqual": 0, "evidenceEqual": 0, "presentationOnlyInherited": []}
         for path, data in docs.items():
+            # Every re-emitted document holds only fields SCIP 0.10.0 defines, at every depth.
+            scip_read.check(data)
             other = cli_docs.get(path)
             if other == data:
                 counts["bytesEqual"] += 1
