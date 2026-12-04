@@ -1358,7 +1358,7 @@ unrelated("fabricated", "status");
                 "GET /api/checkouts/{}/{} -> unresolved",
             ]
         );
-        for client in [
+        for (index, client) in [
             // No source-proven request.
             r#"const checkout = (r, s) => other(`/api/checkouts/${r}/${s}`);
 checkout("fake", "status");"#,
@@ -1394,9 +1394,29 @@ alias("fake", "status");"#,
             // A destructured binding is also ambiguous, not just an identifier.
             r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
 function go({ checkout }) { checkout("fake", "status"); }"#,
-        ] {
+            r#"const checkout = (r, s = "status") => request(`/api/checkouts/${r}/${s}`);
+checkout("fake", "status");"#,
+            r#"const checkout = (r, ...s) => request(`/api/checkouts/${r}/${s}`);
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { (() => other())(); return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { function nested() {} return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { try {} catch (s) {} return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { { let s = dynamic; } return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"checkout("fake", "status");
+const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let found = run(&[("src/http.rs", SERVER), ("web/client.js", client)]);
             assert!(found.matched.iter().all(Option::is_none), "{client}");
+            // The first fixture has no recognized transport; all others retain
+            // exactly the pre-existing body row, never an extra propagated row.
+            assert_eq!(found.calls.len(), usize::from(index != 0), "{client}");
             assert!(
                 found
                     .calls
@@ -1405,6 +1425,24 @@ function go({ checkout }) { checkout("fake", "status"); }"#,
                 "{client}"
             );
         }
+    }
+
+    #[test]
+    fn imported_local_wrapper_does_not_propagate_across_documents() {
+        let found = run(&[
+            ("src/http.rs", SERVER),
+            (
+                "web/wrapper.js",
+                r#"export const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);"#,
+            ),
+            (
+                "web/client.js",
+                r#"import { checkout } from "./wrapper.js"; checkout("fake", "status");"#,
+            ),
+        ]);
+        assert!(found.matched.iter().all(Option::is_none));
+        assert_eq!(found.calls.len(), 1);
+        assert!(found.calls.iter().all(|call| call.prefix != ClientPrefix::Joined));
     }
 
     #[test]
