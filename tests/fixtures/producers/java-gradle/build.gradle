@@ -1,0 +1,25 @@
+plugins {
+    id 'java'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+// A generated source under build/, as an annotation processor or code generator writes one.
+def generate = tasks.register('generateDemoSources') {
+    def out = layout.buildDirectory.dir('generated/sources/demo')
+    outputs.dir(out)
+    doLast {
+        def file = out.get().file('demo/Generated.java').asFile
+        file.parentFile.mkdirs()
+        file.text = 'package demo;\n\npublic final class Generated {\n    public static int one() {\n        return 1;\n    }\n}\n'
+    }
+}
+sourceSets.main.java.srcDir(generate)
+
+dependencies {
+    implementation project(':lib')
+}

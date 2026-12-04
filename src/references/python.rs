@@ -1115,6 +1115,7 @@ impl Catalog {
                     targets: BTreeSet::from([Target::Native(layout.document)]),
                     proof: layout.proof,
                     residual: None,
+                    item: None,
                 })
             }
             Err(reason) => {

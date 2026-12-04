@@ -65,6 +65,9 @@ pub struct Environment {
         skip_serializing_if = "Option::is_none"
     )]
     pub coursier_archive_cache: Option<String>,
+    /// The configured JDK scip-java runs on, when no project toolchain selects one (#1510).
+    #[serde(rename = "JAVA_HOME", default, skip_serializing_if = "Option::is_none")]
+    pub java_home: Option<String>,
 }
 
 fn declared_value(name: &str) -> Result<Option<String>> {
@@ -86,6 +89,7 @@ impl Environment {
             cargo_home: declared_value("CARGO_HOME")?,
             coursier_cache: declared_value("COURSIER_CACHE")?,
             coursier_archive_cache: declared_value("COURSIER_ARCHIVE_CACHE")?,
+            java_home: declared_value("JAVA_HOME")?,
         };
         environment.validate()?;
         Ok(environment)
@@ -109,6 +113,7 @@ impl Environment {
             ("CARGO_HOME", &self.cargo_home),
             ("COURSIER_CACHE", &self.coursier_cache),
             ("COURSIER_ARCHIVE_CACHE", &self.coursier_archive_cache),
+            ("JAVA_HOME", &self.java_home),
         ] {
             if let Some(value) = value {
                 absolute(name, value)?;
@@ -129,6 +134,12 @@ pub struct Declared {
     pub cargo_home: PathBuf,
     pub coursier_cache: PathBuf,
     pub coursier_archive_cache: PathBuf,
+    /// The configured `JAVA_HOME`, if any (#1510).
+    pub java_home: Option<PathBuf>,
+    /// The Trellis-owned Gradle and Maven user homes of trusted scip-java runs live under it
+    /// (#1510): beside where the Coursier caches lived, so wrapper distributions and
+    /// dependencies are downloaded once, not by every run.
+    pub build_tool_home: PathBuf,
 }
 
 impl Declared {
@@ -138,10 +149,15 @@ impl Declared {
         let pick = |value: &Option<String>, default: PathBuf| {
             value.as_deref().map_or(default, PathBuf::from)
         };
-        let coursier = if cfg!(target_os = "macos") {
-            home.join("Library/Caches/Coursier")
+        let caches = if cfg!(target_os = "macos") {
+            home.join("Library/Caches")
         } else {
-            home.join(".cache/coursier")
+            home.join(".cache")
+        };
+        let coursier = if cfg!(target_os = "macos") {
+            caches.join("Coursier")
+        } else {
+            caches.join("coursier")
         };
         Ok(Self {
             path_dirs: environment
@@ -154,6 +170,12 @@ impl Declared {
             cargo_home: pick(&environment.cargo_home, home.join(".cargo")),
             coursier_cache: pick(&environment.coursier_cache, coursier.join("v1")),
             coursier_archive_cache: pick(&environment.coursier_archive_cache, coursier.join("arc")),
+            java_home: environment.java_home.as_deref().map(PathBuf::from),
+            build_tool_home: caches.join(if cfg!(target_os = "macos") {
+                "Trellis/producers"
+            } else {
+                "trellis/producers"
+            }),
             home,
         })
     }
@@ -244,12 +266,22 @@ pub struct Resolution {
     pub verification: Verification,
     pub node: Option<Exe>,
     pub java: Option<Exe>,
-    /// The JDK home when `<home>/release` exists.
+    /// The JDK scip-java runs on, passed as `JAVA_HOME` (#1510).
     pub java_home: Option<PathBuf>,
+    /// The `gradle` or `mvn` a trusted scip-java run takes from the declared `PATH` when the
+    /// checkout has no wrapper (#1510).
+    pub build_tool: Option<BuildTool>,
     pub rustup: Option<Exe>,
     pub python3: Option<Exe>,
     /// Trusted Pyrefly: the declared `python3`'s site-packages, when one is found.
     pub site_packages: Option<SitePackages>,
+}
+
+/// A build tool from the declared `PATH`, by the name scip-java runs it as.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildTool {
+    pub name: &'static str,
+    pub exe: Exe,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -283,10 +315,14 @@ impl Resolution {
                 });
             }
         };
+        if let Some(tool) = &self.build_tool {
+            push(tool.name, &Some(tool.exe.clone()), RuntimeClaim::NotClaimed);
+        }
         push("java", &self.java, RuntimeClaim::NotClaimed);
         push("node", &self.node, RuntimeClaim::Runtime);
         push("python3", &self.python3, RuntimeClaim::NotClaimed);
         push("rustup", &self.rustup, RuntimeClaim::NotClaimed);
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 }
@@ -484,6 +520,7 @@ fn resolve_npm(
         node: Some(exe(node_path, node_dir)?),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
         site_packages: None,
@@ -512,13 +549,7 @@ fn resolve_java(
             short(&pin.executable_hash)
         ));
     }
-    let java = runtime_on_path("java", declared)?;
-    let java_home = java
-        .path
-        .parent()
-        .and_then(Path::parent)
-        .filter(|home| home.join("release").is_file())
-        .map(Path::to_path_buf);
+    let jdk = select_jdk(declared, None)?;
     Ok(Resolution {
         launcher,
         verification: Verification {
@@ -526,12 +557,148 @@ fn resolve_java(
             observed,
         },
         node: None,
-        java: Some(java),
-        java_home,
+        java: Some(jdk.java),
+        java_home: Some(jdk.home),
+        build_tool: None,
         rustup: None,
         python3: None,
         site_packages: None,
     })
+}
+
+/// A JDK scip-java can run on: its home, with a `release` file and an executable `bin/java`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Jdk {
+    pub home: PathBuf,
+    /// `<home>/bin/java`, hashed; its `dir` is `<home>/bin`.
+    pub java: Exe,
+    /// The feature release `release` names in `JAVA_VERSION`, such as 21 for `"21.0.5"` and 8
+    /// for `"1.8.0_402"`.
+    pub major: Option<u32>,
+}
+
+/// Longest `release` file read.
+const MAX_RELEASE_BYTES: u64 = 64 * 1024;
+
+/// The feature release of a JDK's `release` file text (`JAVA_VERSION="21.0.5"`).
+pub fn release_major(release: &str) -> Option<u32> {
+    let value = release
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("JAVA_VERSION="))?
+        .trim()
+        .trim_matches('"');
+    let mut parts = value.split(['.', '_', '-', '+']);
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        return parts.next()?.parse().ok();
+    }
+    Some(first)
+}
+
+/// `home` as a JDK, or `None` when it is not one.
+fn jdk_at(home: &Path) -> Option<Jdk> {
+    let release = home.join("release");
+    let file = File::open(&release).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_RELEASE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let bin = home.join("bin");
+    let java = bin.join("java");
+    if !is_executable_file(&java) {
+        return None;
+    }
+    let java = exe(java, bin).ok()?;
+    Some(Jdk {
+        home: home.to_path_buf(),
+        java,
+        major: release_major(&text),
+    })
+}
+
+/// The JDK of each `java` on the declared `PATH`, in order: the canonical binary's
+/// `<home>/bin/java`. A launcher stub such as macOS's `/usr/bin/java`, outside any JDK home, is
+/// skipped.
+fn path_jdks(declared: &Declared) -> Vec<Jdk> {
+    let mut out: Vec<Jdk> = Vec::new();
+    for dir in &declared.path_dirs {
+        let java = dir.join("java");
+        if !is_executable_file(&java) {
+            continue;
+        }
+        let Ok(real) = fs::canonicalize(&java) else {
+            continue;
+        };
+        let Some(home) = real.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if out.iter().any(|jdk| jdk.home == home) {
+            continue;
+        }
+        out.extend(jdk_at(home));
+    }
+    out
+}
+
+/// The JDK scip-java runs on (#1510). With a `toolchain` (the feature release a trusted
+/// project's Gradle toolchain declares), the first JDK of that release: the configured
+/// `JAVA_HOME`, then each `java` on the declared `PATH`. Without one, the configured
+/// `JAVA_HOME`, else the first JDK on the declared `PATH`. A configured `JAVA_HOME` that is not
+/// a JDK, or no JDK at all, is a typed prerequisite failure. Nothing is executed.
+pub fn select_jdk(declared: &Declared, toolchain: Option<u32>) -> Result<Jdk, Unavailable> {
+    let configured = match &declared.java_home {
+        Some(home) => match jdk_at(home) {
+            Some(jdk) => Some(jdk),
+            None => {
+                return prerequisite(format!(
+                    "JAVA_HOME {} is not a JDK (no release file or bin/java)",
+                    home.display()
+                ));
+            }
+        },
+        None => None,
+    };
+    match toolchain {
+        Some(major) => configured
+            .into_iter()
+            .chain(path_jdks(declared))
+            .find(|jdk| jdk.major == Some(major))
+            .ok_or_else(|| {
+                Unavailable(
+                    format!(
+                        "no JDK {major}, the Gradle toolchain the project declares, at JAVA_HOME \
+                         or on the declared PATH"
+                    ),
+                    UnavailableKind::PrerequisiteMissing,
+                )
+            }),
+        None => configured
+            .or_else(|| path_jdks(declared).into_iter().next())
+            .ok_or_else(|| {
+                Unavailable(
+                    "no JDK: set JAVA_HOME or put a JDK's java on the declared PATH".into(),
+                    UnavailableKind::PrerequisiteMissing,
+                )
+            }),
+    }
+}
+
+/// The `gradle` or `mvn` on the declared `PATH` that a trusted scip-java run without a wrapper
+/// in the checkout runs (#1510).
+pub fn resolve_build_tool(
+    name: &'static str,
+    declared: &Declared,
+) -> Result<BuildTool, Unavailable> {
+    let Some(dir) = find_on_path(name, &declared.path_dirs) else {
+        return prerequisite(format!(
+            "no {name} wrapper in the checkout and no {name} on the declared PATH"
+        ));
+    };
+    let exe = exe(canonical(&dir.join(name))?, dir)?;
+    Ok(BuildTool { name, exe })
 }
 
 /// The toolchain name rustup runs the pinned rust-analyzer on, `1.99.1` for
@@ -597,6 +764,7 @@ pub(super) fn resolve_rust_on(
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(rustup),
         python3: None,
         site_packages: None,
@@ -640,6 +808,7 @@ fn resolve_pyrefly(
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
         site_packages: None,
@@ -712,6 +881,7 @@ fn resolve_stub(pin: &PinnedProducer, stub: Option<&Stub>) -> Result<Resolution,
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
         site_packages: None,

@@ -7,11 +7,13 @@
 //!
 //! Pyrefly's command is a pinned release archive (#1506): `curl` fetches it into a private
 //! directory beside the destination, `tar` extracts its one executable, and the executable is
-//! moved into place only when its SHA-256 is the host target's pin.
+//! moved into place only when its SHA-256 is the host target's pin. scip-java's is a pinned
+//! release launcher (#1510): `curl` fetches it the same way, and it is made executable and
+//! moved into place only when its SHA-256 is the pin.
 
 use super::ProducerName;
 use super::detect::Declared;
-use super::doctor::{self, InstallCommand, ProducerReport, ReleaseInstall, State};
+use super::doctor::{self, DownloadInstall, InstallCommand, ProducerReport, ReleaseInstall, State};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
 use std::fs;
@@ -20,7 +22,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitStatus;
 
-/// The largest release archive `curl` fetches.
+/// The largest release archive or launcher `curl` fetches.
 const MAX_RELEASE_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const PREREQUISITE_MISSING: &str = "prerequisite_missing";
@@ -97,6 +99,7 @@ pub fn run_pinned_install(
         InstallCommand::Run { argv } => vec![argv[0].as_str()],
         // GNU tar runs `gzip` itself, from the same PATH.
         InstallCommand::Release(_) => vec!["curl", "tar", "gzip"],
+        InstallCommand::Download(_) => vec!["curl"],
     };
     let mut programs = Vec::new();
     for tool in tools {
@@ -140,6 +143,9 @@ pub fn run_pinned_install(
         }
         InstallCommand::Release(release) => {
             install_release(release, &programs[0], &programs[1], &child_output)?;
+        }
+        InstallCommand::Download(download) => {
+            install_download(download, &programs[0], &child_output)?;
         }
     }
     let after = doctor::check(producer, declared);
@@ -243,6 +249,70 @@ pub fn install_release(
             "{INSTALL_FAILED}: move {} to {}",
             release.member,
             release.destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Fetch `download` with `curl` (https only, redirects included, at most `MAX_RELEASE_BYTES`)
+/// into a private directory beside the destination, and make it executable and move it into
+/// place only when its SHA-256 is the pinned one (#1510). The private directory is removed on
+/// every exit; a failure leaves the destination as it was.
+pub fn install_download(
+    download: &DownloadInstall,
+    curl: &Path,
+    child_output: &ChildOutput,
+) -> Result<()> {
+    let dir = download
+        .destination
+        .parent()
+        .context("install destination has no directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".trellis-install-")
+        .tempdir_in(dir)
+        .with_context(|| format!("create a private directory in {}", dir.display()))?;
+    let file = staging.path().join("download");
+    let max = MAX_RELEASE_BYTES.to_string();
+    let fetch: [&OsStr; 13] = [
+        "--fail".as_ref(),
+        "--location".as_ref(),
+        "--silent".as_ref(),
+        "--show-error".as_ref(),
+        "--proto".as_ref(),
+        "=https".as_ref(),
+        "--proto-redir".as_ref(),
+        "=https".as_ref(),
+        "--max-filesize".as_ref(),
+        max.as_ref(),
+        "--output".as_ref(),
+        file.as_os_str(),
+        download.url.as_ref(),
+    ];
+    let status = run(curl, &fetch, child_output, false)?;
+    if !status.success() {
+        bail!(
+            "{INSTALL_FAILED}: `curl` exited with {status} fetching {}; nothing was installed",
+            download.url
+        );
+    }
+    if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+        bail!("{INSTALL_FAILED}: curl wrote no regular file; nothing was installed");
+    }
+    let observed = super::detect::sha256_of(&file)
+        .map_err(|error| anyhow::anyhow!("{INSTALL_FAILED}: {error}; nothing was installed"))?;
+    if observed != download.sha256 {
+        bail!(
+            "{INSTALL_FAILED}: the download has sha256 {observed}, not the pinned {}; nothing \
+             was installed",
+            download.sha256
+        );
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&file, &download.destination).with_context(|| {
+        format!(
+            "{INSTALL_FAILED}: move the download to {}",
+            download.destination.display()
         )
     })?;
     Ok(())

@@ -209,6 +209,10 @@ pub struct RunRecord {
     /// `resident: backoff`. `None` when the run never tried one.
     #[serde(default)]
     pub resident: Option<String>,
+    /// The scip-java documents under build output directories the run's batch dropped before
+    /// admission (#1510). `None` when nothing was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_output_omitted: Option<crate::producer_records::BuildOutputOmission>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

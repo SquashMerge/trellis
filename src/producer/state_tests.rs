@@ -75,6 +75,7 @@ fn record(n: u32, state: RunState, daemon: DaemonIdentity) -> RunRecord {
         origin: RunOrigin::Manual,
         settings_sha256: None,
         resident: None,
+        build_output_omitted: None,
     }
 }
 
@@ -224,6 +225,26 @@ fn terminal_run_strips_to_record() {
         .write_run_record(&record(1, RunState::Done, DaemonIdentity::current()))
         .unwrap();
     populate(&dir, &["worktree", "logs", "out", "batch"]);
+    state.strip_to_record(&run_id(1)).unwrap();
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["run.json"]);
+}
+
+/// #1510: the copy of an artifact without its build output documents takes the snapshot slot,
+/// so a terminal run strips it with the producer's own output (T09).
+#[test]
+fn a_filtered_artifact_is_stripped_with_the_run() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let dir = state.create_run_dir(&run_id(1)).unwrap();
+    state
+        .write_run_record(&record(1, RunState::Failed, DaemonIdentity::current()))
+        .unwrap();
+    let (slot, _) = super::batch::SNAPSHOT_PATH.split_once('/').unwrap();
+    populate(&dir, &["out", slot, "batch"]);
     state.strip_to_record(&run_id(1)).unwrap();
     let left: Vec<_> = fs::read_dir(&dir)
         .unwrap()
