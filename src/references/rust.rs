@@ -3707,7 +3707,7 @@ impl RustResolver<'_> {
         let ResolveContext { packages, docs, .. } = context;
         for end in 1..path.len() {
             // Only a segment some module could re-export from a package is looked up.
-            if !self.may_reexport(&path[end], packages, docs) {
+            if !self.may_reexport(&path[end], packages, docs, check)? {
                 continue;
             }
             let mut route = BTreeSet::new();
@@ -3802,61 +3802,98 @@ impl RustResolver<'_> {
     /// name some import binds whose path starts with a name its crate's extern prelude binds,
     /// or whose path spells a name already found, through aliases and re-exports of any
     /// length; or any name, once a `pub` glob's path starts with or spells such a name. Read
-    /// from the catalog once per build.
+    /// from the catalog once per build: a worklist over the imports indexed by the names
+    /// their paths spell, so each import and each found name is read once, each step charged.
     fn may_reexport(
         &mut self,
         name: &str,
         packages: &external::RustPackages,
         docs: &[&DocumentInput],
-    ) -> bool {
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
         if self.execution.imported.is_none() {
-            // The imports whose path's first segment the extern prelude binds seed the names;
-            // an import whose path spells a found name adds its own, until nothing changes.
-            let mut pending: Vec<(Option<&str>, bool, &[String])> = Vec::new();
-            let mut names: BTreeSet<String> = BTreeSet::new();
-            let mut public_glob = false;
-            for (index, scope) in self.catalog.scopes.iter().enumerate() {
-                for import in &scope.imports.all {
-                    let Some(first) = import.path.first() else {
-                        continue;
-                    };
-                    let bound = if import.star {
-                        None
-                    } else {
-                        import.binding_name()
-                    };
-                    let glob = import.star && import.public;
-                    if bound.is_none() && !glob {
-                        continue;
-                    }
-                    let seed = !matches!(first.as_str(), "crate" | "self" | "super")
-                        && self.prelude_binding(index, first, packages, docs).is_some();
-                    if seed {
-                        names.extend(bound.map(str::to_owned));
-                        public_glob |= glob;
-                    } else {
-                        pending.push((bound, glob, &import.path));
-                    }
-                }
-            }
-            let mut changed = true;
-            while changed && !public_glob {
-                changed = false;
-                pending.retain(|(bound, glob, path)| {
-                    if !path.iter().any(|segment| names.contains(segment)) {
-                        return true;
-                    }
-                    if let Some(bound) = bound {
-                        changed |= names.insert((*bound).to_owned());
-                    }
-                    public_glob |= *glob;
-                    false
-                });
-            }
-            self.execution.imported = Some((names, public_glob));
+            let imported = self.reexport_candidates(packages, docs, check)?;
+            self.execution.imported = Some(imported);
         }
         let (names, public_glob) = self.execution.imported.as_ref().expect("computed");
-        *public_glob || names.contains(name)
+        Ok(*public_glob || names.contains(name))
+    }
+    /// The names [`Self::may_reexport`] reads, and whether a `pub` glob makes every name one.
+    fn reexport_candidates(
+        &mut self,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(BTreeSet<String>, bool)> {
+        // Each import that binds a name or is a `pub` glob: what it binds, whether it is such
+        // a glob, and whether its path starts with a name the extern prelude binds.
+        let mut imports: Vec<(Option<String>, bool, bool)> = Vec::new();
+        // The imports that are no seed, by each distinct name their paths spell.
+        let mut spelling: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for index in 0..self.catalog.scopes.len() {
+            let count = self.catalog.scopes[index].imports.all.len();
+            self.charge(count, check)?;
+            for position in 0..count {
+                let import = &self.catalog.scopes[index].imports.all[position];
+                let Some(first) = import.path.first() else {
+                    continue;
+                };
+                let bound = (!import.star)
+                    .then(|| import.binding_name().map(str::to_owned))
+                    .flatten();
+                let glob = import.star && import.public;
+                if bound.is_none() && !glob {
+                    continue;
+                }
+                let seed = !matches!(first.as_str(), "crate" | "self" | "super")
+                    && self.prelude_binding(index, first, packages, docs).is_some();
+                let at = imports.len();
+                if !seed {
+                    let segments: BTreeSet<&String> = import.path.iter().collect();
+                    for segment in segments {
+                        spelling.entry(segment.clone()).or_default().push(at);
+                    }
+                }
+                imports.push((bound, glob, seed));
+            }
+        }
+        let mut names = BTreeSet::new();
+        let mut public_glob = false;
+        let mut done = vec![false; imports.len()];
+        let mut queue = Vec::new();
+        for (at, (bound, glob, seed)) in imports.iter().enumerate() {
+            if !seed {
+                continue;
+            }
+            self.step(check)?;
+            done[at] = true;
+            public_glob |= glob;
+            if let Some(bound) = bound
+                && names.insert(bound.clone())
+            {
+                queue.push(bound.clone());
+            }
+        }
+        // A found name makes every import whose path spells it a candidate, once.
+        while let Some(found) = queue.pop() {
+            if public_glob {
+                break;
+            }
+            for &at in spelling.get(&found).into_iter().flatten() {
+                self.step(check)?;
+                if std::mem::replace(&mut done[at], true) {
+                    continue;
+                }
+                let (bound, glob, _) = &imports[at];
+                public_glob |= glob;
+                if let Some(bound) = bound
+                    && names.insert(bound.clone())
+                {
+                    queue.push(bound.clone());
+                }
+            }
+        }
+        Ok((names, public_glob))
     }
     /// The names a site's own path reaches from `scope` (#1210). A block that cannot bind
     /// the first segment answers nothing there, so the lexical walk would climb past it: the
@@ -5696,6 +5733,58 @@ mod memo_tests {
                 .is_some_and(|&blocked| blocked)
         );
         assert!(catalog.execution.prelude_memo.len() > 2);
+    }
+
+    /// #1512 review: the re-export candidates are read in one charged pass, linear in the
+    /// imports, however the aliases are ordered: a chain written last link first is found
+    /// whole, and a budget one step short fails typed `bounded_work`.
+    #[test]
+    fn reexport_candidates_are_linear_in_a_reverse_alias_chain() {
+        const LINKS: usize = 2_000;
+        let mut text: String = (1..=LINKS)
+            .rev()
+            .map(|i| format!("pub use a{} as a{i};\n", i - 1))
+            .collect();
+        text.push_str("use std::fs as a0;\n");
+        let files = [("src/lib.rs", text.as_str())];
+        let snapshot = snapshot(&files);
+        let Read {
+            docs,
+            packages,
+            catalog: (semantic, mut execution),
+            ..
+        } = read(&snapshot);
+        let last = format!("a{LINKS}");
+        let mut run = |limit: usize| {
+            let mut catalog = semantic.clone();
+            execution.work = Work::new(limit);
+            execution.imported = None;
+            let mut resolver = catalog.resolver(&mut execution);
+            let found = resolver.may_reexport(&last, &packages, &docs, &mut || Ok(()));
+            (
+                found.map_err(|e| e.to_string()),
+                resolver.execution.work.used,
+            )
+        };
+        let (found, used) = run(usize::MAX);
+        assert_eq!(found, Ok(true));
+        assert!(used <= 3 * LINKS, "{used} steps for {LINKS} links");
+        let (short, _) = run(used - 1);
+        assert!(
+            short
+                .unwrap_err()
+                .contains("bounded_work: reference Rust resolution")
+        );
+        // An unrelated name stays out.
+        let mut catalog = semantic.clone();
+        execution.work = Work::new(usize::MAX);
+        execution.imported = None;
+        let mut resolver = catalog.resolver(&mut execution);
+        assert!(
+            !resolver
+                .may_reexport("unrelated", &packages, &docs, &mut || Ok(()))
+                .unwrap()
+        );
     }
 
     /// The first proof passes in the first pass, its walk remembered as reaching the root;

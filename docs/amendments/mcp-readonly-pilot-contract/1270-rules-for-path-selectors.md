@@ -10,7 +10,9 @@
 A Rust package selector with a `path` ([#1270](../rules/1270-path-selectors.md)) is listed as
 `{language:"rust",package,stdlib,path}`, with `path` its segments, raw identifiers without `r#`. Listing
 it as `{language,package,stdlib}` would claim the whole package, so the `Selector` schema gains
-that closed variant, after the endpoint one.
+that closed variant, after the endpoint one. Segments are listed as written, without NFC
+normalization: unlike rustc, Trellis reads a composed and a decomposed spelling of one name
+(U+00E9, and `e` followed by U+0301) as different segments.
 
 No other tool, schema or answer changes: the check, explain and diff tools keep the
 `rules:v2` shape, and the new unknown reasons are values of the existing free-text

@@ -39,6 +39,10 @@ error:
 `trellis_rules_for` lists such a selector with its `path`
 ([MCP amendment](../mcp-readonly-pilot-contract/1270-rules-for-path-selectors.md)).
 
+Identifiers are not NFC-normalized, unlike rustc's: a composed and a decomposed spelling of
+one name (`é` as U+00E9, and `e` followed by U+0301) are different segments, in a selected
+path and in a site's path alike.
+
 A rule that selects a package both whole and by path selects it whole. Its paths in one
 package are read together: a path another of them starts with adds nothing.
 
