@@ -3,7 +3,7 @@
 - **Issue:** [#1506](https://github.com/SquashMerge/trellis/issues/1506)
 - **Owner ruling:** replace scip-python with Pyrefly's native SCIP output, in full batches, if the comparison holds (owner decision, 2026-12-03, recorded on [#1506](https://github.com/SquashMerge/trellis/issues/1506))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 decision to replace scip-python with Pyrefly and the 2026-12-04 decision (A) on the large-project comparison, with the module-root and identity rules confirmed in review.
 - **Amends:** [Decision 0017, Mechanics](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#mechanics), [Amendment 1](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-1-2026-10-23-outcome-floors) item 6, [Amendment 6](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-6-2026-10-31-one-rust-analyzer-pin-per-target) and [Amendment 8](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-8-2026-11-15-a-run-records-the-version-its-verified-binary-reports) item 1; [contract v1, Generated batches](../../semantic-evidence/contract-v1.md#generated-batches-21-amendment-owner-ruling-2026-10-30-21) and [per-document invalid ranges](../../semantic-evidence/contract-v1.md#per-document-invalid-range-652)
 
 1. **The producer.** `pyrefly` (Meta's Pyrefly, MIT) is the pinned Python producer. It runs as
