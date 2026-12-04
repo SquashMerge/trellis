@@ -258,7 +258,7 @@ Trellis accepts only the exact versions below. It never installs them on its own
 | Java | `scip-java` | 0.12.3 | `coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java` |
 | Rust | `rust-analyzer` | 1.99.1 | `rustup toolchain install 1.99.1 --component rust-analyzer`, or with the toolchain already installed, `rustup component add rust-analyzer --toolchain 1.99.1` (what `producer install` runs) |
 
-- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl` and `tar`.
+- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl`, `tar` and `gzip`.
 - `trellis producer install scip-java` runs the command in the table, with `~` expanded to your home folder, and creates `~/.local/bin` first if it doesn't exist; `trellis producer install pyrefly` installs there too. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
 - `scip-java` needs a JDK on your `PATH`. It also needs its own JDK in the Coursier cache, because Trellis runs it offline by default. To fetch that once (about 500 MB), run it by hand in an empty folder:
 

@@ -295,10 +295,12 @@ fn prerequisites(producer: ProducerName, declared: &Declared) -> Vec<Prerequisit
             tool("node", vec!["run", "install"], declared),
             tool("npm", vec!["install"], declared),
         ],
-        // One native executable: nothing to run it, and a release archive to install it.
+        // One native executable: nothing to run it, and a release archive to install it. GNU
+        // tar runs `gzip` from the PATH to read a `.tar.gz`.
         ProducerName::Pyrefly => vec![
             tool(install_tool(producer), vec!["install"], declared),
             tool("tar", vec!["install"], declared),
+            tool("gzip", vec!["install"], declared),
         ],
         ProducerName::ScipJava => {
             let cached = scip_java_jdk_cached(declared);
