@@ -1862,6 +1862,9 @@ fn cargo_sites(
                 owner_index: u32::try_from(index).ok(),
                 anonymous: false,
                 target_declaration: None,
+                // A Cargo path dependency reaches a native module, never an external
+                // package: there is no path below a package root (#1270).
+                item: None,
             },
             anchor: None,
         })
