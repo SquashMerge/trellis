@@ -3,7 +3,7 @@
 - **Issue:** [#1508](https://github.com/SquashMerge/trellis/issues/1508); spike [#1507](https://github.com/SquashMerge/trellis/issues/1507)
 - **Owner ruling:** build the resident Pyrefly delta producer in 0.3, as #1419 did for rust-analyzer, under the #1507 spike's conditions: the three-hunk Pyrefly patch (C1), the confirmed reload triggers with site-packages fingerprinted by the driver (C2), admitted-evidence equality with a full run as the delta bar (C3 a), a full emission from a fresh state (C4), and a cancel that names its request (owner, 2026-12-03; recorded on [#1508](https://github.com/SquashMerge/trellis/issues/1508))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1508 rulings (resident Pyrefly delta producer in 0.3 under the #1507 spike's conditions C1–C4; delta bar C3 (a), admitted-evidence equality), as confirmed in Prime's source review.
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660), [#64 one-capture admission boundary](../../local-topology.md#64-one-capture-admission-boundary-intermediate-not-a-rebuild-lifecycle)
 
 This also amends the "Approval and trust" rule of [#1420: resident producer servers](1420-resident-producer-servers.md)

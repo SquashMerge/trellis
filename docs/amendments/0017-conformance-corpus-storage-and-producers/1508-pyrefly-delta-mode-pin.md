@@ -3,7 +3,7 @@
 - **Issue:** [#1508](https://github.com/SquashMerge/trellis/issues/1508); spike [#1507](https://github.com/SquashMerge/trellis/issues/1507)
 - **Owner ruling:** build the resident Pyrefly delta producer in 0.3, as #1419 did for rust-analyzer: the driver binary is built and released per target like the rust-analyzer driver, and the pin records its `deltaMode`; qualification by an equality harness like #1419's, on Trellis's Python files, `rich` and the #1418 probe corpus, run in CI on Linux (owner, 2026-12-03; recorded on [#1508](https://github.com/SquashMerge/trellis/issues/1508))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1508 rulings (resident Pyrefly delta producer in 0.3 under the #1507 spike's conditions C1–C4; delta bar C3 (a), admitted-evidence equality), as confirmed in Prime's source review.
 - **Amends:** [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision), and the closed hardware profile shape of [Amendment 2](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-2-2026-10-23-hardware-profile-shape-check)
 
 This extends [#1419: rust-analyzer's qualified delta mode](1419-rust-delta-mode-pin.md) to Pyrefly.
