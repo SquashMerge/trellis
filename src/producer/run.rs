@@ -888,7 +888,8 @@ impl Run<'_> {
             }
             Ending::Exited => {}
         }
-        if diagnostics.exit.code != Some(0) {
+        let exit = diagnostics.exit.code;
+        if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code)) {
             let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
                 format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
             } else {
@@ -896,8 +897,14 @@ impl Run<'_> {
             };
             return Ok(Finish::failed("producer_failed", code).with(&diagnostics));
         }
-        let artifact_present =
-            fs::symlink_metadata(self.dir.join(ARTIFACT_PATH)).is_ok_and(|meta| meta.is_file());
+        let artifact = self.dir.join(ARTIFACT_PATH);
+        let artifact_present = fs::symlink_metadata(&artifact).is_ok_and(|meta| meta.is_file());
+        // A non-zero exit that writes an index (Pyrefly's type errors, #1506) is a success
+        // only with an index that names a document; an error of the producer's own with the
+        // same exit leaves none, or only the index's metadata.
+        if exit != Some(0) && !(artifact_present && batch::names_a_document(&artifact)) {
+            return Ok(Finish::failed("producer_failed", "producer_failed").with(&diagnostics));
+        }
         if !artifact_present {
             return Ok(
                 Finish::failed("producer_output_missing", "producer_output_missing")

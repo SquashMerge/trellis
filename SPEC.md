@@ -417,7 +417,7 @@ an agent explanation nor a compiler declaration binding is an observed runtime t
 ### 6.1 SCIP is a format, not a universal call graph
 
 SCIP can describe symbols, definitions, references and relationships for many languages.
-Candidates to evaluate include scip-java, rust-analyzer's SCIP exporter and scip-python.
+Candidates to evaluate include scip-java, rust-analyzer's SCIP exporter and Pyrefly's SCIP report.
 A producer name is not proof it supports the project's language version, build layout,
 annotation-generated members or all desired relationship kinds. Pin and test each producer.
 

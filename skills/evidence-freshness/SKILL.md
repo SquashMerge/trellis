@@ -12,7 +12,7 @@ kinds of evidence:
 - **Syntax** (`evidenceTier:"syntax"`): measured from the source text. Declarations,
   find and search hits are always syntax. A syntax call's target is a name match.
 - **Semantic** (`evidenceTier:"semantic"`): a call or type target resolved by an imported
-  producer (rust-analyzer, scip-typescript, scip-python, scip-java) for a matching
+  producer (rust-analyzer, scip-typescript, pyrefly, scip-java) for a matching
   version of the code.
 
 ## The states
