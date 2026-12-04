@@ -35,8 +35,6 @@ use std::{
 pub const ARTIFACT_PATH: &str = "out/index.scip";
 /// The frozen copy a batch names instead when the producer's group may still be running.
 pub const SNAPSHOT_PATH: &str = "snapshot/index.scip";
-/// The copy a batch names instead when it dropped build output documents (#1510).
-pub const FILTERED_PATH: &str = "filtered/index.scip";
 /// The build output directories of a scip-java artifact's generated sources (#1510): Gradle's
 /// `build/` and Maven's `target/`. A configured Gradle `buildDir` is added when it is readable.
 pub const BUILD_OUTPUT_DIRS: [&str; 2] = ["build", "target"];
@@ -338,28 +336,47 @@ pub struct WrittenBatch {
     pub build_output_omitted: Option<BuildOutputOmission>,
 }
 
-/// The Gradle `buildDir` the root `build.gradle` or `build.gradle.kts` text configures, when
-/// it is a plain literal relative directory (#1510): the first quoted string on a line that
-/// assigns `buildDir` or `layout.buildDirectory`. Interpolation, an absolute path, `..`, or two
-/// different values make it unreadable, and `None` is returned. Nothing is evaluated.
+/// The Gradle `buildDir` the root `build.gradle` or `build.gradle.kts` text configures, when it
+/// is a plain literal relative directory (#1510). Only a whole line in one of these forms counts,
+/// with `"` or `'` quotes and an optional `;`:
+/// `buildDir = "x"`, `buildDir = file("x")`, `layout.buildDirectory = file("x")`,
+/// `layout.buildDirectory = layout.projectDirectory.dir("x")`, and the `.set(...)` forms of the
+/// last two. Any other line that assigns `buildDir` or `layout.buildDirectory`, interpolation, an
+/// absolute path, `..`, or two different values make it unreadable, and `None` is returned. A
+/// comment or any other line adds nothing. Nothing is evaluated.
 pub fn configured_build_dir(text: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
-        let assigns = ["buildDir", "layout.buildDirectory"].iter().any(|name| {
-            line.find(name).is_some_and(|at| {
-                let rest = line[at + name.len()..].trim_start();
-                (rest.starts_with('=') && !rest.starts_with("==")) || rest.starts_with(".set(")
-            })
-        });
-        if !assigns {
+        let line = line.strip_suffix(';').unwrap_or(line).trim_end();
+        let (literal_allowed, rest) = if let Some(rest) = line.strip_prefix("buildDir") {
+            (true, rest)
+        } else if let Some(rest) = line.strip_prefix("layout.buildDirectory") {
+            (false, rest)
+        } else {
+            continue;
+        };
+        // A longer name, such as `buildDirName`, is another variable.
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
             continue;
         }
-        let value = quoted(line)?;
+        let value = match rest.trim_start() {
+            // `buildDirectory.get()` and the like are reads, not assignments.
+            rest if rest.starts_with('=') && !rest.starts_with("==") => {
+                assigned_dir(rest[1..].trim(), literal_allowed)
+            }
+            rest if rest.starts_with(".set(") && rest.ends_with(')') => {
+                assigned_dir(rest[".set(".len()..rest.len() - 1].trim(), false)
+            }
+            rest if rest.is_empty() || rest.starts_with('.') || rest.starts_with('=') => continue,
+            // `buildDir "x"` and other spellings are not recognized.
+            _ => return None,
+        };
+        let value = value?;
         let value = value.trim_start_matches("./").trim_end_matches('/');
         let readable = !value.is_empty()
             && !value.starts_with('/')
-            && !value.contains(['$', '\\', '{', '}'])
+            && !value.contains(['$', '\\', '{', '}', '"', '\''])
             && value
                 .split('/')
                 .all(|part| !part.is_empty() && part != "." && part != "..");
@@ -374,13 +391,29 @@ pub fn configured_build_dir(text: &str) -> Option<String> {
     found
 }
 
-/// The first `"..."` or `'...'` literal of `line`.
-fn quoted(line: &str) -> Option<&str> {
-    let start = line.find(['"', '\''])?;
-    let quote = line[start..].chars().next()?;
-    let rest = &line[start + 1..];
-    let end = rest.find(quote)?;
-    Some(&rest[..end])
+/// The directory a supported right-hand side names: `file("x")`,
+/// `layout.projectDirectory.dir("x")`, or, when `literal_allowed`, `"x"` itself. Anything else
+/// is `None`.
+fn assigned_dir(rhs: &str, literal_allowed: bool) -> Option<&str> {
+    for call in ["file(", "layout.projectDirectory.dir("] {
+        if let Some(inner) = rhs
+            .strip_prefix(call)
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return string_literal(inner.trim());
+        }
+    }
+    if literal_allowed {
+        return string_literal(rhs);
+    }
+    None
+}
+
+/// The text of `token` when it is exactly one `"..."` or `'...'` literal.
+fn string_literal(token: &str) -> Option<&str> {
+    let quote = token.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let inner = token.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!inner.contains(quote)).then_some(inner)
 }
 
 /// The build output directories of `inputs`' root Gradle build file: Gradle's `build`,
@@ -594,24 +627,18 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             });
         }
     }
-    let frozen_path = if spec.snapshot {
-        Some(SNAPSHOT_PATH)
-    } else if build_output_omitted.is_some() {
-        Some(FILTERED_PATH)
+    // A frozen copy, and a copy without the dropped documents (#1510), take the snapshot
+    // slot, which retention strips like the producer's own output.
+    let artifact_path = if spec.snapshot || build_output_omitted.is_some() {
+        let dir = spec.dir.join("snapshot");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        write_new(&spec.dir.join(SNAPSHOT_PATH), &artifact)?;
+        SNAPSHOT_PATH
     } else {
-        None
-    };
-    let artifact_path = match frozen_path {
-        Some(path) => {
-            let dir = spec.dir.join(path.split('/').next().expect("a directory"));
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .with_context(|| format!("create {}", dir.display()))?;
-            write_new(&spec.dir.join(path), &artifact)?;
-            path
-        }
-        None => ARTIFACT_PATH,
+        ARTIFACT_PATH
     };
     // A delta's artifact holds only documents the producer says it re-emitted (#1417).
     if let Some(delta) = &spec.delta

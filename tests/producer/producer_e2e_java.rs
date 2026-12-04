@@ -49,7 +49,8 @@ fn build_tool_detection(availability: Availability) -> Option<String> {
     )?;
     let launcher = plan["command"]["argv"][0].as_str().unwrap().to_owned();
     let env = plan["command"]["env"].as_object().unwrap().clone();
-    let cases: [&[&str]; 8] = [
+    // #1510: 0.14 also detects Gradle by a root `gradlew`.
+    let cases: [&[&str]; 11] = [
         &[],
         &["pom.xml"],
         &["build.gradle"],
@@ -58,6 +59,9 @@ fn build_tool_detection(availability: Availability) -> Option<String> {
         &["settings.gradle.kts"],
         &["gradle.properties"],
         &["pom.xml", "build.gradle"],
+        &["gradlew"],
+        &["settings.gradle.kts", "gradlew"],
+        &["pom.xml", "gradlew"],
     ];
     for files in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -167,19 +171,29 @@ fn check_gradle_plan(plan: &serde_json::Value) {
     assert_eq!(setting("java.buildTool")["value"], "Gradle");
     assert_eq!(setting("java.toolchain")["value"], 25);
     assert_eq!(setting("java.buildLauncher")["value"], "gradlew");
+    // The wrapper and the build inputs the retained revision does not hold: buildSrc and the
+    // version catalog. Root and module build files are retained, so they keep their bytes.
     let generated: Vec<&str> = plan["inputs"]["generatedConfig"]
         .as_array()
         .unwrap()
         .iter()
         .map(|file| file["path"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        generated,
-        [
-            "worktree/gradlew",
-            "worktree/gradle/wrapper/gradle-wrapper.jar",
-            "worktree/gradle/wrapper/gradle-wrapper.properties"
-        ]
+    for path in [
+        "worktree/gradlew",
+        "worktree/gradle/wrapper/gradle-wrapper.jar",
+        "worktree/gradle/wrapper/gradle-wrapper.properties",
+        "worktree/gradle/libs.versions.toml",
+        "worktree/buildSrc/build.gradle",
+        "worktree/buildSrc/src/main/groovy/demo.java-library-conventions.gradle",
+    ] {
+        assert!(generated.contains(&path), "{path}: {generated:?}");
+    }
+    assert!(
+        setting("java.buildInputs")["value"]["files"]
+            .as_u64()
+            .unwrap()
+            >= 6
     );
     let env = &plan["command"]["env"];
     let java_home = env["JAVA_HOME"].as_str().unwrap();
@@ -215,7 +229,8 @@ fn scip_java_trusted_gradle_plan_uses_the_wrapper_and_toolchain() {
 
 /// #1510 evidence: `trellis producer install scip-java` downloads and verifies the pinned
 /// release launcher into the test's `HOME`, and a trusted run indexes the Gradle 9.9.3 / JDK 25
-/// fixture through its wrapper. The generated source the build writes under `build/` is
+/// fixture through its wrapper: a multi-project build whose `lib` module applies a `buildSrc`
+/// convention plugin and reads the root version catalog. The generated source the build writes under `build/` is
 /// dropped before admission and counted; the import covers every fixture source.
 fn gradle_install_and_import() -> String {
     use std::process::Command;
@@ -318,7 +333,8 @@ fn gradle_install_and_import() -> String {
         .filter_map(|a| a["documents"].as_u64())
         .sum();
     let claims: u64 = artifacts.iter().filter_map(|a| a["claims"].as_u64()).sum();
-    assert!(covered >= 2, "{report}");
+    // A, B and the `lib` module's Helper.
+    assert!(covered >= 3, "{report}");
     assert!(claims > 0, "{report}");
     assert_eq!(
         crate::support::workspace_tree_digest(&checkout.root),

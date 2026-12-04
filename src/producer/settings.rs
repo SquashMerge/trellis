@@ -1151,7 +1151,9 @@ pub fn java(
     overridden: Option<JavaBuildTool>,
     workspace: &Path,
 ) -> Result<Vec<Setting>> {
-    let mut settings = vec![java_build_tool(rules, inputs, trust, overridden)?];
+    let mut settings = vec![java_build_tool(
+        rules, inputs, trust, overridden, workspace,
+    )?];
     let tool = match settings[0].value.as_str() {
         Some("Gradle") => JavaBuildTool::Gradle,
         Some("Maven") => JavaBuildTool::Maven,
@@ -1161,6 +1163,7 @@ pub fn java(
         settings.push(java_toolchain(inputs)?);
     }
     settings.push(build_launcher(rules, tool, workspace)?);
+    settings.push(build_inputs(rules, tool, workspace)?);
     Ok(settings)
 }
 
@@ -1168,6 +1171,8 @@ pub fn java(
 pub const JAVA_TOOLCHAIN: &str = "java.toolchain";
 /// The setting that names what runs a trusted Gradle or Maven build (#1510).
 pub const JAVA_BUILD_LAUNCHER: &str = "java.buildLauncher";
+/// The setting that counts the build inputs a trusted Gradle or Maven run is supplied (#1510).
+pub const JAVA_BUILD_INPUTS: &str = "java.buildInputs";
 
 /// `java.toolchain`: the feature release `JavaLanguageVersion.of(N)` names in the root
 /// `build.gradle` or `build.gradle.kts`, read as text (Gradle build files are code, and are
@@ -1242,14 +1247,25 @@ pub fn toolchain_releases(text: &str) -> BTreeSet<u32> {
     out
 }
 
-/// The largest wrapper file supplied from the checkout.
+/// The largest wrapper or build input file supplied from the checkout.
 pub const MAX_WRAPPER_BYTES: u64 = 4 * 1024 * 1024;
-/// The most files supplied from `.mvn/wrapper/`.
-pub const MAX_MAVEN_WRAPPER_FILES: usize = 16;
+/// The most build files (`build.gradle(.kts)`, `settings.gradle(.kts)`, `gradle.properties`
+/// or `pom.xml`) supplied from the checkout.
+pub const MAX_BUILD_FILES: usize = 512;
+/// The most files supplied from each of `buildSrc/`, `gradle/` and `.mvn/`.
+pub const MAX_BUILD_TREE_FILES: usize = 2048;
+/// The most bytes of build inputs one plan supplies.
+pub const MAX_BUILD_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// The most directory entries the search for build files looks at.
+pub const MAX_BUILD_WALK_ENTRIES: usize = 500_000;
+/// Directories the search for build files does not enter: VCS and tool state, dependencies and
+/// build output. Other hidden directories are skipped too.
+const SKIPPED_BUILD_DIRS: [&str; 3] = ["node_modules", "build", "target"];
 
-/// The bytes of the checkout's regular file `relative`, opened without following a symlink,
-/// or `None` when it (or a directory on the way) is absent. Anything else that is not a
-/// readable regular file within the cap refuses.
+/// The bytes of the checkout's regular file `relative`, or `None` when it (or a directory on
+/// the way) is absent. A symlink is followed only to a regular file inside the checkout; one
+/// that leaves it, or anything else that is not a readable regular file within the cap,
+/// refuses.
 fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1265,9 +1281,28 @@ fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
             Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
         }
     }
+    let path = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let inside = std::fs::canonicalize(&path).ok().filter(|real| {
+                std::fs::canonicalize(workspace).is_ok_and(|root| real.starts_with(root))
+            });
+            match inside {
+                Some(real) => real,
+                None => {
+                    return Err(unresolved(format!(
+                        "{relative} is a symlink that leaves the checkout"
+                    )));
+                }
+            }
+        }
+        Ok(_) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+    };
+    // Non-blocking, so a named pipe cannot stall the plan before the regular-file check.
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
     {
         Ok(file) => file,
@@ -1294,47 +1329,189 @@ fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// The checkout's Maven wrapper files under `.mvn/wrapper/`, sorted, or `None` when the
-/// directory is absent.
-fn maven_wrapper_files(workspace: &Path) -> Result<Option<Vec<String>>> {
-    let dir = workspace.join(".mvn/wrapper");
-    for at in [workspace.join(".mvn"), dir.clone()] {
-        match std::fs::symlink_metadata(&at) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unresolved(format!(".mvn/wrapper: {error}"))),
+/// Every file of the checkout named one of `names`, as relative paths, found without
+/// following a symlinked directory and without entering hidden directories or
+/// `SKIPPED_BUILD_DIRS`. More than `MAX_BUILD_FILES` matches, or more than
+/// `MAX_BUILD_WALK_ENTRIES` entries looked at, refuses.
+fn find_build_files(workspace: &Path, names: &[&str]) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut seen = 0_usize;
+    let mut pending = vec![String::new()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(workspace.join(&dir))
+            .map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
+            seen += 1;
+            ensure!(
+                seen <= MAX_BUILD_WALK_ENTRIES,
+                unresolved(format!(
+                    "the checkout has more than {MAX_BUILD_WALK_ENTRIES} entries to search for build files"
+                ))
+            );
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let relative = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !name.starts_with('.') && !SKIPPED_BUILD_DIRS.contains(&name.as_str()) {
+                    pending.push(relative);
+                }
+            } else if names.contains(&name.as_str()) {
+                found.push(relative);
+                ensure!(
+                    found.len() <= MAX_BUILD_FILES,
+                    unresolved(format!(
+                        "the checkout has more than {MAX_BUILD_FILES} {} files",
+                        names.join(" or ")
+                    ))
+                );
+            }
         }
     }
-    let entries =
-        std::fs::read_dir(&dir).map_err(|error| unresolved(format!(".mvn/wrapper: {error}")))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| unresolved(format!(".mvn/wrapper: {error}")))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            return Err(unresolved(
-                ".mvn/wrapper holds a file name that is not UTF-8",
-            ));
-        };
-        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            names.push(format!(".mvn/wrapper/{name}"));
+    found.sort();
+    Ok(found)
+}
+
+fn display_dir(dir: &str) -> &str {
+    if dir.is_empty() { "the checkout" } else { dir }
+}
+
+/// Every file under the checkout's directory `root` (`buildSrc`, `gradle` or `.mvn`), as relative paths,
+/// without following a symlinked directory and without entering `skip` below it. An absent
+/// directory has none; more than `MAX_BUILD_TREE_FILES` refuses.
+fn tree_files(workspace: &Path, root: &str, skip: &[&str]) -> Result<Vec<String>> {
+    match std::fs::symlink_metadata(workspace.join(root)) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unresolved(format!("{root}: {error}"))),
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(workspace.join(&dir))
+            .map_err(|error| unresolved(format!("{dir}: {error}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| unresolved(format!("{dir}: {error}")))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(unresolved(format!(
+                    "{dir} holds a file name that is not UTF-8"
+                )));
+            };
+            let relative = format!("{dir}/{name}");
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !skip.contains(&relative.as_str()) {
+                    pending.push(relative);
+                }
+            } else {
+                found.push(relative);
+                ensure!(
+                    found.len() <= MAX_BUILD_TREE_FILES,
+                    unresolved(format!(
+                        "{root} holds more than {MAX_BUILD_TREE_FILES} files"
+                    ))
+                );
+            }
         }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// `java.buildInputs` (#1510): the build's own inputs, which the retained revision does not
+/// hold, supplied into the worktree and listed under `generatedConfig` with their hashes.
+/// Gradle: every `build.gradle(.kts)`, `settings.gradle(.kts)` and `gradle.properties`, the
+/// root `gradle/**` (version catalogs and script plugins), and `buildSrc/**` (but its `build/`
+/// and `.gradle/`). Maven:
+/// every `pom.xml` and `.mvn/**`. A file the retained revision holds at the same path keeps its
+/// retained bytes. Over `MAX_BUILD_FILES`, `MAX_BUILD_TREE_FILES` or `MAX_BUILD_INPUT_BYTES`
+/// refuses.
+fn build_inputs(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+    let paths: Vec<String> = match tool {
+        JavaBuildTool::Gradle => {
+            let mut paths = find_build_files(
+                workspace,
+                &[
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "settings.gradle",
+                    "settings.gradle.kts",
+                    "gradle.properties",
+                ],
+            )?;
+            // Version catalogs, script plugins a build applies with `apply from`, and the
+            // daemon JVM criteria all live under the root `gradle/`.
+            paths.extend(tree_files(workspace, "gradle", &[])?);
+            paths.extend(tree_files(
+                workspace,
+                "buildSrc",
+                &["buildSrc/build", "buildSrc/.gradle"],
+            )?);
+            paths
+        }
+        _ => {
+            let mut paths = find_build_files(workspace, &["pom.xml"])?;
+            paths.extend(tree_files(workspace, ".mvn", &[])?);
+            paths
+        }
+    };
+    let mut supplied: BTreeSet<String> = rules
+        .generated
+        .iter()
+        .filter_map(|file| file.path.strip_prefix("worktree/").map(str::to_owned))
+        .collect();
+    let (mut files, mut bytes_total) = (0_u64, 0_u64);
+    for path in paths {
+        if !supplied.insert(path.clone()) {
+            continue;
+        }
+        let Some(bytes) = checkout_file(workspace, &path)? else {
+            continue;
+        };
+        bytes_total += bytes.len() as u64;
         ensure!(
-            names.len() <= MAX_MAVEN_WRAPPER_FILES,
+            bytes_total <= MAX_BUILD_INPUT_BYTES,
             unresolved(format!(
-                ".mvn/wrapper holds more than {MAX_MAVEN_WRAPPER_FILES} files"
+                "the build inputs are larger than {MAX_BUILD_INPUT_BYTES} bytes"
             ))
         );
+        files += 1;
+        rules.generated.push(Generated {
+            path: format!("worktree/{path}"),
+            bytes,
+            default_only: true,
+            executable: false,
+        });
     }
-    names.sort();
-    Ok(Some(names))
+    Ok(Setting {
+        name: JAVA_BUILD_INPUTS,
+        value: json!({"files": files, "bytes": bytes_total}),
+        source: Source::Project,
+        from: Vec::new(),
+        detail: match tool {
+            JavaBuildTool::Gradle => "every build.gradle(.kts), settings.gradle(.kts) and gradle.properties, the root gradle/** and buildSrc/**, listed under generatedConfig".into(),
+            _ => "every pom.xml and .mvn/**, listed under generatedConfig".into(),
+        },
+    })
 }
 
 /// `java.buildLauncher` (#1510): the checkout's wrapper when it has one, supplied into the
 /// worktree and listed under `generatedConfig`; else `gradle` or `mvn`, which the plan resolves
 /// on the declared PATH. Gradle's wrapper is `gradlew` with `gradle/wrapper/gradle-wrapper.jar`
 /// and `gradle-wrapper.properties`; Maven's is `mvnw` with
-/// `.mvn/wrapper/maven-wrapper.properties` and every other file in `.mvn/wrapper/`.
+/// `.mvn/wrapper/maven-wrapper.properties` (the rest of `.mvn/` comes with the build inputs).
 fn build_launcher(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
     let name = JAVA_BUILD_LAUNCHER;
     let (script, required, program): (&str, Vec<String>, &str) = match tool {
@@ -1348,16 +1525,7 @@ fn build_launcher(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> R
         ),
         _ => (
             "mvnw",
-            match maven_wrapper_files(workspace)? {
-                Some(files)
-                    if files
-                        .iter()
-                        .any(|file| file == ".mvn/wrapper/maven-wrapper.properties") =>
-                {
-                    files
-                }
-                _ => vec![".mvn/wrapper/maven-wrapper.properties".into()],
-            },
+            vec![".mvn/wrapper/maven-wrapper.properties".into()],
             "mvn",
         ),
     };
@@ -1408,6 +1576,7 @@ fn java_build_tool(
     inputs: &RetainedInputs,
     trust: TrustProfile,
     overridden: Option<JavaBuildTool>,
+    workspace: &Path,
 ) -> Result<Setting> {
     let name = "java.buildTool";
     if trust == TrustProfile::Restricted {
@@ -1419,14 +1588,27 @@ fn java_build_tool(
             detail: "the restricted profile omits the build files, so scip-java reads the Trellis-written lsif-java.json".into(),
         });
     }
-    let present = |tool: JavaBuildTool| -> Vec<&RootInput> {
-        inputs
+    // scip-java 0.14 also detects Gradle by a root `gradlew`, which the retained revision does
+    // not hold, so the checkout's is read (#1510).
+    let gradlew = match checkout_file(workspace, "gradlew")? {
+        Some(bytes) => vec![Origin {
+            path: "gradlew".into(),
+            sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+        }],
+        None => Vec::new(),
+    };
+    let present = |tool: JavaBuildTool| -> Vec<Origin> {
+        let retained = inputs
             .config
             .iter()
             .filter(|input| tool.files().contains(&input.path.as_str()))
-            .collect()
+            .map(Origin::of);
+        match tool {
+            JavaBuildTool::Gradle => retained.chain(gradlew.iter().cloned()).collect(),
+            _ => retained.collect(),
+        }
     };
-    let detected: Vec<(JavaBuildTool, Vec<&RootInput>)> = [
+    let detected: Vec<(JavaBuildTool, Vec<Origin>)> = [
         JavaBuildTool::Scip,
         JavaBuildTool::Maven,
         JavaBuildTool::Gradle,
@@ -1435,7 +1617,7 @@ fn java_build_tool(
     .map(|tool| (tool, present(tool)))
     .filter(|(_, files)| !files.is_empty())
     .collect();
-    let paths = |files: &[&RootInput]| {
+    let paths = |files: &[Origin]| {
         files
             .iter()
             .map(|file| file.path.as_str())
@@ -1446,9 +1628,14 @@ fn java_build_tool(
         (Some(tool), _) => {
             if present(tool).is_empty() {
                 return Err(unresolved(format!(
-                    "--java-build-tool {}, but the checkout has no root {}",
+                    "--java-build-tool {}, but the checkout has no root {}{}",
                     tool.as_str().to_ascii_lowercase(),
-                    tool.files().join(" or ")
+                    tool.files().join(" or "),
+                    if tool == JavaBuildTool::Gradle {
+                        " or gradlew"
+                    } else {
+                        ""
+                    }
                 )));
             }
             Setting {
@@ -1465,20 +1652,20 @@ fn java_build_tool(
                 value: Value::Null,
                 source: Source::Default,
                 from: Vec::new(),
-                detail: "no root pom.xml, build.gradle, build.gradle.kts, settings.gradle or lsif-java.json, so scip-java detects no build tool".into(),
+                detail: "no root pom.xml, build.gradle, build.gradle.kts, settings.gradle, gradlew or lsif-java.json, so scip-java detects no build tool".into(),
             });
         }
         (None, [(tool, files)]) => Setting {
             name,
             value: json!(tool.as_str()),
             source: Source::Project,
-            from: files.iter().map(|file| Origin::of(file)).collect(),
+            from: files.clone(),
             detail: format!("{} selects {}", paths(files), tool.as_str()),
         },
         (None, detected) => {
-            let all: Vec<&RootInput> = detected
+            let all: Vec<Origin> = detected
                 .iter()
-                .flat_map(|(_, files)| files.iter().copied())
+                .flat_map(|(_, files)| files.iter().cloned())
                 .collect();
             let tools: Vec<&str> = detected.iter().map(|(tool, _)| tool.as_str()).collect();
             return Err(unresolved(format!(

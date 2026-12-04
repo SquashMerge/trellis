@@ -117,7 +117,7 @@ Trellis accepts only one exact version of each [producer](quickstart.md#install-
 
 `scip-java` is checked by file hash, so a launcher built another way, for example with `coursier bootstrap`, is refused even at the right version: only upstream's release launcher matches. scip-java 0.14.2 reports its version as `0.0.0-SNAPSHOT`, an upstream packaging defect, so that is the version Trellis records for its runs.
 
-A trusted Java run gets the checkout's root sources, root config and Gradle or Maven wrapper, but not other build logic such as `buildSrc` or a `gradle/libs.versions.toml` version catalog, so a build that needs them fails.
+A trusted Java run gets the checkout's sources, its Gradle or Maven wrapper and its build inputs: every Gradle build, settings and properties file, the root `gradle/**` and `buildSrc/**`, or every `pom.xml` and `.mvn/**`. It gets nothing else from outside the sources: build logic elsewhere (for example a file a build script reads by path, or an included build's own `buildSrc`), resources a code generator reads, and the `.git` directory are missing, so a build that needs them fails, for example one whose `gradle-git-properties` plugin reads the repository. More than 512 build files, 2,048 files under `buildSrc`, `gradle` or `.mvn`, or 64 MiB of them refuses the plan.
 
 ### TypeScript configs shared through npm
 

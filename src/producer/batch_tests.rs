@@ -643,8 +643,9 @@ mod with_store {
         assert_eq!(omitted.documents, 3);
         assert_eq!(omitted.directories, ["build", "target", "out"]);
         let descriptor = Descriptor::parse(&fs::read(&written.descriptor).unwrap()).unwrap();
-        assert_eq!(descriptor.artifacts[0].relative_path, batch::FILTERED_PATH);
-        let filtered = fs::read(dir.join(batch::FILTERED_PATH)).unwrap();
+        // The filtered copy takes the snapshot slot, which retention strips (T09).
+        assert_eq!(descriptor.artifacts[0].relative_path, batch::SNAPSHOT_PATH);
+        let filtered = fs::read(dir.join(batch::SNAPSHOT_PATH)).unwrap();
         assert_eq!(
             descriptor.artifacts[0].sha256,
             crate::scip_raw::sha(&filtered)
@@ -700,7 +701,9 @@ mod with_store {
     #[test]
     fn a_configured_build_dir_is_read_only_when_literal() {
         let dir = |text: &str| batch::configured_build_dir(text);
+        // The supported forms.
         assert_eq!(dir("buildDir = 'out'"), Some("out".into()));
+        assert_eq!(dir("buildDir = \"out\";"), Some("out".into()));
         assert_eq!(
             dir("buildDir = file(\"gen/build\")"),
             Some("gen/build".into())
@@ -710,15 +713,33 @@ mod with_store {
             Some("bin".into())
         );
         assert_eq!(
+            dir("layout.buildDirectory = file('out')"),
+            Some("out".into())
+        );
+        assert_eq!(
             dir("layout.buildDirectory.set(file('out'))"),
             Some("out".into())
         );
-        assert_eq!(dir("plugins { id 'java' }"), None);
+        assert_eq!(
+            dir("layout.buildDirectory.set(layout.projectDirectory.dir(\"out\"))"),
+            Some("out".into())
+        );
+        // A comment, an unrelated string or another variable adds nothing.
+        assert_eq!(dir("// buildDir = \"ignored\""), None);
+        assert_eq!(dir("plugins { id \"java\" }"), None);
+        assert_eq!(dir("buildDirName = \"x\""), None);
+        assert_eq!(dir("println layout.buildDirectory.get()"), None);
+        assert_eq!(dir("if (buildDir == 'x') {}"), None);
+        // Uncertain right-hand sides make it unreadable.
+        assert_eq!(dir("buildDir = file(\"build-\" + flavor)"), None);
         assert_eq!(dir("buildDir = \"$rootDir/out\""), None);
         assert_eq!(dir("buildDir = '/abs'"), None);
         assert_eq!(dir("buildDir = '../up'"), None);
+        assert_eq!(dir("buildDir \"out\""), None);
+        assert_eq!(dir("layout.buildDirectory = 'out'"), None);
+        assert_eq!(dir("buildDir = 'out' // comment"), None);
         assert_eq!(dir("buildDir = 'a'\nbuildDir = 'b'"), None);
-        assert_eq!(dir("if (buildDir == 'x') {}"), None);
+        assert_eq!(dir("buildDir = 'a'\nbuildDir = 'a'"), Some("a".into()));
         let dirs = ["build".to_owned(), "out/gen".to_owned()];
         assert!(batch::under_build_output("build/A.java", &dirs));
         assert!(batch::under_build_output("m/out/gen/A.java", &dirs));

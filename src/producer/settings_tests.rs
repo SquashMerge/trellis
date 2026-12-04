@@ -37,6 +37,10 @@ name = "trellis-producer-stub"
 required-features = ["test-support"]
 "#;
 
+fn inputs_of(files: &[(&str, &str)]) -> RetainedInputs {
+    inputs(files)
+}
+
 fn inputs(files: &[(&str, &str)]) -> RetainedInputs {
     RetainedInputs {
         config: files
@@ -1054,16 +1058,206 @@ fn a_trusted_maven_run_uses_the_checkout_s_wrapper() {
     let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(
         supplied,
+        // The wrapper, then the rest of `.mvn/` with the build inputs.
         [
             "worktree/mvnw",
-            "worktree/.mvn/wrapper/maven-wrapper.jar",
-            "worktree/.mvn/wrapper/maven-wrapper.properties"
+            "worktree/.mvn/wrapper/maven-wrapper.properties",
+            "worktree/.mvn/wrapper/maven-wrapper.jar"
         ]
     );
     let (settings, _) = java_in(&[("pom.xml", "x")], &[("mvnw", b"#!/bin/sh\n")]).unwrap();
     assert_eq!(named(&settings, settings::JAVA_BUILD_LAUNCHER).value, "mvn");
     // A Maven build reads no Gradle toolchain.
     assert!(settings.iter().all(|s| s.name != settings::JAVA_TOOLCHAIN));
+}
+
+/// #1510: a trusted Gradle run is supplied the build's own inputs from the checkout: every
+/// build, settings and properties file, the root `gradle/**` (catalogs and script plugins) and
+/// `buildSrc/**`, but
+/// nothing from build output, dependencies or hidden directories. A symlink inside the
+/// checkout is read through; one that leaves it refuses.
+#[test]
+fn a_trusted_gradle_run_gets_the_build_s_inputs() {
+    let checkout: [(&str, &[u8]); 13] = [
+        ("settings.gradle", b"include 'lib', 'app'\n"),
+        ("build.gradle", b"plugins { id 'java' }\n"),
+        ("lib/build.gradle.kts", b"plugins { java }\n"),
+        ("app/build.gradle", b"plugins { id 'demo.conventions' }\n"),
+        ("app/gradle.properties", b"a=1\n"),
+        ("gradle/libs.versions.toml", b"[versions]\nlib = \"1\"\n"),
+        ("gradle/docker.gradle", b"task docker {}\n"),
+        (
+            "buildSrc/build.gradle",
+            b"plugins { id 'groovy-gradle-plugin' }\n",
+        ),
+        (
+            "buildSrc/src/main/groovy/demo.conventions.gradle",
+            b"plugins { id 'java' }\n",
+        ),
+        ("buildSrc/build/libs/out.jar", b"output"),
+        ("node_modules/x/build.gradle", b"skipped"),
+        ("build/generated/build.gradle", b"skipped"),
+        (".idea/build.gradle", b"skipped"),
+    ];
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &checkout).unwrap();
+    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        supplied,
+        [
+            "worktree/app/build.gradle",
+            "worktree/app/gradle.properties",
+            "worktree/build.gradle",
+            "worktree/buildSrc/build.gradle",
+            "worktree/lib/build.gradle.kts",
+            "worktree/settings.gradle",
+            "worktree/gradle/docker.gradle",
+            "worktree/gradle/libs.versions.toml",
+            "worktree/buildSrc/src/main/groovy/demo.conventions.gradle",
+        ]
+    );
+    assert!(
+        rules
+            .generated
+            .iter()
+            .all(|f| f.default_only && !f.executable)
+    );
+    let inputs = named(&settings, settings::JAVA_BUILD_INPUTS);
+    assert_eq!(inputs.value["files"], 9);
+
+    // A build file symlinked inside the checkout is read through; one that leaves it refuses.
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("real.gradle"), b"x\n").unwrap();
+    std::fs::create_dir(workspace.path().join("m")).unwrap();
+    std::os::unix::fs::symlink("../real.gradle", workspace.path().join("m/build.gradle")).unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let derive = |rules: &mut Rules| {
+        settings::java(
+            rules,
+            &inputs_of(&[("build.gradle", "x")]),
+            TrustProfile::Trusted,
+            None,
+            workspace.path(),
+        )
+    };
+    let mut rules = profiles::rules(&row);
+    derive(&mut rules).unwrap();
+    let linked = rules
+        .generated
+        .iter()
+        .find(|f| f.path == "worktree/m/build.gradle")
+        .unwrap();
+    assert_eq!(linked.bytes, b"x\n");
+    std::os::unix::fs::symlink("/etc/hosts", workspace.path().join("m/settings.gradle")).unwrap();
+    let error = derive(&mut profiles::rules(&row)).unwrap_err().to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(
+        error.contains("m/settings.gradle is a symlink that leaves the checkout"),
+        "{error}"
+    );
+}
+
+/// #1510: a trusted Maven run is supplied every `pom.xml` and `.mvn/**`.
+#[test]
+fn a_trusted_maven_run_gets_every_pom_and_mvn_config() {
+    let (_, rules) = java_in(
+        &[("pom.xml", "x")],
+        &[
+            ("pom.xml", b"<project/>"),
+            ("core/pom.xml", b"<project/>"),
+            (".mvn/maven.config", b"-B\n"),
+            ("target/pom.xml", b"skipped"),
+        ],
+    )
+    .unwrap();
+    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        supplied,
+        [
+            "worktree/core/pom.xml",
+            "worktree/pom.xml",
+            "worktree/.mvn/maven.config"
+        ]
+    );
+}
+
+/// #1510: more build files than `MAX_BUILD_FILES` refuses, typed.
+#[test]
+fn too_many_build_files_refuse() {
+    let paths: Vec<String> = (0..=settings::MAX_BUILD_FILES)
+        .map(|n| format!("m{n}/build.gradle"))
+        .collect();
+    let checkout: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), &b"x"[..])).collect();
+    let error = java_in(&[("build.gradle", "x")], &checkout)
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(
+        error.contains(&format!("more than {} ", settings::MAX_BUILD_FILES)),
+        "{error}"
+    );
+}
+
+/// #1510: a named pipe where a wrapper file belongs refuses at once instead of blocking the
+/// plan on open.
+#[test]
+fn a_fifo_wrapper_refuses_without_blocking() {
+    let workspace = tempfile::tempdir().unwrap();
+    let fifo = std::ffi::CString::new(
+        workspace
+            .path()
+            .join("gradlew")
+            .to_str()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let error = settings::java(
+        &mut profiles::rules(&row),
+        &inputs_of(&[("build.gradle", "x")]),
+        TrustProfile::Trusted,
+        None,
+        workspace.path(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(error.contains("gradlew is not a regular file"), "{error}");
+}
+
+/// #1510: scip-java 0.14 detects Gradle by a root `gradlew` too, so `settings.gradle.kts` with
+/// the wrapper and no root build file is a Gradle build.
+#[test]
+fn a_wrapper_only_gradle_layout_is_detected() {
+    let wrapper: [(&str, &[u8]); 3] = [
+        ("gradlew", b"#!/bin/sh\n"),
+        ("gradle/wrapper/gradle-wrapper.jar", b"PK"),
+        (
+            "gradle/wrapper/gradle-wrapper.properties",
+            b"distributionUrl=x\n",
+        ),
+    ];
+    let (settings, _) = java_in(&[("settings.gradle.kts", "x")], &wrapper).unwrap();
+    let tool = named(&settings, "java.buildTool");
+    assert_eq!(tool.value, "Gradle");
+    let from: Vec<&str> = tool.from.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(from, ["gradlew"]);
+    assert_eq!(
+        named(&settings, settings::JAVA_BUILD_LAUNCHER).value,
+        "gradlew"
+    );
+    // Without the wrapper, settings.gradle.kts alone still selects nothing, as upstream.
+    let (settings, _) = java_in(&[("settings.gradle.kts", "x")], &[]).unwrap();
+    assert_eq!(named(&settings, "java.buildTool").value, Value::Null);
+    // With a root pom.xml as well, the two tools refuse.
+    let error = java_in(&[("pom.xml", "x")], &wrapper[..1])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("pom.xml, gradlew select Maven and Gradle"),
+        "{error}"
+    );
 }
 
 /// #1510: a wrapper file that is a symlink, or over the cap, refuses instead of running

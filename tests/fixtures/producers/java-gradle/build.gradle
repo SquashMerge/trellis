@@ -19,3 +19,7 @@ def generate = tasks.register('generateDemoSources') {
     }
 }
 sourceSets.main.java.srcDir(generate)
+
+dependencies {
+    implementation project(':lib')
+}

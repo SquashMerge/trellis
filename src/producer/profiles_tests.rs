@@ -185,10 +185,27 @@ fn trusted_java_disables_gradle_daemon_and_shares_build_tool_homes() {
     };
     assert_eq!(trusted.env["GRADLE_USER_HOME"], format!("{caches}/gradle"));
     assert_eq!(trusted.env["MAVEN_USER_HOME"], format!("{caches}/maven"));
-    assert_eq!(
-        trusted.env["MAVEN_OPTS"],
-        format!("-Dmaven.repo.local={caches}/maven/repository")
+    // Only a Maven build gets the Java `user.home` override.
+    assert!(!trusted.env.contains_key("JDK_JAVA_OPTIONS"));
+    let maven_row = row(ProducerName::ScipJava, TrustProfile::Trusted);
+    let mut maven_rules = profiles::rules(&maven_row);
+    maven_rules.args.push(("--build-tool", "Maven".into()));
+    let pin = maven_row.target.pin().unwrap();
+    let maven = profiles::command(
+        &maven_row,
+        &resolution(),
+        &declared(),
+        None,
+        &pin,
+        &maven_rules,
+        RUN,
+        8192,
     );
+    assert_eq!(
+        maven.env["JDK_JAVA_OPTIONS"],
+        format!("-Duser.home=\"{caches}/maven\" -Dmaven.repo.local=\"{caches}/maven/repository\"")
+    );
+    assert!(!maven.env.contains_key("MAVEN_OPTS"));
     assert!(
         trusted.env["PATH"].starts_with("/jdk/bin:"),
         "{}",
@@ -398,7 +415,6 @@ fn child_env_keys_per_profile_are_closed() {
             "GRADLE_OPTS",
             "GRADLE_USER_HOME",
             "JAVA_HOME",
-            "MAVEN_OPTS",
             "MAVEN_USER_HOME"
         ])
     );
@@ -485,4 +501,15 @@ fn runtime_list_nonempty_iff_runtime_observed() {
     );
     assert_eq!(stub.observed.len(), 3);
     assert!(profiles::pickup_generation().observed.is_empty());
+}
+
+/// #1510: a path with spaces stays one `JDK_JAVA_OPTIONS` argument; one with a double quote is
+/// single-quoted.
+#[test]
+fn java_options_are_quoted() {
+    assert_eq!(
+        profiles::java_option_quoted("/Users/a b/Library/Caches"),
+        "\"/Users/a b/Library/Caches\""
+    );
+    assert_eq!(profiles::java_option_quoted("/x\"y"), "'/x\"y'");
 }

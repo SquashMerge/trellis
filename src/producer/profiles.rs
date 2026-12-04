@@ -252,13 +252,21 @@ pub fn command(
                 for (name, dir) in declared_caches(row, declared) {
                     env.insert(name.into(), text(&dir));
                 }
-                env.insert(
-                    "MAVEN_OPTS".into(),
-                    format!(
-                        "-Dmaven.repo.local={}",
-                        text(&maven_home(declared).join("repository"))
-                    ),
-                );
+                // Maven 3.9 reads its settings from Java's `user.home`, which the JVM takes from
+                // the account, not `HOME`, so a Maven build gets the Trellis-owned home there.
+                // `mvn` expands `MAVEN_OPTS` unquoted, so the properties go through
+                // `JDK_JAVA_OPTIONS`, which the `java` launcher parses with quotes.
+                if rules.arg("--build-tool") == Some("Maven") {
+                    let maven = maven_home(declared);
+                    env.insert(
+                        "JDK_JAVA_OPTIONS".into(),
+                        format!(
+                            "-Duser.home={} -Dmaven.repo.local={}",
+                            java_option_quoted(&text(&maven)),
+                            java_option_quoted(&text(&maven.join("repository")))
+                        ),
+                    );
+                }
             }
         }
         (Target::Real(ProducerName::RustAnalyzer), _) => {
@@ -314,6 +322,16 @@ pub fn keeps_build_data(row: &Row) -> bool {
             cfg!(feature = "test-support")
                 && std::env::var("TRELLIS_TEST_PRODUCER_BUILD_DATA").as_deref() == Ok("1")
         }
+    }
+}
+
+/// `value` as one quoted `JDK_JAVA_OPTIONS` argument: in double quotes, or in single quotes when
+/// it holds a double quote. The launcher strips the quotes and keeps spaces.
+pub fn java_option_quoted(value: &str) -> String {
+    if value.contains('"') {
+        format!("'{value}'")
+    } else {
+        format!("\"{value}\"")
     }
 }
 
