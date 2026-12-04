@@ -157,6 +157,7 @@ fn resolution() -> super::detect::Resolution {
         java_home: None,
         rustup: Some(exe("/opt/rustup")),
         python3: Some(exe("/py/python3")),
+        site_packages: None,
     }
 }
 
@@ -177,7 +178,7 @@ fn generation_table_per_origin_and_producer() {
         Config, DependencyManifests, ExternalInputs, ProducerExecutable, ProducerVersion, Runtime,
         Source,
     };
-    for producer in [ProducerName::ScipTypescript, ProducerName::ScipPython] {
+    for producer in [ProducerName::ScipTypescript] {
         for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
             let g = generation(Some((Target::Real(producer), trust)));
             assert_eq!(
@@ -195,7 +196,12 @@ fn generation_table_per_origin_and_producer() {
             assert_eq!(g.runtime[0].name, "node");
         }
     }
-    for producer in [ProducerName::ScipJava, ProducerName::RustAnalyzer] {
+    // Pyrefly is one native executable, verified by hash like scip-java's launcher (#1506).
+    for producer in [
+        ProducerName::ScipJava,
+        ProducerName::Pyrefly,
+        ProducerName::RustAnalyzer,
+    ] {
         let g = generation(Some((Target::Real(producer), TrustProfile::Trusted)));
         assert_eq!(
             g.observed,
@@ -651,4 +657,93 @@ mod with_store {
         fs::remove_dir_all(&dir).unwrap();
         write(world, bytes).unwrap()
     }
+}
+
+/// #1506: a Pyrefly exit of 1 counts as written only with an index that names a document. The
+/// check reads top-level fields up to the first document and skips everything else unread.
+#[test]
+fn names_a_document_reads_only_up_to_the_first_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let mut index = scip::types::Index::new();
+    let mut metadata = scip::types::Metadata::new();
+    metadata.project_root = "file:///w/".into();
+    index.metadata = Some(metadata).into();
+    let header = index.write_to_bytes().unwrap();
+    // Only the metadata, as Pyrefly leaves it when it fails after starting its index.
+    assert!(!batch::names_a_document(&write("metadata.scip", &header)));
+    let mut with_document = index.clone();
+    let mut document = scip::types::Document::new();
+    document.relative_path = "pkg/a.py".into();
+    with_document.documents.push(document);
+    let mut bytes = with_document.write_to_bytes().unwrap();
+    assert!(batch::names_a_document(&write("document.scip", &bytes)));
+    // Bytes after the first document are not read.
+    bytes.extend_from_slice(&[0xff; 8]);
+    assert!(batch::names_a_document(&write("trailing.scip", &bytes)));
+    // The first document frame is truncated: its length runs past the end of the file.
+    let mut frame = scip::types::Document::new();
+    frame.relative_path = "pkg/a.py".into();
+    frame.language = "python".into();
+    let frame = frame.write_to_bytes().unwrap();
+    let mut truncated = header.clone();
+    truncated.push(0x12);
+    truncated.push(frame.len() as u8);
+    truncated.extend_from_slice(&frame[..frame.len() - 3]);
+    assert!(!batch::names_a_document(&write(
+        "truncated-document.scip",
+        &truncated
+    )));
+    // A path field whose bytes run past its frame.
+    let mut overrun = header.clone();
+    overrun.extend_from_slice(&[0x12, 0x04, 0x0a, 0x08, b'p', b'k']);
+    assert!(!batch::names_a_document(&write("overrun.scip", &overrun)));
+    // An empty path, written explicitly, and a document without one.
+    let mut empty = header.clone();
+    empty.extend_from_slice(&[0x12, 0x02, 0x0a, 0x00]);
+    assert!(!batch::names_a_document(&write("empty-path.scip", &empty)));
+    let mut pathless = scip::types::Document::new();
+    pathless.language = "python".into();
+    let mut without = index.clone();
+    without.documents.push(pathless);
+    assert!(!batch::names_a_document(&write(
+        "no-path.scip",
+        &without.write_to_bytes().unwrap()
+    )));
+    // A path that is not UTF-8.
+    let mut invalid = header.clone();
+    invalid.extend_from_slice(&[0x12, 0x03, 0x0a, 0x01, 0xff]);
+    assert!(!batch::names_a_document(&write("non-utf8.scip", &invalid)));
+    // Other fields of the frame before its path are skipped.
+    let mut later_path = header.clone();
+    later_path.extend_from_slice(&[
+        0x12, 0x0a, 0x22, 0x02, b'p', b'y', 0x0a, 0x04, b'a', b'.', b'p', b'y',
+    ]);
+    assert!(batch::names_a_document(&write(
+        "later-path.scip",
+        &later_path
+    )));
+    // Empty, missing, truncated or malformed before a document: none.
+    assert!(!batch::names_a_document(&write("empty.scip", b"")));
+    assert!(!batch::names_a_document(&tmp.path().join("absent.scip")));
+    assert!(!batch::names_a_document(&write(
+        "truncated.scip",
+        &header[..header.len() - 1]
+    )));
+    assert!(!batch::names_a_document(&write("group.scip", &[0x0b])));
+    // A document length past 64 bits (2^64 + 3) is not read as its low bits (3).
+    let mut overflow = header.clone();
+    overflow.extend_from_slice(&[
+        0x12, 0x83, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+    ]);
+    overflow.extend_from_slice(&[0x0a, 0x01, b'a']);
+    assert!(!batch::names_a_document(&write("overflow.scip", &overflow)));
+    // The same frame with its true length names a document.
+    let mut honest = header.clone();
+    honest.extend_from_slice(&[0x12, 0x03, 0x0a, 0x01, b'a']);
+    assert!(batch::names_a_document(&write("honest.scip", &honest)));
 }

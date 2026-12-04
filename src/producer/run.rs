@@ -893,7 +893,8 @@ impl Run<'_> {
             }
             Ending::Exited => {}
         }
-        if diagnostics.exit.code != Some(0) {
+        let exit = diagnostics.exit.code;
+        if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code)) {
             let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
                 format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
             } else {
@@ -901,8 +902,14 @@ impl Run<'_> {
             };
             return Ok(Finish::failed("producer_failed", code).with(&diagnostics));
         }
-        let artifact_present =
-            fs::symlink_metadata(self.dir.join(ARTIFACT_PATH)).is_ok_and(|meta| meta.is_file());
+        let artifact = self.dir.join(ARTIFACT_PATH);
+        let artifact_present = fs::symlink_metadata(&artifact).is_ok_and(|meta| meta.is_file());
+        // A non-zero exit that writes an index (Pyrefly's type errors, #1506) is a success
+        // only with an index that names a document; an error of the producer's own with the
+        // same exit leaves none, or only the index's metadata.
+        if exit != Some(0) && !(artifact_present && batch::names_a_document(&artifact)) {
+            return Ok(Finish::failed("producer_failed", "producer_failed").with(&diagnostics));
+        }
         if !artifact_present {
             return Ok(
                 Finish::failed("producer_output_missing", "producer_output_missing")
@@ -1571,21 +1578,26 @@ impl Run<'_> {
         test_fault("TRELLIS_TEST_PRODUCER_FAIL_WAIT")?;
         let imported = import::wait(store, self.ctx.scheduler, &options, id)?;
         let finish = if imported.is_done() {
+            // From the published report, which counts each document's settled assignment: a
+            // delta's inherited documents count as covered or excluded as its base left them.
+            let coverage = reports_coverage(row.target)
+                .then(|| {
+                    imported.report.as_ref().and_then(|report| {
+                        crate::producer_records::Coverage::from_report(
+                            report,
+                            row.target.languages(),
+                            &typescript_config(&prepared.settings),
+                        )
+                    })
+                })
+                .flatten();
             Finish {
                 state: RunState::Done,
                 outcome: "imported",
                 error_code: None,
                 import: Some(imported),
                 diagnostics,
-                coverage: (row.target
-                    == profiles::Target::Real(super::ProducerName::ScipTypescript))
-                .then(|| {
-                    crate::producer_records::Coverage::of(
-                        written.documents,
-                        written.sources,
-                        &typescript_config(&prepared.settings),
-                    )
-                }),
+                coverage,
             }
         } else {
             let code = imported
@@ -1936,6 +1948,13 @@ impl ProducerOwner {
             "coverage": finish.coverage,
         }))
     }
+}
+
+/// Whether a run of `target` records its coverage (#1511): scip-typescript's, and the
+/// test-support stand-in's, so delta coverage is tested without a producer.
+fn reports_coverage(target: profiles::Target) -> bool {
+    target == profiles::Target::Real(super::ProducerName::ScipTypescript)
+        || (cfg!(feature = "test-support") && target == profiles::Target::Stub)
 }
 
 /// The project configs a scip-typescript run used, from its settings (#1511): the root

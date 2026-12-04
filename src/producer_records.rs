@@ -93,6 +93,40 @@ pub struct Coverage {
 pub const LOW_COVERAGE_PERCENT: u64 = 25;
 
 impl Coverage {
+    /// The coverage an import report shows for `languages` (#1511): documents with evidence
+    /// (`complete` or `partial`) among the requested ones (those and the `failed` and
+    /// `omitted` ones). The report counts each document's settled assignment, so a delta's
+    /// inherited documents count as the base left them, covered or excluded. `None` when the
+    /// report has no such rows.
+    pub fn from_report(
+        report: &serde_json::Value,
+        languages: &[&str],
+        config: &str,
+    ) -> Option<Self> {
+        let rows = report.get("languages")?.as_array()?;
+        let count = |row: &serde_json::Value, key: &str| {
+            row.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let (mut documents, mut sources) = (0_u64, 0_u64);
+        let mut seen = false;
+        for row in rows {
+            if !row
+                .get("language")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|language| languages.contains(&language))
+            {
+                continue;
+            }
+            seen = true;
+            let evidence = count(row, "complete") + count(row, "partial");
+            documents += evidence;
+            sources += evidence + count(row, "failed") + count(row, "omitted");
+        }
+        seen.then(|| Self::of(documents, sources, config))
+    }
+
     /// The coverage of `documents` among `sources`, warning when it is low. `config` names
     /// the project configs the run used.
     pub fn of(documents: u64, sources: u64, config: &str) -> Self {

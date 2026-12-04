@@ -34,7 +34,7 @@ pub const ROOT_CONFIG_INPUTS: &[&str] = &[
     "Pipfile.lock",
     // pnpm workspace packages for structural resolution (#773).
     "pnpm-workspace.yaml",
-    // scip-python project metadata and pyright config (#717).
+    // Python project metadata and pyright config (#717).
     "setup.cfg",
     "pyrightconfig.json",
     // scip-java's SCIP build tool (#717).

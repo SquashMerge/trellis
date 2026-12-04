@@ -49,6 +49,8 @@ mod detect_tests;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
+mod install_tests;
+#[cfg(test)]
 mod pickup_tests;
 #[cfg(test)]
 mod pickup_watch_tests;

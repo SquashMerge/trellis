@@ -7,9 +7,11 @@
 - **Amends:** [T09 — Semantic producer orchestration (#21)](../../local-topology.md#t09--semantic-producer-orchestration-21)
 
 **Run record and reply.** An imported scip-typescript run records
-`coverage: {documents, sources, warning}`, and the reply carries it. `sources` counts the
-checkout's admitted JavaScript and TypeScript sources at the run's revision; `documents` counts
-those the run's batch covers, or a delta inherits. `warning` is `null`, or, when `documents` is
+`coverage: {documents, sources, warning}`, and the reply carries it. Both come from the
+import's report for the producer's languages: `documents` counts the documents with evidence
+(`complete` or `partial`), and `sources` counts those and the `failed` and `omitted` ones. The
+report counts each document's settled assignment, so a delta's inherited documents count as its
+base left them: an inherited exclusion is not covered. `warning` is `null`, or, when `documents` is
 under a quarter of `sources`, a line that starts `low coverage:` and names the project config
 and the references the run used. `coverage` is `null` for every other run, and a record without
 it reads as `null`.

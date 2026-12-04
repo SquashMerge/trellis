@@ -113,6 +113,143 @@ fn typescript_profile_binds_empty_and_exact_typescript_languages_only() {
         );
     }
 }
+/// #1506: a Python module marker names its document below the longest source root the
+/// captured root `pyproject.toml` declares, else below the checkout root, and nothing else.
+#[test]
+fn python_markers_bind_to_the_declared_module_root() {
+    let roots = |pyproject: &str| {
+        ModuleRoots::from_native_config(&[serde_json::json!({
+            "path": "pyproject.toml", "type": "present",
+            "bytes": hex::encode(pyproject), "byteLength": pyproject.len()
+        })])
+    };
+    let src = roots("[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n");
+    let flat = ModuleRoots::default();
+    let marker = |module: &str| format!("scip-python python p 0 `{module}`/__init__:");
+    // A src layout: the module path below `src`, and only that.
+    assert!(admitted_module_marker(
+        &src,
+        "python",
+        "src/pkg/a.py",
+        &marker("pkg.a")
+    ));
+    assert!(admitted_module_marker(
+        &src,
+        "python",
+        "src/pkg/__init__.py",
+        &marker("pkg")
+    ));
+    assert!(!admitted_module_marker(
+        &src,
+        "python",
+        "src/pkg/a.py",
+        &marker("src.pkg.a")
+    ));
+    // A source outside every declared root keeps its checkout-relative path.
+    assert!(admitted_module_marker(
+        &src,
+        "python",
+        "tools/x.py",
+        &marker("tools.x")
+    ));
+    assert!(!admitted_module_marker(
+        &src,
+        "python",
+        "tools/x.py",
+        &marker("x")
+    ));
+    // Without a declared root: a conventional src layout's package or module is rooted at
+    // `src`, as pyright roots it; anything else at the checkout.
+    for (path, module, admitted) in [
+        ("src/pkg/a.py", "pkg.a", true),
+        ("src/pkg/a.py", "src.pkg.a", false),
+        ("src/mod.py", "mod", true),
+        ("src/__init__.py", "src", true),
+        ("src/my-tool/x.py", "src.my-tool.x", true),
+        ("src/my-tool/x.py", "my-tool.x", false),
+        ("lib/src/pkg/a.py", "lib.src.pkg.a", true),
+        ("pkg/a.py", "pkg.a", true),
+    ] {
+        assert_eq!(
+            admitted_module_marker(&flat, "python", path, &marker(module)),
+            admitted,
+            "{path} {module}"
+        );
+    }
+    // The longest declared root wins: a workspace member inside another root.
+    let nested = roots("[tool.uv.workspace]\nmembers = [\"libs\", \"libs/inner\"]\n");
+    assert!(admitted_module_marker(
+        &nested,
+        "python",
+        "libs/inner/m/a.py",
+        &marker("m.a")
+    ));
+    assert!(!admitted_module_marker(
+        &nested,
+        "python",
+        "libs/inner/m/a.py",
+        &marker("inner.m.a")
+    ));
+    // An empty marker that names no document under its root excludes the document.
+    let mut occurrence = types::Occurrence::new();
+    occurrence.range = vec![0, 0, 0];
+    occurrence.symbol_roles = 1;
+    occurrence.symbol = marker("src.pkg.a");
+    assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_some());
+    occurrence.symbol = marker("pkg.a");
+    assert!(range_problem(&src, &occurrence, "python", "src/pkg/a.py").is_none());
+    // An ambiguous document's path-bound identity binds to that document's path alone, and no
+    // path-derived name can be it: it holds a `/`.
+    let identity = ambiguous_module_name("pkg/foo.bar.py");
+    assert!(identity.starts_with("trellis-ambiguous/") && identity.len() == 50);
+    let unique = marker(&identity);
+    for (path, symbol, admitted) in [
+        ("pkg/foo.bar.py", unique.clone(), true),
+        ("pkg/foo/bar.py", unique.clone(), false),
+    ] {
+        assert_eq!(
+            admitted_module_marker(&flat, "python", path, &symbol),
+            admitted,
+            "{path}"
+        );
+        assert_eq!(
+            module_marker_shape("python", path, &symbol),
+            admitted,
+            "{path}"
+        );
+    }
+    // A hyphenated file named like that identity keeps its own natural name, which is not the
+    // identity and binds to it alone.
+    let lookalike = identity.replace('/', "-");
+    let lookalike_path = format!("{lookalike}.py");
+    for (path, symbol, admitted) in [
+        (lookalike_path.as_str(), marker(&lookalike), true),
+        (lookalike_path.as_str(), unique.clone(), false),
+        ("pkg/foo.bar.py", marker(&lookalike), false),
+    ] {
+        assert_eq!(
+            admitted_module_marker(&flat, "python", path, &symbol),
+            admitted,
+            "{path}"
+        );
+    }
+    // The import's shape check, on admitted claims, accepts the path below any ancestor.
+    assert!(module_marker_shape(
+        "python",
+        "src/pkg/a.py",
+        &marker("pkg.a")
+    ));
+    assert!(module_marker_shape(
+        "python",
+        "src/pkg/a.py",
+        &marker("src.pkg.a")
+    ));
+    assert!(!module_marker_shape(
+        "python",
+        "src/pkg/a.py",
+        &marker("kg.a")
+    ));
+}
 #[test]
 fn typescript_documents_carry_scip_typescript_module_markers() {
     let marker = "scip-typescript npm root 2.0.0 src/`a.ts`/";
@@ -937,6 +1074,49 @@ fn scip_metadata_and_tool_context_reject_mismatches() {
             );
         }
     }
+}
+/// #1506: Pyrefly names its SCIP writer `scip-pyrefly`; that name, and only it, binds to the
+/// producer id `pyrefly`. Every other producer's tool name is its id.
+#[test]
+fn pyrefly_tool_name_binds_to_its_producer_id() {
+    let doc = base_doc(vec![], 1);
+    let decode = |producer: &str, tool_name: &str| {
+        let tool = [message(1, tool_name.as_bytes()), message(2, b"1.0.0")].concat();
+        let metadata = [vec![0x20, 1], message(2, &tool)].concat();
+        let bytes = [message(1, &metadata), doc.clone()].concat();
+        let source = b"function f(){g();}\n";
+        let input = AuthenticatedScipInput {
+            artifact_hash: sha(&bytes),
+            artifact_bytes: &bytes,
+            producer_id: producer.into(),
+            profile_id: "synthetic-test-profile".into(),
+            profile_languages: vec!["javascript".into()],
+            source_set_id: "app".into(),
+            source_revision: "r1".into(),
+            source_manifest_hash: "pinned-source".into(),
+            decoder_version: DECODER_VERSION,
+            completion: Completion::Complete,
+            exclusions: vec![],
+            project_root_uri: "file:///synthetic".into(),
+            producer_version: "1.0.0".into(),
+            position_encoding: 1,
+            protocol_version: 0,
+            text_document_encoding: 1,
+            documents: vec![AuthenticatedScipDocument {
+                language: "javascript".into(),
+                relative_path: "src/A.js".into(),
+                source_bytes: source,
+                content_hash: sha(source),
+            }],
+        };
+        decode_authenticated(&input, &Arc::new(AtomicBool::new(false)))
+    };
+    let refused = |result: Result<CapturedScipInventory, ScipCaptureError>| matches!(result, Err(ScipCaptureError::InvalidArtifact(reason)) if reason == "tool binding");
+    decode("pyrefly", "scip-pyrefly").expect("Pyrefly's own tool name");
+    assert!(refused(decode("pyrefly", "pyrefly")));
+    assert!(refused(decode("pyrefly", "scip-python")));
+    assert!(refused(decode("scip-test", "scip-pyrefly")));
+    decode("scip-test", "scip-test").expect("any other producer's id");
 }
 #[test]
 fn scip_document_source_and_encoding_bindings() {

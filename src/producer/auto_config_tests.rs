@@ -2,12 +2,12 @@ use super::auto_config::{self, AutoConfig, ConfigState};
 use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path, time::Duration};
 
 fn known(name: &str) -> bool {
-    matches!(name, "rust-analyzer" | "scip-python")
+    matches!(name, "rust-analyzer" | "pyrefly")
 }
 
-/// Only `scip-python` has a resident row in these tests.
+/// Only `pyrefly` has a resident row in these tests.
 fn resident_row(name: &str) -> bool {
-    name == "scip-python"
+    name == "pyrefly"
 }
 
 /// No resident row emits deltas in these tests, unless a test says so.
@@ -50,14 +50,14 @@ fn defaults_apply_to_an_empty_table() {
 fn gate_switches_are_read_independently() {
     let ConfigState::Valid(tables) = load_text(
         "[auto.rust-analyzer]\nbatteryGate = false\n\
-         [auto.scip-python]\nloadGate = false\n",
+         [auto.pyrefly]\nloadGate = false\n",
     ) else {
         panic!("valid");
     };
     assert!(!tables["rust-analyzer"].battery_gate);
     assert!(tables["rust-analyzer"].load_gate);
-    assert!(tables["scip-python"].battery_gate);
-    assert!(!tables["scip-python"].load_gate);
+    assert!(tables["pyrefly"].battery_gate);
+    assert!(!tables["pyrefly"].load_gate);
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn a_non_boolean_gate_switch_is_a_schema_error() {
 fn explicit_values_are_read() {
     let ConfigState::Valid(tables) = load_text(
         "[auto.rust-analyzer]\nenabled = true\nquietSecs = 3600\nminIntervalSecs = 86400\n\
-         [auto.scip-python]\nenabled = false\nquietSecs = 1\nminIntervalSecs = 60\n",
+         [auto.pyrefly]\nenabled = false\nquietSecs = 1\nminIntervalSecs = 60\n",
     ) else {
         panic!("valid");
     };
@@ -90,8 +90,8 @@ fn explicit_values_are_read() {
             resident_idle: Duration::from_secs(600),
         }
     );
-    assert_eq!(tables["scip-python"].quiet, Duration::from_secs(1));
-    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(60));
+    assert_eq!(tables["pyrefly"].quiet, Duration::from_secs(1));
+    assert_eq!(tables["pyrefly"].min_interval, Duration::from_secs(60));
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn min_interval_secs_out_of_range_is_rejected_not_clamped() {
 #[test]
 fn one_invalid_table_invalidates_every_producer() {
     assert_eq!(
-        invalid("[auto.rust-analyzer]\nenabled = true\n[auto.scip-python]\nquietSecs = 0\n"),
+        invalid("[auto.rust-analyzer]\nenabled = true\n[auto.pyrefly]\nquietSecs = 0\n"),
         auto_config::QUIET_RANGE
     );
 }
@@ -227,13 +227,13 @@ fn one_invalid_table_invalidates_every_producer() {
 #[test]
 fn resident_keys_are_read_for_a_producer_with_a_resident_row() {
     let ConfigState::Valid(tables) = load_text(
-        "[auto.scip-python]\nenabled = true\nresident = true\nresidentIdleSecs = 60\n\
+        "[auto.pyrefly]\nenabled = true\nresident = true\nresidentIdleSecs = 60\n\
          [auto.rust-analyzer]\nenabled = true\n",
     ) else {
         panic!("valid");
     };
-    assert!(tables["scip-python"].resident);
-    assert_eq!(tables["scip-python"].resident_idle, Duration::from_secs(60));
+    assert!(tables["pyrefly"].resident);
+    assert_eq!(tables["pyrefly"].resident_idle, Duration::from_secs(60));
     assert!(!tables["rust-analyzer"].resident);
     assert_eq!(
         tables["rust-analyzer"].resident_idle,
@@ -247,8 +247,8 @@ fn resident_needs_enabled_and_a_resident_row() {
         // No resident row.
         "[auto.rust-analyzer]\nenabled = true\nresident = true\n",
         // Not enabled.
-        "[auto.scip-python]\nresident = true\n",
-        "[auto.scip-python]\nenabled = false\nresident = true\n",
+        "[auto.pyrefly]\nresident = true\n",
+        "[auto.pyrefly]\nenabled = false\nresident = true\n",
     ] {
         assert_eq!(invalid(text), auto_config::RESIDENT_UNSUPPORTED, "{text}");
     }
@@ -262,11 +262,11 @@ fn resident_needs_enabled_and_a_resident_row() {
 #[test]
 fn resident_idle_out_of_range_is_rejected_not_clamped() {
     for value in [0, 59, 86_401] {
-        let text = format!("[auto.scip-python]\nenabled = true\nresidentIdleSecs = {value}\n");
+        let text = format!("[auto.pyrefly]\nenabled = true\nresidentIdleSecs = {value}\n");
         assert_eq!(invalid(&text), auto_config::RESIDENT_IDLE_RANGE, "{value}");
     }
     assert_eq!(
-        invalid("[auto.scip-python]\nresidentIdleSecs = \"600\"\n"),
+        invalid("[auto.pyrefly]\nresidentIdleSecs = \"600\"\n"),
         auto_config::SCHEMA
     );
 }
@@ -277,34 +277,30 @@ fn resident_idle_out_of_range_is_rejected_not_clamped() {
 #[test]
 fn a_resident_delta_table_gets_the_delta_cadence() {
     let parse =
-        |text: &str| auto_config::parse(text, known, resident_row, |name| name == "scip-python");
-    let tables = parse("[auto.scip-python]\nenabled = true\nresident = true\n").unwrap();
-    assert_eq!(tables["scip-python"].quiet, Duration::from_secs(2));
-    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(5));
+        |text: &str| auto_config::parse(text, known, resident_row, |name| name == "pyrefly");
+    let tables = parse("[auto.pyrefly]\nenabled = true\nresident = true\n").unwrap();
+    assert_eq!(tables["pyrefly"].quiet, Duration::from_secs(2));
+    assert_eq!(tables["pyrefly"].min_interval, Duration::from_secs(5));
     let tables =
-        parse("[auto.scip-python]\nenabled = true\nresident = true\nminIntervalSecs = 5\n")
-            .unwrap();
-    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(5));
+        parse("[auto.pyrefly]\nenabled = true\nresident = true\nminIntervalSecs = 5\n").unwrap();
+    assert_eq!(tables["pyrefly"].min_interval, Duration::from_secs(5));
     assert_eq!(
-        parse("[auto.scip-python]\nenabled = true\nresident = true\nminIntervalSecs = 4\n"),
+        parse("[auto.pyrefly]\nenabled = true\nresident = true\nminIntervalSecs = 4\n"),
         Err(auto_config::INTERVAL_RANGE)
     );
-    let tables = parse("[auto.scip-python]\nenabled = true\n").unwrap();
-    assert_eq!(tables["scip-python"].quiet, Duration::from_secs(60));
-    assert_eq!(tables["scip-python"].min_interval, Duration::from_secs(120));
+    let tables = parse("[auto.pyrefly]\nenabled = true\n").unwrap();
+    assert_eq!(tables["pyrefly"].quiet, Duration::from_secs(60));
+    assert_eq!(tables["pyrefly"].min_interval, Duration::from_secs(120));
     assert_eq!(
-        parse("[auto.scip-python]\nenabled = true\nminIntervalSecs = 5\n"),
+        parse("[auto.pyrefly]\nenabled = true\nminIntervalSecs = 5\n"),
         Err(auto_config::INTERVAL_RANGE)
     );
     let no_deltas = auto_config::parse(
-        "[auto.scip-python]\nenabled = true\nresident = true\n",
+        "[auto.pyrefly]\nenabled = true\nresident = true\n",
         known,
         resident_row,
         no_delta,
     )
     .unwrap();
-    assert_eq!(
-        no_deltas["scip-python"].min_interval,
-        Duration::from_secs(120)
-    );
+    assert_eq!(no_deltas["pyrefly"].min_interval, Duration::from_secs(120));
 }

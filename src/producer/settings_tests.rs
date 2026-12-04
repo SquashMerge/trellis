@@ -1,5 +1,5 @@
 //! #717: rust-analyzer reads `cargo.features` and the workspace members from the retained
-//! Cargo manifests, scip-python its project name and version from `pyproject.toml`, and
+//! Cargo manifests, Pyrefly its project name and version from `pyproject.toml`, and
 //! scip-java its build tool from the root build files. An override replaces each, and
 //! malformed or contradictory project files are the typed refusal. The plan lists each
 //! setting and hashes it.
@@ -66,11 +66,35 @@ fn planned_as(
     files: &[(&str, &str)],
     overrides: &Overrides,
 ) -> anyhow::Result<(Value, Rules)> {
+    planned_with_paths(producer, trust, files, &[], overrides)
+}
+
+/// The plan and rules for `producer` under `trust` over `files`, with the requested documents
+/// at `paths`.
+fn planned_with_paths(
+    producer: ProducerName,
+    trust: TrustProfile,
+    files: &[(&str, &str)],
+    paths: &[&str],
+    overrides: &Overrides,
+) -> anyhow::Result<(Value, Rules)> {
     let row = profiles::row(Target::Real(producer), trust).unwrap();
-    let inputs = inputs(files);
+    let basis = Basis {
+        source_set_id: "set".into(),
+        root_id: "root".into(),
+        source_revision: "revision".into(),
+        source_manifest_hash: "0".repeat(64),
+        toolchain_hash: "0".repeat(64),
+        config_hash: "0".repeat(64),
+        dependency_hash: "0".repeat(64),
+        documents: 1,
+        requested_documents: 1,
+        requested_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        inputs: inputs(files),
+    };
     let mut rules = profiles::rules(&row);
     let workspace = tempfile::tempdir().unwrap();
-    let settings = plan::settings_for(row, &mut rules, &inputs, workspace.path(), overrides)?;
+    let settings = plan::settings_for(row, &mut rules, &basis, workspace.path(), overrides)?;
     let pin = row.target.pin().unwrap();
     let exe = |path: &str| Exe {
         path: PathBuf::from(path),
@@ -88,6 +112,7 @@ fn planned_as(
         java_home: None,
         rustup: Some(exe("/bin/rustup")),
         python3: None,
+        site_packages: None,
     };
     let declared = Declared::new(&Environment {
         path: "/usr/bin".into(),
@@ -95,18 +120,6 @@ fn planned_as(
         ..Environment::default()
     })
     .unwrap();
-    let basis = Basis {
-        source_set_id: "set".into(),
-        root_id: "root".into(),
-        source_revision: "revision".into(),
-        source_manifest_hash: "0".repeat(64),
-        toolchain_hash: "0".repeat(64),
-        config_hash: "0".repeat(64),
-        dependency_hash: "0".repeat(64),
-        documents: 1,
-        requested_documents: 1,
-        inputs,
-    };
     let plan = plan::with_hash(plan::build(&Parts {
         workspace: "/w",
         row,
@@ -516,12 +529,12 @@ fn a_dep_colon_reference_suppresses_the_implicit_feature() {
     );
 }
 
-// scip-python (#717 part 2).
+// Pyrefly (#717 part 2, #1506).
 
 const PYPROJECT: &str = "[project]\nname = \"fixture-py\"\nversion = \"1.2.0rc1\"\n";
 
 fn python(trust: TrustProfile, files: &[(&str, &str)], overrides: &Overrides) -> Value {
-    planned_as(ProducerName::ScipPython, trust, files, overrides)
+    planned_as(ProducerName::Pyrefly, trust, files, overrides)
         .unwrap()
         .0
 }
@@ -536,7 +549,7 @@ fn arg<'a>(plan: &'a Value, flag: &str) -> Option<&'a str> {
 #[track_caller]
 fn python_refusal(files: &[(&str, &str)]) -> String {
     let error = planned_as(
-        ProducerName::ScipPython,
+        ProducerName::Pyrefly,
         TrustProfile::Trusted,
         files,
         &Overrides::default(),
@@ -560,14 +573,20 @@ fn python_project_name_and_version_are_read_from_pyproject() {
     assert_eq!(name["from"][0]["path"], "pyproject.toml");
     assert_eq!(name["detail"], "[project] name of pyproject.toml");
     assert_eq!(setting(&plan, "python.projectVersion")["value"], "1.2.0rc1");
-    assert_eq!(arg(&plan, "--project-name"), Some("fixture-py"));
-    assert_eq!(arg(&plan, "--project-version"), Some("1.2.0rc1"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("fixture-py"));
+    assert_eq!(
+        arg(&plan, "--report-scip-project-version"),
+        Some("1.2.0rc1")
+    );
 
     // Negative control: with no pyproject.toml the defaults are passed, as before #717.
     let none = python(TrustProfile::Trusted, &[], &Overrides::default());
     assert_eq!(setting(&none, "python.projectName")["source"], "default");
-    assert_eq!(arg(&none, "--project-name"), Some("trellis-workspace"));
-    assert_eq!(arg(&none, "--project-version"), Some("0"));
+    assert_eq!(
+        arg(&none, "--report-scip-project-name"),
+        Some("trellis-workspace")
+    );
+    assert_eq!(arg(&none, "--report-scip-project-version"), Some("0"));
     assert_ne!(none["planSha256"], plan["planSha256"]);
 
     // The derived value is in the hash: another version is another plan.
@@ -576,11 +595,11 @@ fn python_project_name_and_version_are_read_from_pyproject() {
         &[("pyproject.toml", &PYPROJECT.replace("1.2.0rc1", "1.2.0"))],
         &Overrides::default(),
     );
-    assert_eq!(arg(&other, "--project-version"), Some("1.2.0"));
+    assert_eq!(arg(&other, "--report-scip-project-version"), Some("1.2.0"));
     assert_ne!(other["planSha256"], plan["planSha256"]);
 }
 
-/// scip-python 0.6.6 takes a key `[project]` lacks from `[tool.poetry]`, and only then.
+/// Pyrefly takes a key `[project]` lacks from `[tool.poetry]`, and only then.
 #[test]
 fn python_poetry_fills_only_the_keys_project_lacks() {
     let mixed = "[project]\nname = \"pep621\"\ndynamic = [\"version\"]\n[tool.poetry]\nname = \"poetry-name\"\nversion = \"2.0\"\n";
@@ -589,8 +608,8 @@ fn python_poetry_fills_only_the_keys_project_lacks() {
         &[("pyproject.toml", mixed)],
         &Overrides::default(),
     );
-    assert_eq!(arg(&plan, "--project-name"), Some("pep621"));
-    assert_eq!(arg(&plan, "--project-version"), Some("2.0"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("pep621"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("2.0"));
     assert_eq!(
         setting(&plan, "python.projectVersion")["detail"],
         "[tool.poetry] version of pyproject.toml"
@@ -601,7 +620,10 @@ fn python_poetry_fills_only_the_keys_project_lacks() {
         &[("pyproject.toml", poetry)],
         &Overrides::default(),
     );
-    assert_eq!(arg(&plan, "--project-name"), Some("only-poetry"));
+    assert_eq!(
+        arg(&plan, "--report-scip-project-name"),
+        Some("only-poetry")
+    );
     // A dynamic version with no poetry version is the default.
     let dynamic = "[project]\nname = \"p\"\ndynamic = [\"version\"]\n";
     let plan = python(
@@ -634,7 +656,10 @@ fn restricted_python_does_not_read_the_omitted_pyproject() {
             name["detail"],
             "the restricted profile omits pyproject.toml and reads neither it nor setup.cfg"
         );
-        assert_eq!(arg(&plan, "--project-name"), Some("trellis-workspace"));
+        assert_eq!(
+            arg(&plan, "--report-scip-project-name"),
+            Some("trellis-workspace")
+        );
     }
 }
 
@@ -655,13 +680,19 @@ fn python_overrides_replace_the_derived_values() {
         &name_only,
     );
     assert_eq!(setting(&plan, "python.projectName")["source"], "override");
-    assert_eq!(arg(&plan, "--project-name"), Some("given"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("given"));
     // The other key is still derived.
-    assert_eq!(arg(&plan, "--project-version"), Some("1.2.0rc1"));
+    assert_eq!(
+        arg(&plan, "--report-scip-project-version"),
+        Some("1.2.0rc1")
+    );
     assert_ne!(plan["planSha256"], derived["planSha256"]);
     // An override applies in the restricted profile too.
     let restricted = python(TrustProfile::Restricted, &[], &name_only);
-    assert_eq!(arg(&restricted, "--project-name"), Some("given"));
+    assert_eq!(
+        arg(&restricted, "--report-scip-project-name"),
+        Some("given")
+    );
     // Both overridden: pyproject.toml is not read, so a malformed one does not refuse.
     let both = Overrides {
         python_project_name: Some("given".into()),
@@ -673,14 +704,14 @@ fn python_overrides_replace_the_derived_values() {
         &[("pyproject.toml", "not [toml")],
         &both,
     );
-    assert_eq!(arg(&plan, "--project-version"), Some("4.0"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("4.0"));
     // An override of one key leaves the other key's malformed value unread.
     let plan = python(
         TrustProfile::Trusted,
         &[("pyproject.toml", "[project]\nname = 1\nversion = \"1\"\n")],
         &name_only,
     );
-    assert_eq!(arg(&plan, "--project-version"), Some("1"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("1"));
 }
 
 #[test]
@@ -726,7 +757,7 @@ fn malformed_pyproject_is_a_typed_refusal() {
         )],
         &Overrides::default(),
     );
-    assert_eq!(arg(&plan, "--project-name"), Some("fixture-py"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("fixture-py"));
     for bytes in [
         vec![0xff, 0xfe, b'['],
         crate::skipped_config::PLACEHOLDER.to_vec(),
@@ -942,7 +973,7 @@ fn python_and_java_overrides_are_validated() {
             python_project_version: Some("1.0".into()),
             ..Overrides::default()
         },
-        "scip-python",
+        "pyrefly",
         TrustProfile::Restricted,
     );
     ok(
@@ -967,7 +998,7 @@ fn python_and_java_overrides_are_validated() {
                 python_project_name: Some("a b".into()),
                 ..Overrides::default()
             },
-            "scip-python",
+            "pyrefly",
             TrustProfile::Trusted,
         ),
         (
@@ -975,7 +1006,7 @@ fn python_and_java_overrides_are_validated() {
                 python_project_version: Some("one".into()),
                 ..Overrides::default()
             },
-            "scip-python",
+            "pyrefly",
             TrustProfile::Trusted,
         ),
         (
@@ -991,7 +1022,7 @@ fn python_and_java_overrides_are_validated() {
                 java_build_tool: Some(JavaBuildTool::Gradle),
                 ..Overrides::default()
             },
-            "scip-python",
+            "pyrefly",
             TrustProfile::Trusted,
         ),
     ] {
@@ -1261,8 +1292,16 @@ fn python_project_name_and_version_fall_back_to_setup_cfg() {
         &Overrides::default(),
     );
     for (name, value, flag) in [
-        ("python.projectName", "fixture-cfg", "--project-name"),
-        ("python.projectVersion", "2.0", "--project-version"),
+        (
+            "python.projectName",
+            "fixture-cfg",
+            "--report-scip-project-name",
+        ),
+        (
+            "python.projectVersion",
+            "2.0",
+            "--report-scip-project-version",
+        ),
     ] {
         let setting = setting(&plan, name);
         assert_eq!(setting["value"], value);
@@ -1334,7 +1373,7 @@ fn python_overrides_replace_setup_cfg() {
         },
     );
     assert_eq!(setting(&plan, "python.projectName")["source"], "override");
-    assert_eq!(arg(&plan, "--project-name"), Some("given"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("given"));
 }
 
 #[test]
@@ -1374,17 +1413,13 @@ fn malformed_setup_cfg_is_a_typed_refusal() {
         assert!(error.contains(expected), "{text:?}: {error}");
     }
     let error = planned_as(
-        ProducerName::ScipPython,
+        ProducerName::Pyrefly,
         TrustProfile::Trusted,
         &[],
         &Overrides::default(),
     );
     assert!(error.is_ok());
-    let row = profiles::row(
-        Target::Real(ProducerName::ScipPython),
-        TrustProfile::Trusted,
-    )
-    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::Pyrefly), TrustProfile::Trusted).unwrap();
     let mut rules = profiles::rules(&row);
     let not_utf8 = RetainedInputs {
         config: vec![RootInput {
@@ -1437,7 +1472,7 @@ fn lsif_java_json_selects_scip_java_s_own_build_tool() {
 }
 
 /// The restricted profile writes its own `lsif-java.json` and leaves the checkout's out, with
-/// the nested module build files, and scip-python leaves `pyrightconfig.json` out.
+/// the nested module build files, and Pyrefly leaves `pyrightconfig.json` out.
 #[test]
 fn restricted_profiles_omit_the_new_inputs() {
     let omitted = |plan: &Value| -> Vec<String> {
@@ -1489,8 +1524,278 @@ fn setup_cfg_multiline_options_do_not_refuse_metadata_fallback() {
     );
     assert_eq!(setting(&plan, "python.projectName")["value"], "example");
     assert_eq!(setting(&plan, "python.projectVersion")["value"], "1.0");
-    assert_eq!(arg(&plan, "--project-name"), Some("example"));
-    assert_eq!(arg(&plan, "--project-version"), Some("1.0"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("example"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("1.0"));
+}
+
+/// #1506: a Python source no import can name gets its path as a dotted module name, in a
+/// generated `--module-names` file; importable sources, a keyword component (`pkg/class/x.py`)
+/// and non-ASCII paths are left to Pyrefly.
+#[test]
+fn pyrefly_names_unimportable_sources_by_their_path() {
+    let paths = [
+        "pkg/a.py",
+        "pkg/__init__.py",
+        "tools/metrics-bench/run.py",
+        "tools/gen-docs.py",
+        "tools/my-pkg/__init__.py",
+        "pkg/class/x.py",
+        "stubs/odd-name.pyi",
+        "pkg/naïve-dir/x.py",
+        "pkg/_private2.py",
+    ];
+    for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+        let (plan, rules) = planned_with_paths(
+            ProducerName::Pyrefly,
+            trust,
+            &[],
+            &paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let file = rules
+            .generated
+            .iter()
+            .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+            .unwrap();
+        let names: Value = serde_json::from_slice(&file.bytes).unwrap();
+        assert_eq!(
+            names,
+            json!({
+                "stubs/odd-name.pyi": "stubs.odd-name",
+                "tools/gen-docs.py": "tools.gen-docs",
+                "tools/metrics-bench/run.py": "tools.metrics-bench.run",
+                "tools/my-pkg/__init__.py": "tools.my-pkg",
+            })
+        );
+        assert_eq!(
+            arg(&plan, "--module-names"),
+            Some("/state/runs/{runId}/producer-config/pyrefly-module-names.json")
+        );
+        assert!(
+            plan["inputs"]["generatedConfig"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| file["path"] == settings::PYREFLY_MODULE_NAMES)
+        );
+    }
+    // With every source importable, nothing is generated or passed.
+    let (plan, rules) = planned_with_paths(
+        ProducerName::Pyrefly,
+        TrustProfile::Restricted,
+        &[],
+        &["pkg/a.py", "pkg/__init__.py"],
+        &Overrides::default(),
+    )
+    .unwrap();
+    assert!(
+        !rules
+            .generated
+            .iter()
+            .any(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+    );
+    assert_eq!(arg(&plan, "--module-names"), None);
+}
+
+/// trellisbot review on #1514 and Prime2: Pyrefly itself names a dotted basename as a dotted
+/// module, so two sources whose module paths meet would name one module. When exactly one of
+/// them is importable it keeps the name; every other gets a unique name no import can spell,
+/// which admission then excludes. Sources and their `.pyi` stubs are one module.
+#[test]
+fn pyrefly_module_names_never_alias_a_module() {
+    let names = |files: &[(&str, &str)], paths: &[&str]| -> (Value, Value) {
+        let (plan, rules) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            files,
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let names = rules
+            .generated
+            .iter()
+            .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+            .map_or(json!({}), |file| {
+                serde_json::from_slice(&file.bytes).unwrap()
+            });
+        (names, plan)
+    };
+    let ambiguous = |names: &Value, path: &str| {
+        names[path].as_str().is_some_and(|name| {
+            name == crate::scip_raw::ambiguous_module_name(path) && name.contains('/')
+        })
+    };
+    // `pkg/foo.bar.py` and the importable `pkg/foo/bar.py`: the importable one keeps it.
+    let (found, _) = names(
+        &[],
+        &["pkg/foo.bar.py", "pkg/foo/bar.py", "pkg/foo/__init__.py"],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // Neither importable: both get unique names, distinct from each other.
+    let (found, _) = names(&[], &["a/b.c-d.py", "a/b/c-d.py"]);
+    assert!(
+        ambiguous(&found, "a/b.c-d.py") && ambiguous(&found, "a/b/c-d.py"),
+        "{found}"
+    );
+    assert_ne!(found["a/b.c-d.py"], found["a/b/c-d.py"]);
+    // A source and its stub are one module and share the dotted name; a module and a package
+    // of one name are not.
+    let (found, _) = names(
+        &[],
+        &[
+            "x-y.py",
+            "x-y.pyi",
+            "z-w.py",
+            "z-w/__init__.py",
+            "q-r/s.py",
+            "2024/report.py",
+        ],
+    );
+    assert_eq!(found["x-y.py"], "x-y");
+    assert_eq!(found["x-y.pyi"], "x-y");
+    assert!(
+        ambiguous(&found, "z-w.py") && ambiguous(&found, "z-w/__init__.py"),
+        "{found}"
+    );
+    assert_eq!(found["q-r/s.py"], "q-r.s");
+    assert_eq!(found["2024/report.py"], "2024.report");
+    // A conventional src layout with nothing declared: a source there and one at the top with
+    // the same path below it meet, so neither keeps the name; a source below `src` that the
+    // convention does not root there is named from the checkout explicitly.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/pkg/a.py",
+            "pkg/a.py",
+            "src/pkg/b.py",
+            "src/__init__.py",
+            "src/my-tool/x.py",
+        ],
+    );
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+    assert_eq!(found["src/__init__.py"], "src");
+    assert_eq!(found["src/my-tool/x.py"], "src.my-tool.x");
+    // Prime2 on #1514: a src layout (`src/keep.py`) with a dotted `src/foo.bar.py`, which
+    // Pyrefly would name `foo.bar` from `src`, as it names `foo/bar.py`: it gets its path-bound
+    // identity; `foo/bar.py` keeps its own name.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/keep.py",
+            "src/foo.bar.py",
+            "foo/__init__.py",
+            "foo/bar.py",
+        ],
+    );
+    assert!(ambiguous(&found, "src/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // The path-bound identity is disjoint from every name a path gives: a hyphenated file named
+    // like another source's identity gets its own, different name.
+    let lookalike = crate::scip_raw::ambiguous_module_name("pkg/foo.bar.py").replace('/', "-");
+    let lookalike_path = format!("{lookalike}.py");
+    let (found, _) = names(
+        &[],
+        &[
+            "pkg/foo.bar.py",
+            "pkg/foo/bar.py",
+            "pkg/foo/__init__.py",
+            &lookalike_path,
+        ],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found[lookalike_path.as_str()], lookalike.as_str());
+    assert_ne!(found["pkg/foo.bar.py"], found[lookalike_path.as_str()]);
+    // Under a declared `src` root, a source there and one at the top with the same path below
+    // it meet; neither is preferred, so neither keeps the name.
+    let src = [(
+        "pyproject.toml",
+        "[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n",
+    )];
+    let (found, _) = names(&src, &["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py"]);
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+}
+
+/// #1506: the declared source roots that hold a requested source are passed to Pyrefly, longest
+/// first, then the checkout root, with its own search-path heuristics off; in either profile.
+#[test]
+fn pyrefly_search_paths_are_the_declared_module_roots() {
+    let pyproject = "[tool.uv.workspace]\nmembers = [\"plugins/x\", \"empty\"]\n\
+                     [tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n";
+    for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            trust,
+            &[("pyproject.toml", pyproject)],
+            &["src/pkg/a.py", "plugins/x/m/b.py", "tools/c.py"],
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let at = argv
+            .iter()
+            .position(|arg| *arg == "--disable-search-path-heuristics=true")
+            .unwrap();
+        assert_eq!(
+            argv[at + 1..at + 7],
+            [
+                "--search-path",
+                "plugins/x",
+                "--search-path",
+                "src",
+                "--search-path",
+                "."
+            ],
+            "{trust:?}"
+        );
+    }
+    // No declared root: a conventional src layout's `src`, then the checkout root; with no
+    // source there, the checkout root alone.
+    let search_paths = |paths: &[&str]| -> Vec<String> {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            &[("pyproject.toml", "[project]\nname = \"layout\"\n")],
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        argv.windows(2)
+            .filter(|pair| pair[0] == "--search-path")
+            .map(|pair| pair[1].to_owned())
+            .collect()
+    };
+    assert_eq!(
+        search_paths(&["src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py"]),
+        ["src", "."]
+    );
+    assert_eq!(search_paths(&["src/mod.py"]), ["src", "."]);
+    assert_eq!(
+        search_paths(&["src/__init__.py", "src/my-tool/x.py"]),
+        ["."]
+    );
+    assert_eq!(search_paths(&["pkg/a.py"]), ["."]);
 }
 
 // #1511: Angular-style project references and entry-only projects.
@@ -1681,4 +1986,88 @@ fn a_malformed_entry_project_is_a_typed_refusal() {
         let error = typescript_refusal(&files);
         assert!(error.contains(expected), "{expected}: {error}");
     }
+}
+
+/// #1511 review (Prime2's repro): the root lists `root.ts` and references `app`, which extends
+/// the root with `files: []`. Widening the root must not widen `app`: before, `app` inherited
+/// no `include` and listed no files, so its copy sets `include: []` and its program stays
+/// empty, instead of inheriting the root's `**/*`.
+#[test]
+fn widening_does_not_leak_through_extends() {
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"files": ["root.ts"], "references": [{"path": "./app"}]}"#,
+        ),
+        (
+            "app/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "files": []}"#,
+        ),
+    ];
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    let root = generated_json(&rules, "worktree/tsconfig.json").unwrap();
+    assert_eq!(root["include"], json!(["**/*"]));
+    let app = generated_json(&rules, "worktree/app/tsconfig.json").unwrap();
+    assert_eq!(
+        app,
+        json!({"extends": "../tsconfig.json", "files": [], "include": []})
+    );
+    let omitted: Vec<&str> = plan["inputs"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(omitted, ["app/tsconfig.json", "tsconfig.json"]);
+}
+
+/// A descendant of a widened config keeps the `include` it inherited, rebased; one with its own
+/// `include`, or one whose base is not widened, is left alone.
+#[test]
+fn a_descendant_of_a_widened_config_keeps_its_include() {
+    let root = r#"{"files": ["main.ts"], "include": ["typings/**/*.d.ts"], "references": [{"path": "./a"}, {"path": "./b"}, {"path": "./c"}]}"#;
+    let files = [
+        ("tsconfig.json", root),
+        // Inherits the root's include, rebased.
+        (
+            "a/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "files": []}"#,
+        ),
+        // No files or include of its own: it inherits both of the root's, so it keeps the
+        // rebased include.
+        ("b/tsconfig.json", r#"{"extends": "../tsconfig.json"}"#),
+        // Its own include: untouched.
+        (
+            "c/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "include": ["src"]}"#,
+        ),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap()["include"],
+        json!(["typings/**/*.d.ts", "**/*"])
+    );
+    for path in ["a", "b"] {
+        assert_eq!(
+            generated_json(&rules, &format!("worktree/{path}/tsconfig.json")).unwrap()["include"],
+            json!(["../typings/**/*.d.ts"]),
+            "{path}"
+        );
+    }
+    assert!(generated_json(&rules, "worktree/c/tsconfig.json").is_none());
+
+    // A base with neither files nor include, extended by a project with neither: the
+    // project's include was TypeScript's default, and stays it.
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json", "files": ["main.ts"], "references": [{"path": "./d"}]}"#,
+        ),
+        ("tsconfig.base.json", r#"{"compilerOptions": {}}"#),
+        ("d/tsconfig.json", r#"{"extends": "../tsconfig.base.json"}"#),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    // The base is not a followed project, so it is not widened, and `d` is unchanged.
+    assert!(generated_json(&rules, "worktree/d/tsconfig.json").is_none());
 }

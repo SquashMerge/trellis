@@ -1473,7 +1473,7 @@ fn doctor_reports_the_newest_imported_runs_coverage_warning() {
             .as_deref(),
         Some(warning.as_str())
     );
-    assert_eq!(entry(&report, "scip-python").coverage_warning, None);
+    assert_eq!(entry(&report, "rust-analyzer").coverage_warning, None);
     let text = doctor::render_producer(&entry(&report, "scip-typescript"));
     assert!(text.contains(&format!("  warning: {warning}")), "{text}");
     // A newer imported run that covers enough clears it.

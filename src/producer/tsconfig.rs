@@ -935,20 +935,39 @@ pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting>
 /// `include`, every source under the config's directory that its options admit.
 pub const COVER_PATTERN: &str = "**/*";
 
-/// Widen every followed project that lists entry files (#1511). scip-typescript indexes only
-/// the files a config names (`files` and `include` matches), not the files they import, so a
-/// project with a non-empty `files` of its own, such as Angular's `tsconfig.app.json`
-/// (`files: ["src/main.ts"]`, `include: ["src/**/*.d.ts"]`), would index its entry files and
-/// leave everything they reach without evidence. Such a config is replaced in the worktree by
-/// a copy that also includes [`COVER_PATTERN`]: its own `include`, or the one it inherits
-/// through a relative `extends` (rebased as TypeScript rebases it), plus every source under
-/// its directory. Its compiler options, `files`, `exclude`, `extends` and `references` are
-/// kept, so its `exclude` still applies and its program's options are unchanged. The plan
-/// lists the config under `omitted` and the copy under `generatedConfig`.
+/// One followed project as the plan has it before any widening.
+struct Followed {
+    path: String,
+    config: Value,
+    /// Its own non-empty `files`: it is widened.
+    entry_only: bool,
+    /// Whether it sets `include` itself.
+    own_include: bool,
+    /// Its effective `include` (its own, or the one it inherits), rebased to its directory.
+    include: Option<Vec<String>>,
+}
+
+/// Widen every followed project that lists entry files (#1511), and only those. scip-typescript
+/// indexes only the files a config names (`files` and `include` matches), not the files they
+/// import, so a project with a non-empty `files` of its own, such as Angular's
+/// `tsconfig.app.json` (`files: ["src/main.ts"]`, `include: ["src/**/*.d.ts"]`), would index its
+/// entry files and leave everything they reach without evidence. Such a config is replaced in
+/// the worktree by a copy that also includes [`COVER_PATTERN`]: its own `include`, or the one
+/// it inherits through a relative `extends` (rebased as TypeScript rebases it), plus every
+/// source under its directory. Its compiler options, `files`, `exclude`, `extends` and
+/// `references` are kept, so its `exclude` still applies and its program's options are
+/// unchanged. The plan lists the config under `omitted` and the copy under `generatedConfig`.
+///
+/// Widening is project-local. Another followed project that inherits its `include` through
+/// `extends` from a widened config would inherit the widening too, so when its inherited
+/// `include` changes, it gets a copy that sets the `include` it had before explicitly: its
+/// inherited patterns, rebased, or none. (It inherits the widened config's `files` or has its
+/// own, so with no `include` it had none.) Its program is then exactly what it was.
 ///
 /// Projects are the chosen root `tsconfig.json` and the configs `references` reaches; a
 /// `jsconfig.json` or generated project is left alone. A `files` or `include` that is not an
-/// array of strings is the typed refusal, as TypeScript would not load the project.
+/// array (of strings, for `include`) is the typed refusal, as TypeScript would not load the
+/// project.
 pub fn cover_entry_projects(
     rules: &mut Rules,
     inputs: &RetainedInputs,
@@ -958,8 +977,8 @@ pub fn cover_entry_projects(
     if project.value.as_str() != Some(TSCONFIG) {
         return Ok(());
     }
-    let mut projects = vec![TSCONFIG.to_owned()];
-    projects.extend(
+    let mut paths = vec![TSCONFIG.to_owned()];
+    paths.extend(
         references
             .value
             .as_array()
@@ -969,66 +988,146 @@ pub fn cover_entry_projects(
             .map(str::to_owned),
     );
     let refuse = |reason: String| anyhow::anyhow!("{CONFIG_UNRESOLVED}: {reason}");
-    for path in projects {
-        let worktree_path = format!("worktree/{path}");
-        let bytes = match rules
-            .generated
-            .iter()
-            .find(|file| file.path == worktree_path && !file.default_only)
-        {
-            Some(file) => file.bytes.clone(),
-            None => match inputs.config.iter().find(|file| file.path == path) {
-                Some(file) => file.bytes.clone(),
-                None => continue,
-            },
+    // Every project and every base is read as the plan has it before widening: the retained
+    // config, or the copy the plan supplies in its place (#799).
+    let before = rules.generated.clone();
+    let mut followed = Vec::new();
+    for path in paths {
+        let Some(bytes) = worktree_bytes(inputs, &before, &path) else {
+            continue;
         };
-        let Some(mut config) = parse_jsonc(&bytes).filter(Value::is_object) else {
+        let Some(config) = parse_jsonc(&bytes).filter(Value::is_object) else {
             return Err(refuse(format!("{path} is not a JSON object")));
         };
-        let entries = match config.get("files") {
-            None | Some(Value::Null) => continue,
-            Some(Value::Array(items)) => items.len(),
+        let entry_only = match config.get("files") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(items)) => !items.is_empty(),
             Some(_) => return Err(refuse(format!("{path}: files is not an array"))),
         };
-        if entries == 0 {
-            continue;
-        }
-        let mut include = match config.get("include") {
-            None | Some(Value::Null) => {
-                let mut walk = IncludeWalk {
+        let (own_include, include) = match config.get("include") {
+            None | Some(Value::Null) => (
+                false,
+                IncludeWalk {
                     inputs,
-                    rules,
+                    generated: &before,
                     reading: vec![path.clone()],
                     reads: 0,
-                };
-                walk.inherited(&path, &config)
-                    .map_err(|reason| refuse(format!("{path}: {reason}")))?
-                    .unwrap_or_default()
-            }
-            Some(own) => strings(own)
-                .ok_or_else(|| refuse(format!("{path}: include is not an array of strings")))?,
+                }
+                .inherited(&path, &config, "include")
+                .map_err(|reason| refuse(format!("{path}: {reason}")))?,
+            ),
+            Some(own) => (
+                true,
+                Some(strings(own).ok_or_else(|| {
+                    refuse(format!("{path}: include is not an array of strings"))
+                })?),
+            ),
         };
+        followed.push(Followed {
+            path,
+            config,
+            entry_only,
+            own_include,
+            include,
+        });
+    }
+    for project in followed.iter().filter(|project| project.entry_only) {
+        let mut include = project.include.clone().unwrap_or_default();
         if !include.iter().any(|pattern| pattern == COVER_PATTERN) {
             include.push(COVER_PATTERN.to_owned());
         }
-        config["include"] = Value::from(include);
-        let reason = format!(
-            "lists entry files (files), and scip-typescript indexes only the files a config names, not the files they import: a copy that also includes \"{COVER_PATTERN}\" is generated"
-        );
-        match rules.omit.iter_mut().find(|omission| omission.path == path) {
-            Some(omission) => omission.reason = format!("{}; it {reason}", omission.reason),
-            None => rules.omit.push(Omission {
-                path: path.clone().into(),
-                reason: format!("it {reason}"),
-            }),
-        }
-        rules.generated.retain(|file| file.path != worktree_path);
-        rules.generated.push(Generated {
-            path: worktree_path,
-            bytes: serde_json::to_vec(&config)?,
-            default_only: false,
-        });
+        replace(
+            rules,
+            &project.path,
+            &project.config,
+            include,
+            &format!(
+                "lists entry files (files), and scip-typescript indexes only the files a config names, not the files they import: a copy that also includes \"{COVER_PATTERN}\" is generated"
+            ),
+        )?;
     }
+    // Keep the widening project-local: a project whose inherited `include` it changed sets the
+    // one it had. A preserved copy can be another's base, so this repeats until nothing changes;
+    // each project is preserved at most once.
+    let mut preserved = std::collections::BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for project in &followed {
+            if project.entry_only || project.own_include || preserved.contains(&project.path) {
+                continue;
+            }
+            let now = IncludeWalk {
+                inputs,
+                generated: &rules.generated,
+                reading: vec![project.path.clone()],
+                reads: 0,
+            }
+            .inherited(&project.path, &project.config, "include")
+            .map_err(|reason| refuse(format!("{}: {reason}", project.path)))?;
+            if now == project.include {
+                continue;
+            }
+            // The widened config it inherits from lists files, so it has `files` too: with no
+            // inherited `include`, it had none, which an empty one keeps.
+            replace(
+                rules,
+                &project.path,
+                &project.config,
+                project.include.clone().unwrap_or_default(),
+                "extends a config that is widened for its own entry files: a copy that sets the include it had is generated, so its program is unchanged",
+            )?;
+            preserved.insert(project.path.clone());
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+    }
+}
+
+/// The bytes of the config at checkout-relative `path` as the worktree holds it: a file in
+/// `generated` in its place, else the retained one. A default-only generated file gives way
+/// to a retained one, so it is never a project or a base here.
+fn worktree_bytes(inputs: &RetainedInputs, generated: &[Generated], path: &str) -> Option<Vec<u8>> {
+    let worktree_path = format!("worktree/{path}");
+    if let Some(file) = generated
+        .iter()
+        .find(|file| file.path == worktree_path && !file.default_only)
+    {
+        return Some(file.bytes.clone());
+    }
+    inputs
+        .config
+        .iter()
+        .find(|file| file.path == path)
+        .map(|file| file.bytes.clone())
+}
+
+/// Put a copy of the project config at `path`, `config` with `include`, in the worktree in its
+/// place, and list it under `omitted` for `reason`.
+fn replace(
+    rules: &mut Rules,
+    path: &str,
+    config: &Value,
+    include: Vec<String>,
+    reason: &str,
+) -> Result<()> {
+    let mut config = config.clone();
+    config["include"] = Value::from(include);
+    let worktree_path = format!("worktree/{path}");
+    match rules.omit.iter_mut().find(|omission| omission.path == path) {
+        Some(omission) => omission.reason = format!("{}; it {reason}", omission.reason),
+        None => rules.omit.push(Omission {
+            path: path.to_owned().into(),
+            reason: format!("it {reason}"),
+        }),
+    }
+    rules.generated.retain(|file| file.path != worktree_path);
+    rules.generated.push(Generated {
+        path: worktree_path,
+        bytes: serde_json::to_vec(&config)?,
+        default_only: false,
+    });
     Ok(())
 }
 
@@ -1041,41 +1140,26 @@ fn strings(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The `include` a config inherits through relative `extends`, read from the retained
-/// configs and the files the plan supplies (#799), at most [`MAX_CHAIN_FILES`] of them.
+/// The `include` a config inherits through relative `extends`, read from the retained configs
+/// and `generated`, at most [`MAX_CHAIN_FILES`] of them.
 struct IncludeWalk<'a> {
     inputs: &'a RetainedInputs,
-    rules: &'a Rules,
+    generated: &'a [Generated],
     /// Configs still being read, so a cycle is refused instead of followed.
     reading: Vec<String>,
     reads: usize,
 }
 
 impl IncludeWalk<'_> {
-    /// The bytes of the config at checkout-relative `path`, as the worktree holds it: a file
-    /// the plan generates in its place, else the retained one. A default-only generated file
-    /// gives way to a retained one, so it is never a base here.
-    fn bytes(&self, path: &str) -> Option<Vec<u8>> {
-        let worktree_path = format!("worktree/{path}");
-        if let Some(file) = self
-            .rules
-            .generated
-            .iter()
-            .find(|file| file.path == worktree_path && !file.default_only)
-        {
-            return Some(file.bytes.clone());
-        }
-        self.inputs
-            .config
-            .iter()
-            .find(|file| file.path == path)
-            .map(|file| file.bytes.clone())
-    }
-
-    /// The `include` the config at `path` inherits, rebased to its directory. TypeScript
-    /// applies an `extends` list in order, so a later base's `include` wins. A base the
+    /// The `key` the config at `path` inherits, its patterns rebased to its directory.
+    /// TypeScript applies an `extends` list in order, so a later base's value wins. A base the
     /// worktree does not hold is skipped: TypeScript does not load that project.
-    fn inherited(&mut self, path: &str, config: &Value) -> Result<Option<Vec<String>>, String> {
+    fn inherited(
+        &mut self,
+        path: &str,
+        config: &Value,
+        key: &str,
+    ) -> Result<Option<Vec<String>>, String> {
         let extends = extends_of(config).map_err(|failure| match failure {
             Failure::Invalid(reason) | Failure::Missing(reason) => reason,
         })?;
@@ -1091,10 +1175,10 @@ impl IncludeWalk<'_> {
             } else {
                 vec![joined.clone(), format!("{joined}.json")]
             };
-            let Some((base, bytes)) = candidates
-                .into_iter()
-                .find_map(|candidate| self.bytes(&candidate).map(|bytes| (candidate, bytes)))
-            else {
+            let Some((base, bytes)) = candidates.into_iter().find_map(|candidate| {
+                worktree_bytes(self.inputs, self.generated, &candidate)
+                    .map(|bytes| (candidate, bytes))
+            }) else {
                 continue;
             };
             if self.reading.contains(&base) {
@@ -1109,28 +1193,25 @@ impl IncludeWalk<'_> {
             let base_config = parse_jsonc(&bytes)
                 .filter(Value::is_object)
                 .ok_or_else(|| format!("{base} is not a JSON object"))?;
-            let found = match base_config.get("include") {
+            let found = match base_config.get(key) {
                 None | Some(Value::Null) => {
                     self.reading.push(base.clone());
-                    let found = self.inherited(&base, &base_config)?;
+                    let found = self.inherited(&base, &base_config, key)?;
                     self.reading.pop();
-                    found.map(|patterns| {
-                        patterns
-                            .iter()
-                            .map(|pattern| rebase(pattern, parent(path), parent(&base)))
-                            .collect()
-                    })
+                    found
                 }
                 Some(own) => Some(
                     strings(own)
-                        .ok_or_else(|| format!("{base}: include is not an array of strings"))?
+                        .ok_or_else(|| format!("{base}: {key} is not an array of strings"))?,
+                ),
+            };
+            if let Some(patterns) = found {
+                return Ok(Some(
+                    patterns
                         .iter()
                         .map(|pattern| rebase(pattern, parent(path), parent(&base)))
                         .collect(),
-                ),
-            };
-            if found.is_some() {
-                return Ok(found);
+                ));
             }
         }
         Ok(None)

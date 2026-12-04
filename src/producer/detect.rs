@@ -22,6 +22,8 @@ const MAX_VALUE_BYTES: usize = 4096;
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 /// Ancestors of an npm launcher searched for its package manifest.
 const PACKAGE_ANCESTORS: usize = 4;
+/// Entries of an environment's `lib/` looked at for its `pythonX.Y/site-packages`.
+const MAX_LIB_ENTRIES: usize = 64;
 /// ELF, Mach-O 64-bit (both byte orders) and fat Mach-O.
 const NATIVE_MAGICS: [[u8; 4]; 4] = [
     [0x7f, b'E', b'L', b'F'],
@@ -224,11 +226,20 @@ pub struct Verification {
     pub observed: String,
 }
 
+/// The site-packages directory of the declared `python3`'s environment, and the Python version
+/// its `lib/pythonX.Y` directory names (#1506). Found by reading directories; the interpreter is
+/// never run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SitePackages {
+    pub path: PathBuf,
+    pub python_version: String,
+}
+
 /// Everything planning learned about one producer without running it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Resolution {
     /// The producer's launcher: scip-java, the npm entry point `main.js`, the
-    /// rustup proxy or the test stub.
+    /// rustup proxy, the pyrefly executable or the test stub.
     pub launcher: PathBuf,
     pub verification: Verification,
     pub node: Option<Exe>,
@@ -237,6 +248,8 @@ pub struct Resolution {
     pub java_home: Option<PathBuf>,
     pub rustup: Option<Exe>,
     pub python3: Option<Exe>,
+    /// Trusted Pyrefly: the declared `python3`'s site-packages, when one is found.
+    pub site_packages: Option<SitePackages>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -334,6 +347,12 @@ fn sha256_file(path: &Path) -> Result<String, Unavailable> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// The lowercase-hex SHA-256 of the regular file at `path`, for an install to check what it
+/// fetched (#1506).
+pub(super) fn sha256_of(path: &Path) -> Result<String, Unavailable> {
+    sha256_file(path)
+}
+
 fn exe(path: PathBuf, dir: PathBuf) -> Result<Exe, Unavailable> {
     utf8(&path)?;
     utf8(&dir)?;
@@ -385,7 +404,7 @@ fn read_package(dir: &Path) -> Option<Package> {
 /// same name, which is not the package root. The resident driver loads the package's own
 /// modules from it.
 pub fn scip_typescript_package(launcher: &Path) -> Option<PathBuf> {
-    let wanted = npm_package(ProducerName::ScipTypescript);
+    let wanted = SCIP_TYPESCRIPT_PACKAGE;
     launcher
         .ancestors()
         .skip(1)
@@ -405,12 +424,8 @@ fn is_native_executable(path: &Path) -> bool {
         && NATIVE_MAGICS.contains(&magic)
 }
 
-fn npm_package(producer: ProducerName) -> &'static str {
-    match producer {
-        ProducerName::ScipPython => "@sourcegraph/scip-python",
-        _ => "@sourcegraph/scip-typescript",
-    }
-}
+/// The npm package of the one npm-distributed producer, scip-typescript.
+const SCIP_TYPESCRIPT_PACKAGE: &str = "@sourcegraph/scip-typescript";
 
 fn resolve_npm(
     producer: ProducerName,
@@ -428,7 +443,7 @@ fn resolve_npm(
             (canonical(&dir.join(name))?, Some(dir))
         }
     };
-    let wanted = npm_package(producer);
+    let wanted = SCIP_TYPESCRIPT_PACKAGE;
     let package = launcher
         .ancestors()
         .skip(1)
@@ -471,6 +486,7 @@ fn resolve_npm(
         java_home: None,
         rustup: None,
         python3: None,
+        site_packages: None,
     })
 }
 
@@ -514,6 +530,7 @@ fn resolve_java(
         java_home,
         rustup: None,
         python3: None,
+        site_packages: None,
     })
 }
 
@@ -582,7 +599,104 @@ pub(super) fn resolve_rust_on(
         java_home: None,
         rustup: Some(rustup),
         python3: None,
+        site_packages: None,
     })
+}
+
+/// Verify the `pyrefly` executable on the declared `PATH` (or `--executable`) against the hash
+/// pinned for the host target (#1506). Pyrefly is one native executable: it needs no runtime.
+fn resolve_pyrefly(
+    pin: &PinnedProducer,
+    declared: &Declared,
+    executable: Option<&Path>,
+) -> Result<Resolution, Unavailable> {
+    let target = host_target();
+    let Some(pinned_hash) = pin.target_hash(&target) else {
+        return unavailable(format!("no pyrefly pin for target {target}"));
+    };
+    let launcher = match executable {
+        Some(path) => canonical(path)?,
+        None => {
+            let Some(dir) = find_on_path("pyrefly", &declared.path_dirs) else {
+                return missing("no pyrefly on the declared PATH");
+            };
+            canonical(&dir.join("pyrefly"))?
+        }
+    };
+    let observed = sha256_file(&launcher)?;
+    if observed != pinned_hash {
+        return unavailable(format!(
+            "executable sha256 {} != pinned {}",
+            short(&observed),
+            short(pinned_hash)
+        ));
+    }
+    Ok(Resolution {
+        launcher,
+        verification: Verification {
+            method: "executableSha256",
+            observed,
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        rustup: None,
+        python3: None,
+        site_packages: None,
+    })
+}
+
+/// `X.Y` of a `pythonX.Y` directory or executable name, for Python 3.
+fn python_version(name: &str) -> Option<&str> {
+    let version = name.strip_prefix("python")?;
+    let minor = version.strip_prefix("3.")?;
+    (!minor.is_empty() && minor.len() <= 3 && minor.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(version)
+}
+
+/// The site-packages of the environment `python3` belongs to, read from the filesystem
+/// (#1506). A virtual environment is found through the declared `PATH` directory, whose parent
+/// holds `pyvenv.cfg`, because its `python3` links to the base interpreter outside it. Any
+/// other interpreter's prefix is the parent of its canonical executable's directory. The
+/// environment's `lib/pythonX.Y/site-packages` is used when it is the only one, or when the
+/// executable's own name gives `X.Y`. Pyrefly is given this one directory: the `.pth` files in
+/// it are not followed, so an editable install of the checkout does not put the checkout on
+/// the package search path.
+pub fn site_packages(python3: &Exe) -> Option<SitePackages> {
+    let venv = python3
+        .dir
+        .parent()
+        .filter(|env| env.join("pyvenv.cfg").is_file());
+    let prefix = match venv {
+        Some(env) => env.to_path_buf(),
+        None => python3.path.parent()?.parent()?.to_path_buf(),
+    };
+    let own = python3
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(python_version);
+    let mut found: Vec<SitePackages> = fs::read_dir(prefix.join("lib"))
+        .ok()?
+        .take(MAX_LIB_ENTRIES)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = python_version(&name)?;
+            let path = entry.path().join("site-packages");
+            (path.is_dir() && path.to_str().is_some()).then(|| SitePackages {
+                path,
+                python_version: version.to_owned(),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    match own {
+        Some(version) if venv.is_none() => found
+            .into_iter()
+            .find(|site| site.python_version == version),
+        _ => (found.len() == 1).then(|| found.remove(0)),
+    }
 }
 
 fn resolve_stub(pin: &PinnedProducer, stub: Option<&Stub>) -> Result<Resolution, Unavailable> {
@@ -600,6 +714,7 @@ fn resolve_stub(pin: &PinnedProducer, stub: Option<&Stub>) -> Result<Resolution,
         java_home: None,
         rustup: None,
         python3: None,
+        site_packages: None,
     })
 }
 
@@ -615,12 +730,13 @@ pub fn resolve_base(
         Target::Stub => resolve_stub(pin, stub),
         Target::Real(ProducerName::ScipJava) => resolve_java(pin, declared, executable),
         Target::Real(ProducerName::RustAnalyzer) => resolve_rust(pin, declared, executable),
+        Target::Real(ProducerName::Pyrefly) => resolve_pyrefly(pin, declared, executable),
         Target::Real(producer) => resolve_npm(producer, pin, declared, executable),
     }
 }
 
-/// Resolve everything the row for `trust` needs: trusted scip-python also
-/// needs the `python3` it will expose.
+/// Resolve everything the row for `trust` needs: trusted Pyrefly also needs the declared
+/// `python3`, whose environment's site-packages it is given (#1506).
 pub fn resolve(
     target: Target,
     trust: TrustProfile,
@@ -630,8 +746,10 @@ pub fn resolve(
     stub: Option<&Stub>,
 ) -> Result<Resolution, Unavailable> {
     let mut resolution = resolve_base(target, pin, declared, executable, stub)?;
-    if target == Target::Real(ProducerName::ScipPython) && trust == TrustProfile::Trusted {
-        resolution.python3 = Some(runtime_on_path("python3", declared)?);
+    if target == Target::Real(ProducerName::Pyrefly) && trust == TrustProfile::Trusted {
+        let python3 = runtime_on_path("python3", declared)?;
+        resolution.site_packages = site_packages(&python3);
+        resolution.python3 = Some(python3);
     }
     Ok(resolution)
 }

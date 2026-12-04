@@ -1470,14 +1470,8 @@ fn four_languages_import_through_cli_daemon_and_publish_reports() {
             "f",
             2,
         ),
-        (
-            "python",
-            "A.py",
-            "scip-python",
-            "def f():\n    f()\n",
-            "f",
-            2,
-        ),
+        // Pyrefly counts Unicode scalar values (#1506).
+        ("python", "A.py", "pyrefly", "def f():\n    f()\n", "f", 3),
         ("rust", "A.rs", "rust-analyzer", "fn f(){ f(); }", "f", 1),
     ] {
         for variant in if language == "java" {
@@ -1567,11 +1561,12 @@ fn four_languages_import_through_cli_daemon_and_publish_reports() {
             let start = source.rfind(symbol).unwrap();
             let line = source[..start].bytes().filter(|b| *b == b'\n').count();
             let prefix = source[..start].rsplit('\n').next().unwrap();
-            let col = if encoding == 1 {
-                prefix.len()
-            } else {
-                prefix.encode_utf16().count()
+            let units = |text: &str| match encoding {
+                1 => text.len(),
+                3 => text.chars().count(),
+                _ => text.encode_utf16().count(),
             };
+            let col = units(prefix);
             let mut scip = scip::types::Index::new();
             let mut document = scip::types::Document::new();
             document.language = language.into();
@@ -1817,7 +1812,12 @@ fn four_languages_import_through_cli_daemon_and_publish_reports() {
                 let prior = store.semantic_at(before).unwrap();
                 for invalid_case in 0..5 {
                     let mut invalid = scip.clone();
+                    // A scalar-value column cannot split a code point (#1506).
+                    if invalid_case == 2 && encoding == 3 {
+                        continue;
+                    }
                     let invalid_encoding = match invalid_case {
+                        0 if encoding == 3 => 2,
                         0 => 3,
                         1 => {
                             if encoding == 1 {
@@ -1833,11 +1833,7 @@ fn four_languages_import_through_cli_daemon_and_publish_reports() {
                     if invalid_case >= 2 {
                         let emoji = source.find('😀').unwrap();
                         let prefix = &source[..emoji];
-                        let split = if encoding == 1 {
-                            prefix.len() + 1
-                        } else {
-                            prefix.encode_utf16().count() + 1
-                        };
+                        let split = units(prefix) + 1;
                         let occurrence = &mut invalid.documents[0].occurrences[0];
                         occurrence.range = match invalid_case {
                             2 => vec![0, split as i32, (split + 1) as i32],
@@ -1845,11 +1841,7 @@ fn four_languages_import_through_cli_daemon_and_publish_reports() {
                             3 => vec![1_000_000, 0, 1],
                             _ => {
                                 let line = &source[..source.find('\r').unwrap()];
-                                let end = if encoding == 1 {
-                                    line.len()
-                                } else {
-                                    line.encode_utf16().count()
-                                };
+                                let end = units(line);
                                 vec![0, end as i32, (end + 1) as i32]
                             }
                         };
@@ -2456,14 +2448,15 @@ fn replacing_one_selected_raw_capture_copies_the_other_producer() {
     let mut pins = Vec::new();
     for (producer_id, path, language, replacement) in [
         ("scip-typescript", "A.js", "javascript", false),
-        ("scip-python", "B.py", "python", false),
+        ("pyrefly", "B.py", "python", false),
         ("scip-typescript", "A.js", "javascript", true),
     ] {
         let mut binary = scip::types::Index::new();
         let mut document = scip::types::Document::new();
         document.relative_path = path.into();
         document.language = language.into();
-        document.position_encoding = EnumOrUnknown::from_i32(2);
+        document.position_encoding =
+            EnumOrUnknown::from_i32(if producer_id == "pyrefly" { 3 } else { 2 });
         if replacement {
             document.text = fs::read_to_string(root.join(path)).unwrap();
         }
@@ -2516,7 +2509,7 @@ fn replacing_one_selected_raw_capture_copies_the_other_producer() {
     assert_ne!(pins[0].1, pins[2].1);
     assert_eq!(
         old.iter()
-            .find(|row| row.producer_id == "scip-python")
+            .find(|row| row.producer_id == "pyrefly")
             .unwrap()
             .captures[0]
             .artifact_hash,
@@ -2525,7 +2518,7 @@ fn replacing_one_selected_raw_capture_copies_the_other_producer() {
     assert_eq!(
         latest
             .iter()
-            .find(|row| row.producer_id == "scip-python")
+            .find(|row| row.producer_id == "pyrefly")
             .unwrap()
             .captures[0]
             .artifact_hash,
