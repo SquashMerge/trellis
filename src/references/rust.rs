@@ -4175,10 +4175,11 @@ pub(super) fn extract(
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<RawSite>> {
     let mut result = Vec::new();
+    let mut attributed = reach::Attributed::default();
     walk(tree.root_node(), check, &mut |node, check| {
         // #1271: a `#[path]` module and an `include!` reach a module by its file path.
         let reach = match node.kind() {
-            "attribute_item" => reach::path_attribute(doc, node),
+            "attribute_item" => reach::path_attribute(doc, node, &mut attributed, work, check)?,
             "macro_invocation" => reach::include(doc, node),
             _ => None,
         };
@@ -4200,6 +4201,7 @@ pub(super) fn extract(
                         spelling: doc.file.text[import.start..import.end].to_owned(),
                         destination: Ok(import.path),
                         namespace: None,
+                        attributed: None,
                     });
                 }
             }

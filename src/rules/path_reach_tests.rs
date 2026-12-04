@@ -305,6 +305,42 @@ fn an_include_of_a_captured_module_reaches_it_with_the_role_of_its_item() {
 }
 
 #[test]
+fn comments_among_include_arguments_are_no_arguments() {
+    // rustc accepts a line or block comment before or after the literal, as it accepts the
+    // plain and raw controls. A doc comment is a `#[doc]` attribute token, which it rejects.
+    let lib = concat!(
+        "include!(\"../../../spike/x.rs\");\n",
+        "include!(r#\"../../../spike/y.rs\"#);\n",
+        "include!(/* file */ \"../../../spike/b.rs\");\n",
+        "include!(\"../../../spike/c.rs\", /* trailing */);\n",
+        "include!(// line\n\"../../../spike/d.rs\");\n",
+        "include!(/** doc */ \"../../../spike/e.rs\");\n",
+    );
+    let extra = [
+        ("spike/b.rs", "pub fn b() {}\n"),
+        ("spike/c.rs", "pub fn c() {}\n"),
+        ("spike/d.rs", "pub fn d() {}\n"),
+        ("spike/e.rs", "pub fn e() {}\n"),
+    ];
+    let data = references(&workspace("", lib, &extra));
+    for target in [
+        "spike/x.rs",
+        "spike/y.rs",
+        "spike/b.rs",
+        "spike/c.rs",
+        "spike/d.rs",
+    ] {
+        let edge = edge(&data, "production", LIB, target).unwrap_or_else(|| panic!("{data}"));
+        assert_eq!(edge["count"], 1, "{edge}");
+    }
+    assert_eq!(
+        unresolved(&data, LIB, "include!(/** doc */ \"../../../spike/e.rs\")"),
+        ["rust_path_unnormalized"]
+    );
+    assert!(edge(&data, "production", LIB, "spike/e.rs").is_none());
+}
+
+#[test]
 fn path_and_include_sites_name_why_they_reach_no_module() {
     let lib = concat!(
         "#[path = \"../../../../x.rs\"]\nmod escapes;\n",

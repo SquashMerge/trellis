@@ -73,54 +73,80 @@ fn literal(doc: &DocumentInput, node: Node<'_>) -> Option<String> {
     }
 }
 
-/// The `mod` item an outer attribute applies to: the next sibling past other attributes and
-/// comments.
-fn attributed<'t>(attribute: Node<'t>) -> Option<Node<'t>> {
-    let mut next = attribute.next_sibling();
-    while let Some(node) = next {
-        match node.kind() {
-            "attribute_item" | "line_comment" | "block_comment" => next = node.next_sibling(),
-            _ => return Some(node),
-        }
-    }
-    None
+/// The item each run of sibling outer attributes applies to: the next sibling past the run's
+/// attributes and comments. The run is walked once, from the first of its attributes asked
+/// about, so N adjacent attributes cost N sibling visits, each charged as work.
+#[derive(Default)]
+pub(super) struct Attributed<'t> {
+    /// The bytes from the last walked run's first attribute to its item (or to the end of its
+    /// last sibling), and that item.
+    run: Option<(std::ops::Range<usize>, Option<Node<'t>>)>,
 }
 
-/// The range of the `mod` item that the `#[path]` attribute at `start..end` applies to: the
-/// item whose role the site takes.
-pub(in crate::references) fn attributed_item(
-    tree: &Tree,
-    start: usize,
-    end: usize,
-) -> Option<(usize, usize)> {
-    let attribute = tree.root_node().descendant_for_byte_range(start, end)?;
-    let attribute = if attribute.kind() == "attribute_item" {
-        attribute
-    } else {
-        let mut node = attribute;
-        while node.kind() != "attribute_item" {
-            node = node.parent()?;
+impl<'t> Attributed<'t> {
+    /// The item `attribute` applies to.
+    fn item(
+        &mut self,
+        attribute: Node<'t>,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<Node<'t>>> {
+        // An attribute item holds no attribute item, so one that starts inside the run's
+        // bytes is one of its siblings.
+        if let Some((bytes, item)) = &self.run
+            && bytes.contains(&attribute.start_byte())
+        {
+            return Ok(*item);
         }
-        node
-    };
-    let item = attributed(attribute).filter(|item| item.kind() == "mod_item")?;
-    Some((item.start_byte(), item.end_byte()))
+        let mut end = attribute.end_byte();
+        let mut next = attribute.next_sibling();
+        let item = loop {
+            let Some(node) = next else { break None };
+            super::super::owner_step(work, check)?;
+            match node.kind() {
+                "attribute_item" | "line_comment" | "block_comment" => {
+                    end = node.end_byte();
+                    next = node.next_sibling();
+                }
+                _ => break Some(node),
+            }
+        };
+        let end = item.map_or(end, |item| item.start_byte());
+        self.run = Some((attribute.start_byte()..end, item));
+        Ok(item)
+    }
 }
 
 /// The site of a `#[path = "..."]` attribute on a `mod` item, read relative to the directory
 /// of the file that holds it. Any other attribute, or a `path` attribute on another item, is
-/// no site.
-pub(super) fn path_attribute(doc: &DocumentInput, node: Node<'_>) -> Option<RawSite> {
+/// no site. The site carries the `mod` item's range: it takes that item's role.
+pub(super) fn path_attribute<'t>(
+    doc: &DocumentInput,
+    node: Node<'t>,
+    attributed: &mut Attributed<'t>,
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Option<RawSite>> {
     let mut cursor = node.walk();
-    let attribute = node
+    let Some(attribute) = node
         .named_children(&mut cursor)
-        .find(|child| child.kind() == "attribute")?;
+        .find(|child| child.kind() == "attribute")
+    else {
+        return Ok(None);
+    };
     let mut cursor = attribute.walk();
-    let name = attribute.named_children(&mut cursor).next()?;
+    let Some(name) = attribute.named_children(&mut cursor).next() else {
+        return Ok(None);
+    };
     if name.kind() != "identifier" || text(doc, name) != "path" {
-        return None;
+        return Ok(None);
     }
-    let item = attributed(node).filter(|item| item.kind() == "mod_item")?;
+    let Some(item) = attributed
+        .item(node, work, check)?
+        .filter(|item| item.kind() == "mod_item")
+    else {
+        return Ok(None);
+    };
     let destination = if item.child_by_field_name("body").is_some()
         || item
             .parent()
@@ -136,7 +162,9 @@ pub(super) fn path_attribute(doc: &DocumentInput, node: Node<'_>) -> Option<RawS
             None => Err(UNNORMALIZED),
         }
     };
-    Some(super::super::raw(doc, node, PATH_ATTRIBUTE, destination))
+    let mut site = super::super::raw(doc, node, PATH_ATTRIBUTE, destination);
+    site.attributed = Some((item.start_byte(), item.end_byte()));
+    Ok(Some(site))
 }
 
 /// The path an `include!` call names its macro by, whitespace removed, when it is one of the
@@ -154,9 +182,18 @@ fn include_path(spelled: &str) -> Option<(Vec<String>, bool)> {
     accepted.then_some((path, global))
 }
 
+/// Whether `node` is a comment that is no token. A doc comment is one: it is a `#[doc]`
+/// attribute to the macro, so rustc rejects it in an `include!`'s arguments.
+fn plain_comment(node: Node<'_>) -> bool {
+    matches!(node.kind(), "line_comment" | "block_comment")
+        && node.child_by_field_name("outer").is_none()
+        && node.child_by_field_name("inner").is_none()
+}
+
 /// The site of an `include!("...")` call, read relative to the directory of the file that
-/// holds it. Whether the call reaches the standard library's macro is proved when it is
-/// resolved. A call of any other macro is no site.
+/// holds it; a comment among its arguments is no argument. Whether the call reaches the
+/// standard library's macro is proved when it is resolved. A call of any other macro is no
+/// site.
 pub(super) fn include(doc: &DocumentInput, node: Node<'_>) -> Option<RawSite> {
     include_path(text(doc, node.child_by_field_name("macro")?))?;
     let mut cursor = node.walk();
@@ -166,7 +203,9 @@ pub(super) fn include(doc: &DocumentInput, node: Node<'_>) -> Option<RawSite> {
     let destination = arguments
         .and_then(|arguments| {
             let mut cursor = arguments.walk();
-            let mut values = arguments.named_children(&mut cursor);
+            let mut values = arguments
+                .named_children(&mut cursor)
+                .filter(|child| !plain_comment(*child));
             let value = values.next()?;
             values.next().is_none().then_some(value)
         })
@@ -271,5 +310,96 @@ mod tests {
         assert!(include_path("alloc::include").is_none());
         assert!(include_path("include_str").is_none());
         assert!(include_path("my::include").is_none());
+    }
+
+    /// The raw sites of a Rust library root of `text`, and the work extracting them used
+    /// under the normal reference limit.
+    fn extracted(text: &str) -> (Vec<RawSite>, usize) {
+        let snapshot = crate::references::parallel_tests::snapshot_of(&[("src/lib.rs", text)]);
+        let doc = snapshot
+            .documents
+            .iter()
+            .find(|doc| doc.key.path == "src/lib.rs")
+            .unwrap();
+        let mut parser = crate::measured_parse::parser();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&doc.file.text, None).unwrap();
+        let mut work = Work::new(crate::references::work::reference_limit(1, text.len()));
+        let sites = super::super::extract(doc, &tree, &mut work, &mut || Ok(())).unwrap();
+        (sites, work.used)
+    }
+
+    /// A `#[path]` site's spelling, destination and the range of the item it applies to.
+    type PathSite = (
+        String,
+        std::result::Result<Vec<String>, &'static str>,
+        Option<(usize, usize)>,
+    );
+
+    fn path_sites(sites: &[RawSite]) -> Vec<PathSite> {
+        sites
+            .iter()
+            .filter(|site| site.kind == PATH_ATTRIBUTE)
+            .map(|site| {
+                (
+                    site.spelling.clone(),
+                    site.destination.clone(),
+                    site.attributed,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_path_attribute_applies_to_the_mod_item_past_its_attributes_and_comments() {
+        let text = concat!(
+            "#[path = \"a.rs\"]\n// c\n#[cfg(test)]\n/* d */\n#[path = \"b.rs\"]\nmod m;\n",
+            "#[path = \"c.rs\"]\nfn f() {}\n",
+            "#[path = \"d.rs\"] mod n;\n",
+            "#[path = \"e.rs\"]\n",
+        );
+        let m = text.find("mod m;").unwrap();
+        let n = text.find("mod n;").unwrap();
+        let ok = |path: &str| Ok(vec![path.to_owned()]);
+        assert_eq!(
+            path_sites(&extracted(text).0),
+            [
+                (
+                    "#[path = \"a.rs\"]".into(),
+                    ok("src/a.rs"),
+                    Some((m, m + 6))
+                ),
+                (
+                    "#[path = \"b.rs\"]".into(),
+                    ok("src/b.rs"),
+                    Some((m, m + 6))
+                ),
+                (
+                    "#[path = \"d.rs\"]".into(),
+                    ok("src/d.rs"),
+                    Some((n, n + 6))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_of_path_attributes_is_walked_once() {
+        const N: usize = 2_000;
+        let mut text: String = (0..N).map(|i| format!("#[path = \"m{i}.rs\"]\n")).collect();
+        let item = text.len();
+        text.push_str("mod m;\n");
+        let (sites, used) = extracted(&text);
+        let sites = path_sites(&sites);
+        assert_eq!(sites.len(), N);
+        assert!(
+            sites
+                .iter()
+                .all(|(_, _, attributed)| *attributed == Some((item, item + 6)))
+        );
+        // One charged visit per sibling of the run, not one per attribute and sibling after it.
+        assert!(used <= 2 * N, "{used} work for {N} attributes");
     }
 }

@@ -369,6 +369,10 @@ pub(crate) struct RawSite {
     spelling: String,
     destination: std::result::Result<Vec<String>, &'static str>,
     namespace: Option<u8>,
+    /// #1271: the range of the `mod` item a `#[path]` site's attribute applies to, found
+    /// once when the site is extracted. The site takes that item's role.
+    #[serde(skip)]
+    attributed: Option<(usize, usize)>,
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
@@ -1793,6 +1797,7 @@ fn cargo_sites(
                 spelling: dependency.key.clone(),
                 destination: dependency.library.clone().map(|path| vec![path]),
                 namespace: None,
+                attributed: None,
             }),
             site: Site {
                 owner_syntax_id: Some(module.syntax_id.clone()),
@@ -2556,9 +2561,7 @@ fn prepare_file(
             continue;
         }
         // #1271: a `#[path]` site takes the role of the `mod` item its attribute is on.
-        let attributed = (item.kind == rust::reach::PATH_ATTRIBUTE)
-            .then(|| rust::reach::attributed_item(tree, item.start, item.end))
-            .flatten();
+        let attributed = item.attributed;
         let (start, end) = attributed.unwrap_or((item.start, item.end));
         let mut site = context.site(
             start,
@@ -2951,6 +2954,7 @@ fn raw(
         spelling: text(doc, node).to_owned(),
         destination,
         namespace: None,
+        attributed: None,
     }
 }
 fn extract(
