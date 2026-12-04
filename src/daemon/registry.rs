@@ -302,6 +302,15 @@ impl CheckoutRegistry {
         poll
     }
 
+    /// `trellis doctor` (#1378, amendment A2): the checkout's live hook sessions and the
+    /// age in whole seconds of the newest poll among them. Read-only: nothing is registered,
+    /// expired, evicted, activated or attached.
+    pub fn hook_status(&self, identity: &WorkspaceIdentity) -> (usize, Option<u64>) {
+        let now = self.clock_override.unwrap_or_else(Instant::now);
+        let (sessions, newest) = self.hook_sessions.status(&identity.root_key, now);
+        (sessions, newest.map(|age| age.as_secs()))
+    }
+
     /// The hook sessions registered (#1463).
     #[cfg(feature = "test-support")]
     #[doc(hidden)]

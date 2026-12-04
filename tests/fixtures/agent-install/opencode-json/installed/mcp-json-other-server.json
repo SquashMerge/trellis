@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "other": {
+      "command": "other-server",
+      "args": []
+    }
+  },
+  "mcp": {
+    "servers": {
+      "trellis": {
+        "type": "local",
+        "command": [
+          "/opt/trellis/bin/trellis",
+          "mcp",
+          "--workspace",
+          "/work/repo"
+        ]
+      }
+    }
+  }
+}

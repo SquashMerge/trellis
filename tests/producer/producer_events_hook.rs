@@ -351,3 +351,124 @@ fn a_full_accept_queue_fails_the_poll_at_once() {
     let hooked = hook_in(&home, &root, SESSION);
     assert!(hooked.status.success() && hooked.stdout.is_empty());
 }
+
+/// The hook `trellis install --hooks` writes (#1378), with `$TRELLIS` and `$ROOT` for its
+/// absolute paths: it reads the session from the hook's JSON input (amendment A1).
+const INSTALLED_HOOK: &str = r#""$TRELLIS" events pending --hook-input --workspace "$ROOT" 2>/dev/null || true # trellis:events"#;
+
+/// Run the installed hook with `input` on stdin, as a client runs it.
+fn installed_hook(home: &Path, root: &Path, input: &str) -> Output {
+    use std::io::Write;
+    let cli = support::cli(home);
+    let mut sh = Command::new("/bin/sh");
+    for (key, value) in cli.get_envs() {
+        match value {
+            Some(value) => sh.env(key, value),
+            None => sh.env_remove(key),
+        };
+    }
+    let mut child = sh
+        .current_dir(root)
+        .env("TRELLIS", env!("CARGO_BIN_EXE_trellis"))
+        .env("ROOT", root)
+        .args(["-c", INSTALLED_HOOK])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// The daemon's read-only answer about the checkout's hook sessions (amendment A2).
+fn hook_status(world: &World) -> Value {
+    let socket = trellis::daemon::SocketPaths::new(&support::data_dir(&world.checkout.home)).socket;
+    let request = trellis::daemon::protocol::Request {
+        id: 1,
+        operation: "events_hook_status".into(),
+        payload: json!({"workspace": world.checkout.root}),
+    };
+    let reply = trellis::daemon::client::call(&request, true, || {
+        std::os::unix::net::UnixStream::connect(&socket)
+    })
+    .unwrap();
+    reply.payload["result"].clone()
+}
+
+/// #1378 (A1 and A2): the installed hook takes its session from the hook input, with no `jq`;
+/// the daemon's hook status then counts that session without registering, polling or
+/// evicting anything itself.
+#[test]
+fn the_installed_hook_reads_its_session_from_the_hook_input() {
+    let world = git_auto_world();
+    let status = hook_status(&world);
+    assert_eq!(status, json!({"hookSessions": 0, "newestPollAgeSec": null}));
+    let input =
+        json!({"session_id": SESSION, "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
+    let first = installed_hook(
+        &world.checkout.home,
+        &world.checkout.root,
+        &input.to_string(),
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(first.stdout.is_empty(), "registration prints nothing");
+    let status = hook_status(&world);
+    assert_eq!(status["hookSessions"], 1, "{status}");
+    assert!(status["newestPollAgeSec"].as_u64().is_some(), "{status}");
+    // Asking again registers nothing new.
+    assert_eq!(hook_status(&world)["hookSessions"], 1);
+    // The session is the one --session names: a poll with it is not a registration.
+    let socket = trellis::daemon::SocketPaths::new(&support::data_dir(&world.checkout.home)).socket;
+    let request = trellis::daemon::protocol::Request {
+        id: 1,
+        operation: "events_pending".into(),
+        payload: json!({"session": SESSION, "workspace": world.checkout.root}),
+    };
+    let reply = trellis::daemon::client::call(&request, false, || {
+        std::os::unix::net::UnixStream::connect(&socket)
+    })
+    .unwrap();
+    assert_eq!(
+        reply.payload["result"]["registered"], false,
+        "{}",
+        reply.payload
+    );
+
+    // Input without a valid session_id: the hook prints nothing and never blocks; the command
+    // itself fails typed and reaches no daemon.
+    for bad in ["", "{}", r#"{"session_id":""}"#, "not json"] {
+        let hooked = installed_hook(&world.checkout.home, &world.checkout.root, bad);
+        assert!(
+            hooked.status.success() && hooked.stdout.is_empty(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(hook_status(&world)["hookSessions"], 1);
+    let mut command = world.checkout.cli();
+    let output = command
+        .args(["events", "pending", "--hook-input", "--workspace"])
+        .arg(&world.checkout.root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("invalid_request"),
+        "{}",
+        stderr(&output)
+    );
+    // --session and --hook-input are mutually exclusive.
+    let mut command = world.checkout.cli();
+    let output = command
+        .args(["events", "pending", "--hook-input", "--session", SESSION])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
