@@ -52,7 +52,7 @@ function clientFor(transform = (_, result) => result, promptTransform = result =
   }};
 }
 
-test('all fourteen live tools use discovered inputs, declaration refs and pinned rule identity', async () => {
+test('all fifteen live tools use discovered inputs, declaration refs and pinned rule identity', async () => {
   const client = clientFor();
   const report = await exercise(client, liveTools, '/fixture', 'fixtureMain');
   assert.equal(report.ok, true, JSON.stringify(report));
@@ -65,6 +65,9 @@ test('all fourteen live tools use discovered inputs, declaration refs and pinned
   const explain = client.calls.find(call => call.name === 'trellis_rules_explain').args;
   assert.deepEqual(explain, {schemaVersion: 1, workspace: '/fixture', expectedBasis: rulesBasis,
     rule: instance.rule, target: identity, destination, limit: 1});
+  const rulesFor = client.calls.find(call => call.name === 'trellis_rules_for').args;
+  assert.deepEqual(rulesFor, {schemaVersion: 1, workspace: '/fixture',
+    paths: ['src/main.rs', '.trellis-smoke/new.rs']});
   for (const call of client.calls.filter(call => ['trellis_outgoing_calls', 'trellis_incoming_calls', 'trellis_call_graph'].includes(call.name))) {
     assert.equal(call.args.symbolId, symbol.symbolId);
     assert.equal(call.args.compact, undefined);

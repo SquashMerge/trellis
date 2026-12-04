@@ -137,6 +137,41 @@ impl EvidenceResponse {
         })
     }
 
+    /// `rules_for` (#1376): what the reviewed rules say of each of `arguments.paths` (1 to 20
+    /// distinct file paths, which need not exist), from the live rules file and the paths
+    /// alone. The admitted head gives only the answer's basis and each indexed path's stored
+    /// language and role, so it needs no architecture core and never answers `building`.
+    pub(crate) fn rules_for(
+        &self,
+        arguments: &serde_json::Value,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        let paths: Vec<String> = arguments
+            .get("paths")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .filter(|paths: &Vec<String>| {
+                (1..=crate::rules::RULES_FOR_PATHS).contains(&paths.len())
+                    && paths
+                        .iter()
+                        .all(|path| crate::rules::valid_rules_for_path(path))
+                    && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
+            })
+            .context("invalid_request: paths")?;
+        check()?;
+        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
+            .context("rules_not_found")?;
+        let (pin, stored) = self.rules_for_files(&paths)?;
+        let facts: Vec<crate::rules::PathFacts> = paths
+            .into_iter()
+            .zip(stored)
+            .map(|(path, stored)| crate::rules::PathFacts { path, stored })
+            .collect();
+        let mut payload = crate::rules::rules_for(&config, &facts, check)?;
+        payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
+        payload["indexRevision"] = serde_json::json!(pin.index_revision);
+        Ok(payload)
+    }
+
     /// Materialize one captured-source architecture view in this admitted snapshot.
     pub fn architecture_response(
         &self,
@@ -204,20 +239,37 @@ impl EvidenceResponse {
         head: DiffInput<'_>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
+        // #1273: a scoped diff reports the changes of its sources, but a resource's co-owners
+        // may lie outside them; each side's guards come from its checkout-wide check. Only a
+        // resource rule on either side needs that: any other scoped diff is evaluated exactly
+        // as before, its sources only (acceptance 7).
+        let scoped = (!parsed.paths.is_empty() || parsed.app.is_some())
+            && (base.config.has_resource_rules() || head.config.has_resource_rules());
         let mut evaluated = Vec::with_capacity(2);
+        let mut wide = Vec::with_capacity(2);
         for input in [&base, &head] {
             let mut side = parsed.clone();
             side.pin = Some(input.core.pin);
             side.base = None;
             side.sample_limit = crate::rules::DIFF_EVIDENCE;
-            evaluated.push(input.response.architecture_response_at(
-                "check",
-                &serde_json::Value::Null,
-                &side,
-                Some(input.config),
-                input.core,
-                check,
-            )?);
+            let mut evaluate = |side: &ArchitectureArguments| {
+                input.response.architecture_response_at(
+                    "check",
+                    &serde_json::Value::Null,
+                    side,
+                    Some(input.config),
+                    input.core,
+                    &mut *check,
+                )
+            };
+            evaluated.push(evaluate(&side)?);
+            if scoped {
+                side.paths = Vec::new();
+                side.app = None;
+                #[cfg(test)]
+                WIDE_DIFF_CHECKS.with(|count| count.set(count.get() + 1));
+                wide.push(evaluate(&side)?);
+            }
         }
         let [before, after] = <[serde_json::Value; 2]>::try_from(evaluated)
             .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
@@ -226,11 +278,13 @@ impl EvidenceResponse {
                 check: &before,
                 standing: base.core.semantic_standing(),
                 workspace: base.workspace,
+                guards: wide.first(),
             },
             crate::rules::DiffSide {
                 check: &after,
                 standing: head.core.semantic_standing(),
                 workspace: head.workspace,
+                guards: wide.get(1),
             },
             check,
         )
@@ -304,7 +358,14 @@ impl EvidenceResponse {
             (true, Some(config)) => {
                 let base = core.rules(config)?;
                 let whole = core.references(&[], config.test_features(), 5, check)?;
-                let evaluated = crate::rules::evaluate_prepared(config, base, &whole, &[], check)?;
+                let evaluated = crate::rules::evaluate_prepared(
+                    config,
+                    base,
+                    &whole,
+                    core.rules_interfaces(config)?,
+                    &[],
+                    check,
+                )?;
                 Some(crate::rules::path_apps(
                     Some(config),
                     base.apps(),
@@ -330,6 +391,7 @@ impl EvidenceResponse {
                     config,
                     core.rules(config)?,
                     references,
+                    core.rules_interfaces(config)?,
                     &parsed.paths,
                     &mut check,
                 )?
@@ -374,7 +436,14 @@ impl EvidenceResponse {
         let assignment = match config {
             Some(config) => {
                 let base = core.rules(config)?;
-                let evaluated = crate::rules::evaluate_prepared(config, base, &whole, &[], check)?;
+                let evaluated = crate::rules::evaluate_prepared(
+                    config,
+                    base,
+                    &whole,
+                    core.rules_interfaces(config)?,
+                    &[],
+                    check,
+                )?;
                 crate::rules::AppAssignment::new(
                     Some(config),
                     base.apps().to_vec(),
@@ -619,8 +688,15 @@ impl EvidenceResponse {
             (false, _) => None,
             (true, Some(config)) => {
                 let base = crate::rules::prepare(config, &snapshot, &mut *check)?;
-                let evaluated =
-                    crate::rules::evaluate_prepared(config, &base, &references, &[], check)?;
+                let interfaces = crate::rules::extract_interfaces(config, &base, &snapshot, check)?;
+                let evaluated = crate::rules::evaluate_prepared(
+                    config,
+                    &base,
+                    &references,
+                    interfaces.as_ref(),
+                    &[],
+                    check,
+                )?;
                 Some(crate::rules::path_apps(
                     Some(config),
                     base.apps(),
@@ -802,8 +878,14 @@ impl EvidenceResponse {
             anyhow::bail!("store_unavailable: architecture summary state");
         };
         let references = core.references(&[], config.test_features(), 5, check)?;
-        let evaluated =
-            crate::rules::evaluate_prepared(config, core.rules(config)?, &references, &[], check)?;
+        let evaluated = crate::rules::evaluate_prepared(
+            config,
+            core.rules(config)?,
+            &references,
+            core.rules_interfaces(config)?,
+            &[],
+            check,
+        )?;
         payload["evidenceTier"] = references.data["evidenceTier"].clone();
         payload["partialFiles"] = references.data["partialFiles"].clone();
         let references_coverage = &references.coverage;
@@ -1076,8 +1158,14 @@ impl EvidenceResponse {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         let references = core.references(&[], config.test_features(), 5, check)?;
-        let evaluated =
-            crate::rules::evaluate_prepared(config, core.rules(config)?, &references, &[], check)?;
+        let evaluated = crate::rules::evaluate_prepared(
+            config,
+            core.rules(config)?,
+            &references,
+            core.rules_interfaces(config)?,
+            &[],
+            check,
+        )?;
         let layers =
             crate::architecture_details::Layers::new(&evaluated.layers, &evaluated.data).with_apps(
                 crate::rules::AppScope::new(config, core.rules(config)?.apps()),
@@ -1145,3 +1233,14 @@ impl EvidenceResponse {
 #[cfg(test)]
 #[path = "architecture_read_apps_tests.rs"]
 mod apps_tests;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook (#1273): how many checkout-wide checks scoped rules diffs evaluated on this
+    /// thread.
+    static WIDE_DIFF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "architecture_read_diff_tests.rs"]
+mod diff_tests;

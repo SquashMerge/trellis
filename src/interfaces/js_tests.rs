@@ -873,6 +873,7 @@ fn kept_extractor_parts_are_reused_only_while_their_inputs_hold() {
             &mut work,
             None,
             Some(&versions(&before)),
+            false,
             &mut || Ok(()),
         )
         .unwrap();
@@ -886,6 +887,7 @@ fn kept_extractor_parts_are_reused_only_while_their_inputs_hold() {
             &mut work,
             Some(&kept),
             Some(&versions(&after)),
+            false,
             &mut || Ok(()),
         )
         .unwrap();
@@ -921,6 +923,7 @@ fn kept_extractor_parts_are_reused_only_while_their_inputs_hold() {
                 &mut Work::new(1),
                 Some(&kept),
                 Some(&versions(&after)),
+                false,
                 &mut || Ok(()),
             )
             .err()
