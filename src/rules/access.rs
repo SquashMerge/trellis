@@ -18,7 +18,17 @@ pub(super) enum AccessSelector {
     Scope { language: String, scope: String },
     /// The native modules assigned to a layer.
     Layer(String),
+    /// A server route by its exact path template, and its exact method when given (#1273).
+    Endpoint {
+        method: Option<String>,
+        path_template: String,
+    },
 }
+
+/// The methods an endpoint selector may name (#1273): a route's own method, `ANY` included.
+const ENDPOINT_METHODS: [&str; 8] = [
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "ANY",
+];
 
 /// One source entry of a mode: a layer name or a source path glob.
 pub(super) enum AccessSource {
@@ -95,6 +105,8 @@ pub(super) struct AccessIndex {
     layers: BTreeMap<String, Vec<usize>>,
     packages: BTreeMap<ExternalSelector, Vec<usize>>,
     scopes: BTreeMap<(String, String), Vec<usize>>,
+    /// By path template: each selector's method (`None` is any) and rule (#1273).
+    endpoints: BTreeMap<String, Vec<(Option<String>, usize)>>,
 }
 
 impl AccessIndex {
@@ -123,6 +135,17 @@ impl AccessIndex {
                             .entry((language.clone(), scope.clone()))
                             .or_default()
                             .push(position);
+                        continue;
+                    }
+                    AccessSelector::Endpoint {
+                        method,
+                        path_template,
+                    } => {
+                        index
+                            .endpoints
+                            .entry(path_template.clone())
+                            .or_default()
+                            .push((method.clone(), position));
                         continue;
                     }
                 };
@@ -162,6 +185,28 @@ impl AccessIndex {
             }
         }
         matched
+    }
+
+    /// Whether any rule selects an endpoint (#1273).
+    pub(super) fn selects_endpoints(&self) -> bool {
+        !self.endpoints.is_empty()
+    }
+
+    /// How many endpoint selectors there are (#1273): each one is charged per client call.
+    pub(super) fn endpoint_selectors(&self) -> usize {
+        self.endpoints.values().map(Vec::len).sum()
+    }
+
+    /// The positions of the rules that select the route `(method, path_template)` (#1273):
+    /// the template exactly, and the method exactly when the selector names one.
+    pub(super) fn matching_endpoint(&self, method: &str, path_template: &str) -> BTreeSet<usize> {
+        self.endpoints
+            .get(path_template)
+            .into_iter()
+            .flatten()
+            .filter(|(selected, _)| selected.as_deref().is_none_or(|m| m == method))
+            .map(|(_, position)| *position)
+            .collect()
     }
 }
 
@@ -439,7 +484,54 @@ fn parse_selector(
         npm_scope,
         stdlib,
         layer,
+        resource,
+        path_template,
+        method,
     } = selector.get_ref();
+    // #1273: `{resource = "endpoint", path_template, method?}` selects a server route.
+    if let Some(resource) = resource {
+        if resource != "endpoint" {
+            return Err(invalid("unknown resource kind"));
+        }
+        if package.is_some()
+            || npm_scope.is_some()
+            || layer.is_some()
+            || language.is_some()
+            || stdlib.is_some()
+        {
+            return Err(invalid(
+                "an endpoint selector is {resource = \"endpoint\", path_template, method?}",
+            ));
+        }
+        let Some(path_template) = path_template.as_ref().filter(|template| {
+            template.starts_with('/')
+                && template.len() <= 4096
+                && !template.contains(['?', '#'])
+                && !template
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+        }) else {
+            return Err(invalid(
+                "an endpoint selector's path_template is a rooted path template with no query or fragment",
+            ));
+        };
+        if let Some(method) = method
+            && !ENDPOINT_METHODS.contains(&method.as_str())
+        {
+            return Err(invalid(
+                "an endpoint selector's method is one of GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS and ANY",
+            ));
+        }
+        return Ok(AccessSelector::Endpoint {
+            method: method.clone(),
+            path_template: path_template.clone(),
+        });
+    }
+    if path_template.is_some() || method.is_some() {
+        return Err(invalid(
+            "path_template and method belong to a {resource = \"endpoint\"} selector",
+        ));
+    }
     match (package, npm_scope, layer) {
         (None, None, Some(layer)) => {
             if language.is_some() || stdlib.is_some() {
@@ -489,7 +581,7 @@ fn parse_selector(
             })
         }
         _ => Err(invalid(
-            "an access selector has exactly one of package, npm_scope and layer",
+            "an access selector has exactly one of package, npm_scope, layer and resource",
         )),
     }
 }

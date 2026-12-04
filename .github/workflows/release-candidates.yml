@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/release-candidates.yml'
       - 'tools/release/**'
+      - 'tools/resident-ra/build.py'
       - 'tools/release-smoke.py'
       - 'tools/release-linux.Dockerfile'
       - 'src/build_info.rs'
@@ -116,10 +117,26 @@ jobs:
         run: |
           docker build -f tools/release-linux.Dockerfile -t trellis-release-glibc231 .
           docker run --rm -v "$PWD:/work" -e TRELLIS_BUILD_COMMIT -e CARGO_BUILD_JOBS=2 trellis-release-glibc231 python3 tools/release/release.py build --target ${{ matrix.target }}
+      # The resident rust-analyzer driver the pin qualifies for this target, if any (#1419).
+      - name: Fetch the pinned rust-analyzer driver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pinned="$(python3 tools/resident-ra/build.py pinned --target '${{ matrix.target }}')"
+          if [ -n "$pinned" ]; then
+            tag="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$pinned")"
+            asset="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["asset"])' "$pinned")"
+            sha="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sha256"])' "$pinned")"
+            mkdir -p driver
+            gh release download "$tag" --pattern "$asset" --dir driver
+            echo "DRIVER_ARGS=--driver driver/$asset --driver-sha256 $sha" >> "$GITHUB_ENV"
+          fi
       - name: Package candidate bytes
         shell: bash
         run: |
-          python3 tools/release/release.py package --binary 'target/${{ matrix.target }}/release/trellis' --license LICENSE --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --source-date-epoch "$SOURCE_DATE_EPOCH" --output-dir dist
+          python3 tools/release/release.py package --binary 'target/${{ matrix.target }}/release/trellis' --license LICENSE --version "$RELEASE_VERSION" --target '${{ matrix.target }}' --source-date-epoch "$SOURCE_DATE_EPOCH" --output-dir dist $DRIVER_ARGS
           mkdir extracted
           tar -xzf "dist/trellis-$RELEASE_VERSION-${{ matrix.target }}.tar.gz" -C extracted
       - name: Smoke archived binary on native host

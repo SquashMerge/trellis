@@ -1,0 +1,42 @@
+[package]
+name = "trellis-rust-analyzer-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Trellis's resident rust-analyzer SCIP driver (#1419)"
+
+# The driver is its own workspace: building Trellis never compiles rust-analyzer.
+[workspace]
+
+# rust-analyzer's crates as published to crates.io at the release whose sources equal the pinned
+# toolchain's `src/tools/rust-analyzer` (rust 1.99.1, 58cf8f9c): ra_ap 0.0.346. A new toolchain pin
+# moves these together, and the driver is qualified again by the equality harness.
+[dependencies]
+ide = { package = "ra_ap_ide", version = "=0.0.346" }
+ide-db = { package = "ra_ap_ide_db", version = "=0.0.346" }
+hir = { package = "ra_ap_hir", version = "=0.0.346" }
+load-cargo = { package = "ra_ap_load-cargo", version = "=0.0.346" }
+project-model = { package = "ra_ap_project_model", version = "=0.0.346" }
+rust-analyzer = { package = "ra_ap_rust-analyzer", version = "=0.0.346" }
+syntax = { package = "ra_ap_syntax", version = "=0.0.346" }
+vfs = { package = "ra_ap_vfs", version = "=0.0.346" }
+paths = { package = "ra_ap_paths", version = "=0.0.346" }
+lsp-types = { version = "=0.11.0", package = "gen-lsp-types", features = ["url"] }
+scip = "=0.7.1"
+protobuf = "=3.7.2"
+rustc-hash = "2"
+anyhow = "1"
+num_cpus = "1"
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+
+# Trellis carries one patch to `ide` (owner ruling, 2026-12-02): `StaticIndex::compute_only`, the
+# CLI's walk restricted to chosen documents. `tools/resident-ra/build.py` writes the patched crate
+# here from the published `.crate` (checksum-verified) and `ide-compute-only.patch`.
+[patch.crates-io]
+ra_ap_ide = { path = "vendor/ra_ap_ide" }
+
+[profile.release]
+debug = 0

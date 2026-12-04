@@ -394,6 +394,7 @@ fn request(key: &str) -> AcquireRequest {
         timeout: TIMEOUT,
         prepare: Box::new(|dir| Ok(spec(dir))),
         handshake: Box::new(ping),
+        build_data: None,
     }
 }
 
@@ -647,6 +648,22 @@ fn a_discarded_lease_stops_the_server_without_a_failure() {
     assert_eq!(status["state"], "stopped");
     assert_eq!(status["reason"], "stopped: run failed (stale_basis)");
     assert_eq!(status["consecutiveFailures"], 0);
+}
+
+/// A restart (#1419: an inputs change) discards the lease and acquires at once: the
+/// acquisition waits for the stop the monitor has not carried out yet, and starts a new server,
+/// rather than refusing as busy.
+#[test]
+fn an_acquisition_right_after_a_discard_waits_for_the_stop_and_starts_anew() {
+    let h = H::new();
+    let lease = h.acquire("k").unwrap();
+    let first = lease.server_id().to_owned();
+    lease.discard("stopped: inputs changed");
+    let lease = h.acquire("k").expect("a new server, not busy");
+    assert_ne!(lease.server_id(), first);
+    assert_eq!(h.spawner.count(), 2);
+    lease.complete();
+    assert_eq!(h.status()["consecutiveFailures"], 0);
 }
 
 #[test]

@@ -1,0 +1,30 @@
+--- a/src/static_index.rs
++++ b/src/static_index.rs
+@@ -268,6 +268,16 @@ fn add_file(&mut self, file_id: FileId) {
+     pub fn compute(
+         analysis: &'a Analysis,
+         vendored_libs_config: VendoredLibrariesConfig<'_>,
++    ) -> StaticIndex<'a> {
++        Self::compute_only(analysis, vendored_libs_config, None)
++    }
++
++    /// Trellis #1419: the same walk as `compute`, indexing only the files in `only` (in the
++    /// order `compute` would visit them). `None` indexes every file, as `compute` does.
++    pub fn compute_only(
++        analysis: &'a Analysis,
++        vendored_libs_config: VendoredLibrariesConfig<'_>,
++        only: Option<&FxHashSet<FileId>>,
+     ) -> StaticIndex<'a> {
+         let db = &analysis.db;
+         hir::attach_db(db, || {
+@@ -299,6 +309,10 @@ pub fn compute(
+                 if visited_files.contains(&file_id) {
+                     continue;
+                 }
++                if only.is_some_and(|only| !only.contains(&file_id)) {
++                    visited_files.insert(file_id);
++                    continue;
++                }
+                 this.add_file(file_id);
+                 visited_files.insert(file_id);
+             }

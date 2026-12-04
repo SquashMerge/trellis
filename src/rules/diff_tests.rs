@@ -61,11 +61,13 @@ fn run(
             check: base,
             standing: base_standing,
             workspace: None,
+            guards: None,
         },
         DiffSide {
             check: head,
             standing: head_standing,
             workspace: None,
+            guards: None,
         },
         &mut || Ok(()),
     )
@@ -460,6 +462,7 @@ fn a_diff_across_worktrees_names_each_side_and_the_base_rules_file() {
         check,
         standing: &docs,
         workspace,
+        guards: None,
     };
     let across = diff(
         side(&base, Some("/work/base")),

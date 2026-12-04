@@ -552,3 +552,21 @@ fn a_path_is_a_relative_file_path_not_a_glob() {
         assert!(!valid_path(bad), "{bad:?}");
     }
 }
+
+/// #1273: an endpoint access rule judges each calling file as a source, and names its
+/// endpoint as the rules file spells it.
+#[test]
+fn an_endpoint_access_rule_applies_to_its_sources() {
+    let text = "version=1\n[layers.api]\norder=2\npaths=['web/api/**']\n[layers.web]\norder=1\npaths=['web/*.js']\n\
+        [[access_rules]]\nid='items-via-api'\nselect=[{resource='endpoint',path_template='/api/items/{id}',method='GET'}]\nallow_only_from=['api']\n";
+    let answer = ask(text, &["web/page.js", "web/api/items.js"]);
+    let access = |path: &str| governance(&answer, path)["access"].clone();
+    let endpoint = json!({"resource":"endpoint","path_template":"/api/items/{id}","method":"GET"});
+    assert_eq!(
+        access("web/page.js"),
+        json!([{"rule":"items-via-api","as":"source","selects":[endpoint],
+            "mode":"allow_only_from","from":["api"],"allowed":false}]),
+        "{answer}"
+    );
+    assert_eq!(access("web/api/items.js")[0]["allowed"], true, "{answer}");
+}
