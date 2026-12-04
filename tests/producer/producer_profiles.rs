@@ -86,6 +86,7 @@ impl World {
             node: Some(exe(&stub_path(), &decl)),
             java: Some(exe(&decl.join("java"), &decl)),
             java_home: None,
+            build_tool: None,
             rustup: Some(exe(&decl.join("rustup"), &decl)),
             python3: Some(exe(&decl.join("python3"), &decl)),
             site_packages: None,

@@ -111,11 +111,15 @@ The embedding model is **not bundled**. Only an explicit `trellis model install`
 
 Trellis accepts only one exact version of each [producer](quickstart.md#install-the-producers). Producers are never bundled, and Trellis never installs one on its own: not the daemon, `producer plan`, `run` or `pickup`, or an automatic run. `trellis producer doctor` reports what is missing, and `trellis producer install <producer>` runs the one pinned install command only when you ask (#880). It does not cover:
 
-- prerequisites: Node, npm, a JDK, `coursier`, `rustup`, the pinned Rust toolchain and scip-java's own JDK in the coursier cache are yours to install; `producer install` refuses with `prerequisite_missing` without them;
+- prerequisites: Node, npm, a JDK, `curl`, `rustup` and the pinned Rust toolchain are yours to install, and for a trusted Java run without a Gradle or Maven wrapper in the checkout, `gradle` or `mvn`; `producer install` refuses with `prerequisite_missing` without them;
 - other versions or install methods, and shims: a version-manager shim stays `unverifiable` after an install, because the shim still comes first on `PATH`;
 - your `PATH`: npm and rustup put the launcher where they always do, and `scip-java` goes to `~/.local/bin/scip-java`. If that folder isn't on your `PATH`, doctor's hint says so, and you add it yourself.
 
-`scip-java` is checked by file hash, so a launcher built another way can be refused even at the right version.
+`scip-java` is checked by file hash, so a launcher built another way, for example with `coursier bootstrap`, is refused even at the right version: only upstream's release launcher matches. scip-java 0.14.2 reports its version as `0.0.0-SNAPSHOT`, an upstream packaging defect, so that is the version Trellis records for its runs.
+
+A trusted Java run gets the checkout's sources, its Gradle or Maven wrapper and its build inputs: every Gradle build, settings and properties file, the root `gradle/**` and `buildSrc/**`, or every `pom.xml` and `.mvn/**`. It gets nothing else from outside the sources: build logic elsewhere (for example a file a build script reads by path, or an included build's own `buildSrc`), resources a code generator reads, and the `.git` directory are missing, so a build that needs them fails, for example one whose `gradle-git-properties` plugin reads the repository. More than 512 build files, 2,048 files under `buildSrc`, `gradle` or `.mvn`, or 64 MiB of them refuses the plan. Some of these inputs are read live from the checkout when the plan is made and are not captured: `buildSrc`, the root `gradle/` folder, `.mvn`, the wrapper, and build files that aren't the root manifests or above Java sources. **An edit confined to those live-only inputs does not mark Java evidence stale or start an automatic re-run: re-run the producer** (`trellis producer plan` and `run`). Editing a root `pom.xml`, `build.gradle(.kts)`, `settings.gradle(.kts)` or `gradle.properties`, or a module build file above Java sources, does make it stale.
+
+A Gradle toolchain or a configured `buildDir` in the root build file is read as text. In a Groovy `build.gradle`, any `/` in code outside comments and ordinary strings, including slashy strings and division, means neither is read: the build runs on `JAVA_HOME` or the first JDK on your `PATH`, and only `build/` and `target/` count as build output.
 
 ### TypeScript configs shared through npm
 

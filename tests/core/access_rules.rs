@@ -367,3 +367,129 @@ paths = ["spike/**"]
     assert_eq!(rows[0]["destination"]["path"], "spike/helper.ts");
     assert_eq!(rows[0]["status"], "deviates");
 }
+
+#[test]
+fn core_does_no_io_through_module_paths_of_std_and_tokio() {
+    // #1270: the issue's example, end to end through a published index. Each of `core`,
+    // `ports` and `model` uses its forbidden paths in one of the resolver's forms; the adapter
+    // may; `tokio::sync` and a `UnixListener` under a `TcpListener` selector match nothing.
+    let (_state, _root, store, pin) = fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ntokio = \"1\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod core;\npub mod ports;\npub mod model;\npub mod adapters;\n",
+        ),
+        (
+            "src/core.rs",
+            "use std::{io, fs};\nuse std::process::Command as Cmd;\npub fn run() -> io::Result<()> {\n    let _ = fs::read(\"x\")?;\n    let _ = Cmd::new(\"ls\");\n    let _ = tokio::sync::Mutex::new(1);\n    Ok(())\n}\n",
+        ),
+        (
+            "src/ports.rs",
+            "use std as s;\npub fn listen() {\n    let _ = s::net::TcpListener::bind(\"x\");\n    let _ = ::std::fs::read_to_string(\"y\");\n}\n",
+        ),
+        (
+            "src/model.rs",
+            "pub fn open() {\n    let _ = tokio::net::UnixListener::bind(\"x\");\n    let _ = tokio::net::TcpListener::bind(\"y\");\n}\n",
+        ),
+        (
+            "src/adapters.rs",
+            "use std::fs;\npub fn save() {\n    let _ = fs::write(\"x\", b\"\");\n}\n",
+        ),
+        (
+            ".trellis/rules.toml",
+            r#"version = 1
+[layers.adapters]
+order = 1
+paths = ["src/adapters.rs", "src/lib.rs"]
+[layers.ports]
+order = 2
+paths = ["src/ports.rs"]
+[layers.core]
+order = 3
+paths = ["src/core.rs"]
+[layers.model]
+order = 4
+paths = ["src/model.rs"]
+
+[[access_rules]]
+id = "core-does-no-io"
+select = [
+  { language = "rust", package = "std",   stdlib = true,  path = ["fs"] },
+  { language = "rust", package = "std",   stdlib = true,  path = ["process"] },
+  { language = "rust", package = "std",   stdlib = true,  path = ["net"] },
+  { language = "rust", package = "tokio", stdlib = false, path = ["net", "TcpListener"] },
+]
+forbid_from = ["core", "ports", "model"]
+"#,
+        ),
+    ]);
+    let check = read(&store, "check", json!({"expectedBasis":pin}));
+    assert_eq!(
+        instances(&check, "core-does-no-io"),
+        owned(&[
+            ("src/adapters.rs", "std", "conforms"),
+            ("src/core.rs", "std", "deviates"),
+            ("src/model.rs", "tokio", "deviates"),
+            ("src/ports.rs", "std", "deviates"),
+        ]),
+        "{check}"
+    );
+    // Each deviation's own sites, in their own spelling and at their lines.
+    let spellings = |source: &str| -> Vec<(u64, String)> {
+        let row = check["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["rule"] == "core-does-no-io" && row["target"]["path"] == source)
+            .unwrap();
+        let mut sites: Vec<_> = row["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| {
+                (
+                    site["lines"]["start"].as_u64().unwrap(),
+                    site["spelling"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        sites.sort();
+        assert_eq!(row["referenceCount"].as_u64().unwrap(), sites.len() as u64);
+        sites
+    };
+    let owned_sites = |sites: &[(u64, &str)]| -> Vec<(u64, String)> {
+        sites
+            .iter()
+            .map(|(line, s)| (*line, (*s).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        spellings("src/core.rs"),
+        owned_sites(&[
+            (1, "fs"),
+            (2, "std::process::Command as Cmd"),
+            (4, "fs::read"),
+            (5, "Cmd::new"),
+        ])
+    );
+    assert_eq!(
+        spellings("src/ports.rs"),
+        owned_sites(&[
+            (3, "s::net::TcpListener::bind"),
+            (4, "::std::fs::read_to_string"),
+        ])
+    );
+    assert_eq!(
+        spellings("src/model.rs"),
+        owned_sites(&[(3, "tokio::net::TcpListener::bind")])
+    );
+    // Explain reads the same instance.
+    let explained = explain(&store, pin, &check, "core-does-no-io", "src/ports.rs");
+    let rows = explained["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{explained}");
+    assert_eq!(rows[0]["status"], "deviates");
+    assert_eq!(rows[0]["referenceCount"], 2);
+}

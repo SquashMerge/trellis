@@ -678,6 +678,7 @@ fn resolve_root(
         path: format!("worktree/{root_path}"),
         bytes: serde_json::to_vec(&config)?,
         default_only: false,
+        executable: false,
     });
     rules
         .generated
@@ -685,6 +686,7 @@ fn resolve_root(
             path: format!("worktree/{path}"),
             bytes,
             default_only: false,
+            executable: false,
         }));
     Ok(None)
 }
@@ -793,6 +795,7 @@ pub fn apply(
                 path: format!("worktree/{TSCONFIG}"),
                 bytes: JSCONFIG_PROJECT.to_vec(),
                 default_only: false,
+                executable: false,
             });
             Ok(setting(
                 project,
@@ -1196,6 +1199,7 @@ fn replace(
         path: worktree_path,
         bytes: serde_json::to_vec(&config)?,
         default_only: false,
+        executable: false,
     });
     Ok(())
 }

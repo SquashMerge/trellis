@@ -541,6 +541,7 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
         cargo_home: Some("/home/u/.cargo".into()),
         coursier_cache: Some("/home/u/coursier/v1".into()),
         coursier_archive_cache: Some("/home/u/coursier/arc".into()),
+        java_home: None,
     };
     let declared = Declared::new(&environment).unwrap();
     let exe = |path: &str| Exe {
@@ -593,6 +594,7 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
         node: None,
         java: java.then(|| exe("/jdk/bin/java")),
         java_home: None,
+        build_tool: None,
         rustup: (!java).then(|| exe("/bin/rustup")),
         python3: None,
         site_packages: None,
@@ -608,8 +610,19 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
     );
     let caches = java["inputs"]["declaredCaches"].as_array().unwrap();
     let named = |name: &str| caches.iter().find(|c| c["name"] == name).unwrap()["path"].clone();
-    assert_eq!(named("COURSIER_CACHE"), "/home/u/coursier/v1");
-    assert_eq!(named("COURSIER_ARCHIVE_CACHE"), "/home/u/coursier/arc");
+    // #1510: the Trellis-owned Gradle and Maven homes, not the Coursier caches.
+    let producers = if cfg!(target_os = "macos") {
+        "/home/u/Library/Caches/Trellis/producers"
+    } else {
+        "/home/u/.cache/trellis/producers"
+    };
+    assert_eq!(named("GRADLE_USER_HOME"), format!("{producers}/gradle"));
+    assert_eq!(named("MAVEN_USER_HOME"), format!("{producers}/maven"));
+    assert!(
+        caches
+            .iter()
+            .all(|c| !c["name"].as_str().unwrap().starts_with("COURSIER"))
+    );
 
     let rust = planned(ProducerName::RustAnalyzer, resolution(false));
     assert_eq!(rust["policy"]["network"]["decision"], "allow");

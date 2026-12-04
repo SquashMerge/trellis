@@ -25,6 +25,7 @@ fn resolution() -> Resolution {
         node: Some(exe("/nodes/real/node", "/nodes/bin")),
         java: Some(exe("/jdk/bin/java", "/jdk/bin")),
         java_home: Some(PathBuf::from("/jdk")),
+        build_tool: None,
         rustup: Some(exe("/opt/launcher", "/cargo/bin")),
         python3: Some(exe("/py/bin/python3", "/py/bin")),
         site_packages: Some(SitePackages {
@@ -157,20 +158,75 @@ fn commands_are_headless_batch_subcommands() {
     }
 }
 
+/// #1510: scip-java 0.14 provisions no JDK, so neither profile sets Coursier; the restricted
+/// one runs no build tool, so it gets no build tool home.
 #[test]
-fn restricted_profiles_set_offline_flags() {
+fn restricted_java_runs_no_build_tool_and_no_coursier() {
     let restricted = spec(&row(ProducerName::ScipJava, TrustProfile::Restricted));
-    assert_eq!(restricted.env["COURSIER_MODE"], "offline");
+    assert!(!restricted.env.contains_key("COURSIER_MODE"));
     assert!(!restricted.env.contains_key("GRADLE_OPTS"));
+    assert!(!restricted.env.contains_key("GRADLE_USER_HOME"));
+    assert_eq!(restricted.env["JAVA_HOME"], "/jdk");
     let trusted = spec(&row(ProducerName::ScipJava, TrustProfile::Trusted));
     assert!(!trusted.env.contains_key("COURSIER_MODE"));
 }
 
+/// #1510: trusted runs share the Trellis-owned Gradle and Maven homes under the declared
+/// HOME's caches, and the JDK's `bin` is first on the PATH.
 #[test]
-fn trusted_java_disables_gradle_daemon() {
+fn trusted_java_disables_gradle_daemon_and_shares_build_tool_homes() {
     let trusted = spec(&row(ProducerName::ScipJava, TrustProfile::Trusted));
     assert_eq!(trusted.env["GRADLE_OPTS"], "-Dorg.gradle.daemon=false");
     assert_eq!(trusted.env["JAVA_HOME"], "/jdk");
+    let caches = if cfg!(target_os = "macos") {
+        "/home/dev/Library/Caches/Trellis/producers"
+    } else {
+        "/home/dev/.cache/trellis/producers"
+    };
+    assert_eq!(trusted.env["GRADLE_USER_HOME"], format!("{caches}/gradle"));
+    assert_eq!(trusted.env["MAVEN_USER_HOME"], format!("{caches}/maven"));
+    // Only a Maven build gets the Java `user.home` override.
+    assert!(!trusted.env.contains_key("JDK_JAVA_OPTIONS"));
+    let maven_row = row(ProducerName::ScipJava, TrustProfile::Trusted);
+    let mut maven_rules = profiles::rules(&maven_row);
+    maven_rules.args.push(("--build-tool", "Maven".into()));
+    let pin = maven_row.target.pin().unwrap();
+    let maven = profiles::command(
+        &maven_row,
+        &resolution(),
+        &declared(),
+        None,
+        &pin,
+        &maven_rules,
+        RUN,
+        8192,
+    );
+    assert_eq!(
+        maven.env["JDK_JAVA_OPTIONS"],
+        format!("-Duser.home=\"{caches}/maven\" -Dmaven.repo.local=\"{caches}/maven/repository\"")
+    );
+    assert!(!maven.env.contains_key("MAVEN_OPTS"));
+    assert!(
+        trusted.env["PATH"].starts_with("/jdk/bin:"),
+        "{}",
+        trusted.env["PATH"]
+    );
+    let row = row(ProducerName::ScipJava, TrustProfile::Trusted);
+    let created: Vec<String> = profiles::created_caches(&row, &declared())
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect();
+    assert_eq!(
+        created,
+        [format!("{caches}/gradle"), format!("{caches}/maven")]
+    );
+    assert!(
+        profiles::created_caches(
+            &self::row(ProducerName::ScipJava, TrustProfile::Restricted),
+            &declared()
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -215,7 +271,8 @@ fn restricted_java_reports_processors_structural() {
         assert_eq!(policy.decision, Decision::Deny);
         assert_eq!(policy.enforcement, Enforcement::Structural);
     }
-    assert_eq!(restricted.network.enforcement, Enforcement::Advisory);
+    assert_eq!(restricted.network.decision, Decision::Deny);
+    assert!(!restricted.network.detail.contains("COURSIER"));
     let trusted = profiles::policies(&row(ProducerName::ScipJava, TrustProfile::Trusted));
     assert_eq!(trusted.annotation_processors.decision, Decision::Allow);
     assert!(trusted.network.detail.contains("download"));
@@ -350,20 +407,15 @@ fn child_env_keys_per_profile_are_closed() {
     );
     assert_eq!(
         keys(&row(ProducerName::ScipJava, TrustProfile::Restricted)),
-        with(&[
-            "COURSIER_ARCHIVE_CACHE",
-            "COURSIER_CACHE",
-            "COURSIER_MODE",
-            "JAVA_HOME"
-        ])
+        with(&["JAVA_HOME"])
     );
     assert_eq!(
         keys(&row(ProducerName::ScipJava, TrustProfile::Trusted)),
         with(&[
-            "COURSIER_ARCHIVE_CACHE",
-            "COURSIER_CACHE",
             "GRADLE_OPTS",
-            "JAVA_HOME"
+            "GRADLE_USER_HOME",
+            "JAVA_HOME",
+            "MAVEN_USER_HOME"
         ])
     );
     assert_eq!(
@@ -449,4 +501,30 @@ fn runtime_list_nonempty_iff_runtime_observed() {
     );
     assert_eq!(stub.observed.len(), 3);
     assert!(profiles::pickup_generation().observed.is_empty());
+}
+
+/// #1510: a path with spaces stays one `JDK_JAVA_OPTIONS` argument; one with a double quote is
+/// single-quoted; one with both quote characters cannot be quoted, and a Maven home like that is
+/// refused, typed.
+#[test]
+fn java_options_are_quoted() {
+    assert_eq!(
+        profiles::java_option_quoted("/Users/a b/Library/Caches").unwrap(),
+        "\"/Users/a b/Library/Caches\""
+    );
+    assert_eq!(profiles::java_option_quoted("/x\"y").unwrap(), "'/x\"y'");
+    assert_eq!(profiles::java_option_quoted("/x'y").unwrap(), "\"/x'y\"");
+    assert_eq!(profiles::java_option_quoted("/x'\"y"), None);
+    let both = Declared::new(&Environment {
+        path: "/usr/bin".into(),
+        home: "/home/o'b\"x".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let error = profiles::maven_java_options(&both).unwrap_err().to_string();
+    assert!(
+        error.starts_with("invalid_request: the Trellis Maven home"),
+        "{error}"
+    );
+    assert!(profiles::maven_java_options(&declared()).is_ok());
 }

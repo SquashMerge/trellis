@@ -16,6 +16,8 @@ mod cargo_workspace;
 mod catalog_digest;
 mod charge_plan;
 pub mod external;
+pub(crate) mod item_path;
+use item_path::{EdgePaths, ItemPath, PathMatch, PathSelection, PathTallies};
 mod java;
 mod javascript;
 mod js_workspace;
@@ -65,6 +67,13 @@ pub struct Projection {
     /// role (test = true) and its index in `production` or `tests`, how its calls are
     /// classified. Never serialized.
     pub(crate) calls: Option<BTreeMap<(bool, usize), EdgeCalls>>,
+    /// With path selections (#1270): for each edge to a Rust package that one of them
+    /// selects, by its role, its index in `production` or `tests` and the selection's index
+    /// in `path_selections`, the edge's sites under it. An edge with no matched or unknown
+    /// site has no entry. Never serialized.
+    pub(crate) paths: BTreeMap<(bool, usize, usize), EdgePaths>,
+    /// The path selections `paths` answers, sorted and distinct.
+    pub(crate) path_selections: Vec<PathSelection>,
 }
 
 /// How a `within` access rule sees the call sites of one edge (#1266): every call site
@@ -112,6 +121,16 @@ pub(crate) enum CallClass {
 pub(crate) trait CallClassifier: Sync {
     /// The class of `fact`, a call site of the source document `(language, path)`.
     fn classify(&self, source: (&str, &str), fact: &CallFact) -> CallClass;
+}
+
+/// What a rules evaluation needs a projection to judge per site, before sampling: the
+/// classes of calls for `within` access rules (#1266) and the sites under the paths access
+/// rules select (#1270).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SiteRules<'a> {
+    pub(crate) calls: Option<&'a dyn CallClassifier>,
+    /// Sorted and distinct.
+    pub(crate) paths: &'a [PathSelection],
 }
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SiteCoverage {
@@ -198,6 +217,7 @@ impl SourceReferences {
             edge.call_facts.shrink_to_fit();
             edge.witnesses.shrink_to_fit();
             edge.witness_counts = BTreeMap::new();
+            edge.path_counts = BTreeMap::new();
         }
     }
 
@@ -237,6 +257,14 @@ struct EdgeSites {
     witnesses: Vec<Site>,
     /// How many calls of each key the edge has seen while its source resolves.
     witness_counts: BTreeMap<WitnessKey, usize>,
+    /// On an edge to a Rust package (#1270): its sites by the path each names, counted
+    /// exactly. Past the samples, `witnesses` keeps the first calls and the first other
+    /// sites of each path, up to the sample limit, so a path selection's first sites are
+    /// always kept.
+    paths: PathTallies,
+    /// How many calls (true) and other sites of each path the edge has seen while its
+    /// source resolves.
+    path_counts: BTreeMap<(Arc<ItemPath>, bool), usize>,
 }
 
 /// What a call's class depends on (#1266): its owner, its bound target and whether it is in
@@ -263,7 +291,7 @@ impl RelationKind {
 }
 /// Exact site counts per relation kind of one edge or aggregated row.
 #[derive(Clone, Copy, Default, Serialize)]
-struct KindCounts {
+pub(crate) struct KindCounts {
     call: usize,
     r#type: usize,
     import: usize,
@@ -351,6 +379,10 @@ struct Site {
     /// The internal declaration of `target`: its document and syntax ID (#1266).
     #[serde(skip)]
     target_declaration: Option<(Arc<DocumentKey>, Arc<str>)>,
+    /// On an edge to a Rust package, the path the site names below the package root
+    /// (#1270), shared with the edge's tally of that path.
+    #[serde(skip)]
+    item: Option<Arc<ItemPath>>,
 }
 #[derive(Clone, Copy, Serialize)]
 struct Lines {
@@ -376,6 +408,9 @@ struct SiteResolution {
     targets: BTreeSet<Target>,
     proof: BTreeSet<usize>,
     residual: Option<&'static str>,
+    /// For a Rust site that reaches an external package, the path it names below the
+    /// package root (#1270).
+    item: Option<ItemPath>,
 }
 impl SiteResolution {
     fn unknown(reason: &'static str) -> Self {
@@ -464,9 +499,9 @@ pub fn project_where(
     .map(|(projection, _)| projection)
 }
 
-/// [`project_where`] with each edge's calls classified by `classifier` (#1266). The judged
-/// call sample is drawn from up to [`MAX_SAMPLE_LIMIT`] kept call sites per edge, as a
-/// revision's core keeps them.
+/// [`project_where`] with each edge's sites judged as `rules` asks: calls classified (#1266)
+/// and paths matched (#1270). Their samples are drawn from up to [`MAX_SAMPLE_LIMIT`] kept
+/// sites per edge, as a revision's core keeps them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_classified(
     snapshot: &Snapshot,
@@ -475,7 +510,7 @@ pub(crate) fn project_classified(
     files: Option<&BTreeSet<String>>,
     test_features: &[String],
     sample_limit: usize,
-    classifier: &dyn CallClassifier,
+    rules: SiteRules<'_>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Projection> {
     ensure!(
@@ -490,14 +525,8 @@ pub(crate) fn project_classified(
     };
     let request = parallel_check::RequestCheck::new(check);
     let workers = crate::parallel::default_workers().clamp(1, crate::parallel::MAX_WORKERS);
-    let result = resolve(snapshot, sources, MAX_SAMPLE_LIMIT, workers, &request).and_then(|base| {
-        base.select_inner(
-            sources,
-            sample_limit,
-            Some(classifier),
-            &mut request.worker(),
-        )
-    });
+    let result = resolve(snapshot, sources, MAX_SAMPLE_LIMIT, workers, &request)
+        .and_then(|base| base.select_inner(sources, sample_limit, rules, &mut request.worker()));
     request.result(result)
 }
 
@@ -617,7 +646,12 @@ fn project_configured(
     let request = parallel_check::RequestCheck::new(check);
     let workers = workers.clamp(1, crate::parallel::MAX_WORKERS);
     let result = resolve(snapshot, sources, sample_limit, workers, &request).and_then(|base| {
-        let projection = base.select_inner(sources, sample_limit, None, &mut request.worker())?;
+        let projection = base.select_inner(
+            sources,
+            sample_limit,
+            SiteRules::default(),
+            &mut request.worker(),
+        )?;
         Ok((projection, base.work_used))
     });
     request.result(result)
@@ -1807,6 +1841,7 @@ fn record_site(
     found.semantic += usize::from(semantic);
     found.mapped += usize::from(mapped);
     found.proof.extend(resolution.proof);
+    let mut item = resolution.item;
     for target in resolution.targets {
         owner_step(work, check)?;
         let native = matches!(target, Target::Native(_));
@@ -1817,6 +1852,28 @@ fn record_site(
         edge.count += 1;
         edge.semantic += usize::from(bound);
         edge.kinds.add(site.relation_kind);
+        // #1270: a site of a Rust package edge is tallied by the path it names; it carries
+        // the edge's shared copy of that path.
+        let mut site_item = None;
+        let path_seen = match (native, item.take()) {
+            (false, Some(path)) => {
+                let key = match edge.paths.get_key_value(&path) {
+                    Some((key, _)) => key.clone(),
+                    None => Arc::new(path),
+                };
+                let tally = edge.paths.entry(key.clone()).or_default();
+                tally.count += 1;
+                tally.kinds.add(site.relation_kind);
+                let seen = edge
+                    .path_counts
+                    .entry((key.clone(), site.relation_kind == RelationKind::Call))
+                    .or_insert(0);
+                *seen += 1;
+                site_item = Some(key);
+                Some(*seen)
+            }
+            _ => None,
+        };
         // #1266: every call site of an edge to a module, for `within` access rules.
         if native && site.relation_kind == RelationKind::Call {
             edge.call_facts.push(CallFact {
@@ -1847,10 +1904,17 @@ fn record_site(
         } else {
             &mut edge.others
         };
+        let kept = |site: &Site| Site {
+            item: site_item.clone(),
+            ..site.clone()
+        };
         if sample.len() < sample_limit {
-            sample.push(site.clone());
-        } else if key_seen.is_some_and(|seen| seen <= sample_limit) {
-            edge.witnesses.push(site.clone());
+            sample.push(kept(&site));
+        } else if key_seen
+            .or(path_seen)
+            .is_some_and(|seen| seen <= sample_limit)
+        {
+            edge.witnesses.push(kept(&site));
         }
     }
     if let Some(reason) = resolution.residual {
@@ -1915,13 +1979,14 @@ impl ReferenceBase {
             files,
             test_features,
             sample_limit,
-            None,
+            SiteRules::default(),
             check,
         )
     }
 
-    /// [`Self::select_where`], with each edge's calls classified by `classifier` when it is
-    /// given (#1266): [`Projection::calls`].
+    /// [`Self::select_where`], with each edge's sites judged as `rules` asks: calls
+    /// classified (#1266, [`Projection::calls`]) and paths matched (#1270,
+    /// [`Projection::paths`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_classified(
         &self,
@@ -1930,7 +1995,7 @@ impl ReferenceBase {
         files: Option<&BTreeSet<String>>,
         test_features: &[String],
         sample_limit: usize,
-        classifier: Option<&dyn CallClassifier>,
+        rules: SiteRules<'_>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         self.select_inner(
@@ -1941,7 +2006,7 @@ impl ReferenceBase {
                 test_features,
             },
             sample_limit,
-            classifier,
+            rules,
             check,
         )
     }
@@ -1950,9 +2015,10 @@ impl ReferenceBase {
         &self,
         sources: Sources<'_>,
         sample_limit: usize,
-        classifier: Option<&dyn CallClassifier>,
+        rules: SiteRules<'_>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Projection> {
+        let classifier = rules.calls;
         ensure!(
             (1..=self.sample_limit).contains(&sample_limit),
             "invalid_request: reference sample limit"
@@ -1979,6 +2045,7 @@ impl ReferenceBase {
         let mut tests = Vec::new();
         let mut unresolved = Vec::new();
         let mut classified = classifier.map(|_| BTreeMap::new());
+        let mut path_matches = BTreeMap::new();
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
         for (source, found) in self.sources.iter().enumerate() {
             check()?;
@@ -2038,6 +2105,7 @@ impl ReferenceBase {
                     sites
                 };
                 check()?;
+                let target_key: &Target = target;
                 let target = match target {
                     Target::Native(target) => {
                         emitted_modules.insert(*target);
@@ -2097,6 +2165,19 @@ impl ReferenceBase {
                         .collect();
                     classified.insert((*test, rows.len()), calls);
                 }
+                // #1270: the sites under each path selection of this package, before sampling.
+                if let Target::External(identity) = target_key {
+                    for (index, selection) in rules.paths.iter().enumerate() {
+                        if !selection.selects(identity) {
+                            continue;
+                        }
+                        check()?;
+                        if let Some(paths) = edge_paths(parts, selection, sample_limit, &site_json)
+                        {
+                            path_matches.insert((*test, rows.len(), index), paths);
+                        }
+                    }
+                }
                 rows.push(edge);
             }
             for (site, reason) in &found.unresolved {
@@ -2155,8 +2236,82 @@ impl ReferenceBase {
             modules: self.modules.clone(),
             coverage,
             calls: classified,
+            paths: path_matches,
+            path_selections: rules.paths.to_vec(),
         })
     }
+}
+
+/// The sites of one merged edge to a Rust package under `selection` (#1270): exact counts from
+/// the edge's path tallies, and samples drawn from its kept sites in the edge's own order,
+/// calls first. `None` when no site matches or is unknown.
+fn edge_paths(
+    parts: &[&EdgeSites],
+    selection: &PathSelection,
+    sample_limit: usize,
+    site_json: &impl Fn(&Site) -> Value,
+) -> Option<EdgePaths> {
+    let mut matched = (0usize, KindCounts::default());
+    let mut unknown = (0usize, KindCounts::default());
+    let mut classes: BTreeMap<&ItemPath, PathMatch> = BTreeMap::new();
+    for part in parts {
+        for (path, tally) in &part.paths {
+            let class = *classes
+                .entry(path.as_ref())
+                .or_insert_with(|| selection.classify(path));
+            let into = match class {
+                PathMatch::Match => &mut matched,
+                PathMatch::Unknown => &mut unknown,
+                PathMatch::None => continue,
+            };
+            into.0 += tally.count;
+            into.1.merge(&tally.kinds);
+        }
+    }
+    if matched.0 == 0 && unknown.0 == 0 {
+        return None;
+    }
+    // Every kept site, in sample order: calls, then the rest, each by site order.
+    let mut kept: Vec<&Site> = parts
+        .iter()
+        .flat_map(|part| part.calls.iter().chain(&part.others).chain(&part.witnesses))
+        .collect();
+    kept.sort_by_key(|site| (site.relation_kind != RelationKind::Call, site.ordinal));
+    let sample = |wanted: PathMatch| -> Vec<Value> {
+        kept.iter()
+            .filter(|site| {
+                site.item
+                    .as_deref()
+                    .and_then(|path| classes.get(path))
+                    .is_some_and(|class| *class == wanted)
+            })
+            .take(sample_limit)
+            .map(|site| site_json(site))
+            .collect()
+    };
+    let matched_sites = if matched.0 > 0 {
+        sample(PathMatch::Match)
+    } else {
+        Vec::new()
+    };
+    let unknown_sites = if unknown.0 > 0 {
+        sample(PathMatch::Unknown)
+    } else {
+        Vec::new()
+    };
+    Some(EdgePaths {
+        matched: matched.0,
+        matched_kinds: json!(matched.1),
+        matched_sites,
+        unknown: unknown.0,
+        unknown_kinds: json!(unknown.1),
+        unknown_sites,
+        reasons: if unknown.0 > 0 {
+            BTreeSet::from([item_path::THROUGH_GLOB])
+        } else {
+            BTreeSet::new()
+        },
+    })
 }
 
 /// A semantic target's document: its line starts and declarations by syntax ID, filled on
@@ -2379,6 +2534,7 @@ impl SiteContext<'_> {
             owner_index: owner_index.and_then(|index| u32::try_from(index).ok()),
             anonymous: doc.key.language == "java" && java_anonymous_body(self.tree, start, end),
             target_declaration: None,
+            item: None,
         })
     }
 }

@@ -326,17 +326,19 @@ impl ArchitectureCore {
             None,
             test_features,
             sample_limit,
-            self.call_classifier(),
+            self.site_rules(),
             check,
         )
     }
-    /// The classifier of the rules part's `within` access rules (#1266), when it has one:
-    /// a projection for rules evaluation classifies every call site with it.
-    fn call_classifier(&self) -> Option<&dyn crate::references::CallClassifier> {
+    /// What the rules part judges per site, when it has a usable base: the classes of calls
+    /// for `within` access rules (#1266) and the paths access rules select (#1270). A
+    /// projection for rules evaluation judges every site with it.
+    fn site_rules(&self) -> crate::references::SiteRules<'_> {
         self.rules
             .as_ref()
             .and_then(|part| part.base.as_ref().ok())
-            .and_then(RulesBase::call_classifier)
+            .map(RulesBase::site_rules)
+            .unwrap_or_default()
     }
     /// The references of one read's sources: its `paths` under its `prefix` (#837), and in
     /// `files` when given (#851).
@@ -353,7 +355,7 @@ impl ArchitectureCore {
             files,
             test_features,
             parsed.sample_limit,
-            self.call_classifier(),
+            self.site_rules(),
             check,
         )
     }

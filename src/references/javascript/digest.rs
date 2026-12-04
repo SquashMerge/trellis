@@ -388,6 +388,7 @@ mod tests {
                     ]),
                     proof: BTreeSet::from([2]),
                     residual: Some("reason"),
+                    item: None,
                 },
             )]),
             packages: BTreeMap::from([((1, package.identity.clone()), package)]),

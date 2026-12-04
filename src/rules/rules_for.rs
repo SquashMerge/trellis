@@ -55,6 +55,13 @@ fn selector(selector: &AccessSelector) -> Value {
     match selector {
         AccessSelector::Layer(layer) => json!({"layer":layer}),
         AccessSelector::Package(package) => package_selector(package),
+        // #1270: a module or item path inside a Rust package, as the rules file spells it
+        // (raw identifiers without `r#`).
+        AccessSelector::Path(package, path) => {
+            let mut value = package_selector(package);
+            value["path"] = json!(path);
+            value
+        }
         AccessSelector::Scope { language, scope } => {
             json!({"language":language,"npm_scope":scope})
         }

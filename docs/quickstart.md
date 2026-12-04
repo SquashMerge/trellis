@@ -247,7 +247,7 @@ To run one pinned install command, ask for it explicitly:
 trellis producer install scip-typescript   # prints the command, then asks; --yes skips the prompt
 ```
 
-It runs exactly the command `doctor` printed and nothing else, then checks the producer again. It never installs a prerequisite: with no Node, `rustup`, `coursier` or pinned Rust toolchain it refuses with `prerequisite_missing` and runs nothing. Without a terminal it refuses with `confirmation_required` unless you pass `--yes`. Trellis never installs a producer on its own: not the daemon, not `producer plan`, `run` or `pickup`, and not an automatic run.
+It runs exactly the command `doctor` printed and nothing else, then checks the producer again. It never installs a prerequisite: with no Node, `rustup`, `curl` or pinned Rust toolchain it refuses with `prerequisite_missing` and runs nothing. Without a terminal it refuses with `confirmation_required` unless you pass `--yes`. Trellis never installs a producer on its own: not the daemon, not `producer plan`, `run` or `pickup`, and not an automatic run.
 
 ### Install the producers
 
@@ -257,20 +257,12 @@ Trellis accepts only the exact versions below. It never installs them on its own
 | --- | --- | --- | --- |
 | JavaScript, TypeScript | `scip-typescript` | 0.4.0 | `npm install -g @sourcegraph/scip-typescript@0.4.0` |
 | Python | `pyrefly` | 1.6.0-dev.2 | `trellis producer install pyrefly` (downloads the release binary for your platform from GitHub, checks its SHA-256 and installs it at `~/.local/bin/pyrefly`) |
-| Java | `scip-java` | 0.12.3 | `coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java` |
+| Java | `scip-java` | 0.14.2 (it reports `0.0.0-SNAPSHOT`) | `trellis producer install scip-java` (downloads [upstream's release launcher](https://github.com/scip-code/scip-java/releases/tag/v0.14.2) `scip-java-v0.14.2`, checks its SHA-256 and installs it at `~/.local/bin/scip-java`) |
 | Rust | `rust-analyzer` | 1.99.1 | `rustup toolchain install 1.99.1 --component rust-analyzer`, or with the toolchain already installed, `rustup component add rust-analyzer --toolchain 1.99.1` (what `producer install` runs) |
 
-- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl`, `tar` and `gzip`.
-- `trellis producer install scip-java` runs the command in the table, with `~` expanded to your home folder, and creates `~/.local/bin` first if it doesn't exist; `trellis producer install pyrefly` installs there too. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
-- `scip-java` needs a JDK on your `PATH`. It also needs its own JDK in the Coursier cache, because Trellis runs it offline by default. To fetch that once (about 500 MB), run it by hand in an empty folder:
-
-  ```sh
-  mkdir /tmp/scip-java-setup && cd /tmp/scip-java-setup
-  echo '{}' > lsif-java.json
-  echo 'class Hello {}' > Hello.java
-  scip-java index
-  ```
-
+- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl`, `tar` and `gzip`. Installing `scip-java` needs `curl`.
+- `trellis producer install scip-java` and `trellis producer install pyrefly` install into `~/.local/bin`, creating it first if it doesn't exist. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
+- `scip-java` needs a JDK, 17 or newer: set `JAVA_HOME`, or put a JDK's `java` on your `PATH`. A trusted Gradle run whose root build file declares a toolchain (`JavaLanguageVersion.of(21)`) needs a JDK of that version there.
 - Version-manager shims (mise, asdf, pyenv) are refused. Put the real install's `bin` folder on your `PATH`, or pass the real file with `--executable` to both `plan` and `run`.
 
 Check what Trellis can see, from inside your repository:
@@ -302,8 +294,8 @@ trellis producer run --producer rust-analyzer --trust trusted --plan-sha256 "$PL
 
 **Trust profiles:**
 
-- `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml` and `pyrightconfig.json` are left out, and Java runs offline. That means calls into third-party dependencies may stay unresolved.
-- `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Trusted `pyrefly` runs nothing of yours, but reads the installed packages of the `python3` on your `PATH` (its virtual environment's `site-packages`), so calls into them resolve. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build, so that tool must be reachable: the run's `PATH` holds only your JDK's folder, `/usr/bin` and `/bin`.
+- `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml` and `pyrightconfig.json` are left out, and Java runs no build. That means calls into third-party dependencies may stay unresolved.
+- `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Trusted `pyrefly` runs nothing of yours, but reads the installed packages of the `python3` on your `PATH` (its virtual environment's `site-packages`), so calls into them resolve. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build: through your checkout's `gradlew` or `mvnw` wrapper when it has one, else the `gradle` or `mvn` on your `PATH`, with your build files, `buildSrc`, version catalogs and `.mvn` config. Gradle and Maven keep their downloads in a Trellis-owned cache (`~/Library/Caches/Trellis/producers` on macOS, `~/.cache/trellis/producers` on Linux). Generated sources under `build/` or `target/` are left out of the import, and the run's `buildOutputOmitted` counts them.
 
 Every run happens in a private copy of the indexed files. Your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. For scip-typescript, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
 
@@ -354,7 +346,7 @@ Trellis starts a run only when the checkout has been quiet for `quietSecs`, no i
 - **Rust:** the Cargo features that your workspace's binaries, tests, benches and examples list in `required-features`, such as a `test-support` feature, so the code behind them is analyzed. Nothing else is turned on, never all features. The plan also lists the workspace members it read.
 - **TypeScript and JavaScript:** the root `tsconfig.json`, else the root `jsconfig.json`, else a config Trellis generates. The plan also lists the projects the root `tsconfig.json` reaches through `references`, such as Angular's `tsconfig.app.json` and `tsconfig.spec.json`. A project that lists only entry files, such as `files: ["src/main.ts"]`, is widened to every source under its directory, because scip-typescript indexes only the files a config names. If a run still covers under a quarter of your TypeScript and JavaScript files, `producer status` and `producer doctor` warn and name the config used.
 - **Python, trusted:** the project name and version from `pyproject.toml` (`[project]`, else `[tool.poetry]`), else from `setup.cfg` `[metadata]`. The restricted profile reads neither file, so it uses `trellis-workspace` and `0`.
-- **Java, trusted:** Maven if the root has `pom.xml`, Gradle if it has `build.gradle`, `build.gradle.kts` or `settings.gradle`, and scip-java's own SCIP build tool if it has `lsif-java.json`. Having two is refused; pick one with `--java-build-tool`.
+- **Java, trusted:** Maven if the root has `pom.xml`, Gradle if it has `build.gradle`, `build.gradle.kts`, `settings.gradle` or `gradlew`, and scip-java's own SCIP build tool if it has `lsif-java.json`. Having two is refused; pick one with `--java-build-tool`.
 
 To use other values, pass them to both `plan` and `run`. They replace what the plan read:
 
