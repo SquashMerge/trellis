@@ -1,5 +1,6 @@
 //! The architecture diff between two revisions (#1373): the production rule instances of two
-//! `rules check` evaluations under one rules file, compared by a portable identity.
+//! `rules check` evaluations, compared by a portable identity. The two revisions are of one
+//! checkout under its rules file, or (#1459) of two worktrees, each under its own.
 //!
 //! A deviation is `new` or `fixed` only when the source file's evidence on the side that lacks
 //! it is at least as good as on the side that has it; otherwise the change is `unconfirmed`,
@@ -9,6 +10,17 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DIFF_VERSION: &str = "rules-diff:v1";
+
+#[cfg(test)]
+thread_local! {
+    /// #1269: the manifest paths the prerequisite check visits, so a test can show it stays
+    /// linear in the members sharing a package.
+    pub(super) static PREREQUISITE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The reserved rule of a production file in no layer (#1267).
+const UNASSIGNED: &str = super::declarations::UNASSIGNED;
 
 /// Evidence entries each pair keeps in the two evaluations a diff compares: the most the core
 /// retains per edge, so a pair whose sites are all listed shows whether any is semantic.
@@ -35,6 +47,13 @@ pub(crate) type DocumentPath = (String, String);
 pub(crate) struct DiffSide<'a> {
     pub(crate) check: &'a Value,
     pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
+    /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
+    /// sides are revisions of one checkout. Its explain hints name it.
+    pub(crate) workspace: Option<&'a str>,
+    /// #1273: this side's checkout-wide check when the read is scoped (`paths` or `app`):
+    /// the source of every guard, since a resource's co-owners may lie outside the scope.
+    /// `None` when `check` is already checkout-wide.
+    pub(crate) guards: Option<&'a Value>,
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
@@ -57,6 +76,9 @@ struct Entry<'a> {
     instance: &'a Value,
     /// Any of its listed evidence is semantic, or some of its sites are not listed.
     may_be_semantic: bool,
+    /// A Cargo dependency declaration (#1269): a package destination with no references and
+    /// no evidence, which follows from the manifests alone.
+    definite: bool,
 }
 
 /// What one side knows about the sources and destinations its instances name.
@@ -67,8 +89,86 @@ struct SideView<'a> {
     unknown_all: u64,
     unknown_first_party: u64,
     partial: BTreeSet<DocumentPath>,
+    /// #1269: the paths of the Cargo manifests that proved nothing on this side. Paths, not
+    /// source sets, compare, as the diff's identities do (#1459: two worktrees).
+    unproved_manifests: BTreeSet<String>,
+    /// #1269: the paths of the Cargo manifests each external package's descriptor cites, by
+    /// the package's identity as JSON.
+    package_manifests: BTreeMap<String, BTreeSet<String>>,
+    /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
+    /// here, by the package's identity as JSON: computed once a package.
+    lost_prerequisites: std::cell::RefCell<BTreeMap<String, bool>>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
     semantic: bool,
+    workspace: Option<&'a str>,
+    /// What the change guards compare, checkout-wide (#1273).
+    guards: Guards,
+}
+
+/// What a side's guards compare (#1273), from its checkout-wide check: each source file's
+/// unknown evidence, its partial files and each resource identity's co-owners.
+#[derive(Default)]
+struct Guards {
+    /// First-party unknown references from each source file, and (#1273) the production
+    /// client calls an endpoint access rule could not resolve from it.
+    unknown: BTreeMap<DocumentPath, u64>,
+    partial: BTreeSet<DocumentPath>,
+    /// The source files of each resource identity's instances, by rule and portable
+    /// destination: the co-owners a resource change's evidence is compared for.
+    resources: BTreeMap<(String, String), BTreeSet<DocumentPath>>,
+}
+
+impl Guards {
+    fn of(checked: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
+        let mut guards = Self::default();
+        for instance in checked["instances"]
+            .as_array()
+            .context("store_unavailable: rules diff: instances absent")?
+        {
+            check()?;
+            let source = path_of(&instance["target"])?;
+            let destination = &instance["destination"];
+            if resource(destination) {
+                guards
+                    .resources
+                    .entry((
+                        text(instance, "rule")?.to_owned(),
+                        portable_destination(destination)?.to_string(),
+                    ))
+                    .or_default()
+                    .insert(source.clone());
+            }
+            if instance["status"] == "unknown"
+                && instance["excepted"] != true
+                && !external(destination)
+            {
+                *guards.unknown.entry(source).or_insert(0) +=
+                    instance["referenceCount"].as_u64().unwrap_or(0);
+            }
+        }
+        for entry in checked[super::UNRESOLVED_ENDPOINT_CALLS]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            check()?;
+            *guards
+                .unknown
+                .entry(path_of(&entry["target"])?)
+                .or_insert(0) += entry["calls"].as_u64().unwrap_or(0);
+        }
+        guards.partial = checked["partialFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(path_of)
+            .collect::<Result<_>>()?;
+        Ok(guards)
+    }
+
+    fn unknown_from(&self, source: &DocumentPath) -> u64 {
+        self.unknown.get(source).copied().unwrap_or(0)
+    }
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
@@ -88,11 +188,20 @@ fn external(destination: &Value) -> bool {
     destination["kind"] == "externalPackage"
 }
 
+/// Whether a destination is a resource (#1273): an endpoint.
+fn resource(destination: &Value) -> bool {
+    destination["kind"] == "endpoint"
+}
+
 /// A destination without its source set or SID: `{language,path}` for a module, the package
-/// tuple for an external package, null for an unresolved reference.
+/// tuple for an external package, null for an unresolved reference. An endpoint (#1273) is
+/// portable as it is.
 fn portable_destination(destination: &Value) -> Result<Value> {
     Ok(if destination.is_null() {
         Value::Null
+    } else if resource(destination) {
+        json!({"kind":"endpoint","method":text(destination, "method")?,
+            "pathTemplate":text(destination, "pathTemplate")?})
     } else if external(destination) {
         json!({"kind":"externalPackage","language":destination["language"],
             "package":destination["package"],"standardLibrary":destination["standardLibrary"]})
@@ -143,12 +252,14 @@ impl<'a> SideView<'a> {
             let (language, path) = path_of(target)?;
             let rule = text(instance, "rule")?.to_owned();
             let destination = &instance["destination"];
-            let layer_rule = matches!(rule.as_str(), "$layers" | "$external");
+            // A pair: a `$` rule's instance, or any with a destination, such as an access
+            // rule's (#1266). A declaration rule's instance is its declaration.
+            let pair = rule.starts_with('$') || !destination.is_null();
             let key = Key {
                 source_path: path.clone(),
                 source_language: language.clone(),
                 destination: portable_destination(destination)?.to_string(),
-                sid: if layer_rule {
+                sid: if pair {
                     String::new()
                 } else {
                     text(target, "sid")?.to_owned()
@@ -176,6 +287,7 @@ impl<'a> SideView<'a> {
             semantic |= listed_semantic;
             let listed = instance["evidence"].as_array().map_or(0, Vec::len) as u64;
             let may_be_semantic = listed_semantic || listed < references;
+            let definite = external(destination) && references == 0 && listed == 0;
             if status == "unknown" && !excepted {
                 unknown_all += references;
                 if !external(destination) {
@@ -190,6 +302,7 @@ impl<'a> SideView<'a> {
                     entry.excepted &= excepted;
                     entry.references += references;
                     entry.may_be_semantic |= may_be_semantic;
+                    entry.definite &= definite;
                 })
                 .or_insert(Entry {
                     status,
@@ -197,6 +310,7 @@ impl<'a> SideView<'a> {
                     references,
                     instance,
                     may_be_semantic,
+                    definite,
                 });
         }
         let partial = side.check["partialFiles"]
@@ -205,14 +319,45 @@ impl<'a> SideView<'a> {
             .flatten()
             .map(path_of)
             .collect::<Result<_>>()?;
+        let manifest_of = |item: &Value| -> Result<String> { Ok(text(item, "path")?.to_owned()) };
+        let unproved_manifests = side.check[super::UNPROVED_MANIFESTS]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(manifest_of)
+            .collect::<Result<_>>()?;
+        let mut package_manifests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Only a declaration change reads them, from the side that has the declaration.
+        if entries.values().any(|entry| entry.definite) {
+            for package in side.check["externalPackages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                check()?;
+                let manifests = package_manifests
+                    .entry(package["identity"].to_string())
+                    .or_default();
+                for item in package["evidence"].as_array().into_iter().flatten() {
+                    if item["kind"] == "manifest" {
+                        manifests.insert(manifest_of(item)?);
+                    }
+                }
+            }
+        }
         Ok(Self {
             entries,
             unknown,
             unknown_all,
             unknown_first_party,
             partial,
+            unproved_manifests,
+            package_manifests,
+            lost_prerequisites: Default::default(),
             standing: side.standing,
             semantic,
+            workspace: side.workspace,
+            guards: Guards::of(side.guards.unwrap_or(side.check), check)?,
         })
     }
 
@@ -227,6 +372,44 @@ impl<'a> SideView<'a> {
         self.entries.get(key).is_some_and(|entry| entry.excepted)
     }
 
+    /// Whether a manifest a declaration of `destination` (as `has` describes it) needs
+    /// proved nothing on this side (#1269). It needs the root manifest and every manifest its
+    /// package's descriptor cites, which holds the declaring member's own; when the
+    /// descriptor cites none, any manifest that proved nothing may be one. The cited set is
+    /// borrowed, and read only when this side has a manifest that proved nothing.
+    /// In a diff `has` is always the other side, so the answer is kept by package.
+    fn lost_prerequisite(&self, has: &SideView<'_>, destination: &Value) -> bool {
+        if self.unproved_manifests.is_empty() {
+            return false;
+        }
+        let key = destination.to_string();
+        if let Some(lost) = self.lost_prerequisites.borrow().get(&key) {
+            return *lost;
+        }
+        let lost = match has
+            .package_manifests
+            .get(&key)
+            .filter(|cited| !cited.is_empty())
+        {
+            Some(cited) => {
+                self.unproved_manifests.contains("Cargo.toml") || {
+                    // Each element of the smaller set is looked up in the larger one.
+                    let (small, large) = if cited.len() <= self.unproved_manifests.len() {
+                        (cited, &self.unproved_manifests)
+                    } else {
+                        (&self.unproved_manifests, cited)
+                    };
+                    #[cfg(test)]
+                    PREREQUISITE_VISITS.with(|visits| visits.set(visits.get() + small.len()));
+                    small.iter().any(|path| large.contains(path))
+                }
+            }
+            None => true,
+        };
+        self.lost_prerequisites.borrow_mut().insert(key, lost);
+        lost
+    }
+
     fn unknown_from(&self, source: &DocumentPath) -> u64 {
         self.unknown.get(source).copied().unwrap_or(0)
     }
@@ -236,7 +419,25 @@ impl<'a> SideView<'a> {
 /// proved gone there: each condition the lacking side's evidence fails. Empty means the
 /// change is confirmed.
 fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static str> {
+    // #1267 (supervisor ruling within owner item 6): a `$unassigned` instance is definite. It
+    // follows only from the layer path globs and the file's stored module role, never from
+    // references or semantic evidence, so weaker evidence on the other side cannot hide it:
+    // it is new or fixed unconditionally.
+    if key.rule == UNASSIGNED {
+        return Vec::new();
+    }
     let entry = &has.entries[key];
+    // #1269: a dependency declaration follows from the manifests alone, never from the source
+    // file's references or semantic evidence, so weaker source evidence on the other side
+    // cannot hide it: it is new or fixed when the member's manifest is proved on that side
+    // too. A manifest that proved nothing there leaves the declaration unknown there.
+    if entry.definite {
+        return if lacks.lost_prerequisite(has, &entry.instance["destination"]) {
+            vec!["unknown"]
+        } else {
+            Vec::new()
+        };
+    }
     let source = (key.source_language.clone(), key.source_path.clone());
     let mut reasons = Vec::new();
     if lacks
@@ -249,14 +450,35 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let destination = &entry.instance["destination"];
     let destination_partial = !destination.is_null()
         && !external(destination)
-        && path_of(destination).is_ok_and(|path| lacks.partial.contains(&path));
-    if lacks.partial.contains(&source) || destination_partial {
+        && path_of(destination).is_ok_and(|path| lacks.guards.partial.contains(&path));
+    // #1273: a resource change is judged on its source and on every co-owner: each file with
+    // a counted site of the identity on the side that has the instance, across the checkout
+    // whatever the read's scope. A partner whose call became unresolved, or a route that
+    // went away, cannot make a deviation look fixed.
+    let owners: Vec<&DocumentPath> = has
+        .guards
+        .resources
+        .get(&(key.rule.clone(), key.destination.clone()))
+        .into_iter()
+        .flatten()
+        .chain([&source])
+        .collect();
+    if owners
+        .iter()
+        .any(|file| lacks.guards.partial.contains(*file))
+        || destination_partial
+    {
         reasons.push("partialFile");
     }
-    if lacks.unknown_from(&source) > has.unknown_from(&source) {
+    if owners
+        .iter()
+        .any(|file| lacks.guards.unknown_from(file) > has.guards.unknown_from(file))
+    {
         reasons.push("unknownRise");
     }
-    if entry.may_be_semantic
+    // Resource sites are syntax only, so producer evidence never weakens them.
+    if !resource(destination)
+        && entry.may_be_semantic
         && let Some(lacking) = lacks.standing.get(&source)
         && *lacking
             < has
@@ -296,9 +518,8 @@ fn sample(instance: &Value) -> Value {
 fn next_call(instance: &Value, pin: &Value) -> Value {
     let mut arguments = json!({"schemaVersion":1,"expectedBasis":pin,
         "rule":instance["rule"],"target":instance["target"]});
-    if matches!(instance["rule"].as_str(), Some("$layers" | "$external"))
-        && !instance["destination"].is_null()
-    {
+    // #1266: any rule's instance with a destination is selected by it.
+    if !instance["destination"].is_null() {
         arguments["destination"] = instance["destination"].clone();
     }
     json!({"tool":"trellis_rules_explain","arguments":arguments})
@@ -333,6 +554,10 @@ fn change(
         value["direction"] = json!(direction);
         value["reasons"] = json!(reasons);
     }
+    // #1459: across worktrees, the hint explains the row in its own side's worktree.
+    if let Some(workspace) = from.workspace {
+        value["nextCall"]["arguments"]["workspace"] = json!(workspace);
+    }
     Ok(value)
 }
 
@@ -340,7 +565,8 @@ fn pin_of(check: &Value) -> Value {
     json!({"indexGeneration":check["indexGeneration"],"indexRevision":check["indexRevision"]})
 }
 
-/// The diff of two `rules check` evaluations of one rules file: `head`'s pin is the answer's.
+/// The diff of two `rules check` evaluations: `head`'s pin is the answer's. Across two
+/// worktrees (#1459) each side has its own rules file, and the answer names the base's.
 pub(crate) fn diff(
     base: DiffSide<'_>,
     head: DiffSide<'_>,
@@ -349,6 +575,9 @@ pub(crate) fn diff(
     let base_pin = pin_of(base.check);
     let head_pin = pin_of(head.check);
     let rules_file = head.check["rulesFile"].clone();
+    let base_workspace = base
+        .workspace
+        .map(|root| json!({"root": root, "rulesFile": base.check["rulesFile"]}));
     let base = SideView::of(&base, check)?;
     let head = SideView::of(&head, check)?;
     let keys: BTreeSet<&Key> = base.entries.keys().chain(head.entries.keys()).collect();
@@ -435,7 +664,11 @@ pub(crate) fn diff(
     } else {
         "syntax"
     };
-    Ok(json!({
+    let mut limitations = LIMITATIONS;
+    if base_workspace.is_some() {
+        limitations[0] = ACROSS_WORKTREES;
+    }
+    let mut answer = json!({
         "rulesDiffVersion": DIFF_VERSION,
         "indexGeneration": head_pin["indexGeneration"],
         "indexRevision": head_pin["indexRevision"],
@@ -454,8 +687,12 @@ pub(crate) fn diff(
         "exceptions": exceptions,
         "unknownBySource": unknown_by_source,
         "unchanged": unchanged,
-        "limitations": LIMITATIONS,
-    }))
+        "limitations": limitations,
+    });
+    if let Some(base_workspace) = base_workspace {
+        answer["baseWorkspace"] = base_workspace;
+    }
+    Ok(answer)
 }
 
 /// What every diff says of itself.
@@ -465,3 +702,7 @@ const LIMITATIONS: [&str; 4] = [
     "An unconfirmed change appeared or disappeared where the other revision's evidence for its source is weaker (unknown, partial, more unknown references or less semantic evidence); it is neither new nor fixed.",
     "Only production instances are compared; test-only rows never fail a check.",
 ];
+
+/// The first limitation of a diff across two worktrees (#1459), in place of the one-checkout
+/// rules file's.
+const ACROSS_WORKTREES: &str = "Each worktree's revision is evaluated under that worktree's own .trellis/rules.toml, read once: a rules edit between them is part of the difference.";

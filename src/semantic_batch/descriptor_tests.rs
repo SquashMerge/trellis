@@ -35,7 +35,7 @@ fn descriptor_json() -> Value {
         "components": {"toolchainHash": hex('b'), "configHash": hex('c'), "dependencyHash": hex('d')},
         "metadata": {"protocolVersion": 0, "projectRoot": "file:///work", "textDocumentEncoding": 1},
         "completion": "complete",
-        "totals": {"sourceDocuments": 3, "coveredDocuments": 3, "excludedDocuments": 0, "pageBytes": 300, "artifactBytes": 30},
+        "totals": {"sourceDocuments": 3, "coveredDocuments": 3, "excludedDocuments": 0, "inheritedDocuments": 0, "pageBytes": 300, "artifactBytes": 30},
         "pages": [
             {"kind": "source", "ordinal": 0, "relativePath": "p/s0.json", "byteLength": 100, "sha256": hex('1'), "rowCount": 2},
             {"kind": "source", "ordinal": 1, "relativePath": "p/s1.json", "byteLength": 100, "sha256": hex('2'), "rowCount": 1},
@@ -46,6 +46,7 @@ fn descriptor_json() -> Value {
             {"ordinal": 1, "relativePath": "a/1.scip", "byteLength": 20, "sha256": hex('5'), "languages": ["javascript"]},
         ],
         "generation": null,
+        "delta": null,
     })
 }
 
@@ -430,38 +431,59 @@ fn typescript_rows_follow_javascript() {
 
 #[test]
 fn coverage_row_requires_exactly_one_disposition() {
-    let row = |artifact: Value, exclusion: Value| {
+    let row = |artifact: Value, exclusion: Value, inherited: bool| {
         serde_json::from_value::<CoverageRow>(json!({
-            "artifact": artifact, "exclusion": exclusion, "language": "java", "relativePath": "a",
+            "artifact": artifact, "exclusion": exclusion, "inherited": inherited,
+            "language": "java", "relativePath": "a",
         }))
         .unwrap()
     };
     assert_eq!(
-        row(json!(1), Value::Null).disposition().unwrap(),
+        row(json!(1), Value::Null, false).disposition().unwrap(),
         Disposition::Covered { artifact: 1 }
     );
     assert_eq!(
-        row(Value::Null, json!("unsupported"))
+        row(Value::Null, json!("unsupported"), false)
             .disposition()
             .unwrap(),
         Disposition::Excluded(ExclusionReason::Unsupported)
     );
-    for (artifact, exclusion) in [(json!(0), json!("failed")), (Value::Null, Value::Null)] {
+    assert_eq!(
+        row(Value::Null, Value::Null, true).disposition().unwrap(),
+        Disposition::Inherited
+    );
+    for (artifact, exclusion, inherited) in [
+        (json!(0), json!("failed"), false),
+        (Value::Null, Value::Null, false),
+        (json!(0), Value::Null, true),
+        (Value::Null, json!("failed"), true),
+    ] {
         assert_eq!(
-            admission_detail(row(artifact, exclusion).disposition().unwrap_err()),
+            admission_detail(
+                row(artifact, exclusion, inherited)
+                    .disposition()
+                    .unwrap_err()
+            ),
             "coverage disposition"
         );
     }
     assert!(
         serde_json::from_value::<CoverageRow>(
-            json!({"artifact": 0, "language": "java", "relativePath": "a"})
+            json!({"artifact": 0, "inherited": false, "language": "java", "relativePath": "a"})
         )
         .is_err(),
         "a null disposition key may not be omitted"
     );
     assert!(
         serde_json::from_value::<CoverageRow>(
-            json!({"artifact": null, "exclusion": "skipped", "language": "java", "relativePath": "a"})
+            json!({"artifact": 0, "exclusion": null, "language": "java", "relativePath": "a"})
+        )
+        .is_err(),
+        "the inherited key is required (#1416)"
+    );
+    assert!(
+        serde_json::from_value::<CoverageRow>(
+            json!({"artifact": null, "exclusion": "skipped", "inherited": false, "language": "java", "relativePath": "a"})
         )
         .is_err()
     );
@@ -529,6 +551,53 @@ fn generation_is_required_and_nullable() {
     value.as_object_mut().unwrap().remove("generation");
     let error = Descriptor::parse(&descriptor_bytes(&value)).unwrap_err();
     assert_eq!(admission_detail(error), "closed descriptor");
+}
+
+/// #1416: `delta` is required and nullable; a delta names a well-formed base and is a run's,
+/// and only a delta has inherited rows.
+#[test]
+fn delta_is_required_nullable_and_closed() {
+    let mut value = descriptor_json();
+    let parsed = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
+    assert_eq!(parsed.delta, None);
+    parsed.check_delta().unwrap();
+    value.as_object_mut().unwrap().remove("delta");
+    assert_eq!(
+        admission_detail(Descriptor::parse(&descriptor_bytes(&value)).unwrap_err()),
+        "closed descriptor"
+    );
+    let base = json!({"baseDescriptorSha256": hex('e'), "baseSourceRevision": "base-revision"});
+    let mut delta = with_generation(generation_json("trellisRun"));
+    delta["delta"] = base.clone();
+    let parsed = Descriptor::parse(&descriptor_bytes(&delta)).unwrap();
+    parsed.check_delta().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&serde_json::to_vec(&parsed).unwrap()).unwrap(),
+        delta
+    );
+    let mut extra = delta.clone();
+    extra["delta"]["open"] = json!(true);
+    assert!(Descriptor::parse(&descriptor_bytes(&extra)).is_err());
+    let rejected = |value: Value| {
+        admission_detail(
+            Descriptor::parse(&descriptor_bytes(&value))
+                .unwrap()
+                .check_delta()
+                .unwrap_err(),
+        )
+    };
+    for origin in [Value::Null, generation_json("ownerPickup")] {
+        let mut other = with_generation(origin);
+        other["delta"] = base.clone();
+        assert_eq!(rejected(other), "delta base");
+    }
+    let mut digest = delta.clone();
+    digest["delta"]["baseDescriptorSha256"] = json!("E".repeat(64));
+    assert_eq!(rejected(digest), "delta base");
+    let mut inherited = descriptor_json();
+    inherited["totals"]["inheritedDocuments"] = json!(1);
+    inherited["totals"]["coveredDocuments"] = json!(2);
+    assert_eq!(rejected(inherited), "delta base");
 }
 
 #[test]
@@ -630,7 +699,7 @@ fn context_profile_uses_only_supported_real_run_authority() {
     for (name, producer) in [
         ("scip-java", ProducerName::ScipJava),
         ("scip-typescript", ProducerName::ScipTypescript),
-        ("scip-python", ProducerName::ScipPython),
+        ("pyrefly", ProducerName::Pyrefly),
         ("rust-analyzer", ProducerName::RustAnalyzer),
     ] {
         let descriptor = run(name, "trusted");
@@ -647,7 +716,7 @@ fn context_profile_uses_only_supported_real_run_authority() {
                 .is_ok()
         );
     }
-    let restricted = run("scip-python", "restricted");
+    let restricted = run("pyrefly", "restricted");
     assert_eq!(
         restricted.context_profile().unwrap().unwrap().trust,
         TrustProfile::Restricted

@@ -117,6 +117,10 @@ fn file_apps_charges_each_path_pattern_scan() {
         documents: vec![],
         work_used: 0,
         unread_manifests: 0,
+        call_oracle: None,
+        file_modules: Default::default(),
+        declarations: Default::default(),
+        path_selections: Vec::new(),
     };
     let paths = ["ui/a.js", "svc/b.js", "other/c.js"];
     let scans = paths.len() * 3;

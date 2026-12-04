@@ -298,8 +298,12 @@ pub(crate) fn captured_components(
         // Present nested config inputs: package roots bind scip-typescript module markers
         // (#443), Cargo manifests scope Rust symbol keys by Cargo target (#394), Python,
         // Maven and Gradle manifests feed app detection (#807, #854), and TypeScript configs
-        // are the project references a producer plan follows (#717).
-        if b.is_some() && crate::capture::nested_config_input(root, p) {
+        // are the project references a producer plan follows (#717), as are the
+        // `tsconfig.<name>.json` project configs at any level (#1511).
+        if b.is_some()
+            && (crate::capture::nested_config_input(root, p)
+                || crate::capture::project_config_input(root, p))
+        {
             config.push(entry(root, p, b)?);
         }
     }

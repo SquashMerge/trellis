@@ -8,7 +8,8 @@ use super::{
     parse::{descriptor, pattern},
 };
 use crate::references::{
-    Projection, SemanticMetadata, Snapshot,
+    EdgeCalls, Projection, SemanticMetadata, Snapshot,
+    item_path::{EdgePaths, PathSelection},
     work::{self, Work},
 };
 use anyhow::{Context, Result, ensure};
@@ -26,33 +27,48 @@ fn layer_status(
     let (Some(s), Some(t)) = (source, target) else {
         return ("unknown", vec!["layer_unassigned".into()]);
     };
+    match layer_verdict(config, scope, s, t) {
+        ("unknown", key) => ("unknown", vec![key.into()]),
+        (status, _) => (status, vec![]),
+    }
+}
+
+/// The `$layers` verdict of a reference from layer `s` to layer `t`, and the policy key that
+/// decides it (#1376): `same_layer`, `order`, `peers`, `shared`, `shared_outbound`, `may_use`
+/// or `cross_app`. Only `cross_app` is `unknown`.
+pub(super) fn layer_verdict(
+    config: &Config,
+    scope: &AppScope,
+    s: &str,
+    t: &str,
+) -> (&'static str, &'static str) {
     let from = &config.layers[s];
     let to = &config.layers[t];
     if s == t {
-        return ("conforms", vec![]);
+        return ("conforms", "same_layer");
     }
     if !scope.share(s, t) {
         // #1131: a use one app declares of another's layers is judged; any other stays
         // interface evidence.
         return match scope.declared_use(s, t) {
-            Some(true) => ("conforms", vec![]),
-            Some(false) => ("deviates", vec![]),
-            None => ("unknown", vec!["cross_app".into()]),
+            Some(true) => ("conforms", "may_use"),
+            Some(false) => ("deviates", "may_use"),
+            None => ("unknown", "cross_app"),
         };
     }
     if to.order.is_none() {
-        return ("conforms", vec![]);
+        return ("conforms", "shared");
     }
-    let policy = match (from.order, to.order) {
-        (Some(a), Some(b)) if a < b => return ("conforms", vec![]),
-        (Some(a), Some(b)) if a > b => return ("deviates", vec![]),
-        (Some(_), Some(_)) => config.peers.as_deref(),
-        _ => config.shared_outbound.as_deref(),
+    let (policy, key) = match (from.order, to.order) {
+        (Some(a), Some(b)) if a < b => return ("conforms", "order"),
+        (Some(a), Some(b)) if a > b => return ("deviates", "order"),
+        (Some(_), Some(_)) => (config.peers.as_deref(), "peers"),
+        _ => (config.shared_outbound.as_deref(), "shared_outbound"),
     };
     if policy == Some("allow") {
-        ("conforms", vec![])
+        ("conforms", key)
     } else {
-        ("deviates", vec![])
+        ("deviates", key)
     }
 }
 pub(super) fn portable_source_set<'a>(
@@ -272,7 +288,73 @@ fn evaluate_with_layers_workers<'a>(
     workers: usize,
 ) -> Result<Evaluation<'a>> {
     let base = prepare_with_workers(config, snapshot, paths, check, workers)?;
-    evaluate_prepared(config, &base, refs, paths, check)
+    // #1273: a resource rule reads the snapshot's interfaces, extracted for this request.
+    let interfaces = super::centralize::extract(config, &base, snapshot, check)?;
+    evaluate_prepared(config, &base, refs, interfaces.as_ref(), paths, check)
+}
+
+/// The references of `snapshot` that the evaluation of each of `configs` can use: with every
+/// call site classified when one has a `within` access rule (#1266), else as
+/// [`crate::references::project_where`] projects them.
+#[allow(clippy::too_many_arguments)]
+pub fn project_for_rules(
+    configs: &[&Config],
+    snapshot: &Snapshot,
+    paths: &[String],
+    prefix: Option<&str>,
+    files: Option<&BTreeSet<String>>,
+    test_features: &[String],
+    sample_limit: usize,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Projection> {
+    // #1270: the paths of every file's access rules, matched at each site before sampling.
+    let selections: Vec<_> = configs
+        .iter()
+        .flat_map(|config| config.path_selections())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let within = configs.iter().any(|config| config.has_within());
+    if !within && selections.is_empty() {
+        return crate::references::project_where(
+            snapshot,
+            paths,
+            prefix,
+            files,
+            test_features,
+            sample_limit,
+            check,
+        );
+    }
+    let oracle = if within {
+        let mut work = Work::new(work::rules_limit(
+            snapshot.documents.len(),
+            work::snapshot_bytes(snapshot, check)?,
+        ));
+        Some(super::inheritance::build(
+            snapshot,
+            &mut work,
+            crate::parallel::default_workers(),
+            check,
+        )?)
+    } else {
+        None
+    };
+    crate::references::project_classified(
+        snapshot,
+        paths,
+        prefix,
+        files,
+        test_features,
+        sample_limit,
+        crate::references::SiteRules {
+            calls: oracle
+                .as_ref()
+                .map(|oracle| oracle as &dyn crate::references::CallClassifier),
+            paths: &selections,
+        },
+        check,
+    )
 }
 
 /// Evaluate every document's declaration rules once; `evaluate_prepared` selects from them.
@@ -356,6 +438,16 @@ fn prepare_with_workers(
         )
     };
     validate_apps(config, &apps.0)?;
+    // #1269: the declarations the dependency-declaration policy judges.
+    let declarations = super::dependency_declarations::prepare(config, snapshot, &mut work, check)?;
+    // #1266: `within` classifies every call site by its caller's supertype closure.
+    let call_oracle = if config.has_within() {
+        Some(super::inheritance::build(
+            snapshot, &mut work, workers, check,
+        )?)
+    } else {
+        None
+    };
     let mut targets: Targets<'_> = BTreeMap::new();
     let semantic = snapshot
         .documents
@@ -379,6 +471,7 @@ fn prepare_with_workers(
         before_document: None,
     }
     .run(&documents, &mut work, workers, check)?;
+    let file_modules = super::centralize::file_modules(config, snapshot, &mut work, check)?;
     Ok(RulesBase {
         limit,
         source_set: source_set.map(str::to_owned),
@@ -387,19 +480,42 @@ fn prepare_with_workers(
         work_used: work.used,
         apps: apps.0,
         unread_manifests: apps.1,
+        call_oracle,
+        file_modules,
+        declarations,
+        path_selections: config.path_selections(),
     })
 }
 
 /// Layer and external policy over `refs`, joined with the prepared declaration rows of the
-/// documents `paths` selects.
+/// documents `paths` selects. A file with a resource rule (#1273) also reads `interfaces`,
+/// the revision's extraction with its test calls; any other file ignores it.
 pub(crate) fn evaluate_prepared<'a>(
     config: &'a Config,
     base: &RulesBase,
     refs: &'a Projection,
+    interfaces: Option<&crate::interfaces::Extraction>,
     paths: &[String],
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
     let filter = path_filter(config, paths)?;
+    ensure!(
+        !config.has_resource_rules() || interfaces.is_some(),
+        "store_unavailable: rules interface evidence absent"
+    );
+    // #1266: `within` judges every call site, so it needs the projection's call classes.
+    ensure!(
+        !config.has_within() || refs.calls.is_some(),
+        "store_unavailable: access rule call classes absent"
+    );
+    // #1270: and its path rules need the projection's per-site path matches.
+    ensure!(
+        config
+            .path_selections()
+            .iter()
+            .all(|selection| refs.path_selections.binary_search(selection).is_ok()),
+        "store_unavailable: access rule path matches absent"
+    );
     let source_set = base.source_set.as_deref();
     let semantic = base.semantic;
     let modules = &refs.modules;
@@ -440,20 +556,66 @@ pub(crate) fn evaluate_prepared<'a>(
     };
     let mut instances = Vec::new();
     let mut test_only = Vec::new();
+    // Production calls a `within` rule could not judge (#1266), by source module (#1475).
+    let mut unjudged = BTreeMap::new();
     for (field, test) in [("production", false), ("tests", true)] {
-        for edge in refs.data[field]
+        for (index, edge) in refs.data[field]
             .as_array()
             .context("store_unavailable: references edges absent")?
+            .iter()
+            .enumerate()
         {
             check()?;
             let rows = if test { &mut test_only } else { &mut instances };
-            join.edge_rows(edge, test, rows, &mut work, check)?;
+            let calls = refs
+                .calls
+                .as_ref()
+                .and_then(|calls| calls.get(&(test, index)));
+            join.edge_rows(
+                EdgeInput {
+                    edge,
+                    test,
+                    calls,
+                    paths: EdgePathMatches { refs, test, index },
+                },
+                rows,
+                &mut unjudged,
+                &mut work,
+                check,
+            )?;
         }
     }
     if !config.layers.is_empty() {
         join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
     }
+    // #1273: resource instances, beside `$layers`, `$external` and the access rules.
+    let unresolved_endpoints = match interfaces.filter(|_| config.has_resource_rules()) {
+        Some(interfaces) => super::centralize::evaluate(
+            config,
+            base,
+            interfaces,
+            &filter,
+            &mut instances,
+            &mut test_only,
+            &mut work,
+            check,
+        )?,
+        None => Vec::new(),
+    };
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
+    select_unassigned(base, &filter, &assignments, &mut instances, check)?;
+    let declared = super::dependency_declarations::DeclarationRows {
+        config,
+        filter: &filter,
+        assignments: &assignments,
+    }
+    .push(
+        &base.declarations,
+        &mut instances,
+        &mut test_only,
+        &mut work,
+        check,
+    )?;
     let sort_rows = |rows: &mut Vec<Value>| {
         rows.sort_by_cached_key(|row| {
             (
@@ -466,8 +628,16 @@ pub(crate) fn evaluate_prepared<'a>(
     sort_rows(&mut instances);
     sort_rows(&mut test_only);
     check()?;
-    let external_packages = package_closure(
+    // #1269: only declaration rows add descriptors; without them the references' stand.
+    let merged = super::dependency_declarations::with_declared(
         external_packages,
+        declared,
+        &base.declarations,
+        &mut work,
+        check,
+    )?;
+    let external_packages = package_closure(
+        merged.as_deref().unwrap_or(external_packages),
         &instances,
         &test_only,
         &unassigned,
@@ -488,6 +658,30 @@ pub(crate) fn evaluate_prepared<'a>(
     if partial > 0 {
         limitations.push(crate::syntax_bounds::limitation(partial));
     }
+    let unproved_manifests = base.declarations.unproved();
+    if !unproved_manifests.is_empty() {
+        limitations.push(super::dependency_declarations::limitation(
+            unproved_manifests.len(),
+        ));
+    }
+    if !config.access_rules.is_empty() {
+        let unproven = unjudged.values().map(|(_, calls)| calls).sum();
+        let endpoints = config.access_index.selects_endpoints().then(|| {
+            unresolved_endpoints
+                .iter()
+                .map(|source| source["calls"].as_u64().unwrap_or(0) as usize)
+                .sum()
+        });
+        limitations.push(access_limitation(
+            refs, &filter, unproven, endpoints, check,
+        )?);
+    }
+    // #1475: the per-source figures behind the limitation's call count, for the CLI;
+    // MCP leaves the field out.
+    let unjudged_calls: Vec<Value> = unjudged
+        .into_values()
+        .map(|(target, calls)| json!({"target":target,"calls":calls}))
+        .collect();
     let app_counts: Vec<Value> = base
         .apps()
         .iter()
@@ -504,10 +698,16 @@ pub(crate) fn evaluate_prepared<'a>(
             .iter()
             .filter(|row| scope.bucket(&assignments, row).is_none()),
     );
-    Ok(Evaluation {
-        data: json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
+    let mut data = json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
         "counts":counts(&instances),"apps":app_counts,"noApp":{"counts":no_app},"testCounts":counts(&test_only),"instances":instances,"testOnly":test_only,"unassigned":unassigned,"unassignedFileCount":unassigned_files,"externalPackages":external_packages,
-        "partialFiles":partial_files,"limitations":limitations,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
+        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]});
+    // #1273: with an endpoint selector, each source's unresolved endpoint calls, for the CLI,
+    // the rules diff and the ratchet; MCP leaves the field out.
+    if config.access_index.selects_endpoints() {
+        data[UNRESOLVED_ENDPOINT_CALLS] = json!(unresolved_endpoints);
+    }
+    Ok(Evaluation {
+        data,
         layers: assignments,
     })
 }
@@ -590,6 +790,75 @@ fn assign_external<'a>(
     Ok(external_assignments)
 }
 
+/// The check payload's per-source count of production calls a `within` access rule did not
+/// judge (#1475): `[{target, calls}]`, the source module's identity and its count, for every
+/// source with one, in identity order. Their sum is the access limitation's call count.
+/// Only the CLI prints it; MCP leaves it out.
+pub(crate) const UNJUDGED_CALLS: &str = "unjudgedCalls";
+
+/// The check payload's per-source count of production client calls with no proved endpoint
+/// (#1273): `[{target, calls}]`, present only when an access rule selects an endpoint. Their
+/// sum is the access limitation's endpoint count. The rules diff and the ratchet read them as
+/// their sources' unknown evidence; MCP leaves the field out.
+pub(crate) const UNRESOLVED_ENDPOINT_CALLS: &str = "unresolvedEndpointCalls";
+
+/// The one limitation of access rules (#1266): what they did not judge. With an endpoint
+/// selector (#1273), it also counts the production client calls with no proved endpoint.
+fn access_limitation(
+    refs: &Projection,
+    filter: &[GlobSet],
+    unproven: usize,
+    endpoints: Option<usize>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<String> {
+    let mut unresolved = 0usize;
+    for row in refs.data["unresolved"]
+        .as_array()
+        .context("store_unavailable: unresolved references absent")?
+    {
+        check()?;
+        let path = row["source"]["path"]
+            .as_str()
+            .context("store_unavailable: unresolved source path absent")?;
+        if row["site"]["role"] != "test" && glob_matches(filter, path) {
+            unresolved += 1;
+        }
+    }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let endpoints = endpoints.map_or(String::new(), |n| {
+        format!(", {n} unresolved endpoint call{}", plural(n))
+    });
+    Ok(format!(
+        "Access rules: {unresolved} unresolved reference{}{endpoints} and {unproven} call{} whose inheritance could not be proved, from the selected sources, were not judged.",
+        plural(unresolved),
+        plural(unproven),
+    ))
+}
+
+/// One reference edge as the policy join reads it: its role, and its call classes when the
+/// projection has them (#1266).
+struct EdgeInput<'v> {
+    edge: &'v Value,
+    test: bool,
+    calls: Option<&'v EdgeCalls>,
+    paths: EdgePathMatches<'v>,
+}
+
+/// Where the projection keeps one edge's sites under each path selection (#1270).
+struct EdgePathMatches<'v> {
+    refs: &'v Projection,
+    test: bool,
+    index: usize,
+}
+
+impl EdgePathMatches<'_> {
+    /// The edge's sites under `selection`; `None` when none matches or is unknown.
+    fn get(&self, selection: &PathSelection) -> Option<&EdgePaths> {
+        let at = self.refs.path_selections.binary_search(selection).ok()?;
+        self.refs.paths.get(&(self.test, self.index, at))
+    }
+}
+
 /// What the reference passes of `evaluate_prepared` read: the source filter and the layer of
 /// every module and external package.
 struct PolicyJoin<'a, 'e> {
@@ -603,15 +872,23 @@ struct PolicyJoin<'a, 'e> {
 }
 
 impl PolicyJoin<'_, '_> {
-    /// The `$layers` and `$external` rows of one reference edge, pushed to `rows`.
+    /// The `$layers`, `$external` and access-rule rows of one reference edge, pushed to
+    /// `rows`. A `within` rule's unproven production calls are added to `unjudged`, under
+    /// the edge's source module (#1475).
     fn edge_rows(
         &self,
-        edge: &Value,
-        test: bool,
+        input: EdgeInput<'_>,
         rows: &mut Vec<Value>,
+        unjudged: &mut BTreeMap<String, (Value, usize)>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        let EdgeInput {
+            edge,
+            test,
+            calls,
+            paths,
+        } = input;
         let Self {
             config,
             filter,
@@ -648,7 +925,16 @@ impl PolicyJoin<'_, '_> {
         let denied = external
             .as_ref()
             .is_some_and(|s| config.external_deny.contains(s));
-        if config.layers.is_empty() && !denied {
+        // #1266: the access rules that select the destination, by one lookup.
+        let access = if config.access_rules.is_empty() {
+            BTreeSet::new()
+        } else {
+            ensure!(work.charge(1), "bounded_work: access rule lookup budget");
+            config
+                .access_index
+                .matching(external.as_ref(), target_layer)
+        };
+        if config.layers.is_empty() && !denied && access.is_empty() {
             return Ok(());
         }
         let module = module_by_id
@@ -672,7 +958,7 @@ impl PolicyJoin<'_, '_> {
                 unresolved.push("test_only".into());
             }
             let mut row = json!({"rule":"$layers","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
-                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
+                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
             ensure!(
                 work.charge(config.exceptions.len()),
                 "bounded_work: exception match budget"
@@ -683,7 +969,127 @@ impl PolicyJoin<'_, '_> {
         if denied {
             let unresolved = if test { vec!["test_only"] } else { vec![] };
             rows.push(json!({"rule":"$external","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
-                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]}));
+                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]}));
+        }
+        let same_layer = target_layer.is_some() && source_layer == target_layer;
+        let other_file = external.is_none() && target["path"] != source["path"];
+        // Whether this edge's calls were already counted as not judged.
+        let mut counted = false;
+        for position in access {
+            let rule = &config.access_rules[position];
+            let unresolved = if test { vec!["test_only"] } else { vec![] };
+            let row = if same_layer {
+                // Calls within a layer: between different files, only judged calls count.
+                if !rule.within || !other_file {
+                    continue;
+                }
+                let calls =
+                    calls.filter(|calls| calls.judged + calls.inherited + calls.unproven > 0);
+                let Some(calls) = calls else {
+                    continue;
+                };
+                ensure!(
+                    work.charge(
+                        calls.judged + calls.inherited + calls.unproven + calls.sites.len()
+                    ),
+                    "bounded_work: rules reference evidence budget"
+                );
+                if !test && !counted {
+                    if calls.unproven > 0 {
+                        unjudged
+                            .entry(source.to_string())
+                            .or_insert_with(|| (source.clone(), 0))
+                            .1 += calls.unproven;
+                    }
+                    counted = true;
+                }
+                if calls.judged == 0 {
+                    continue;
+                }
+                let evidence: Vec<Value> = calls
+                    .sites
+                    .iter()
+                    .map(|site| reference_evidence(module, site))
+                    .collect();
+                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":calls.judged,
+                    "kindCounts":{"call":calls.judged,"type":0,"import":0,"reference":0},"projection":edge["projection"]})
+            } else if let Some(selection) = external
+                .as_ref()
+                .and_then(|package| rule.paths.get(package))
+            {
+                // #1270: a package selected by path: only its sites under the paths. A proved
+                // match wins over a site that may or may not be one, which stays in the
+                // details; with no match, the instance is unknown.
+                let Some(mode) = &rule.mode else {
+                    continue;
+                };
+                let Some(found) = paths.get(selection) else {
+                    continue;
+                };
+                ensure!(
+                    work.charge(1 + found.matched_sites.len() + found.unknown_sites.len()),
+                    "bounded_work: rules reference evidence budget"
+                );
+                let mut unresolved: Vec<&str> = found.reasons.iter().copied().collect();
+                if test {
+                    unresolved.push("test_only");
+                }
+                let (status, count, kinds, sites) = if found.matched > 0 {
+                    let status = if mode.deviates(path, source_layer) {
+                        "deviates"
+                    } else {
+                        "conforms"
+                    };
+                    (
+                        status,
+                        found.matched,
+                        &found.matched_kinds,
+                        &found.matched_sites,
+                    )
+                } else {
+                    (
+                        "unknown",
+                        found.unknown,
+                        &found.unknown_kinds,
+                        &found.unknown_sites,
+                    )
+                };
+                let evidence: Vec<Value> = sites
+                    .iter()
+                    .map(|site| reference_evidence(module, site))
+                    .collect();
+                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":count,
+                    "kindCounts":kinds,"projection":edge["projection"]})
+            } else {
+                let Some(mode) = &rule.mode else {
+                    continue;
+                };
+                // #1268: `$non_production` does not evaluate a source that is itself in a
+                // `production = false` layer: one map lookup of the source's layer.
+                if rule.non_production
+                    && source_layer
+                        .and_then(|layer| config.layers.get(layer))
+                        .is_some_and(|layer| !layer.production)
+                {
+                    continue;
+                }
+                let status = if mode.deviates(path, source_layer) {
+                    "deviates"
+                } else {
+                    "conforms"
+                };
+                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]})
+            };
+            ensure!(
+                work.charge(1 + config.exceptions.len()),
+                "bounded_work: exception match budget"
+            );
+            let mut row = row;
+            decorate(config, source_set, &mut row);
+            rows.push(row);
         }
         Ok(())
     }
@@ -800,6 +1206,33 @@ fn select_prepared(
     }
     Ok(())
 }
+/// The `$unassigned` instances (#1267) of the production files the filter selects that no
+/// layer assigns. Layer assignment stays checkout-wide; the filter only narrows the instances.
+fn select_unassigned(
+    base: &RulesBase,
+    filter: &[GlobSet],
+    assignments: &BTreeMap<&str, Option<&str>>,
+    instances: &mut Vec<Value>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for row in base
+        .documents
+        .iter()
+        .filter_map(|document| document.unassigned.as_ref())
+    {
+        check()?;
+        let path = row["target"]["path"]
+            .as_str()
+            .context("store_unavailable: rule target path absent")?;
+        let layer = assignments
+            .get(path)
+            .context("store_unavailable: rules file module absent")?;
+        if layer.is_none() && glob_matches(filter, path) {
+            instances.push(row.clone());
+        }
+    }
+    Ok(())
+}
 /// The evaluation's limitations: the bindings note says whether any were admitted (#523).
 fn limitations(semantic: bool) -> Vec<String> {
     [
@@ -823,7 +1256,13 @@ pub fn explain(
     destination: Option<&Value>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Value> {
-    if let Some(destination) = destination.filter(|d| {
+    if let Some(destination) = destination.filter(|d| d["kind"] == "endpoint") {
+        // #1273: an endpoint destination is exactly `{kind, method, pathTemplate}`.
+        ensure!(
+            super::valid_endpoint(destination),
+            "invalid_request: malformed endpoint destination"
+        );
+    } else if let Some(destination) = destination.filter(|d| {
         d.get("kind").is_some() || d.get("package").is_some() || d.get("standardLibrary").is_some()
     }) {
         let identity: crate::references::external::ExternalIdentity =

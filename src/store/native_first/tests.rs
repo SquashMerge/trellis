@@ -10,7 +10,7 @@ fn pin(revision: u64) -> IndexPin {
 }
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V50).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V51).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     db.execute(
         "INSERT INTO semantic_producers VALUES('producer','1',?1,'semantic','utf8','executable')",
@@ -57,7 +57,7 @@ fn fixture() -> Connection {
     }
     // A retained raw selection: bounded S will catch changed documents up.
     db.execute(
-        "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1)",
+        "INSERT INTO semantic_revision_raw_selections VALUES(?1,'producer',1,?1,NULL,NULL,0)",
         [&key],
     )
     .unwrap();
@@ -276,7 +276,7 @@ fn controlled_fixture() -> (Connection, Vec<serde_json::Value>) {
     use crate::producer::{ProducerName, TrustProfile, profiles, worktree};
     let db = fixture();
     let profile = profiles::row(
-        profiles::Target::Real(ProducerName::ScipPython),
+        profiles::Target::Real(ProducerName::Pyrefly),
         TrustProfile::Restricted,
     )
     .unwrap();
@@ -400,7 +400,7 @@ fn controlled_context_compares_validated_p_not_capture_across_native_moves() {
     write_pending(&db, pin(1), pin(2), "root", &config, &[], &cancel).unwrap();
     write_pending(&db, pin(2), pin(3), "root", &config, &[], &cancel).unwrap();
     let projection = |revision| {
-        semantic_projection_for(&db, pin(revision), "scip-python", "python", "a.py")
+        semantic_projection_for(&db, pin(revision), "pyrefly", "python", "a.py")
             .unwrap()
             .unwrap()
     };

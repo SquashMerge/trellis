@@ -91,6 +91,11 @@ impl SourceReferences {
                     kinds,
                     calls,
                     others,
+                    call_facts,
+                    witnesses,
+                    witness_counts: _,
+                    paths,
+                    path_counts: _,
                 } = sites;
                 json!({
                     "target": match target {
@@ -104,6 +109,14 @@ impl SourceReferences {
                     "kinds": kinds,
                     "calls": calls.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "others": others.iter().map(Site::canonical).collect::<Vec<_>>(),
+                    "witnesses": witnesses.iter().map(Site::canonical).collect::<Vec<_>>(),
+                    "callFacts": call_facts.iter().map(|fact| {
+                        json!([fact.owner, fact.target.as_ref().map(|(key, sid)| json!([key, sid.as_ref()])),
+                            fact.anonymous, fact.ordinal])
+                    }).collect::<Vec<_>>(),
+                    "paths": paths.iter().map(|(path, tally)| {
+                        json!([path.segments, path.star, tally.count, tally.kinds])
+                    }).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -163,10 +176,22 @@ impl Site {
             semantic_metadata,
             gates,
             ordinal,
+            owner_index,
+            anonymous,
+            target_declaration,
+            item,
         } = self;
         let mut value = json!(self);
         value["gates"] = json!(gates);
         value["ordinal"] = json!(ordinal);
+        value["ownerIndex"] = json!(owner_index);
+        value["anonymous"] = json!(anonymous);
+        value["targetDeclaration"] = json!(
+            target_declaration
+                .as_ref()
+                .map(|(key, sid)| json!([key, sid.as_ref()]))
+        );
+        value["item"] = json!(item.as_ref().map(|path| json!([path.segments, path.star])));
         value["basis"] = json!(semantic_metadata.basis_fields().map(|(basis, _)| basis));
         value
     }

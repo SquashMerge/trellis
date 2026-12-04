@@ -27,7 +27,8 @@ RECORD = {"deviatingPairs": 3, "deviatingReferences": 10, "unknownReferences": 5
                                         "src/store.rs": {"src/capture.rs": 6, "src/indexer.rs": 3}},
           "exceptedReferencesByPair": {"src/store.rs": {"src/classes.rs": 4},
                                        "src/testing.rs": {"src/store.rs": 2}},
-          "unknownReferencesBySource": {"src/http.rs": 5, "src/store.rs": 20, "src/testing.rs": 8}}
+          "unknownReferencesBySource": {"src/http.rs": 5, "src/store.rs": 20, "src/testing.rs": 8},
+          "unjudgedCallsBySource": {}}
 UNRELATED = {"src/cli.rs": 15, "src/daemon.rs": 2}
 
 
@@ -64,6 +65,8 @@ RETRY = ("src/testing.rs", "src/store.rs")  # excepted
 
 NATIVE = {"sourceSetId": "source-set:v1:0", "language": "rust", "path": "src/storage.rs",
           "sid": "sid:v1:0"}
+# NATIVE as a rule other than `$layers` keys it (#1266).
+STORAGE_JSON = '{"language":"rust","path":"src/storage.rs"}'
 
 
 def stdlib(package, language="python"):
@@ -73,16 +76,25 @@ def stdlib(package, language="python"):
 
 
 def row(status, references, excepted=False, destination=NATIVE, source="src/http.rs",
-        layer="query"):
-    """An instance from `source`, whose layer is `layer`; None when no layer covers it."""
-    return {"status": status, "referenceCount": references, "excepted": excepted,
-            "target": {**NATIVE, "path": source}, "destination": destination,
-            "sourceLayer": layer}
+        layer="query", rule="$layers", destination_layer=None):
+    """An instance of `rule` from `source`, whose layer is `layer`; None when no layer
+    covers it."""
+    return {"rule": rule, "status": status, "referenceCount": references,
+            "excepted": excepted, "target": {**NATIVE, "path": source},
+            "destination": destination, "sourceLayer": layer,
+            "destinationLayer": destination_layer}
 
 
-def payload(*instances, unassigned=()):
+def npm(package, language="typescript"):
+    """An npm package destination, as `rules check` emits it."""
+    return {"kind": "externalPackage", "sourceSetId": "source-set:v1:0",
+            "language": language, "package": package, "standardLibrary": False}
+
+
+def payload(*instances, unassigned=(), unjudged=()):
     """A `rules check` payload whose counts agree with its instances. `unassigned` names the
-    modules no layer covers; the list also has an external package, as the tool's does."""
+    modules no layer covers; the list also has an external package, as the tool's does.
+    `unjudged` gives (source path, calls) a `within` rule did not judge (#1475)."""
     def count(status):
         return sum(1 for each in instances if each["status"] == status and not each["excepted"])
     return {
@@ -92,6 +104,8 @@ def payload(*instances, unassigned=()):
         "instances": list(instances),
         "partialFiles": [],
         "unassigned": [{**NATIVE, "path": path} for path in unassigned] + [stdlib("os")],
+        "unjudgedCalls": [{"target": {**NATIVE, "path": path}, "calls": calls}
+                          for path, calls in unjudged],
     }
 
 
@@ -337,7 +351,10 @@ class Ratchet(unittest.TestCase):
             "unknownPairs": 1,
             "deviatingReferencesByPair": {"src/http.rs": {"src/storage.rs": 10}},
             "exceptedReferencesByPair": {"src/http.rs": {"src/storage.rs": 5}},
-            "unknownReferencesBySource": {"src/http.rs": 2}, "unlayeredPaths": []}, (2, 0)))
+            "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
+            "unknownReferencesBySource": {"src/http.rs": 2}, "unjudgedCallsBySource": {},
+            "withinSources": [], "unlayeredPaths": [], "unprovedManifests": [],
+        "declarationManifestsByPackage": {}}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
         # #1393, as src/architecture_core/dependencies.rs was: every instance from a file no
@@ -443,6 +460,466 @@ class Ratchet(unittest.TestCase):
             "src/store.rs": {"src/storage.rs": 3}})
         self.assertEqual(measured["unknownReferencesBySource"], {"src/http.rs": 2, "src/cli.rs": 7})
 
+    def test_a_rule_other_than_layers_is_keyed_by_its_rule(self):
+        # #1266: an access-rule deviation on the same file pair as a `$layers` one is a
+        # second pair, kept under its rule, and a `within` pair of one layer too.
+        measured, _ = RR.summarize(payload(
+            row("deviates", 4),
+            row("deviates", 2, rule="db-only-from-storage"),
+            row("deviates", 1, rule="listeners", source="src/a.rs",
+                destination={**NATIVE, "path": "src/b.rs"})))
+        self.assertEqual(measured["deviatingReferencesByPair"],
+                         {"src/http.rs": {"src/storage.rs": 4}})
+        self.assertEqual(measured["deviatingReferencesByRule"], {
+            "db-only-from-storage": {"src/http.rs": {STORAGE_JSON: 2}},
+            "listeners": {"src/a.rs": {'{"language":"rust","path":"src/b.rs"}': 1}}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 7))
+        self.assertEqual(RR.recorded(measured)["unknownReferencesBySource"],
+                         {"src/a.rs": 0, "src/http.rs": 0})
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(record, RR.summarize(payload(
+            *TREE, row("deviates", 4, rule="db-only-from-storage")))[0])
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  new deviating pair: src/http.rs -> {STORAGE_JSON} "
+                      "[rule db-only-from-storage] (4 references)", lines)
+
+    def test_a_layers_pair_replaced_by_a_rule_pair_with_a_look_alike_path_fails(self):
+        # Prime2's #1474 review: a `$layers` deviation to a file named `[a] c.rs` replaced by
+        # rule `a`'s deviation to `c.rs` is a new pair, never the same one.
+        record, _ = RR.summarize(payload(
+            row("deviates", 1, destination={**NATIVE, "path": "[a] c.rs"})))
+        measured, _ = RR.summarize(payload(
+            row("deviates", 1, rule="a", destination={**NATIVE, "path": "c.rs"})))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("  new deviating pair: src/http.rs -> "
+                      '{"language":"rust","path":"c.rs"} [rule a] (1 references)', lines)
+
+    def test_two_named_rules_on_look_alike_paths_are_two_pairs(self):
+        first = row("deviates", 1, rule="a", destination={**NATIVE, "path": "b] c.rs"})
+        second = row("deviates", 1, rule="a] b", destination={**NATIVE, "path": "c.rs"})
+        record, _ = RR.summarize(payload(first))
+        measured, _ = RR.summarize(payload(second))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "fail")
+        both, _ = RR.summarize(payload(first, second))
+        self.assertEqual(len(RR.pairs(both)), 2)
+
+    def test_a_non_production_pair_is_keyed_by_its_rule_beside_an_unknown_layers_pair(self):
+        # #1268: `$non_production` is a rule other than `$layers`, keyed by rule, source and
+        # destination, though its name starts with `$`. Its cross-app `$layers` pair stays
+        # unknown, and it is never a `within` pair: its source is outside the layer.
+        spike = {**NATIVE, "language": "typescript", "path": "spike/helper.ts"}
+        source = "app/web/src/main.ts"
+        deviation = row("deviates", 1, rule="$non_production", source=source,
+                        destination=spike, layer="web", destination_layer="spike")
+        cross_app = row("unknown", 1, source=source, destination=spike, layer="web",
+                        destination_layer="spike")
+        spike_json = '{"language":"typescript","path":"spike/helper.ts"}'
+        measured, (external, _) = RR.summarize(payload(*TREE, deviation, cross_app))
+        self.assertEqual(external, 1)
+        self.assertEqual(measured[RR.BY_RULE], {"$non_production": {source: {spike_json: 1}}})
+        self.assertEqual(measured[RR.BY_SOURCE][source], 1)
+        self.assertEqual(measured[RR.WITHIN], [])
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  new deviating pair: {source} -> {spike_json} "
+                      "[rule $non_production] (1 references)", lines)
+        self.assertEqual(RR.compare(RR.recorded(measured), measured)[0], "equal")
+
+    def test_an_access_rule_row_with_a_package_destination_is_counted(self):
+        # #1266: an access rule judges which sources may use a package, so its rows are
+        # counted with the package; a `$external` or `$layers` package row still is not.
+        measured, (external, _) = RR.summarize(payload(
+            row("deviates", 3, rule="tauri-only-in-ipc", destination=npm("@tauri-apps/api"),
+                source="app/web/src/main.ts"),
+            row("conforms", 1, rule="tauri-only-in-ipc", destination=npm("@tauri-apps/api"),
+                source="app/web/src/ipc/client.ts"),
+            row("deviates", 5, rule="$external", destination=npm("left-pad")),
+            row("conforms", 2, destination=npm("left-pad"))))
+        self.assertEqual(external, 2)
+        self.assertEqual(measured["deviatingReferencesByRule"], {"tauri-only-in-ipc": {
+            "app/web/src/main.ts": {
+                '{"kind":"externalPackage","language":"typescript",'
+                '"package":"@tauri-apps/api","standardLibrary":false}': 3}}})
+        self.assertEqual((measured["comparablePairs"], measured["conformingPairs"]), (2, 1))
+
+    # #1269: Cargo dependency declarations, from a member's crate root to the package.
+    AXUM = {"kind": "externalPackage", "sourceSetId": "source-set:v1:0", "language": "rust",
+            "package": "axum", "standardLibrary": False}
+    AXUM_JSON = ('{"kind":"externalPackage","language":"rust","package":"axum",'
+                 '"standardLibrary":false}')
+
+    def declaration(self, rule="$declarations", status="deviates", layer="query",
+                    source="crates/app/src/lib.rs"):
+        return row(status, 0, rule=rule, destination=self.AXUM, source=source,
+                   layer=layer, destination_layer=layer)
+
+    def declared(self, *instances, manifest="crates/app/Cargo.toml", unproved=()):
+        """`payload` with axum's descriptor citing `manifest`, and `unproved` as the
+        manifests whose declarations were not judged."""
+        measured = payload(*instances)
+        measured["externalPackages"] = [] if manifest is None else [{
+            "identity": self.AXUM, "ecosystem": "cargo",
+            "evidence": [{"kind": "manifest", "path": manifest, "section": "dependencies"}]}]
+        measured["unprovedManifests"] = [{"sourceSetId": "source-set:v1:0", "path": path}
+                                         for path in unproved]
+        return measured
+
+    def test_a_declaration_is_a_rule_pair_with_its_package_and_no_references(self):
+        measured, (external, _) = RR.summarize(self.declared(
+            *TREE, self.declaration(), self.declaration("axum-only-in-daemon"),
+            self.declaration("axum-only-in-daemon", "conforms")))
+        # Neither is left out as an external package; a `$external` row still would be.
+        self.assertEqual(external, 1)
+        self.assertEqual(measured["deviatingReferencesByRule"], {
+            "$declarations": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}},
+            "axum-only-in-daemon": {"crates/app/src/lib.rs": {self.AXUM_JSON: 0}}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (3, 4))
+        # What the pairs need besides the root manifest: the manifests their package's
+        # descriptor cites, once for the package.
+        self.assertEqual(measured["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["crates/app/Cargo.toml"]})
+        # One layer on both ends is no `within` pair: its destination is a package.
+        self.assertEqual(measured["withinSources"], [])
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  new deviating pair: crates/app/src/lib.rs -> {self.AXUM_JSON} "
+                      "[rule $declarations] (0 references)", lines)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, measured)
+            self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
+
+    def test_a_removed_declaration_is_never_lost_coverage(self):
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
+        # The crate root has more unknown references, but the pair recorded none.
+        measured, _ = RR.summarize(self.declared(
+            *TREE, row("unknown", 3, destination=None, source="crates/app/src/lib.rs")))
+        verdict, _ = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "lower")
+        self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
+
+    def lost(self, record, unproved):
+        """compare's verdict and lines for `record` against a tree whose declaration is
+        gone and `unproved` manifests prove nothing, and whether an update is refused."""
+        measured, _ = RR.summarize(self.declared(*TREE, unproved=unproved))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        return verdict, lines, RR.update_refusal(RR.recorded(record), measured, False)[0]
+
+    def test_a_declaration_gone_with_its_manifest_proof_is_lost_coverage(self):
+        # The member's manifest (or the root's, for an inherited entry) stopped parsing, so
+        # the declaration vanished unjudged; that is no fix.
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
+        for manifest in ("crates/app/Cargo.toml", "Cargo.toml"):
+            verdict, lines, refused = self.lost(record, (manifest,))
+            self.assertEqual((verdict, refused), ("fail", True), manifest)
+            self.assertIn(f"  crates/app/src/lib.rs -> {self.AXUM_JSON} [rule $declarations]: "
+                          "deviating references recorded 0, measured 0; Cargo manifests it "
+                          f"needs newly prove nothing: {manifest}", lines)
+        # A manifest the pair does not need says nothing about it: the removal is a fix.
+        self.assertEqual(self.lost(record, ("crates/other/Cargo.toml",))[:1], ("lower",))
+
+    def test_a_crate_root_outside_its_member_directory_still_needs_its_manifest(self):
+        # `crates/app/Cargo.toml` has `[lib] path = "../shared/lib.rs"`: the pair's source
+        # is no descendant of the manifest's directory, but the pair still needs it.
+        source = "crates/shared/lib.rs"
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration(source=source)))
+        self.assertEqual(record["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["crates/app/Cargo.toml"]})
+        verdict, lines, refused = self.lost(record, ("crates/app/Cargo.toml",))
+        self.assertEqual((verdict, refused), ("fail", True))
+        self.assertIn(f"  {source} -> {self.AXUM_JSON} [rule $declarations]: deviating "
+                      "references recorded 0, measured 0; Cargo manifests it needs newly "
+                      "prove nothing: crates/app/Cargo.toml", lines)
+
+    def test_without_recorded_prerequisites_any_unproved_manifest_is_lost_coverage(self):
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
+        record = RR.recorded(record)
+        del record["declarationManifestsByPackage"]
+        measured, _ = RR.summarize(self.declared(*TREE, unproved=("crates/other/Cargo.toml",)))
+        self.assertEqual(RR.compare(record, measured)[0], "fail")
+
+    def test_an_unproved_manifest_already_recorded_is_no_new_loss(self):
+        unproved = ("crates/app/Cargo.toml",)
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration(), unproved=unproved))
+        self.assertEqual(RR.recorded(record)["unprovedManifests"], list(unproved))
+        self.assertEqual(self.lost(record, unproved)[:1], ("lower",))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, record)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
+        # A record with none keeps neither key, so an older record reads as before.
+        clean, _ = RR.summarize(payload(*TREE))
+        self.assertNotIn("unprovedManifests", RR.recorded(clean))
+        self.assertNotIn("declarationManifestsByPackage", RR.recorded(clean))
+
+    def test_a_package_citing_no_manifest_is_recorded_as_any(self):
+        # Attribution is absent: the record says so (null), never root-only, so any newly
+        # unproved manifest makes the gone pair lost coverage.
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration(), manifest=None))
+        self.assertEqual(record["declarationManifestsByPackage"], {self.AXUM_JSON: None})
+        self.assertEqual(self.lost(record, ("crates/other/Cargo.toml",))[:1], ("fail",))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, record)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
+
+    def test_prerequisite_data_and_work_grow_linearly_with_members_sharing_a_package(self):
+        # N members each declare axum: the descriptor cites N manifests. The record keeps
+        # them once for the package, and the bookkeeping visits each once: when it is
+        # recorded, and when a removal is judged against unproved manifests.
+        for members in (16, 32, 64):
+            manifests = [f"crates/m{n}/Cargo.toml" for n in range(members)]
+            measured = self.declared(*TREE, *(self.declaration(source=f"crates/m{n}/src/lib.rs")
+                                              for n in range(members)))
+            measured["externalPackages"][0]["evidence"] = [
+                {"kind": "manifest", "path": path, "section": "dependencies"}
+                for path in manifests]
+            RR.PREREQUISITE_VISITS[0] = 0
+            record, _ = RR.summarize(measured)
+            self.assertEqual(RR.PREREQUISITE_VISITS[0], members)
+            needs = RR.recorded(record)["declarationManifestsByPackage"]
+            self.assertEqual(sum(len(paths) for paths in needs.values()), members)
+            # A clean removal from every member, with no unproved manifest: a notice, and no
+            # prerequisite is read.
+            gone, _ = RR.summarize(self.declared(*TREE))
+            RR.PREREQUISITE_VISITS[0] = 0
+            self.assertEqual(RR.compare(RR.recorded(record), gone)[0], "lower")
+            self.assertEqual(RR.PREREQUISITE_VISITS[0], 0)
+            # A dirty removal, an unrelated manifest unproved: still a notice, and the
+            # package's list is read once.
+            dirty, _ = RR.summarize(self.declared(*TREE, unproved=("tools/x/Cargo.toml",)))
+            RR.PREREQUISITE_VISITS[0] = 0
+            self.assertEqual(RR.compare(RR.recorded(record), dirty)[0], "lower")
+            self.assertEqual(RR.PREREQUISITE_VISITS[0], members)
+
+    def test_an_excepted_access_pair_joins_the_excepted_map(self):
+        # #1266: an excepted access-rule pair is checked for lost coverage like a
+        # `$layers` one.
+        tree = (*TREE, row("deviates", 2, excepted=True, rule="listeners",
+                           source="src/testing.rs"))
+        record, _ = RR.summarize(payload(*tree))
+        self.assertEqual(record["exceptedReferencesByRule"],
+                         {"listeners": {"src/testing.rs": {STORAGE_JSON: 2}}})
+        self.assertEqual(RR.recorded(record)["unknownReferencesBySource"],
+                         {"src/http.rs": 2, "src/testing.rs": 0})
+        measured, _ = RR.summarize(payload(
+            *TREE, row("unknown", 2, destination=None, source="src/testing.rs")))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertEqual(lines[1], f"  src/testing.rs -> {STORAGE_JSON} [rule listeners] "
+                         "(excepted): excepted references recorded 2, measured 0; unknown "
+                         "references from src/testing.rs: recorded 0, measured 2 (+2)")
+
+    # #1475: a `within` pair of the `listeners` layer, src/a.rs -> src/b.rs.
+    def within(self, references, excepted=False):
+        return row("deviates", references, excepted=excepted, rule="quiet", source="src/a.rs",
+                   destination={**NATIVE, "path": "src/b.rs"}, layer="listeners",
+                   destination_layer="listeners")
+
+    WITHIN_PAIR = ("quiet", "src/a.rs", '{"language":"rust","path":"src/b.rs"}')
+
+    def test_a_within_pair_records_its_sources_calls_not_judged(self):
+        measured, _ = RR.summarize(payload(
+            *TREE, self.within(2), row("deviates", 3, rule="db-only-from-storage"),
+            unjudged=(("src/a.rs", 1), ("src/c.rs", 4))))
+        self.assertEqual(measured["unjudgedCallsBySource"], {"src/a.rs": 1, "src/c.rs": 4})
+        # Only the source of a `within` pair is recorded: not src/http.rs, whose rule
+        # pair is between layers, and not src/c.rs, which has no pair.
+        self.assertEqual(RR.recorded(measured)["unjudgedCallsBySource"], {"src/a.rs": 1})
+
+    def test_a_within_pair_whose_calls_become_unproven_is_lost_coverage(self):
+        # The pair's calls were judged; its binding went stale, so its one call is not
+        # judged any more and the pair is gone. No reference became unknown.
+        record, _ = RR.summarize(payload(*TREE, self.within(1)))
+        self.assertEqual(RR.recorded(record)["unjudgedCallsBySource"], {"src/a.rs": 0})
+        measured, _ = RR.summarize(payload(*TREE, unjudged=(("src/a.rs", 1),)))
+        self.assertEqual(measured["unknownReferences"], record["unknownReferences"])
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("lost coverage", lines[0])
+        self.assertEqual(lines[1], '  src/a.rs -> {"language":"rust","path":"src/b.rs"} '
+                         "[rule quiet]: deviating references recorded 1, measured 0; calls "
+                         "not judged from src/a.rs: recorded 0, measured 1 (+1)")
+        refused, lines = RR.update_refusal(RR.recorded(record), measured, False)
+        self.assertTrue(refused)
+        self.assertIn("more calls not judged", lines[1])
+        self.assertFalse(RR.update_refusal(RR.recorded(record), measured, True)[0])
+
+    def test_a_within_pair_with_fewer_judged_calls_on_more_not_judged_is_lost_coverage(self):
+        record, _ = RR.summarize(payload(*TREE, self.within(3), unjudged=(("src/a.rs", 2),)))
+        measured, _ = RR.summarize(payload(*TREE, self.within(2), unjudged=(("src/a.rs", 3),)))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("calls not judged from src/a.rs: recorded 2, measured 3 (+1)", lines[1])
+        # With both rises, the line names both.
+        measured, _ = RR.summarize(payload(
+            *TREE, self.within(2), row("unknown", 1, destination=None, source="src/a.rs"),
+            unjudged=(("src/a.rs", 3),)))
+        lines = RR.compare(RR.recorded(record), measured)[1]
+        self.assertTrue(lines[1].endswith("unknown references from src/a.rs: recorded 0, "
+                                          "measured 1 (+1); calls not judged from src/a.rs: "
+                                          "recorded 2, measured 3 (+1)"), lines[1])
+
+    def test_an_excepted_within_pair_whose_calls_become_unproven_is_lost_coverage(self):
+        record, _ = RR.summarize(payload(*TREE, self.within(1, excepted=True)))
+        self.assertEqual(RR.recorded(record)["unjudgedCallsBySource"], {"src/a.rs": 0})
+        measured, _ = RR.summarize(payload(*TREE, unjudged=(("src/a.rs", 1),)))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("[rule quiet] (excepted): excepted references recorded 1, measured 0; "
+                      "calls not judged from src/a.rs", lines[1])
+
+    def test_unchanged_calls_not_judged_stay_equal(self):
+        tree = (*TREE, self.within(2))
+        record, _ = RR.summarize(payload(*tree, unjudged=(("src/a.rs", 5),)))
+        measured, _ = RR.summarize(payload(*tree, unjudged=(("src/a.rs", 5), ("src/c.rs", 1))))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "equal")
+        # A fall in the pair on unchanged or fewer calls not judged is progress, a notice.
+        for calls in (5, 4):
+            measured, _ = RR.summarize(payload(*TREE, self.within(1),
+                                               unjudged=(("src/a.rs", calls),)))
+            self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
+    def test_more_calls_not_judged_without_a_fall_is_a_notice(self):
+        record, _ = RR.summarize(payload(*TREE, self.within(2)))
+        measured, _ = RR.summarize(payload(*TREE, self.within(2), unjudged=(("src/a.rs", 3),)))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "lower")
+        self.assertIn("  calls not judged from src/a.rs: recorded 0, measured 3", lines)
+
+    def test_calls_not_judged_never_make_a_layers_pair_lost_coverage(self):
+        # src/a.rs has a `within` pair and a `$layers` deviation; the `$layers` one falls
+        # while calls not judged rise, which says nothing about a `$layers` pair.
+        layers = row("deviates", 2, source="src/a.rs", destination={**NATIVE, "path": "src/x.rs"})
+        record, _ = RR.summarize(payload(*TREE, self.within(1), layers))
+        measured, _ = RR.summarize(payload(*TREE, self.within(1), unjudged=(("src/a.rs", 4),)))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
+    # #1273: two files that both call `GET /api/items/{id}` under `[[centralize]]`.
+    ENDPOINT = {"kind": "endpoint", "method": "GET", "pathTemplate": "/api/items/{id}"}
+    ENDPOINT_JSON = '{"kind":"endpoint","method":"GET","pathTemplate":"/api/items/{id}"}'
+
+    def owner(self, source, references, status="deviates"):
+        return row(status, references, rule="one-owner", source=source,
+                   destination=self.ENDPOINT, layer=None)
+
+    def test_an_endpoint_pair_is_keyed_by_its_method_and_template(self):
+        measured, _ = RR.summarize(payload(*TREE, self.owner("web/a.js", 2),
+                                           self.owner("web/b.js", 1)))
+        self.assertEqual(measured["deviatingReferencesByRule"]["one-owner"],
+                         {"web/a.js": {self.ENDPOINT_JSON: 2},
+                          "web/b.js": {self.ENDPOINT_JSON: 1}})
+        # A resource is no module: neither external nor a `within` pair.
+        self.assertEqual(measured["withinSources"], [])
+
+    def test_a_resource_pair_that_falls_on_a_partners_unknown_rise_is_lost_coverage(self):
+        # web/b.js's call became unresolved: web/a.js's deviation is gone with it, though
+        # web/a.js has no more unknown references.
+        record, _ = RR.summarize(payload(*TREE, self.owner("web/a.js", 2),
+                                         self.owner("web/b.js", 1)))
+        measured, _ = RR.summarize(payload(
+            *TREE, self.owner("web/a.js", 2, status="conforms"),
+            row("unknown", 1, rule="one-owner", source="web/b.js", destination=None,
+                layer=None)))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("lost coverage", lines[0])
+        self.assertIn(f"  web/a.js -> {self.ENDPOINT_JSON} [rule one-owner]: deviating "
+                      "references recorded 2, measured 0; unknown references from web/b.js: "
+                      "recorded 0, measured 1 (+1)", lines)
+        self.assertIn(f"  web/b.js -> {self.ENDPOINT_JSON} [rule one-owner]: deviating "
+                      "references recorded 1, measured 0; unknown references from web/b.js: "
+                      "recorded 0, measured 1 (+1)", lines)
+
+    def test_a_resource_pair_that_falls_with_no_owner_rise_is_a_notice(self):
+        # The second caller moved into web/a.js: the deviation is really fixed.
+        record, _ = RR.summarize(payload(*TREE, self.owner("web/a.js", 2),
+                                         self.owner("web/b.js", 1)))
+        measured, _ = RR.summarize(payload(
+            *TREE, self.owner("web/a.js", 3, status="conforms"),
+            row("unknown", 1, destination=None, source="web/c.js")))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
+    def test_an_access_only_endpoint_pair_that_falls_on_unresolved_calls_is_lost_coverage(self):
+        # #1500 review: with no `[[centralize]]`, a forbidden caller whose call became
+        # unreadable leaves no unknown row; its unresolved endpoint calls are its source's
+        # unknown evidence.
+        access = row("deviates", 1, rule="items-via-api", source="web/page.js",
+                     destination=self.ENDPOINT, layer="web")
+        record, _ = RR.summarize({**payload(*TREE, access), "unresolvedEndpointCalls": []})
+        measured, _ = RR.summarize({**payload(*TREE), "unresolvedEndpointCalls": [
+            {"target": {**NATIVE, "path": "web/page.js"}, "calls": 1}]})
+        # The calls are no instance, so no total counts them.
+        self.assertEqual(measured["unknownReferences"], record["unknownReferences"])
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn(f"  web/page.js -> {self.ENDPOINT_JSON} [rule items-via-api]: deviating "
+                      "references recorded 1, measured 0; unknown references from "
+                      "web/page.js: recorded 0, measured 1 (+1)", lines)
+        refused, _ = RR.update_refusal(RR.recorded(record), measured, False)
+        self.assertTrue(refused)
+
+    def test_a_module_pairs_partner_never_counts(self):
+        # Only resource pairs share their deviation; another source of a module pair of
+        # the same rule says nothing about this one.
+        destination = {**NATIVE, "path": "src/db.rs"}
+        record, _ = RR.summarize(payload(
+            *TREE, row("deviates", 2, rule="db", source="src/a.rs", destination=destination),
+            row("deviates", 1, rule="db", source="src/c.rs", destination=destination)))
+        measured, _ = RR.summarize(payload(
+            *TREE, row("deviates", 1, rule="db", source="src/c.rs", destination=destination),
+            row("unknown", 1, destination=None, source="src/c.rs")))
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+
+    # #1267: a production file no layer covers, under `unassigned = "forbid"`.
+    UNASSIGNED = row("deviates", 0, rule="$unassigned", source="src/new.rs", destination=None,
+                     layer=None)
+
+    def test_an_unassigned_file_is_a_rule_pair_with_a_null_destination(self):
+        measured, _ = RR.summarize(payload(*TREE, self.UNASSIGNED, unassigned=["src/new.rs"]))
+        self.assertEqual(measured["deviatingReferencesByRule"],
+                         {"$unassigned": {"src/new.rs": {"null": 0}}})
+        self.assertEqual((measured["deviatingPairs"], measured["deviatingReferences"]), (2, 4))
+        self.assertEqual(measured["unlayeredPaths"], ["src/new.rs"])
+        record, _ = RR.summarize(payload(*TREE))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("  new deviating pair: src/new.rs -> null [rule $unassigned] "
+                      "(0 references)", lines)
+        self.assertIn("  no layer of .trellis/rules.toml covers src/new.rs", lines)
+        # The record keeps it, and the same measurement holds against it.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, measured)
+            self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
+
+    def test_a_gone_unassigned_file_is_a_named_notice_never_lost_coverage(self):
+        # Mapping the file to a layer removes the instance; its references, now judged or
+        # unknown, never make it lost coverage, since it recorded none.
+        record, _ = RR.summarize(payload(*TREE, self.UNASSIGNED, unassigned=["src/new.rs"]))
+        measured, _ = RR.summarize(payload(
+            *TREE, row("unknown", 3, destination=None, source="src/new.rs")))
+        verdict, lines = RR.compare(RR.recorded(record), measured)
+        self.assertEqual(verdict, "lower")
+        self.assertIn("  src/new.rs -> null [rule $unassigned]: deviating references "
+                      "recorded 0, measured 0 (gone)", lines)
+        self.assertIn("  deviatingPairs: recorded 2, measured 1", lines)
+        self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
+
+    def test_the_record_with_rule_pairs_round_trips(self):
+        measured, _ = RR.summarize(payload(
+            *TREE, row("deviates", 2, rule="db-only-from-storage"),
+            row("deviates", 1, excepted=True, rule="listeners", source="src/testing.rs"),
+            self.within(1), unjudged=(("src/a.rs", 2), ("src/c.rs", 1))))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, measured)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(measured))
+            self.assertEqual(RR.compare(RR.read_record(path), measured)[0], "equal")
+
     def test_counts_that_disagree_with_the_instances_are_refused(self):
         measured = payload(*TREE)
         measured["counts"]["comparable"] += 1
@@ -546,7 +1023,8 @@ class Ratchet(unittest.TestCase):
             written = json.loads(path.read_text())
             self.assertEqual(list(written), ["schemaVersion", "population", "rule", "measurement", *RR.KEYS,
                                              "deviatingReferencesByPair", "exceptedReferencesByPair",
-                                             "unknownReferencesBySource"])
+                                             "deviatingReferencesByRule", "exceptedReferencesByRule",
+                                             "unknownReferencesBySource", "unjudgedCallsBySource"])
             self.assertIn("externalPackage", written["population"])
             self.assertIn("synthetic cohort templates", written["population"])
             self.assertIn("--accept-unknown-rise", written["rule"])
@@ -570,7 +1048,18 @@ class Ratchet(unittest.TestCase):
                          if key != "unknownReferencesBySource"},
                         {**written, "unknownReferencesBySource": {"src/store.rs": 20,
                                                                   "src/http.rs": 5}},
-                        {**written, "exceptedReferencesByPair": {"src/testing.rs": {"src/store.rs": -1}}}):
+                        {**written, "exceptedReferencesByPair": {"src/testing.rs": {"src/store.rs": -1}}},
+                        # #1266: the rule maps are required and nested by rule.
+                        {key: value for key, value in written.items()
+                         if key != "deviatingReferencesByRule"},
+                        {**written, "deviatingReferencesByRule": {"src/a.rs": {"x": 1}}},
+                        # #1475: version 7 had no calls not judged; they are required,
+                        # and only for the source of a pair of a rule other than $layers.
+                        {**written, "schemaVersion": 7},
+                        {key: value for key, value in written.items()
+                         if key != "unjudgedCallsBySource"},
+                        {**written, "unjudgedCallsBySource": {"src/http.rs": 1}},
+                        {**written, "unjudgedCallsBySource": {"src/cli.rs": -1}}):
                 path.write_text(json.dumps(old))
                 with self.assertRaisesRegex(RR.Failed, "--update"):
                     RR.read_record(path)
@@ -685,6 +1174,17 @@ class NightlyClassifier(unittest.TestCase):
                          {"record-exceeded"})
         lost = {"pairs": {STORAGE: 0}, "unknown": {"src/http.rs": 6}}
         self.assertEqual(self.outcomes(self.compared(**lost)), {"lost-coverage"})
+        # #1475: a `within` pair that fell on more calls not judged.
+        within = ("quiet", "src/a.rs", "src/b.rs")
+        record = {**RECORD, "deviatingReferencesByRule": {"quiet": {"src/a.rs": {"src/b.rs": 1}}},
+                  "unknownReferencesBySource": {**RECORD["unknownReferencesBySource"],
+                                                "src/a.rs": 0},
+                  "unjudgedCallsBySource": {"src/a.rs": 0}}
+        measured = {**record, "deviatingReferencesByRule": {},
+                    "unjudgedCallsBySource": {"src/a.rs": 1}}
+        self.assertEqual(RR.pairs(record)[within], 1)
+        log = "\n".join(RR.compare(record, measured)[1])
+        self.assertEqual(self.outcomes(log), {"lost-coverage"})
         self.assertEqual(self.outcomes(self.compared(**lost, partialFiles=2)),
                          {"record-exceeded", "lost-coverage"})
         # The nightly summary is the log's last 40 lines, cut at 600 characters: the

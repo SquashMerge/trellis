@@ -10,6 +10,8 @@ use super::failure;
 use super::import::{self, ImportOutcome, ImportScheduler};
 use super::plan::{self, PlanRequest, Prepared};
 use super::profiles::{self, Stub};
+use super::resident::{self, AcquireRequest, Refusal, ResidentLease, ResidentOwner, ServerIo};
+use super::resident_use::{self, Mode, Op, Reply};
 use super::state::{
     BUILD_DATA_MAX_BYTES, BuildDataStage, BuildDataStep, DaemonIdentity, RunOrigin, RunRecord,
     RunState, StateDir, SweepReport, now_millis,
@@ -97,6 +99,8 @@ pub struct RunRequest {
     pub plan_sha256: String,
     pub origin: RunOrigin,
     pub supersede: Option<SupersedeToken>,
+    /// The run must emit a full batch, never a delta: a periodic full reconciliation (#1416).
+    pub full: bool,
 }
 
 impl RunRequest {
@@ -115,6 +119,7 @@ impl RunRequest {
             plan_sha256: hash,
             origin: RunOrigin::Manual,
             supersede: None,
+            full: false,
         })
     }
 
@@ -125,6 +130,7 @@ impl RunRequest {
             plan_sha256,
             origin: RunOrigin::Auto,
             supersede: Some(token),
+            full: false,
         }
     }
 }
@@ -155,6 +161,9 @@ pub struct RunContext<'a> {
     pub store: &'a Store,
     pub scheduler: &'a dyn ImportScheduler,
     pub stub: Option<&'a Stub>,
+    /// The checkout's resident servers, for an automatic run (#1420, #1417). A manual run has
+    /// none: it is always a batch run.
+    pub resident: Option<&'a ResidentOwner>,
 }
 
 /// Why the cancel flag was raised.
@@ -187,6 +196,10 @@ struct ActiveRun {
     created_at: u64,
     origin: RunOrigin,
     supersede: Option<SupersedeToken>,
+    /// The run emits a full batch, never a delta (#1416 reconciliation). Only the test-support
+    /// stand-in forms deltas until a delta producer exists (#1417).
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+    full: bool,
     /// Read by the worktree writer, the monitor loop and the snapshot preflight.
     cancel: Arc<AtomicBool>,
     control: Mutex<Control>,
@@ -305,6 +318,8 @@ struct Finish {
     error_code: Option<String>,
     import: Option<ImportOutcome>,
     diagnostics: Option<Diagnostics>,
+    /// An imported TypeScript run's coverage (#1511).
+    coverage: Option<crate::producer_records::Coverage>,
 }
 
 impl Finish {
@@ -315,6 +330,7 @@ impl Finish {
             error_code: Some(code.into()),
             import: None,
             diagnostics: None,
+            coverage: None,
         }
     }
 
@@ -426,9 +442,78 @@ pub fn sweep_state(store: &Store, keep_pickups: bool) -> Option<SweepReport> {
 struct Run<'a> {
     ctx: &'a RunContext<'a>,
     prepared: &'a Prepared,
+    /// The declared environment of the run's plan request, which the approval template binds.
+    environment: &'a super::detect::Environment,
     active: &'a Arc<ActiveRun>,
     dir: PathBuf,
     recorder: Recorder<'a>,
+}
+
+/// What a producer phase handed to batch writing.
+struct Produced {
+    /// The batch command's process diagnostics; `None` for a resident use.
+    diagnostics: Option<Diagnostics>,
+    /// The artifact is frozen into a snapshot only Trellis writes (#624).
+    frozen: bool,
+    /// The artifact came from this resident driver: its entry joins `generation.runtime`.
+    driver: Option<resident_use::Driver>,
+    delta: Option<batch::DeltaSpec>,
+}
+
+/// How a resident attempt ended.
+enum Used {
+    /// The use produced an artifact. The lease is held until the batch is published: the server
+    /// is kept only when what it emitted actually published.
+    Produced(Box<(Produced, ResidentLease)>),
+    /// The producer may not keep a server: the run is an ordinary batch run, with no note.
+    NotRetained,
+    /// The run falls back to the batch command (#1417 ruling 7), with this note.
+    Fallback(String),
+    /// The run itself failed while it held the server, for this typed error.
+    Error(anyhow::Error),
+    Cancelled,
+    /// rust-analyzer's inputs changed: the server was stopped, and the run starts another.
+    Restart,
+}
+
+/// How the leased part of a use ended.
+enum Driven {
+    Produced(Box<Produced>),
+    /// The run was cancelled mid-use; `kept` when the server acknowledged the cancel in time.
+    Cancelled {
+        kept: bool,
+    },
+    /// rust-analyzer's server loaded inputs this revision changed (#1419 Q7).
+    InputsChanged,
+}
+
+/// Where a resident use stages its artifact before it becomes the run's `out/`.
+const RESIDENT_STAGING: &str = "out.resident";
+
+/// Test-support fault in the resident handoff: an untyped failure, so the run falls back.
+fn resident_fault(variable: &str) -> Result<()> {
+    ensure!(!test_flag(variable), "resident: injected {variable}");
+    Ok(())
+}
+
+/// Typed errors of the run's own state that end a resident use without blaming the server.
+const RUN_ERRORS: [&str; 6] = [
+    "stale_basis",
+    "storage_busy",
+    "index_not_ready",
+    "rebuild_in_progress",
+    "capture_unavailable",
+    ROOT_CHANGED,
+];
+
+/// How one exchange with a leased server ended.
+enum Exchanged {
+    /// The server's reply; `Reply::Cancelled` when it acknowledged an in-band cancel.
+    Done(Reply),
+    /// The run was cancelled and the server stopped to end the use.
+    Cancelled,
+    /// The run was cancelled before the request was sent.
+    NotSent,
 }
 
 /// The in-memory copy of `run.json`, written whole at every transition.
@@ -461,6 +546,7 @@ impl Run<'_> {
                 ),
                 import: None,
                 diagnostics: None,
+                coverage: None,
             },
             _ => Finish {
                 state: RunState::Cancelled,
@@ -468,6 +554,7 @@ impl Run<'_> {
                 error_code: Some("cancelled".to_owned()),
                 import: None,
                 diagnostics: None,
+                coverage: None,
             },
         };
         match diagnostics {
@@ -621,6 +708,45 @@ impl Run<'_> {
         if self.cancelled() {
             return Ok(self.cancel_finish(None));
         }
+        // An automatic run of a producer with a resident row uses its server when the
+        // configuration keeps one (#1420, #1417), and falls back to the batch command when the
+        // server refuses or a use fails (owner ruling 7).
+        if let Some(owner) = self.ctx.resident
+            && self.active.origin == RunOrigin::Auto
+            && resident::has_resident_row(row.target)
+        {
+            let driver = resident_use::driver(&row, &prepared.pin);
+            let note = if !resident_use::serves(&row, &prepared.settings) {
+                Some(resident_use::PROJECT_REFERENCES.to_owned())
+            } else if let Err(note) = driver {
+                // rust-analyzer without a qualified driver keeps its batch command (#1419).
+                Some(note.to_owned())
+            } else if let Ok(driver) = driver {
+                match self.use_resident(owner, &driver) {
+                    Used::Produced(used) => {
+                        let (produced, lease) = *used;
+                        let published = self.publish(produced);
+                        self.settle_lease(lease, &published);
+                        return published;
+                    }
+                    Used::Cancelled => return Ok(self.cancel_finish(None)),
+                    Used::Error(error) => return Ok(self.finish_from_error(&error, None)),
+                    Used::NotRetained => None,
+                    Used::Fallback(note) => Some(note),
+                    // `use_resident` restarts at most once and reports what came of it.
+                    Used::Restart => None,
+                }
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                self.recorder
+                    .update(|record| record.resident = Some(note))?;
+            }
+            if self.cancelled() {
+                return Ok(self.cancel_finish(None));
+            }
+        }
         let baseline = store.index_baseline()?;
         let materialized = store.with_native_reader(baseline, |reader| {
             ensure!(
@@ -634,6 +760,17 @@ impl Run<'_> {
         }
         for name in ["home", "tmp", "out", "logs"] {
             private_dir(&self.dir.join(name))?;
+        }
+        // The Trellis-owned build tool homes a trusted scip-java run shares (#1510).
+        for dir in profiles::created_caches(&row, &prepared.declared) {
+            if let Err(error) = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+            {
+                let error = anyhow::Error::new(error).context(format!("create {}", dir.display()));
+                return Ok(self.finish_from_error(&error, None));
+            }
         }
         if !command.bin_links.is_empty() {
             worktree::write_bin_links(&self.dir, &command.bin_links)?;
@@ -767,7 +904,8 @@ impl Run<'_> {
             }
             Ending::Exited => {}
         }
-        if diagnostics.exit.code != Some(0) {
+        let exit = diagnostics.exit.code;
+        if !exit.is_some_and(|code| profiles::exit_writes_index(&row, code)) {
             let code = if failure::node_heap_exhausted(&self.active.producer, &diagnostics) {
                 format!("producer_failed: {}", failure::NODE_HEAP_EXHAUSTED)
             } else {
@@ -775,8 +913,14 @@ impl Run<'_> {
             };
             return Ok(Finish::failed("producer_failed", code).with(&diagnostics));
         }
-        let artifact_present =
-            fs::symlink_metadata(self.dir.join(ARTIFACT_PATH)).is_ok_and(|meta| meta.is_file());
+        let artifact = self.dir.join(ARTIFACT_PATH);
+        let artifact_present = fs::symlink_metadata(&artifact).is_ok_and(|meta| meta.is_file());
+        // A non-zero exit that writes an index (Pyrefly's type errors, #1506) is a success
+        // only with an index that names a document; an error of the producer's own with the
+        // same exit leaves none, or only the index's metadata.
+        if exit != Some(0) && !(artifact_present && batch::names_a_document(&artifact)) {
+            return Ok(Finish::failed("producer_failed", "producer_failed").with(&diagnostics));
+        }
         if !artifact_present {
             return Ok(
                 Finish::failed("producer_output_missing", "producer_output_missing")
@@ -784,18 +928,600 @@ impl Run<'_> {
             );
         }
 
-        if !self.transition(RunState::WritingBatch)? {
-            return Ok(self.cancel_finish(Some(&diagnostics)));
-        }
         // A group not proven empty may still hold a producer process that rewrites
         // `out/index.scip`: the batch then names a snapshot only Trellis writes, admitted in
         // full before the queue accepts it (owner ruling 2026-11-02, #624).
         let frozen = group_status != GroupStatus::Empty;
-        let generation = batch::run_generation(
-            &profiles::run_generation(&row, &prepared.resolution),
+        // No producer's batch command emits deltas (#1416); the test-support stand-in can ask
+        // for one.
+        #[cfg(feature = "test-support")]
+        let delta = if self.active.full || row.target != profiles::Target::Stub {
+            None
+        } else {
+            stub_delta(store, &self.dir, &self.active.producer)
+        };
+        #[cfg(not(feature = "test-support"))]
+        let delta = None;
+        self.publish(Produced {
+            diagnostics: Some(diagnostics),
+            frozen,
+            driver: None,
+            delta,
+        })
+    }
+
+    /// The run's resident attempt. rust-analyzer's server is stopped and started again once
+    /// when its inputs (manifests, lockfile, settings) changed since it loaded them (#1419 Q7).
+    fn use_resident(&mut self, owner: &ResidentOwner, driver: &resident_use::Driver) -> Used {
+        match self.use_resident_once(owner, driver, false) {
+            Used::Restart => match self.use_resident_once(owner, driver, true) {
+                Used::Restart => {
+                    Used::Fallback("resident: failed (inputs changed after a restart)".to_owned())
+                }
+                used => used,
+            },
+            used => used,
+        }
+    }
+
+    /// One resident attempt: lease the producer's server, bring its worktree to the run's
+    /// revision, ask for a delta or a full emission, and move the artifact into the run. Every
+    /// failure after the lease fails it, which discards the server; the run then falls back.
+    fn use_resident_once(
+        &mut self,
+        owner: &ResidentOwner,
+        driver: &resident_use::Driver,
+        restarted: bool,
+    ) -> Used {
+        let prepared = self.prepared;
+        let row = prepared.row;
+        let limits = plan::effective_limits(prepared.limits);
+        let key_command = match resident_use::command(
+            &row,
+            &prepared.resolution,
+            &prepared.declared,
+            self.ctx.stub,
+            &prepared.pin,
+            &prepared.rules,
+            resident_use::SERVER_PLACEHOLDER,
+            prepared.limits.memory_mib,
+            driver,
+        ) {
+            Ok(command) => command,
+            Err(error) => return Used::Fallback(resident_failed(&error)),
+        };
+        let template = plan::template_sha256(prepared, self.environment);
+        let trust = match row.trust {
+            TrustProfile::Restricted => "restricted",
+            TrustProfile::Trusted => "trusted",
+        };
+        let argv: Vec<OsString> = key_command.argv.iter().map(OsString::from).collect();
+        let key = resident::server_key(&template, trust, &argv, &key_command.env);
+        let prepare = {
+            let store = self.ctx.store.clone();
+            let rules = prepared.rules.clone();
+            let resolution = prepared.resolution.clone();
+            let declared = prepared.declared.clone();
+            let stub = self.ctx.stub.cloned();
+            let pin = prepared.pin.clone();
+            let memory_mib = prepared.limits.memory_mib;
+            let revision = self.active.source_revision.clone();
+            let cancel = self.active.cancel.clone();
+            let driver = driver.clone();
+            let build_data = plan::build_data_key(prepared);
+            Box::new(move |dir: &Path| -> Result<ProducerSpec> {
+                resident_use::prepare_dirs(dir, &driver)?;
+                // A moved head or a busy store here is the run's own typed error, not a
+                // failure of a server that never started (#1417 review).
+                let synced = (|| {
+                    test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_PREPARE_SOCKET");
+                    if test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PREPARE") {
+                        anyhow::bail!(
+                            "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PREPARE"
+                        );
+                    }
+                    store.with_native_reader(store.index_baseline()?, |reader| {
+                        ensure!(
+                            reader.header()?.revision.id == revision,
+                            "stale_basis: head revision changed"
+                        );
+                        worktree::sync_server(
+                            reader,
+                            &rules,
+                            dir,
+                            None,
+                            row.target.languages(),
+                            &revision,
+                            &cancel,
+                        )
+                    })
+                })()
+                .map_err(|error| {
+                    let (class, line) = typed_code(&error);
+                    if RUN_ERRORS.contains(&class.as_str()) {
+                        anyhow::Error::new(resident::RunStateError(line))
+                    } else {
+                        error
+                    }
+                })?;
+                resident_use::write_manifest(dir, &synced.manifest)?;
+                // The build data a run or a server kept, as this server's `target/` (#1419
+                // A5). Any fault leaves the server cold, never on a `target/` a failed take
+                // may have left.
+                if let Some(key) = &build_data {
+                    let target = dir.join("target");
+                    let (roots, identity) = store.state_topology();
+                    let taken = StateDir::open(roots, identity).and_then(|state| {
+                        state.take_build_data(row.target.name(), key, &target, &build_data_fault)
+                    });
+                    if let Err(error) = taken {
+                        let _ =
+                            writeln_stderr(&format!("resident build data not reused: {error:#}"));
+                        if fs::symlink_metadata(&target).is_ok() {
+                            fs::remove_dir_all(&target)
+                                .context("remove an uncertain build-data target")?;
+                        }
+                    }
+                }
+                let text = dir
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid_request: non-UTF8 server directory"))?;
+                let command = resident_use::command(
+                    &row,
+                    &resolution,
+                    &declared,
+                    stub.as_ref(),
+                    &pin,
+                    &rules,
+                    text,
+                    memory_mib,
+                    &driver,
+                )?;
+                Ok(ProducerSpec {
+                    argv: command.argv.iter().map(OsString::from).collect(),
+                    cwd: dir.join("worktree"),
+                    env: command.env,
+                    artifact: dir.join("out"),
+                    log_dir: Some(dir.join("logs")),
+                })
+            })
+        };
+        let request = AcquireRequest {
+            producer: row.target.name().to_owned(),
+            key,
+            memory_bytes: limits.memory_bytes,
+            timeout: limits.timeout,
+            prepare,
+            handshake: resident_use::handshake(driver, prepared.pin.version.clone()),
+            build_data: plan::build_data_key(prepared),
+        };
+        let mut lease = match owner.acquire_server(request, &self.active.cancel) {
+            Ok(lease) => lease,
+            Err(Refusal::NotRetained(_)) => return Used::NotRetained,
+            Err(Refusal::Cancelled) => return Used::Cancelled,
+            // The run's own state failed while it prepared a server that never started: its
+            // typed error, with no fallback and no failure counted.
+            Err(Refusal::RunFailed(line)) => return Used::Error(anyhow::anyhow!(line)),
+            Err(refusal) => return Used::Fallback(refusal.code()),
+        };
+        test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_LEASED_SOCKET");
+        // Until the worktree is touched the server is as it was: a cancel returns it ready.
+        match self.transition(RunState::Running) {
+            Ok(true) => {}
+            Ok(false) => {
+                lease.complete();
+                return Used::Cancelled;
+            }
+            Err(error) => {
+                lease.complete();
+                return Used::Fallback(resident_failed(&error));
+            }
+        }
+        match self.drive(&mut lease, driver, restarted) {
+            Ok(Driven::Produced(produced)) => {
+                test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USED_SOCKET");
+                Used::Produced(Box::new((*produced, lease)))
+            }
+            // Cancelled mid-use: the server is stopped, and that stop is not a failure (#1420),
+            // unless it acknowledged an in-band cancel in time (#1419 A2).
+            Ok(Driven::Cancelled { kept }) => {
+                if kept {
+                    lease.complete();
+                } else {
+                    lease.discard("stopped: use cancelled");
+                }
+                Used::Cancelled
+            }
+            Ok(Driven::InputsChanged) => {
+                lease.discard("stopped: inputs changed");
+                Used::Restart
+            }
+            Err(error) => {
+                if self.cancelled() {
+                    lease.discard("stopped: use cancelled");
+                    return Used::Cancelled;
+                }
+                // The run's own state, not the server, failed: a moved head or a busy store. The
+                // worktree may be half synced, so the server goes, but not as a failure.
+                let class = typed_code(&error).0;
+                if RUN_ERRORS.contains(&class.as_str()) {
+                    lease.discard(&format!("stopped: run failed ({class})"));
+                    return Used::Error(error);
+                }
+                let note = resident_failed(&error);
+                lease.fail(&note);
+                // The batch command needs a fresh `out/`.
+                if let Err(cleanup) = self.discard_handoff() {
+                    return Used::Error(cleanup);
+                }
+                Used::Fallback(note)
+            }
+        }
+    }
+
+    /// Return the server once its batch published, or discard it, not as a failure: a cancel
+    /// (a supersession, say) or a typed failure at the publish boundary, such as a moved head or
+    /// a busy store, leaves it with state for a basis that never published.
+    fn settle_lease(&self, lease: ResidentLease, published: &Result<Finish>) {
+        match published {
+            Ok(finish) if finish.state == RunState::Done => lease.complete(),
+            _ if self.cancelled() => lease.discard("stopped: use cancelled"),
+            Ok(finish) => {
+                let code = finish.error_code.as_deref().unwrap_or(finish.outcome);
+                let class = code.split(':').next().unwrap_or(code);
+                lease.discard(&format!("stopped: run failed ({class})"));
+            }
+            Err(error) => {
+                lease.discard(&format!("stopped: run failed ({})", typed_code(error).0));
+            }
+        }
+    }
+
+    /// Remove what a failed artifact handoff left in the run directory, so the batch command
+    /// starts from a fresh `out/`.
+    fn discard_handoff(&self) -> Result<()> {
+        for name in [RESIDENT_STAGING, "out"] {
+            let path = self.dir.join(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_dir_all(&path).with_context(|| {
+                    format!("producer_failed: resident handoff cleanup of {name}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The leased part of a use.
+    fn drive(
+        &mut self,
+        lease: &mut ResidentLease,
+        driver: &resident_use::Driver,
+        restarted: bool,
+    ) -> Result<Driven> {
+        let store = self.ctx.store;
+        let prepared = self.prepared;
+        let row = prepared.row;
+        let revision = self.active.source_revision.clone();
+        let (roots, identity) = store.state_topology();
+        let server =
+            StateDir::open(roots, identity)?.resident_dir(row.target.name(), lease.server_id())?;
+        let previous = resident_use::read_manifest(&server)?
+            .ok_or_else(|| anyhow::anyhow!("producer_state_corrupt: no worktree.json"))?;
+        let languages = row.target.languages();
+        if test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC") {
+            anyhow::bail!("stale_basis: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC");
+        }
+        let synced = if previous.revision == revision {
+            worktree::Synced {
+                manifest: previous.clone(),
+                ..worktree::Synced::default()
+            }
+        } else {
+            store.with_native_reader(store.index_baseline()?, |reader| {
+                ensure!(
+                    reader.header()?.revision.id == revision,
+                    "stale_basis: head revision changed"
+                );
+                worktree::sync_server(
+                    reader,
+                    &prepared.rules,
+                    &server,
+                    Some(&previous),
+                    languages,
+                    &revision,
+                    &self.active.cancel,
+                )
+            })?
+        };
+        // rust-analyzer loaded the old manifests, lockfile and settings: a new server loads
+        // these (#1419 Q7).
+        if driver.is_rust() && synced.inputs_changed {
+            return Ok(Driven::InputsChanged);
+        }
+        // The driver's revision is the worktree's after every completed use.
+        let emitted = previous
+            .emitted
+            .as_deref()
+            .filter(|emitted| *emitted == previous.revision);
+        // rust-analyzer's driver is only used when its pin qualifies it, for the pinned
+        // rust-analyzer (#1419); scip-typescript's names its qualified TypeScript.
+        let qualified = if driver.is_rust() {
+            Some(prepared.pin.version.clone())
+        } else {
+            crate::producer_pin::delta_qualified(&prepared.pin)
+                .then(|| qualified_typescript(&prepared.pin))
+                .flatten()
+        };
+        let base = selected_base(store, row.target.name())?;
+        let mut table = profiles::run_generation(&row, &prepared.resolution);
+        table = resident_generation(table, driver);
+        let ours = resident_use::Ours {
+            pin: prepared.pin.clone(),
+            trust: row.trust,
+            runtime: table.runtime,
+            settings_sha256: plan::settings_sha256(&prepared.settings),
+            components: crate::batch_descriptor::DescriptorComponents {
+                toolchain_hash: prepared.basis.toolchain_hash.clone(),
+                config_hash: prepared.basis.config_hash.clone(),
+                dependency_hash: prepared.basis.dependency_hash.clone(),
+            },
+            source_set_id: prepared.basis.source_set_id.clone(),
+        };
+        let mut mode = resident_use::decide(&resident_use::ModeFacts {
+            qualified: qualified.as_deref(),
+            full_requested: self.active.full,
+            emitted,
+            inputs_changed: synced.inputs_changed,
+            base: base.as_ref(),
+            ours: &ours,
+        });
+        if restarted && mode == Mode::Full("first use") {
+            mode = Mode::Full("inputs changed");
+        }
+        let project_root = crate::semantic_batch::StageInput::generated(
+            Path::new(store.workspace_root()),
             GenerationOrigin::TrellisRun,
-            &run_id,
+            &self.active.run_id,
+            &self.dir,
+        )?
+        .project_roots[0]
+            .clone();
+        let op = match &mode {
+            Mode::Full(_) => Op::Full,
+            Mode::Delta { from, base, engine } => Op::Delta {
+                from: from.clone(),
+                base: base.clone(),
+                typescript: (!driver.is_rust()).then(|| engine.clone()),
+            },
+        };
+        let step = resident_use::Step {
+            changed: &synced.changed,
+            added: &synced.added,
+            deleted: &synced.deleted,
+            others: &synced.others,
+        };
+        let use_id = Uuid::new_v4().simple().to_string();
+        let exchanged =
+            self.exchange(lease, driver, &use_id, &revision, &project_root, &op, step)?;
+        let mut reply = match exchanged {
+            Exchanged::Done(reply) => reply,
+            Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
+            // Nothing reached the server. rust-analyzer's is kept only when this use left its
+            // worktree as `worktree.json` records it; a sync it never heard of would leave the
+            // two apart (#1419 A2).
+            Exchanged::NotSent => {
+                return Ok(Driven::Cancelled {
+                    kept: driver.is_rust() && !synced.touched(),
+                });
+            }
+        };
+        if reply == Reply::StateMismatch {
+            let full = self.exchange(
+                lease,
+                driver,
+                &use_id,
+                &revision,
+                &project_root,
+                &Op::Full,
+                step,
+            )?;
+            reply = match full {
+                Exchanged::Done(Reply::StateMismatch) => {
+                    anyhow::bail!("resident: state mismatch on a full request")
+                }
+                Exchanged::Done(reply) => reply,
+                Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
+                // The driver answered the first request: it is not as `worktree.json` says.
+                Exchanged::NotSent => return Ok(Driven::Cancelled { kept: false }),
+            };
+        }
+        if let Reply::Reload { .. } = &reply {
+            ensure!(driver.is_rust(), "resident: unrequested reload reply");
+            return Ok(Driven::InputsChanged);
+        }
+        if let Reply::Cancelled { revision: at } = &reply {
+            // The server acknowledged the cancel in time (A2): it holds the step's documents,
+            // at the run's revision when it says so, or no emission at all.
+            ensure!(driver.is_rust(), "resident: unrequested cancel reply");
+            let mut manifest = synced.manifest;
+            manifest.emitted = at.clone().filter(|at| *at == revision);
+            resident_use::write_manifest(&server, &manifest)?;
+            let leftover = server.join(resident_use::output_path(&use_id));
+            if fs::symlink_metadata(&leftover).is_ok() {
+                fs::remove_file(&leftover).context("resident: remove a cancelled output")?;
+            }
+            return Ok(Driven::Cancelled { kept: true });
+        }
+        let delta = match (&reply, &mode) {
+            (
+                Reply::Delta {
+                    engine, reemitted, ..
+                },
+                Mode::Delta {
+                    base,
+                    engine: qualified,
+                    ..
+                },
+            ) => {
+                let requested = synced
+                    .manifest
+                    .documents
+                    .iter()
+                    .filter(|(_, (language, _))| languages.contains(&language.as_str()))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                resident_use::check_delta(reemitted, &requested, engine, qualified)?;
+                Some(batch::DeltaSpec {
+                    base: base.clone(),
+                    reemitted: reemitted.clone(),
+                })
+            }
+            (Reply::Delta { .. }, Mode::Full(_)) => anyhow::bail!("resident: unrequested delta"),
+            _ => None,
+        };
+        // Move the artifact into the run: the server never names the run's directory, so only
+        // Trellis writes `out/index.scip` from here.
+        let artifact = server.join(resident_use::output_path(&use_id));
+        let bytes = fs::symlink_metadata(&artifact)
+            .context("resident: no artifact")?
+            .len();
+        let limits = plan::effective_limits(prepared.limits);
+        ensure!(
+            bytes <= limits.artifact_bytes,
+            "limit_exceeded: producer artifact bytes"
         );
+        // rust-analyzer's driver analysed exactly the captured revision's texts, and echoed one
+        // for every document of its artifact (#1419).
+        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
+            && driver.is_rust()
+        {
+            let emitted =
+                batch::scan_artifact(&fs::read(&artifact).context("resident: read artifact")?)?
+                    .documents;
+            resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
+        }
+        let mut manifest = synced.manifest;
+        manifest.emitted = Some(revision);
+        resident_use::write_manifest(&server, &manifest)?;
+        // The handoff stages the artifact in a sibling and renames it into place last, so a
+        // failure leaves no `out/` behind; `discard_handoff` clears what a failure left before
+        // the batch command runs.
+        let staging = self.dir.join(RESIDENT_STAGING);
+        private_dir(&staging)?;
+        resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_STAGED")?;
+        fs::rename(&artifact, staging.join("index.scip")).context("resident: move artifact")?;
+        fs::rename(&staging, self.dir.join("out")).context("resident: move artifact")?;
+        resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_HANDED_OFF")?;
+        let note = resident_use::note(&reply, &mode);
+        self.recorder
+            .update(|record| record.resident = Some(note))?;
+        Ok(Driven::Produced(Box::new(Produced {
+            diagnostics: None,
+            frozen: false,
+            driver: Some(driver.clone()),
+            delta,
+        })))
+    }
+
+    /// One request and its reply on the leased server. A cancel raised meanwhile asks the
+    /// owner to stop the server, which ends the blocked read. rust-analyzer's driver is first
+    /// sent an in-band cancel, and is stopped only when it does not answer within
+    /// [`resident_use::CANCEL_GRACE`] (#1419 A2).
+    #[allow(clippy::too_many_arguments)]
+    fn exchange(
+        &self,
+        lease: &mut ResidentLease,
+        driver: &resident_use::Driver,
+        id: &str,
+        revision: &str,
+        project_root: &str,
+        op: &Op,
+        step: resident_use::Step<'_>,
+    ) -> Result<Exchanged> {
+        let request = resident_use::request(id, revision, project_root, op, step);
+        test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET");
+        if self.cancelled() {
+            return Ok(Exchanged::NotSent);
+        }
+        let stopper = lease.stopper();
+        let cancel = &self.active.cancel;
+        let in_band = driver.is_rust();
+        let io: &mut ServerIo = lease.io();
+        resident_use::send(io, &request)?;
+        let ServerIo { input, output } = io;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reply = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = sender.send(resident_use::receive(&mut **output, id));
+            });
+            let mut stopped = false;
+            let mut cancelled_at: Option<std::time::Instant> = None;
+            loop {
+                match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(reply) => return (reply, stopped),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if stopped || !cancel.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        match cancelled_at {
+                            None if in_band => {
+                                let sent = resident_use::send_cancel(&mut **input, id);
+                                cancelled_at = Some(std::time::Instant::now());
+                                if sent.is_err() {
+                                    stopper.stop("stopped: use cancelled");
+                                    stopped = true;
+                                }
+                            }
+                            Some(at) if at.elapsed() < resident_use::CANCEL_GRACE => {}
+                            _ => {
+                                stopper.stop("stopped: use cancelled");
+                                stopped = true;
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return (Err(anyhow::anyhow!("resident: use thread ended")), stopped);
+                    }
+                }
+            }
+        });
+        match reply {
+            (_, true) => Ok(Exchanged::Cancelled),
+            (reply, false) => reply.map(Exchanged::Done),
+        }
+    }
+
+    /// Write the batch of what the producer phase produced, and import it.
+    fn publish(&mut self, produced: Produced) -> Result<Finish> {
+        let store = self.ctx.store;
+        let prepared = self.prepared;
+        let row = prepared.row;
+        let run_id = self.active.run_id.clone();
+        let revision = self.active.source_revision.clone();
+        let Produced {
+            diagnostics,
+            frozen,
+            driver,
+            delta,
+        } = produced;
+        let with = |finish: Finish| match &diagnostics {
+            Some(diagnostics) => finish.with(diagnostics),
+            None => finish,
+        };
+        if !self.transition(RunState::WritingBatch)? {
+            return Ok(self.cancel_finish(diagnostics.as_ref()));
+        }
+        if driver.is_some() && test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH") {
+            let error = anyhow::anyhow!(
+                "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH"
+            );
+            return Ok(self.finish_from_error(&error, None));
+        }
+        let mut table = profiles::run_generation(&row, &prepared.resolution);
+        if let Some(driver) = &driver {
+            table = resident_generation(table, driver);
+        }
+        let generation = batch::run_generation(&table, GenerationOrigin::TrellisRun, &run_id);
         let written = store.with_native_reader(store.index_baseline()?, |reader| {
             // The head must still be the revision the worktree was written from.
             ensure!(
@@ -811,15 +1537,24 @@ impl Run<'_> {
                     dir: &self.dir,
                     generation,
                     snapshot: frozen,
+                    delta,
                 },
             )
         });
         let written = match written {
             Ok(written) => written,
-            Err(error) => return Ok(self.finish_from_error(&error, Some(&diagnostics))),
+            Err(error) => return Ok(self.finish_from_error(&error, diagnostics.as_ref())),
         };
+        // The build output documents the batch dropped (#1510), reported with the run.
+        if let Some(omitted) = &written.build_output_omitted {
+            self.recorder
+                .update(|record| record.build_output_omitted = Some(omitted.clone()))?;
+        }
         if frozen && let Err(error) = self.preflight(&written) {
-            return Ok(self.preflight_finish(&error, &diagnostics));
+            return Ok(match &diagnostics {
+                Some(diagnostics) => self.preflight_finish(&error, diagnostics),
+                None => self.finish_from_error(&error, None),
+            });
         }
         let options = import::options_for(&written, GenerationOrigin::TrellisRun, &run_id)?;
 
@@ -830,7 +1565,7 @@ impl Run<'_> {
             let mut control = self.active.control();
             if self.active.cancel.load(Ordering::SeqCst) {
                 drop(control);
-                return Ok(self.cancel_finish(Some(&diagnostics)));
+                return Ok(self.cancel_finish(diagnostics.as_ref()));
             }
             let id = import::new_request_id();
             let (id, unobservable) = match import::submit(store, self.ctx.scheduler, &options, id) {
@@ -859,12 +1594,26 @@ impl Run<'_> {
         test_fault("TRELLIS_TEST_PRODUCER_FAIL_WAIT")?;
         let imported = import::wait(store, self.ctx.scheduler, &options, id)?;
         let finish = if imported.is_done() {
+            // From the published report, which counts each document's settled assignment: a
+            // delta's inherited documents count as covered or excluded as its base left them.
+            let coverage = reports_coverage(row.target)
+                .then(|| {
+                    imported.report.as_ref().and_then(|report| {
+                        crate::producer_records::Coverage::from_report(
+                            report,
+                            row.target.languages(),
+                            &typescript_config(&prepared.settings),
+                        )
+                    })
+                })
+                .flatten();
             Finish {
                 state: RunState::Done,
                 outcome: "imported",
                 error_code: None,
                 import: Some(imported),
-                diagnostics: Some(diagnostics),
+                diagnostics,
+                coverage,
             }
         } else {
             let code = imported
@@ -878,7 +1627,7 @@ impl Run<'_> {
             };
             Finish {
                 import: Some(imported),
-                ..Finish::failed(outcome, code).with(&diagnostics)
+                ..with(Finish::failed(outcome, code))
             }
         };
         Ok(finish)
@@ -1059,6 +1808,7 @@ impl ProducerOwner {
             created_at: now_millis(),
             origin: request.origin,
             supersede: request.supersede.clone(),
+            full: request.full,
             cancel: Arc::new(AtomicBool::new(false)),
             control: Mutex::new(Control {
                 phase: RunState::Materializing,
@@ -1113,6 +1863,10 @@ impl ProducerOwner {
             group_status: None,
             failure: None,
             origin: active.origin,
+            settings_sha256: Some(plan::settings_sha256(&prepared.settings)),
+            resident: None,
+            coverage: None,
+            build_output_omitted: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
         // activation) never takes it for a crash leftover (#1239).
@@ -1129,6 +1883,7 @@ impl ProducerOwner {
         let mut run = Run {
             ctx,
             prepared: &prepared,
+            environment: &request.plan.environment,
             active: &active,
             dir,
             recorder: Recorder {
@@ -1168,6 +1923,7 @@ impl ProducerOwner {
             record.process = None;
             record.diagnostics = finish.diagnostics.clone();
             record.failure = failure.clone();
+            record.coverage = finish.coverage.clone();
             if let Some(imported) = &finish.import {
                 record.request_id = Some(imported.request_id.clone());
             }
@@ -1206,8 +1962,134 @@ impl ProducerOwner {
             })),
             "diagnostics": finish.diagnostics,
             "failure": failure,
+            "coverage": finish.coverage,
+            "buildOutputOmitted": run.recorder.record.build_output_omitted,
         }))
     }
+}
+
+/// Whether a run of `target` records its coverage (#1511): scip-typescript's, and the
+/// test-support stand-in's, so delta coverage is tested without a producer.
+fn reports_coverage(target: profiles::Target) -> bool {
+    target == profiles::Target::Real(super::ProducerName::ScipTypescript)
+        || (cfg!(feature = "test-support") && target == profiles::Target::Stub)
+}
+
+/// The project configs a scip-typescript run used, from its settings (#1511): the root
+/// project and the configs its `references` reach.
+fn typescript_config(settings: &[super::settings::Setting]) -> String {
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| setting.value.clone())
+    };
+    let project = value("typescript.project")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let project = if project == "generated" {
+        "the generated tsconfig.json".to_owned()
+    } else {
+        project
+    };
+    let references: Vec<String> = value("typescript.projectReferences")
+        .and_then(|value| {
+            value.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if references.is_empty() {
+        format!("{project}, with no project references")
+    } else {
+        format!("{project}, referencing {}", references.join(", "))
+    }
+}
+
+/// The run record's note for a failed use: `resident: failed (<code>)`.
+fn resident_failed(error: &anyhow::Error) -> String {
+    let line = typed_code(error).1;
+    let code = line.strip_prefix("resident: ").unwrap_or(&line);
+    format!("resident: failed ({code})")
+}
+
+/// `table` with the resident driver's entry in `runtime`, which is then observed (#1417).
+fn resident_generation(
+    mut table: profiles::GenerationTable,
+    driver: &resident_use::Driver,
+) -> profiles::GenerationTable {
+    use profiles::Component;
+    table.runtime = resident_use::with_driver(table.runtime, driver);
+    if !table.observed.contains(&Component::Runtime) {
+        table.observed.push(Component::Runtime);
+        table.observed.sort();
+        table
+            .asserted
+            .retain(|component| *component != Component::Runtime);
+    }
+    table
+}
+
+/// The TypeScript version a qualified pin's delta mode names. The test-support stand-in's is
+/// the stub's.
+fn qualified_typescript(pin: &crate::scip_admission::PinnedProducer) -> Option<String> {
+    if let Some(mode) = crate::producer_pin::delta_mode(pin) {
+        return Some(mode.typescript_version);
+    }
+    cfg!(feature = "test-support").then(|| STUB_TYPESCRIPT.to_owned())
+}
+
+/// The TypeScript version the test stub's driver reports.
+pub const STUB_TYPESCRIPT: &str = "stub";
+
+/// The base of `producer`'s selection at the head, with the settings of the run that wrote it.
+fn selected_base(store: &Store, producer: &str) -> Result<Option<resident_use::SelectedBase>> {
+    let Some((sha, revision)) = store.head_selection_base_identity(producer)? else {
+        return Ok(None);
+    };
+    let Some(row) = store.delta_base_row(producer, &sha, &revision)? else {
+        return Ok(None);
+    };
+    let descriptor = crate::batch_descriptor::Descriptor::parse(&row.descriptor_bytes)?;
+    let (roots, identity) = store.state_topology();
+    let settings_sha256 = match (&descriptor.generation, StateDir::existing(roots, identity)?) {
+        (Some(generation), Some(state)) => state
+            .read_run_record(&generation.generation_id)
+            .ok()
+            .flatten()
+            .and_then(|record| record.settings_sha256),
+        _ => None,
+    };
+    Ok(Some(resident_use::SelectedBase {
+        descriptor_sha256: sha,
+        descriptor,
+        settings_sha256,
+    }))
+}
+
+/// The test-support stand-in's delta request (#1416): when its mode file asked for one, it
+/// wrote `out/delta.json` (`{"reemitted": [paths]}`) beside its artifact, and the run forms a
+/// delta on the base of the producer's selection at the head. With no selected base the run
+/// is full.
+#[cfg(feature = "test-support")]
+fn stub_delta(store: &Store, dir: &Path, producer: &str) -> Option<batch::DeltaSpec> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        reemitted: std::collections::BTreeSet<String>,
+    }
+    let bytes = fs::read(dir.join("out/delta.json")).ok()?;
+    let request: Request = serde_json::from_slice(&bytes).ok()?;
+    let (sha, revision) = store.head_selection_base_identity(producer).ok()??;
+    Some(batch::DeltaSpec {
+        base: crate::batch_descriptor::DeltaBase {
+            base_descriptor_sha256: sha,
+            base_source_revision: revision,
+        },
+        reemitted: request.reemitted,
+    })
 }
 
 #[cfg(test)]
@@ -1236,6 +2118,7 @@ mod tests {
             created_at: 1,
             origin,
             supersede,
+            full: false,
             cancel: Arc::new(AtomicBool::new(false)),
             control: Mutex::new(Control {
                 phase: RunState::Materializing,

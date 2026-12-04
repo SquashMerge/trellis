@@ -1,4 +1,4 @@
-use super::detect::{Declared, Environment, Exe, Resolution, Verification};
+use super::detect::{Declared, Environment, Exe, Resolution, SitePackages, Verification};
 use super::plan::{self, Basis, LimitsRequest, Parts, PlanRequest, Prepared};
 use super::profiles::{self, Target};
 use super::worktree::{RetainedInputs, RootInput};
@@ -18,6 +18,7 @@ fn basis(revision: &str) -> Basis {
         dependency_hash: "4".repeat(64),
         documents: 3,
         requested_documents: 2,
+        requested_paths: vec!["pkg/a.py".into(), "pkg/b.py".into()],
         inputs: RetainedInputs {
             config: vec![RootInput {
                 path: "pyproject.toml".into(),
@@ -29,7 +30,7 @@ fn basis(revision: &str) -> Basis {
 }
 
 fn build(revision: &str, trust: TrustProfile) -> Value {
-    build_for(ProducerName::ScipPython, revision, trust, 8192)
+    build_for(ProducerName::Pyrefly, revision, trust, 8192)
 }
 
 fn build_for(
@@ -45,20 +46,31 @@ fn build_for(
         sha256: "5".repeat(64),
         dir: PathBuf::from("/n"),
     };
+    // Pyrefly is one executable; the trusted profile names its python3's site-packages.
+    let pyrefly = producer == ProducerName::Pyrefly;
     let resolution = Resolution {
-        launcher: PathBuf::from("/n/main.js"),
+        launcher: PathBuf::from(if pyrefly { "/b/pyrefly" } else { "/n/main.js" }),
         verification: Verification {
-            method: "packageManifestVersion",
+            method: if pyrefly {
+                "executableSha256"
+            } else {
+                "packageManifestVersion"
+            },
             observed: pin.version.clone(),
         },
-        node: Some(node.clone()),
+        node: (!pyrefly).then(|| node.clone()),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: Some(Exe {
             path: PathBuf::from("/p/python3"),
             sha256: "6".repeat(64),
             dir: PathBuf::from("/p"),
+        }),
+        site_packages: pyrefly.then(|| SitePackages {
+            path: PathBuf::from("/v/lib/python3.12/site-packages"),
+            python_version: "3.12".into(),
         }),
     };
     let declared = Declared::new(&Environment {
@@ -143,7 +155,7 @@ fn plan_hash_is_canonical_and_stable() {
 /// Node's 4096 MiB default, as node's first argument; it is in the plan and its hash (#957).
 #[test]
 fn node_producers_size_the_v8_heap_from_the_memory_bound() {
-    for producer in [ProducerName::ScipPython, ProducerName::ScipTypescript] {
+    for producer in [ProducerName::ScipTypescript] {
         for (memory_mib, heap) in [(8192, 6553), (16384, 13107), (1024, 4096), (64, 4096)] {
             let plan = build_for(producer, "revision:v2:a", TrustProfile::Trusted, memory_mib);
             let argv = plan["command"]["argv"].as_array().unwrap();
@@ -165,14 +177,27 @@ fn node_producers_size_the_v8_heap_from_the_memory_bound() {
 #[test]
 fn plan_shows_the_generation_table_and_omissions() {
     let plan = build("revision:v2:a", TrustProfile::Restricted);
-    assert_eq!(plan["generation"]["runtime"][0]["name"], "node");
+    assert_eq!(plan["generation"]["runtime"], json!([]));
     assert_eq!(plan["generation"]["trustProfile"], "restricted");
     assert_eq!(plan["inputs"]["omitted"][0]["path"], "pyproject.toml");
     assert!(plan["inputs"]["config"].as_array().unwrap().is_empty());
+    // The omitted pyproject.toml is replaced by the generated one Pyrefly is configured by.
+    assert_eq!(
+        plan["inputs"]["generatedConfig"][0]["path"],
+        "worktree/pyproject.toml"
+    );
     assert_eq!(plan["command"]["cwd"], "/state/runs/{runId}/worktree");
     assert_eq!(plan["command"]["env"]["PATH"], "/state/runs/{runId}/bin");
     let trusted = build("revision:v2:a", TrustProfile::Trusted);
-    assert_eq!(trusted["command"]["env"]["PATH"], "/p:/n:/usr/bin:/bin");
+    assert_eq!(trusted["command"]["env"]["PATH"], "/usr/bin:/bin");
+    // The checkout's pyproject.toml configures the trusted run: nothing is generated.
+    assert_eq!(trusted["inputs"]["generatedConfig"], json!([]));
+    let argv = trusted["command"]["argv"].as_array().unwrap();
+    let site = argv
+        .iter()
+        .position(|arg| arg == "--site-package-path")
+        .unwrap();
+    assert_eq!(argv[site + 1], "/v/lib/python3.12/site-packages");
     let names: Vec<_> = trusted["runtimeExecutables"]
         .as_array()
         .unwrap()
@@ -184,7 +209,7 @@ fn plan_shows_the_generation_table_and_omissions() {
             )
         })
         .collect();
-    assert_eq!(names, [("node", "runtime"), ("python3", "notClaimed")]);
+    assert_eq!(names, [("python3", "notClaimed")]);
 }
 
 fn request(patch: impl FnOnce(&mut Value)) -> Result<PlanRequest, anyhow::Error> {
@@ -347,8 +372,10 @@ fn prepared(cargo_toml: &str, edit: impl FnOnce(&mut Prepared)) -> Prepared {
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(exe("/r", "rustup", '7')),
         python3: None,
+        site_packages: None,
     };
     let declared = Declared::new(&environment()).unwrap();
     let mut basis = basis("revision:v2:a");
@@ -538,10 +565,12 @@ fn a_real_capture_retains_the_new_inputs_a_plan_reads() {
     )
     .unwrap();
     let mut rules = profiles::rules(&row);
+    let mut with_inputs = basis("revision:v2:a");
+    with_inputs.inputs = inputs;
     let settings = plan::settings_for(
         row,
         &mut rules,
-        &inputs,
+        &with_inputs,
         &root,
         &super::settings::Overrides::default(),
     )
@@ -615,7 +644,7 @@ fn build_data_key_covers_what_changes_build_outputs() {
 fn only_rust_analyzer_keeps_build_data() {
     for producer in [
         ProducerName::ScipTypescript,
-        ProducerName::ScipPython,
+        ProducerName::Pyrefly,
         ProducerName::ScipJava,
         ProducerName::RustAnalyzer,
     ] {

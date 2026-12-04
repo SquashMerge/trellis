@@ -499,6 +499,10 @@ struct Mcp {
 
 impl Mcp {
     fn start(auto: &Auto) -> Self {
+        Self::start_hooked(auto, Default::default())
+    }
+
+    fn start_hooked(auto: &Auto, hooks: trellis::mcp::TransportHooksForTests) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
@@ -508,7 +512,8 @@ impl Mcp {
             .attach_marker()
             .unwrap();
         let workspace = trellis::mcp::OpenedWorkspace::new(identity)
-            .with_call_workers_for_tests(Default::default());
+            .with_call_workers_for_tests(Default::default())
+            .with_transport_hooks_for_tests(hooks);
         let (registry, handle) = (auto.registry.clone(), tokio::runtime::Handle::current());
         let session = std::thread::spawn(move || {
             trellis::mcp::run_socket(workspace, server, registry, 1, handle)
@@ -645,4 +650,777 @@ async fn reads_answer_while_an_auto_run_runs_and_imports() {
             "{tool}: {envelope}"
         );
     }
+}
+
+// --- MCP events (#1456) ---
+
+/// A request's protocol `_meta`; `declared` adds the Events extension to its capabilities.
+fn meta(declared: bool) -> Value {
+    let extensions = if declared {
+        json!({"io.modelcontextprotocol/events":{}})
+    } else {
+        json!({})
+    };
+    json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{"extensions":extensions}})
+}
+
+impl Mcp {
+    /// Send a request under the next ID and return that ID.
+    fn request(&mut self, method: &str, mut params: Value, declared: bool) -> i64 {
+        use std::io::Write;
+        self.next_id += 1;
+        params["_meta"] = meta(declared);
+        let request = json!({"jsonrpc":"2.0","id":self.next_id,"method":method,"params":params});
+        writeln!(self.client, "{request}").unwrap();
+        self.next_id
+    }
+
+    fn cancel(&mut self, id: i64) {
+        use std::io::Write;
+        let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":id}});
+        writeln!(self.client, "{cancel}").unwrap();
+    }
+
+    /// The next line the session wrote.
+    fn next(&mut self) -> Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not one JSON line: {line:?}"))
+    }
+
+    /// Open a stream of `name` and return its ID once the session confirmed it.
+    fn subscribe(&mut self, name: &str) -> i64 {
+        let id = self.request("events/stream", json!({"name":name}), true);
+        let active = self.next();
+        assert_eq!(active["method"], "notifications/events/active", "{active}");
+        assert_eq!(
+            active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            id
+        );
+        assert_eq!(active["params"]["cursor"], Value::Null);
+        assert_eq!(active["params"]["heartbeatMs"], 30_000);
+        id
+    }
+
+    /// The next event on stream `id`.
+    fn event(&mut self, id: i64) -> Value {
+        let event = self.next();
+        assert_eq!(event["method"], "notifications/events/event", "{event}");
+        assert_eq!(
+            event["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            id
+        );
+        assert_eq!(event["params"]["cursor"], Value::Null);
+        event["params"].clone()
+    }
+
+    /// Nothing was written before a call's own reply: no event is pending.
+    fn quiet(&mut self) {
+        let reply = self.call("trellis_workspace_describe", json!({"schemaVersion":1}));
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+}
+
+impl Auto {
+    fn hub(&self) -> Arc<trellis::mcp::events::EventHub> {
+        self.runtime
+            .event_hub_for_tests()
+            .expect("the runtime's event owner started")
+    }
+
+    /// The read state of the fixture's one language, as the event owner last published it.
+    fn javascript_state(&self) -> Option<&'static str> {
+        self.hub()
+            .language_states_for_tests()
+            .map(|states| states[3])
+    }
+
+    /// An edit to document 0, indexed and settled: a new native head.
+    fn edit(&self, body: &str) -> Value {
+        self.write_javascript(0, body);
+        self.index().join().unwrap().unwrap();
+        self.settle()
+    }
+}
+
+/// #1456: an import that makes a language's evidence fresh again is pushed once to a stream of
+/// `evidence.fresh`; the state at subscribe time is not an event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_fresh_is_pushed_once_when_an_import_makes_evidence_fresh() {
+    if !in_own_process("evidence_fresh_is_pushed_once_when_an_import_makes_evidence_fresh") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    let stream = mcp.subscribe("evidence.fresh");
+    trellis::testing::wait_until("the owner read the fresh evidence", || {
+        auto.javascript_state() == Some("fresh")
+    });
+    // An edit leaves the evidence on an older basis; the owner observes it.
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    trellis::testing::wait_until("the owner read the older basis", || {
+        auto.javascript_state()
+            .is_some_and(|state| state != "fresh")
+    });
+    // A producer import at the new head makes it fresh again.
+    auto.approve(1);
+    let event = mcp.event(stream);
+    assert_eq!(event["name"], "evidence.fresh", "{event}");
+    let data = &event["data"];
+    assert_eq!(data["language"], "javascript", "{event}");
+    assert_eq!(data["producerId"], STUB);
+    assert!(
+        ["possiblyStale", "catchingUp", "needsReimport"]
+            .contains(&data["previous"].as_str().unwrap()),
+        "{event}"
+    );
+    assert_eq!(data["workspace"], auto.root.to_str().unwrap());
+    let head = auto.settle();
+    assert_eq!(data["basis"], head, "{event}");
+    assert_eq!(
+        event["eventId"],
+        format!(
+            "fresh:{}:{}:javascript",
+            head["indexGeneration"].as_str().unwrap(),
+            head["indexRevision"]
+        )
+    );
+    mcp.quiet();
+}
+
+/// #1456: a producer's automatic re-run state needing the owner is pushed per episode:
+/// `needsApproval` once it is enabled without an approval, then `invalidConfig` for a file
+/// that no longer parses. Neither starts anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attention_is_pushed_for_needs_approval_and_invalid_config() {
+    if !in_own_process("attention_is_pushed_for_needs_approval_and_invalid_config") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let requests = auto.accepted_requests();
+    let mut mcp = Mcp::start(&auto);
+    let stream = mcp.subscribe("producer.attention_needed");
+    trellis::testing::wait_until("the owner read the statuses", || {
+        auto.hub()
+            .observed(trellis::mcp::events::Kind::AttentionNeeded)
+    });
+    // The owner re-reads the file at the next pin change.
+    auto.enable();
+    auto.edit("function a() {}\n");
+    let event = mcp.event(stream);
+    assert_eq!(event["name"], "producer.attention_needed", "{event}");
+    let data = &event["data"];
+    assert_eq!(data["producer"], STUB, "{event}");
+    assert_eq!(data["state"], "needsApproval", "{event}");
+    assert_eq!(data["reason"], "no approval record", "{event}");
+    assert_eq!(auto.auto_state(), "needsApproval");
+
+    support::write_producers_toml(&auto.root, "[auto.");
+    auto.edit("function b() {}\n");
+    let event = mcp.event(stream);
+    let data = &event["data"];
+    assert_eq!(data["state"], "invalidConfig", "{event}");
+    assert_eq!(data["producer"], Value::Null, "{event}");
+    assert_eq!(data["reason"], "producers.toml syntax error", "{event}");
+    mcp.quiet();
+    // Read-only: no run started, and only the fixture's own index requests were accepted.
+    assert!(auto.auto_records().is_empty());
+    assert_eq!(auto.accepted_requests(), requests + 2);
+}
+
+/// #1456: a published revision that adds a deviation, then one that fixes it, each push one
+/// `rules.deviations_changed` with the change counted under its rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deviations_are_pushed_as_they_are_introduced_and_fixed() {
+    if !in_own_process("deviations_are_pushed_as_they_are_introduced_and_fixed") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    fs::create_dir_all(auto.root.join(".trellis")).unwrap();
+    fs::write(
+        auto.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.app]\norder = 1\npaths = [\"javascript/u00000.js\"]\n\
+         [layers.lib]\norder = 2\npaths = [\"javascript/u00001.js\"]\n",
+    )
+    .unwrap();
+    auto.edit("export function u00000() { g(); }\n");
+    let mut mcp = Mcp::start(&auto);
+    let stream = mcp.subscribe("rules.deviations_changed");
+    trellis::testing::wait_until("the owner read the deviations", || {
+        auto.hub()
+            .observed(trellis::mcp::events::Kind::DeviationsChanged)
+    });
+    // The lower layer now imports the higher one: upward, so it deviates.
+    auto.write_javascript(1, "import { u00000 } from './u00000.js';\nu00000();\n");
+    auto.index().join().unwrap().unwrap();
+    let introduced = auto.settle();
+    let event = mcp.event(stream);
+    let data = &event["data"];
+    assert_eq!(event["name"], "rules.deviations_changed", "{event}");
+    assert_eq!(data["newCount"], 1, "{event}");
+    assert_eq!(data["fixedCount"], 0, "{event}");
+    assert_eq!(data["complete"], true);
+    assert_eq!(data["coalesced"], 1);
+    assert_eq!(data["basis"], introduced);
+    assert_eq!(
+        data["repositoryData"]["byRule"],
+        json!([{"ruleId":"$layers","new":1,"fixed":0}])
+    );
+    let deviating = data["deviating"].as_u64().unwrap();
+    assert!(deviating >= 1);
+
+    auto.write_javascript(1, "function u00001() { g(); }\n");
+    auto.index().join().unwrap().unwrap();
+    auto.settle();
+    let event = mcp.event(stream);
+    let data = &event["data"];
+    assert_eq!(data["newCount"], 0, "{event}");
+    assert_eq!(data["fixedCount"], 1, "{event}");
+    assert_eq!(data["fromBasis"], introduced);
+    assert_eq!(data["deviating"], deviating - 1);
+    mcp.quiet();
+}
+
+/// #1456: a session that opens no stream sees no events and makes the owner read nothing; a
+/// stream without the client's declaration is refused, and the list is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_stream_nothing_is_read_or_pushed() {
+    if !in_own_process("without_a_stream_nothing_is_read_or_pushed") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    auto.approve(1);
+    mcp.quiet();
+    assert_eq!(auto.runtime.event_readings_for_tests(), 0);
+
+    let id = mcp.request("events/stream", json!({"name":"evidence.fresh"}), false);
+    let refused = mcp.next();
+    assert_eq!(refused["id"], id);
+    assert_eq!(refused["error"]["code"], -32021, "{refused}");
+    let id = mcp.request("events/list", json!({}), false);
+    let list = mcp.next();
+    assert_eq!(list["id"], id);
+    assert_eq!(
+        list["result"]["events"].as_array().unwrap().len(),
+        3,
+        "{list}"
+    );
+    assert_eq!(auto.runtime.event_readings_for_tests(), 0);
+    assert_eq!(auto.hub().subscribers_for_tests(), 0);
+}
+
+/// #1456: streams are limited to eight per connection, and a cancelled stream unsubscribes
+/// and gets nothing more, even an event it would otherwise have had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_streams_unsubscribe_and_a_ninth_is_refused() {
+    if !in_own_process("cancelled_streams_unsubscribe_and_a_ninth_is_refused") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    let streams: Vec<i64> = (0..8).map(|_| mcp.subscribe("evidence.fresh")).collect();
+    let ninth = mcp.request("events/stream", json!({"name":"evidence.fresh"}), true);
+    let refused = mcp.next();
+    assert_eq!(refused["id"], ninth);
+    assert_eq!(refused["error"]["code"], -32025, "{refused}");
+    assert_eq!(
+        refused["error"]["data"],
+        json!({"limit":"subscriptions","max":8})
+    );
+    let hub = auto.hub();
+    assert_eq!(hub.subscribers_for_tests(), 8);
+    trellis::testing::wait_until("the owner read the fresh evidence", || {
+        auto.javascript_state() == Some("fresh")
+    });
+    for stream in streams {
+        mcp.cancel(stream);
+    }
+    trellis::testing::wait_until("every stream unsubscribed", || {
+        hub.subscribers_for_tests() == 0
+    });
+    assert_eq!(hub.language_states_for_tests(), None, "left unobserved");
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    auto.approve(1);
+    mcp.quiet();
+}
+
+/// An unmarked checkout beside the fixture's: a Git directory Trellis never wrote to.
+fn unmarked_checkout(auto: &Auto) -> PathBuf {
+    let other = auto._base.path().join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    fs::canonicalize(other).unwrap()
+}
+
+/// Nothing marks or attaches `root`: no marker, and no registry entry.
+fn assert_untouched(auto: &Auto, root: &std::path::Path) {
+    assert!(
+        !root.join(".git/trellis").exists(),
+        "a subscription wrote a marker"
+    );
+    let registry = auto.registry.try_lock().unwrap();
+    assert!(
+        registry
+            .known_roots()
+            .iter()
+            .all(|(_, known)| known != root),
+        "a subscription attached the checkout"
+    );
+}
+
+/// #1456: a stream that names another checkout registers interest only. It writes no marker
+/// and attaches nothing, whether it opens or is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_workspace_stream_writes_and_attaches_nothing() {
+    if !in_own_process("an_explicit_workspace_stream_writes_and_attaches_nothing") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let other = unmarked_checkout(&auto);
+    let mut mcp = Mcp::start(&auto);
+    let id = mcp.request(
+        "events/stream",
+        json!({"name":"evidence.fresh","arguments":{"workspace":other}}),
+        true,
+    );
+    let active = mcp.next();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(
+        active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+    assert_untouched(&auto, &other);
+    let key = WorkspaceIdentity::discover_unattached(Some(&other), &other)
+        .unwrap()
+        .root_key;
+    let hubs = || auto.registry.try_lock().unwrap().event_hubs_for_tests();
+    assert!(hubs().contains(&key), "the open stream holds its hub");
+    let requests = auto.accepted_requests();
+    mcp.cancel(id);
+    mcp.quiet();
+    assert_untouched(&auto, &other);
+    assert_eq!(auto.accepted_requests(), requests);
+    // Its last subscription gone and no runtime holding it, the hub is not kept.
+    assert!(!hubs().contains(&key), "a hub outlived its interest");
+    assert!(
+        hubs().contains(&auto.key),
+        "the active checkout's runtime keeps its hub"
+    );
+}
+
+/// #1456: a stream cancelled while its registration is between resolving and subscribing
+/// never subscribes and never asks the checkout's owner for a reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_cancelled_before_its_interest_is_inserted_never_subscribes() {
+    if !in_own_process("a_stream_cancelled_before_its_interest_is_inserted_never_subscribes") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let gate = Arc::new((
+        std::sync::Mutex::new((0usize, false, 0usize)),
+        std::sync::Condvar::new(),
+    ));
+    let (entered, reported) = (gate.clone(), gate.clone());
+    let hooks = trellis::mcp::TransportHooksForTests {
+        // The registration has resolved and found the hub; it waits here, just before the
+        // point where interest would be inserted.
+        subscription_registering: Some(Arc::new(move || {
+            let (state, changed) = &*entered;
+            let mut state = state.lock().unwrap();
+            state.0 += 1;
+            changed.notify_all();
+            while !state.1 {
+                state = changed.wait(state).unwrap();
+            }
+        })),
+        subscription_reported: Some(Arc::new(move || {
+            let (state, changed) = &*reported;
+            state.lock().unwrap().2 += 1;
+            changed.notify_all();
+        })),
+        ..Default::default()
+    };
+    let wait = |what: &str, done: &dyn Fn(&(usize, bool, usize)) -> bool| {
+        let (state, changed) = &*gate;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, trellis::testing::HANG_BACKSTOP, |state| !done(state))
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "{what} never happened");
+    };
+    let mut mcp = Mcp::start_hooked(&auto, hooks);
+    let id = mcp.request("events/stream", json!({"name":"evidence.fresh"}), true);
+    wait("the registration resolved", &|state| state.0 == 1);
+    // The cancel is settled: a later call's answer proves the session handled it.
+    mcp.cancel(id);
+    mcp.quiet();
+    {
+        let (state, changed) = &*gate;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+    wait("the worker reported", &|state| state.2 == 1);
+    // Its report is taken in before this call is decided.
+    mcp.quiet();
+    assert_eq!(auto.hub().subscribers_for_tests(), 0);
+    assert_eq!(
+        auto.runtime.event_readings_for_tests(),
+        0,
+        "the owner was asked for a reading"
+    );
+}
+
+/// #1456: cancelled registrations keep their slots until their workers exit, so eight held
+/// registrations refuse a ninth stream; once released they register nothing, and the slots
+/// are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_registrations_hold_their_slots_until_their_workers_exit() {
+    if !in_own_process("cancelled_registrations_hold_their_slots_until_their_workers_exit") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let other = unmarked_checkout(&auto);
+    let gate = Arc::new((
+        std::sync::Mutex::new((0usize, false, 0usize)),
+        std::sync::Condvar::new(),
+    ));
+    let (entered, reported) = (gate.clone(), gate.clone());
+    let hooks = trellis::mcp::TransportHooksForTests {
+        // Each registration worker waits here, inside its registration, until released.
+        subscription_registering: Some(Arc::new(move || {
+            let (state, changed) = &*entered;
+            let mut state = state.lock().unwrap();
+            state.0 += 1;
+            changed.notify_all();
+            while !state.1 {
+                state = changed.wait(state).unwrap();
+            }
+        })),
+        subscription_reported: Some(Arc::new(move || {
+            let (state, changed) = &*reported;
+            state.lock().unwrap().2 += 1;
+            changed.notify_all();
+        })),
+        ..Default::default()
+    };
+    let wait = |what: &str, done: &dyn Fn(&(usize, bool, usize)) -> bool| {
+        let (state, changed) = &*gate;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, trellis::testing::HANG_BACKSTOP, |state| !done(state))
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "{what} never happened");
+    };
+    let mut mcp = Mcp::start_hooked(&auto, hooks);
+    let arguments = json!({"name":"evidence.fresh","arguments":{"workspace":other}});
+    let held: Vec<i64> = (0..8)
+        .map(|_| mcp.request("events/stream", arguments.clone(), true))
+        .collect();
+    wait("eight registrations held", &|state| state.0 == 8);
+    for id in &held {
+        mcp.cancel(*id);
+    }
+    // Cancelled, but their workers still run: the bound holds.
+    let ninth = mcp.request("events/stream", arguments.clone(), true);
+    let refused = mcp.next();
+    assert_eq!(refused["id"], ninth);
+    assert_eq!(refused["error"]["code"], -32025, "{refused}");
+    {
+        let (state, changed) = &*gate;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+    wait("eight workers reported", &|state| state.2 == 8);
+    // Their reports are taken in before this call is decided.
+    mcp.quiet();
+    // Nothing late: no stream, no interest, no hub, no marker, no attachment.
+    let key = WorkspaceIdentity::discover_unattached(Some(&other), &other)
+        .unwrap()
+        .root_key;
+    assert!(
+        !auto
+            .registry
+            .try_lock()
+            .unwrap()
+            .event_hubs_for_tests()
+            .contains(&key),
+        "cancelled registrations left a hub"
+    );
+    let hub = auto.registry.try_lock().unwrap().event_hub(&key);
+    assert_eq!(hub.subscribers_for_tests(), 0);
+    assert_untouched(&auto, &other);
+    // The slots are free again.
+    let id = mcp.request("events/stream", arguments, true);
+    let active = mcp.next();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(
+        active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+    assert_eq!(hub.subscribers_for_tests(), 1);
+}
+
+/// A gate a test opens: the owner's next passes stop at it after sampling interest.
+struct ReadGate {
+    state: Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>,
+}
+
+impl ReadGate {
+    /// Arm `auto`'s event owner: each pass with interest waits here until `release`.
+    fn arm(auto: &Auto) -> Self {
+        let state = Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
+        let held = state.clone();
+        auto.runtime
+            .set_event_read_hook_for_tests(Some(Arc::new(move || {
+                let (state, changed) = &*held;
+                let mut state = state.lock().unwrap();
+                state.0 += 1;
+                changed.notify_all();
+                while !state.1 {
+                    state = changed.wait(state).unwrap();
+                }
+            })));
+        Self { state }
+    }
+
+    /// Wait until a pass is held, sampled and not yet read.
+    fn held(&self) {
+        let (state, changed) = &*self.state;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, trellis::testing::HANG_BACKSTOP, |state| state.0 == 0)
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "no pass was held");
+    }
+
+    /// Disarm the hook, then let the held pass go on.
+    fn release(self, auto: &Auto) {
+        auto.runtime.set_event_read_hook_for_tests(None);
+        let (state, changed) = &*self.state;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
+    }
+}
+
+/// #1456 (qualifier d4c30098): a pass that sampled interest, then was held while the last
+/// stream was cancelled, commits nothing when it resumes: the kind stays unobserved. Held
+/// again while a new stream replaced the cancelled one, its reading is refused too, and the
+/// new stream starts from a reading of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_reading_is_not_committed_after_the_last_stream_is_cancelled() {
+    if !in_own_process("a_held_reading_is_not_committed_after_the_last_stream_is_cancelled") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    auto.approve(0);
+    let mut mcp = Mcp::start(&auto);
+    let hub = auto.hub();
+    let stream = mcp.subscribe("evidence.fresh");
+    trellis::testing::wait_until("the owner read the fresh evidence", || {
+        auto.javascript_state() == Some("fresh")
+    });
+
+    // Cancelled while held.
+    let gate = ReadGate::arm(&auto);
+    auto.edit("function edited() { g(); }\nfunction g() {}\n");
+    gate.held();
+    let paused_at = auto.runtime.event_readings_for_tests();
+    mcp.cancel(stream);
+    mcp.quiet();
+    assert_eq!(hub.subscribers_for_tests(), 0);
+    assert_eq!(hub.language_states_for_tests(), None);
+    let refused = hub.refused_for_tests();
+    gate.release(&auto);
+    trellis::testing::wait_until("the held pass finished", || {
+        auto.runtime.event_readings_for_tests() > paused_at
+    });
+    assert_eq!(
+        hub.refused_for_tests(),
+        refused + 1,
+        "the held reading was not refused"
+    );
+    assert_eq!(
+        hub.language_states_for_tests(),
+        None,
+        "a late reading restored an unobserved kind"
+    );
+
+    // Replaced while held: a new stream opens before the held pass resumes.
+    let stream = mcp.subscribe("evidence.fresh");
+    trellis::testing::wait_until("the new stream's own reading", || {
+        auto.javascript_state().is_some()
+    });
+    let gate = ReadGate::arm(&auto);
+    auto.edit("function edited() { h(); }\nfunction h() {}\n");
+    gate.held();
+    let paused_at = auto.runtime.event_readings_for_tests();
+    mcp.cancel(stream);
+    mcp.subscribe("evidence.fresh");
+    let refused = hub.refused_for_tests();
+    gate.release(&auto);
+    trellis::testing::wait_until("the held pass finished", || {
+        auto.runtime.event_readings_for_tests() > paused_at
+    });
+    assert_eq!(
+        hub.refused_for_tests(),
+        refused + 1,
+        "the held reading was not refused"
+    );
+    trellis::testing::wait_until("the replacement's own reading", || {
+        auto.javascript_state().is_some()
+    });
+    assert_eq!(hub.subscribers_for_tests(), 1);
+    // The replacement's baseline is its own reading: nothing is owed to it.
+    mcp.quiet();
+}
+
+// --- Hook sessions: events for clients without MCP Events (#1463) ---
+
+impl Auto {
+    /// One `trellis events pending` poll of `session` on this checkout, as the daemon serves it.
+    async fn poll(&self, session: &str) -> trellis::mcp::event_prompt::Poll {
+        self.registry
+            .lock()
+            .await
+            .hook_events_pending(session, &self.identity)
+    }
+
+    /// Poll until every kind has been read since `session` registered; nothing is pending.
+    async fn poll_until_ready(&self, session: &str) {
+        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+        loop {
+            let poll = self.poll(session).await;
+            assert!(poll.events.is_empty(), "{:?}", poll.events);
+            if poll.ready {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the owner never read");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Poll until something is pending, and return it.
+    async fn poll_until_events(&self, session: &str) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+        loop {
+            let poll = self.poll(session).await;
+            if !poll.events.is_empty() {
+                return poll.events;
+            }
+            assert!(std::time::Instant::now() < deadline, "no event arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// #1463: a hook session gets a producer's attention episode once, at the poll after the owner
+/// read it, and its poll starts nothing: no run, no request, no approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_session_gets_attention_once_and_starts_nothing() {
+    if !in_own_process("a_hook_session_gets_attention_once_and_starts_nothing") {
+        return;
+    }
+    let auto = Auto::start((50, 0, 200));
+    let requests = auto.accepted_requests();
+    let first = auto.poll("session-a").await;
+    assert!(first.registered && first.events.is_empty());
+    assert_eq!(auto.hub().subscribers_for_tests(), 3, "one per kind");
+    auto.poll_until_ready("session-a").await;
+    auto.enable();
+    auto.edit("function a() {}\n");
+    let events = auto.poll_until_events("session-a").await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["name"], "producer.attention_needed");
+    assert_eq!(events[0]["data"]["state"], "needsApproval");
+    let printed = trellis::mcp::event_prompt::render(&events);
+    let message = printed[0]["message"].as_str().unwrap();
+    assert!(message.contains("need the owner's approval"), "{message}");
+    assert!(!message.contains(STUB), "{message}");
+    assert!(
+        auto.poll("session-a").await.events.is_empty(),
+        "delivered once"
+    );
+    assert_eq!(auto.auto_state(), "needsApproval");
+    assert!(auto.auto_records().is_empty(), "a poll started a run");
+    assert_eq!(
+        auto.accepted_requests(),
+        requests + 1,
+        "only the edit's index"
+    );
+}
+
+/// #1463: a session registers interest only: polling a checkout that no runtime serves
+/// activates and attaches nothing. Sessions are kept per client and checkout, and the
+/// daemon's lifecycle owner drops one an hour after its last poll, with its interest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_sessions_register_interest_only_and_expire_at_the_lifecycle_tick() {
+    if !in_own_process("hook_sessions_register_interest_only_and_expire_at_the_lifecycle_tick") {
+        return;
+    }
+    use trellis::mcp::event_prompt::SESSION_IDLE;
+    let auto = Auto::start((50, 0, 200));
+    let other_root = unmarked_checkout(&auto);
+    let other = WorkspaceIdentity::discover_unattached(Some(&other_root), &other_root).unwrap();
+    let start = std::time::Instant::now();
+    let mut registry = auto.registry.lock().await;
+    registry.set_clock_override_for_tests(start);
+    assert!(registry.hook_events_pending("s", &auto.identity).registered);
+    assert!(registry.hook_events_pending("s", &other).registered);
+    assert!(!registry.hook_events_pending("s", &other).registered);
+    assert_eq!(registry.hook_sessions_for_tests(), 2);
+    assert!(
+        registry.runtime(&other.root_key).is_none(),
+        "a poll activated"
+    );
+    assert!(registry.event_hubs_for_tests().contains(&other.root_key));
+    drop(registry);
+    assert_untouched(&auto, &other_root);
+
+    // Thirty minutes on, the launch checkout's session polls again; the other does not.
+    let later = start + std::time::Duration::from_secs(30 * 60);
+    let tick = |at: std::time::Instant| {
+        let registry = auto.registry.clone();
+        async move {
+            let mut registry = registry.lock().await;
+            registry.set_clock_override_for_tests(at);
+            registry.advance(at).unwrap();
+            registry.hook_sessions_for_tests()
+        }
+    };
+    tick(later).await;
+    auto.registry
+        .lock()
+        .await
+        .hook_events_pending("s", &auto.identity);
+    assert_eq!(tick(start + SESSION_IDLE).await, 1, "the idle one expired");
+    assert!(
+        !auto
+            .registry
+            .lock()
+            .await
+            .event_hubs_for_tests()
+            .contains(&other.root_key),
+        "its interest outlived it"
+    );
+    assert_eq!(auto.hub().subscribers_for_tests(), 3);
+    // Polled past its expiry before any tick swept it, a session registers again at once.
+    let expired = later + SESSION_IDLE;
+    let mut registry = auto.registry.lock().await;
+    registry.set_clock_override_for_tests(expired);
+    let again = registry.hook_events_pending("s", &auto.identity);
+    assert!(again.registered && again.events.is_empty());
+    drop(registry);
+    assert_eq!(auto.hub().subscribers_for_tests(), 3);
+    assert_eq!(tick(expired + SESSION_IDLE).await, 0);
+    assert_eq!(auto.hub().subscribers_for_tests(), 0);
 }

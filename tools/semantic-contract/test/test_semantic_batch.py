@@ -65,7 +65,7 @@ class CanonicalTests(unittest.TestCase):
         self.assertEqual(batch.DESCRIPTOR_KEYS, {
             "formatVersion", "trustOrigin", "profileId", "decoderVersion", "producer", "sourceSet",
             "sourceRevision", "sourceManifestHash", "components", "metadata", "completion", "totals",
-            "pages", "artifacts", "generation"})
+            "pages", "artifacts", "generation", "delta"})
 
 
 class WriteBatchTests(unittest.TestCase):
@@ -89,7 +89,7 @@ class WriteBatchTests(unittest.TestCase):
         self.assertEqual(descriptor["completion"], "complete")
         self.assertEqual(descriptor["totals"], {
             "sourceDocuments": 3, "coveredDocuments": 3, "excludedDocuments": 0,
-            "pageBytes": sum(p["byteLength"] for p in descriptor["pages"]), "artifactBytes": 4})
+            "inheritedDocuments": 0, "pageBytes": sum(p["byteLength"] for p in descriptor["pages"]), "artifactBytes": 4})
         self.assertEqual([(p["kind"], p["ordinal"], p["rowCount"]) for p in descriptor["pages"]],
                          [("source", 0, 3), ("coverage", 0, 3)])
         for entry, page in self.read_pages(descriptor):

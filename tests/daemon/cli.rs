@@ -2039,7 +2039,7 @@ fn real_native_snapshot(home: &std::path::Path) -> Value {
             "revision_capture_inputs",
             "revision_documents",
         ],
-        "exact schema-50 native evidence and search table inventory"
+        "exact schema-51 native evidence and search table inventory"
     );
     // Compare all corpus cells, not history-dependent FTS shadow segment bytes.
     for name in names
@@ -2094,7 +2094,7 @@ fn real_native_snapshot(home: &std::path::Path) -> Value {
                 "vid IN (SELECT vid FROM revision_documents WHERE revision_id=?1)",
                 "",
             ),
-            _ => panic!("unexpected schema-50 evidence table: {name}"),
+            _ => panic!("unexpected schema-51 evidence table: {name}"),
         };
         let order = if name == "native_version_references" {
             "vid,owner_syntax_id,ordinal"
@@ -2157,7 +2157,7 @@ fn real_native_snapshot(home: &std::path::Path) -> Value {
     assert_eq!(
         all_rows.len(),
         37,
-        "retain every native evidence table and logical search corpus in schema-50 snapshot"
+        "retain every native evidence table and logical search corpus in schema-51 snapshot"
     );
     serde_json::json!({"sourceSet":{"id":source_set.0,"rootId":source_set.1},
         "revision":{"id":revision.0,"sourceSetId":revision.1,"toolchainHash":revision.2,
@@ -3061,7 +3061,7 @@ def sink():
         assert_eq!(
             same_bytes_evidence(&native_after),
             same_bytes_evidence(&post_start_native),
-            "{name}: all 36 native schema-50 evidence tables, logical head search corpus and documents must match after only publication identity normalization"
+            "{name}: all 36 native schema-51 evidence tables, logical head search corpus and documents must match after only publication identity normalization"
         );
         assert_eq!(
             graph_after, graph_before,
@@ -3739,6 +3739,51 @@ fn rules_check_denies_a_workspace_member_package() {
             && row["destination"]["package"] == "axum"),
         "{checked}"
     );
+    drop(daemon);
+}
+
+/// #1267: under `[layer_policy] unassigned = "forbid"` a production file no layer assigns
+/// is a `$unassigned` deviation and `rules check` exits 1; under `allow` the check passes.
+#[test]
+fn rules_check_fails_on_an_unassigned_production_file_only_under_forbid() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/app/main.py"), "def main():\n    pass\n").unwrap();
+    fs::write(root.join("src/new.py"), "def lonely():\n    pass\n").unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let layers = "[layers.app]\norder = 1\npaths = [\"src/app/**\"]\n";
+    for (policy, status) in [("forbid", 1), ("allow", 0)] {
+        fs::write(
+            root.join(".trellis/rules.toml"),
+            format!("version = 1\n[layer_policy]\nunassigned = \"{policy}\"\n{layers}"),
+        )
+        .unwrap();
+        let checked = isolated_command(&home)
+            .args(["rules", "check", "--format", "json", "--workspace"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert_eq!(checked.status.code(), Some(status), "{policy}: {checked:?}");
+        let checked: Value = serde_json::from_slice(&checked.stdout).unwrap();
+        let unassigned: Vec<&Value> = checked["payload"]["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["rule"] == "$unassigned")
+            .collect();
+        if policy == "forbid" {
+            assert_eq!(unassigned.len(), 1, "{checked}");
+            assert_eq!(unassigned[0]["target"]["path"], "src/new.py");
+            assert_eq!(unassigned[0]["status"], "deviates");
+        } else {
+            assert!(unassigned.is_empty(), "{checked}");
+        }
+    }
     drop(daemon);
 }
 
@@ -4729,6 +4774,91 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
         String::from_utf8_lossy(&missing.stderr).contains("revision conflict"),
         "{}",
         String::from_utf8_lossy(&missing.stderr)
+    );
+    drop(daemon);
+}
+
+/// #1376: `rules for` answers existing and new paths from the rules file and the paths, with
+/// the head's stored roles; an invalid rules file prints its located error and fails, a
+/// missing one and a bad path fail typed, with no payload.
+#[test]
+fn rules_for_answers_paths_before_an_edit() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod high; mod low;\n").unwrap();
+    fs::write(root.join("src/high.rs"), "pub fn target() {}\n").unwrap();
+    fs::write(root.join("src/low.rs"), "pub fn run() {}\n").unwrap();
+    let rules = root.join(".trellis/rules.toml");
+    fs::write(
+        &rules,
+        "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n\
+         [layers.low]\norder = 2\npaths = [\"src/low*.rs\"]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let indexed: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    let rules_for = |paths: &[&str]| -> (std::process::Output, Value) {
+        let mut cli = isolated_command(&home);
+        cli.args(["rules", "for", "--format", "json", "--workspace"])
+            .arg(&root);
+        for path in paths {
+            cli.args(["--path", path]);
+        }
+        let output = cli.output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output, value)
+    };
+    let (output, answer) = rules_for(&["src/low.rs", "src/low_next.rs"]);
+    crate::child::assert_cli_success(&output, "rules for");
+    let payload = &answer["payload"];
+    assert_eq!(payload["rulesForVersion"], "rules-for:v1");
+    assert_eq!(
+        payload["indexRevision"],
+        indexed["publishedRevision"]["indexRevision"]
+    );
+    let paths = payload["paths"].as_array().unwrap();
+    assert_eq!(paths[0]["indexed"], true);
+    assert_eq!(paths[0]["role"], "production");
+    assert_eq!(paths[1]["indexed"], false);
+    assert_eq!(paths[1]["role"], "unknown");
+    for path in paths {
+        assert_eq!(path["layer"]["name"], "low", "{answer}");
+        assert_eq!(
+            path["references"][1],
+            serde_json::json!({"status":"deviates","key":"order","layers":["high"]})
+        );
+    }
+
+    for bad in [&["src/*.rs"][..], &["src/a.rs", "src/a.rs"][..]] {
+        let (output, _) = rules_for(bad);
+        assert!(!output.status.success(), "{bad:?}");
+        assert!(output.stdout.is_empty(), "no partial result");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid_request: paths"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fs::write(&rules, "version = 2\n").unwrap();
+    let (output, invalid) = rules_for(&["src/low.rs"]);
+    assert!(!output.status.success());
+    assert_eq!(invalid["error"]["code"], "invalid_rules", "{invalid}");
+    assert_eq!(invalid["error"]["kind"], "schema");
+
+    fs::remove_file(&rules).unwrap();
+    let (output, _) = rules_for(&["src/low.rs"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "no partial result");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("rules_not_found"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     drop(daemon);
 }

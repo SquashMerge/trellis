@@ -397,6 +397,7 @@ impl PendingSemanticRead<'_> {
             self.selection.batch_id,
             self.selection.captured_pin,
         )
+        .with_base(self.selection.base)
     }
 
     /// The test-support switch that makes every S step fail with a content error.

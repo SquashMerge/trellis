@@ -1,5 +1,5 @@
 //! #717: rust-analyzer reads `cargo.features` and the workspace members from the retained
-//! Cargo manifests, scip-python its project name and version from `pyproject.toml`, and
+//! Cargo manifests, Pyrefly its project name and version from `pyproject.toml`, and
 //! scip-java its build tool from the root build files. An override replaces each, and
 //! malformed or contradictory project files are the typed refusal. The plan lists each
 //! setting and hashes it.
@@ -37,6 +37,10 @@ name = "trellis-producer-stub"
 required-features = ["test-support"]
 "#;
 
+fn inputs_of(files: &[(&str, &str)]) -> RetainedInputs {
+    inputs(files)
+}
+
 fn inputs(files: &[(&str, &str)]) -> RetainedInputs {
     RetainedInputs {
         config: files
@@ -66,11 +70,35 @@ fn planned_as(
     files: &[(&str, &str)],
     overrides: &Overrides,
 ) -> anyhow::Result<(Value, Rules)> {
+    planned_with_paths(producer, trust, files, &[], overrides)
+}
+
+/// The plan and rules for `producer` under `trust` over `files`, with the requested documents
+/// at `paths`.
+fn planned_with_paths(
+    producer: ProducerName,
+    trust: TrustProfile,
+    files: &[(&str, &str)],
+    paths: &[&str],
+    overrides: &Overrides,
+) -> anyhow::Result<(Value, Rules)> {
     let row = profiles::row(Target::Real(producer), trust).unwrap();
-    let inputs = inputs(files);
+    let basis = Basis {
+        source_set_id: "set".into(),
+        root_id: "root".into(),
+        source_revision: "revision".into(),
+        source_manifest_hash: "0".repeat(64),
+        toolchain_hash: "0".repeat(64),
+        config_hash: "0".repeat(64),
+        dependency_hash: "0".repeat(64),
+        documents: 1,
+        requested_documents: 1,
+        requested_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        inputs: inputs(files),
+    };
     let mut rules = profiles::rules(&row);
     let workspace = tempfile::tempdir().unwrap();
-    let settings = plan::settings_for(row, &mut rules, &inputs, workspace.path(), overrides)?;
+    let settings = plan::settings_for(row, &mut rules, &basis, workspace.path(), overrides)?;
     let pin = row.target.pin().unwrap();
     let exe = |path: &str| Exe {
         path: PathBuf::from(path),
@@ -86,8 +114,10 @@ fn planned_as(
         node: Some(exe("/n/node")),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(exe("/bin/rustup")),
         python3: None,
+        site_packages: None,
     };
     let declared = Declared::new(&Environment {
         path: "/usr/bin".into(),
@@ -95,18 +125,6 @@ fn planned_as(
         ..Environment::default()
     })
     .unwrap();
-    let basis = Basis {
-        source_set_id: "set".into(),
-        root_id: "root".into(),
-        source_revision: "revision".into(),
-        source_manifest_hash: "0".repeat(64),
-        toolchain_hash: "0".repeat(64),
-        config_hash: "0".repeat(64),
-        dependency_hash: "0".repeat(64),
-        documents: 1,
-        requested_documents: 1,
-        inputs,
-    };
     let plan = plan::with_hash(plan::build(&Parts {
         workspace: "/w",
         row,
@@ -516,12 +534,12 @@ fn a_dep_colon_reference_suppresses_the_implicit_feature() {
     );
 }
 
-// scip-python (#717 part 2).
+// Pyrefly (#717 part 2, #1506).
 
 const PYPROJECT: &str = "[project]\nname = \"fixture-py\"\nversion = \"1.2.0rc1\"\n";
 
 fn python(trust: TrustProfile, files: &[(&str, &str)], overrides: &Overrides) -> Value {
-    planned_as(ProducerName::ScipPython, trust, files, overrides)
+    planned_as(ProducerName::Pyrefly, trust, files, overrides)
         .unwrap()
         .0
 }
@@ -536,7 +554,7 @@ fn arg<'a>(plan: &'a Value, flag: &str) -> Option<&'a str> {
 #[track_caller]
 fn python_refusal(files: &[(&str, &str)]) -> String {
     let error = planned_as(
-        ProducerName::ScipPython,
+        ProducerName::Pyrefly,
         TrustProfile::Trusted,
         files,
         &Overrides::default(),
@@ -560,14 +578,20 @@ fn python_project_name_and_version_are_read_from_pyproject() {
     assert_eq!(name["from"][0]["path"], "pyproject.toml");
     assert_eq!(name["detail"], "[project] name of pyproject.toml");
     assert_eq!(setting(&plan, "python.projectVersion")["value"], "1.2.0rc1");
-    assert_eq!(arg(&plan, "--project-name"), Some("fixture-py"));
-    assert_eq!(arg(&plan, "--project-version"), Some("1.2.0rc1"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("fixture-py"));
+    assert_eq!(
+        arg(&plan, "--report-scip-project-version"),
+        Some("1.2.0rc1")
+    );
 
     // Negative control: with no pyproject.toml the defaults are passed, as before #717.
     let none = python(TrustProfile::Trusted, &[], &Overrides::default());
     assert_eq!(setting(&none, "python.projectName")["source"], "default");
-    assert_eq!(arg(&none, "--project-name"), Some("trellis-workspace"));
-    assert_eq!(arg(&none, "--project-version"), Some("0"));
+    assert_eq!(
+        arg(&none, "--report-scip-project-name"),
+        Some("trellis-workspace")
+    );
+    assert_eq!(arg(&none, "--report-scip-project-version"), Some("0"));
     assert_ne!(none["planSha256"], plan["planSha256"]);
 
     // The derived value is in the hash: another version is another plan.
@@ -576,11 +600,11 @@ fn python_project_name_and_version_are_read_from_pyproject() {
         &[("pyproject.toml", &PYPROJECT.replace("1.2.0rc1", "1.2.0"))],
         &Overrides::default(),
     );
-    assert_eq!(arg(&other, "--project-version"), Some("1.2.0"));
+    assert_eq!(arg(&other, "--report-scip-project-version"), Some("1.2.0"));
     assert_ne!(other["planSha256"], plan["planSha256"]);
 }
 
-/// scip-python 0.6.6 takes a key `[project]` lacks from `[tool.poetry]`, and only then.
+/// Pyrefly takes a key `[project]` lacks from `[tool.poetry]`, and only then.
 #[test]
 fn python_poetry_fills_only_the_keys_project_lacks() {
     let mixed = "[project]\nname = \"pep621\"\ndynamic = [\"version\"]\n[tool.poetry]\nname = \"poetry-name\"\nversion = \"2.0\"\n";
@@ -589,8 +613,8 @@ fn python_poetry_fills_only_the_keys_project_lacks() {
         &[("pyproject.toml", mixed)],
         &Overrides::default(),
     );
-    assert_eq!(arg(&plan, "--project-name"), Some("pep621"));
-    assert_eq!(arg(&plan, "--project-version"), Some("2.0"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("pep621"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("2.0"));
     assert_eq!(
         setting(&plan, "python.projectVersion")["detail"],
         "[tool.poetry] version of pyproject.toml"
@@ -601,7 +625,10 @@ fn python_poetry_fills_only_the_keys_project_lacks() {
         &[("pyproject.toml", poetry)],
         &Overrides::default(),
     );
-    assert_eq!(arg(&plan, "--project-name"), Some("only-poetry"));
+    assert_eq!(
+        arg(&plan, "--report-scip-project-name"),
+        Some("only-poetry")
+    );
     // A dynamic version with no poetry version is the default.
     let dynamic = "[project]\nname = \"p\"\ndynamic = [\"version\"]\n";
     let plan = python(
@@ -634,7 +661,10 @@ fn restricted_python_does_not_read_the_omitted_pyproject() {
             name["detail"],
             "the restricted profile omits pyproject.toml and reads neither it nor setup.cfg"
         );
-        assert_eq!(arg(&plan, "--project-name"), Some("trellis-workspace"));
+        assert_eq!(
+            arg(&plan, "--report-scip-project-name"),
+            Some("trellis-workspace")
+        );
     }
 }
 
@@ -655,13 +685,19 @@ fn python_overrides_replace_the_derived_values() {
         &name_only,
     );
     assert_eq!(setting(&plan, "python.projectName")["source"], "override");
-    assert_eq!(arg(&plan, "--project-name"), Some("given"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("given"));
     // The other key is still derived.
-    assert_eq!(arg(&plan, "--project-version"), Some("1.2.0rc1"));
+    assert_eq!(
+        arg(&plan, "--report-scip-project-version"),
+        Some("1.2.0rc1")
+    );
     assert_ne!(plan["planSha256"], derived["planSha256"]);
     // An override applies in the restricted profile too.
     let restricted = python(TrustProfile::Restricted, &[], &name_only);
-    assert_eq!(arg(&restricted, "--project-name"), Some("given"));
+    assert_eq!(
+        arg(&restricted, "--report-scip-project-name"),
+        Some("given")
+    );
     // Both overridden: pyproject.toml is not read, so a malformed one does not refuse.
     let both = Overrides {
         python_project_name: Some("given".into()),
@@ -673,14 +709,14 @@ fn python_overrides_replace_the_derived_values() {
         &[("pyproject.toml", "not [toml")],
         &both,
     );
-    assert_eq!(arg(&plan, "--project-version"), Some("4.0"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("4.0"));
     // An override of one key leaves the other key's malformed value unread.
     let plan = python(
         TrustProfile::Trusted,
         &[("pyproject.toml", "[project]\nname = 1\nversion = \"1\"\n")],
         &name_only,
     );
-    assert_eq!(arg(&plan, "--project-version"), Some("1"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("1"));
 }
 
 #[test]
@@ -726,7 +762,7 @@ fn malformed_pyproject_is_a_typed_refusal() {
         )],
         &Overrides::default(),
     );
-    assert_eq!(arg(&plan, "--project-name"), Some("fixture-py"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("fixture-py"));
     for bytes in [
         vec![0xff, 0xfe, b'['],
         crate::skipped_config::PLACEHOLDER.to_vec(),
@@ -916,6 +952,367 @@ fn java_maven_and_gradle_together_refuse_unless_overridden() {
     );
 }
 
+/// The trusted scip-java settings and rules over `files` in a checkout holding `checkout`
+/// (path, bytes) besides them (#1510).
+fn java_in(
+    files: &[(&str, &str)],
+    checkout: &[(&str, &[u8])],
+) -> anyhow::Result<(Vec<settings::Setting>, Rules)> {
+    let workspace = tempfile::tempdir().unwrap();
+    for (path, bytes) in checkout {
+        let at = workspace.path().join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, bytes).unwrap();
+    }
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let mut rules = profiles::rules(&row);
+    let settings = settings::java(
+        &mut rules,
+        &inputs(files),
+        TrustProfile::Trusted,
+        None,
+        workspace.path(),
+    )?;
+    Ok((settings, rules))
+}
+
+fn named<'a>(settings: &'a [settings::Setting], name: &str) -> &'a settings::Setting {
+    settings
+        .iter()
+        .find(|setting| setting.name == name)
+        .unwrap_or_else(|| panic!("no {name}: {settings:?}"))
+}
+
+/// #1510: a trusted Gradle run gets the checkout's wrapper, supplied into the worktree with
+/// `gradlew` executable and every file listed with its hash; without a complete wrapper the
+/// `gradle` on the declared PATH runs it.
+#[test]
+fn a_trusted_gradle_run_uses_the_checkout_s_wrapper() {
+    let wrapper: [(&str, &[u8]); 3] = [
+        ("gradlew", b"#!/bin/sh\n"),
+        ("gradle/wrapper/gradle-wrapper.jar", b"PK"),
+        (
+            "gradle/wrapper/gradle-wrapper.properties",
+            b"distributionUrl=x\n",
+        ),
+    ];
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper).unwrap();
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "gradlew");
+    assert_eq!(launcher.source, settings::Source::Project);
+    let listed: Vec<&str> = launcher.from.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(
+        listed,
+        [
+            "gradlew",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "gradle/wrapper/gradle-wrapper.properties"
+        ]
+    );
+    let supplied: Vec<(&str, bool, bool)> = rules
+        .generated
+        .iter()
+        .map(|file| (file.path.as_str(), file.executable, file.default_only))
+        .collect();
+    assert_eq!(
+        supplied,
+        [
+            ("worktree/gradlew", true, true),
+            ("worktree/gradle/wrapper/gradle-wrapper.jar", false, true),
+            (
+                "worktree/gradle/wrapper/gradle-wrapper.properties",
+                false,
+                true
+            ),
+        ]
+    );
+    assert_eq!(rules.generated[1].bytes, b"PK");
+
+    // Without the jar the wrapper cannot run, so the PATH's gradle does.
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &wrapper[..1]).unwrap();
+    let launcher = named(&settings, settings::JAVA_BUILD_LAUNCHER);
+    assert_eq!(launcher.value, "gradle");
+    assert_eq!(launcher.source, settings::Source::Default);
+    assert!(rules.generated.is_empty());
+}
+
+/// #1510: Maven's wrapper is `mvnw` and every file of `.mvn/wrapper/`.
+#[test]
+fn a_trusted_maven_run_uses_the_checkout_s_wrapper() {
+    let (settings, rules) = java_in(
+        &[("pom.xml", "x")],
+        &[
+            ("mvnw", b"#!/bin/sh\n"),
+            (
+                ".mvn/wrapper/maven-wrapper.properties",
+                b"distributionUrl=x\n",
+            ),
+            (".mvn/wrapper/maven-wrapper.jar", b"PK"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        named(&settings, settings::JAVA_BUILD_LAUNCHER).value,
+        "mvnw"
+    );
+    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        supplied,
+        // The wrapper, then the rest of `.mvn/` with the build inputs.
+        [
+            "worktree/mvnw",
+            "worktree/.mvn/wrapper/maven-wrapper.properties",
+            "worktree/.mvn/wrapper/maven-wrapper.jar"
+        ]
+    );
+    let (settings, _) = java_in(&[("pom.xml", "x")], &[("mvnw", b"#!/bin/sh\n")]).unwrap();
+    assert_eq!(named(&settings, settings::JAVA_BUILD_LAUNCHER).value, "mvn");
+    // A Maven build reads no Gradle toolchain.
+    assert!(settings.iter().all(|s| s.name != settings::JAVA_TOOLCHAIN));
+}
+
+/// #1510: a trusted Gradle run is supplied the build's own inputs from the checkout: every
+/// build, settings and properties file, the root `gradle/**` (catalogs and script plugins) and
+/// `buildSrc/**`, but
+/// nothing from build output, dependencies or hidden directories. A symlink inside the
+/// checkout is read through; one that leaves it refuses.
+#[test]
+fn a_trusted_gradle_run_gets_the_build_s_inputs() {
+    let checkout: [(&str, &[u8]); 13] = [
+        ("settings.gradle", b"include 'lib', 'app'\n"),
+        ("build.gradle", b"plugins { id 'java' }\n"),
+        ("lib/build.gradle.kts", b"plugins { java }\n"),
+        ("app/build.gradle", b"plugins { id 'demo.conventions' }\n"),
+        ("app/gradle.properties", b"a=1\n"),
+        ("gradle/libs.versions.toml", b"[versions]\nlib = \"1\"\n"),
+        ("gradle/docker.gradle", b"task docker {}\n"),
+        (
+            "buildSrc/build.gradle",
+            b"plugins { id 'groovy-gradle-plugin' }\n",
+        ),
+        (
+            "buildSrc/src/main/groovy/demo.conventions.gradle",
+            b"plugins { id 'java' }\n",
+        ),
+        ("buildSrc/build/libs/out.jar", b"output"),
+        ("node_modules/x/build.gradle", b"skipped"),
+        ("build/generated/build.gradle", b"skipped"),
+        (".idea/build.gradle", b"skipped"),
+    ];
+    let (settings, rules) = java_in(&[("build.gradle", "x")], &checkout).unwrap();
+    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        supplied,
+        [
+            "worktree/app/build.gradle",
+            "worktree/app/gradle.properties",
+            "worktree/build.gradle",
+            "worktree/buildSrc/build.gradle",
+            "worktree/lib/build.gradle.kts",
+            "worktree/settings.gradle",
+            "worktree/gradle/docker.gradle",
+            "worktree/gradle/libs.versions.toml",
+            "worktree/buildSrc/src/main/groovy/demo.conventions.gradle",
+        ]
+    );
+    assert!(
+        rules
+            .generated
+            .iter()
+            .all(|f| f.default_only && !f.executable)
+    );
+    let inputs = named(&settings, settings::JAVA_BUILD_INPUTS);
+    assert_eq!(inputs.value["files"], 9);
+
+    // A build file symlinked inside the checkout is read through; one that leaves it refuses.
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("real.gradle"), b"x\n").unwrap();
+    std::fs::create_dir(workspace.path().join("m")).unwrap();
+    std::os::unix::fs::symlink("../real.gradle", workspace.path().join("m/build.gradle")).unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let derive = |rules: &mut Rules| {
+        settings::java(
+            rules,
+            &inputs_of(&[("build.gradle", "x")]),
+            TrustProfile::Trusted,
+            None,
+            workspace.path(),
+        )
+    };
+    let mut rules = profiles::rules(&row);
+    derive(&mut rules).unwrap();
+    let linked = rules
+        .generated
+        .iter()
+        .find(|f| f.path == "worktree/m/build.gradle")
+        .unwrap();
+    assert_eq!(linked.bytes, b"x\n");
+    std::os::unix::fs::symlink("/etc/hosts", workspace.path().join("m/settings.gradle")).unwrap();
+    let error = derive(&mut profiles::rules(&row)).unwrap_err().to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(
+        error.contains("m/settings.gradle is a symlink that leaves the checkout"),
+        "{error}"
+    );
+}
+
+/// #1510: a trusted Maven run is supplied every `pom.xml` and `.mvn/**`.
+#[test]
+fn a_trusted_maven_run_gets_every_pom_and_mvn_config() {
+    let (_, rules) = java_in(
+        &[("pom.xml", "x")],
+        &[
+            ("pom.xml", b"<project/>"),
+            ("core/pom.xml", b"<project/>"),
+            (".mvn/maven.config", b"-B\n"),
+            ("target/pom.xml", b"skipped"),
+        ],
+    )
+    .unwrap();
+    let supplied: Vec<&str> = rules.generated.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        supplied,
+        [
+            "worktree/core/pom.xml",
+            "worktree/pom.xml",
+            "worktree/.mvn/maven.config"
+        ]
+    );
+}
+
+/// #1510: more build files than `MAX_BUILD_FILES` refuses, typed.
+#[test]
+fn too_many_build_files_refuse() {
+    let paths: Vec<String> = (0..=settings::MAX_BUILD_FILES)
+        .map(|n| format!("m{n}/build.gradle"))
+        .collect();
+    let checkout: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), &b"x"[..])).collect();
+    let error = java_in(&[("build.gradle", "x")], &checkout)
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(
+        error.contains(&format!("more than {} ", settings::MAX_BUILD_FILES)),
+        "{error}"
+    );
+}
+
+/// #1510: a named pipe where a wrapper file belongs refuses at once instead of blocking the
+/// plan on open.
+#[test]
+fn a_fifo_wrapper_refuses_without_blocking() {
+    let workspace = tempfile::tempdir().unwrap();
+    let fifo = std::ffi::CString::new(
+        workspace
+            .path()
+            .join("gradlew")
+            .to_str()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let error = settings::java(
+        &mut profiles::rules(&row),
+        &inputs_of(&[("build.gradle", "x")]),
+        TrustProfile::Trusted,
+        None,
+        workspace.path(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(error.contains("gradlew is not a regular file"), "{error}");
+}
+
+/// #1510: scip-java 0.14 detects Gradle by a root `gradlew` too, so `settings.gradle.kts` with
+/// the wrapper and no root build file is a Gradle build.
+#[test]
+fn a_wrapper_only_gradle_layout_is_detected() {
+    let wrapper: [(&str, &[u8]); 3] = [
+        ("gradlew", b"#!/bin/sh\n"),
+        ("gradle/wrapper/gradle-wrapper.jar", b"PK"),
+        (
+            "gradle/wrapper/gradle-wrapper.properties",
+            b"distributionUrl=x\n",
+        ),
+    ];
+    let (settings, _) = java_in(&[("settings.gradle.kts", "x")], &wrapper).unwrap();
+    let tool = named(&settings, "java.buildTool");
+    assert_eq!(tool.value, "Gradle");
+    let from: Vec<&str> = tool.from.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(from, ["gradlew"]);
+    assert_eq!(
+        named(&settings, settings::JAVA_BUILD_LAUNCHER).value,
+        "gradlew"
+    );
+    // Without the wrapper, settings.gradle.kts alone still selects nothing, as upstream.
+    let (settings, _) = java_in(&[("settings.gradle.kts", "x")], &[]).unwrap();
+    assert_eq!(named(&settings, "java.buildTool").value, Value::Null);
+    // With a root pom.xml as well, the two tools refuse.
+    let error = java_in(&[("pom.xml", "x")], &wrapper[..1])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("pom.xml, gradlew select Maven and Gradle"),
+        "{error}"
+    );
+}
+
+/// #1510: a wrapper file that is a symlink, or over the cap, refuses instead of running
+/// something else.
+#[test]
+fn a_wrapper_that_is_not_a_regular_file_refuses() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("gradle/wrapper")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", workspace.path().join("gradlew")).unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let error = settings::java(
+        &mut profiles::rules(&row),
+        &inputs(&[("build.gradle", "x")]),
+        TrustProfile::Trusted,
+        None,
+        workspace.path(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(error.contains("gradlew"), "{error}");
+}
+
+/// #1510: the root Gradle build file's toolchain names the JDK release; none is `null`, and two
+/// different releases refuse.
+#[test]
+fn the_gradle_toolchain_comes_from_the_root_build_file() {
+    let groovy =
+        "java {\n    toolchain {\n        languageVersion = JavaLanguageVersion.of(21)\n    }\n}\n";
+    let (settings, _) = java_in(&[("build.gradle", groovy)], &[]).unwrap();
+    let toolchain = named(&settings, settings::JAVA_TOOLCHAIN);
+    assert_eq!(toolchain.value, 21);
+    assert_eq!(toolchain.source, settings::Source::Project);
+    assert_eq!(toolchain.from[0].path, "build.gradle");
+
+    let kotlin = "java { toolchain { languageVersion.set(JavaLanguageVersion.of(\"25\")) } }";
+    let (settings, _) = java_in(&[("build.gradle.kts", kotlin)], &[]).unwrap();
+    assert_eq!(named(&settings, settings::JAVA_TOOLCHAIN).value, 25);
+
+    let (settings, _) = java_in(&[("build.gradle", "plugins { id 'java' }")], &[]).unwrap();
+    let toolchain = named(&settings, settings::JAVA_TOOLCHAIN);
+    assert_eq!(toolchain.value, Value::Null);
+    assert_eq!(toolchain.source, settings::Source::Default);
+
+    let two = "a = JavaLanguageVersion.of(17)\nb = JavaLanguageVersion.of(21)\n";
+    let error = java_in(&[("build.gradle", two)], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(error.contains("toolchains 17 and 21"), "{error}");
+
+    assert!(settings::toolchain_releases("JavaLanguageVersion.of(version)", false).is_empty());
+    assert!(settings::toolchain_releases("JavaLanguageVersion.of(21 + 1)", false).is_empty());
+}
+
 /// The restricted profile omits the build files, so nothing is detected or passed, and
 /// Maven and Gradle together do not refuse.
 #[test]
@@ -942,7 +1339,7 @@ fn python_and_java_overrides_are_validated() {
             python_project_version: Some("1.0".into()),
             ..Overrides::default()
         },
-        "scip-python",
+        "pyrefly",
         TrustProfile::Restricted,
     );
     ok(
@@ -967,7 +1364,7 @@ fn python_and_java_overrides_are_validated() {
                 python_project_name: Some("a b".into()),
                 ..Overrides::default()
             },
-            "scip-python",
+            "pyrefly",
             TrustProfile::Trusted,
         ),
         (
@@ -975,7 +1372,7 @@ fn python_and_java_overrides_are_validated() {
                 python_project_version: Some("one".into()),
                 ..Overrides::default()
             },
-            "scip-python",
+            "pyrefly",
             TrustProfile::Trusted,
         ),
         (
@@ -991,7 +1388,7 @@ fn python_and_java_overrides_are_validated() {
                 java_build_tool: Some(JavaBuildTool::Gradle),
                 ..Overrides::default()
             },
-            "scip-python",
+            "pyrefly",
             TrustProfile::Trusted,
         ),
     ] {
@@ -1151,11 +1548,18 @@ fn unfollowable_project_references_are_typed_refusals() {
             vec![
                 (
                     "tsconfig.json".to_owned(),
-                    root(r#"[{"path": "./tsconfig.app.json"}]"#),
+                    root(r#"[{"path": "./app.json"}]"#),
                 ),
-                ("tsconfig.app.json".to_owned(), "{}".to_owned()),
+                ("app.json".to_owned(), "{}".to_owned()),
             ],
-            "a config not named tsconfig.json",
+            "a config not named tsconfig.json or tsconfig.<name>.json",
+        ),
+        (
+            vec![(
+                "tsconfig.json".to_owned(),
+                root(r#"[{"path": "./tsconfig.app.json"}]"#),
+            )],
+            "capture retained no tsconfig.app.json",
         ),
         (
             vec![("tsconfig.json".to_owned(), root(r#""./a""#))],
@@ -1254,8 +1658,16 @@ fn python_project_name_and_version_fall_back_to_setup_cfg() {
         &Overrides::default(),
     );
     for (name, value, flag) in [
-        ("python.projectName", "fixture-cfg", "--project-name"),
-        ("python.projectVersion", "2.0", "--project-version"),
+        (
+            "python.projectName",
+            "fixture-cfg",
+            "--report-scip-project-name",
+        ),
+        (
+            "python.projectVersion",
+            "2.0",
+            "--report-scip-project-version",
+        ),
     ] {
         let setting = setting(&plan, name);
         assert_eq!(setting["value"], value);
@@ -1327,7 +1739,7 @@ fn python_overrides_replace_setup_cfg() {
         },
     );
     assert_eq!(setting(&plan, "python.projectName")["source"], "override");
-    assert_eq!(arg(&plan, "--project-name"), Some("given"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("given"));
 }
 
 #[test]
@@ -1367,17 +1779,13 @@ fn malformed_setup_cfg_is_a_typed_refusal() {
         assert!(error.contains(expected), "{text:?}: {error}");
     }
     let error = planned_as(
-        ProducerName::ScipPython,
+        ProducerName::Pyrefly,
         TrustProfile::Trusted,
         &[],
         &Overrides::default(),
     );
     assert!(error.is_ok());
-    let row = profiles::row(
-        Target::Real(ProducerName::ScipPython),
-        TrustProfile::Trusted,
-    )
-    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::Pyrefly), TrustProfile::Trusted).unwrap();
     let mut rules = profiles::rules(&row);
     let not_utf8 = RetainedInputs {
         config: vec![RootInput {
@@ -1430,7 +1838,7 @@ fn lsif_java_json_selects_scip_java_s_own_build_tool() {
 }
 
 /// The restricted profile writes its own `lsif-java.json` and leaves the checkout's out, with
-/// the nested module build files, and scip-python leaves `pyrightconfig.json` out.
+/// the nested module build files, and Pyrefly leaves `pyrightconfig.json` out.
 #[test]
 fn restricted_profiles_omit_the_new_inputs() {
     let omitted = |plan: &Value| -> Vec<String> {
@@ -1482,6 +1890,755 @@ fn setup_cfg_multiline_options_do_not_refuse_metadata_fallback() {
     );
     assert_eq!(setting(&plan, "python.projectName")["value"], "example");
     assert_eq!(setting(&plan, "python.projectVersion")["value"], "1.0");
-    assert_eq!(arg(&plan, "--project-name"), Some("example"));
-    assert_eq!(arg(&plan, "--project-version"), Some("1.0"));
+    assert_eq!(arg(&plan, "--report-scip-project-name"), Some("example"));
+    assert_eq!(arg(&plan, "--report-scip-project-version"), Some("1.0"));
+}
+
+/// #1506: a Python source no import can name gets its path as a dotted module name, in a
+/// generated `--module-names` file; importable sources, a keyword component (`pkg/class/x.py`)
+/// and non-ASCII paths are left to Pyrefly.
+#[test]
+fn pyrefly_names_unimportable_sources_by_their_path() {
+    let paths = [
+        "pkg/a.py",
+        "pkg/__init__.py",
+        "tools/metrics-bench/run.py",
+        "tools/gen-docs.py",
+        "tools/my-pkg/__init__.py",
+        "pkg/class/x.py",
+        "stubs/odd-name.pyi",
+        "pkg/naïve-dir/x.py",
+        "pkg/_private2.py",
+    ];
+    for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+        let (plan, rules) = planned_with_paths(
+            ProducerName::Pyrefly,
+            trust,
+            &[],
+            &paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let file = rules
+            .generated
+            .iter()
+            .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+            .unwrap();
+        let names: Value = serde_json::from_slice(&file.bytes).unwrap();
+        assert_eq!(
+            names,
+            json!({
+                "stubs/odd-name.pyi": "stubs.odd-name",
+                "tools/gen-docs.py": "tools.gen-docs",
+                "tools/metrics-bench/run.py": "tools.metrics-bench.run",
+                "tools/my-pkg/__init__.py": "tools.my-pkg",
+            })
+        );
+        assert_eq!(
+            arg(&plan, "--module-names"),
+            Some("/state/runs/{runId}/producer-config/pyrefly-module-names.json")
+        );
+        assert!(
+            plan["inputs"]["generatedConfig"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| file["path"] == settings::PYREFLY_MODULE_NAMES)
+        );
+    }
+    // With every source importable, nothing is generated or passed.
+    let (plan, rules) = planned_with_paths(
+        ProducerName::Pyrefly,
+        TrustProfile::Restricted,
+        &[],
+        &["pkg/a.py", "pkg/__init__.py"],
+        &Overrides::default(),
+    )
+    .unwrap();
+    assert!(
+        !rules
+            .generated
+            .iter()
+            .any(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+    );
+    assert_eq!(arg(&plan, "--module-names"), None);
+}
+
+/// trellisbot review on #1514 and Prime2: Pyrefly itself names a dotted basename as a dotted
+/// module, so two sources whose module paths meet would name one module. When exactly one of
+/// them is importable it keeps the name; every other gets a unique name no import can spell,
+/// which admission then excludes. Sources and their `.pyi` stubs are one module.
+#[test]
+fn pyrefly_module_names_never_alias_a_module() {
+    let names = |files: &[(&str, &str)], paths: &[&str]| -> (Value, Value) {
+        let (plan, rules) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            files,
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let names = rules
+            .generated
+            .iter()
+            .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+            .map_or(json!({}), |file| {
+                serde_json::from_slice(&file.bytes).unwrap()
+            });
+        (names, plan)
+    };
+    let ambiguous = |names: &Value, path: &str| {
+        names[path].as_str().is_some_and(|name| {
+            name == crate::scip_raw::ambiguous_module_name(path) && name.contains('/')
+        })
+    };
+    // `pkg/foo.bar.py` and the importable `pkg/foo/bar.py`: the importable one keeps it.
+    let (found, _) = names(
+        &[],
+        &["pkg/foo.bar.py", "pkg/foo/bar.py", "pkg/foo/__init__.py"],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // Neither importable: both get unique names, distinct from each other.
+    let (found, _) = names(&[], &["a/b.c-d.py", "a/b/c-d.py"]);
+    assert!(
+        ambiguous(&found, "a/b.c-d.py") && ambiguous(&found, "a/b/c-d.py"),
+        "{found}"
+    );
+    assert_ne!(found["a/b.c-d.py"], found["a/b/c-d.py"]);
+    // A source and its stub are one module and share the dotted name; a module and a package
+    // of one name are not.
+    let (found, _) = names(
+        &[],
+        &[
+            "x-y.py",
+            "x-y.pyi",
+            "z-w.py",
+            "z-w/__init__.py",
+            "q-r/s.py",
+            "2024/report.py",
+        ],
+    );
+    assert_eq!(found["x-y.py"], "x-y");
+    assert_eq!(found["x-y.pyi"], "x-y");
+    assert!(
+        ambiguous(&found, "z-w.py") && ambiguous(&found, "z-w/__init__.py"),
+        "{found}"
+    );
+    assert_eq!(found["q-r/s.py"], "q-r.s");
+    assert_eq!(found["2024/report.py"], "2024.report");
+    // A conventional src layout with nothing declared: a source there and one at the top with
+    // the same path below it meet, so neither keeps the name; a source below `src` that the
+    // convention does not root there is named from the checkout explicitly.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/pkg/a.py",
+            "pkg/a.py",
+            "src/pkg/b.py",
+            "src/__init__.py",
+            "src/my-tool/x.py",
+        ],
+    );
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+    assert_eq!(found["src/__init__.py"], "src");
+    assert_eq!(found["src/my-tool/x.py"], "src.my-tool.x");
+    // Prime2 on #1514: a src layout (`src/keep.py`) with a dotted `src/foo.bar.py`, which
+    // Pyrefly would name `foo.bar` from `src`, as it names `foo/bar.py`: it gets its path-bound
+    // identity; `foo/bar.py` keeps its own name.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/keep.py",
+            "src/foo.bar.py",
+            "foo/__init__.py",
+            "foo/bar.py",
+        ],
+    );
+    assert!(ambiguous(&found, "src/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // The path-bound identity is disjoint from every name a path gives: a hyphenated file named
+    // like another source's identity gets its own, different name.
+    let lookalike = crate::scip_raw::ambiguous_module_name("pkg/foo.bar.py").replace('/', "-");
+    let lookalike_path = format!("{lookalike}.py");
+    let (found, _) = names(
+        &[],
+        &[
+            "pkg/foo.bar.py",
+            "pkg/foo/bar.py",
+            "pkg/foo/__init__.py",
+            &lookalike_path,
+        ],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found[lookalike_path.as_str()], lookalike.as_str());
+    assert_ne!(found["pkg/foo.bar.py"], found[lookalike_path.as_str()]);
+    // Under a declared `src` root, a source there and one at the top with the same path below
+    // it meet; neither is preferred, so neither keeps the name.
+    let src = [(
+        "pyproject.toml",
+        "[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n",
+    )];
+    let (found, _) = names(&src, &["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py"]);
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+}
+
+/// #1506: the declared source roots that hold a requested source are passed to Pyrefly, longest
+/// first, then the checkout root, with its own search-path heuristics off; in either profile.
+#[test]
+fn pyrefly_search_paths_are_the_declared_module_roots() {
+    let pyproject = "[tool.uv.workspace]\nmembers = [\"plugins/x\", \"empty\"]\n\
+                     [tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n";
+    for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            trust,
+            &[("pyproject.toml", pyproject)],
+            &["src/pkg/a.py", "plugins/x/m/b.py", "tools/c.py"],
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let at = argv
+            .iter()
+            .position(|arg| *arg == "--disable-search-path-heuristics=true")
+            .unwrap();
+        assert_eq!(
+            argv[at + 1..at + 7],
+            [
+                "--search-path",
+                "plugins/x",
+                "--search-path",
+                "src",
+                "--search-path",
+                "."
+            ],
+            "{trust:?}"
+        );
+    }
+    // No declared root: a conventional src layout's `src`, then the checkout root; with no
+    // source there, the checkout root alone.
+    let search_paths = |paths: &[&str]| -> Vec<String> {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            &[("pyproject.toml", "[project]\nname = \"layout\"\n")],
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        argv.windows(2)
+            .filter(|pair| pair[0] == "--search-path")
+            .map(|pair| pair[1].to_owned())
+            .collect()
+    };
+    assert_eq!(
+        search_paths(&["src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py"]),
+        ["src", "."]
+    );
+    assert_eq!(search_paths(&["src/mod.py"]), ["src", "."]);
+    assert_eq!(
+        search_paths(&["src/__init__.py", "src/my-tool/x.py"]),
+        ["."]
+    );
+    assert_eq!(search_paths(&["pkg/a.py"]), ["."]);
+}
+
+// #1511: Angular-style project references and entry-only projects.
+
+const ANGULAR_ROOT: &str = r#"{
+  // JSONC, as the Angular CLI writes it.
+  "compilerOptions": {"strict": true},
+  "files": [],
+  "references": [{"path": "./tsconfig.app.json"}, {"path": "./tsconfig.spec.json"}],
+}"#;
+const ANGULAR_APP: &str = r#"{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {"outDir": "./out-tsc/app", "types": []},
+  "files": ["src/main.ts"],
+  "include": ["src/**/*.d.ts"],
+}"#;
+const ANGULAR_SPEC: &str = r#"{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*.spec.ts", "src/**/*.d.ts"],
+}"#;
+
+fn generated_json(rules: &Rules, path: &str) -> Option<Value> {
+    rules
+        .generated
+        .iter()
+        .find(|file| file.path == path && !file.default_only)
+        .map(|file| serde_json::from_slice(&file.bytes).unwrap())
+}
+
+#[test]
+fn angular_references_are_followed_and_an_entry_only_project_is_widened() {
+    let files = [
+        ("tsconfig.json", ANGULAR_ROOT),
+        ("tsconfig.app.json", ANGULAR_APP),
+        ("tsconfig.spec.json", ANGULAR_SPEC),
+    ];
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        setting(&plan, "typescript.projectReferences")["value"],
+        json!(["tsconfig.app.json", "tsconfig.spec.json"])
+    );
+    // The app project lists only its entry file, so the worktree gets a copy that also
+    // includes every source under its directory; everything else in it is kept.
+    let app = generated_json(&rules, "worktree/tsconfig.app.json").unwrap();
+    assert_eq!(
+        app,
+        json!({
+            "extends": "./tsconfig.json",
+            "compilerOptions": {"outDir": "./out-tsc/app", "types": []},
+            "files": ["src/main.ts"],
+            "include": ["src/**/*.d.ts", "**/*"],
+        })
+    );
+    // The solution-style root lists no files and the spec project includes by pattern: both
+    // are used as they are.
+    assert!(generated_json(&rules, "worktree/tsconfig.json").is_none());
+    assert!(generated_json(&rules, "worktree/tsconfig.spec.json").is_none());
+    let omitted = plan["inputs"]["omitted"].as_array().unwrap();
+    assert_eq!(omitted.len(), 1, "{omitted:?}");
+    assert_eq!(omitted[0]["path"], "tsconfig.app.json");
+    assert!(
+        omitted[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lists entry files"),
+        "{omitted:?}"
+    );
+    // The copy is part of the plan: editing the app config changes the hash.
+    let mut edited = files;
+    edited[1].1 = r#"{"files": ["src/other.ts"]}"#;
+    let (changed, _) =
+        planned(ProducerName::ScipTypescript, &edited, &Overrides::default()).unwrap();
+    assert_ne!(plan["planSha256"], changed["planSha256"]);
+}
+
+#[test]
+fn an_entry_only_root_is_widened_and_keeps_its_exclude() {
+    let root = r#"{"compilerOptions": {"baseUrl": "./"}, "include": ["web/**/*.d.ts"], "files": ["web/main.ts"], "exclude": ["**/*.e2e.ts"]}"#;
+    let (_, rules) = planned(
+        ProducerName::ScipTypescript,
+        &[("tsconfig.json", root)],
+        &Overrides::default(),
+    )
+    .unwrap();
+    let covered = generated_json(&rules, "worktree/tsconfig.json").unwrap();
+    assert_eq!(covered["include"], json!(["web/**/*.d.ts", "**/*"]));
+    assert_eq!(covered["exclude"], json!(["**/*.e2e.ts"]));
+    assert_eq!(covered["files"], json!(["web/main.ts"]));
+}
+
+#[test]
+fn an_inherited_include_is_rebased_into_the_widened_copy() {
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"files": [], "references": [{"path": "apps/web/tsconfig.app.json"}]}"#,
+        ),
+        (
+            "tsconfig.base.json",
+            r#"{"include": ["typings/**/*.d.ts", "${configDir}/env.d.ts"]}"#,
+        ),
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"extends": ["./tsconfig.mid", "../../tsconfig.base.json"], "files": ["src/main.ts"]}"#,
+        ),
+        // A later `extends` entry wins: the base's `include`, not this one's.
+        ("apps/web/tsconfig.mid.json", r#"{"include": ["mid/**"]}"#),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    let covered = generated_json(&rules, "worktree/apps/web/tsconfig.app.json").unwrap();
+    assert_eq!(
+        covered["include"],
+        json!(["../../typings/**/*.d.ts", "${configDir}/env.d.ts", "**/*"])
+    );
+    // Nothing to inherit: only the widening pattern.
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json", "files": ["a.ts"]}"#,
+        ),
+        ("tsconfig.base.json", "{}"),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap()["include"],
+        json!(["**/*"])
+    );
+}
+
+#[test]
+fn projects_that_list_no_entry_files_are_not_widened() {
+    for root in [
+        "{}",
+        r#"{"files": []}"#,
+        r#"{"include": ["src"]}"#,
+        r#"{"files": null, "include": ["src"]}"#,
+    ] {
+        let (plan, rules) = planned(
+            ProducerName::ScipTypescript,
+            &[("tsconfig.json", root)],
+            &Overrides::default(),
+        )
+        .unwrap();
+        assert!(
+            rules.generated.iter().all(|file| file.default_only),
+            "{root}: {:?}",
+            rules.generated
+        );
+        assert_eq!(plan["inputs"]["omitted"], json!([]), "{root}");
+    }
+    // A jsconfig.json project is read through the generated tsconfig and is left alone.
+    let (_, rules) = planned(
+        ProducerName::ScipTypescript,
+        &[("jsconfig.json", r#"{"files": ["a.js"]}"#)],
+        &Overrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap(),
+        serde_json::from_slice::<Value>(super::tsconfig::JSCONFIG_PROJECT).unwrap()
+    );
+}
+
+#[test]
+fn a_malformed_entry_project_is_a_typed_refusal() {
+    for (files, expected) in [
+        (
+            vec![("tsconfig.json", r#"{"files": "a.ts"}"#)],
+            "tsconfig.json: files is not an array",
+        ),
+        (
+            vec![("tsconfig.json", r#"{"files": ["a.ts"], "include": "src"}"#)],
+            "tsconfig.json: include is not an array of strings",
+        ),
+        (
+            vec![
+                (
+                    "tsconfig.json",
+                    r#"{"extends": "./tsconfig.a.json", "files": ["a.ts"]}"#,
+                ),
+                ("tsconfig.a.json", r#"{"extends": "./tsconfig.b.json"}"#),
+                ("tsconfig.b.json", r#"{"extends": "./tsconfig.a.json"}"#),
+            ],
+            "extends itself",
+        ),
+    ] {
+        let error = typescript_refusal(&files);
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+/// #1511 review (Prime2's repro): the root lists `root.ts` and references `app`, which extends
+/// the root with `files: []`. Widening the root must not widen `app`: before, `app` inherited
+/// no `include` and listed no files, so its copy sets `include: []` and its program stays
+/// empty, instead of inheriting the root's `**/*`.
+#[test]
+fn widening_does_not_leak_through_extends() {
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"files": ["root.ts"], "references": [{"path": "./app"}]}"#,
+        ),
+        (
+            "app/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "files": []}"#,
+        ),
+    ];
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    let root = generated_json(&rules, "worktree/tsconfig.json").unwrap();
+    assert_eq!(root["include"], json!(["**/*"]));
+    let app = generated_json(&rules, "worktree/app/tsconfig.json").unwrap();
+    assert_eq!(
+        app,
+        json!({"extends": "../tsconfig.json", "files": [], "include": []})
+    );
+    let omitted: Vec<&str> = plan["inputs"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(omitted, ["app/tsconfig.json", "tsconfig.json"]);
+}
+
+/// A descendant of a widened config keeps the `include` it inherited, rebased; one with its own
+/// `include`, or one whose base is not widened, is left alone.
+#[test]
+fn a_descendant_of_a_widened_config_keeps_its_include() {
+    let root = r#"{"files": ["main.ts"], "include": ["typings/**/*.d.ts"], "references": [{"path": "./a"}, {"path": "./b"}, {"path": "./c"}]}"#;
+    let files = [
+        ("tsconfig.json", root),
+        // Inherits the root's include, rebased.
+        (
+            "a/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "files": []}"#,
+        ),
+        // No files or include of its own: it inherits both of the root's, so it keeps the
+        // rebased include.
+        ("b/tsconfig.json", r#"{"extends": "../tsconfig.json"}"#),
+        // Its own include: untouched.
+        (
+            "c/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "include": ["src"]}"#,
+        ),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap()["include"],
+        json!(["typings/**/*.d.ts", "**/*"])
+    );
+    for path in ["a", "b"] {
+        assert_eq!(
+            generated_json(&rules, &format!("worktree/{path}/tsconfig.json")).unwrap()["include"],
+            json!(["../typings/**/*.d.ts"]),
+            "{path}"
+        );
+    }
+    assert!(generated_json(&rules, "worktree/c/tsconfig.json").is_none());
+
+    // A base with neither files nor include, extended by a project with neither: the
+    // project's include was TypeScript's default, and stays it.
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json", "files": ["main.ts"], "references": [{"path": "./d"}]}"#,
+        ),
+        ("tsconfig.base.json", r#"{"compilerOptions": {}}"#),
+        ("d/tsconfig.json", r#"{"extends": "../tsconfig.base.json"}"#),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    // The base is not a followed project, so it is not widened, and `d` is unchanged.
+    assert!(generated_json(&rules, "worktree/d/tsconfig.json").is_none());
+}
+
+/// #1511 review (Prime2's repro): a root that extends a chain of 17 retained
+/// `tsconfig.levelNN.json` files, which TypeScript 5.9.3 accepts, lists no entry files, so the
+/// plan reads none of the chain and does not refuse it. A project whose chain does not reach a
+/// widened config is not read either, even when another project is widened.
+#[test]
+fn an_unwidened_project_is_not_held_to_the_chain_bound() {
+    let levels = super::tsconfig::MAX_CHAIN_FILES + 1;
+    let mut owned: Vec<(String, String)> = (0..levels)
+        .map(|n| {
+            let text = if n + 1 < levels {
+                format!(r#"{{"extends": "./tsconfig.level{:02}.json"}}"#, n + 1)
+            } else {
+                r#"{"compilerOptions": {"strict": true}}"#.to_owned()
+            };
+            (format!("tsconfig.level{n:02}.json"), text)
+        })
+        .collect();
+    owned.push((
+        "tsconfig.json".to_owned(),
+        r#"{"extends": "./tsconfig.level00.json"}"#.to_owned(),
+    ));
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert!(rules.generated.iter().all(|file| file.default_only));
+    assert_eq!(plan["inputs"]["omitted"], json!([]));
+
+    // The same root, now referencing an entry-only app: the app is widened, and the root,
+    // whose chain never reaches it, is still not read.
+    owned.last_mut().unwrap().1 =
+        r#"{"extends": "./tsconfig.level00.json", "references": [{"path": "./app"}]}"#.to_owned();
+    owned.push((
+        "app/tsconfig.json".to_owned(),
+        r#"{"files": ["main.ts"]}"#.to_owned(),
+    ));
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/app/tsconfig.json").unwrap()["include"],
+        json!(["**/*"])
+    );
+    assert!(generated_json(&rules, "worktree/tsconfig.json").is_none());
+    // A chain that does reach a widened config is still bounded: the descendant must be read.
+    let mut reaching = owned.clone();
+    reaching[levels - 1].1 = r#"{"extends": "./app/tsconfig.json"}"#.to_owned();
+    let files: Vec<(&str, &str)> = reaching
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let error = typescript_refusal(&files);
+    assert!(error.contains("reads more than 16 files"), "{error}");
+}
+
+/// #1510 (trellisbot P2): a toolchain in a comment or a string is not the build's. Only code
+/// counts, through the shared lexical pass.
+#[test]
+fn a_toolchain_in_a_comment_or_string_does_not_count() {
+    let releases = |text: &str, kotlin: bool| -> Vec<u32> {
+        settings::toolchain_releases(text, kotlin)
+            .into_iter()
+            .collect()
+    };
+    // Prime2's probe: a commented 17 and an active 25.
+    let probe = "// languageVersion = JavaLanguageVersion.of(17)\n\
+                 java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
+    assert_eq!(releases(probe, false), [25]);
+    assert_eq!(
+        releases(
+            "/*\n languageVersion = JavaLanguageVersion.of(17)\n*/\nJavaLanguageVersion.of(25)\n",
+            false
+        ),
+        [25]
+    );
+    assert_eq!(
+        releases(
+            "def doc = '''\nJavaLanguageVersion.of(17)\n'''\nJavaLanguageVersion.of(25)\n",
+            false
+        ),
+        [25]
+    );
+    assert_eq!(
+        releases(
+            "val doc = \"\"\"\nJavaLanguageVersion.of(17)\n\"\"\"\nJavaLanguageVersion.of(\"25\")\n",
+            true
+        ),
+        [25]
+    );
+    assert_eq!(
+        releases(
+            "println \"JavaLanguageVersion.of(17)\"\nJavaLanguageVersion.of(25)",
+            false
+        ),
+        [25]
+    );
+    // Kotlin block comments nest.
+    assert_eq!(
+        releases(
+            "/* outer /* inner */ JavaLanguageVersion.of(17) */\nJavaLanguageVersion.of(25)",
+            true
+        ),
+        [25]
+    );
+    // A `//` inside a string is not a comment.
+    assert_eq!(
+        releases(
+            "val url = \"https://x\"; java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }",
+            true
+        ),
+        [21]
+    );
+}
+
+/// #1510: one entry budget covers every search for build inputs, so a huge empty tree under
+/// `.mvn`, which the search for build files does not enter, still counts against it.
+#[test]
+fn a_deep_empty_tree_spends_the_shared_entry_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut deep = workspace.path().join(".mvn");
+    for n in 0..150 {
+        deep = deep.join(format!("d{n}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let error = settings::build_inputs_within(
+        &mut Rules::default(),
+        JavaBuildTool::Maven,
+        workspace.path(),
+        100,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with(CONFIG_UNRESOLVED), "{error}");
+    assert!(
+        error.contains("entries to search for build inputs"),
+        "{error}"
+    );
+    // The same tree within a larger budget supplies nothing and passes.
+    settings::build_inputs_within(
+        &mut Rules::default(),
+        JavaBuildTool::Maven,
+        workspace.path(),
+        1000,
+    )
+    .unwrap();
+}
+
+/// #1510 (supervisor ruling): in a Groovy script any `/` in code, outside comments and ordinary
+/// strings, makes the script uncertain, so no toolchain is inferred at all: slashy and
+/// dollar-slashy strings are not parsed, and division is treated the same way.
+#[test]
+fn a_groovy_slash_in_code_disables_the_toolchain() {
+    let releases = |text: &str| -> Vec<u32> {
+        settings::toolchain_releases(text, false)
+            .into_iter()
+            .collect()
+    };
+    let active = "java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
+    for prefix in [
+        // Prime2's probes: a dollar-slashy and a slashy string holding a toolchain.
+        "def sample = $/\nJavaLanguageVersion.of(17)\n/$\n",
+        "def sample = /\nJavaLanguageVersion.of(17)\n/\n",
+        // A comment before a slashy string, `return` before one, and an escaped dollar-slashy
+        // close.
+        "def x = /* note */ /\nJavaLanguageVersion.of(17)\nend/\n",
+        "def f() { return /\nJavaLanguageVersion.of(17)\nend/ }\n",
+        "def s = $/ a $/$ JavaLanguageVersion.of(17) /$\n",
+        // Prime2: `$//` and `$/*` open dollar-slashy strings, not comments.
+        "def x = $//\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\nend'/$\n",
+        "def x = $/* text */\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\nend'/$\n",
+        // Division, intentionally uncertain too.
+        "def half = total / 2\n",
+    ] {
+        assert!(
+            releases(&format!("{prefix}{active}")).is_empty(),
+            "{prefix}"
+        );
+    }
+    // Slashes in comments and ordinary strings are not code.
+    assert_eq!(
+        releases(&format!(
+            "// a/b\n/* c/d */\ndef p = 'e/f' + \"g/h\" + '''i/j'''\n{active}"
+        )),
+        [25]
+    );
+    // Kotlin has no slashy strings: its division is code.
+    assert_eq!(
+        settings::toolchain_releases("val x = 4 / 2\nJavaLanguageVersion.of(21)", true)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [21]
+    );
+    // An uncertain root build file sets no toolchain, so JAVA_HOME or the PATH runs the build.
+    let slashy = format!("def sample = /\nJavaLanguageVersion.of(17)\n/\n{active}");
+    let (settings, _) = java_in(&[("build.gradle", slashy.as_str())], &[]).unwrap();
+    assert_eq!(
+        named(&settings, settings::JAVA_TOOLCHAIN).value,
+        Value::Null
+    );
 }

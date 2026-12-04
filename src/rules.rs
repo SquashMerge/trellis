@@ -12,12 +12,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use toml::Spanned;
 
+mod access;
 mod apps;
+mod centralize;
 mod declarations;
+mod dependency_declarations;
 mod diff;
 mod evaluate;
 mod glob_language;
+mod inheritance;
 mod parse;
+mod rules_for;
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,
@@ -25,19 +30,27 @@ pub(crate) use apps::{
 };
 #[cfg(test)]
 use apps::{LayerMatcher, effective_apps, validate_apps};
+pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
+pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
 pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
-pub use evaluate::{evaluate, explain};
-pub(crate) use evaluate::{evaluate_prepared, evaluate_with_layers, prepare};
+pub(crate) use evaluate::{
+    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_with_layers, prepare,
+};
+pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]
 use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
+pub(crate) use rules_for::{PathFacts, rules_for};
+pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 
 pub const RULES_PATH: &str = ".trellis/rules.toml";
+/// The reserved rule of a Cargo dependency declaration of a denied package (#1269).
+pub(crate) const DECLARATIONS: &str = "$declarations";
 pub(crate) const CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const COLLECTION_LIMIT: usize = 1024;
 const PATTERN_LIMIT: usize = 8192;
@@ -109,6 +122,12 @@ struct Raw {
     roles: BTreeMap<String, Spanned<RawRole>>,
     #[serde(default)]
     rules: Vec<Spanned<RawRule>>,
+    /// Access rules (#1266).
+    #[serde(default)]
+    access_rules: Vec<Spanned<RawAccessRule>>,
+    /// Resource centralization rules (#1273).
+    #[serde(default)]
+    centralize: Vec<Spanned<RawCentralize>>,
     #[serde(default)]
     exceptions: Vec<Spanned<RawException>>,
     /// Authored apps (#794).
@@ -164,6 +183,8 @@ type RawAppUses = Spanned<BTreeMap<String, Spanned<Vec<Spanned<String>>>>>;
 struct Policy {
     peers: Option<Spanned<String>>,
     shared_outbound: Option<Spanned<String>>,
+    /// Whether a production file in no layer deviates (#1267).
+    unassigned: Option<Spanned<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +193,9 @@ struct RawLayer {
     shared: Option<bool>,
     /// Browser presentation hint only (#391); never affects evaluation.
     display: Option<Spanned<String>>,
+    /// `production = false` (#1268): no production source outside such a layer may reach
+    /// its modules. A non-boolean is a located decode error.
+    production: Option<Spanned<bool>>,
     /// The app an ordered layer belongs to (#784).
     app: Option<Spanned<String>>,
     /// The apps a shared layer serves (#784).
@@ -179,16 +203,25 @@ struct RawLayer {
     #[serde(default)]
     paths: Vec<Spanned<String>>,
     #[serde(default)]
-    external: Vec<Spanned<ExternalSelector>>,
+    external: Vec<Spanned<RawExternalSelector>>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ExternalPolicy {
     #[serde(default)]
-    deny: Vec<Spanned<ExternalSelector>>,
+    deny: Vec<Spanned<RawExternalSelector>>,
 }
-#[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+/// An authored external selector: `{language,package,stdlib}`, and in `[external_policy] deny`
+/// only, `declarations` (#1269).
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawExternalSelector {
+    language: String,
+    package: String,
+    stdlib: bool,
+    declarations: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ExternalSelector {
     language: String,
     package: String,
@@ -227,6 +260,46 @@ struct RawRule {
     require: Vec<Spanned<BTreeMap<String, String>>>,
     #[serde(default)]
     forbid: Vec<Spanned<BTreeMap<String, String>>>,
+}
+/// One `[[access_rules]]` table (#1266).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAccessRule {
+    id: Spanned<String>,
+    select: Option<Spanned<Vec<Spanned<RawAccessSelector>>>>,
+    allow_only_from: Option<Spanned<Vec<Spanned<String>>>>,
+    forbid_from: Option<Spanned<Vec<Spanned<String>>>>,
+    within: Option<Spanned<String>>,
+    /// The member packages that alone may declare the selected Rust packages (#1269).
+    declare_only_in: Option<Spanned<Vec<Spanned<String>>>>,
+    reason: Option<Spanned<String>>,
+}
+/// One authored access-rule selector (#1266): exactly one of `package`, `npm_scope`,
+/// `layer` and (#1273) `resource`, checked after the decode.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAccessSelector {
+    language: Option<String>,
+    package: Option<String>,
+    npm_scope: Option<String>,
+    stdlib: Option<bool>,
+    layer: Option<String>,
+    /// A module or item path inside a Rust package (#1270).
+    path: Option<Spanned<Vec<Spanned<String>>>>,
+    /// `"endpoint"` (#1273), with `path_template` and an optional `method`.
+    resource: Option<String>,
+    path_template: Option<String>,
+    method: Option<String>,
+}
+/// One `[[centralize]]` table (#1273).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCentralize {
+    id: Spanned<String>,
+    resources: Option<Spanned<Vec<Spanned<String>>>>,
+    owner: Option<Spanned<String>>,
+    access: Option<Spanned<String>>,
+    reason: Option<Spanned<String>>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -281,6 +354,8 @@ struct LayerPattern {
 struct Layer {
     order: Option<i64>,
     display: Option<String>,
+    /// `production = false` (#1268) makes this `false`.
+    production: bool,
     app: Option<(String, std::ops::Range<usize>)>,
     apps: Option<Vec<(String, std::ops::Range<usize>)>>,
     patterns: Vec<LayerPattern>,
@@ -338,10 +413,23 @@ pub struct Config {
     layers: BTreeMap<String, Layer>,
     roles: BTreeMap<String, Selector>,
     rules: Vec<Rule>,
+    /// The authored `[[access_rules]]` in written order (#1266), then `$non_production` when a
+    /// layer has `production = false` (#1268).
+    access_rules: Vec<access::AccessRule>,
+    /// The access rules by what they select.
+    access_index: access::AccessIndex,
+    /// The authored `[[centralize]]` rules in written order (#1273).
+    centralize: Vec<centralize::CentralizeRule>,
     exceptions: Vec<Exception>,
     peers: Option<String>,
     shared_outbound: Option<String>,
+    /// `[layer_policy] unassigned = "forbid"` (#1267): each production file in no layer is a
+    /// deviating `$unassigned` instance.
+    forbid_unassigned: bool,
     external_deny: BTreeSet<ExternalSelector>,
+    /// The `deny` entries with `declarations = true` (#1269): a member that declares one
+    /// deviates under [`DECLARATIONS`].
+    declaration_deny: BTreeSet<ExternalSelector>,
     /// Authored `[apps.<name>]` tables in name order (#794).
     apps: Vec<AuthoredApp>,
     /// Authored `[[interfaces.wrappers]]` entries in written order (#855).
@@ -379,9 +467,41 @@ pub(crate) struct InterfaceWrapper {
 }
 
 impl Config {
-    /// Whether evaluation needs semantic evidence for authored rules.
+    /// Whether evaluation needs every document's semantic evidence: for authored `[[rules]]`,
+    /// or for a `within` access rule, whose calls are classified by inheritance (#1266).
     pub(crate) fn has_rules(&self) -> bool {
-        !self.rules.is_empty()
+        !self.rules.is_empty() || self.has_within()
+    }
+
+    /// Whether an access rule forbids calls within a layer (#1266): its evaluation needs
+    /// every call site classified.
+    pub(crate) fn has_within(&self) -> bool {
+        self.access_rules.iter().any(|rule| rule.within)
+    }
+
+    /// The paths each access rule selects in a Rust package it selects only by path (#1270),
+    /// sorted and distinct: a projection for this file's evaluation matches each edge's
+    /// sites against them before sampling.
+    pub(crate) fn path_selections(&self) -> Vec<crate::references::item_path::PathSelection> {
+        let selections: BTreeSet<_> = self
+            .access_rules
+            .iter()
+            .flat_map(|rule| rule.paths.values().cloned())
+            .collect();
+        selections.into_iter().collect()
+    }
+
+    /// Whether the file has a resource rule (#1273): a `[[centralize]]` rule or an access rule
+    /// that selects an endpoint. Only then are interfaces extracted for it with their test
+    /// calls, and its evaluation reads them.
+    pub(crate) fn has_resource_rules(&self) -> bool {
+        !self.centralize.is_empty() || self.access_index.selects_endpoints()
+    }
+
+    /// Whether `[layer_policy] unassigned = "forbid"` makes each production file in no layer
+    /// a `$unassigned` deviation (#1267).
+    pub(crate) fn forbids_unassigned(&self) -> bool {
+        self.forbid_unassigned
     }
 
     /// Authored `[[exceptions]]` entries, as the rules inventory lists them.
@@ -421,6 +541,23 @@ impl Config {
             })
             .collect()
     }
+}
+
+/// Whether a destination is an endpoint's (#1273): exactly `{kind:"endpoint", method,
+/// pathTemplate}`, a nonblank method and a rooted path template.
+pub fn valid_endpoint(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == 3
+            && object.get("kind").and_then(Value::as_str) == Some("endpoint")
+            && object
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|method| !method.is_empty() && method.len() <= 64)
+            && object
+                .get("pathTemplate")
+                .and_then(Value::as_str)
+                .is_some_and(|template| template.starts_with('/') && template.len() <= 4096)
+    })
 }
 
 pub(crate) fn languages(s: &str) -> bool {
@@ -504,6 +641,10 @@ fn has_bases(node: tree_sitter::Node<'_>) -> bool {
             | "type_alias_declaration"
             | "impl_item"
             | "trait_item"
+            // A Rust type with no bases (#1266): found, so it is not mistaken for unknown.
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
             | "enum_declaration"
             | "record_declaration"
     )
@@ -512,6 +653,29 @@ fn parse_bases(
     doc: &crate::references::DocumentInput,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<BTreeMap<String, Bases>> {
+    let mut result: BTreeMap<String, Bases> = doc
+        .declarations
+        .iter()
+        .map(|d| (d.syntax_id.clone(), Bases::none()))
+        .collect();
+    visit_typed(doc, check, &mut |d, node, source| {
+        let bases = node.map_or_else(Bases::default, |n| node_bases(&doc.key.language, n, source));
+        result.insert(d.syntax_id.clone(), bases);
+        Ok(())
+    })?;
+    Ok(result)
+}
+/// What [`visit_typed`] calls: a declaration, its syntax node when known, and the source.
+type TypedVisit<'v> =
+    dyn FnMut(&Declaration, Option<tree_sitter::Node<'_>>, &str) -> Result<()> + 'v;
+/// Calls `visit` with each type or impl declaration of `doc` and its syntax node, or `None`
+/// when its syntax is unknown: inside a parser error, or not found. A document with no type
+/// or impl is not parsed.
+fn visit_typed(
+    doc: &crate::references::DocumentInput,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+    visit: &mut TypedVisit<'_>,
+) -> Result<()> {
     check()?;
     // Only a type or an impl reads its syntax. A document without one, such as one published
     // with only its file module (#1300) or one kept as its file module because it is over the
@@ -521,11 +685,7 @@ fn parse_bases(
         matches!(d.kind.as_str(), "type" | "implementation")
     };
     if !doc.declarations.iter().any(typed) {
-        return Ok(doc
-            .declarations
-            .iter()
-            .map(|d| (d.syntax_id.clone(), Bases::none()))
-            .collect());
+        return Ok(());
     }
     ensure!(
         doc.file.text.len() <= CONFIG_BYTES,
@@ -560,15 +720,13 @@ fn parse_bases(
         Ok(false)
     })?;
     let mut expansions = crate::native_rust_macros::Expansions::new(source);
-    let mut result = BTreeMap::new();
     for d in &doc.declarations {
         check()?;
         if !typed(d) {
-            result.insert(d.syntax_id.clone(), Bases::none());
             continue;
         }
         if broken {
-            result.insert(d.syntax_id.clone(), Bases::default());
+            visit(d, None, source)?;
             continue;
         }
         let mut node = types.get(&(d.range.start, d.range.end)).copied();
@@ -582,89 +740,87 @@ fn parse_bases(
                     has_bases(*n) && n.start_byte() == d.range.start && n.end_byte() == d.range.end
                 });
         }
-        let mut bases = Bases::default();
-        if let Some(n) = node {
-            match doc.key.language.as_str() {
-                "java" => {
-                    let mut extends = Vec::new();
-                    let mut implements = Vec::new();
-                    if let Some(b) = n.child_by_field_name("superclass") {
-                        extends.extend(base_texts(b, source));
-                    }
-                    if let Some(b) = n.child_by_field_name("interfaces") {
-                        implements.extend(base_texts(b, source));
-                    }
-                    for b in children(n)
-                        .into_iter()
-                        .filter(|n| n.kind() == "extends_interfaces")
-                    {
-                        extends.extend(base_texts(b, source));
-                    }
-                    bases = Bases {
-                        extends: Some(extends),
-                        implements: Some(implements),
-                    };
-                }
-                "python" => {
-                    bases.extends = Some(
-                        n.child_by_field_name("superclasses")
-                            .map(|b| base_texts(b, source))
-                            .unwrap_or_default(),
-                    );
-                }
-                "javascript" => {
-                    bases.extends = Some(
-                        children(n)
-                            .into_iter()
-                            .find(|b| b.kind() == "class_heritage")
-                            .map(|b| base_texts(b, source))
-                            .unwrap_or_default(),
-                    );
-                }
-                "typescript" => {
-                    let mut extends = Vec::new();
-                    let mut implements = Vec::new();
-                    for heritage in children(n)
-                        .into_iter()
-                        .filter(|c| c.kind() == "class_heritage")
-                    {
-                        for clause in children(heritage) {
-                            match clause.kind() {
-                                "extends_clause" => {
-                                    extends.extend(ts_extends_texts(clause, source))
-                                }
-                                "implements_clause" => {
-                                    implements.extend(base_texts(clause, source))
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    for clause in children(n)
-                        .into_iter()
-                        .filter(|c| c.kind() == "extends_type_clause")
-                    {
-                        extends.extend(base_texts(clause, source));
-                    }
-                    bases = Bases {
-                        extends: Some(extends),
-                        implements: Some(implements),
-                    };
-                }
-                "rust" if n.kind() == "impl_item" => {
-                    bases.implements = Some(
-                        n.child_by_field_name("trait")
-                            .and_then(|b| source.get(b.byte_range()).map(str::to_owned))
-                            .into_iter()
-                            .collect(),
-                    );
-                }
-                _ => {}
-            }
-        }
-        result.insert(d.syntax_id.clone(), bases);
+        visit(d, node, source)?;
     }
-    Ok(result)
+    Ok(())
+}
+/// The bases a type or impl's syntax spells.
+fn node_bases(language: &str, n: tree_sitter::Node<'_>, source: &str) -> Bases {
+    let mut bases = Bases::default();
+    match language {
+        "java" => {
+            let mut extends = Vec::new();
+            let mut implements = Vec::new();
+            if let Some(b) = n.child_by_field_name("superclass") {
+                extends.extend(base_texts(b, source));
+            }
+            if let Some(b) = n.child_by_field_name("interfaces") {
+                implements.extend(base_texts(b, source));
+            }
+            for b in children(n)
+                .into_iter()
+                .filter(|n| n.kind() == "extends_interfaces")
+            {
+                extends.extend(base_texts(b, source));
+            }
+            bases = Bases {
+                extends: Some(extends),
+                implements: Some(implements),
+            };
+        }
+        "python" => {
+            bases.extends = Some(
+                n.child_by_field_name("superclasses")
+                    .map(|b| base_texts(b, source))
+                    .unwrap_or_default(),
+            );
+        }
+        "javascript" => {
+            bases.extends = Some(
+                children(n)
+                    .into_iter()
+                    .find(|b| b.kind() == "class_heritage")
+                    .map(|b| base_texts(b, source))
+                    .unwrap_or_default(),
+            );
+        }
+        "typescript" => {
+            let mut extends = Vec::new();
+            let mut implements = Vec::new();
+            for heritage in children(n)
+                .into_iter()
+                .filter(|c| c.kind() == "class_heritage")
+            {
+                for clause in children(heritage) {
+                    match clause.kind() {
+                        "extends_clause" => extends.extend(ts_extends_texts(clause, source)),
+                        "implements_clause" => implements.extend(base_texts(clause, source)),
+                        _ => {}
+                    }
+                }
+            }
+            for clause in children(n)
+                .into_iter()
+                .filter(|c| c.kind() == "extends_type_clause")
+            {
+                extends.extend(base_texts(clause, source));
+            }
+            bases = Bases {
+                extends: Some(extends),
+                implements: Some(implements),
+            };
+        }
+        "rust" if n.kind() == "impl_item" => {
+            bases.implements = Some(
+                n.child_by_field_name("trait")
+                    .and_then(|b| source.get(b.byte_range()).map(str::to_owned))
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        _ => {}
+    }
+    bases
 }
 /// Every declaration of the snapshot by `(document index, syntax ID)`: semantic binding
 /// targets are selected by role against these (#523).
@@ -691,6 +847,15 @@ pub(crate) struct RulesBase {
     work_used: usize,
     apps: Vec<crate::apps::App>,
     unread_manifests: usize,
+    /// What classifies call sites for `within` access rules (#1266), when the file has one.
+    call_oracle: Option<inheritance::CallOracle>,
+    /// Every document's file module by path (#1273), when the file has a resource rule: the
+    /// source of a call site's instance, whatever sources a read selects.
+    file_modules: BTreeMap<String, Value>,
+    /// The Cargo dependency declarations the declaration policy judges (#1269).
+    declarations: dependency_declarations::Prepared,
+    /// The paths the file's access rules select in Rust packages (#1270), sorted.
+    path_selections: Vec<crate::references::item_path::PathSelection>,
 }
 
 /// One document's prepared declaration rows: production and test-only.
@@ -698,6 +863,10 @@ pub(crate) struct RulesBase {
 pub(crate) struct DocumentRuleRows {
     instances: Vec<Value>,
     test_only: Vec<Value>,
+    /// The `$unassigned` instance of the document's file module (#1267), when the file
+    /// forbids unassigned files and the module is production; it is reported only when no
+    /// layer assigns the file.
+    unassigned: Option<Value>,
 }
 
 impl RulesBase {
@@ -712,6 +881,10 @@ impl RulesBase {
             work_used,
             apps,
             unread_manifests,
+            call_oracle,
+            file_modules,
+            declarations,
+            path_selections,
         } = self;
         json!({
             "limit": limit,
@@ -723,14 +896,38 @@ impl RulesBase {
                     let DocumentRuleRows {
                         instances,
                         test_only,
+                        unassigned,
                     } = rows.as_ref();
-                    json!([instances, test_only])
+                    json!([instances, test_only, unassigned])
                 })
                 .collect::<Vec<_>>(),
             "workUsed": work_used,
             "apps": apps,
             "unreadManifests": unread_manifests,
+            "callOracle": call_oracle.as_ref().map(inheritance::CallOracle::canonical),
+            "fileModules": file_modules,
+            "declarations": declarations.canonical(),
+            "pathSelections": path_selections
+                .iter()
+                .map(|s| json!([s.language, s.package, s.standard_library, s.paths]))
+                .collect::<Vec<_>>(),
         })
+    }
+
+    /// What classifies call sites for the file's `within` access rules (#1266); `None`
+    /// without one.
+    pub(crate) fn call_classifier(&self) -> Option<&dyn crate::references::CallClassifier> {
+        self.call_oracle
+            .as_ref()
+            .map(|oracle| oracle as &dyn crate::references::CallClassifier)
+    }
+
+    /// What a projection for this file's evaluation judges per site (#1266, #1270).
+    pub(crate) fn site_rules(&self) -> crate::references::SiteRules<'_> {
+        crate::references::SiteRules {
+            calls: self.call_classifier(),
+            paths: &self.path_selections,
+        }
     }
 
     /// The effective apps for this snapshot (#794): authored apps by name, then the detected
@@ -757,3 +954,32 @@ mod diff_tests;
 
 #[cfg(test)]
 mod app_scope_tests;
+
+#[cfg(test)]
+mod access_tests;
+
+#[cfg(test)]
+mod path_selector_tests;
+
+#[cfg(test)]
+mod dependency_declarations_tests;
+
+#[cfg(test)]
+mod non_production_tests;
+
+#[cfg(test)]
+mod unassigned_tests;
+
+#[cfg(test)]
+mod rules_for_tests;
+
+#[cfg(test)]
+pub(crate) mod inheritance_tests;
+
+/// The `within` call classifier of `snapshot`, as a rules part builds it (#1266).
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn call_oracle_for_tests(
+    snapshot: &crate::references::Snapshot,
+) -> Box<dyn crate::references::CallClassifier> {
+    Box::new(inheritance::build(snapshot, &mut Work::new(usize::MAX), 2, &mut || Ok(())).unwrap())
+}

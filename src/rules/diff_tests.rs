@@ -60,10 +60,14 @@ fn run(
         DiffSide {
             check: base,
             standing: base_standing,
+            workspace: None,
+            guards: None,
         },
         DiffSide {
             check: head,
             standing: head_standing,
+            workspace: None,
+            guards: None,
         },
         &mut || Ok(()),
     )
@@ -435,4 +439,69 @@ fn the_diff_matches_comparing_the_two_checks_and_is_deterministic() {
     let mut shuffled = head.clone();
     shuffled["instances"].as_array_mut().unwrap().reverse();
     assert_eq!(run(&base, &docs, &shuffled, &docs), diff);
+}
+
+/// #1459: across two worktrees, each side's hints name its own worktree, the answer reports the
+/// base's rules file beside the head's, and its first limitation says each side has its own.
+/// Identity and classification are the one-checkout diff's.
+#[test]
+fn a_diff_across_worktrees_names_each_side_and_the_base_rules_file() {
+    let docs = none(&["src/a.rs", "src/b.rs", "src/high.rs"]);
+    let base = checked(
+        1,
+        vec![pair("src/a.rs", Some("src/high.rs"), "deviates", 1, false)],
+        &[],
+    );
+    let mut head = checked(
+        2,
+        vec![pair("src/b.rs", Some("src/high.rs"), "deviates", 1, false)],
+        &[],
+    );
+    head["rulesFile"]["contentHash"] = json!("1".repeat(64));
+    let side = |check, workspace| DiffSide {
+        check,
+        standing: &docs,
+        workspace,
+        guards: None,
+    };
+    let across = diff(
+        side(&base, Some("/work/base")),
+        side(&head, Some("/work/head")),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let within = run(&base, &docs, &head, &docs);
+    assert_eq!(across["counts"], within["counts"]);
+    assert_eq!(sources(&across["new"]), sources(&within["new"]));
+    assert_eq!(sources(&across["fixed"]), sources(&within["fixed"]));
+    assert_eq!(
+        across["new"][0]["nextCall"]["arguments"]["workspace"],
+        "/work/head"
+    );
+    assert_eq!(
+        across["fixed"][0]["nextCall"]["arguments"]["workspace"],
+        "/work/base"
+    );
+    assert_eq!(
+        across["fixed"][0]["nextCall"]["arguments"]["expectedBasis"]["indexRevision"],
+        1
+    );
+    assert_eq!(
+        across["baseWorkspace"],
+        json!({"root":"/work/base","rulesFile":base["rulesFile"]})
+    );
+    assert_eq!(across["rulesFile"], head["rulesFile"]);
+    assert!(
+        across["limitations"][0]
+            .as_str()
+            .unwrap()
+            .contains("own .trellis/rules.toml")
+    );
+    // One checkout: no hint names a workspace, and no base worktree is reported.
+    assert!(within.get("baseWorkspace").is_none());
+    assert!(
+        within["new"][0]["nextCall"]["arguments"]
+            .get("workspace")
+            .is_none()
+    );
 }

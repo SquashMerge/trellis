@@ -164,6 +164,8 @@ The **Inspector** panel on the right shows the evidence for whatever you've sele
 
 `trellis mcp` is a read-only MCP server that talks over stdin and stdout. It needs no token, and it starts the daemon if it isn't running, so you don't need `serve` for it.
 
+**The quick way.** `trellis install --agents claude,codex` (or `cursor`, `copilot`, `opencode`) registers the server, adds a short Trellis usage block to the agent's instruction file and, with `--hooks`, the events hook below. It previews every change and asks first; `trellis uninstall` removes it again and `trellis doctor` checks it. See [Set up coding agents](agent-install.md) for what it writes for each client. The sections below do the same by hand.
+
 **Claude Code.** Put this in `.mcp.json` at the root of your repository. Replace
 both example paths with the absolute binary and checkout paths on your machine:
 
@@ -199,6 +201,32 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 
 **Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
 
+### Events in the prompt (clients without MCP Events)
+
+Clients with MCP Events get Trellis's events pushed: evidence that became fresh, rules deviations that changed, and producers that need your attention. For a client without them, a prompt hook can add the same events to the agent's next prompt. `trellis events pending --session <id>` prints the events that session hasn't seen yet as short sentences, one per line, and then marks them delivered. With nothing new it prints nothing. Its first run for a session only registers it, so events from before then aren't reported. Sessions are kept in memory for an hour after their last poll. The command never starts the daemon and never starts a producer.
+
+**Claude Code.** `trellis install --agents claude --hooks` adds this hook for you. By hand, add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. `--hook-input` reads `session_id` from the hook's JSON input on stdin, and `|| true` makes sure a missing daemon never blocks your prompt:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis events pending --hook-input --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The agent then sees lines such as `Trellis: JavaScript semantic evidence is fresh at index revision 42 (it was possibly stale). trellis_workspace_describe has the details.` with your next prompt. `--format json` prints a JSON array of `{name, timestamp, message}` instead. Events arrive while Trellis has the checkout active, for example while the MCP server or the web app uses it.
+
 ## 5. Add semantic evidence
 
 Out of the box, Trellis knows what your code *says*: which functions exist and which calls are written where. That's **syntax evidence**. It doesn't know which function a call really reaches.
@@ -219,7 +247,7 @@ To run one pinned install command, ask for it explicitly:
 trellis producer install scip-typescript   # prints the command, then asks; --yes skips the prompt
 ```
 
-It runs exactly the command `doctor` printed and nothing else, then checks the producer again. It never installs a prerequisite: with no Node, `rustup`, `coursier` or pinned Rust toolchain it refuses with `prerequisite_missing` and runs nothing. Without a terminal it refuses with `confirmation_required` unless you pass `--yes`. Trellis never installs a producer on its own: not the daemon, not `producer plan`, `run` or `pickup`, and not an automatic run.
+It runs exactly the command `doctor` printed and nothing else, then checks the producer again. It never installs a prerequisite: with no Node, `rustup`, `curl` or pinned Rust toolchain it refuses with `prerequisite_missing` and runs nothing. Without a terminal it refuses with `confirmation_required` unless you pass `--yes`. Trellis never installs a producer on its own: not the daemon, not `producer plan`, `run` or `pickup`, and not an automatic run.
 
 ### Install the producers
 
@@ -228,21 +256,13 @@ Trellis accepts only the exact versions below. It never installs them on its own
 | Language | Producer | Version | Install |
 | --- | --- | --- | --- |
 | JavaScript, TypeScript | `scip-typescript` | 0.4.0 | `npm install -g @sourcegraph/scip-typescript@0.4.0` |
-| Python | `scip-python` | 0.6.6 | `npm install -g @sourcegraph/scip-python@0.6.6` |
-| Java | `scip-java` | 0.12.3 | `coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java` |
+| Python | `pyrefly` | 1.6.0-dev.2 | `trellis producer install pyrefly` (downloads the release binary for your platform from GitHub, checks its SHA-256 and installs it at `~/.local/bin/pyrefly`) |
+| Java | `scip-java` | 0.14.2 (it reports `0.0.0-SNAPSHOT`) | `trellis producer install scip-java` (downloads [upstream's release launcher](https://github.com/scip-code/scip-java/releases/tag/v0.14.2) `scip-java-v0.14.2`, checks its SHA-256 and installs it at `~/.local/bin/scip-java`) |
 | Rust | `rust-analyzer` | 1.99.1 | `rustup toolchain install 1.99.1 --component rust-analyzer`, or with the toolchain already installed, `rustup component add rust-analyzer --toolchain 1.99.1` (what `producer install` runs) |
 
-- The npm producers need Node.
-- `trellis producer install scip-java` runs the command in the table, with `~` expanded to your home folder, and creates `~/.local/bin` first if it doesn't exist. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
-- `scip-java` needs a JDK on your `PATH`. It also needs its own JDK in the Coursier cache, because Trellis runs it offline by default. To fetch that once (about 500 MB), run it by hand in an empty folder:
-
-  ```sh
-  mkdir /tmp/scip-java-setup && cd /tmp/scip-java-setup
-  echo '{}' > lsif-java.json
-  echo 'class Hello {}' > Hello.java
-  scip-java index
-  ```
-
+- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl`, `tar` and `gzip`. Installing `scip-java` needs `curl`.
+- `trellis producer install scip-java` and `trellis producer install pyrefly` install into `~/.local/bin`, creating it first if it doesn't exist. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
+- `scip-java` needs a JDK, 17 or newer: set `JAVA_HOME`, or put a JDK's `java` on your `PATH`. A trusted Gradle run whose root build file declares a toolchain (`JavaLanguageVersion.of(21)`) needs a JDK of that version there.
 - Version-manager shims (mise, asdf, pyenv) are refused. Put the real install's `bin` folder on your `PATH`, or pass the real file with `--executable` to both `plan` and `run`.
 
 Check what Trellis can see, from inside your repository:
@@ -263,7 +283,7 @@ PLAN=$(trellis producer plan --producer scip-typescript | jq -r .planSha256)
 trellis producer run --producer scip-typescript --plan-sha256 "$PLAN" | jq '{state, outcome, errorCode}'
 ```
 
-Success is `"state": "done"` and `"outcome": "imported"`. Use the same commands with `scip-python` and `scip-java`.
+Success is `"state": "done"` and `"outcome": "imported"`. Use the same commands with `pyrefly` and `scip-java`.
 
 Rust must use `--trust trusted`, in both commands:
 
@@ -274,10 +294,10 @@ trellis producer run --producer rust-analyzer --trust trusted --plan-sha256 "$PL
 
 **Trust profiles:**
 
-- `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml` and `pyrightconfig.json` are left out, and Java runs offline. That means calls into third-party dependencies may stay unresolved.
-- `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build, so that tool must be reachable: the run's `PATH` holds only your JDK's folder, `/usr/bin` and `/bin`.
+- `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml` and `pyrightconfig.json` are left out, and Java runs no build. That means calls into third-party dependencies may stay unresolved.
+- `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Trusted `pyrefly` runs nothing of yours, but reads the installed packages of the `python3` on your `PATH` (its virtual environment's `site-packages`), so calls into them resolve. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build: through your checkout's `gradlew` or `mvnw` wrapper when it has one, else the `gradle` or `mvn` on your `PATH`, with your build files, `buildSrc`, version catalogs and `.mvn` config. Gradle and Maven keep their downloads in a Trellis-owned cache (`~/Library/Caches/Trellis/producers` on macOS, `~/.cache/trellis/producers` on Linux). Generated sources under `build/` or `target/` are left out of the import, and the run's `buildOutputOmitted` counts them.
 
-Every run happens in a private copy of the indexed files. Your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. For scip-typescript and scip-python, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
+Every run happens in a private copy of the indexed files. Your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. For scip-typescript, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
 
 If a run fails, `producer run` prints one line saying why, and `.failure` in its output (and in `producer status`'s `lastRun`) has the exit, the peak memory and the last stderr lines. A `node_heap_exhausted` reason means Node ran out of heap: raise `--memory-mib`. `.diagnostics.stderrTail` and `.diagnostics.stdoutTail` have more.
 
@@ -286,7 +306,7 @@ If a run fails, `producer run` prints one line saying why, and `.failure` in its
 Semantic evidence describes the code as it was when you imported it. A change to an indexed source file affects the evidence of the producers that cover its language: the changed file's evidence is [stale](#stale-and-possibly-stale), and every other file's evidence from those producers is [possibly stale](#stale-and-possibly-stale). Other languages' evidence stays fresh. A change to a manifest or project config makes every producer's evidence possibly stale. Trellis keeps the old results for unchanged files and labels them, but it doesn't re-run a producer by itself unless you turn on [automatic re-runs](#automatic-re-runs-optional). To refresh, repeat the commands above for each producer you use:
 
 ```sh
-for P in scip-typescript scip-python scip-java; do
+for P in scip-typescript pyrefly scip-java; do
   PLAN=$(trellis producer plan --producer $P | jq -r .planSha256)
   trellis producer run --producer $P --plan-sha256 "$PLAN" | jq -c '{producer, state, outcome}'
 done
@@ -324,16 +344,16 @@ Trellis starts a run only when the checkout has been quiet for `quietSecs`, no i
 `plan` reads each producer's settings from your project's own files, so you don't write producer config. Its `settings` list shows each setting, where it came from, and the hashes of those files. The settings are part of `planSha256`.
 
 - **Rust:** the Cargo features that your workspace's binaries, tests, benches and examples list in `required-features`, such as a `test-support` feature, so the code behind them is analyzed. Nothing else is turned on, never all features. The plan also lists the workspace members it read.
-- **TypeScript and JavaScript:** the root `tsconfig.json`, else the root `jsconfig.json`, else a config Trellis generates. The plan also lists the projects the root `tsconfig.json` reaches through `references`.
+- **TypeScript and JavaScript:** the root `tsconfig.json`, else the root `jsconfig.json`, else a config Trellis generates. The plan also lists the projects the root `tsconfig.json` reaches through `references`, such as Angular's `tsconfig.app.json` and `tsconfig.spec.json`. A project that lists only entry files, such as `files: ["src/main.ts"]`, is widened to every source under its directory, because scip-typescript indexes only the files a config names. If a run still covers under a quarter of your TypeScript and JavaScript files, `producer status` and `producer doctor` warn and name the config used.
 - **Python, trusted:** the project name and version from `pyproject.toml` (`[project]`, else `[tool.poetry]`), else from `setup.cfg` `[metadata]`. The restricted profile reads neither file, so it uses `trellis-workspace` and `0`.
-- **Java, trusted:** Maven if the root has `pom.xml`, Gradle if it has `build.gradle`, `build.gradle.kts` or `settings.gradle`, and scip-java's own SCIP build tool if it has `lsif-java.json`. Having two is refused; pick one with `--java-build-tool`.
+- **Java, trusted:** Maven if the root has `pom.xml`, Gradle if it has `build.gradle`, `build.gradle.kts`, `settings.gradle` or `gradlew`, and scip-java's own SCIP build tool if it has `lsif-java.json`. Having two is refused; pick one with `--java-build-tool`.
 
 To use other values, pass them to both `plan` and `run`. They replace what the plan read:
 
 ```sh
 trellis producer plan --producer rust-analyzer --trust trusted --cargo-features test-support,extra
 trellis producer plan --producer scip-typescript --ts-project generated
-trellis producer plan --producer scip-python --python-project-name myapp --python-project-version 1.0
+trellis producer plan --producer pyrefly --python-project-name myapp --python-project-version 1.0
 trellis producer plan --producer scip-java --trust trusted --java-build-tool gradle
 ```
 

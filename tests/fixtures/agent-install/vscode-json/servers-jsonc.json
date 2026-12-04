@@ -1,0 +1,10 @@
+{
+  // VS Code MCP servers
+  "servers": {
+    "github": {
+      "type": "http",
+      "url": "https://example.invalid/mcp",
+    },
+  },
+  "inputs": []
+}

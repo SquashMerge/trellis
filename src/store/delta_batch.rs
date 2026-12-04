@@ -1,0 +1,344 @@
+//! Storage reads a delta batch's admission needs (#1416): its base raw batch, the base of a
+//! producer's selection, the base's dispositions and its stored artifacts.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+
+/// Receives one raw disposition: `(language, path, artifact ordinal, exclusion reason)`.
+pub(crate) type DispositionVisitor<'a> =
+    dyn FnMut(&str, &str, Option<i64>, Option<&str>) -> Result<()> + 'a;
+
+/// A full raw batch a delta names as its base.
+pub(crate) struct DeltaBaseRow {
+    pub batch_id: i64,
+    /// The base's own base: `None` for a full batch, which is the only kind a delta may name.
+    pub base_batch_id: Option<i64>,
+    pub descriptor_bytes: Vec<u8>,
+}
+
+/// The base of `producer`'s selection at revision `key`: the selected batch itself when it is
+/// full, or the base of a selected delta. `None` when nothing is selected.
+pub(crate) fn selection_base(db: &Connection, key: &str, producer: &str) -> Result<Option<i64>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT coalesce(base_batch_id,batch_id) FROM semantic_revision_raw_selections \
+             WHERE revision_id=?1 AND producer_id=?2",
+        )?
+        .query_row(params![key, producer], |row| row.get(0))
+        .optional()?)
+}
+
+/// What a delta publication writes beside its selection: the base it names, the base's
+/// captured pin and how many deltas have now published on that base (#1416 reconciliation).
+/// The count continues the head selection's when that selection has the same base, and
+/// starts at 1 otherwise.
+pub(crate) fn delta_selection(
+    db: &Connection,
+    head: &str,
+    producer: &str,
+    base_batch_id: i64,
+) -> Result<(String, i64)> {
+    let pin: String = db
+        .prepare_cached(
+            "SELECT captured_pin FROM semantic_revision_raw_selections \
+             WHERE revision_id=?1 AND producer_id=?2 AND batch_id=?3 AND base_batch_id IS NULL \
+             UNION ALL SELECT base_captured_pin FROM semantic_revision_raw_selections \
+             WHERE revision_id=?1 AND producer_id=?2 AND base_batch_id=?3",
+        )?
+        .query_row(params![head, producer, base_batch_id], |row| row.get(0))
+        .optional()?
+        .context("stale_basis: base batch changed")?;
+    let previous: i64 = db
+        .prepare_cached(
+            "SELECT deltas_on_base FROM semantic_revision_raw_selections \
+             WHERE revision_id=?1 AND producer_id=?2 AND base_batch_id=?3",
+        )?
+        .query_row(params![head, producer, base_batch_id], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    Ok((pin, previous + 1))
+}
+
+impl Store {
+    /// The raw batch of `producer` stored under `(descriptor_sha256, captured_revision)`.
+    pub(crate) fn delta_base_row(
+        &self,
+        producer: &str,
+        descriptor_sha256: &str,
+        captured_revision: &str,
+    ) -> Result<Option<DeltaBaseRow>> {
+        self.with_evidence(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT batch_id,base_batch_id,descriptor_bytes FROM semantic_raw_batches \
+                     WHERE producer_id=?1 AND descriptor_sha256=?2 AND captured_revision=?3",
+                )?
+                .query_row(
+                    params![producer, descriptor_sha256, captured_revision],
+                    |row| {
+                        Ok(DeltaBaseRow {
+                            batch_id: row.get(0)?,
+                            base_batch_id: row.get(1)?,
+                            descriptor_bytes: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// The base of `producer`'s selection at the head (see [`selection_base`]).
+    pub(crate) fn head_selection_base(&self, producer: &str) -> Result<Option<i64>> {
+        self.with_evidence(|db| {
+            let key = semantic_pin_key(self.read_revision(db, None)?.pin);
+            selection_base(db, &key, producer)
+        })
+    }
+
+    /// The `(descriptor_sha256, captured_revision)` of the base of `producer`'s selection at
+    /// the head, which a delta names (#1416).
+    pub fn head_selection_base_identity(&self, producer: &str) -> Result<Option<(String, String)>> {
+        self.with_evidence(|db| {
+            let key = semantic_pin_key(self.read_revision(db, None)?.pin);
+            let Some(base) = selection_base(db, &key, producer)? else {
+                return Ok(None);
+            };
+            Ok(Some(db.query_row(
+                "SELECT descriptor_sha256,captured_revision FROM semantic_raw_batches WHERE batch_id=?1",
+                [base],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?))
+        })
+    }
+
+    /// Calls `each` with every disposition of raw batch `batch_id`: a covered document's
+    /// `(language, path, Some(artifact ordinal), None)` and an excluded one's
+    /// `(language, path, None, Some(reason))`.
+    pub(crate) fn raw_batch_dispositions(
+        &self,
+        batch_id: i64,
+        each: &mut DispositionVisitor<'_>,
+    ) -> Result<()> {
+        self.with_evidence(|db| {
+            let mut covered = db.prepare(
+                "SELECT d.language,d.path,c.ordinal FROM semantic_raw_documents d \
+                 JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1",
+            )?;
+            let mut rows = covered.query([batch_id])?;
+            while let Some(row) = rows.next()? {
+                each(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                    Some(row.get(2)?),
+                    None,
+                )?;
+            }
+            let mut excluded = db.prepare(
+                "SELECT language,path,reason FROM semantic_raw_exclusions WHERE batch_id=?1",
+            )?;
+            let mut rows = excluded.query([batch_id])?;
+            while let Some(row) = rows.next()? {
+                each(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                    None,
+                    Some(row.get_ref(2)?.as_str()?),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Calls `each` with every `(language, path, artifact ordinal)` of raw batch `batch_id`'s
+    /// proof inventory: the documents its stored proofs name, by capture. A covered document
+    /// whose accelerator row is missing is recovered from this, as retained FULL recovers it.
+    pub(crate) fn raw_batch_proof_documents(
+        &self,
+        batch_id: i64,
+        each: &mut dyn FnMut(&str, &str, i64) -> Result<()>,
+    ) -> Result<()> {
+        self.with_evidence(|db| {
+            let mut statement = db.prepare(
+                "SELECT d.language,d.path,c.ordinal FROM semantic_raw_proof_documents d \
+                 JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1",
+            )?;
+            let mut rows = statement.query([batch_id])?;
+            while let Some(row) = rows.next()? {
+                each(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                    row.get(2)?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Copies the stored original artifact `ordinal` of raw batch `batch_id` to `dest`,
+    /// returning its length and SHA-256.
+    pub(crate) fn copy_raw_capture(
+        &self,
+        batch_id: i64,
+        ordinal: u32,
+        dest: &Path,
+    ) -> Result<(u64, String)> {
+        self.with_evidence(|db| {
+            let capture: i64 = db
+                .query_row(
+                    "SELECT capture_id FROM semantic_raw_captures WHERE batch_id=?1 AND ordinal=?2",
+                    params![batch_id, ordinal],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("delta base artifact missing")?;
+            let mut blob = db.blob_open(
+                rusqlite::MAIN_DB,
+                "semantic_raw_captures",
+                "binary_bytes",
+                capture,
+                true,
+            )?;
+            let mut file = std::fs::File::create_new(dest)?;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; 1 << 20];
+            let mut length = 0u64;
+            loop {
+                let count = blob.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..count])?;
+                hasher.update(&buffer[..count]);
+                length += count as u64;
+            }
+            Ok((length, hex::encode(hasher.finalize())))
+        })
+    }
+}
+
+/// What a test reads about a producer's selection (#1416): its batch's descriptor, a delta's
+/// base descriptor and inherited documents, and the deltas published on that base.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone)]
+pub struct SelectedBatchForTests {
+    pub descriptor: crate::batch_descriptor::Descriptor,
+    pub base: Option<crate::batch_descriptor::Descriptor>,
+    pub inherited: BTreeSet<(String, String)>,
+    pub deltas_on_base: i64,
+    pub batch_id: i64,
+    pub base_batch_id: Option<i64>,
+    /// Each covered document's artifact hash, as FULL resolves it: its retained per-artifact
+    /// document row, else the one capture whose stored proofs name it. For a delta,
+    /// `base_assignments` holds the base's.
+    pub assignments: BTreeMap<(String, String), String>,
+    pub base_assignments: BTreeMap<(String, String), String>,
+    /// The batch's (and a delta's base's) excluded documents.
+    pub exclusions: BTreeSet<(String, String)>,
+    pub base_exclusions: BTreeSet<(String, String)>,
+}
+
+#[cfg(feature = "test-support")]
+impl Store {
+    /// `producer`'s selection at `pin`, for tests.
+    pub fn selected_batch_for_tests(
+        &self,
+        pin: IndexPin,
+        producer: &str,
+    ) -> Result<Option<SelectedBatchForTests>> {
+        use crate::batch_descriptor::Descriptor;
+        self.native_at(pin, |db, selected| {
+            let row: Option<(i64, Option<i64>, i64)> = db
+                .query_row(
+                    "SELECT batch_id,base_batch_id,deltas_on_base FROM semantic_revision_raw_selections WHERE revision_id=?1 AND producer_id=?2",
+                    params![selected.key, producer],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((batch_id, base_batch_id, deltas_on_base)) = row else {
+                return Ok(None);
+            };
+            let descriptor = |batch: i64| -> Result<Descriptor> {
+                let bytes: Vec<u8> = db.query_row(
+                    "SELECT descriptor_bytes FROM semantic_raw_batches WHERE batch_id=?1",
+                    [batch],
+                    |row| row.get(0),
+                )?;
+                Ok(Descriptor::parse(&bytes)?)
+            };
+            let mut inherited = BTreeSet::new();
+            let mut statement = db.prepare(
+                "SELECT language,path FROM semantic_raw_inherited WHERE batch_id=?1",
+            )?;
+            let mut rows = statement.query([batch_id])?;
+            while let Some(row) = rows.next()? {
+                inherited.insert((row.get(0)?, row.get(1)?));
+            }
+            let assignments = |batch: i64| -> Result<BTreeMap<(String, String), String>> {
+                let mut statement = db.prepare(
+                    "SELECT d.language,d.path,c.artifact_hash FROM semantic_raw_documents d \
+                     JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1",
+                )?;
+                let mut rows = statement.query([batch])?;
+                let mut out = BTreeMap::new();
+                while let Some(row) = rows.next()? {
+                    out.insert((row.get(0)?, row.get(1)?), row.get(2)?);
+                }
+                // A document without its accelerator row: the captures its stored proofs
+                // name, kept only when they are exactly one.
+                let mut statement = db.prepare(
+                    "SELECT d.language,d.path,min(c.artifact_hash),count(DISTINCT c.capture_id) \
+                     FROM semantic_raw_proof_documents d \
+                     JOIN semantic_raw_captures c ON c.capture_id=d.capture_id \
+                     WHERE c.batch_id=?1 GROUP BY d.language,d.path",
+                )?;
+                let mut rows = statement.query([batch])?;
+                while let Some(row) = rows.next()? {
+                    let key: (String, String) = (row.get(0)?, row.get(1)?);
+                    if row.get::<_, i64>(3)? == 1 && !out.contains_key(&key) {
+                        out.insert(key, row.get(2)?);
+                    }
+                }
+                Ok(out)
+            };
+            let exclusions = |batch: i64| -> Result<BTreeSet<(String, String)>> {
+                let mut statement = db
+                    .prepare("SELECT language,path FROM semantic_raw_exclusions WHERE batch_id=?1")?;
+                let mut rows = statement.query([batch])?;
+                let mut out = BTreeSet::new();
+                while let Some(row) = rows.next()? {
+                    out.insert((row.get(0)?, row.get(1)?));
+                }
+                Ok(out)
+            };
+            Ok(Some(SelectedBatchForTests {
+                descriptor: descriptor(batch_id)?,
+                base: base_batch_id.map(descriptor).transpose()?,
+                inherited,
+                deltas_on_base,
+                batch_id,
+                base_batch_id,
+                assignments: assignments(batch_id)?,
+                base_assignments: base_batch_id
+                    .map(assignments)
+                    .transpose()?
+                    .unwrap_or_default(),
+                exclusions: exclusions(batch_id)?,
+                base_exclusions: base_batch_id
+                    .map(exclusions)
+                    .transpose()?
+                    .unwrap_or_default(),
+            }))
+        })
+    }
+
+    /// The raw batches the index holds, for GC tests.
+    pub fn raw_batch_ids_for_tests(&self) -> Result<BTreeSet<i64>> {
+        self.with_evidence(|db| {
+            let mut statement = db.prepare("SELECT batch_id FROM semantic_raw_batches")?;
+            let ids = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })
+    }
+}

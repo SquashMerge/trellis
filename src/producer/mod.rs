@@ -26,8 +26,10 @@ pub mod pickup;
 pub mod pickup_watch;
 pub mod plan;
 pub use crate::process_info;
+pub mod gradle_text;
 pub mod profiles;
 pub mod resident;
+pub mod resident_use;
 pub(crate) mod retention;
 pub mod run;
 pub mod settings;
@@ -47,6 +49,8 @@ mod batch_tests;
 mod detect_tests;
 #[cfg(test)]
 mod exec_tests;
+#[cfg(test)]
+mod install_tests;
 #[cfg(test)]
 mod pickup_tests;
 #[cfg(test)]

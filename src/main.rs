@@ -21,8 +21,10 @@ mod native_navigation_fixture;
 #[cfg(test)]
 use cli::serve::serve_control_failure;
 use cli::{
+    agents,
     api::api_command,
     dispatch::{cli_call, report_cli_result},
+    events::events_pending,
     serve::{serve_via_daemon, stop_existing_daemon},
     transport::{daemon_request, send_daemon, socket_path},
 };
@@ -88,6 +90,93 @@ enum Command {
     Gc(GcArgs),
     /// Read one allowlisted browser API route through the local daemon, as the Herdr mod does.
     Api(ApiArgs),
+    /// Report Trellis events to clients without MCP Events, through their prompt hook.
+    Events(EventsArgs),
+    /// Set up coding agents to use Trellis: register the MCP server, add a managed usage block
+    /// to their instruction files and, with --hooks, the events prompt hook. Previews every
+    /// change and asks first; writes no Trellis state.
+    Install(AgentInstallArgs),
+    /// Remove what `trellis install` wrote for the chosen agents. Previews and asks first.
+    Uninstall(AgentUninstallArgs),
+    /// Report how coding agents are set up to use Trellis: clean means `trellis install` would
+    /// change nothing. Read-only: runs nothing it reads from a config, needs no daemon, exits 0.
+    Doctor(DoctorArgs),
+}
+#[derive(Args)]
+struct AgentArgs {
+    /// The clients, comma-separated: claude, codex, cursor, copilot, opencode. Omitted:
+    /// install uses the clients it detects, uninstall the clients with Trellis entries; --yes
+    /// requires it.
+    #[arg(long, value_delimiter = ',', value_parser = ["claude", "codex", "cursor", "copilot", "opencode"])]
+    agents: Option<Vec<String>>,
+    /// The user scope instead of the project (Claude Code, Codex and OpenCode only).
+    #[arg(long)]
+    global: bool,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// Print the plan and exit without asking or writing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Apply without asking, for scripts. Requires --agents.
+    #[arg(long)]
+    yes: bool,
+    /// Print the plan, and the result, as JSON.
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct AgentInstallArgs {
+    #[command(flatten)]
+    agents: AgentArgs,
+    /// Also install the events prompt hook (Claude Code and Codex).
+    #[arg(long)]
+    hooks: bool,
+}
+#[derive(Args)]
+struct AgentUninstallArgs {
+    #[command(flatten)]
+    agents: AgentArgs,
+}
+#[derive(Args)]
+struct DoctorArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// Print the report as JSON.
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct EventsArgs {
+    #[command(subcommand)]
+    command: EventsCommand,
+}
+#[derive(Subcommand)]
+enum EventsCommand {
+    /// Print the events not yet delivered to a client session as short sentences, then mark
+    /// them delivered (#1463). Prints nothing when none are pending. The first call for a
+    /// session registers it. Does not start the daemon; read-only.
+    Pending(EventsPendingArgs),
+}
+#[derive(Args)]
+struct EventsPendingArgs {
+    /// The client's session ID, such as Claude Code's `session_id`: 1 to 128 bytes of
+    /// printable ASCII.
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "hook_input",
+        conflicts_with = "hook_input"
+    )]
+    session: Option<String>,
+    /// Read the client hook's JSON input from stdin (at most 64 KiB) and take the session ID
+    /// from its `session_id`, as Claude Code and Codex hooks provide it (#1378).
+    #[arg(long)]
+    hook_input: bool,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// `text`: one sentence per line; `json`: a JSON array of `{name, timestamp, message}`.
+    #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    format: String,
 }
 /// `trellis api` (#817). Prints the daemon's JSON answer on stdout. Exit 0 for a 2xx answer,
 /// 1 for a daemon error answer (printed unchanged), 2 for a typed failure with no answer
@@ -187,8 +276,23 @@ struct RulesArgs {
 enum RulesCommand {
     Check(RulesCheckArgs),
     /// New and fixed deviations between two retained revisions (#1373), under the
-    /// checkout's current rules file. Fails when the later revision adds a deviation.
+    /// checkout's current rules file, or (#1459) between another worktree's head and this
+    /// checkout, each under its own rules file. Fails when the later revision adds a deviation.
     Diff(RulesDiffArgs),
+    /// What the reviewed rules say of each path before an edit (#1376): its layer, the layers
+    /// it may and may not reference and why, the access rules, roles and exceptions that apply,
+    /// and its role. A path need not exist yet.
+    For(RulesForArgs),
+}
+#[derive(Args)]
+struct RulesForArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    #[arg(long, default_value = "json", value_parser = ["json"])]
+    format: String,
+    /// A checkout-relative file path, not a glob; 1 to 20 distinct paths.
+    #[arg(long = "path", required = true)]
+    paths: Vec<String>,
 }
 #[derive(Args)]
 struct RulesCheckArgs {
@@ -210,8 +314,12 @@ struct RulesDiffArgs {
     #[arg(long, default_value = "json", value_parser = ["json"])]
     format: String,
     /// The earlier revision, a full index generation:revision pair the index still retains.
-    #[arg(long)]
-    base: String,
+    #[arg(long, required_unless_present = "base_workspace")]
+    base: Option<String>,
+    /// Another Git worktree whose head is the earlier side (#1459), evaluated under its own
+    /// .trellis/rules.toml. The daemon indexes it as any checkout.
+    #[arg(long, conflicts_with = "base")]
+    base_workspace: Option<PathBuf>,
     /// The later revision, generation:revision; omitted means the admitted head.
     #[arg(long)]
     pin: Option<String>,
@@ -367,10 +475,11 @@ struct ProducerPlanArgs {
     /// scip-typescript: the project config to use instead of the one the plan chooses.
     #[arg(long, value_parser = ["tsconfig.json", "jsconfig.json", "generated"])]
     ts_project: Option<String>,
-    /// scip-python: the `--project-name` to pass instead of the `pyproject.toml` name.
+    /// pyrefly: the `--report-scip-project-name` to pass instead of the `pyproject.toml` name.
     #[arg(long)]
     python_project_name: Option<String>,
-    /// scip-python: the `--project-version` to pass instead of the `pyproject.toml` version.
+    /// pyrefly: the `--report-scip-project-version` to pass instead of the `pyproject.toml`
+    /// version.
     #[arg(long)]
     python_project_version: Option<String>,
     /// scip-java, trusted profile: the build tool to run instead of the one the plan detects.
@@ -607,6 +716,20 @@ async fn main() -> Result<()> {
             action: ProducerAction::Install(args),
         }) => producer_install(&args)?,
         Command::Api(args) => std::process::exit(api_command(&args)),
+        Command::Events(EventsArgs {
+            command: EventsCommand::Pending(args),
+        }) => events_pending(&args)?,
+        Command::Install(args) => agents::agents_command(
+            trellis::agent_install::Action::Install,
+            &args.agents,
+            args.hooks,
+        )?,
+        Command::Uninstall(args) => agents::agents_command(
+            trellis::agent_install::Action::Uninstall,
+            &args.agents,
+            false,
+        )?,
+        Command::Doctor(args) => agents::doctor_command(&args)?,
         Command::Gc(args) if !args.run => {
             ensure!(
                 args.workspace.workspace.is_none(),
@@ -649,13 +772,16 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
                 .map(|identity| identity.root)),
         })
         .map_err(|error| format!("{error:#}"));
-    let report = doctor::report(
+    let mut report = doctor::report(
         workspace
             .as_ref()
             .map(Option::as_deref)
             .map_err(Clone::clone),
         declared.as_ref().map_err(Clone::clone),
     );
+    if let Ok(Some(root)) = &workspace {
+        doctor::add_checkout_coverage(&mut report, root);
+    }
     if args.json {
         print_json(&report)
     } else {
@@ -1103,6 +1229,8 @@ async fn run_daemon() -> Result<()> {
     if let Some(path) = std::env::var_os("TRELLIS_TEST_DAEMON_PID_FILE") {
         trellis::testing::write_daemon_marker(std::path::Path::new(&path))?;
     }
+    // Room for every native watcher's FSEvents stream root (#1387).
+    trellis::watch::raise_open_file_limit();
     spawn_private_socket_sweep(&paths);
     let search = Arc::new(daemon::search::SearchService::from_environment(
         TopologyRoots::production()?,

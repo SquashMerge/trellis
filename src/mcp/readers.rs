@@ -102,6 +102,36 @@ pub(super) fn architecture_read<'a>(
     }))
 }
 
+/// `trellis_rules_for` (#1376): the rules file and the paths, with the head's stored roles.
+/// It reads no architecture core, so it never waits for the owner or answers `building`.
+pub(super) fn rules_for_read<'a>(
+    cx: ReadCx<'a>,
+    args: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<EvidenceToolRead<'a>> {
+    let ReadCx {
+        id,
+        deadline,
+        cancel,
+        ..
+    } = cx;
+    let arguments = serde_json::Value::Object(args.clone());
+    Some(Box::new(move |runtime, response, _sampled, _query| {
+        let mut check = || {
+            if cancel.load(std::sync::atomic::Ordering::Acquire)
+                || runtime.mcp_clock_now() >= deadline
+            {
+                anyhow::bail!("deadline_exceeded: rules_for");
+            }
+            Ok(())
+        };
+        match response.rules_for(&arguments, &mut check) {
+            Ok(payload) => Ok(architecture::rules_for_envelope(id, payload)),
+            Err(error) if crate::store::cli_read_retryable_contention(&error) => Err(error),
+            Err(error) => Ok(architecture::failure(id, &error)),
+        }
+    }))
+}
+
 /// `trellis_find_symbols`: a query or a stable lookup key, optionally within an app's files.
 pub(super) fn find_read<'a>(
     cx: ReadCx<'a>,

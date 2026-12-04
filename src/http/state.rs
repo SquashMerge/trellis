@@ -107,6 +107,7 @@ pub fn new_with_config(
         root_lost: AtomicBool::new(false),
         state_version: AtomicU64::new(0),
         state_changed: std::sync::Condvar::new(),
+        state_listener: std::sync::Mutex::new(None),
         #[cfg(feature = "test-support")]
         retire_hook: Mutex::new(None),
         #[cfg(feature = "test-support")]
@@ -1262,8 +1263,6 @@ impl DaemonState {
     }
 
     pub(super) fn worker_step(self: &Arc<Self>) -> anyhow::Result<()> {
-        #[cfg(feature = "test-support")]
-        let _held = self.worker_hold.read().unwrap();
         let result = self.worker_step_inner();
         self.publish_fifo_pending();
         // A path that replaced the watcher's signals without publishing its

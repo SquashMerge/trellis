@@ -4,7 +4,8 @@ pub use crate::capture_records::{
     SourceOperations, is_root_input, is_root_toolchain_input, root_inputs,
 };
 pub(crate) use crate::capture_records::{
-    EXTRACTOR_INPUT_KEY, NESTED_CONFIG_INPUTS, language_of_path,
+    EXTRACTOR_INPUT_KEY, MAX_PROJECT_CONFIG_INPUTS, NESTED_CONFIG_INPUTS, SCRIPT_EXTENSIONS,
+    is_project_config_name, language_of_path,
 };
 use crate::{
     indexer::IndexOptions,
@@ -218,6 +219,10 @@ fn regular_read(
     }
     Ok(bytes)
 }
+/// The largest executable image a capture admits: it must be a regular file no larger
+/// than this. Linux debug test-support binaries outgrew 512 MiB (#1495); the running
+/// image is hashed in bounded chunks, so this bounds read time, not memory.
+const EXECUTABLE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -352,9 +357,21 @@ pub(crate) fn nested_config_input(root: &Path, path: &Path) -> bool {
         && path.starts_with(root)
         && path.parent() != Some(root)
 }
-/// The workspace inventory and its sources, and the ignore files the walk left unread
-/// because they are over their cap.
-type Walked = (BTreeMap<PathBuf, Stamp>, Vec<PathBuf>, BTreeSet<PathBuf>);
+/// A TypeScript project config input: a `tsconfig.<name>.json` at or below the root (#1511).
+pub(crate) fn project_config_input(root: &Path, path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_project_config_name)
+        && path.starts_with(root)
+}
+/// The workspace inventory and its sources, the ignore files the walk left unread because
+/// they are over their cap, and the `tsconfig.<name>.json` files it met (#1511).
+type Walked = (
+    BTreeMap<PathBuf, Stamp>,
+    Vec<PathBuf>,
+    BTreeSet<PathBuf>,
+    Vec<PathBuf>,
+);
 
 /// The walk's `.ignore` and `.gitignore` rules (#586). The `ignore` walker reads every ignore
 /// file it meets whole, following a symlink, so the walk loads them itself instead:
@@ -489,6 +506,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         });
     let mut inventory = BTreeMap::new();
     let mut sources = Vec::new();
+    let mut project_configs = Vec::new();
     for entry in builder.build() {
         check(cancel)?;
         let entry = entry.context("workspace walk failed")?;
@@ -503,6 +521,13 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
                 sources.push(path.to_owned());
             }
             inventory.insert(path.to_owned(), item);
+        } else if kind.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_project_config_name)
+        {
+            project_configs.push(path.to_owned());
         }
         ensure!(
             sources.len() <= 100_000,
@@ -521,7 +546,8 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         rules.load(dir);
     }
     let oversized = std::mem::take(&mut rules.oversized);
-    Ok((inventory, sources, oversized))
+    project_configs.sort();
+    Ok((inventory, sources, oversized, project_configs))
 }
 
 /// The languages of the sources an index capture of `root` would admit, by the same
@@ -529,7 +555,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
 pub fn languages_present(root: &Path) -> Result<BTreeSet<&'static str>> {
     let root = fs::canonicalize(root)?;
     let cancel = CancelFlag::default();
-    let (_, sources, _) = walk(
+    let (_, sources, _, _) = walk(
         &root,
         crate::skipped_config::CONFIG_INPUT_MAX_BYTES,
         &cancel,
@@ -584,7 +610,7 @@ impl RunningExecutable {
     fn from_file(path: PathBuf, file: fs::File) -> Result<Self> {
         let initial = stamp(&file.metadata()?);
         ensure!(
-            initial.kind == 2 && (1..=512 * 1024 * 1024).contains(&initial.len),
+            initial.kind == 2 && (1..=EXECUTABLE_MAX_BYTES).contains(&initial.len),
             "unsafe or oversized running executable"
         );
         let mut image = Self {
@@ -593,8 +619,7 @@ impl RunningExecutable {
             initial,
             digest: String::new(),
         };
-        let bytes = image.read_file(&Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
-        image.digest = hash(&bytes);
+        image.digest = image.hash_file(&Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
         Ok(image)
     }
     fn verify_stat(&self) -> Result<()> {
@@ -604,7 +629,9 @@ impl RunningExecutable {
             .map_err(|_| anyhow::anyhow!("running executable lock poisoned"))?;
         self.check_file(&file)
     }
-    fn read_file(&self, cancel: &CancelFlag) -> Result<Arc<[u8]>> {
+    /// The SHA-256 of the whole image, streamed in fixed chunks so memory stays bounded
+    /// whatever the image's size (#1495). It equals [`hash`] of the image's bytes.
+    fn hash_file(&self, cancel: &CancelFlag) -> Result<String> {
         use std::io::{Seek, SeekFrom};
         let mut file = self
             .file
@@ -612,26 +639,25 @@ impl RunningExecutable {
             .map_err(|_| anyhow::anyhow!("running executable lock poisoned"))?;
         self.check_file(&file)?;
         file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 65536];
+        let mut digest = Sha256::new();
+        let mut len = 0u64;
+        let mut buffer = vec![0u8; 1024 * 1024];
         loop {
             check(cancel)?;
             let n = file.read(&mut buffer)?;
             if n == 0 {
                 break;
             }
+            len += n as u64;
             ensure!(
-                (bytes.len() as u64) + (n as u64) <= 512 * 1024 * 1024,
+                len <= EXECUTABLE_MAX_BYTES,
                 "running executable exceeded byte limit"
             );
-            bytes.extend_from_slice(&buffer[..n]);
+            digest.update(&buffer[..n]);
         }
         self.check_file(&file)?;
-        ensure!(
-            bytes.len() as u64 == self.initial.len,
-            "running executable bytes drift"
-        );
-        Ok(Arc::from(bytes))
+        ensure!(len == self.initial.len, "running executable bytes drift");
+        Ok(hex::encode(digest.finalize()))
     }
     fn check_file(&self, file: &fs::File) -> Result<()> {
         let now = stamp(&file.metadata()?);
@@ -757,7 +783,8 @@ impl Capture {
         let config_cap = options
             .max_config_bytes
             .min(crate::skipped_config::CONFIG_INPUT_MAX_BYTES);
-        let (inventory, sources, unread_ignores) = walk(&root, config_cap, cancel)?;
+        let (inventory, sources, unread_ignores, project_configs) =
+            walk(&root, config_cap, cancel)?;
         ensure!(
             !running_executable.is_some() || !sources.contains(&exe),
             "running executable pathname conflicts with source"
@@ -847,6 +874,28 @@ impl Capture {
                 &mut input_bytes,
             )?;
         }
+        // `tsconfig.<name>.json` project configs (#1511), at the root and above JavaScript and
+        // TypeScript sources, as the walk met them, at most `MAX_PROJECT_CONFIG_INPUTS`.
+        let script_dirs = nested_package_dirs(&root, &sources, SCRIPT_EXTENSIONS);
+        let project_configs = project_configs
+            .into_iter()
+            .filter(|path| {
+                path.parent()
+                    .is_some_and(|dir| dir == root || script_dirs.contains(dir))
+            })
+            .take(MAX_PROJECT_CONFIG_INPUTS);
+        for path in project_configs {
+            admit_input(
+                path,
+                config_cap,
+                Some(&mut skipped_inputs),
+                cancel,
+                &source_identities,
+                &mut input_identities,
+                &mut inputs,
+                &mut input_bytes,
+            )?;
+        }
         // The linked native extractor is part of the running executable, not ambient PATH.
         if let Some(image) = running_executable.as_ref() {
             admit_running_executable(
@@ -860,7 +909,7 @@ impl Capture {
         } else {
             admit_input(
                 exe.clone(),
-                512 * 1024 * 1024,
+                EXECUTABLE_MAX_BYTES,
                 None,
                 cancel,
                 &source_identities,
@@ -998,7 +1047,7 @@ impl Capture {
             metadata(&self.admission_root)?.as_ref() == Some(&self.root_stamp),
             "workspace root drift"
         );
-        let (inventory, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
+        let (inventory, _, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
         if inventory != self.inventory {
             return Err(WorkspaceInventoryDrift.into());
         }
@@ -1040,7 +1089,7 @@ impl Capture {
     }
     fn input_cap(&self, path: &Path) -> u64 {
         if path == self.executable_path {
-            512 * 1024 * 1024
+            EXECUTABLE_MAX_BYTES
         } else {
             crate::skipped_config::CONFIG_INPUT_MAX_BYTES.max(16 * 1024 * 1024)
         }
@@ -1097,7 +1146,9 @@ impl Capture {
                     roles.push(format!("ignore:{relative}"));
                 } else if is_root_toolchain_input(relative.as_str()) {
                     roles.push(format!("toolchain:{relative}"));
-                } else if is_root_input(relative.as_str()) || nested_config_input(&self.root, path)
+                } else if is_root_input(relative.as_str())
+                    || nested_config_input(&self.root, path)
+                    || project_config_input(&self.root, path)
                 {
                     roles.push(format!("config:{relative}"));
                 }
@@ -1219,7 +1270,10 @@ impl Capture {
                     roles.push(format!("ignore:{rel}"));
                 } else if is_root_toolchain_input(rel.as_str()) {
                     roles.push(format!("toolchain:{rel}"));
-                } else if is_root_input(rel.as_str()) || nested_config_input(&self.root, path) {
+                } else if is_root_input(rel.as_str())
+                    || nested_config_input(&self.root, path)
+                    || project_config_input(&self.root, path)
+                {
                     roles.push(format!("config:{rel}"));
                 }
             }
@@ -1654,6 +1708,92 @@ mod tests {
         );
     }
 
+    /// #1511: `tsconfig.<name>.json` project configs are config inputs at the root and above
+    /// JavaScript and TypeScript sources, as the walk meets them, at most
+    /// `MAX_PROJECT_CONFIG_INPUTS` in path order.
+    #[test]
+    fn project_configs_are_admitted_at_the_root_and_above_script_sources() {
+        let workspace = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let binary = exe.path().join("extractor");
+        fs::write(&binary, b"binary").unwrap();
+        let root = workspace.path();
+        for (path, text) in [
+            ("src/main.ts", "export const a = 1;\n"),
+            ("tsconfig.json", "{}"),
+            ("tsconfig.app.json", "{\"files\": [\"src/main.ts\"]}"),
+            ("tsconfig.spec.json", "{}"),
+            ("apps/web/src/index.ts", "export const b = 1;\n"),
+            ("apps/web/tsconfig.lib.json", "{}"),
+            // Not project configs, or not above a script source, or ignored.
+            ("tsconfig..json", "{}"),
+            ("tsconfig.json.bak", "{}"),
+            ("docs/tsconfig.docs.json", "{}"),
+            ("py/tsconfig.py.json", "{}"),
+            ("py/a.py", "a = 1\n"),
+            ("ignored/tsconfig.x.json", "{}"),
+            ("ignored/x.ts", "export const x = 1;\n"),
+            (".gitignore", "ignored/\n"),
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), text).unwrap();
+        }
+        let options = IndexOptions::new(root.to_owned());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let capture =
+            Capture::admit_with_executable(&options, &cancel, &|_| {}, binary.clone()).unwrap();
+        let inputs = capture.persisted_inputs().unwrap();
+        let configs: Vec<&str> = inputs
+            .iter()
+            .filter(|(_, observed)| matches!(observed, CaptureInputObservation::Present { .. }))
+            .filter_map(|(key, _)| key.strip_prefix("config:"))
+            .filter(|path| path.contains("tsconfig."))
+            .collect();
+        assert_eq!(
+            configs,
+            [
+                "apps/web/tsconfig.lib.json",
+                "tsconfig.app.json",
+                "tsconfig.json",
+                "tsconfig.spec.json"
+            ]
+        );
+        assert!(matches!(
+            &inputs["config:tsconfig.app.json"],
+            CaptureInputObservation::Present { hash, .. }
+                if hash == &super::hash(b"{\"files\": [\"src/main.ts\"]}")
+        ));
+        capture.native_input_fingerprints().unwrap();
+        capture.verify(&cancel).unwrap();
+        // An edit is an input change.
+        fs::write(root.join("tsconfig.app.json"), "{\"files\": []}").unwrap();
+        assert!(capture.verify(&cancel).is_err());
+
+        // At most `MAX_PROJECT_CONFIG_INPUTS`, the first in path order.
+        let many = tempfile::tempdir().unwrap();
+        fs::write(many.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        for n in 0..=MAX_PROJECT_CONFIG_INPUTS {
+            fs::write(many.path().join(format!("tsconfig.p{n:03}.json")), "{}").unwrap();
+        }
+        let capture = Capture::admit_with_executable(
+            &IndexOptions::new(many.path().to_owned()),
+            &cancel,
+            &|_| {},
+            binary,
+        )
+        .unwrap();
+        let inputs = capture.persisted_inputs().unwrap();
+        let admitted: Vec<&String> = inputs
+            .keys()
+            .filter(|key| key.starts_with("config:tsconfig.p"))
+            .collect();
+        assert_eq!(admitted.len(), MAX_PROJECT_CONFIG_INPUTS);
+        assert_eq!(
+            admitted.last().unwrap().as_str(),
+            format!("config:tsconfig.p{:03}.json", MAX_PROJECT_CONFIG_INPUTS - 1)
+        );
+    }
+
     #[test]
     fn same_stat_input_bytes_mismatch_is_typed_contents_drift() {
         let workspace = tempfile::tempdir().unwrap();
@@ -1733,6 +1873,47 @@ mod tests {
             error.to_string().contains("executable"),
             "changing the pinned inode must fail its stat check: {error:#}"
         );
+    }
+    #[test]
+    fn executable_bound_admits_over_512_mib_and_refuses_over_the_cap() {
+        // Sparse files: no image bytes are written, only the length is set (#1495).
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("debug-test-bin");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(512 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        let image =
+            RunningExecutable::from_file(big.clone(), fs::File::open(&big).unwrap()).unwrap();
+        image.verify_stat().unwrap();
+        assert_eq!(image.initial.len, 512 * 1024 * 1024 + 1);
+        fs::remove_file(&big).unwrap();
+
+        let huge = dir.path().join("oversized-bin");
+        let file = fs::File::create(&huge).unwrap();
+        file.set_len(EXECUTABLE_MAX_BYTES + 1).unwrap();
+        drop(file);
+        let error = RunningExecutable::from_file(huge.clone(), fs::File::open(&huge).unwrap())
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("oversized running executable"),
+            "{error:#}"
+        );
+        fs::remove_file(&huge).unwrap();
+    }
+    #[test]
+    fn streamed_executable_digest_equals_the_whole_buffer_hash() {
+        // Longer than one read chunk, and not a multiple of it.
+        let bytes: Vec<u8> = (0..(2 * 1024 * 1024 + 4099))
+            .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-bin");
+        fs::write(&path, &bytes).unwrap();
+        let image =
+            RunningExecutable::from_file(path.clone(), fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(image.digest, hash(&bytes));
+        assert_eq!(image.digest, hash(&fs::read(&path).unwrap()));
     }
     #[cfg(unix)]
     #[test]

@@ -3,7 +3,9 @@
 //! admission path validates and publishes them unchanged.
 
 use super::profiles::{self, GenerationTable, Target};
+use super::worktree::RetainedInputs;
 use super::{PRODUCER_OUTPUT_INVALID, TrustProfile};
+use crate::producer_records::BuildOutputOmission;
 use crate::{
     native_evidence as native,
     scip_admission::PinnedProducer,
@@ -33,6 +35,9 @@ use std::{
 pub const ARTIFACT_PATH: &str = "out/index.scip";
 /// The frozen copy a batch names instead when the producer's group may still be running.
 pub const SNAPSHOT_PATH: &str = "snapshot/index.scip";
+/// The build output directories of a scip-java artifact's generated sources (#1510): Gradle's
+/// `build/` and Maven's `target/`. A configured Gradle `buildDir` is added when it is readable.
+pub const BUILD_OUTPUT_DIRS: [&str; 2] = ["build", "target"];
 const BATCH_DIR: &str = "batch";
 /// Documents an artifact may name.
 const MAX_SCANNED_DOCUMENTS: usize = 100_000;
@@ -166,6 +171,163 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
     Ok(scan)
 }
 
+/// `bytes` without every document after the first with the same `relative_path`, in the
+/// order the artifact holds them, or `None` when no path repeats (#1511). Every other field
+/// is kept byte for byte, in order.
+pub fn first_documents(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        bytes.len() as u64 <= BatchLimits::PRODUCTION.artifact_bytes,
+        "limit_exceeded: producer artifact bytes"
+    );
+    let mut seen = BTreeSet::new();
+    let mut repeated = false;
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let tag = varint(bytes, &mut at)?;
+        let mut document = None;
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+            }
+            1 | 5 => {
+                let width = if tag & 7 == 1 { 8 } else { 4 };
+                ensure!(at + width <= bytes.len(), invalid("artifact wire"));
+                at += width;
+            }
+            2 => {
+                let len = usize::try_from(varint(bytes, &mut at)?)
+                    .map_err(|_| invalid("artifact wire"))?;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| invalid("artifact wire"))?;
+                if tag >> 3 == 2 {
+                    document = Some(&bytes[at..end]);
+                }
+                at = end;
+            }
+            _ => return Err(invalid("artifact wire")),
+        }
+        if let Some(document) = document {
+            let mut path = None;
+            for_each_field(document, |number, field| {
+                if let (1, Field::Bytes(relative)) = (number, field) {
+                    path = Some(relative.to_vec());
+                }
+                Ok(())
+            })?;
+            if let Some(path) = path
+                && !seen.insert(path)
+            {
+                repeated = true;
+                continue;
+            }
+            ensure!(
+                seen.len() <= MAX_SCANNED_DOCUMENTS,
+                invalid("artifact documents")
+            );
+        }
+        kept.extend_from_slice(&bytes[start..at]);
+    }
+    Ok(repeated.then_some(kept))
+}
+
+/// Whether the index at `path` names a document: its top-level fields are read in order up to
+/// the first `Index.documents` field (2), skipping each other field's payload unread, and that
+/// one document frame must lie wholly inside the file and hold a non-empty UTF-8
+/// `relative_path` (field 1) of at most `MAX_PATH_BYTES`. Only that frame's other fields are
+/// skipped, and only the path's bytes are read. A file that cannot be read, or whose top level
+/// is not well-formed up to there, names none.
+pub fn names_a_document(path: &Path) -> bool {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    /// A varint, refused as [`varint`] refuses it: past 64 bits, or more than ten bytes.
+    fn varint(reader: &mut impl Read) -> Option<u64> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let mut byte = [0_u8];
+            reader.read_exact(&mut byte).ok()?;
+            if shift == 63 && byte[0] > 1 {
+                return None;
+            }
+            value |= u64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    /// Skip `len` bytes, which must end at or before `end`.
+    fn skip(reader: &mut (impl Read + Seek), len: u64, end: u64) -> Option<()> {
+        let at = reader.stream_position().ok()?;
+        let to = at.checked_add(len).filter(|to| *to <= end)?;
+        reader.seek(SeekFrom::Start(to)).ok()?;
+        Some(())
+    }
+    /// Whether the document frame from the current position to `end` holds a path.
+    fn document_path(reader: &mut (impl Read + Seek), end: u64) -> Option<bool> {
+        while reader.stream_position().ok()? < end {
+            let tag = varint(reader)?;
+            match (tag >> 3, tag & 7) {
+                (1, 2) => {
+                    let len = varint(reader)?;
+                    let at = reader.stream_position().ok()?;
+                    if len == 0
+                        || len > MAX_PATH_BYTES as u64
+                        || at.checked_add(len).is_none_or(|to| to > end)
+                    {
+                        return Some(false);
+                    }
+                    let mut bytes = vec![0_u8; len as usize];
+                    reader.read_exact(&mut bytes).ok()?;
+                    return Some(std::str::from_utf8(&bytes).is_ok());
+                }
+                (_, 0) => {
+                    varint(reader)?;
+                }
+                (_, 1) => skip(reader, 8, end)?,
+                (_, 2) => {
+                    let len = varint(reader)?;
+                    skip(reader, len, end)?;
+                }
+                (_, 5) => skip(reader, 4, end)?,
+                _ => return None,
+            }
+        }
+        Some(false)
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(size) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    while let Some(tag) = varint(&mut reader) {
+        let named = match (tag >> 3, tag & 7) {
+            (2, 2) => {
+                return varint(&mut reader)
+                    .and_then(|len| {
+                        let end = reader.stream_position().ok()?.checked_add(len)?;
+                        if end > size {
+                            return None;
+                        }
+                        document_path(&mut reader, end)
+                    })
+                    .unwrap_or(false);
+            }
+            (_, 0) => varint(&mut reader).map(|_| ()),
+            (_, 2) => varint(&mut reader).and_then(|len| skip(&mut reader, len, size)),
+            _ => None,
+        };
+        if named.is_none() {
+            return false;
+        }
+    }
+    false
+}
+
 /// The generation object a Trellis run records for its table row.
 pub fn run_generation(
     table: &GenerationTable,
@@ -213,6 +375,18 @@ pub struct BatchSpec<'a> {
     /// Freeze the artifact bytes this batch was written from into `SNAPSHOT_PATH`, a file
     /// only Trellis writes, and name that in the descriptor (#624).
     pub snapshot: bool,
+    /// Write a delta batch on this base instead of a full one (#1416).
+    pub delta: Option<DeltaSpec>,
+}
+
+/// A delta batch's base and the documents the producer re-emitted (#1416). A re-emitted
+/// document is covered when the artifact has it and excluded `failed` when it does not, as a
+/// full run gives it; every other requested-language document at the capture is inherited,
+/// which admission accepts only for documents unchanged since the base's capture.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeltaSpec {
+    pub base: crate::batch_descriptor::DeltaBase,
+    pub reemitted: BTreeSet<String>,
 }
 
 /// A batch ready to import.
@@ -221,6 +395,178 @@ pub struct WrittenBatch {
     pub descriptor: PathBuf,
     pub descriptor_sha256: String,
     pub source_revision: String,
+    /// The build output documents dropped before admission (#1510), when any were.
+    pub build_output_omitted: Option<BuildOutputOmission>,
+}
+
+/// The Gradle `buildDir` the root `build.gradle` or `build.gradle.kts` text configures, when it
+/// is a plain literal relative directory (#1510). Only a whole line in one of these forms counts,
+/// with `"` or `'` quotes and an optional `;`:
+/// `buildDir = "x"`, `buildDir = file("x")`, `layout.buildDirectory = file("x")`,
+/// `layout.buildDirectory = layout.projectDirectory.dir("x")`, and the `.set(...)` forms of the
+/// last two. Any other line that assigns `buildDir` or `layout.buildDirectory`, interpolation, an
+/// absolute path, `..`, or two different values make it unreadable, and `None` is returned. A
+/// comment, a string or any other line adds nothing: the lines are read through the shared
+/// lexical pass ([`super::gradle_text::mask`]), so an assignment inside a comment or a
+/// triple-quoted string is not code. `kotlin` is true for a `build.gradle.kts`. Nothing is
+/// evaluated.
+pub fn configured_build_dir(text: &str, kotlin: bool) -> Option<String> {
+    let masked = super::gradle_text::mask(text, kotlin);
+    // A possible slashy string makes the code uncertain: no configured directory is inferred.
+    if masked.uncertain {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for (code, line) in masked
+        .code
+        .split('\n')
+        .zip(masked.code_and_strings.split('\n'))
+    {
+        let line = line.trim();
+        // The assigned name must be code, not text in a string.
+        let code = code.trim();
+        if !(code.starts_with("buildDir") || code.starts_with("layout.buildDirectory")) {
+            continue;
+        }
+        let line = line.strip_suffix(';').unwrap_or(line).trim_end();
+        let (literal_allowed, rest) = if let Some(rest) = line.strip_prefix("buildDir") {
+            (true, rest)
+        } else if let Some(rest) = line.strip_prefix("layout.buildDirectory") {
+            (false, rest)
+        } else {
+            continue;
+        };
+        // A longer name, such as `buildDirName`, is another variable.
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let value = match rest.trim_start() {
+            // `buildDirectory.get()` and the like are reads, not assignments.
+            rest if rest.starts_with('=') && !rest.starts_with("==") => {
+                assigned_dir(rest[1..].trim(), literal_allowed)
+            }
+            rest if rest.starts_with(".set(") && rest.ends_with(')') => {
+                assigned_dir(rest[".set(".len()..rest.len() - 1].trim(), false)
+            }
+            rest if rest.is_empty() || rest.starts_with('.') || rest.starts_with('=') => continue,
+            // `buildDir "x"` and other spellings are not recognized.
+            _ => return None,
+        };
+        let value = value?;
+        let value = value.trim_start_matches("./").trim_end_matches('/');
+        let readable = !value.is_empty()
+            && !value.starts_with('/')
+            && !value.contains(['$', '\\', '{', '}', '"', '\''])
+            && value
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..");
+        if !readable {
+            return None;
+        }
+        match &found {
+            Some(other) if other != value => return None,
+            _ => found = Some(value.to_owned()),
+        }
+    }
+    found
+}
+
+/// The directory a supported right-hand side names: `file("x")`,
+/// `layout.projectDirectory.dir("x")`, or, when `literal_allowed`, `"x"` itself. Anything else
+/// is `None`.
+fn assigned_dir(rhs: &str, literal_allowed: bool) -> Option<&str> {
+    for call in ["file(", "layout.projectDirectory.dir("] {
+        if let Some(inner) = rhs
+            .strip_prefix(call)
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            return string_literal(inner.trim());
+        }
+    }
+    if literal_allowed {
+        return string_literal(rhs);
+    }
+    None
+}
+
+/// The text of `token` when it is exactly one `"..."` or `'...'` literal.
+fn string_literal(token: &str) -> Option<&str> {
+    let quote = token.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let inner = token.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!inner.contains(quote)).then_some(inner)
+}
+
+/// The build output directories of `inputs`' root Gradle build file: Gradle's `build`,
+/// Maven's `target`, and a readable configured `buildDir`.
+pub fn build_output_dirs(inputs: &RetainedInputs) -> Vec<String> {
+    let mut dirs: Vec<String> = BUILD_OUTPUT_DIRS.map(str::to_owned).to_vec();
+    for input in &inputs.config {
+        if matches!(input.path.as_str(), "build.gradle" | "build.gradle.kts")
+            && let Some(dir) = configured_build_dir(
+                &String::from_utf8_lossy(&input.bytes),
+                input.path.ends_with(".kts"),
+            )
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Whether `path` is under a directory `dir` of the checkout or of any module in it.
+pub fn under_build_output(path: &str, dirs: &[String]) -> bool {
+    dirs.iter().any(|dir| {
+        path.strip_prefix(dir.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+            || path.contains(&format!("/{dir}/"))
+    })
+}
+
+/// `artifact` without the `Document` messages (Index field 2) whose `relative_path` is in
+/// `drop`. Every other field keeps its exact bytes.
+pub fn without_documents(artifact: &[u8], drop: &BTreeSet<String>) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(artifact.len());
+    let mut at = 0;
+    while at < artifact.len() {
+        let start = at;
+        let tag = varint(artifact, &mut at)?;
+        match tag & 7 {
+            0 => {
+                varint(artifact, &mut at)?;
+            }
+            1 | 5 => {
+                let width = if tag & 7 == 1 { 8 } else { 4 };
+                ensure!(at + width <= artifact.len(), invalid("artifact wire"));
+                at += width;
+            }
+            2 => {
+                let len = usize::try_from(varint(artifact, &mut at)?)
+                    .map_err(|_| invalid("artifact wire"))?;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= artifact.len())
+                    .ok_or_else(|| invalid("artifact wire"))?;
+                let body = &artifact[at..end];
+                at = end;
+                if tag >> 3 == 2 {
+                    let mut path = None;
+                    for_each_field(body, |number, field| {
+                        if let (1, Field::Bytes(relative)) = (number, field) {
+                            path = Some(utf8(relative)?.to_owned());
+                        }
+                        Ok(())
+                    })?;
+                    if path.is_some_and(|path| drop.contains(&path)) {
+                        continue;
+                    }
+                }
+            }
+            _ => return Err(invalid("artifact wire")),
+        }
+        out.extend_from_slice(&artifact[start..at]);
+    }
+    Ok(out)
 }
 
 struct Pages {
@@ -335,8 +681,56 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
 /// one of the artifact's languages and the artifact omits it, and `notRequested` for any other
 /// language.
 pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<WrittenBatch> {
-    let (artifact, artifact_sha256) = read_artifact(spec.dir)?;
-    let artifact_path = if spec.snapshot {
+    let (mut artifact, mut artifact_sha256) = read_artifact(spec.dir)?;
+    // scip-typescript 0.4.0 emits a file once for every project that includes it (#1511):
+    // the first document emitted wins, as scip-typescript 0.5.1 and later keep it. The kept
+    // bytes are frozen into the snapshot the descriptor names.
+    let deduplicated = if spec.pin.name == super::ProducerName::ScipTypescript.as_str() {
+        first_documents(&artifact)?
+    } else {
+        None
+    };
+    if let Some(bytes) = deduplicated.as_ref() {
+        artifact_sha256 = hex::encode(Sha256::digest(bytes));
+    }
+    let deduplicated = match deduplicated {
+        Some(bytes) => {
+            artifact = bytes;
+            true
+        }
+        None => false,
+    };
+    let mut scan = scan_artifact(&artifact)?;
+    // scip-java names the generated sources of a Gradle or Maven build, under build output
+    // directories the checkout's inventory never holds; they are dropped before admission and
+    // counted (#1510). A document the inventory holds is never dropped.
+    let mut build_output_omitted = None;
+    if spec.pin.name == "scip-java" {
+        let dirs = build_output_dirs(&RetainedInputs::read(reader)?);
+        let mut listed = BTreeSet::new();
+        let mut inventory = reader.inventory()?;
+        while let Some(document) = inventory.next_document()? {
+            listed.insert(document.key.path);
+        }
+        let drop: BTreeSet<String> = scan
+            .documents
+            .iter()
+            .filter(|path| !listed.contains(*path) && under_build_output(path, &dirs))
+            .cloned()
+            .collect();
+        if !drop.is_empty() {
+            artifact = without_documents(&artifact, &drop)?;
+            artifact_sha256 = hex::encode(Sha256::digest(&artifact));
+            scan.documents.retain(|path| !drop.contains(path));
+            build_output_omitted = Some(BuildOutputOmission {
+                documents: drop.len() as u64,
+                directories: dirs,
+            });
+        }
+    }
+    // A frozen copy, and a copy without repeated (#1511) or dropped (#1510) documents, take
+    // the snapshot slot, which retention strips like the producer's own output.
+    let artifact_path = if spec.snapshot || deduplicated || build_output_omitted.is_some() {
         let dir = spec.dir.join("snapshot");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -347,7 +741,15 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     } else {
         ARTIFACT_PATH
     };
-    let scan = scan_artifact(&artifact)?;
+    // A delta's artifact holds only documents the producer says it re-emitted (#1417).
+    if let Some(delta) = &spec.delta
+        && !scan
+            .documents
+            .iter()
+            .all(|path| delta.reemitted.contains(path))
+    {
+        return Err(invalid("delta artifact outside its re-emitted documents"));
+    }
     let generation = &spec.generation;
     let admitted = StageInput::generated(
         spec.workspace,
@@ -377,9 +779,9 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     artifact_languages.dedup();
 
     // A run on a hash-verified executable records the version that executable reported, so
-    // the descriptor and the artifact agree by construction (#1126). The pin's text is the
-    // reference host's capture, and a binary pinned for another target can report a
-    // different one. Every other batch, and an artifact that reports none, records the pin's.
+    // the descriptor and the artifact agree by construction (#1126). Every other batch, and an
+    // artifact that reports none, records the pin's text, which is the host target's for a
+    // producer pinned per target (#1498).
     let producer_version = if generation.records_reported_version() && !scan.tool_version.is_empty()
     {
         let version = utf8(&scan.tool_version)?;
@@ -402,7 +804,8 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     let mut hasher = SourceManifestHasher::new(&header.source_set.id);
     let mut sources = Pages::new(PageKind::Source, "source");
     let mut coverage = Pages::new(PageKind::Coverage, "coverage");
-    let (mut source_documents, mut covered, mut excluded) = (0_u64, 0_u64, 0_u64);
+    let (mut source_documents, mut covered, mut excluded, mut inherited) =
+        (0_u64, 0_u64, 0_u64, 0_u64);
     let mut inventory = reader.inventory()?;
     while let Some(document) = inventory.next_document()? {
         let native::DocumentKey { language, path, .. } = &document.key;
@@ -420,15 +823,24 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         if !spec.pin.languages.contains(language) {
             continue;
         }
-        let (artifact_ordinal, exclusion) = if !spec.languages.contains(&language.as_str()) {
-            (None, Some("notRequested"))
-        } else if scan.documents.contains(path) {
-            (Some(0), None)
-        } else {
-            (None, Some("failed"))
-        };
+        let (artifact_ordinal, exclusion, inherits) =
+            if !spec.languages.contains(&language.as_str()) {
+                (None, Some("notRequested"), false)
+            } else if scan.documents.contains(path) {
+                (Some(0), None, false)
+            } else if spec
+                .delta
+                .as_ref()
+                .is_some_and(|delta| !delta.reemitted.contains(path))
+            {
+                (None, None, true)
+            } else {
+                (None, Some("failed"), false)
+            };
         if artifact_ordinal.is_some() {
             covered += 1;
+        } else if inherits {
+            inherited += 1;
         } else {
             excluded += 1;
         }
@@ -437,12 +849,13 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             serde_json::json!({
                 "artifact": artifact_ordinal,
                 "exclusion": exclusion,
+                "inherited": inherits,
                 "language": language,
                 "relativePath": path,
             }),
         )?;
     }
-    if source_documents == 0 || covered + excluded == 0 {
+    if source_documents == 0 || covered + excluded + inherited == 0 {
         bail!("{PRODUCER_OUTPUT_INVALID}: no documents for the producer language");
     }
     sources.flush(&batch_dir)?;
@@ -491,6 +904,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             source_documents,
             covered_documents: covered,
             excluded_documents: excluded,
+            inherited_documents: inherited,
             page_bytes,
             artifact_bytes: artifact.len() as u64,
         },
@@ -503,6 +917,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             languages: artifact_languages,
         }],
         generation: Some(generation.clone()),
+        delta: spec.delta.as_ref().map(|delta| delta.base.clone()),
     };
     let bytes = serde_json::to_vec(&descriptor)?;
     let path = batch_dir.join("descriptor.json");
@@ -511,6 +926,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         descriptor: path,
         descriptor_sha256: scip_raw::sha(&bytes),
         source_revision: descriptor.source_revision,
+        build_output_omitted,
     })
 }
 

@@ -22,6 +22,8 @@ const MAX_VALUE_BYTES: usize = 4096;
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 /// Ancestors of an npm launcher searched for its package manifest.
 const PACKAGE_ANCESTORS: usize = 4;
+/// Entries of an environment's `lib/` looked at for its `pythonX.Y/site-packages`.
+const MAX_LIB_ENTRIES: usize = 64;
 /// ELF, Mach-O 64-bit (both byte orders) and fat Mach-O.
 const NATIVE_MAGICS: [[u8; 4]; 4] = [
     [0x7f, b'E', b'L', b'F'],
@@ -63,6 +65,9 @@ pub struct Environment {
         skip_serializing_if = "Option::is_none"
     )]
     pub coursier_archive_cache: Option<String>,
+    /// The configured JDK scip-java runs on, when no project toolchain selects one (#1510).
+    #[serde(rename = "JAVA_HOME", default, skip_serializing_if = "Option::is_none")]
+    pub java_home: Option<String>,
 }
 
 fn declared_value(name: &str) -> Result<Option<String>> {
@@ -84,6 +89,7 @@ impl Environment {
             cargo_home: declared_value("CARGO_HOME")?,
             coursier_cache: declared_value("COURSIER_CACHE")?,
             coursier_archive_cache: declared_value("COURSIER_ARCHIVE_CACHE")?,
+            java_home: declared_value("JAVA_HOME")?,
         };
         environment.validate()?;
         Ok(environment)
@@ -107,6 +113,7 @@ impl Environment {
             ("CARGO_HOME", &self.cargo_home),
             ("COURSIER_CACHE", &self.coursier_cache),
             ("COURSIER_ARCHIVE_CACHE", &self.coursier_archive_cache),
+            ("JAVA_HOME", &self.java_home),
         ] {
             if let Some(value) = value {
                 absolute(name, value)?;
@@ -127,6 +134,12 @@ pub struct Declared {
     pub cargo_home: PathBuf,
     pub coursier_cache: PathBuf,
     pub coursier_archive_cache: PathBuf,
+    /// The configured `JAVA_HOME`, if any (#1510).
+    pub java_home: Option<PathBuf>,
+    /// The Trellis-owned Gradle and Maven user homes of trusted scip-java runs live under it
+    /// (#1510): beside where the Coursier caches lived, so wrapper distributions and
+    /// dependencies are downloaded once, not by every run.
+    pub build_tool_home: PathBuf,
 }
 
 impl Declared {
@@ -136,10 +149,15 @@ impl Declared {
         let pick = |value: &Option<String>, default: PathBuf| {
             value.as_deref().map_or(default, PathBuf::from)
         };
-        let coursier = if cfg!(target_os = "macos") {
-            home.join("Library/Caches/Coursier")
+        let caches = if cfg!(target_os = "macos") {
+            home.join("Library/Caches")
         } else {
-            home.join(".cache/coursier")
+            home.join(".cache")
+        };
+        let coursier = if cfg!(target_os = "macos") {
+            caches.join("Coursier")
+        } else {
+            caches.join("coursier")
         };
         Ok(Self {
             path_dirs: environment
@@ -152,6 +170,12 @@ impl Declared {
             cargo_home: pick(&environment.cargo_home, home.join(".cargo")),
             coursier_cache: pick(&environment.coursier_cache, coursier.join("v1")),
             coursier_archive_cache: pick(&environment.coursier_archive_cache, coursier.join("arc")),
+            java_home: environment.java_home.as_deref().map(PathBuf::from),
+            build_tool_home: caches.join(if cfg!(target_os = "macos") {
+                "Trellis/producers"
+            } else {
+                "trellis/producers"
+            }),
             home,
         })
     }
@@ -224,19 +248,40 @@ pub struct Verification {
     pub observed: String,
 }
 
+/// The site-packages directory of the declared `python3`'s environment, and the Python version
+/// its `lib/pythonX.Y` directory names (#1506). Found by reading directories; the interpreter is
+/// never run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SitePackages {
+    pub path: PathBuf,
+    pub python_version: String,
+}
+
 /// Everything planning learned about one producer without running it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Resolution {
     /// The producer's launcher: scip-java, the npm entry point `main.js`, the
-    /// rustup proxy or the test stub.
+    /// rustup proxy, the pyrefly executable or the test stub.
     pub launcher: PathBuf,
     pub verification: Verification,
     pub node: Option<Exe>,
     pub java: Option<Exe>,
-    /// The JDK home when `<home>/release` exists.
+    /// The JDK scip-java runs on, passed as `JAVA_HOME` (#1510).
     pub java_home: Option<PathBuf>,
+    /// The `gradle` or `mvn` a trusted scip-java run takes from the declared `PATH` when the
+    /// checkout has no wrapper (#1510).
+    pub build_tool: Option<BuildTool>,
     pub rustup: Option<Exe>,
     pub python3: Option<Exe>,
+    /// Trusted Pyrefly: the declared `python3`'s site-packages, when one is found.
+    pub site_packages: Option<SitePackages>,
+}
+
+/// A build tool from the declared `PATH`, by the name scip-java runs it as.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuildTool {
+    pub name: &'static str,
+    pub exe: Exe,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -270,10 +315,14 @@ impl Resolution {
                 });
             }
         };
+        if let Some(tool) = &self.build_tool {
+            push(tool.name, &Some(tool.exe.clone()), RuntimeClaim::NotClaimed);
+        }
         push("java", &self.java, RuntimeClaim::NotClaimed);
         push("node", &self.node, RuntimeClaim::Runtime);
         push("python3", &self.python3, RuntimeClaim::NotClaimed);
         push("rustup", &self.rustup, RuntimeClaim::NotClaimed);
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 }
@@ -334,6 +383,12 @@ fn sha256_file(path: &Path) -> Result<String, Unavailable> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// The lowercase-hex SHA-256 of the regular file at `path`, for an install to check what it
+/// fetched (#1506).
+pub(super) fn sha256_of(path: &Path) -> Result<String, Unavailable> {
+    sha256_file(path)
+}
+
 fn exe(path: PathBuf, dir: PathBuf) -> Result<Exe, Unavailable> {
     utf8(&path)?;
     utf8(&dir)?;
@@ -379,6 +434,24 @@ fn read_package(dir: &Path) -> Option<Package> {
     })
 }
 
+/// The installed scip-typescript package directory a verified launcher belongs to: the nearest
+/// ancestor whose `package.json` names `@sourcegraph/scip-typescript` and that holds
+/// `dist/src/main.js` (#1417). The published package also ships a `dist/package.json` of the
+/// same name, which is not the package root. The resident driver loads the package's own
+/// modules from it.
+pub fn scip_typescript_package(launcher: &Path) -> Option<PathBuf> {
+    let wanted = SCIP_TYPESCRIPT_PACKAGE;
+    launcher
+        .ancestors()
+        .skip(1)
+        .take(PACKAGE_ANCESTORS)
+        .find(|dir| {
+            dir.join("dist/src/main.js").is_file()
+                && read_package(dir).is_some_and(|package| package.name == wanted)
+        })
+        .map(Path::to_path_buf)
+}
+
 fn is_native_executable(path: &Path) -> bool {
     let mut magic = [0_u8; 4];
     File::open(path)
@@ -387,12 +460,8 @@ fn is_native_executable(path: &Path) -> bool {
         && NATIVE_MAGICS.contains(&magic)
 }
 
-fn npm_package(producer: ProducerName) -> &'static str {
-    match producer {
-        ProducerName::ScipPython => "@sourcegraph/scip-python",
-        _ => "@sourcegraph/scip-typescript",
-    }
-}
+/// The npm package of the one npm-distributed producer, scip-typescript.
+const SCIP_TYPESCRIPT_PACKAGE: &str = "@sourcegraph/scip-typescript";
 
 fn resolve_npm(
     producer: ProducerName,
@@ -410,7 +479,7 @@ fn resolve_npm(
             (canonical(&dir.join(name))?, Some(dir))
         }
     };
-    let wanted = npm_package(producer);
+    let wanted = SCIP_TYPESCRIPT_PACKAGE;
     let package = launcher
         .ancestors()
         .skip(1)
@@ -451,8 +520,10 @@ fn resolve_npm(
         node: Some(exe(node_path, node_dir)?),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
+        site_packages: None,
     })
 }
 
@@ -478,13 +549,7 @@ fn resolve_java(
             short(&pin.executable_hash)
         ));
     }
-    let java = runtime_on_path("java", declared)?;
-    let java_home = java
-        .path
-        .parent()
-        .and_then(Path::parent)
-        .filter(|home| home.join("release").is_file())
-        .map(Path::to_path_buf);
+    let jdk = select_jdk(declared, None)?;
     Ok(Resolution {
         launcher,
         verification: Verification {
@@ -492,11 +557,148 @@ fn resolve_java(
             observed,
         },
         node: None,
-        java: Some(java),
-        java_home,
+        java: Some(jdk.java),
+        java_home: Some(jdk.home),
+        build_tool: None,
         rustup: None,
         python3: None,
+        site_packages: None,
     })
+}
+
+/// A JDK scip-java can run on: its home, with a `release` file and an executable `bin/java`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Jdk {
+    pub home: PathBuf,
+    /// `<home>/bin/java`, hashed; its `dir` is `<home>/bin`.
+    pub java: Exe,
+    /// The feature release `release` names in `JAVA_VERSION`, such as 21 for `"21.0.5"` and 8
+    /// for `"1.8.0_402"`.
+    pub major: Option<u32>,
+}
+
+/// Longest `release` file read.
+const MAX_RELEASE_BYTES: u64 = 64 * 1024;
+
+/// The feature release of a JDK's `release` file text (`JAVA_VERSION="21.0.5"`).
+pub fn release_major(release: &str) -> Option<u32> {
+    let value = release
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("JAVA_VERSION="))?
+        .trim()
+        .trim_matches('"');
+    let mut parts = value.split(['.', '_', '-', '+']);
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        return parts.next()?.parse().ok();
+    }
+    Some(first)
+}
+
+/// `home` as a JDK, or `None` when it is not one.
+fn jdk_at(home: &Path) -> Option<Jdk> {
+    let release = home.join("release");
+    let file = File::open(&release).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_RELEASE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let bin = home.join("bin");
+    let java = bin.join("java");
+    if !is_executable_file(&java) {
+        return None;
+    }
+    let java = exe(java, bin).ok()?;
+    Some(Jdk {
+        home: home.to_path_buf(),
+        java,
+        major: release_major(&text),
+    })
+}
+
+/// The JDK of each `java` on the declared `PATH`, in order: the canonical binary's
+/// `<home>/bin/java`. A launcher stub such as macOS's `/usr/bin/java`, outside any JDK home, is
+/// skipped.
+fn path_jdks(declared: &Declared) -> Vec<Jdk> {
+    let mut out: Vec<Jdk> = Vec::new();
+    for dir in &declared.path_dirs {
+        let java = dir.join("java");
+        if !is_executable_file(&java) {
+            continue;
+        }
+        let Ok(real) = fs::canonicalize(&java) else {
+            continue;
+        };
+        let Some(home) = real.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if out.iter().any(|jdk| jdk.home == home) {
+            continue;
+        }
+        out.extend(jdk_at(home));
+    }
+    out
+}
+
+/// The JDK scip-java runs on (#1510). With a `toolchain` (the feature release a trusted
+/// project's Gradle toolchain declares), the first JDK of that release: the configured
+/// `JAVA_HOME`, then each `java` on the declared `PATH`. Without one, the configured
+/// `JAVA_HOME`, else the first JDK on the declared `PATH`. A configured `JAVA_HOME` that is not
+/// a JDK, or no JDK at all, is a typed prerequisite failure. Nothing is executed.
+pub fn select_jdk(declared: &Declared, toolchain: Option<u32>) -> Result<Jdk, Unavailable> {
+    let configured = match &declared.java_home {
+        Some(home) => match jdk_at(home) {
+            Some(jdk) => Some(jdk),
+            None => {
+                return prerequisite(format!(
+                    "JAVA_HOME {} is not a JDK (no release file or bin/java)",
+                    home.display()
+                ));
+            }
+        },
+        None => None,
+    };
+    match toolchain {
+        Some(major) => configured
+            .into_iter()
+            .chain(path_jdks(declared))
+            .find(|jdk| jdk.major == Some(major))
+            .ok_or_else(|| {
+                Unavailable(
+                    format!(
+                        "no JDK {major}, the Gradle toolchain the project declares, at JAVA_HOME \
+                         or on the declared PATH"
+                    ),
+                    UnavailableKind::PrerequisiteMissing,
+                )
+            }),
+        None => configured
+            .or_else(|| path_jdks(declared).into_iter().next())
+            .ok_or_else(|| {
+                Unavailable(
+                    "no JDK: set JAVA_HOME or put a JDK's java on the declared PATH".into(),
+                    UnavailableKind::PrerequisiteMissing,
+                )
+            }),
+    }
+}
+
+/// The `gradle` or `mvn` on the declared `PATH` that a trusted scip-java run without a wrapper
+/// in the checkout runs (#1510).
+pub fn resolve_build_tool(
+    name: &'static str,
+    declared: &Declared,
+) -> Result<BuildTool, Unavailable> {
+    let Some(dir) = find_on_path(name, &declared.path_dirs) else {
+        return prerequisite(format!(
+            "no {name} wrapper in the checkout and no {name} on the declared PATH"
+        ));
+    };
+    let exe = exe(canonical(&dir.join(name))?, dir)?;
+    Ok(BuildTool { name, exe })
 }
 
 /// The toolchain name rustup runs the pinned rust-analyzer on, `1.99.1` for
@@ -562,9 +764,108 @@ pub(super) fn resolve_rust_on(
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(rustup),
         python3: None,
+        site_packages: None,
     })
+}
+
+/// Verify the `pyrefly` executable on the declared `PATH` (or `--executable`) against the hash
+/// pinned for the host target (#1506). Pyrefly is one native executable: it needs no runtime.
+fn resolve_pyrefly(
+    pin: &PinnedProducer,
+    declared: &Declared,
+    executable: Option<&Path>,
+) -> Result<Resolution, Unavailable> {
+    let target = host_target();
+    let Some(pinned_hash) = pin.target_hash(&target) else {
+        return unavailable(format!("no pyrefly pin for target {target}"));
+    };
+    let launcher = match executable {
+        Some(path) => canonical(path)?,
+        None => {
+            let Some(dir) = find_on_path("pyrefly", &declared.path_dirs) else {
+                return missing("no pyrefly on the declared PATH");
+            };
+            canonical(&dir.join("pyrefly"))?
+        }
+    };
+    let observed = sha256_file(&launcher)?;
+    if observed != pinned_hash {
+        return unavailable(format!(
+            "executable sha256 {} != pinned {}",
+            short(&observed),
+            short(pinned_hash)
+        ));
+    }
+    Ok(Resolution {
+        launcher,
+        verification: Verification {
+            method: "executableSha256",
+            observed,
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        build_tool: None,
+        rustup: None,
+        python3: None,
+        site_packages: None,
+    })
+}
+
+/// `X.Y` of a `pythonX.Y` directory or executable name, for Python 3.
+fn python_version(name: &str) -> Option<&str> {
+    let version = name.strip_prefix("python")?;
+    let minor = version.strip_prefix("3.")?;
+    (!minor.is_empty() && minor.len() <= 3 && minor.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(version)
+}
+
+/// The site-packages of the environment `python3` belongs to, read from the filesystem
+/// (#1506). A virtual environment is found through the declared `PATH` directory, whose parent
+/// holds `pyvenv.cfg`, because its `python3` links to the base interpreter outside it. Any
+/// other interpreter's prefix is the parent of its canonical executable's directory. The
+/// environment's `lib/pythonX.Y/site-packages` is used when it is the only one, or when the
+/// executable's own name gives `X.Y`. Pyrefly is given this one directory: the `.pth` files in
+/// it are not followed, so an editable install of the checkout does not put the checkout on
+/// the package search path.
+pub fn site_packages(python3: &Exe) -> Option<SitePackages> {
+    let venv = python3
+        .dir
+        .parent()
+        .filter(|env| env.join("pyvenv.cfg").is_file());
+    let prefix = match venv {
+        Some(env) => env.to_path_buf(),
+        None => python3.path.parent()?.parent()?.to_path_buf(),
+    };
+    let own = python3
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(python_version);
+    let mut found: Vec<SitePackages> = fs::read_dir(prefix.join("lib"))
+        .ok()?
+        .take(MAX_LIB_ENTRIES)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let version = python_version(&name)?;
+            let path = entry.path().join("site-packages");
+            (path.is_dir() && path.to_str().is_some()).then(|| SitePackages {
+                path,
+                python_version: version.to_owned(),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    match own {
+        Some(version) if venv.is_none() => found
+            .into_iter()
+            .find(|site| site.python_version == version),
+        _ => (found.len() == 1).then(|| found.remove(0)),
+    }
 }
 
 fn resolve_stub(pin: &PinnedProducer, stub: Option<&Stub>) -> Result<Resolution, Unavailable> {
@@ -580,8 +881,10 @@ fn resolve_stub(pin: &PinnedProducer, stub: Option<&Stub>) -> Result<Resolution,
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
+        site_packages: None,
     })
 }
 
@@ -597,12 +900,13 @@ pub fn resolve_base(
         Target::Stub => resolve_stub(pin, stub),
         Target::Real(ProducerName::ScipJava) => resolve_java(pin, declared, executable),
         Target::Real(ProducerName::RustAnalyzer) => resolve_rust(pin, declared, executable),
+        Target::Real(ProducerName::Pyrefly) => resolve_pyrefly(pin, declared, executable),
         Target::Real(producer) => resolve_npm(producer, pin, declared, executable),
     }
 }
 
-/// Resolve everything the row for `trust` needs: trusted scip-python also
-/// needs the `python3` it will expose.
+/// Resolve everything the row for `trust` needs: trusted Pyrefly also needs the declared
+/// `python3`, whose environment's site-packages it is given (#1506).
 pub fn resolve(
     target: Target,
     trust: TrustProfile,
@@ -612,8 +916,63 @@ pub fn resolve(
     stub: Option<&Stub>,
 ) -> Result<Resolution, Unavailable> {
     let mut resolution = resolve_base(target, pin, declared, executable, stub)?;
-    if target == Target::Real(ProducerName::ScipPython) && trust == TrustProfile::Trusted {
-        resolution.python3 = Some(runtime_on_path("python3", declared)?);
+    if target == Target::Real(ProducerName::Pyrefly) && trust == TrustProfile::Trusted {
+        let python3 = runtime_on_path("python3", declared)?;
+        resolution.site_packages = site_packages(&python3);
+        resolution.python3 = Some(python3);
     }
     Ok(resolution)
+}
+
+// --- rust-analyzer's resident driver (#1419) ---
+
+/// rust-analyzer's resident driver binary, beside `trellis`.
+pub const RUST_DRIVER_FILE: &str = "trellis-rust-analyzer-driver";
+/// The run record's notes when rust-analyzer keeps its batch command (#1419 design §7).
+pub const NO_DRIVER: &str = "resident: no driver";
+pub const NOT_QUALIFIED: &str = "resident: not qualified";
+
+/// The installed rust-analyzer driver: `trellis-rust-analyzer-driver` beside the running
+/// `trellis`, or, in a test-support build, `TRELLIS_TEST_RA_DRIVER`.
+fn installed_rust_driver() -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(path) = std::env::var_os("TRELLIS_TEST_RA_DRIVER") {
+        return Some(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(RUST_DRIVER_FILE))
+}
+
+/// The SHA-256 of a regular file, read without following its contents anywhere else.
+fn file_sha256(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Some(hex::encode(hash.finalize()))
+}
+
+/// rust-analyzer's installed resident driver and its SHA-256, when the pin's delta mode
+/// qualifies it for this target (#1419 A4), or the note of why it is not used. A test-support
+/// daemon's `TRELLIS_TEST_RA_DRIVER` stands in qualified. Nothing is executed.
+pub fn rust_resident_driver(
+    pin: &PinnedProducer,
+) -> std::result::Result<(PathBuf, String), &'static str> {
+    let path = installed_rust_driver().ok_or(NO_DRIVER)?;
+    let sha256 = file_sha256(&path).ok_or(NO_DRIVER)?;
+    let test_driver =
+        cfg!(feature = "test-support") && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some();
+    if !test_driver && !crate::producer_pin::rust_driver_qualified(pin, &sha256) {
+        return Err(NOT_QUALIFIED);
+    }
+    Ok((path, sha256))
 }

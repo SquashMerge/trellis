@@ -200,6 +200,23 @@ pub struct RunRecord {
     pub failure: Option<crate::producer_records::Failure>,
     #[serde(default)]
     pub origin: RunOrigin,
+    /// The SHA-256 of the run's effective producer settings (#717), so a delta's admission can
+    /// require its base run's settings (#1416 rule 2). `None` on a record written before it.
+    #[serde(default)]
+    pub settings_sha256: Option<String>,
+    /// How an automatic run used its resident server (#1417): `resident: delta`,
+    /// `resident: full (<reason>)`, or why it fell back to the batch command, such as
+    /// `resident: backoff`. `None` when the run never tried one.
+    #[serde(default)]
+    pub resident: Option<String>,
+    /// The documents of an imported TypeScript run among the checkout's JavaScript and
+    /// TypeScript sources, with a low-coverage warning (#1511). `None` for other runs.
+    #[serde(default)]
+    pub coverage: Option<crate::producer_records::Coverage>,
+    /// The scip-java documents under build output directories the run's batch dropped before
+    /// admission (#1510). `None` when nothing was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_output_omitted: Option<crate::producer_records::BuildOutputOmission>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

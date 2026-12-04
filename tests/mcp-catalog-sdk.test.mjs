@@ -45,7 +45,7 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
   for (const result of [{messages}, {resultType: "complete", messages}]) {
     assert.ok(GetPromptResultSchema.safeParse(result).success);
   }
-  assert.equal(tools.length, 14);
+  assert.equal(tools.length, 15);
   assert.ok(!tools.some(tool => tool.name === "trellis_propose_rules"));
 });
 
@@ -54,15 +54,16 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the fourteen-tool order and unchanged schemas are explicit", () => {
+test("the fifteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
     "trellis_read_source", "trellis_call_graph", "trellis_references", "trellis_rules_check",
     "trellis_rules_explain", "trellis_show", "trellis_endpoints", "trellis_rules_diff",
+    "trellis_rules_for",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 38);
+  assert.equal(describe.toolVersion.const, 44);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -235,6 +236,45 @@ test("outgoing calls accept a closed includeExternal; incoming calls do not", ()
   assert.equal(incoming({ ...valid, includeExternal: true }), false);
 });
 
+// #944: a compact outgoing call has no site label or name hints, and compact incoming
+// scope rows may be fewer than five but never none; the full shapes still validate.
+test("compact call items drop hints and labels; compact incoming keeps at least one scope row", () => {
+  const outgoing = tools.find(tool => tool.name === "trellis_outgoing_calls").outputSchema;
+  const item = ajv.compile({ $defs: outgoing.$defs, $ref: "#/$defs/CallItem" });
+  const compact = {
+    callId: `occ:v2:${"b".repeat(32)}`, ownerSyntaxId: `sid:v1:${"a".repeat(32)}`, ordinal: 0, doc: 0,
+    lines: { start: 3, end: 3 }, range: { start: 40, end: 50 }, calleeRange: { start: 40, end: 43 },
+    calleeText: "new", calleeTextTruncated: false, disposition: "unresolved", targetId: null,
+    boundaryReason: "missingEvidence", evidenceTier: "syntax", freshness: "fresh", staleBecause: [],
+    projection: null, historicalFreshness: null,
+  };
+  assert.ok(item(compact), JSON.stringify(item.errors));
+  const full = { ...compact, binding: null, semanticBasisRef: null, displayKey: "src/a.rs#run@byte:40:new",
+    nativeCandidates: { items: [], omitted: 3, complete: false } };
+  assert.ok(item(full), JSON.stringify(item.errors));
+  assert.equal(item({ ...compact, nativeCandidates: { items: [], omitted: 3, complete: true } }), false);
+  for (const name of ["callId", "lines", "calleeText", "disposition"]) {
+    const { [name]: _, ...missing } = compact;
+    assert.equal(item(missing), false, name);
+  }
+  const incoming = tools.find(tool => tool.name === "trellis_incoming_calls").outputSchema;
+  const scope = ajv.compile({ $defs: incoming.$defs,
+    ...incoming.oneOf[0].properties.data.properties.scopeCoverage });
+  const counts = { selected: 2, complete: 2, partial: 0, failed: 0, unselected: 0 };
+  const row = (language) => ({ language, nativeCoverageTier: "syntax", coverage: counts,
+    semantic: { available: false, producerId: null, freshness: "unavailable", coverage: counts, note: null,
+      reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 } } });
+  const languages = ["java", "rust", "python", "javascript", "typescript"];
+  assert.ok(scope([row("javascript")]), JSON.stringify(scope.errors));
+  assert.ok(scope(languages.map(row)), JSON.stringify(scope.errors));
+  assert.equal(scope([]), false);
+  assert.equal(scope([...languages, "rust"].map(row)), false);
+  // The lookup-candidates answer keeps its five rows.
+  const alternatives = ajv.compile({ $defs: incoming.$defs,
+    ...incoming.oneOf[1].properties.data.properties.scopeCoverage });
+  assert.equal(alternatives([row("javascript")]), false);
+});
+
 // #818: the advertised input schema admits exactly the per-view argument shapes the server does.
 test("trellis_show input admits one target per view, and its outcomes are closed", () => {
   const show = tools.find(tool => tool.name === "trellis_show");
@@ -376,9 +416,12 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
   // #851: an `app` filter of these fails as the rules check does, and answers `building`
   // while the core builds (#1278).
   const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph"];
+  // #1376: rules_for fails as the rules tools do, but reads no core, so never `building`.
+  const rulesFor = ["trellis_rules_for"];
   // #930: every tool may answer `response_too_large` for a finished answer over the cap.
   const codesOf = (name) => [...resolved,
-    ...(architecture.includes(name) ? ["invalid_rules", "rules_not_found", "bounded_work"]
+    ...(architecture.includes(name) || rulesFor.includes(name)
+      ? ["invalid_rules", "rules_not_found", "bounded_work"]
       : appFiltered.includes(name) ? ["invalid_rules", "bounded_work"] : []),
     "response_too_large", "workspace_selection_failed",
     ...(architecture.includes(name) || appFiltered.includes(name) ? ["building"] : [])];

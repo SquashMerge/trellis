@@ -215,7 +215,7 @@ pub fn describe(
     let deadline_ms = u64::try_from(super::CALL_DEADLINE.as_millis()).unwrap_or(u64::MAX);
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,
       "data":{"workspaceLabel":label,"indexState":state,"progress":progress,
-      "watcherDegraded":degraded,"languages":languages,"toolVersion":38,"schemaVersion":1,
+      "watcherDegraded":degraded,"languages":languages,"toolVersion":44,"schemaVersion":1,
       "searchIndex":crate::search_model::SearchAvailability::default(),
       // #851: the head's apps, when its architecture is read; the call fills them in.
       "apps":{"state":"unavailable","items":[],"noApp":null},
@@ -1012,20 +1012,28 @@ pub fn outgoing(
         serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
     };
     let build = |count: usize, shown: &[usize], compacted: bool| -> Result<Value, &'static str> {
+        // #944: compact items carry no hints, so its table lists the call documents only.
         let versions = result.calls[..count]
             .iter()
             .enumerate()
             .flat_map(|(index, item)| {
+                let hinted = if compacted { 0 } else { shown[index] };
                 std::iter::once(&item.source.document)
-                    .chain(item.candidate_documents[..shown[index]].iter())
+                    .chain(item.candidate_documents[..hinted].iter())
             });
         let (documents, refs) = document_table(versions)?;
+        // The full answer's languages, shown hints included, in either mode.
         let languages: Vec<&str> =
             std::iter::once(result.owner.selected.declaration.document.language.as_str())
                 .chain(
-                    documents
+                    result.calls[..count]
                         .iter()
-                        .filter_map(|document| document["document"]["language"].as_str()),
+                        .zip(shown)
+                        .flat_map(|(item, n)| {
+                            std::iter::once(&item.source.document)
+                                .chain(&item.candidate_documents[..*n])
+                                .map(|version| version.document.language.as_str())
+                        }),
                 )
                 .collect();
         let semantic_status = semantic_status(tiers, languages);
@@ -1084,8 +1092,9 @@ pub fn outgoing(
                     candidate.provenance.clone(),
                 );
             }
-            let suggestions: Vec<Value> = item.selected.candidates[..n].iter()
-                .zip(&item.candidate_documents[..n]).map(|(candidate, version)| {
+            let hinted = if compacted { 0 } else { n };
+            let suggestions: Vec<Value> = item.selected.candidates[..hinted].iter()
+                .zip(&item.candidate_documents[..hinted]).map(|(candidate, version)| {
                     let d = &candidate.declaration;
                     Ok(json!({"syntaxId":d.syntax_id,"name":d.name,"doc":document_ref(&refs, version).ok_or("store_unavailable: missing candidate ref")?,
                         "range":d.range}))
@@ -1116,18 +1125,25 @@ pub fn outgoing(
                 bound.boundary_reason != crate::graph_query::BoundaryReason::None
             });
             let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
-            calls.push(json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
+            let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
                 "ordinal":call.ordinal,"doc":document_ref(&refs, &item.source.document).ok_or("store_unavailable: missing call ref")?,
                 "lines":item.source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
                 "range":call.range,"calleeRange":call.callee_range,
                 "calleeText":text,"calleeTextTruncated":item.selected.callee_text_truncated,
-                "displayKey":label,"nativeCandidates":{"items":suggestions,
-                    "omitted":item.selected.omitted.map(|unexamined| unexamined + item.selected.candidates.len().saturating_sub(n)),
-                    "complete":false},"binding":evidence.binding,"disposition":evidence.disposition,
+                "binding":evidence.binding,"disposition":evidence.disposition,
                 "targetId":evidence.target_id,"boundaryReason":evidence.boundary_reason,
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
-                "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection}));
+                "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection});
+            // #944: compact leaves out the byte-offset site label and the optional name
+            // hints; `lines` and `calleeText` locate the call.
+            if !compacted {
+                row["displayKey"] = json!(label);
+                row["nativeCandidates"] = json!({"items":suggestions,
+                    "omitted":item.selected.omitted.map(|unexamined| unexamined + item.selected.candidates.len().saturating_sub(n)),
+                    "complete":false});
+            }
+            calls.push(row);
         }
         let mut coverage: Vec<_> = coverage.into_values().collect();
         coverage.sort_by(|a, b| {
@@ -1226,8 +1242,9 @@ pub fn outgoing(
     }
     // #528: optional hints fill only to the page target, not the whole cap, so a default
     // page of calls stays agent-sized; hints left out are counted in `omitted`. They are
-    // chosen on the full answer whatever the mode, so compact shows the same optional
-    // evidence as the full answer for the same call prefix.
+    // chosen on the full answer whatever the mode, so compact uses the same optional
+    // evidence to compute warnings and completeness for the same call prefix (#944: compact
+    // does not show the hints themselves).
     let fits_page = |envelope: &Value| -> bool {
         let frame = json!({"jsonrpc":"2.0","id":id,
             "result":super::tools::result("trellis_outgoing_calls", envelope.clone(), modern)});
@@ -1657,6 +1674,19 @@ pub fn incoming(
         }
         if compact {
             compact_data(&mut data, "callers");
+            // #944: the other languages' rows count no native tuple of the searched scope.
+            let searched = owner.declaration.document.language.as_str();
+            data["scopeCoverage"] = Value::Array(
+                LANGUAGES
+                    .into_iter()
+                    .zip(&result.scope)
+                    .zip(language_status(&result.scope, tiers))
+                    .filter(|((language, row), _)| {
+                        *language == searched || row.iter().any(|count| *count != 0)
+                    })
+                    .map(|(_, status)| status)
+                    .collect(),
+            );
         }
         Ok(
             json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,

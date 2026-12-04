@@ -253,7 +253,7 @@ fn four_languages_normalized_rows_and_pinned_bytes_are_coherent() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        50
+        51
     );
     let count: i64 = db
         .query_row(
@@ -759,7 +759,7 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         let version: String = db
             .query_row("SELECT version FROM native_producers", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "native-v20");
+        assert_eq!(version, "native-v21");
         let calls: Vec<String> = db
             .prepare("SELECT 'occ:v2:'||lower(hex(id)) FROM native_version_calls")
             .unwrap()
@@ -856,7 +856,7 @@ fn physical_v8_native_v4_index_recreates_before_role_column_read() {
         rebuilt
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        50
+        51
     );
     let stamp: String = rebuilt
         .query_row("SELECT extractor_version FROM index_metadata", [], |row| {
@@ -867,7 +867,7 @@ fn physical_v8_native_v4_index_recreates_before_role_column_read() {
     let version: String = rebuilt
         .query_row("SELECT version FROM native_producers", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, "native-v20");
+    assert_eq!(version, "native-v21");
     let roles = store
         .native_declarations_at(pin, "javascript", "hello")
         .unwrap();
@@ -3676,7 +3676,7 @@ fn schemas16_19_23_24_26_27_28_29_30_31_38_and39_recreate_exclusively_without_mi
             rebuilt
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            50
+            51
         );
         assert_eq!(
             rebuilt
@@ -3685,7 +3685,7 @@ fn schemas16_19_23_24_26_27_28_29_30_31_38_and39_recreate_exclusively_without_mi
                     0
                 ))
                 .unwrap(),
-            50
+            51
         );
         for table in [
             "native_version_references",
@@ -3735,7 +3735,7 @@ fn selected_capture_keeps_r1_and_all_raw_proofs_until_last_selector_expires() {
         for i in 0..70_u32 {
             db.execute("INSERT INTO semantic_raw_proofs(capture_id,proof_id,record_kind,fact_digest,document_id) VALUES(?1,unhex(?2),'occurrence',unhex(?3),?4)",rusqlite::params![capture_id,format!("{:064x}", 1000 + i),format!("{i:064x}"),document_id])?;
         }
-        db.execute("INSERT INTO semantic_revision_raw_selections(revision_id,producer_id,batch_id,captured_pin) VALUES(?1,'fixture',?2,?3)",rusqlite::params![format!("pin:v1:{}:{}",r2.index_generation,r2.index_revision),batch_id,format!("pin:v1:{}:{}",r1.index_generation,r1.index_revision)])?;
+        db.execute("INSERT INTO semantic_revision_raw_selections(revision_id,producer_id,batch_id,captured_pin,deltas_on_base) VALUES(?1,'fixture',?2,?3,0)",rusqlite::params![format!("pin:v1:{}:{}",r2.index_generation,r2.index_revision),batch_id,format!("pin:v1:{}:{}",r1.index_generation,r1.index_revision)])?;
         Ok((batch_id, capture_id))
     }).unwrap();
     // Keep r1 younger than the release horizon while r2 becomes due, so an
@@ -3832,7 +3832,7 @@ fn newer_disposable_schema_is_refused_without_rebuild_or_deletion() {
         .join(identity.root_key)
         .join("index.db");
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA user_version=51").unwrap();
+    db.execute_batch("PRAGMA user_version=52").unwrap();
     drop(db);
     let inode = fs::metadata(&path).unwrap().ino();
     let error = Store::open_for_tests(state.path(), root.path()).unwrap_err();
@@ -3852,13 +3852,13 @@ fn newer_disposable_schema_is_refused_without_rebuild_or_deletion() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 51);
+    assert_eq!(version, 52);
     let metadata_version: i64 = db
         .query_row("SELECT schema_version FROM index_metadata", [], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(metadata_version, 50);
+    assert_eq!(metadata_version, 51);
     assert_eq!(generation, old.index_generation.to_string());
 }
 

@@ -238,7 +238,7 @@ pub struct DaemonState {
     /// Owned here; the Store registry holds it weakly.
     _queue_waker: Arc<dyn Fn() + Send + Sync>,
     watch_waker: Arc<dyn Fn() + Send + Sync>,
-    /// Hold the worker at the start of its next step.
+    /// Hold the worker between loop iterations (`hold_worker_for_tests`).
     #[cfg(feature = "test-support")]
     worker_hold: std::sync::RwLock<()>,
     /// The last step made progress, so more work may be ready at once.
@@ -260,6 +260,9 @@ pub struct DaemonState {
     /// Every runtime state transition bumps this and signals `state_changed`.
     state_version: AtomicU64,
     state_changed: std::sync::Condvar,
+    /// Told after every bump of the state signal (#1456): the MCP event owner, which waits on
+    /// its own signal so the automatic re-run owner can wake it too.
+    state_listener: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Pause retirement before its `Closing` linearization point, and after it.
     #[cfg(feature = "test-support")]
     retire_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1155,6 +1158,9 @@ mod dependency_lifecycle_tests;
 
 #[cfg(test)]
 mod maintenance_telemetry_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+mod worker_hold_tests;
 
 /// The socket-only daemon has no HTTP state. This router is constructed only
 /// after a validated explicit serve registration binds a loopback listener.

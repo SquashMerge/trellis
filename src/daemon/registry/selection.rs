@@ -306,6 +306,15 @@ fn common_identity_by(
 /// Resolve the selected pathname as T01 discovery does: canonicalize its
 /// ancestors once (so `/tmp/x` on macOS selects `/private/tmp/x`, #729), but
 /// never follow a final-component symlink into a different root.
+/// The checkout an MCP event subscription names (#1456), resolved read-only: no marker is
+/// written, no session is attached and no Git runs. A subscription registers interest by the
+/// root's key, which the path spelling alone determines.
+pub fn event_checkout(selected: &Path) -> Result<WorkspaceIdentity, SelectionError> {
+    let root = checkout_root(selected)?;
+    WorkspaceIdentity::discover_unattached(Some(&root), &root)
+        .map_err(|_| SelectionError::Unavailable)
+}
+
 fn checkout_root(selected: &Path) -> Result<PathBuf, SelectionError> {
     if !selected.is_absolute() {
         return Err(SelectionError::NotAbsolute);

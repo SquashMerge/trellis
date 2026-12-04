@@ -387,6 +387,48 @@ pub struct WatcherWitness {
     pub native: bool,
     pub degraded: bool,
     pub degradations: u64,
+    /// Why the current watcher is degraded; absent while it is not (#1387).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<WatcherDegradedReason>,
+}
+
+/// Why a checkout's watcher runs degraded, on the periodic full inventory
+/// (Decision 0009 §5 degraded mode, #1387).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WatcherDegradedReason {
+    /// The daemon's native-watcher budget is full.
+    Budget,
+    /// The OS refused another watch at its limit: notify's `MaxFilesWatch`
+    /// (an inotify or kqueue limit, or the FSEvents stream-root budget), or
+    /// an FSEvents stream that would not start.
+    WatchLimit,
+    /// Native registration failed for another reason.
+    Registration,
+    /// The running watcher reported an error or lost its delivery channel.
+    Runtime,
+}
+
+impl WatcherDegradedReason {
+    /// The reason's 3-bit code in the packed health state; 0 means none.
+    pub(crate) fn code(self) -> u64 {
+        match self {
+            Self::Budget => 1,
+            Self::WatchLimit => 2,
+            Self::Registration => 3,
+            Self::Runtime => 4,
+        }
+    }
+
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Budget),
+            2 => Some(Self::WatchLimit),
+            3 => Some(Self::Registration),
+            4 => Some(Self::Runtime),
+            _ => None,
+        }
+    }
 }
 /// One language's semantic producer selection and its selected bindings in status (#483).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

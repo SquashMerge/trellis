@@ -7,12 +7,7 @@ use std::{fs, path::Path, process::Output};
 use crate::support;
 use support::{Checkout, fake_npm_install, pinned_version, start_checkout, stub_env, tripwire_dir};
 
-const PRODUCERS: [&str; 4] = [
-    "scip-java",
-    "scip-typescript",
-    "scip-python",
-    "rust-analyzer",
-];
+const PRODUCERS: [&str; 4] = ["scip-java", "scip-typescript", "pyrefly", "rust-analyzer"];
 
 fn sources(root: &Path) {
     fs::create_dir_all(root.join("src")).unwrap();
@@ -68,11 +63,6 @@ fn plan_lists_every_inspectable_field() {
         &tmp.path().join("ts"),
         "scip-typescript",
         &pinned_version("scip-typescript"),
-    );
-    let py = fake_npm_install(
-        &tmp.path().join("py"),
-        "scip-python",
-        &pinned_version("scip-python"),
     );
     let checkout = start_checkout(sources, &[]);
 
@@ -165,66 +155,75 @@ fn plan_lists_every_inspectable_field() {
     assert_eq!(plan_ts["limits"]["timeoutSecs"], 1800);
     assert_eq!(plan_ts["output"]["artifact"], "out/index.scip");
 
-    let restricted = json_out(&plan(&checkout, &[&py], "scip-python", "restricted"));
-    let omitted = restricted["inputs"]["omitted"].as_array().unwrap();
-    assert_eq!(omitted.len(), 1);
-    assert_eq!(omitted[0]["path"], "pyproject.toml");
-    assert_eq!(
-        restricted["inputs"]["generatedConfig"][0]["path"],
-        "producer-config/environment.json"
-    );
-    assert_eq!(
-        restricted["policy"]["pythonEnvironmentInspection"]["decision"],
-        "deny"
-    );
-    assert_eq!(
-        restricted["policy"]["pythonEnvironmentInspection"]["enforcement"],
-        "structural"
-    );
-
-    let trusted = json_out(&plan(&checkout, &[&py], "scip-python", "trusted"));
-    assert_eq!(
-        trusted["policy"]["pythonEnvironmentInspection"]["decision"],
-        "allow"
-    );
-    assert!(trusted["inputs"]["omitted"].as_array().unwrap().is_empty());
-    // #717: only the trusted plan reads the project name from pyproject.toml.
-    let name = |plan: &Value| plan["settings"][0].clone();
-    assert_eq!(name(&trusted)["name"], "python.projectName");
-    assert_eq!(name(&trusted)["value"], "fixture");
-    assert_eq!(name(&trusted)["source"], "project");
-    assert_eq!(name(&restricted)["value"], "trellis-workspace");
-    assert_eq!(name(&restricted)["source"], "default");
-
-    let overridden = json_out(&with_path(
-        &checkout,
-        &[&py],
-        &[
-            "producer",
-            "plan",
-            "--producer",
-            "scip-python",
-            "--python-project-name",
-            "given",
-        ],
-    ));
-    assert_eq!(name(&overridden)["value"], "given");
-    assert_eq!(name(&overridden)["source"], "override");
+    // Pyrefly is pinned by hash, so its plan fields are covered by the plan unit tests and the
+    // real-producer tests (#1506). Its settings overrides are still validated first.
     for wrong in [
         &["--python-project-version", "not a version"][..],
         &["--java-build-tool", "gradle"][..],
     ] {
         let error = stderr(&with_path(
             &checkout,
-            &[&py],
-            &[
-                &["producer", "plan", "--producer", "scip-python"][..],
-                wrong,
-            ]
-            .concat(),
+            &[],
+            &[&["producer", "plan", "--producer", "pyrefly"][..], wrong].concat(),
         ));
         assert!(error.contains("invalid_request"), "{wrong:?}: {error}");
     }
+}
+
+/// #1511: an Angular-shaped checkout. Capture retains `tsconfig.app.json` and
+/// `tsconfig.spec.json`, the plan follows the root's references to them and widens the app
+/// project, which lists only its entry file, with a generated copy.
+#[test]
+fn angular_project_configs_are_captured_followed_and_widened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ts = fake_npm_install(
+        &tmp.path().join("ts"),
+        "scip-typescript",
+        &pinned_version("scip-typescript"),
+    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript-angular");
+    let checkout = start_checkout(|root| crate::real::copy_tree(&fixture, root), &[]);
+    let plan = json_out(&plan(&checkout, &[&ts], "scip-typescript", "restricted"));
+    let paths = |key: &str| -> Vec<String> {
+        plan["inputs"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let config = paths("config");
+    assert!(config.contains(&"tsconfig.json".to_owned()), "{config:?}");
+    assert!(
+        config.contains(&"tsconfig.spec.json".to_owned()),
+        "{config:?}"
+    );
+    // The app config is replaced by its widened copy.
+    assert!(
+        !config.contains(&"tsconfig.app.json".to_owned()),
+        "{config:?}"
+    );
+    assert_eq!(paths("omitted"), ["tsconfig.app.json"]);
+    assert_eq!(paths("generatedConfig"), ["worktree/tsconfig.app.json"]);
+    let references = plan["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|setting| setting["name"] == "typescript.projectReferences")
+        .unwrap();
+    assert_eq!(
+        references["value"],
+        json!(["tsconfig.app.json", "tsconfig.spec.json"])
+    );
+    assert_eq!(
+        references["from"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|origin| origin["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["tsconfig.json", "tsconfig.app.json", "tsconfig.spec.json"]
+    );
 }
 
 /// #799: a root `tsconfig.json` whose `extends` names an npm package. The plan supplies the
@@ -542,6 +541,7 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
         cargo_home: Some("/home/u/.cargo".into()),
         coursier_cache: Some("/home/u/coursier/v1".into()),
         coursier_archive_cache: Some("/home/u/coursier/arc".into()),
+        java_home: None,
     };
     let declared = Declared::new(&environment).unwrap();
     let exe = |path: &str| Exe {
@@ -559,6 +559,7 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
         dependency_hash: "0".repeat(64),
         documents: 1,
         requested_documents: 1,
+        requested_paths: Vec::new(),
         inputs: Default::default(),
     };
     let planned = |producer: ProducerName, resolution: Resolution| {
@@ -593,8 +594,10 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
         node: None,
         java: java.then(|| exe("/jdk/bin/java")),
         java_home: None,
+        build_tool: None,
         rustup: (!java).then(|| exe("/bin/rustup")),
         python3: None,
+        site_packages: None,
     };
 
     let java = planned(ProducerName::ScipJava, resolution(true));
@@ -607,8 +610,19 @@ fn trusted_java_and_rust_plans_declare_downloads_and_caches() {
     );
     let caches = java["inputs"]["declaredCaches"].as_array().unwrap();
     let named = |name: &str| caches.iter().find(|c| c["name"] == name).unwrap()["path"].clone();
-    assert_eq!(named("COURSIER_CACHE"), "/home/u/coursier/v1");
-    assert_eq!(named("COURSIER_ARCHIVE_CACHE"), "/home/u/coursier/arc");
+    // #1510: the Trellis-owned Gradle and Maven homes, not the Coursier caches.
+    let producers = if cfg!(target_os = "macos") {
+        "/home/u/Library/Caches/Trellis/producers"
+    } else {
+        "/home/u/.cache/trellis/producers"
+    };
+    assert_eq!(named("GRADLE_USER_HOME"), format!("{producers}/gradle"));
+    assert_eq!(named("MAVEN_USER_HOME"), format!("{producers}/maven"));
+    assert!(
+        caches
+            .iter()
+            .all(|c| !c["name"].as_str().unwrap().starts_with("COURSIER"))
+    );
 
     let rust = planned(ProducerName::RustAnalyzer, resolution(false));
     assert_eq!(rust["policy"]["network"]["decision"], "allow");

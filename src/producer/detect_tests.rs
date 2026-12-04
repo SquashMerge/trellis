@@ -1,9 +1,10 @@
 use super::detect::{
-    Declared, Environment, Unavailable, resolve, resolve_base, resolve_rust_on, rustup_toolchain,
+    Declared, Environment, Exe, SitePackages, Unavailable, UnavailableKind, release_major, resolve,
+    resolve_base, resolve_build_tool, resolve_rust_on, rustup_toolchain, select_jdk, site_packages,
 };
 use super::profiles::{Stub, Target};
 use super::{ProducerName, TrustProfile};
-use crate::scip_admission::PinnedProducer;
+use crate::scip_admission::{PinnedProducer, TargetPin};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -90,15 +91,17 @@ fn npm_producer_verifies_package_version_and_prefers_adjacent_node() {
 fn npm_producer_falls_back_to_first_node_and_honors_executable() {
     let tmp = tempfile::tempdir().unwrap();
     let prefix = tmp.path().join("prefix");
-    let pin = pin(ProducerName::ScipPython);
-    npm(&prefix, "scip-python", &pin.version, true);
+    let pin = pin(ProducerName::ScipTypescript);
+    npm(&prefix, "scip-typescript", &pin.version, true);
     let nodes = tmp.path().join("nodes");
     write_exe(&nodes.join("node"), &MACHO);
     let declared = declared(&nodes.display().to_string(), tmp.path());
-    let main = prefix.join("lib/node_modules/@sourcegraph/scip-python/dist/main.js");
-    let found = base(ProducerName::ScipPython, &declared, Some(&main)).unwrap();
+    let main = prefix.join("lib/node_modules/@sourcegraph/scip-typescript/dist/main.js");
+    let found = base(ProducerName::ScipTypescript, &declared, Some(&main)).unwrap();
     assert_eq!(found.node.unwrap().dir, nodes);
-    assert!(reason(base(ProducerName::ScipPython, &declared, None)).contains("no scip-python"));
+    assert!(
+        reason(base(ProducerName::ScipTypescript, &declared, None)).contains("no scip-typescript")
+    );
 }
 
 #[test]
@@ -143,17 +146,79 @@ fn npm_producer_refuses_wrong_version_shim_and_non_native_node() {
     assert_eq!(reason(found), "node is not a native executable (shim?)");
 }
 
+/// The Pyrefly pin with its host-target entry naming `bytes`' hash, as a re-pin would record
+/// it (#1506).
+fn pyrefly_pin_for(bytes: &[u8]) -> PinnedProducer {
+    let mut pin = pin(ProducerName::Pyrefly);
+    let hash = hex::encode(Sha256::digest(bytes));
+    pin.target_pins = vec![TargetPin {
+        target: crate::scip_admission::host_target(),
+        executable_hash: hash.clone(),
+        version: pin.version.clone(),
+    }];
+    pin.executable_hash = hash;
+    pin
+}
+
+/// #1506: Pyrefly is one executable on the declared PATH, verified by the host target's hash.
+#[test]
+fn pyrefly_verifies_the_host_targets_executable_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let declared = declared(&bin.display().to_string(), tmp.path());
+    let pin = pyrefly_pin_for(b"pyrefly bytes");
+    let run = |pin: &PinnedProducer, executable: Option<&Path>| {
+        resolve_base(
+            Target::Real(ProducerName::Pyrefly),
+            pin,
+            &declared,
+            executable,
+            None,
+        )
+    };
+    assert_eq!(
+        run(&pin, None).unwrap_err(),
+        Unavailable(
+            "no pyrefly on the declared PATH".into(),
+            super::detect::UnavailableKind::Missing
+        )
+    );
+    write_exe(&bin.join("pyrefly"), b"pyrefly bytes");
+    let found = run(&pin, None).unwrap();
+    assert_eq!(found.verification.method, "executableSha256");
+    assert_eq!(found.verification.observed, pin.executable_hash);
+    assert_eq!(
+        found.launcher,
+        fs::canonicalize(bin.join("pyrefly")).unwrap()
+    );
+    assert!(found.node.is_none() && found.python3.is_none());
+    // Another binary, or the right one under another name, is checked by its bytes.
+    let other = tmp.path().join("elsewhere/pyrefly-renamed");
+    write_exe(&other, b"pyrefly bytes");
+    assert!(run(&pin, Some(&other)).is_ok());
+    write_exe(&bin.join("pyrefly"), b"other bytes");
+    assert!(reason(run(&pin, None)).starts_with("executable sha256 "));
+    // A target with no pin is refused, whatever the binary.
+    let mut unpinned = pin.clone();
+    unpinned.target_pins.clear();
+    assert_eq!(
+        reason(run(&unpinned, None)),
+        format!(
+            "no pyrefly pin for target {}",
+            crate::scip_admission::host_target()
+        )
+    );
+}
+
 #[test]
 fn trusted_python_needs_a_declared_python3() {
     let tmp = tempfile::tempdir().unwrap();
-    let prefix = tmp.path().join("prefix");
-    let pin = pin(ProducerName::ScipPython);
-    npm(&prefix, "scip-python", &pin.version, true);
-    write_exe(&prefix.join("bin/node"), &MACHO);
-    let bin = prefix.join("bin");
+    let bin = tmp.path().join("bin");
+    write_exe(&bin.join("pyrefly"), b"pyrefly bytes");
+    let pin = pyrefly_pin_for(b"pyrefly bytes");
     let run = |trust, declared: &Declared| {
         resolve(
-            Target::Real(ProducerName::ScipPython),
+            Target::Real(ProducerName::Pyrefly),
             trust,
             &pin,
             declared,
@@ -162,19 +227,89 @@ fn trusted_python_needs_a_declared_python3() {
         )
     };
     let without = declared(&bin.display().to_string(), tmp.path());
-    assert!(
-        run(TrustProfile::Restricted, &without)
-            .unwrap()
-            .python3
-            .is_none()
-    );
+    let restricted = run(TrustProfile::Restricted, &without).unwrap();
+    assert!(restricted.python3.is_none() && restricted.site_packages.is_none());
     assert_eq!(
         run(TrustProfile::Trusted, &without).unwrap_err().0,
         "no python3 on the declared PATH"
     );
-    write_exe(&bin.join("python3"), &MACHO);
-    let found = run(TrustProfile::Trusted, &without).unwrap();
-    assert_eq!(found.python3.unwrap().dir, bin);
+    // A virtual environment's python3 on the declared PATH: its site-packages is named.
+    let venv = tmp.path().join("checkout/.venv");
+    write_exe(&venv.join("bin/python3"), b"#!/bin/sh\n");
+    fs::write(venv.join("pyvenv.cfg"), "version_info = 3.12.4\n").unwrap();
+    fs::create_dir_all(venv.join("lib/python3.12/site-packages")).unwrap();
+    let path = format!("{}:{}", venv.join("bin").display(), bin.display());
+    let found = run(TrustProfile::Trusted, &declared(&path, tmp.path())).unwrap();
+    assert_eq!(found.python3.unwrap().dir, venv.join("bin"));
+    assert_eq!(
+        found.site_packages,
+        Some(SitePackages {
+            path: venv.join("lib/python3.12/site-packages"),
+            python_version: "3.12".into(),
+        })
+    );
+}
+
+fn python3_at(path: &Path, dir: &Path) -> Exe {
+    Exe {
+        path: path.to_path_buf(),
+        sha256: "ab".repeat(32),
+        dir: dir.to_path_buf(),
+    }
+}
+
+/// #1506: site-packages is read from the filesystem, never by running the interpreter.
+#[test]
+fn site_packages_of_a_venv_or_an_interpreters_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A venv's python3 links outside it; the declared PATH directory finds the venv.
+    let base = tmp.path().join("base");
+    write_exe(&base.join("bin/python3.13"), b"#!/bin/sh\n");
+    fs::create_dir_all(base.join("lib/python3.13/site-packages")).unwrap();
+    let venv = tmp.path().join("venv");
+    fs::create_dir_all(venv.join("bin")).unwrap();
+    fs::write(venv.join("pyvenv.cfg"), "home = base\n").unwrap();
+    fs::create_dir_all(venv.join("lib/python3.12/site-packages")).unwrap();
+    let in_venv = python3_at(&base.join("bin/python3.13"), &venv.join("bin"));
+    assert_eq!(
+        site_packages(&in_venv).unwrap(),
+        SitePackages {
+            path: venv.join("lib/python3.12/site-packages"),
+            python_version: "3.12".into(),
+        }
+    );
+    // Not a venv: the canonical executable's prefix, at the version its name gives.
+    fs::create_dir_all(base.join("lib/python3.12/site-packages")).unwrap();
+    let plain = python3_at(&base.join("bin/python3.13"), &tmp.path().join("bin"));
+    assert_eq!(
+        site_packages(&plain).unwrap().path,
+        base.join("lib/python3.13/site-packages")
+    );
+    // A name without the version: only one candidate decides.
+    let unversioned = python3_at(&base.join("bin/python3"), &tmp.path().join("bin"));
+    assert_eq!(site_packages(&unversioned), None);
+    fs::remove_dir_all(base.join("lib/python3.12")).unwrap();
+    assert_eq!(site_packages(&unversioned).unwrap().python_version, "3.13");
+    // A venv with two candidates names none; so does one without site-packages.
+    fs::create_dir_all(venv.join("lib/python3.11/site-packages")).unwrap();
+    assert_eq!(site_packages(&in_venv), None);
+    fs::remove_dir_all(venv.join("lib")).unwrap();
+    assert_eq!(site_packages(&in_venv), None);
+    // Directories that are not pythonX.Y are not candidates.
+    fs::create_dir_all(venv.join("lib/python2.7/site-packages")).unwrap();
+    fs::create_dir_all(venv.join("lib/pythonx/site-packages")).unwrap();
+    assert_eq!(site_packages(&in_venv), None);
+}
+
+/// A JDK home at `dir` whose `release` names `version`.
+fn jdk(dir: &Path, version: &str) -> PathBuf {
+    write_exe(&dir.join("bin/java"), &MACHO);
+    fs::write(
+        dir.join("release"),
+        format!("IMPLEMENTOR=\"Test\"\nJAVA_VERSION=\"{version}\"\n"),
+    )
+    .unwrap();
+    fs::canonicalize(dir).unwrap()
 }
 
 #[test]
@@ -182,12 +317,11 @@ fn scip_java_verifies_the_executable_hash() {
     let tmp = tempfile::tempdir().unwrap();
     let launcher = tmp.path().join("bin/scip-java");
     write_exe(&launcher, b"launcher bytes");
-    let jdk = tmp.path().join("jdk");
-    write_exe(&jdk.join("bin/java"), &MACHO);
+    let home = jdk(&tmp.path().join("jdk"), "21.0.5");
     let path = format!(
         "{}:{}",
         launcher.parent().unwrap().display(),
-        jdk.join("bin").display()
+        home.join("bin").display()
     );
     let declared = declared(&path, tmp.path());
     let mut pinned = pin(ProducerName::ScipJava);
@@ -199,11 +333,112 @@ fn scip_java_verifies_the_executable_hash() {
     pinned.executable_hash = hex::encode(Sha256::digest(b"launcher bytes"));
     let found = resolve_base(target, &pinned, &declared, None, None).unwrap();
     assert_eq!(found.verification.method, "executableSha256");
-    assert_eq!(found.java.as_ref().unwrap().dir, jdk.join("bin"));
-    assert!(found.java_home.is_none());
-    fs::write(jdk.join("release"), "JAVA_VERSION=17\n").unwrap();
-    let found = resolve_base(target, &pinned, &declared, None, None).unwrap();
-    assert_eq!(found.java_home, Some(fs::canonicalize(&jdk).unwrap()));
+    assert_eq!(found.java.as_ref().unwrap().dir, home.join("bin"));
+    assert_eq!(found.java_home, Some(home));
+}
+
+/// #1510: with no JDK at `JAVA_HOME` or on the declared PATH, a verified scip-java is a typed
+/// prerequisite failure. A `java` outside any JDK home, like macOS's `/usr/bin/java` stub, is
+/// not a JDK.
+#[test]
+fn scip_java_without_a_jdk_is_a_typed_prerequisite_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let launcher = tmp.path().join("bin/scip-java");
+    write_exe(&launcher, b"launcher bytes");
+    write_exe(&tmp.path().join("stub/java"), b"#!/bin/sh\n");
+    let path = format!(
+        "{}:{}",
+        launcher.parent().unwrap().display(),
+        tmp.path().join("stub").display()
+    );
+    let mut pinned = pin(ProducerName::ScipJava);
+    pinned.executable_hash = hex::encode(Sha256::digest(b"launcher bytes"));
+    let target = Target::Real(ProducerName::ScipJava);
+    let error =
+        resolve_base(target, &pinned, &declared(&path, tmp.path()), None, None).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert_eq!(
+        error.0,
+        "no JDK: set JAVA_HOME or put a JDK's java on the declared PATH"
+    );
+    assert!(
+        error
+            .into_error()
+            .to_string()
+            .starts_with("producer_unavailable: no JDK")
+    );
+}
+
+fn declared_with_java_home(path: &str, home: &Path, java_home: &Path) -> Declared {
+    Declared::new(&Environment {
+        path: path.to_owned(),
+        home: home.display().to_string(),
+        java_home: Some(java_home.display().to_string()),
+        ..Environment::default()
+    })
+    .unwrap()
+}
+
+/// #1510: the configured `JAVA_HOME` wins over the PATH; a declared toolchain picks the first
+/// JDK of its release, `JAVA_HOME` first; a toolchain no JDK has, or a `JAVA_HOME` that is not
+/// a JDK, is a typed prerequisite failure.
+#[test]
+fn the_jdk_is_the_toolchain_s_then_java_home_then_the_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jdk17 = jdk(&tmp.path().join("jdk17"), "17.0.12");
+    let jdk21 = jdk(&tmp.path().join("jdk21"), "21.0.5");
+    let jdk25 = jdk(&tmp.path().join("jdk25"), "25.0.3");
+    let path = format!(
+        "{}:{}",
+        jdk21.join("bin").display(),
+        jdk25.join("bin").display()
+    );
+    let on_path = declared(&path, tmp.path());
+    assert_eq!(select_jdk(&on_path, None).unwrap().home, jdk21);
+    assert_eq!(select_jdk(&on_path, Some(25)).unwrap().home, jdk25);
+    assert_eq!(select_jdk(&on_path, Some(21)).unwrap().major, Some(21));
+
+    let configured = declared_with_java_home(&path, tmp.path(), &jdk17);
+    assert_eq!(select_jdk(&configured, None).unwrap().home, jdk17);
+    assert_eq!(select_jdk(&configured, Some(25)).unwrap().home, jdk25);
+    let error = select_jdk(&configured, Some(11)).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert!(
+        error.0.starts_with("no JDK 11, the Gradle toolchain"),
+        "{error}"
+    );
+
+    let not_a_jdk = declared_with_java_home(&path, tmp.path(), tmp.path());
+    let error = select_jdk(&not_a_jdk, None).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert!(error.0.contains("is not a JDK"), "{error}");
+}
+
+#[test]
+fn a_release_file_names_the_feature_release() {
+    assert_eq!(release_major("JAVA_VERSION=\"21.0.5\"\n"), Some(21));
+    assert_eq!(release_major("A=1\nJAVA_VERSION=\"25\"\n"), Some(25));
+    assert_eq!(release_major("JAVA_VERSION=\"1.8.0_402\"\n"), Some(8));
+    assert_eq!(release_major("JAVA_VERSION=\"26-ea\"\n"), Some(26));
+    assert_eq!(release_major("IMPLEMENTOR=\"x\"\n"), None);
+}
+
+/// #1510: a trusted scip-java run without a wrapper takes `gradle` or `mvn` from the declared
+/// PATH, recorded as a runtime executable; without one it is a typed prerequisite failure.
+#[test]
+fn a_build_tool_resolves_on_the_declared_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_exe(&tmp.path().join("tools/gradle"), b"#!/bin/sh\n");
+    let declared = declared(&tmp.path().join("tools").display().to_string(), tmp.path());
+    let gradle = resolve_build_tool("gradle", &declared).unwrap();
+    assert_eq!(gradle.name, "gradle");
+    assert_eq!(gradle.exe.dir, tmp.path().join("tools"));
+    let error = resolve_build_tool("mvn", &declared).unwrap_err();
+    assert_eq!(error.1, UnavailableKind::PrerequisiteMissing);
+    assert_eq!(
+        error.0,
+        "no mvn wrapper in the checkout and no mvn on the declared PATH"
+    );
 }
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -214,7 +449,11 @@ fn rust_pin(pins: &[(&str, &[u8])]) -> PinnedProducer {
     let mut pinned = pin(ProducerName::RustAnalyzer);
     pinned.target_pins = pins
         .iter()
-        .map(|(target, bytes)| ((*target).to_owned(), hex::encode(Sha256::digest(bytes))))
+        .map(|(target, bytes)| TargetPin {
+            target: (*target).to_owned(),
+            executable_hash: hex::encode(Sha256::digest(bytes)),
+            version: pinned.version.clone(),
+        })
         .collect();
     pinned
 }
@@ -378,6 +617,14 @@ fn environment_is_bounded_and_defaults_come_from_home() {
         "/home/dev/.cache/coursier/v1"
     };
     assert_eq!(declared.coursier_cache, Path::new(coursier));
+    // #1510: the Trellis-owned Gradle and Maven homes live beside the Coursier caches.
+    let producers = if cfg!(target_os = "macos") {
+        "/home/dev/Library/Caches/Trellis/producers"
+    } else {
+        "/home/dev/.cache/trellis/producers"
+    };
+    assert_eq!(declared.build_tool_home, Path::new(producers));
+    assert_eq!(declared.java_home, None);
 
     let long = Environment {
         path: "/a:".repeat(129),
@@ -394,9 +641,33 @@ fn environment_is_bounded_and_defaults_come_from_home() {
         ..good.clone()
     };
     assert!(relative_home.validate().is_err());
+    let relative_java_home = Environment {
+        java_home: Some("jdk".into()),
+        ..good.clone()
+    };
+    assert!(relative_java_home.validate().is_err());
     let relative_cache = Environment {
         cargo_home: Some("cargo".into()),
         ..good
     };
     assert!(relative_cache.validate().is_err());
+}
+
+/// The package root the resident driver loads from is the one holding `dist/src/main.js`, not
+/// the published `dist/package.json` of the same name (#1417).
+#[test]
+fn the_scip_typescript_package_root_skips_the_dist_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp
+        .path()
+        .join("node_modules/@sourcegraph/scip-typescript");
+    let manifest = r#"{"name":"@sourcegraph/scip-typescript","version":"0.4.0"}"#;
+    std::fs::create_dir_all(root.join("dist/src")).unwrap();
+    std::fs::write(root.join("dist/src/main.js"), "//").unwrap();
+    std::fs::write(root.join("package.json"), manifest).unwrap();
+    std::fs::write(root.join("dist/package.json"), manifest).unwrap();
+    assert_eq!(
+        super::detect::scip_typescript_package(&root.join("dist/src/main.js")),
+        Some(root)
+    );
 }

@@ -221,6 +221,7 @@ detected and authored apps together), with or without a rules file (#851: withou
 every detected manifest is an app, for MCP `trellis_endpoints`). Documents
 with an evidence gap are skipped. Work is bounded; over the bound the read fails
 `bounded_work`.
+*Amended by [#1273: endpoint sites for resource rules](amendments/architecture-view/1273-endpoint-sites-for-rules.md): a resource rule also opens extraction, with test calls kept apart from the production calls.*
 
 - **Server routes.** Rust axum `<expr>.route("/literal", <method-router>)` registrations
   with exactly two arguments. A method router is `get`, `post`, `put`, `delete`, `patch`,

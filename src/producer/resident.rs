@@ -51,10 +51,21 @@ const USE_TIMED_OUT: &str = "timed_out";
 /// of its own, as in the run owner's monitor loop; every other wake is the owner's signal.
 const CANCEL_TICK: Duration = Duration::from_millis(100);
 
-/// Whether `target` has a resident row. No pinned producer has one yet: #1417
-/// (scip-typescript) and #1419 (rust-analyzer) add them. The test stub stands in.
+/// Whether `target` has a resident row: scip-typescript's driver (#1417), under both trust
+/// profiles; rust-analyzer's (#1419), trusted only, as its batch row is; and the test stub,
+/// which speaks both protocols.
 pub fn has_resident_row(target: Target) -> bool {
-    matches!(target, Target::Stub)
+    matches!(
+        target,
+        Target::Stub
+            | Target::Real(super::ProducerName::ScipTypescript | super::ProducerName::RustAnalyzer)
+    )
+}
+
+/// Whether `target`'s resident row emits delta batches (#1417, #1419): every resident row
+/// does. Their automatic runs get the delta cadence (#1417 A4).
+pub fn has_delta_row(target: Target) -> bool {
+    has_resident_row(target)
 }
 
 /// The back-off after `failures` consecutive failures: 10 s × 2^(n−1), at most 30 min.
@@ -171,6 +182,11 @@ pub trait ServerDirs: Send + Sync {
     fn remove(&self, producer: &str, server_id: &str) -> Result<()>;
     /// Every server directory, as `(producer, serverId, server.json)`.
     fn leftovers(&self) -> Result<Vec<Leftover>>;
+    /// Keep the stopped server's `target/` as the build data of `key` (#1414, #1419 A5).
+    fn keep_build_data(&self, producer: &str, server_id: &str, key: &str) -> Result<()> {
+        let _ = (producer, server_id, key);
+        Ok(())
+    }
 }
 
 /// `server.json`: what a later activation needs to recognise a crash leftover.
@@ -217,6 +233,21 @@ impl Deps {
     }
 }
 
+/// A failure of the acquiring run's own state while it prepares a server, such as a moved head
+/// or a busy store (#1417). `prepare` returns it wrapped in this type: nothing was started, so the
+/// start is abandoned without counting a failure, and the acquisition refuses with
+/// [`Refusal::RunFailed`] carrying the run's typed error line.
+#[derive(Debug)]
+pub struct RunStateError(pub String);
+
+impl std::fmt::Display for RunStateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunStateError {}
+
 // --- Acquisition ---
 
 /// Fills a new server's directory and returns its command.
@@ -239,6 +270,9 @@ pub struct AcquireRequest {
     /// The row's ready handshake. It runs on its own thread, so a warm-up outlives a
     /// superseded run.
     pub handshake: Handshake,
+    /// The key of the build data the server took at start (#1419 A5): its `target/` is kept
+    /// again under that key when it stops cleanly, its group proven empty.
+    pub build_data: Option<String>,
 }
 
 /// Why no server was lent. The consumer falls back, for example to a batch run.
@@ -260,6 +294,9 @@ pub enum Refusal {
     NotReady,
     /// The run was cancelled while it waited.
     Cancelled,
+    /// The run's own state failed while it prepared a server that never started: its typed
+    /// error line. No failure is counted.
+    RunFailed(String),
 }
 
 impl Refusal {
@@ -274,6 +311,7 @@ impl Refusal {
             Self::StartFailed(reason) => format!("resident: start failed ({reason})"),
             Self::NotReady => "resident: not ready".to_owned(),
             Self::Cancelled => "resident: cancelled".to_owned(),
+            Self::RunFailed(line) => format!("resident: run failed ({line})"),
         }
     }
 }
@@ -292,6 +330,8 @@ pub struct ResidentLease {
 enum LeaseEnd {
     Completed,
     Failed(String),
+    /// Stopped, not as a failure: the run cancelled or failed on its own state.
+    Discarded(String),
 }
 
 impl ResidentLease {
@@ -309,6 +349,43 @@ impl ResidentLease {
 
     pub fn fail(mut self, reason: &str) {
         self.end = Some(LeaseEnd::Failed(reason.to_owned()));
+    }
+
+    /// Stop the server, not as a failure, for `reason`: its protocol or worktree state is not
+    /// known to be clean, but the server did nothing wrong. The stop is asked for before this
+    /// returns, so no later acquisition is lent the server.
+    pub fn discard(mut self, reason: &str) {
+        self.end = Some(LeaseEnd::Discarded(reason.to_owned()));
+    }
+
+    /// A handle that asks the monitor to stop this lease's server while the lease is still
+    /// held, so a use blocked on the server's output ends: the run was cancelled mid-use
+    /// (#1420: that stop is not a failure).
+    pub fn stopper(&self) -> LeaseStopper {
+        LeaseStopper {
+            core: self.core.clone(),
+            producer: self.producer.clone(),
+            server_id: self.server_id.clone(),
+        }
+    }
+}
+
+/// Stops one lease's server on request; see [`ResidentLease::stopper`].
+pub struct LeaseStopper {
+    core: Arc<Core>,
+    producer: String,
+    server_id: String,
+}
+
+impl LeaseStopper {
+    /// Ask for the stop, which is not a failure. Never blocks on the server.
+    pub fn stop(&self, reason: &str) {
+        request_stop(
+            &self.core,
+            &self.producer,
+            &self.server_id,
+            StopReason::requested(reason),
+        );
     }
 }
 
@@ -347,6 +424,9 @@ impl Drop for ResidentLease {
                 entry.retry_at = None;
             }
             Some(LeaseEnd::Failed(reason)) => server.stop = Some(StopReason::failure(reason)),
+            Some(LeaseEnd::Discarded(reason)) => {
+                server.stop = Some(StopReason::requested(&reason));
+            }
             None => server.stop = Some(StopReason::requested("stopped: use cancelled")),
         }
         st.bump();
@@ -421,6 +501,7 @@ struct Server {
     rss: u64,
     peak_rss: u64,
     memory_limit: u64,
+    build_data: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -635,6 +716,7 @@ impl ResidentOwner {
             timeout,
             prepare,
             handshake,
+            build_data,
         } = request;
         let mut launch = Some((prepare, handshake));
         let mut launched: Option<String> = None;
@@ -716,6 +798,7 @@ impl ResidentOwner {
                         rss: 0,
                         peak_rss: 0,
                         memory_limit: memory_bytes,
+                        build_data: build_data.clone(),
                     });
                     st.bump();
                     drop(st);
@@ -727,13 +810,16 @@ impl ResidentOwner {
                         deadline,
                         cancel,
                     };
-                    launch_server(&core, &start, prepare, handshake);
+                    if let Some(refusal) = launch_server(&core, &start, prepare, handshake) {
+                        return Err(refusal);
+                    }
                     launched = Some(id);
                     st = core.lock();
                     continue;
                 }
                 Some(server) if server.key != key => {
-                    if server.phase.is_busy() {
+                    // A busy server whose stop is already asked for is waited out: it is going.
+                    if server.phase.is_busy() && server.stop.is_none() {
                         return Err(Refusal::Busy);
                     }
                     if server.stop.is_none() {
@@ -760,7 +846,9 @@ impl ResidentOwner {
                             end: None,
                         });
                     }
-                    Phase::Busy { .. } => return Err(Refusal::Busy),
+                    // A use ended with a stop the monitor has not carried out yet, such as a
+                    // discarded lease (#1419: a restart after an inputs change): wait for it.
+                    Phase::Busy { .. } if server.stop.is_none() => return Err(Refusal::Busy),
                     _ => {}
                 },
             }
@@ -952,7 +1040,12 @@ fn abandon_start(core: &Core, start: &Start<'_>, reason: StopReason, spawned: Op
 /// is done, before anything is spawned, and the deadline once more when the spawned server is
 /// installed; a run cancelled after the spawn leaves the warm-up running (owner ruling,
 /// 2026-11-30). A failure counts toward the back-off.
-fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshake: Handshake) {
+fn launch_server(
+    core: &Arc<Core>,
+    start: &Start<'_>,
+    prepare: Prepare,
+    handshake: Handshake,
+) -> Option<Refusal> {
     let deps = &core.deps;
     let (producer, id) = (start.producer, start.id);
     let record = |state: &str, process: Option<ProcessIdentity>| ServerRecord {
@@ -971,32 +1064,59 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
     });
     let spec = match prepared {
         Ok(spec) => spec,
+        // The run's own state failed before anything started: not the server's failure.
+        Err(error) if error.downcast_ref::<RunStateError>().is_some() => {
+            let line = error.to_string();
+            let class = line.split(':').next().unwrap_or_default().to_owned();
+            let reason = StopReason::requested(&format!("stopped: run failed ({class})"));
+            abandon_start(core, start, reason, None);
+            return Some(Refusal::RunFailed(line));
+        }
+        // The run was cancelled (a supersession, say) while it prepared: the error is the
+        // cancel's, not the server's. The acquisition then refuses as cancelled.
+        Err(error)
+            if start.cancel.load(Ordering::SeqCst)
+                || super::run::typed_code(&error).0 == "cancelled" =>
+        {
+            abandon_start(
+                core,
+                start,
+                StopReason::requested("stopped: start cancelled"),
+                None,
+            );
+            return Some(Refusal::Cancelled);
+        }
         Err(error) => {
             let code = super::run::typed_code(&error).0;
             let reason = StopReason::failure(format!("start failed: {code}"));
-            return abandon_start(core, start, reason, None);
+            abandon_start(core, start, reason, None);
+            return None;
         }
     };
     if let Some(reason) = start_refused(core, start) {
-        return abandon_start(core, start, reason, None);
+        abandon_start(core, start, reason, None);
+        return None;
     }
     // From here a crash may leave a process the record cannot name: a sweep keeps it.
     if let Err(error) = deps.dirs.write_record(&record(SPAWNING, None)) {
         let code = super::run::typed_code(&error).0;
         let reason = StopReason::failure(format!("start failed: {code}"));
-        return abandon_start(core, start, reason, None);
+        abandon_start(core, start, reason, None);
+        return None;
     }
     // The marker's durable write takes time: the owning check is repeated after it,
     // immediately before the spawn.
     if let Some(reason) = start_refused(core, start) {
-        return abandon_start(core, start, reason, None);
+        abandon_start(core, start, reason, None);
+        return None;
     }
     let mut process = match deps.spawner.spawn(&spec) {
         Ok(process) => process,
         Err(error) => {
             let code = super::run::typed_code(&error).0;
             let reason = StopReason::failure(format!("start failed: {code}"));
-            return abandon_start(core, start, reason, None);
+            abandon_start(core, start, reason, None);
+            return None;
         }
     };
     if let Err(error) = deps
@@ -1006,7 +1126,8 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
         let code = super::run::typed_code(&error).0;
         let stopped = process.stop();
         let reason = StopReason::failure(format!("start failed: {code}"));
-        return abandon_start(core, start, reason, Some(stopped));
+        abandon_start(core, start, reason, Some(stopped));
+        return None;
     }
     let io = process.take_io();
     let mut st = core.lock();
@@ -1016,7 +1137,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
         drop(st);
         let stopped = process.stop();
         release_dir(deps, producer, id, &stopped);
-        return;
+        return None;
     };
     server.identity = Some(process.identity());
     server.process = Some(process);
@@ -1036,7 +1157,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
     drop(st);
     core.notify();
     if expired {
-        return;
+        return None;
     }
 
     let Some(mut io) = io else {
@@ -1046,7 +1167,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
             id,
             StopReason::failure("start failed: pipes"),
         );
-        return;
+        return None;
     };
     let starter = core.clone();
     let (producer_name, server_id) = (producer.to_owned(), id.to_owned());
@@ -1092,6 +1213,7 @@ fn launch_server(core: &Arc<Core>, start: &Start<'_>, prepare: Prepare, handshak
             StopReason::failure("start failed: handshake thread"),
         );
     }
+    None
 }
 
 /// Remove a stopped server's directory only when its group is proven empty. A group that
@@ -1227,7 +1349,14 @@ fn monitor(core: &Arc<Core>) {
                 server.phase = Phase::Stopping;
                 server.io = None;
                 if let Some(process) = server.process.take() {
-                    stops.push((producer.clone(), server.id.clone(), process, reason));
+                    let build_data = server.build_data.clone();
+                    stops.push((
+                        producer.clone(),
+                        server.id.clone(),
+                        process,
+                        reason,
+                        build_data,
+                    ));
                 }
             }
         }
@@ -1239,8 +1368,20 @@ fn monitor(core: &Arc<Core>) {
         core.notify();
         if !stops.is_empty() {
             // Stopping takes up to the grace and kill wait: never under the lock.
-            for (producer, id, process, reason) in stops {
+            for (producer, id, process, reason, build_data) in stops {
                 let stopped = process.stop();
+                // A clean stop keeps the build data, before the directory goes and before a
+                // waiting acquisition can start the next server (#1419 A5).
+                if let Some(key) = &build_data
+                    && !reason.failure
+                    && stopped.group_status == GroupStatus::Empty
+                    && let Err(error) = deps.dirs.keep_build_data(&producer, &id, key)
+                {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "trellis: resident build data not kept: {error:#}"
+                    );
+                }
                 release_dir(deps, &producer, &id, &stopped);
                 let mut st = core.lock();
                 record_stop(&mut st, deps, &producer, &id, reason, stopped);
@@ -1418,6 +1559,22 @@ impl ServerDirs for StateDirs {
         match self.existing()? {
             Some(state) => state.resident_dirs(),
             None => Ok(Vec::new()),
+        }
+    }
+
+    fn keep_build_data(&self, producer: &str, server_id: &str, key: &str) -> Result<()> {
+        use super::state::{BUILD_DATA_MAX_BYTES, BuildDataStage, no_build_data_fault};
+        let state = self.open()?;
+        let target = state.resident_dir(producer, server_id)?.join("target");
+        match state.stage_build_data(
+            producer,
+            key,
+            &target,
+            BUILD_DATA_MAX_BYTES,
+            &no_build_data_fault,
+        )? {
+            BuildDataStage::Staged(mut staged) => staged.commit(&no_build_data_fault),
+            BuildDataStage::Absent | BuildDataStage::TooLarge => Ok(()),
         }
     }
 }

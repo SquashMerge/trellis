@@ -39,10 +39,13 @@ mod lifecycle;
 mod probes;
 mod registration;
 mod runtime_architecture;
+pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
+mod runtime_events;
 mod runtime_mcp;
 mod runtime_search;
 mod selection;
+pub use selection::event_checkout;
 #[cfg(feature = "test-support")]
 mod test_support;
 
@@ -211,6 +214,14 @@ pub struct CheckoutRegistry {
     test_architecture_on_demand: bool,
     /// `[daemon] compress_kept_documents` (#1430), for every checkout's Architecture owner.
     compress_kept_documents: bool,
+    /// Each checkout's MCP event state and subscriptions (#1456), by root key. The registry
+    /// holds a hub only weakly: the checkout's active runtime and each live subscription keep
+    /// it, so a subscription registers interest whether or not the checkout is active, never
+    /// activates it, and leaves nothing behind once its interest and the runtime are gone.
+    event_hubs: HashMap<String, std::sync::Weak<crate::mcp::events::EventHub>>,
+    /// Client sessions polled through `trellis events pending` (#1463): interest in the
+    /// checkouts' hubs, in memory only, swept by the lifecycle owner at their expiry.
+    hook_sessions: crate::mcp::event_prompt::HookSessions,
 }
 
 impl Default for CheckoutRegistry {
@@ -249,7 +260,72 @@ impl CheckoutRegistry {
             #[cfg(feature = "test-support")]
             test_architecture_on_demand: false,
             compress_kept_documents: false,
+            event_hubs: HashMap::new(),
+            hook_sessions: Default::default(),
         }
+    }
+
+    /// The checkout's MCP event hub (#1456), created on first use. It opens nothing. Entries
+    /// whose hub nobody holds any more are forgotten here.
+    pub fn event_hub(&mut self, key: &str) -> Arc<crate::mcp::events::EventHub> {
+        self.event_hubs.retain(|_, hub| hub.strong_count() > 0);
+        if let Some(hub) = self.event_hubs.get(key).and_then(std::sync::Weak::upgrade) {
+            return hub;
+        }
+        let hub = Arc::new(crate::mcp::events::EventHub::default());
+        self.event_hubs.insert(key.to_owned(), Arc::downgrade(&hub));
+        hub
+    }
+
+    /// `trellis events pending` (#1463): poll the client `session` on the checkout `identity`
+    /// names, resolved read-only by the caller. The first poll registers interest in the
+    /// checkout's hub and prints nothing; later ones take what is pending, which marks it
+    /// delivered. Nothing is activated, attached, written or started.
+    pub fn hook_events_pending(
+        &mut self,
+        session: &str,
+        identity: &WorkspaceIdentity,
+    ) -> crate::mcp::event_prompt::Poll {
+        let now = self.clock_override.unwrap_or_else(Instant::now);
+        let key = &identity.root_key;
+        // An expired session registers again at once.
+        self.hook_sessions.expire(now);
+        let hub = (!self.hook_sessions.knows(session, key)).then(|| {
+            let root = identity.root.to_string_lossy().into_owned();
+            (self.event_hub(key), root)
+        });
+        let poll = self.hook_sessions.poll(session, key, hub, now);
+        if poll.registered {
+            // A new expiry deadline for the lifecycle owner.
+            self.lifecycle.notify_one();
+        }
+        poll
+    }
+
+    /// `trellis doctor` (#1378, amendment A2): the checkout's live hook sessions and the
+    /// age in whole seconds of the newest poll among them. Read-only: nothing is registered,
+    /// expired, evicted, activated or attached.
+    pub fn hook_status(&self, identity: &WorkspaceIdentity) -> (usize, Option<u64>) {
+        let now = self.clock_override.unwrap_or_else(Instant::now);
+        let (sessions, newest) = self.hook_sessions.status(&identity.root_key, now);
+        (sessions, newest.map(|age| age.as_secs()))
+    }
+
+    /// The hook sessions registered (#1463).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hook_sessions_for_tests(&self) -> usize {
+        self.hook_sessions.len()
+    }
+
+    /// The event hubs something still holds (#1456).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn event_hubs_for_tests(&mut self) -> Vec<String> {
+        self.event_hubs.retain(|_, hub| hub.strong_count() > 0);
+        let mut keys: Vec<String> = self.event_hubs.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     /// Keep each checkout's Architecture Read A documents packed (#1430).
@@ -354,6 +430,7 @@ impl CheckoutRegistry {
             pickup: crate::producer::pickup::PickupOwner::default(),
             producer: crate::producer::run::ProducerOwner::default(),
             auto_run: crate::producer::auto::AutoRunOwner::default(),
+            events: runtime_events::EventOwner::default(),
             resident: crate::producer::resident::ResidentOwner::default(),
             view_requests: Default::default(),
             search: self.search.clone(),
@@ -436,6 +513,8 @@ impl CheckoutRegistry {
                 crate::producer::profiles::Stub::from_env(),
             )),
         );
+        let hub = self.event_hub(key);
+        runtime.events.start(&runtime, hub);
         scheduler.begin_startup_reconciliation();
         Ok(runtime)
     }
@@ -495,6 +574,7 @@ impl CheckoutRegistry {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
             runtime.auto_run.shutdown();
+            runtime.events.shutdown();
             // Under the registry lock: ask, never wait. The daemon waits for the drain before
             // it exits (`wait_resident_servers`).
             runtime.resident.request_shutdown();
@@ -829,6 +909,8 @@ pub struct CheckoutRuntime {
     producer: crate::producer::run::ProducerOwner,
     /// The only owner of this checkout's automatic producer re-runs (#660).
     auto_run: crate::producer::auto::AutoRunOwner,
+    /// The only reader of published state for MCP events (#1456).
+    events: runtime_events::EventOwner,
     /// The only owner of this checkout's resident producer servers (#1420).
     resident: crate::producer::resident::ResidentOwner,
     /// The latest agent `trellis_show` and whether a viewer is open (#818).
@@ -997,6 +1079,7 @@ impl CheckoutRuntime {
                 store: &resources.store,
                 scheduler: &*resources.scheduler,
                 stub: stub.as_ref(),
+                resident: None,
             },
             &request,
         );
@@ -1028,7 +1111,7 @@ impl CheckoutRuntime {
         }
         let expected = request.expected_revision.clone();
         let stub = crate::producer::profiles::Stub::from_env();
-        let run = match approval::run_request(
+        let mut run = match approval::run_request(
             &resources.store,
             &request.approval,
             stub.as_ref(),
@@ -1040,6 +1123,7 @@ impl CheckoutRuntime {
             Err(Refusal::Template) => return LaunchOutcome::NeedsApproval,
             Err(Refusal::Failed(code)) => return launch_error(&code, &expected),
         };
+        run.full = request.full;
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _finished = RunWatchGuard(done.clone());
         self.watch_run_closing(resources.scheduler.clone(), done);
@@ -1048,6 +1132,7 @@ impl CheckoutRuntime {
                 store: &resources.store,
                 scheduler: &*resources.scheduler,
                 stub: stub.as_ref(),
+                resident: Some(&self.resident),
             },
             &run,
         );
@@ -1246,55 +1331,19 @@ fn common_identity_unattached_with_executable(
     {
         return Err(SelectionError::IdentityChanged);
     }
-    let mut child = std::process::Command::new(executable)
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| SelectionError::Unavailable)?;
-    let stdout = child.stdout.take().ok_or(SelectionError::Unavailable)?;
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut output = Vec::new();
-        let result = stdout.take(4097).read_to_end(&mut output);
-        let _ = sender.send(result.map(|_| output));
-    });
     let deadline = Instant::now() + Duration::from_millis(750);
-    let output = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(output)) if output.len() <= 4096 => output,
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // A descendant may keep stdout open after Git exits. Never join
-            // its reader past the same lookup deadline.
-            // At this scale, the detached reader may live until descendant stdout closes.
-            drop(reader);
-            return Err(SelectionError::Unavailable);
-        }
-    };
-    reader.join().map_err(|_| SelectionError::Unavailable)?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(
-                    Duration::from_millis(5)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SelectionError::Unavailable);
-            }
-        }
-    };
+    let RevParse {
+        status,
+        stdout: output,
+        ..
+    } = rev_parse(
+        executable,
+        root,
+        &["--path-format=absolute", "--git-common-dir"],
+        deadline,
+        false,
+    )
+    .ok_or(SelectionError::Unavailable)?;
     if !status.success() {
         return Err(SelectionError::Unavailable);
     }
@@ -1317,6 +1366,165 @@ fn common_identity_unattached_with_executable(
         return Err(SelectionError::Unavailable);
     }
     Ok((common.dev(), common.ino()))
+}
+
+/// One finished `git -C root rev-parse ARGS`: its exit status, its stdout of at most 4096
+/// bytes and, when asked for, its stderr of at most 4096 bytes.
+struct RevParse {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// A bounded read of one child pipe on its own thread: at most 4096 bytes, sent when the pipe
+/// closes. A pipe a descendant keeps open never blocks the caller past its deadline.
+fn bounded_pipe_reader(
+    pipe: impl std::io::Read + Send + 'static,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut output = Vec::new();
+        let result = pipe.take(4097).read_to_end(&mut output);
+        let _ = sender.send(result.map(|_| output));
+    });
+    (reader, receiver)
+}
+
+/// Runs `git -C root rev-parse ARGS` outside any inherited Git environment; `None` when it
+/// cannot start, or its exit and every pipe it is read through (stdout, and stderr if
+/// `stderr`) are not done by `deadline`. Nothing waits past the deadline: a pipe a descendant
+/// still holds is left to its detached reader.
+fn rev_parse(
+    executable: &Path,
+    root: &Path,
+    args: &[&str],
+    deadline: Instant,
+    stderr: bool,
+) -> Option<RevParse> {
+    let mut child = std::process::Command::new(executable)
+        .arg("-C")
+        .arg(root)
+        .arg("rev-parse")
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(if stderr {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .spawn()
+        .ok()?;
+    let readers: Vec<_> = [
+        child.stdout.take().map(bounded_pipe_reader),
+        child.stderr.take().map(bounded_pipe_reader),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut outputs = Vec::with_capacity(readers.len());
+    for (_, receiver) in &readers {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(output)) if output.len() <= 4096 => outputs.push(output),
+            _ => break,
+        }
+    }
+    if outputs.len() < readers.len() {
+        let _ = child.kill();
+        let _ = child.wait();
+        // A descendant may keep a pipe open after Git exits. Never join its reader past
+        // the lookup deadline: at this scale, the detached reader may live until that
+        // descendant's pipe closes.
+        drop(readers);
+        return None;
+    }
+    // Every reader has sent its last message, so each join is immediate.
+    for (reader, _) in readers {
+        reader.join().ok()?;
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut outputs = outputs.into_iter();
+    Some(RevParse {
+        status,
+        stdout: outputs.next()?,
+        stderr: outputs.next().unwrap_or_default(),
+    })
+}
+
+/// What Git says of a directory that has a `.git` entry (#1459).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeProbe {
+    /// Git takes the directory as the root of a worktree.
+    Root,
+    /// Git refuses it as a repository, or finds the worktree of an ancestor instead: proven.
+    NotWorktree,
+    /// The probe could not start or finish by its deadline, or failed some other way: it
+    /// proves nothing, and the caller may try again.
+    Unavailable,
+}
+
+/// #1459: whether `root`, a canonical directory, is a Git worktree root, by Git's own answer
+/// within at most 750 ms and never past `by`. A proven non-worktree is Git's own refusal, its
+/// whole stderr the one line `fatal: not a git repository…`, or a top level other than
+/// `root`. Any other failure, such as a bad config line, is `Unavailable`.
+pub fn probe_worktree_root(root: &Path, by: Instant) -> WorktreeProbe {
+    probe_worktree_root_with_executable(root, by, &crate::testing::git_executable())
+}
+
+fn probe_worktree_root_with_executable(
+    root: &Path,
+    by: Instant,
+    executable: &Path,
+) -> WorktreeProbe {
+    let deadline = by.min(Instant::now() + Duration::from_millis(750));
+    let Some(answer) = rev_parse(executable, root, &["--show-toplevel"], deadline, true) else {
+        return WorktreeProbe::Unavailable;
+    };
+    if !answer.status.success() {
+        let refused = std::str::from_utf8(&answer.stderr).is_ok_and(|text| {
+            let mut lines = text.lines();
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("fatal: not a git repository"))
+                && lines.next().is_none()
+        });
+        return if refused {
+            WorktreeProbe::NotWorktree
+        } else {
+            WorktreeProbe::Unavailable
+        };
+    }
+    let Ok(text) = std::str::from_utf8(&answer.stdout) else {
+        return WorktreeProbe::Unavailable;
+    };
+    match fs::canonicalize(text.trim_end_matches('\n')) {
+        Ok(top) if top == root => WorktreeProbe::Root,
+        Ok(_) => WorktreeProbe::NotWorktree,
+        Err(_) => WorktreeProbe::Unavailable,
+    }
 }
 
 #[cfg(test)]

@@ -112,6 +112,8 @@ pub struct Basis {
     pub dependency_hash: String,
     pub documents: u64,
     pub requested_documents: u64,
+    /// The paths of the documents in the producer's languages, in inventory order.
+    pub requested_paths: Vec<String>,
     pub inputs: RetainedInputs,
 }
 
@@ -121,6 +123,7 @@ pub fn read_basis(reader: &NativeReader<'_>, languages: &[&str]) -> Result<Basis
     let header = reader.header()?;
     let mut hasher = SourceManifestHasher::new(&header.source_set.id);
     let (mut documents, mut requested) = (0_u64, 0_u64);
+    let mut requested_paths = Vec::new();
     let mut inventory = reader.inventory()?;
     while let Some(document) = inventory.next_document()? {
         hasher.push(
@@ -129,7 +132,10 @@ pub fn read_basis(reader: &NativeReader<'_>, languages: &[&str]) -> Result<Basis
             &document.content_hash,
         );
         documents += 1;
-        requested += u64::from(languages.contains(&document.key.language.as_str()));
+        if languages.contains(&document.key.language.as_str()) {
+            requested += 1;
+            requested_paths.push(document.key.path.clone());
+        }
     }
     Ok(Basis {
         source_set_id: header.source_set.id,
@@ -141,6 +147,7 @@ pub fn read_basis(reader: &NativeReader<'_>, languages: &[&str]) -> Result<Basis
         dependency_hash: header.revision.dependency_hash,
         documents,
         requested_documents: requested,
+        requested_paths,
         inputs: RetainedInputs::read(reader)?,
     })
 }
@@ -393,6 +400,17 @@ pub fn template_sha256(prepared: &Prepared, environment: &Environment) -> String
     hex::encode(Sha256::digest(canonical(&template)))
 }
 
+/// The digest of a run's effective settings: each setting's name and value, in plan order
+/// (#1416 rule 2). Where a setting came from does not enter it, so an override equal to the
+/// derived value is the same setting.
+pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
+    let effective: Vec<Value> = settings
+        .iter()
+        .map(|setting| json!({"name": setting.name, "value": setting.value}))
+        .collect();
+    hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
+}
+
 /// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the
 /// SHA-256 of everything that changes its build outputs. That is the producer pin and its
 /// verified launcher, the toolchain, the trust profile, the runtime executables, the declared
@@ -431,27 +449,67 @@ pub fn build_data_key(prepared: &Prepared) -> Option<String> {
 pub(crate) fn settings_for(
     row: Row,
     rules: &mut Rules,
-    inputs: &RetainedInputs,
+    basis: &Basis,
     workspace: &Path,
     overrides: &Overrides,
 ) -> Result<Vec<Setting>> {
-    use super::ProducerName::{RustAnalyzer, ScipJava, ScipPython, ScipTypescript};
+    let inputs = &basis.inputs;
+    use super::ProducerName::{Pyrefly, RustAnalyzer, ScipJava, ScipTypescript};
     match row.target {
         Target::Real(ScipTypescript) => {
             let project =
                 super::tsconfig::apply(rules, inputs, workspace, overrides.typescript_project)?;
             let references = super::tsconfig::references(inputs, &project)?;
+            super::tsconfig::cover_entry_projects(rules, inputs, &project, &references)?;
             Ok(vec![project, references])
         }
         Target::Real(RustAnalyzer) => {
             super::settings::rust(rules, inputs, overrides.cargo_features.as_deref())
         }
-        Target::Real(ScipPython) => super::settings::python(rules, inputs, row.trust, overrides),
-        Target::Real(ScipJava) => {
-            super::settings::java(rules, inputs, row.trust, overrides.java_build_tool)
+        Target::Real(Pyrefly) => {
+            let settings = super::settings::python(rules, inputs, row.trust, overrides)?;
+            super::settings::pyrefly_module_names(rules, &basis.requested_paths, inputs)?;
+            Ok(settings)
         }
+        Target::Real(ScipJava) => super::settings::java(
+            rules,
+            inputs,
+            row.trust,
+            overrides.java_build_tool,
+            workspace,
+        ),
         Target::Stub => Ok(Vec::new()),
     }
+}
+
+/// What scip-java's settings select at run time (#1510): the JDK of a declared Gradle
+/// toolchain, and the `gradle` or `mvn` on the declared PATH when the checkout has no wrapper.
+/// Other producers' settings select nothing here.
+fn java_runtime(
+    settings: &[Setting],
+    declared: &Declared,
+    resolution: &mut Resolution,
+) -> Result<(), detect::Unavailable> {
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| &setting.value)
+    };
+    if let Some(release) = value(super::settings::JAVA_TOOLCHAIN).and_then(Value::as_u64) {
+        let release = u32::try_from(release).unwrap_or(u32::MAX);
+        let jdk = detect::select_jdk(declared, Some(release))?;
+        resolution.java = Some(jdk.java);
+        resolution.java_home = Some(jdk.home);
+    }
+    match value(super::settings::JAVA_BUILD_LAUNCHER).and_then(Value::as_str) {
+        Some("gradle") => {
+            resolution.build_tool = Some(detect::resolve_build_tool("gradle", declared)?)
+        }
+        Some("mvn") => resolution.build_tool = Some(detect::resolve_build_tool("mvn", declared)?),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Resolve and verify the producer and read the retained revision a plan binds to, and for
@@ -472,10 +530,19 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
     let settings = settings_for(
         row,
         &mut rules,
-        &basis.inputs,
+        &basis,
         Path::new(store.workspace_root()),
         &request.settings,
     )?;
+    let mut resolution = resolution;
+    java_runtime(&settings, &declared, &mut resolution).map_err(detect::Unavailable::into_error)?;
+    // A Maven build passes its home to Java, which needs a home it can quote (#1510).
+    if settings
+        .iter()
+        .any(|setting| setting.name == "java.buildTool" && setting.value == "Maven")
+    {
+        profiles::maven_java_options(&declared)?;
+    }
     Ok(Prepared {
         row,
         pin,
@@ -582,7 +649,7 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 }
                 match (&pin, &base) {
                     (Some(pin), Ok(_))
-                        if target == Target::Real(super::ProducerName::ScipPython)
+                        if target == Target::Real(super::ProducerName::Pyrefly)
                             && trust == TrustProfile::Trusted =>
                     {
                         availability(&detect::resolve(target, trust, pin, &declared, None, stub))
@@ -591,6 +658,14 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 }
             };
             let last = runs.iter().find(|record| record.producer == target.name());
+            // The newest imported run's coverage, with its low-coverage warning (#1511).
+            let coverage = runs
+                .iter()
+                .find(|record| {
+                    record.producer == target.name()
+                        && record.outcome.as_deref() == Some("imported")
+                })
+                .and_then(|record| record.coverage.clone());
             json!({
                 "name": target.name(),
                 "languages": target.languages(),
@@ -601,6 +676,7 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 },
                 "mode": mode(last),
                 "lastRun": last.map(last_run),
+                "coverage": coverage,
                 "pickup": null,
             })
         })

@@ -1,3 +1,4 @@
+pub mod agent_install;
 pub(crate) mod apps;
 mod architecture_core;
 pub mod architecture_details;

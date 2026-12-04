@@ -14,14 +14,17 @@ mod graph_fixtures;
 mod semantic_batch_support;
 
 mod apps_endpoints;
+mod declaration_rules;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;
 mod mcp_protocol;
 mod navigation_resolved;
 mod rules_diff;
+mod rules_for;
 mod sequence_callbacks;
 mod sequence_columns;
 mod sequence_incidental;
 mod sequence_match_order;
 mod show;
+mod unassigned_rules;

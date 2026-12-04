@@ -42,9 +42,12 @@ pub(super) struct DocumentOutcome {
 }
 
 /// One settled reference row before its emission: the destination claim it starts from, and
-/// the roles and site its claims merged into.
+/// the roles and site its claims merged into. The claim is the one with the smallest fact
+/// digest, then proof ID: content, never the artifact (#1490).
 struct PendingReference<'a> {
     claim: &'a semantic::Reference,
+    /// The claim's `(factDigest, proof ID)`.
+    cited: (String, String),
     roles: Vec<semantic::Role>,
     site: Option<semantic::ReferenceSite>,
 }
@@ -631,7 +634,18 @@ impl StagedJoin<'_> {
                 raw,
                 semantic::EvidenceKind::SemanticReference,
             )?;
+            let fact = view
+                .proof(raw)?
+                .map(|proof| proof.fact_digest)
+                .context("reference claim without its proof")?;
             if let Some(pending) = rows.get_mut(&id) {
+                // A merged row cites the claim with the smallest fact digest (#1490).
+                if (fact.as_str(), raw.as_str())
+                    < (pending.cited.0.as_str(), pending.cited.1.as_str())
+                {
+                    pending.claim = row;
+                    pending.cited = (fact, raw.clone());
+                }
                 let roles: BTreeSet<_> = pending
                     .roles
                     .iter()
@@ -649,12 +663,14 @@ impl StagedJoin<'_> {
                     sizes::sum(&[
                         id.len() as u64,
                         (reference.roles.capacity() * std::mem::size_of::<semantic::Role>()) as u64,
+                        (fact.len() + raw.len()) as u64,
                     ])?,
                 )?;
                 rows.insert(
                     id,
                     PendingReference {
                         claim: row,
+                        cited: (fact, raw.clone()),
                         roles: std::mem::take(&mut reference.roles),
                         site: None,
                     },
@@ -666,7 +682,7 @@ impl StagedJoin<'_> {
         for (id, pending) in rows {
             let mut united = targets.remove(&id).unwrap_or_default();
             canonical_targets(&self.ctx.live, &mut united)?;
-            // The row is its first claim's destination row with the merged roles and site; its
+            // The row is its cited claim's destination row with the merged roles and site; its
             // own targets give way to the union (which `owner` already holds).
             let (mut item, mut reference) = working_copy(live, pending.claim, sizes::reference)?;
             let replaced = target_set(reference.declared_target.as_ref(), &reference.candidates)?;
@@ -1064,6 +1080,13 @@ impl StagedJoin<'_> {
         } else {
             semantic::Freshness::Fresh
         };
+        // A delta's inherited document keeps its base capture C and is validated against it
+        // (#1416); every other document names the batch's own capture.
+        let (capture, manifest) = self.basis.capture_of(doc)?;
+        let validator = match &self.base_validator {
+            Some(base) if self.basis.inherited(doc)? => base,
+            _ => &self.validator,
+        };
         let mut template = None;
         for (raw, kind) in sources {
             self.ctx.check_cancel()?;
@@ -1076,9 +1099,9 @@ impl StagedJoin<'_> {
                 "joined provenance outside its document"
             );
             anyhow::ensure!(
-                basis.revision_id == self.captured_id()
+                basis.revision_id == capture
                     && basis.artifact_hash == claim.artifact_hash
-                    && basis.source_manifest_hash == self.descriptor.source_manifest_hash
+                    && basis.source_manifest_hash == manifest
                     && basis.producer_id == self.producer.id
                     && basis.language == language_of(&doc.language)?,
                 "captured semantic basis differs from authenticated inventory"
@@ -1100,7 +1123,7 @@ impl StagedJoin<'_> {
                     fact_digest: claim.fact_digest.clone(),
                 }),
             };
-            self.validator.provenance(&provenance, &lookup)?;
+            validator.provenance(&provenance, &lookup)?;
             if template.is_none() {
                 template = Some(codec::provenance_template(&provenance)?);
             }

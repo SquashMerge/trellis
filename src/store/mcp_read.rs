@@ -314,7 +314,47 @@ fn mcp_lf_range(bytes: &[u8], start: u64, end: u64) -> Result<(usize, usize)> {
     Ok((from, to))
 }
 
+/// #1376: each asked path's stored `(language, file-module role)`, or `None` when the
+/// admitted head does not hold it.
+pub(crate) type StoredRoles = Vec<Option<(String, String)>>;
+
 impl EvidenceResponse {
+    /// #1376: the language and stored file-module role of each of `paths` in the admitted
+    /// head, by one keyed lookup each; `None` for a path the head does not hold.
+    pub(crate) fn rules_for_files(&self, paths: &[String]) -> Result<(IndexPin, StoredRoles)> {
+        let selected = self.selected(None)?;
+        let mut statement = self.db.prepare(
+            "SELECT m.language,(SELECT d.role FROM native_version_declarations d
+                 WHERE d.vid=m.vid AND d.kind='module' AND d.owner_syntax_id IS NULL)
+             FROM revision_documents m WHERE m.revision_id=?1 AND m.path=?2 LIMIT 2",
+        )?;
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut rows = statement.query(params![selected.key, path])?;
+            let found = rows
+                .next()?
+                .map(|row| -> rusqlite::Result<(String, Option<String>)> {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .transpose()?;
+            ensure!(
+                rows.next()?.is_none(),
+                SelectedIntegrity("store_unavailable: ambiguous selected source path".into())
+            );
+            files.push(match found {
+                None => None,
+                Some((language, Some(role))) => Some((language, role)),
+                Some((_, None)) => {
+                    return Err(self.report_index_failure(
+                        SelectedIntegrity("store_unavailable: selected file module absent".into())
+                            .into(),
+                    ));
+                }
+            });
+        }
+        Ok((selected.pin, files))
+    }
+
     pub fn mcp_source_hash(&self, path: &str) -> Result<Option<String>> {
         let selected = self.selected(None)?;
         Ok(self

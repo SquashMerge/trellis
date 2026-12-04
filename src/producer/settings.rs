@@ -9,21 +9,28 @@
 //! is analyzed. Nothing else is turned on: never all features, so a platform feature such as
 //! `metal` stays off. The workspace members are recorded with it.
 //!
-//! scip-python: `--project-name` and `--project-version` from the root `pyproject.toml` the
-//! way scip-python 0.6.6 infers them itself (`[project]`, then `[tool.poetry]` for a key
-//! `[project]` lacks), in the trusted profile, whose worktree holds that file.
+//! Pyrefly: `--report-scip-project-name` and `--report-scip-project-version` from the root
+//! `pyproject.toml` the way Pyrefly infers them itself (`[project]`, then `[tool.poetry]` for a
+//! key `[project]` lacks), else the root `setup.cfg`, in the trusted profile, whose worktree
+//! holds those files (#717, #1506).
 //!
-//! scip-java: the build tool scip-java 0.12.3 detects from the retained root build files and
-//! `lsif-java.json`, in the trusted profile; two build tools together are contradictory.
+//! scip-java: the build tool scip-java detects from the retained root build files and
+//! `lsif-java.json`, in the trusted profile; two build tools together are contradictory. A
+//! trusted Gradle or Maven run also gets the checkout's wrapper, or else the `gradle` or `mvn`
+//! on the declared PATH, and a Gradle run the JDK its root build file's toolchain declares
+//! (#1510).
 
 use super::TrustProfile;
 use super::profiles::{Generated, Rules};
 use super::tsconfig::CONFIG_UNRESOLVED;
 use super::worktree::{RetainedInputs, RootInput};
+use crate::scip_raw::python_identifier as identifier;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// The rust-analyzer config a run gets when it enables features, under the run directory.
 pub const RUST_ANALYZER_CONFIG: &str = "producer-config/rust-analyzer.json";
@@ -32,20 +39,27 @@ pub const MAX_FEATURES: usize = 256;
 const MAX_FEATURE_BYTES: usize = 128;
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const TARGET_TABLES: [&str; 4] = ["bin", "test", "bench", "example"];
-/// scip-python's `--project-name` when nothing else sets it.
+/// Pyrefly's `--report-scip-project-name` when nothing else sets it.
 pub const PYTHON_PROJECT_NAME: &str = "trellis-workspace";
-/// scip-python's `--project-version` when nothing else sets it; without one scip-python runs
-/// `git`, which is not on the child's `PATH`.
+/// Pyrefly's `--report-scip-project-version` when nothing else sets it, so the project's
+/// symbols name a version.
 pub const PYTHON_PROJECT_VERSION: &str = "0";
+/// The module names Pyrefly checks unimportable files under, under the run directory (#1506).
+pub const PYREFLY_MODULE_NAMES: &str = "producer-config/pyrefly-module-names.json";
+/// The Pyrefly flag each module root is passed as (#1506).
+pub const PYREFLY_SEARCH_PATH: &str = "--search-path";
+/// The Pyrefly flags the two Python settings are passed as.
+pub const PYTHON_PROJECT_NAME_FLAG: &str = "--report-scip-project-name";
+pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
 const PYPROJECT: &str = "pyproject.toml";
 const SETUP_CFG: &str = "setup.cfg";
 const MAX_PYTHON_VALUE_BYTES: usize = 256;
-/// The root files by which scip-java 0.12.3 detects Maven. It detects Gradle by
+/// The root files by which scip-java detects Maven. It detects Gradle by
 /// `build.gradle`, `build.gradle.kts` or `settings.gradle`; neither `settings.gradle.kts` nor
 /// `gradle.properties` alone selects Gradle (probed against the pinned launcher).
 const MAVEN_FILES: [&str; 1] = ["pom.xml"];
 const GRADLE_FILES: [&str; 3] = ["build.gradle", "build.gradle.kts", "settings.gradle"];
-/// scip-java 0.12.3 detects its SCIP build tool by a root `lsif-java.json`, beside any other
+/// scip-java detects its SCIP build tool by a root `lsif-java.json`, beside any other
 /// build tool it detects (probed with `--build-tool trellis-probe`, #717).
 const SCIP_FILES: [&str; 1] = ["lsif-java.json"];
 
@@ -131,11 +145,11 @@ impl Overrides {
                 "invalid_request: typescriptProject applies to scip-typescript only"
             );
         }
-        let python = producer == super::ProducerName::ScipPython.as_str();
+        let python = producer == super::ProducerName::Pyrefly.as_str();
         if let Some(name) = &self.python_project_name {
             ensure!(
                 python,
-                "invalid_request: pythonProjectName applies to scip-python only"
+                "invalid_request: pythonProjectName applies to pyrefly only"
             );
             ensure!(
                 valid_python_name(name),
@@ -145,7 +159,7 @@ impl Overrides {
         if let Some(version) = &self.python_project_version {
             ensure!(
                 python,
-                "invalid_request: pythonProjectVersion applies to scip-python only"
+                "invalid_request: pythonProjectVersion applies to pyrefly only"
             );
             ensure!(
                 valid_python_version(version),
@@ -552,6 +566,7 @@ pub fn rust(
             path: RUST_ANALYZER_CONFIG.into(),
             bytes: serde_json::to_vec(&json!({"cargo": {"features": features.value}}))?,
             default_only: false,
+            executable: false,
         });
     }
     settings.insert(0, features);
@@ -693,9 +708,9 @@ pub fn valid_python_version(version: &str) -> bool {
         && matches(version.to_ascii_lowercase().as_bytes(), 0, &VERSION_PARTS)
 }
 
-/// `key` of the root `pyproject.toml` as scip-python 0.6.6 infers it: `[project]`'s, else
+/// `key` of the root `pyproject.toml` as Pyrefly infers it: `[project]`'s, else
 /// `[tool.poetry]`'s when `[project]` has no such key, with the section it came from. Where
-/// scip-python silently drops a value that is not a string, this refuses it.
+/// Pyrefly silently drops a value that is not a string, this refuses it.
 fn pyproject_value(
     manifest: &toml::Table,
     key: &str,
@@ -845,7 +860,7 @@ fn setup_cfg_value(
     }
 }
 
-/// One scip-python setting read from `pyproject.toml`, else `setup.cfg`.
+/// One Pyrefly SCIP setting read from `pyproject.toml`, else `setup.cfg`.
 struct PythonKey<'a> {
     key: &'static str,
     flag: &'static str,
@@ -856,11 +871,11 @@ struct PythonKey<'a> {
     what: &'static str,
 }
 
-/// scip-python's settings: `python.projectName` and `python.projectVersion`, passed as
-/// `--project-name` and `--project-version`, from the root `pyproject.toml` as scip-python
-/// reads it, else the root `setup.cfg` `[metadata]` (#717). Only the trusted worktree holds
-/// `pyproject.toml`; the restricted profile omits it, so there neither file is read and the
-/// defaults apply unless overridden.
+/// Pyrefly's SCIP settings: `python.projectName` and `python.projectVersion`, passed as
+/// `--report-scip-project-name` and `--report-scip-project-version`, from the root
+/// `pyproject.toml` as Pyrefly reads it, else the root `setup.cfg` `[metadata]` (#717, #1506).
+/// Only the trusted worktree holds `pyproject.toml`; the restricted profile omits it, so there
+/// neither file is read and the defaults apply unless overridden.
 pub fn python(
     rules: &mut Rules,
     inputs: &RetainedInputs,
@@ -881,7 +896,7 @@ pub fn python(
     let keys = [
         PythonKey {
             key: "name",
-            flag: "--project-name",
+            flag: PYTHON_PROJECT_NAME_FLAG,
             name: "python.projectName",
             overridden: overrides.python_project_name.as_ref(),
             default: PYTHON_PROJECT_NAME,
@@ -890,7 +905,7 @@ pub fn python(
         },
         PythonKey {
             key: "version",
-            flag: "--project-version",
+            flag: PYTHON_PROJECT_VERSION_FLAG,
             name: "python.projectVersion",
             overridden: overrides.python_project_version.as_ref(),
             default: PYTHON_PROJECT_VERSION,
@@ -977,33 +992,656 @@ pub fn python(
     Ok(settings)
 }
 
+/// The module path of a Python source below its module root (`roots` longest first), as
+/// components: the extension and a trailing `__init__` dropped (#1506). `None` for a source
+/// that is not a `.py` or `.pyi` file, or that names its root itself.
+fn python_module_parts<'p>(roots: &[String], path: &'p str) -> Option<Vec<&'p str>> {
+    let relative = match crate::scip_raw::python_root(roots, path) {
+        "" => path,
+        root => &path[root.len() + 1..],
+    };
+    let stem = relative
+        .strip_suffix(".py")
+        .or_else(|| relative.strip_suffix(".pyi"))?;
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    if parts.last() == Some(&"__init__") {
+        parts.pop();
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Pyrefly's module roots and module names for the requested Python `paths` (#1506).
+///
+/// - **Roots.** The source roots the retained root `pyproject.toml` declares, as admission reads
+///   them, that hold a requested source, longest first; then `src` when a source is an
+///   importable package or module directly under a top-level `src/` and no declared root holds
+///   it (a conventional src layout, the root pyright adds by default); then the checkout root.
+///   They are passed as `--search-path`, with Pyrefly's own search-path heuristics off, so
+///   Pyrefly names each source by its path below its root, as admission requires.
+/// - **Unimportable sources.** Pyrefly names a source no import can name `__unknown__`, shared
+///   by every such document, and its marker names no document. A source with a module path
+///   component that is not an identifier (and no `.` inside one) gets its dotted module path
+///   instead, the name admission expects; no importable module can have it.
+/// - **Ambiguous sources.** Two sources whose module paths meet (`pkg/foo.bar.py` and
+///   `pkg/foo/bar.py`, `a/b.c-d.py` and `a/b/c-d.py`, a source under a root and one at the top
+///   with the same path below it) would name one module. When exactly one of them (with its
+///   `.pyi` stub) is importable, every other gets its path-bound identity
+///   ([`crate::scip_raw::ambiguous_module_name`]), which holds a `/` no path-derived name can;
+///   otherwise all of them do. Admission binds that name to that document
+///   alone, so the document is admitted under an identity nothing else has, and nothing
+///   aliases. (Excluding it instead would leave a source with no claims, and the import then
+///   asserts no external target in the language at all.)
+///
+/// The names go in a generated `--module-names` file keyed by worktree path; with none, nothing
+/// is written.
+pub fn pyrefly_module_names(
+    rules: &mut Rules,
+    paths: &[String],
+    inputs: &RetainedInputs,
+) -> Result<()> {
+    let declared = inputs
+        .config
+        .iter()
+        .find(|input| input.path == PYPROJECT)
+        .map(|input| crate::scip_raw::python_source_roots(&input.bytes))
+        .unwrap_or_default();
+    let roots = crate::scip_raw::longest_first(declared.into_iter().filter(|root| {
+        paths.iter().any(|path| {
+            path.strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }));
+    for root in &roots {
+        rules.args.push((PYREFLY_SEARCH_PATH, root.clone()));
+    }
+    // A conventional src layout (#1506): `src` after the declared roots, before the checkout.
+    let src = !roots.iter().any(|root| root == "src")
+        && paths
+            .iter()
+            .any(|path| crate::scip_raw::python_root(&roots, path) == "src");
+    if src {
+        rules.args.push((PYREFLY_SEARCH_PATH, "src".into()));
+    }
+    rules.args.push((PYREFLY_SEARCH_PATH, ".".into()));
+    // Each module path, with the sources (by stem, so a `.py` and its `.pyi` are one) that have it.
+    let mut modules: BTreeMap<String, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    for path in paths {
+        let Some(parts) = python_module_parts(&roots, path) else {
+            continue;
+        };
+        let stem = path
+            .strip_suffix(".pyi")
+            .or_else(|| path.strip_suffix(".py"))
+            .unwrap_or(path);
+        modules
+            .entry(parts.join("."))
+            .or_default()
+            .entry(stem)
+            .or_default()
+            .push(path);
+    }
+    let mut names: BTreeMap<&str, String> = BTreeMap::new();
+    // A source below `src` that the rule roots at the checkout: Pyrefly would name it from `src`.
+    let below_src = |path: &str| {
+        src && path.starts_with("src/") && crate::scip_raw::python_root(&roots, path).is_empty()
+    };
+    for (module, stems) in &modules {
+        let importable = |paths: &Vec<&str>| {
+            python_module_parts(&roots, paths[0])
+                .is_some_and(|parts| parts.iter().all(|part| identifier(part)))
+        };
+        if stems.len() > 1 {
+            let kept: Vec<&&str> = stems
+                .iter()
+                .filter(|(_, paths)| importable(paths))
+                .map(|(stem, _)| stem)
+                .collect();
+            for (stem, paths) in stems {
+                for path in paths {
+                    if kept.len() != 1 || kept[0] != stem {
+                        names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+                    } else if below_src(path) {
+                        // The importable one keeps its name, from the checkout.
+                        names.insert(path, module.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some((_, paths)) = stems.iter().next() else {
+            continue;
+        };
+        let parts = python_module_parts(&roots, paths[0]).unwrap_or_default();
+        let plain = parts
+            .iter()
+            .all(|part| part.is_ascii() && !part.contains('.'));
+        // Pyrefly names a source below `src` from that root, so one the rule roots at the
+        // checkout (`src/__init__.py`, `src/my-tool/x.py`, `src/foo.bar.py`) always gets an
+        // override: its checkout-relative name, or, when a component holds a `.`, its
+        // path-bound identity, since that dotted name could be another module's.
+        let below = below_src(paths[0]);
+        for path in paths {
+            if below && !plain {
+                names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+            } else if plain && (below || !parts.iter().all(|part| identifier(part))) {
+                names.insert(path, module.clone());
+            }
+        }
+    }
+    if !names.is_empty() {
+        rules.generated.push(Generated {
+            path: PYREFLY_MODULE_NAMES.into(),
+            bytes: serde_json::to_vec(&names)?,
+            default_only: false,
+            executable: false,
+        });
+    }
+    Ok(())
+}
+
 /// scip-java's `java.buildTool`. The trusted profile passes it as `--build-tool`; the
 /// restricted profile omits the build files, so scip-java reads the Trellis-written
-/// `lsif-java.json` and nothing is passed.
+/// `lsif-java.json` and nothing is passed. A trusted Gradle or Maven run also lists
+/// `java.buildLauncher` and supplies the checkout's wrapper (#1510), and a trusted Gradle run
+/// lists `java.toolchain`.
 pub fn java(
     rules: &mut Rules,
     inputs: &RetainedInputs,
     trust: TrustProfile,
     overridden: Option<JavaBuildTool>,
+    workspace: &Path,
 ) -> Result<Vec<Setting>> {
+    let mut settings = vec![java_build_tool(
+        rules, inputs, trust, overridden, workspace,
+    )?];
+    let tool = match settings[0].value.as_str() {
+        Some("Gradle") => JavaBuildTool::Gradle,
+        Some("Maven") => JavaBuildTool::Maven,
+        _ => return Ok(settings),
+    };
+    if tool == JavaBuildTool::Gradle {
+        settings.push(java_toolchain(inputs)?);
+    }
+    settings.push(build_launcher(rules, tool, workspace)?);
+    settings.push(build_inputs(rules, tool, workspace)?);
+    Ok(settings)
+}
+
+/// The setting that names a trusted Gradle run's JDK feature release (#1510).
+pub const JAVA_TOOLCHAIN: &str = "java.toolchain";
+/// The setting that names what runs a trusted Gradle or Maven build (#1510).
+pub const JAVA_BUILD_LAUNCHER: &str = "java.buildLauncher";
+/// The setting that counts the build inputs a trusted Gradle or Maven run is supplied (#1510).
+pub const JAVA_BUILD_INPUTS: &str = "java.buildInputs";
+
+/// `java.toolchain`: the feature release `JavaLanguageVersion.of(N)` names in the root
+/// `build.gradle` or `build.gradle.kts`, read as text (Gradle build files are code, and are
+/// never run to find it). More than one release there is contradictory.
+fn java_toolchain(inputs: &RetainedInputs) -> Result<Setting> {
+    let name = JAVA_TOOLCHAIN;
+    let mut found: BTreeSet<u32> = BTreeSet::new();
+    let mut from = Vec::new();
+    for input in inputs
+        .config
+        .iter()
+        .filter(|input| matches!(input.path.as_str(), "build.gradle" | "build.gradle.kts"))
+    {
+        let releases = toolchain_releases(
+            &String::from_utf8_lossy(&input.bytes),
+            input.path.ends_with(".kts"),
+        );
+        if !releases.is_empty() {
+            from.push(Origin::of(input));
+            found.extend(releases);
+        }
+    }
+    match found.len() {
+        0 => Ok(Setting {
+            name,
+            value: Value::Null,
+            source: Source::Default,
+            from: Vec::new(),
+            detail: "the root Gradle build file declares no toolchain, so the configured JAVA_HOME, else the first JDK on the declared PATH, runs the build".into(),
+        }),
+        1 => {
+            let release = *found.first().expect("one release");
+            Ok(Setting {
+                name,
+                value: json!(release),
+                source: Source::Project,
+                detail: format!(
+                    "JavaLanguageVersion.of({release}) selects the JDK {release} at JAVA_HOME or on the declared PATH"
+                ),
+                from,
+            })
+        }
+        _ => Err(unresolved(format!(
+            "the root Gradle build file declares toolchains {}, and Trellis will not choose",
+            found
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ))),
+    }
+}
+
+/// The releases `JavaLanguageVersion.of(<N>)` or `JavaLanguageVersion.of("<N>")` name in the
+/// code of `text`, a Groovy or (`kotlin`) Kotlin build script. A call inside a comment or a
+/// string does not count, and a script the pass is uncertain about gives none
+/// ([`super::gradle_text::mask`]).
+pub fn toolchain_releases(text: &str, kotlin: bool) -> BTreeSet<u32> {
+    const CALL: &str = "JavaLanguageVersion.of(";
+    let masked = super::gradle_text::mask(text, kotlin);
+    let mut out = BTreeSet::new();
+    // A possible slashy string makes the code uncertain, so no toolchain is inferred and the
+    // configured JAVA_HOME or the PATH's JDK runs the build.
+    if masked.uncertain {
+        return out;
+    }
+    for (at, _) in masked.code.match_indices(CALL) {
+        let argument = masked.code_and_strings[at + CALL.len()..].trim_start();
+        let argument = argument.strip_prefix(['"', '\'']).unwrap_or(argument);
+        let digits: String = argument.chars().take_while(char::is_ascii_digit).collect();
+        let after = argument[digits.len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start();
+        if after.starts_with(')')
+            && let Ok(release) = digits.parse::<u32>()
+            && digits.len() <= 4
+        {
+            out.insert(release);
+        }
+    }
+    out
+}
+
+/// The largest wrapper or build input file supplied from the checkout.
+pub const MAX_WRAPPER_BYTES: u64 = 4 * 1024 * 1024;
+/// The most build files (`build.gradle(.kts)`, `settings.gradle(.kts)`, `gradle.properties`
+/// or `pom.xml`) supplied from the checkout.
+pub const MAX_BUILD_FILES: usize = 512;
+/// The most files supplied from each of `buildSrc/`, `gradle/` and `.mvn/`.
+pub const MAX_BUILD_TREE_FILES: usize = 2048;
+/// The most bytes of build inputs one plan supplies.
+pub const MAX_BUILD_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// The most directory entries the searches for build inputs look at, all together.
+pub const MAX_BUILD_WALK_ENTRIES: usize = 500_000;
+/// Directories the search for build files does not enter: VCS and tool state, dependencies and
+/// build output. Other hidden directories are skipped too.
+const SKIPPED_BUILD_DIRS: [&str; 3] = ["node_modules", "build", "target"];
+
+/// The bytes of the checkout's regular file `relative`, or `None` when it (or a directory on
+/// the way) is absent. A symlink is followed only to a regular file inside the checkout; one
+/// that leaves it, or anything else that is not a readable regular file within the cap,
+/// refuses.
+fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = workspace.join(relative);
+    for dir in Path::new(relative).ancestors().skip(1) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(workspace.join(dir)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+        }
+    }
+    let path = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let inside = std::fs::canonicalize(&path).ok().filter(|real| {
+                std::fs::canonicalize(workspace).is_ok_and(|root| real.starts_with(root))
+            });
+            match inside {
+                Some(real) => real,
+                None => {
+                    return Err(unresolved(format!(
+                        "{relative} is a symlink that leaves the checkout"
+                    )));
+                }
+            }
+        }
+        Ok(_) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+    };
+    // Non-blocking, so a named pipe cannot stall the plan before the regular-file check.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| unresolved(format!("{relative}: {error}")))?;
+    ensure!(
+        meta.is_file(),
+        unresolved(format!("{relative} is not a regular file"))
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_WRAPPER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| unresolved(format!("{relative}: {error}")))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_WRAPPER_BYTES,
+        unresolved(format!(
+            "{relative} is larger than {MAX_WRAPPER_BYTES} bytes"
+        ))
+    );
+    Ok(Some(bytes))
+}
+
+/// Every file of the checkout named one of `names`, as relative paths, found without
+/// following a symlinked directory and without entering hidden directories or
+/// `SKIPPED_BUILD_DIRS`. More than `MAX_BUILD_FILES` matches, or more than
+/// `MAX_BUILD_WALK_ENTRIES` entries looked at, refuses.
+fn find_build_files(workspace: &Path, names: &[&str], budget: &mut usize) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut pending = vec![String::new()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(workspace.join(&dir))
+            .map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
+            charge(budget)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let relative = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !name.starts_with('.') && !SKIPPED_BUILD_DIRS.contains(&name.as_str()) {
+                    pending.push(relative);
+                }
+            } else if names.contains(&name.as_str()) {
+                found.push(relative);
+                ensure!(
+                    found.len() <= MAX_BUILD_FILES,
+                    unresolved(format!(
+                        "the checkout has more than {MAX_BUILD_FILES} {} files",
+                        names.join(" or ")
+                    ))
+                );
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Charge one directory entry against the searches' shared budget (#1510).
+fn charge(budget: &mut usize) -> Result<()> {
+    ensure!(
+        *budget > 0,
+        unresolved(format!(
+            "the checkout has more than {MAX_BUILD_WALK_ENTRIES} entries to search for build inputs"
+        ))
+    );
+    *budget -= 1;
+    Ok(())
+}
+
+fn display_dir(dir: &str) -> &str {
+    if dir.is_empty() { "the checkout" } else { dir }
+}
+
+/// Every file under the checkout's directory `root` (`buildSrc`, `gradle` or `.mvn`), as relative paths,
+/// without following a symlinked directory and without entering `skip` below it. An absent
+/// directory has none; more than `MAX_BUILD_TREE_FILES` refuses.
+fn tree_files(
+    workspace: &Path,
+    root: &str,
+    skip: &[&str],
+    budget: &mut usize,
+) -> Result<Vec<String>> {
+    match std::fs::symlink_metadata(workspace.join(root)) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unresolved(format!("{root}: {error}"))),
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(workspace.join(&dir))
+            .map_err(|error| unresolved(format!("{dir}: {error}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| unresolved(format!("{dir}: {error}")))?;
+            charge(budget)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(unresolved(format!(
+                    "{dir} holds a file name that is not UTF-8"
+                )));
+            };
+            let relative = format!("{dir}/{name}");
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !skip.contains(&relative.as_str()) {
+                    pending.push(relative);
+                }
+            } else {
+                found.push(relative);
+                ensure!(
+                    found.len() <= MAX_BUILD_TREE_FILES,
+                    unresolved(format!(
+                        "{root} holds more than {MAX_BUILD_TREE_FILES} files"
+                    ))
+                );
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// `java.buildInputs` (#1510): the build's own inputs, which the retained revision does not
+/// hold, supplied into the worktree and listed under `generatedConfig` with their hashes.
+/// Gradle: every `build.gradle(.kts)`, `settings.gradle(.kts)` and `gradle.properties`, the
+/// root `gradle/**` (version catalogs and script plugins), and `buildSrc/**` (but its `build/`
+/// and `.gradle/`). Maven:
+/// every `pom.xml` and `.mvn/**`. A file the retained revision holds at the same path keeps its
+/// retained bytes. Over `MAX_BUILD_FILES`, `MAX_BUILD_TREE_FILES` or `MAX_BUILD_INPUT_BYTES`
+/// refuses.
+fn build_inputs(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+    build_inputs_within(rules, tool, workspace, MAX_BUILD_WALK_ENTRIES)
+}
+
+/// [`build_inputs`] with `budget` directory entries for every search together.
+pub(crate) fn build_inputs_within(
+    rules: &mut Rules,
+    tool: JavaBuildTool,
+    workspace: &Path,
+    mut budget: usize,
+) -> Result<Setting> {
+    let budget = &mut budget;
+    let paths: Vec<String> = match tool {
+        JavaBuildTool::Gradle => {
+            let mut paths = find_build_files(
+                workspace,
+                &[
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "settings.gradle",
+                    "settings.gradle.kts",
+                    "gradle.properties",
+                ],
+                budget,
+            )?;
+            // Version catalogs, script plugins a build applies with `apply from`, and the
+            // daemon JVM criteria all live under the root `gradle/`.
+            paths.extend(tree_files(workspace, "gradle", &[], budget)?);
+            paths.extend(tree_files(
+                workspace,
+                "buildSrc",
+                &["buildSrc/build", "buildSrc/.gradle"],
+                budget,
+            )?);
+            paths
+        }
+        _ => {
+            let mut paths = find_build_files(workspace, &["pom.xml"], budget)?;
+            paths.extend(tree_files(workspace, ".mvn", &[], budget)?);
+            paths
+        }
+    };
+    let mut supplied: BTreeSet<String> = rules
+        .generated
+        .iter()
+        .filter_map(|file| file.path.strip_prefix("worktree/").map(str::to_owned))
+        .collect();
+    let (mut files, mut bytes_total) = (0_u64, 0_u64);
+    for path in paths {
+        if !supplied.insert(path.clone()) {
+            continue;
+        }
+        let Some(bytes) = checkout_file(workspace, &path)? else {
+            continue;
+        };
+        bytes_total += bytes.len() as u64;
+        ensure!(
+            bytes_total <= MAX_BUILD_INPUT_BYTES,
+            unresolved(format!(
+                "the build inputs are larger than {MAX_BUILD_INPUT_BYTES} bytes"
+            ))
+        );
+        files += 1;
+        rules.generated.push(Generated {
+            path: format!("worktree/{path}"),
+            bytes,
+            default_only: true,
+            executable: false,
+        });
+    }
+    Ok(Setting {
+        name: JAVA_BUILD_INPUTS,
+        value: json!({"files": files, "bytes": bytes_total}),
+        source: Source::Project,
+        from: Vec::new(),
+        detail: match tool {
+            JavaBuildTool::Gradle => "every build.gradle(.kts), settings.gradle(.kts) and gradle.properties, the root gradle/** and buildSrc/**, listed under generatedConfig".into(),
+            _ => "every pom.xml and .mvn/**, listed under generatedConfig".into(),
+        },
+    })
+}
+
+/// `java.buildLauncher` (#1510): the checkout's wrapper when it has one, supplied into the
+/// worktree and listed under `generatedConfig`; else `gradle` or `mvn`, which the plan resolves
+/// on the declared PATH. Gradle's wrapper is `gradlew` with `gradle/wrapper/gradle-wrapper.jar`
+/// and `gradle-wrapper.properties`; Maven's is `mvnw` with
+/// `.mvn/wrapper/maven-wrapper.properties` (the rest of `.mvn/` comes with the build inputs).
+fn build_launcher(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+    let name = JAVA_BUILD_LAUNCHER;
+    let (script, required, program): (&str, Vec<String>, &str) = match tool {
+        JavaBuildTool::Gradle => (
+            "gradlew",
+            vec![
+                "gradle/wrapper/gradle-wrapper.jar".into(),
+                "gradle/wrapper/gradle-wrapper.properties".into(),
+            ],
+            "gradle",
+        ),
+        _ => (
+            "mvnw",
+            vec![".mvn/wrapper/maven-wrapper.properties".into()],
+            "mvn",
+        ),
+    };
+    let mut files = Vec::new();
+    for path in std::iter::once(script.to_owned()).chain(required) {
+        match checkout_file(workspace, &path)? {
+            Some(bytes) => files.push((path, bytes)),
+            None => {
+                return Ok(Setting {
+                    name,
+                    value: json!(program),
+                    source: Source::Default,
+                    from: Vec::new(),
+                    detail: format!(
+                        "the checkout has no complete {script} wrapper ({path} is absent), so the {program} on the declared PATH runs the build"
+                    ),
+                });
+            }
+        }
+    }
+    let from = files
+        .iter()
+        .map(|(path, bytes)| Origin {
+            path: path.clone(),
+            sha256: hex::encode(sha2::Sha256::digest(bytes)),
+        })
+        .collect();
+    for (path, bytes) in files {
+        rules.generated.push(Generated {
+            executable: path == script,
+            path: format!("worktree/{path}"),
+            bytes,
+            default_only: true,
+        });
+    }
+    Ok(Setting {
+        name,
+        value: json!(script),
+        source: Source::Project,
+        from,
+        detail: format!("the checkout's {script} wrapper runs the build"),
+    })
+}
+
+/// scip-java's `java.buildTool`.
+fn java_build_tool(
+    rules: &mut Rules,
+    inputs: &RetainedInputs,
+    trust: TrustProfile,
+    overridden: Option<JavaBuildTool>,
+    workspace: &Path,
+) -> Result<Setting> {
     let name = "java.buildTool";
     if trust == TrustProfile::Restricted {
-        return Ok(vec![Setting {
+        return Ok(Setting {
             name,
             value: json!("SCIP"),
             source: Source::Default,
             from: Vec::new(),
             detail: "the restricted profile omits the build files, so scip-java reads the Trellis-written lsif-java.json".into(),
-        }]);
+        });
     }
-    let present = |tool: JavaBuildTool| -> Vec<&RootInput> {
-        inputs
+    // scip-java 0.14 also detects Gradle by a root `gradlew`, which the retained revision does
+    // not hold, so the checkout's is read (#1510).
+    let gradlew = match checkout_file(workspace, "gradlew")? {
+        Some(bytes) => vec![Origin {
+            path: "gradlew".into(),
+            sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+        }],
+        None => Vec::new(),
+    };
+    let present = |tool: JavaBuildTool| -> Vec<Origin> {
+        let retained = inputs
             .config
             .iter()
             .filter(|input| tool.files().contains(&input.path.as_str()))
-            .collect()
+            .map(Origin::of);
+        match tool {
+            JavaBuildTool::Gradle => retained.chain(gradlew.iter().cloned()).collect(),
+            _ => retained.collect(),
+        }
     };
-    let detected: Vec<(JavaBuildTool, Vec<&RootInput>)> = [
+    let detected: Vec<(JavaBuildTool, Vec<Origin>)> = [
         JavaBuildTool::Scip,
         JavaBuildTool::Maven,
         JavaBuildTool::Gradle,
@@ -1012,7 +1650,7 @@ pub fn java(
     .map(|tool| (tool, present(tool)))
     .filter(|(_, files)| !files.is_empty())
     .collect();
-    let paths = |files: &[&RootInput]| {
+    let paths = |files: &[Origin]| {
         files
             .iter()
             .map(|file| file.path.as_str())
@@ -1023,9 +1661,14 @@ pub fn java(
         (Some(tool), _) => {
             if present(tool).is_empty() {
                 return Err(unresolved(format!(
-                    "--java-build-tool {}, but the checkout has no root {}",
+                    "--java-build-tool {}, but the checkout has no root {}{}",
                     tool.as_str().to_ascii_lowercase(),
-                    tool.files().join(" or ")
+                    tool.files().join(" or "),
+                    if tool == JavaBuildTool::Gradle {
+                        " or gradlew"
+                    } else {
+                        ""
+                    }
                 )));
             }
             Setting {
@@ -1037,25 +1680,25 @@ pub fn java(
             }
         }
         (None, []) => {
-            return Ok(vec![Setting {
+            return Ok(Setting {
                 name,
                 value: Value::Null,
                 source: Source::Default,
                 from: Vec::new(),
-                detail: "no root pom.xml, build.gradle, build.gradle.kts, settings.gradle or lsif-java.json, so scip-java detects no build tool".into(),
-            }]);
+                detail: "no root pom.xml, build.gradle, build.gradle.kts, settings.gradle, gradlew or lsif-java.json, so scip-java detects no build tool".into(),
+            });
         }
         (None, [(tool, files)]) => Setting {
             name,
             value: json!(tool.as_str()),
             source: Source::Project,
-            from: files.iter().map(|file| Origin::of(file)).collect(),
+            from: files.clone(),
             detail: format!("{} selects {}", paths(files), tool.as_str()),
         },
         (None, detected) => {
-            let all: Vec<&RootInput> = detected
+            let all: Vec<Origin> = detected
                 .iter()
-                .flat_map(|(_, files)| files.iter().copied())
+                .flat_map(|(_, files)| files.iter().cloned())
                 .collect();
             let tools: Vec<&str> = detected.iter().map(|(tool, _)| tool.as_str()).collect();
             return Err(unresolved(format!(
@@ -1073,5 +1716,5 @@ pub fn java(
     if let Some(tool) = setting.value.as_str() {
         rules.args.push(("--build-tool", tool.to_owned()));
     }
-    Ok(vec![setting])
+    Ok(setting)
 }

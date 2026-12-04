@@ -1,0 +1,14 @@
+{
+  "mcpServers": {},
+  "servers": {
+    "trellis": {
+      "type": "stdio",
+      "command": "/opt/trellis/bin/trellis",
+      "args": [
+        "mcp",
+        "--workspace",
+        "/work/repo"
+      ]
+    }
+  }
+}

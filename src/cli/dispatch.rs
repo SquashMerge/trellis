@@ -108,9 +108,23 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
             {
                 let mut arguments =
                     architecture_cli_arguments(args.pin.as_deref(), &args.paths, None)?;
-                arguments["base"] = cli_pin(&args.base)?;
+                match (&args.base, &args.base_workspace) {
+                    (Some(base), _) => arguments["base"] = cli_pin(base)?,
+                    (None, Some(path)) => {
+                        arguments["baseWorkspace"] = serde_json::json!(base_workspace_path(path)?)
+                    }
+                    (None, None) => anyhow::bail!("invalid_argument: --base or --base-workspace"),
+                }
                 arguments
             },
+            true,
+        ),
+        Command::Rules(RulesArgs {
+            command: RulesCommand::For(args),
+        }) => call(
+            "rules_for",
+            &args.workspace,
+            serde_json::json!({"paths":args.paths}),
             true,
         ),
         Command::References(args) => call(
@@ -321,6 +335,37 @@ fn absolute_utf8(path: &std::path::Path, non_utf8: &'static str) -> Result<Strin
     Ok(absolute.to_str().context(non_utf8)?.to_owned())
 }
 
+/// #1459: the `--base-workspace` path as the daemon receives it: absolute, with `.`, `..` and
+/// trailing separators resolved through its existing directories. A final symlink, however it
+/// is spelled (`alias`, `alias/`, `alias/.`), is not followed: it is sent as that symlink for
+/// the daemon to refuse. A path that does not resolve is sent as given.
+fn base_workspace_path(path: &std::path::Path) -> Result<String> {
+    // `components` drops `.` and trailing separators, so the symlink check sees the final name.
+    let absolute: std::path::PathBuf = std::path::PathBuf::from(absolute_utf8(
+        path,
+        "invalid_argument: non-UTF8 base workspace path",
+    )?)
+    .components()
+    .collect();
+    let final_symlink = std::fs::symlink_metadata(&absolute)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let resolved = if final_symlink {
+        let name = absolute.file_name();
+        absolute
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .zip(name)
+            .map(|(dir, name)| dir.join(name))
+    } else {
+        std::fs::canonicalize(&absolute).ok()
+    };
+    let resolved = resolved.unwrap_or(absolute);
+    Ok(resolved
+        .to_str()
+        .context("invalid_argument: non-UTF8 base workspace path")?
+        .to_owned())
+}
+
 /// Prints the daemon's reply for `command` and turns a reported failure into
 /// the command's error.
 pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) -> Result<()> {
@@ -345,6 +390,9 @@ pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) ->
             );
             Ok(())
         }
+        Command::Rules(RulesArgs {
+            command: RulesCommand::For(_),
+        }) => report_architecture_error(value),
         Command::Rules(_) => {
             report_architecture_error(value)?;
             ensure!(

@@ -164,13 +164,18 @@ fn private_dirs(path: &Path) -> Result<()> {
 
 /// Written once each, never replacing an existing file.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_mode(path, bytes, 0o600)
+}
+
+/// `write_new` with `mode`: 0o700 for an executable wrapper script (#1510).
+fn write_new_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         private_dirs(parent)?;
     }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
     file.write_all(bytes)
@@ -222,7 +227,8 @@ pub fn materialize(
     for file in &rules.generated {
         check_cancel(cancel)?;
         if !replaced(file, |path| written.contains(path)) {
-            write_new(&run_dir.join(&file.path), &file.bytes)?;
+            let mode = if file.executable { 0o700 } else { 0o600 };
+            write_new_mode(&run_dir.join(&file.path), &file.bytes, mode)?;
         }
     }
     Ok(count)
@@ -237,4 +243,222 @@ pub fn write_bin_links(run_dir: &Path, links: &[BinLink]) -> Result<PathBuf> {
             .with_context(|| format!("link {}", link.name))?;
     }
     Ok(bin)
+}
+
+// --- A resident server's worktree (#1417) ---
+
+/// One retained document as a resident server's worktree sync needs it.
+pub struct SyncEntry<'a> {
+    pub path: &'a str,
+    pub language: &'a str,
+    pub content_hash: &'a str,
+}
+
+/// The retained revision as a resident server's worktree sync reads it: every document's
+/// identity, and its bytes only when they are needed.
+pub trait SyncSource: RetainedSource {
+    #[allow(clippy::type_complexity)]
+    fn each_entry(
+        &self,
+        visit: &mut dyn FnMut(SyncEntry<'_>, &mut dyn FnMut() -> Result<Vec<u8>>) -> Result<()>,
+    ) -> Result<()>;
+}
+
+impl SyncSource for NativeReader<'_> {
+    fn each_entry(
+        &self,
+        visit: &mut dyn FnMut(SyncEntry<'_>, &mut dyn FnMut() -> Result<Vec<u8>>) -> Result<()>,
+    ) -> Result<()> {
+        let mut inventory = self.inventory()?;
+        while let Some(document) = inventory.next_document()? {
+            let entry = SyncEntry {
+                path: &document.key.path,
+                language: &document.key.language,
+                content_hash: &document.content_hash,
+            };
+            visit(entry, &mut || self.source_bytes(&document))?;
+        }
+        Ok(())
+    }
+}
+
+/// `worktree.json` of a resident server (#1417 A2): the revision its worktree holds, the
+/// revision of the driver's last completed emission, and what Trellis wrote there.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerManifest {
+    pub version: u32,
+    pub revision: String,
+    /// The revision of the driver's last completed emission; `None` before its first.
+    pub emitted: Option<String>,
+    /// Every document written: path to `[language, contentHash]`.
+    pub documents: BTreeMap<String, (String, String)>,
+    /// Every other file written, relative to the server directory: path to SHA-256.
+    pub inputs: BTreeMap<String, String>,
+}
+
+/// What a sync changed. The document lists hold only documents of `languages`, sorted.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Synced {
+    pub manifest: ServerManifest,
+    pub changed: Vec<String>,
+    pub added: Vec<String>,
+    pub deleted: Vec<String>,
+    /// Documents of other languages that changed, were added or were deleted, sorted: a build
+    /// script may read them (#1419).
+    pub others: Vec<String>,
+    /// A config, dependency or generated file differs from the previous sync's.
+    pub inputs_changed: bool,
+}
+
+impl Synced {
+    /// Whether the sync wrote or removed anything in the worktree.
+    pub fn touched(&self) -> bool {
+        !(self.changed.is_empty()
+            && self.added.is_empty()
+            && self.deleted.is_empty()
+            && self.others.is_empty()
+            && !self.inputs_changed)
+    }
+}
+
+/// Replace `path` with `bytes`, creating its private parents.
+fn write_replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        private_dirs(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Bring `<server>/worktree/` (and the row's generated files under `server`) to `source`, as
+/// [`materialize`] would write a run's worktree, rewriting only what differs from `previous`.
+/// With no `previous`, the directory is new and everything is written.
+pub fn sync_server(
+    source: &dyn SyncSource,
+    rules: &Rules,
+    server: &Path,
+    previous: Option<&ServerManifest>,
+    languages: &[&str],
+    revision: &str,
+    cancel: &AtomicBool,
+) -> Result<Synced> {
+    let worktree = server.join("worktree");
+    private_dirs(&worktree)?;
+    let inputs = RetainedInputs::read(source)?;
+    if let Some(file) = inputs
+        .config
+        .iter()
+        .chain(&inputs.dependencies)
+        .find(|file| {
+            file.bytes == crate::skipped_config::PLACEHOLDER
+                && omission(rules, &file.path).is_none()
+        })
+    {
+        anyhow::bail!(
+            "capture_unavailable: config input {} is over the config input cap and was not read",
+            file.path
+        );
+    }
+    let empty = ServerManifest::default();
+    let old = previous.unwrap_or(&empty);
+    let mut synced = Synced::default();
+    let mut documents = BTreeMap::new();
+    source.each_entry(&mut |entry, bytes| {
+        check_cancel(cancel)?;
+        if !supplied(rules, entry.path, documents.contains_key(entry.path)) {
+            return Ok(());
+        }
+        let value = (entry.language.to_owned(), entry.content_hash.to_owned());
+        let before = old.documents.get(entry.path);
+        if before != Some(&value) {
+            write_replace(&worktree.join(entry.path), &bytes()?)?;
+            if languages.contains(&entry.language) {
+                let list = if before.is_some() {
+                    &mut synced.changed
+                } else {
+                    &mut synced.added
+                };
+                list.push(entry.path.to_owned());
+            } else {
+                synced.others.push(entry.path.to_owned());
+            }
+        }
+        documents.insert(entry.path.to_owned(), value);
+        Ok(())
+    })?;
+    for (path, (language, _)) in &old.documents {
+        if !documents.contains_key(path) {
+            check_cancel(cancel)?;
+            remove_file(&worktree.join(path))?;
+            if languages.contains(&language.as_str()) {
+                synced.deleted.push(path.clone());
+            } else {
+                synced.others.push(path.clone());
+            }
+        }
+    }
+    // The config and dependency inputs a document path did not claim, then the generated files.
+    let mut wanted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for file in inputs.config.iter().chain(&inputs.dependencies) {
+        let claimed = documents.contains_key(&file.path)
+            || wanted.contains_key(&format!("worktree/{}", file.path));
+        if supplied(rules, &file.path, claimed) {
+            wanted.insert(format!("worktree/{}", file.path), file.bytes.clone());
+        }
+    }
+    for file in &rules.generated {
+        let present = |path: &str| {
+            documents.contains_key(path) || wanted.contains_key(&format!("worktree/{path}"))
+        };
+        if !replaced(file, present) {
+            wanted.insert(file.path.clone(), file.bytes.clone());
+        }
+    }
+    let mut written = BTreeMap::new();
+    for (path, bytes) in &wanted {
+        check_cancel(cancel)?;
+        let sha = hex::encode(Sha256::digest(bytes));
+        if old.inputs.get(path) != Some(&sha) {
+            write_replace(&server.join(path), bytes)?;
+        }
+        written.insert(path.clone(), sha);
+    }
+    for path in old.inputs.keys() {
+        let document = path
+            .strip_prefix("worktree/")
+            .is_some_and(|path| documents.contains_key(path));
+        if !written.contains_key(path) && !document {
+            remove_file(&server.join(path))?;
+        }
+    }
+    synced.inputs_changed = previous.is_some() && old.inputs != written;
+    synced.changed.sort();
+    synced.added.sort();
+    synced.deleted.sort();
+    synced.others.sort();
+    synced.manifest = ServerManifest {
+        version: 1,
+        revision: revision.to_owned(),
+        emitted: old.emitted.clone(),
+        documents,
+        inputs: written,
+    };
+    Ok(synced)
 }

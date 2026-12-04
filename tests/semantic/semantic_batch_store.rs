@@ -3316,7 +3316,8 @@ fn empty_document_languages_bind_through_batch_publication_and_stored_rejoin() {
 }
 
 // These marker fields are copied from the real scip-typescript 0.4.0 and scip-python
-// 0.6.6 outputs diagnosed in #423. Both omit SymbolInformation.kind (numeric 0).
+// 0.6.6 outputs diagnosed in #423; Pyrefly writes the same Python marker (#1506). All omit
+// SymbolInformation.kind (numeric 0).
 fn real_module_marker_batch(language: &str) {
     let (files, a, b, marker_symbols) = match language {
         "javascript" => (
@@ -4441,7 +4442,7 @@ fn rust_whole_document_definition_of_a_non_module_kind_resolves_nothing() {
 fn python_whole_document_module_definition_binds_nothing() {
     let module = ("src/b.py", "def g(): pass\ndef h(): pass\n");
     let (join, _) = module_definition_join(
-        ("scip-python", "python"),
+        ("pyrefly", "python"),
         module,
         ("src/a.py", "import b\nb.g()\n"),
         "b",
@@ -6077,7 +6078,7 @@ fn each_head_selected_batch_keeps_its_capture_and_import_past_the_grace() {
     world.store.set_retention_clock_for_tests(1_001, 1);
     local_edit(&world, "src/D.js", "function later(){ }\n", &counts);
     world.store.set_retention_clock_for_tests(1_002, 2);
-    let mut fixture = world.fixture().reference("scip-python");
+    let mut fixture = world.fixture().reference("pyrefly");
     fixture.artifact("python", vec![DocSpec::new("src/C.py")]);
     let python = world.write(&fixture);
     world.publish(&python).unwrap();
@@ -6171,7 +6172,7 @@ fn a_reselected_batch_brings_its_pending_import_revision_back() {
         )
     });
     world.store.set_retention_clock_for_tests(1_000, 0);
-    let mut q = world.fixture().reference("scip-python");
+    let mut q = world.fixture().reference("pyrefly");
     q.artifact("python", vec![DocSpec::new("src/Q.py")]);
     world.publish(&world.write(&q)).unwrap();
     let captured = world.store.index_baseline().unwrap();
@@ -6239,7 +6240,7 @@ fn a_partly_released_import_revision_is_not_brought_back() {
         )
     });
     world.store.set_retention_clock_for_tests(1_000, 0);
-    let mut q = world.fixture().reference("scip-python");
+    let mut q = world.fixture().reference("pyrefly");
     q.artifact("python", vec![DocSpec::new("src/Q.py")]);
     world.publish(&world.write(&q)).unwrap();
     let (a, b) = definitions_docs();
@@ -8244,7 +8245,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 38);
+    assert_eq!(describe["data"]["toolVersion"], 44);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -8514,14 +8515,27 @@ fn rust_analyzer_artifact(world: &World) -> Vec<u8> {
     rust_analyzer_artifact_of(world, RUST_ANALYZER)
 }
 
+/// The version text the rust-analyzer pin names for the host's target, which is what that
+/// target's binary writes in `ToolInfo.version` (#1498).
+fn rust_analyzer_version() -> String {
+    trellis::scip_admission::pinned_producer_by_id("rust-analyzer")
+        .unwrap()
+        .version
+}
+
 fn rust_analyzer_artifact_of(world: &World, fixture: &str) -> Vec<u8> {
+    rust_analyzer_artifact_reporting(world, fixture, &rust_analyzer_version())
+}
+
+/// The fixture's artifact, its `ToolInfo.version` being `version`.
+fn rust_analyzer_artifact_reporting(world: &World, fixture: &str, version: &str) -> Vec<u8> {
     let mut index = scip::types::Index::new();
     let mut metadata = scip::types::Metadata::new();
     metadata.project_root = format!("file://{}", world.root.display());
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
+    tool.version = version.into();
     metadata.tool_info = Some(tool).into();
     index.metadata = Some(metadata).into();
     let mut bytes = index.write_to_bytes().unwrap();
@@ -8530,12 +8544,51 @@ fn rust_analyzer_artifact_of(world: &World, fixture: &str) -> Vec<u8> {
 }
 
 fn rust_analyzer_batch(world: &World) -> (PathBuf, String) {
+    rust_analyzer_batch_of(world, rust_analyzer_artifact(world))
+}
+
+fn rust_analyzer_batch_of(world: &World, artifact: Vec<u8>) -> (PathBuf, String) {
     let mut fixture = world.fixture().reference("rust-analyzer");
     let docs = fixture.paths("rust");
     assert_eq!(docs.len(), 2);
     let ordinal = fixture.artifact("rust", docs);
-    fixture.override_artifact_raw(ordinal, rust_analyzer_artifact(world));
+    fixture.override_artifact_raw(ordinal, artifact);
     world.write(&fixture)
+}
+
+/// #1498: a supplied rust-analyzer batch records the pin's version, the host target's. An
+/// artifact that reports the host target's text is admitted, on Linux as on the reference host.
+/// Another target's text is refused, in the artifact (`tool binding`) and in the descriptor
+/// (`producer profile pin`).
+#[test]
+fn a_rust_analyzer_batch_is_admitted_under_its_targets_pinned_version() {
+    let pin = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
+    let other = pin
+        .target_pins
+        .iter()
+        .map(|target| target.version.clone())
+        .find(|version| *version != pin.version)
+        .expect("another target's binary reports another text");
+
+    let world = rust_analyzer_world();
+    let descriptor = rust_analyzer_batch(&world);
+    assert_eq!(
+        descriptor_value(&descriptor)["producer"]["version"],
+        json!(pin.version)
+    );
+    world.admit(&descriptor).unwrap();
+
+    let crossed = rust_analyzer_artifact_reporting(&world, RUST_ANALYZER, &other);
+    let descriptor = rust_analyzer_batch_of(&world, crossed);
+    let error = expect_err(world.admit(&descriptor));
+    assert_eq!(detail(&error), "tool binding", "{error:#}");
+
+    let reporting_other = rust_analyzer_artifact_reporting(&world, RUST_ANALYZER, &other);
+    let written = rust_analyzer_batch_of(&world, reporting_other);
+    let descriptor = edit_descriptor(&written.0, |d| d["producer"]["version"] = json!(other));
+    let error = expect_err(world.admit(&descriptor));
+    assert_eq!(detail(&error), "producer profile pin", "{error:#}");
+    assert!(world.stage_dirs().is_empty());
 }
 
 /// The staged publication of `descriptor` under `limits`, checked identical to the in-memory
@@ -8971,7 +9024,7 @@ fn python_direct_and_constructor_calls_expand_the_call_graph() {
         .symbol(&record, 7, &[])
         .symbol(&save, 26, &[])
         .symbol(&helper, 17, &[]);
-    let mut fixture = world.fixture().reference("scip-python");
+    let mut fixture = world.fixture().reference("pyrefly");
     fixture.artifact("python", vec![lib_doc, main_doc]);
     let descriptor = world.write(&fixture);
     let (pin, admitted, _) = world.publish(&descriptor).unwrap();
@@ -10697,6 +10750,25 @@ forbid = [{{ calls = "helper" }}]
                             }
                         }
                     }
+                }
+                // #1376: the fixture's roles select declarations by name, so each is
+                // conditional; it has no layers, so the path is in none.
+                "trellis_rules_for" => {
+                    let reply = mcp.success(name, json!({"schemaVersion":1,"paths":[path]}));
+                    assert_eq!(reply["evidenceBasis"], basis, "{reply}");
+                    let governed = &reply["data"]["paths"][0];
+                    assert_eq!(governed["indexed"], true, "{reply}");
+                    assert_eq!(governed["language"], language);
+                    assert!(governed["layer"].is_null());
+                    assert_eq!(
+                        governed["roles"],
+                        json!([
+                            {"role":"entry","conditional":true,
+                                "forEach":["entry-must-not-call-helper"],"targetOf":[]},
+                            {"role":"helper","conditional":true,"forEach":[],
+                                "targetOf":["entry-must-not-call-helper"]},
+                        ])
+                    );
                 }
                 _ => panic!("advertised MCP tool has no real-import contract case: {name}"),
             }
@@ -13283,7 +13355,7 @@ fn rust_targets_batch(
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
+    tool.version = rust_analyzer_version();
     metadata.tool_info = Some(tool).into();
     let mut header = scip::types::Index::new();
     header.metadata = Some(metadata).into();
@@ -13859,7 +13931,7 @@ fn rust_packages_batch(world: &World, rename: &dyn Fn(&str, &str) -> String) -> 
     metadata.text_document_encoding = protobuf::EnumOrUnknown::from_i32(1);
     let mut tool = scip::types::ToolInfo::new();
     tool.name = "rust-analyzer".into();
-    tool.version = "1.99.1 (58cf8f9c 2026-10-13)".into();
+    tool.version = rust_analyzer_version();
     metadata.tool_info = Some(tool).into();
     let mut header = scip::types::Index::new();
     header.metadata = Some(metadata).into();
@@ -15300,4 +15372,136 @@ fn corrupt_retained_proof_takes_the_typed_path() {
             assert!(world.store.recovery_pending_for_tests());
         }
     }
+}
+
+/// The rules file of the #1266 real-producer cases: every file of `root` is one layer
+/// whose files may not call each other.
+const QUIET_RULES: &str = "version = 1\n[layers.l]\norder = 1\npaths = [\"src/**\"]\n[[access_rules]]\nid = \"quiet\"\nselect = [{ layer = \"l\" }]\nwithin = \"forbid_calls\"\n";
+
+/// The call sites of the production edge from `source` to `destination` at `pin`.
+fn edge_calls(world: &World, pin: IndexPin, source: &str, destination: &str) -> u64 {
+    let response = world.store.evidence_response().unwrap();
+    let references = response
+        .architecture_response("references", &json!({"expectedBasis":pin}), &mut || Ok(()))
+        .unwrap();
+    let references = response.finish(references).unwrap();
+    references["production"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["source"]["path"] == source && edge["target"]["path"] == destination)
+        .map_or(0, |edge| edge["kindCounts"]["call"].as_u64().unwrap())
+}
+
+/// `rules check` at `pin`: the `quiet` instances as (source, destination, status), and the
+/// number of calls the access limitation says were not judged.
+fn quiet_check(world: &World, pin: IndexPin) -> (Vec<(String, String, String)>, String) {
+    let response = world.store.evidence_response().unwrap();
+    let check = response
+        .architecture_response("check", &json!({"expectedBasis":pin}), &mut || Ok(()))
+        .unwrap();
+    let check = response.finish(check).unwrap();
+    let mut rows: Vec<_> = check["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["rule"] == "quiet")
+        .map(|row| {
+            (
+                row["target"]["path"].as_str().unwrap().to_owned(),
+                row["destination"]["path"].as_str().unwrap().to_owned(),
+                row["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    rows.sort();
+    let limitation = check["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.starts_with("Access rules:"))
+        .unwrap()
+        .to_owned();
+    (rows, limitation)
+}
+
+// Real rust-analyzer 1.99.1 output for `tests/fixtures/scip-rust-analyzer-inheritance/workspace`,
+// metadata dropped as for `RUST_ANALYZER` (#1266): `impl T for X` in its own file, and an
+// inherent `impl X` method calling T's provided method and a free function.
+const RUST_ANALYZER_INHERITANCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/scip-rust-analyzer-inheritance"
+);
+
+/// #1266 with real rust-analyzer bindings: the call to the provided method of a trait that
+/// `impl T for X` gives the caller's type is exempt, and the call to a free function in
+/// another file of the layer deviates.
+#[test]
+fn real_rust_analyzer_inherited_trait_method_is_exempt_within_a_layer() {
+    let world = world(|root| {
+        copy_tree(
+            &Path::new(RUST_ANALYZER_INHERITANCE).join("workspace"),
+            root,
+        );
+        fs::create_dir_all(root.join(".trellis")).unwrap();
+        fs::write(root.join(".trellis/rules.toml"), QUIET_RULES).unwrap();
+    });
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    let docs = fixture.paths("rust");
+    let ordinal = fixture.artifact("rust", docs);
+    fixture.override_artifact_raw(
+        ordinal,
+        rust_analyzer_artifact_of(&world, RUST_ANALYZER_INHERITANCE),
+    );
+    let (pin, admitted, _) = world.publish(&world.write(&fixture)).unwrap();
+    drop(admitted);
+    // The bound call to the provided method is an edge's call, and it is exempt.
+    assert_eq!(edge_calls(&world, pin, "src/l/y.rs", "src/l/t.rs"), 1);
+    let (rows, limitation) = quiet_check(&world, pin);
+    assert_eq!(
+        rows,
+        [(
+            "src/l/y.rs".to_owned(),
+            "src/l/f.rs".to_owned(),
+            "deviates".to_owned()
+        )],
+        "{limitation}"
+    );
+    assert!(
+        limitation.starts_with("Access rules: 0 unresolved references and 0 calls"),
+        "{limitation}"
+    );
+}
+
+/// #1266 with real scip-typescript 0.4.0 bindings: `this.m()` inherited from the base class
+/// is exempt, and the call to a free function in another file of the layer deviates.
+#[test]
+fn real_scip_typescript_inherited_method_is_exempt_within_a_layer() {
+    let files = ["src/base.ts", "src/util.ts", "src/a.ts"];
+    let (world, _) = real_fixture_world("issue1266-typescript-inheritance", &files);
+    fs::create_dir_all(world.root.join(".trellis")).unwrap();
+    fs::write(world.root.join(".trellis/rules.toml"), QUIET_RULES).unwrap();
+    let (pin, _) = publish_real_fixture_as(
+        &world,
+        "issue1266-typescript-inheritance",
+        &files,
+        "typescript",
+    );
+    // The bound `this.m()` is an edge's call, and it is exempt.
+    assert_eq!(edge_calls(&world, pin, "src/a.ts", "src/base.ts"), 1);
+    let (rows, limitation) = quiet_check(&world, pin);
+    assert_eq!(
+        rows,
+        [(
+            "src/a.ts".to_owned(),
+            "src/util.ts".to_owned(),
+            "deviates".to_owned()
+        )],
+        "{limitation}"
+    );
+    assert!(
+        limitation.starts_with("Access rules: 0 unresolved references and 0 calls"),
+        "{limitation}"
+    );
 }

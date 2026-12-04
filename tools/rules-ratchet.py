@@ -13,7 +13,27 @@ Only first-party references are counted. `rules check` gives every instance a
 `destination`: a native module, null when the reference is unresolved, or
 `{kind: "externalPackage", ...}` for a standard-library or external package. Instances
 with an `externalPackage` destination are left out of every figure, so a new
-`import json` in a tool changes nothing here.
+`import json` in a tool changes nothing here. The exception is an access rule's instance
+(#1266): it judges which sources may use a package, so it is counted with its package.
+So is a Cargo dependency declaration (#1269), a `$declarations` instance or a
+`declare_only_in` access rule's: it judges which workspace members may declare a package.
+Its source is the member's crate-root file and it has no references, so a new one fails
+as a new deviating pair and raises `deviatingPairs`. A gone one is lost coverage only when a
+Cargo manifest it needs newly proves nothing. It needs the root manifest and the manifests
+its package's descriptor cites, which the record keeps once a package
+(`declarationManifestsByPackage`); the measurement has `unprovedManifests` from rules check.
+A package whose descriptor cites none is recorded as null: any newly unproved manifest
+counts, as it does for a package the record does not list.
+
+A pair of `$layers` is its source path and its destination path. A pair of any other rule
+(#1266) is kept apart, in maps keyed by its rule, then its source path, then its
+destination as JSON (`null` for a declaration rule): no `$layers` pair and no other rule's
+pair can share its identity. So a `$layers` deviation and an access-rule deviation on one
+file pair are two pairs. A `$unassigned` instance (#1267), a production file no layer
+covers under `[layer_policy] unassigned = "forbid"`, is such a pair too: its rule, its
+file's path and `null`, with no references. A new one fails as a new deviating pair and
+raises `deviatingPairs`; it never adds deviating references, and a gone one is a notice,
+never lost coverage.
 
 The run fails when deviating pairs, deviating references, partial files or unlayered
 files rise above the record, and when a deviating pair is measured that the record does
@@ -34,6 +54,16 @@ is not that signal, since declaration-rule instances have none. Every reference 
 unknown, so without this figure a file left out of the layers is only a rise in unknown
 references. The failure names each such file.
 
+A pair of a `within = "forbid_calls"` access rule (#1266), a row of a rule other than
+`$layers` whose source and destination layers are one layer, counts only the calls the
+rule judged. A call that becomes unproven, for example because its binding went stale,
+leaves the pair without becoming an unknown reference. So the record also keeps, for the
+source file of each such pair, the number of production calls a `within` rule did not
+judge, from the payload's `unjudgedCalls` (#1475). A pair of a rule other than `$layers`
+whose count fell, or that is gone, while that number rose for its source file is lost
+coverage too, by the same per-pair rule; any other change in it is a notice. Like the
+unknown references, it compares counts and does not prove it is the same call.
+
 Excepted pairs, the pairs a reviewed `[[exceptions]]` entry of `.trellis/rules.toml`
 approves, are in no total, but their source files are checked for lost coverage too
 (#1211): the record keeps the references of each excepted pair whose status is
@@ -50,7 +80,7 @@ file's aggregate, so splitting, merging or renaming a file moves pair counts wit
 changing what is known.
 
 `--update` refuses to rewrite the record from a measurement that is lost coverage by
-that per-pair rule, unless `--accept-unknown-rise` is given. It prints the
+that per-pair rule (unknown references or calls not judged), unless `--accept-unknown-rise` is given. It prints the
 unknown-reference change either way.
 
 A bare JavaScript import of a Node builtin (`node:crypto`, `crypto`) or of a package
@@ -110,14 +140,35 @@ KEYS = (*RATCHETED, "comparablePairs", "conformingPairs", "unknownPairs")
 # and the unknown references from each source file, as {source path: references}. The
 # record keeps the last only for the sources of its deviating and excepted pairs.
 BY_PAIR, EXCEPTED = "deviatingReferencesByPair", "exceptedReferencesByPair"
+# The same for every rule other than `$layers` (#1266), as
+# {rule: {source path: {destination JSON: references}}}.
+BY_RULE, EXCEPTED_RULE = "deviatingReferencesByRule", "exceptedReferencesByRule"
+RULE_MAPS = {BY_PAIR: BY_RULE, EXCEPTED: EXCEPTED_RULE}
 BY_SOURCE = "unknownReferencesBySource"
+# #1269: the reserved rule of a Cargo dependency declaration of a denied package.
+DECLARATIONS = "$declarations"
+# #1475: the production calls a `within` access rule did not judge, from each source file,
+# as {source path: calls}. A measurement has every source file the payload's
+# `unjudgedCalls` names; the record keeps the sources of its `within` pairs (WITHIN), and
+# only those.
+UNJUDGED = "unjudgedCallsBySource"
+WITHIN = "withinSources"
+# #1269: the paths of the captured Cargo manifests whose declarations rules check could not
+# judge, from its `unprovedManifests`. The record keeps the list only when it is not empty.
+UNPROVED = "unprovedManifests"
+# #1269: the Cargo manifests the declaration pairs of each package need, besides the root
+# manifest, which every one needs: {destination JSON: [manifest paths] or null}, the manifests
+# the package's descriptor cites (the declaring members' own among them), recorded once a
+# package. null, or a package not listed, means no manifest was cited: any newly unproved
+# manifest may be one. Kept only when there is one.
+NEEDS = "declarationManifestsByPackage"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
 # The pair maps the per-pair lost-coverage rule reads, each with how a line names it.
 PAIR_MAPS = ((BY_PAIR, "deviating references", ""),
              (EXCEPTED, "excepted references", " (excepted)"))
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 # What the record's figures count and how they were measured, written into the record
 # so it can be read without this script.
 DESCRIPTION = {
@@ -125,7 +176,9 @@ DESCRIPTION = {
                   "not an externalPackage: first-party sources to first-party or "
                   "unresolved destinations. Standard-library and external packages are "
                   "not counted, including bare JavaScript imports of Node builtins "
-                  "and of packages the nearest package.json declares (#1088). Nor are "
+                  "and of packages the nearest package.json declares (#1088), except "
+                  "in an access rule's instance (#1266) and a Cargo dependency "
+                  "declaration's (#1269), which are counted. Nor are "
                   "the instances whose source is one of the twelve synthetic cohort "
                   "templates, tools/synthetic-cohorts/templates/{small,medium,large}/"
                   "{java.java,javascript.js,python.py,rust.rs}: they are fixtures, not "
@@ -134,17 +187,35 @@ DESCRIPTION = {
             "unlayeredFiles is above this record, or when it measures a deviating pair "
             "that is not in deviatingReferencesByPair. It also fails as lost coverage, decided per "
             "pair: a pair in deviatingReferencesByPair or exceptedReferencesByPair "
-            "(source path, then destination path) has fewer references than that map "
+            "(source path, then destination path), or a pair of another rule in "
+            "deviatingReferencesByRule or exceptedReferencesByRule (rule, then source "
+            "path, then the destination as JSON, #1266), has fewer references than that map "
             "records for it, or is gone from it, while its source file has more "
-            "unknown references than unknownReferencesBySource records for it. Any "
-            "other rise in unknown references is a notice, and so is any other change "
+            "unknown references than unknownReferencesBySource records for it, or, for "
+            "a pair of a rule other than $layers, more calls a within = \"forbid_calls\" "
+            "access rule did not judge than unjudgedCallsBySource records for it (#1475). "
+            "A pair whose destination is an endpoint (#1273) is lost coverage too when "
+            "the source file of another recorded pair of its rule and endpoint has more "
+            "unknown references than recorded. "
+            "A Cargo dependency declaration's pair (a package destination with no "
+            "references, #1269) that is gone while a Cargo manifest it needs, the root "
+            "manifest or one declarationManifestsByPackage records for its package (any, "
+            "when the package has null or no entry), is in the unprovedManifests of rules "
+            "check and not in this record's is lost coverage too. "
+            "Any other rise in unknown references is a notice, and so is any other change "
             "in an excepted pair, a new one included. unknownReferences is the sum of "
             "referenceCount over the population's instances with status unknown that "
             "are not excepted; exceptedReferencesByPair is that sum for each excepted "
             "instance with status deviates, a pair a reviewed exception in "
             ".trellis/rules.toml approves, which no total counts; "
             "unknownReferencesBySource is the unknown sum for each source file of a "
-            "recorded deviating or excepted pair. unlayeredFiles is the number of the "
+            "recorded deviating or excepted pair, with the production client calls an "
+            "endpoint access rule could not resolve from it, from the "
+            "unresolvedEndpointCalls of rules check (#1273). unjudgedCallsBySource is, for each "
+            "source file of a recorded pair of a within rule (a rule other than $layers "
+            "whose source and destination layers are one layer), the number of its "
+            "production calls a within rule did not judge, from the unjudgedCalls of "
+            "rules check. unlayeredFiles is the number of the "
             "population's source files that the payload's unassigned list names, files "
             "no layer of .trellis/rules.toml covers (#1393). Pairs are compared by path "
             "and renames are not detected: a deviating pair whose source or "
@@ -232,9 +303,59 @@ def run(argv, timeout=None, **options):
 
 def is_external(row):
     """Whether the instance's destination is a standard-library or external package,
-    by the tool's own typed destination (the closed union in docs/rules.md)."""
+    by the tool's own typed destination (the closed union in docs/rules.md), and it is not
+    an access rule's instance, which is counted with its package (#1266)."""
     destination = row["destination"]
-    return destination is not None and destination.get("kind") == "externalPackage"
+    return (destination is not None and destination.get("kind") == "externalPackage"
+            and row["rule"].startswith("$") and row["rule"] != DECLARATIONS)
+
+
+def destination_json(row):
+    """A rule other than `$layers`'s destination key (#1266): its portable destination as
+    JSON with sorted keys, `{language, path}` for a module, the package tuple for a package,
+    `{kind, method, pathTemplate}` for an endpoint (#1273) and `null` for a declaration
+    rule."""
+    destination = row["destination"]
+    if destination is None:
+        portable = None
+    elif destination.get("kind") == "externalPackage":
+        portable = {key: destination[key]
+                    for key in ("kind", "language", "package", "standardLibrary")}
+    elif destination.get("kind") == "endpoint":
+        portable = {key: destination[key] for key in ("kind", "method", "pathTemplate")}
+    else:
+        portable = {"language": destination["language"], "path": destination["path"]}
+    return json.dumps(portable, sort_keys=True, separators=(",", ":"))
+
+
+def is_within(row):
+    """Whether the instance is a `within` access rule's (#1266): a rule other than `$layers`
+    whose source and destination are in one layer."""
+    destination = row["destination"]
+    return (not row["rule"].startswith("$") and row["sourceLayer"] is not None
+            and row["sourceLayer"] == row.get("destinationLayer")
+            and destination is not None and destination.get("kind") != "externalPackage")
+
+
+def is_resource(pair):
+    """Whether a pair's destination is a resource (#1273): an endpoint, whose deviation is
+    shared by every owner of it."""
+    # `destination_json` sorts keys, so an endpoint's key starts with its kind.
+    return len(pair) == 3 and pair[2].startswith('{"kind":"endpoint",')
+
+
+def source_of(pair):
+    """A pair's source path: `(source, destination)` for `$layers`, and
+    `(rule, source, destination)` for any other rule."""
+    return pair[0] if len(pair) == 2 else pair[1]
+
+
+def label(pair):
+    """How a line names a pair."""
+    if len(pair) == 2:
+        return f"{pair[0]} -> {pair[1]}"
+    rule, source, destination = pair
+    return f"{source} -> {destination} [rule {rule}]"
 
 
 # The synthetic cohort templates (owner ruling 2026-11-19, #1236): fixtures the cohort
@@ -274,14 +395,31 @@ def summarize(payload):
                   if each.get("kind") != "externalPackage"}
     unlayered = sorted({row["target"]["path"] for row in first_party} & unassigned)
     by_pair, by_excepted, by_source = {}, {}, {}
-    for rows, into in ((deviating, by_pair), (excepted, by_excepted)):
+    by_rule, by_excepted_rule = {}, {}
+    for rows, into, into_rule in ((deviating, by_pair, by_rule),
+                                  (excepted, by_excepted, by_excepted_rule)):
         for row in rows:
-            destinations = into.setdefault(row["target"]["path"], {})
-            destination = row["destination"]["path"]
+            if row["rule"] == "$layers":
+                destinations = into.setdefault(row["target"]["path"], {})
+                destination = row["destination"]["path"]
+            else:
+                destinations = into_rule.setdefault(row["rule"], {}).setdefault(
+                    row["target"]["path"], {})
+                destination = destination_json(row)
             destinations[destination] = destinations.get(destination, 0) + row["referenceCount"]
     for row in unknown:
         source = row["target"]["path"]
         by_source[source] = by_source.get(source, 0) + row["referenceCount"]
+    # #1273: a production client call an endpoint access rule could not resolve is unknown
+    # evidence of its source too, so an endpoint pair that falls as its call becomes
+    # unreadable or unmatched is lost coverage. It is no instance, so it is not in the totals.
+    for entry in payload.get("unresolvedEndpointCalls", []):
+        source = entry["target"]["path"]
+        by_source[source] = by_source.get(source, 0) + entry["calls"]
+    unjudged = {}
+    for entry in payload["unjudgedCalls"]:
+        source = entry["target"]["path"]
+        unjudged[source] = unjudged.get(source, 0) + entry["calls"]
     return {
         "deviatingPairs": len(deviating),
         "deviatingReferences": sum(row["referenceCount"] for row in deviating),
@@ -293,9 +431,47 @@ def summarize(payload):
         "unknownPairs": len(unknown),
         BY_PAIR: by_pair,
         EXCEPTED: by_excepted,
+        BY_RULE: by_rule,
+        EXCEPTED_RULE: by_excepted_rule,
         BY_SOURCE: by_source,
+        UNJUDGED: unjudged,
+        WITHIN: sorted({row["target"]["path"] for row in (*deviating, *excepted)
+                        if is_within(row)}),
         UNLAYERED: unlayered,
+        UNPROVED: sorted({entry["path"] for entry in payload.get(UNPROVED, [])}),
+        NEEDS: declaration_manifests(payload, (*deviating, *excepted)),
     }, (len(instances) - len(internal), len(internal) - len(first_party))
+
+
+def declaration_manifests(payload, rows):
+    """{destination JSON: [manifest paths] or None} for the packages of the declaration rows
+    among `rows` (#1269): the manifests each package's descriptor cites, once a package, or
+    None when it cites none. The root manifest is implied."""
+    cited = {}
+    for package in payload.get("externalPackages", []):
+        identity = package["identity"]
+        key = destination_json({"destination": identity})
+        cited.setdefault(key, set()).update(
+            item["path"] for item in package.get("evidence", []) if item.get("kind") == "manifest")
+    needs = {}
+    for row in rows:
+        destination = row["destination"]
+        if (row["rule"] == "$layers" or row["referenceCount"] != 0 or destination is None
+                or destination.get("kind") != "externalPackage"):
+            continue
+        key = destination_json(row)
+        if key in needs:
+            continue
+        # Each package's list is sorted once, whatever number of its pairs.
+        paths = cited.get(key)
+        PREREQUISITE_VISITS[0] += len(paths or ())
+        needs[key] = sorted(paths) if paths else None
+    return dict(sorted(needs.items()))
+
+
+# #1269: the cited manifest paths the prerequisite bookkeeping visits, counted so a test can
+# show it stays linear in the members sharing a package.
+PREREQUISITE_VISITS = [0]
 
 
 DEVIATIONS = ("deviatingPairs", "deviatingReferences")
@@ -303,10 +479,27 @@ DEVIATIONS = ("deviatingPairs", "deviatingReferences")
 
 def pairs(figures, key=BY_PAIR):
     """The deviating pairs, or with `key` EXCEPTED the excepted ones, as
-    {(source, destination): references}."""
-    return {(source, destination): references
-            for source, destinations in figures[key].items()
-            for destination, references in destinations.items()}
+    {(source, destination): references} for `$layers` and
+    {(rule, source, destination): references} for any other rule (#1266)."""
+    found = {(source, destination): references
+             for source, destinations in figures[key].items()
+             for destination, references in destinations.items()}
+    found.update({(rule, source, destination): references
+                  for rule, sources in figures.get(RULE_MAPS[key], {}).items()
+                  for source, destinations in sources.items()
+                  for destination, references in destinations.items()})
+    return found
+
+
+def pair_sources(figures):
+    """The source paths of every deviating and excepted pair."""
+    return {source_of(pair) for key in (BY_PAIR, EXCEPTED) for pair in pairs(figures, key)}
+
+
+def within_sources(figures):
+    """The source paths of the `within` pairs: a measurement names them, and a record
+    keeps the calls not judged of exactly those."""
+    return set(figures[WITHIN]) if WITHIN in figures else set(figures[UNJUDGED])
 
 
 def recorded(figures):
@@ -316,28 +509,95 @@ def recorded(figures):
     maps = {key: {source: dict(sorted(destinations.items()))
                   for source, destinations in sorted(figures[key].items())}
             for key in (BY_PAIR, EXCEPTED)}
-    sources = sorted({*maps[BY_PAIR], *maps[EXCEPTED]})
+    for key in (BY_RULE, EXCEPTED_RULE):
+        maps[key] = {rule: {source: dict(sorted(destinations.items()))
+                            for source, destinations in sorted(sources.items())}
+                     for rule, sources in sorted(figures.get(key, {}).items())}
+    sources = sorted(pair_sources(figures))
+    unproved = {key: figures[key] for key in (UNPROVED, NEEDS) if figures.get(key)}
     return {**{key: figures[key] for key in KEYS}, **maps,
-            BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources}}
+            BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources},
+            UNJUDGED: {source: figures[UNJUDGED].get(source, 0)
+                       for source in sorted(within_sources(figures))},
+            **unproved}
 
 
 def lost_coverage(record, measured):
     """Spec G1's lost coverage, one line per pair: a recorded deviating or excepted pair
     with fewer references, or gone, whose source file has more unknown references than
-    recorded. The check reports observed references, not absence, and these counts are
-    what a reference that became unresolvable looks like; they do not prove it is the
-    same reference."""
+    recorded, or, for a pair of a rule other than `$layers`, more calls a `within` rule
+    did not judge (#1475). The check reports observed references, not absence, and these
+    counts are what a reference that became unresolvable, or a call that became
+    unproven, looks like; they do not prove it is the same reference."""
     lines = []
+    # #1269: the manifests that newly prove nothing.
+    newly = set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))
+    needs = record.get(NEEDS, {})
+
+    lost_by_package = {}
+
+    def lost_prerequisites(pair):
+        """The newly unproved manifests a gone declaration pair needs: the root manifest,
+        and its package's recorded manifests, or any when none is recorded. Nothing is read
+        when no manifest newly proves nothing, and each package is computed once."""
+        if not newly:
+            return set()
+        package = pair[2]
+        if package not in lost_by_package:
+            cited = needs.get(package)
+            if cited is None:
+                lost_by_package[package] = newly
+            else:
+                PREREQUISITE_VISITS[0] += len(cited)
+                lost_by_package[package] = newly & {"Cargo.toml", *cited}
+        return lost_by_package[package]
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
-        for (source, destination), references in pairs(record, key).items():
-            before, after = record[BY_SOURCE][source], measured[BY_SOURCE].get(source, 0)
-            if now.get((source, destination), 0) < references and after > before:
-                lines.append(f"{source} -> {destination}{mark}: {what} recorded "
-                             f"{references}, measured {now.get((source, destination), 0)}; "
-                             f"unknown references from {source}: recorded {before}, "
-                             f"measured {after} ({after - before:+d})")
+        was = pairs(record, key)
+        for pair, references in was.items():
+            source = source_of(pair)
+            lost = set()
+            if is_declaration_pair(pair, references) and pair not in now:
+                lost = lost_prerequisites(pair)
+            if now.get(pair, 0) >= references and not lost:
+                continue
+            reasons = []
+            if lost:
+                reasons.append("Cargo manifests it needs newly prove nothing: "
+                               + ", ".join(sorted(lost)))
+            # #1273: a resource pair also loses coverage through any other recorded owner of
+            # the same resource under the same rule, whose deviation it shares.
+            sources = [source]
+            if is_resource(pair):
+                sources += sorted({other[1] for other in was
+                                   if len(other) == 3 and other[0] == pair[0]
+                                   and other[2] == pair[2] and other[1] != source})
+            for owner in sources:
+                before = record[BY_SOURCE].get(owner, 0)
+                after = measured[BY_SOURCE].get(owner, 0)
+                if after > before:
+                    reasons.append(f"unknown references from {owner}: recorded {before}, "
+                                   f"measured {after} ({after - before:+d})")
+            if len(pair) == 3 and source in record[UNJUDGED]:
+                before = record[UNJUDGED][source]
+                after = measured[UNJUDGED].get(source, 0)
+                if after > before:
+                    reasons.append(f"calls not judged from {source}: recorded {before}, "
+                                   f"measured {after} ({after - before:+d})")
+            if reasons:
+                lines.append(f"{label(pair)}{mark}: {what} recorded "
+                             f"{references}, measured {now.get(pair, 0)}; "
+                             + "; ".join(reasons))
     return lines
+
+
+def is_declaration_pair(pair, references):
+    """Whether a recorded pair is a Cargo dependency declaration's (#1269): a rule other than
+    `$layers`, a package destination and no references, which no reference edge has."""
+    if len(pair) != 3 or references != 0:
+        return False
+    destination = json.loads(pair[2])
+    return isinstance(destination, dict) and destination.get("kind") == "externalPackage"
 
 
 def unknown_change(record, measured):
@@ -362,9 +622,9 @@ def compare(record, measured):
 
     before, now = pairs(record), pairs(measured)
     rises = [change(key) for key in DEVIATIONS if measured[key] > record[key]]
-    rises += [f"new deviating pair: {source} -> {destination} ({references} references)"
-              for (source, destination), references in sorted(now.items())
-              if (source, destination) not in before]
+    rises += [f"new deviating pair: {label(pair)} ({references} references)"
+              for pair, references in sorted(now.items())
+              if pair not in before]
     partial = measured["partialFiles"] > record["partialFiles"]
     unlayered = measured["unlayeredFiles"] > record["unlayeredFiles"]
     lost = lost_coverage(record, measured)
@@ -384,7 +644,8 @@ def compare(record, measured):
         if lost:
             lines.append("rules ratchet FAILED: the comparison population lost coverage: "
                          "fewer deviating or excepted references in a pair on more "
-                         "unknown references from its source file")
+                         "unknown references, or more calls not judged, from its source "
+                         "file")
             lines += [f"  {line}" for line in lost]
         lines.append("  Remove the added deviation, map the file to a layer or restore the "
                      "coverage. A reviewed re-baseline or exception updates the record "
@@ -395,19 +656,29 @@ def compare(record, measured):
         lines += [f"  {change(key)}" for key in KEYS if measured[key] != record[key]]
         for key, what, mark in PAIR_MAPS:
             was, measured_pairs = pairs(record, key), pairs(measured, key)
-            lines += [f"  {source} -> {destination}{mark}: {what} recorded "
-                      f"{was.get((source, destination), 0)}, measured {references}"
-                      for (source, destination), references in sorted(
+            # A pair with no references, a `$unassigned` file's (#1267), changes only by
+            # being there or not, so a pair on one side only is named whatever its count.
+            lines += [f"  {label(pair)}{mark}: {what} recorded "
+                      f"{was.get(pair, 0)}, measured {references}"
+                      + ("" if was.get(pair, 0) != references
+                         else " (gone)" if pair in was else " (new)")
+                      for pair, references in sorted(
                           {**{pair: 0 for pair in was}, **measured_pairs}.items())
-                      if was.get((source, destination), 0) != references]
+                      if was.get(pair, 0) != references
+                      or (pair in was) != (pair in measured_pairs)]
         lines += [f"  unknown references from {source}: recorded {references}, measured "
                   f"{measured[BY_SOURCE].get(source, 0)}"
                   for source, references in record[BY_SOURCE].items()
                   if measured[BY_SOURCE].get(source, 0) != references]
+        lines += [f"  calls not judged from {source}: recorded {calls}, measured "
+                  f"{measured[UNJUDGED].get(source, 0)}"
+                  for source, calls in record[UNJUDGED].items()
+                  if measured[UNJUDGED].get(source, 0) != calls]
         if measured["unknownReferences"] > record["unknownReferences"]:
             lines.append(f"  NOTICE: unknown references rose; {unknown_change(record, measured)}. "
                          "Not a failure: no deviating or excepted pair with fewer "
-                         "references has more unknown references from its source file.")
+                         "references has more unknown references, or more calls not "
+                         "judged, from its source file.")
         return "lower", lines + [f"  Update it: {UPDATE}"]
     return "equal", ["rules ratchet: " + ", ".join(f"{key} {measured[key]}" for key in KEYS)]
 
@@ -423,12 +694,13 @@ def update_refusal(previous, measured, accept_unknown_rise):
         return False, lines
     if accept_unknown_rise:
         return False, lines + ["rules ratchet: recording fewer deviating references on more "
-                               f"unknown references from the same source file, as {ACCEPT} asks",
+                               "unknown references, or more calls not judged, from the same "
+                               f"source file, as {ACCEPT} asks",
                                *(f"  {line}" for line in lost)]
     return True, lines + [
         "rules ratchet FAILED: the record was not rewritten: a deviating or excepted pair "
         "has fewer references than recorded while its source file has more unknown "
-        "references",
+        "references, or more calls not judged",
         *(f"  {line}" for line in lost),
         f"  If the rise in unknown references is reviewed and accepted: {UPDATE} {ACCEPT}"]
 
@@ -447,8 +719,26 @@ def read_record(path):
             or any(not isinstance(record.get(key), dict)
                    or not all(counts(destinations) for destinations in record[key].values())
                    for key in (BY_PAIR, EXCEPTED))
+            or any(not isinstance(record.get(key), dict)
+                   or not all(isinstance(sources, dict)
+                              and all(counts(destinations) for destinations in sources.values())
+                              for sources in record[key].values())
+                   for key in (BY_RULE, EXCEPTED_RULE))
             or not counts(record.get(BY_SOURCE))
-            or set(record[BY_SOURCE]) != {*record[BY_PAIR], *record[EXCEPTED]}):
+            or set(record[BY_SOURCE]) != pair_sources(record)
+            or not counts(record.get(UNJUDGED))
+            or not set(record[UNJUDGED]) <= {source_of(pair) for key in (BY_PAIR, EXCEPTED)
+                                             for pair in pairs(record, key)
+                                             if len(pair) == 3}
+            or not (UNPROVED not in record
+                    or (isinstance(record[UNPROVED], list) and record[UNPROVED]
+                        and all(isinstance(path, str) for path in record[UNPROVED])))
+            or not (NEEDS not in record
+                    or (isinstance(record[NEEDS], dict) and record[NEEDS]
+                        and all(paths is None or (isinstance(paths, list) and paths
+                                                  and all(isinstance(path, str)
+                                                          for path in paths))
+                                for paths in record[NEEDS].values())))):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")
     return record
@@ -637,7 +927,7 @@ def main():
     parser.add_argument(ACCEPT, action="store_true",
                         help="with --update: rewrite the record although a deviating or "
                              "excepted pair has fewer references on more unknown "
-                             "references from its source file")
+                             "references, or more calls not judged, from its source file")
     parser.add_argument("--require-producers", action="store_true",
                         help="fail (exit 3) when a producer is not ready, instead of "
                              "printing a notice and exiting 0")

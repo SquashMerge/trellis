@@ -73,6 +73,7 @@ fn head(native: &str, revision: u64, names: &[&str]) -> AutoRunHead {
             .iter()
             .map(|name| ((*name).to_owned(), true))
             .collect(),
+        deltas: BTreeMap::new(),
     }
 }
 
@@ -189,6 +190,75 @@ fn future_or_none(deadline: Option<Instant>, now: Instant) {
 }
 
 // --- decide() ---
+
+/// A head where `producer`'s selection names a delta with `deltas` on a base that ended at
+/// `ended_ms` (#1416), and no head change makes it due.
+fn delta_head(producer: &str, deltas: i64, ended_ms: Option<u64>) -> AutoRunHead {
+    let mut head = head("h1", 1, &[]);
+    head.deltas.insert(
+        producer.to_owned(),
+        crate::store::DeltaReconcile {
+            deltas_on_base: deltas,
+            base_run: Some("0".repeat(32)),
+            base_finished_at_ms: ended_ms,
+        },
+    );
+    head
+}
+
+/// #1416 reconciliation: a selected delta's base is due a full run once it is 24 hours old,
+/// with no head change; the owner wakes for that deadline, and the start is a full run.
+#[test]
+fn a_selected_delta_base_is_due_a_full_run_after_24_hours() {
+    let base = Instant::now();
+    let mut s = ready(&[ALPHA], base);
+    let day = crate::store::RECONCILE_BASE_AGE.as_secs();
+    // The base ended 100 s before NOW_MS.
+    s.set_head(delta_head(ALPHA, 1, Some(NOW_MS - 100_000)), base);
+    let early = at(&mut s, &live(), base, 10);
+    assert_eq!(early.action, Action::None);
+    assert_eq!(early.statuses[ALPHA].state, AutoState::Idle);
+    assert_eq!(early.next_deadline, Some(base + secs(day - 100)));
+    assert!(!s.head.as_ref().unwrap().full_due(ALPHA, NOW_MS + 10_000));
+    let due = at(&mut s, &live(), base, day - 100);
+    assert_eq!(due.action, Action::Start(ALPHA.into()));
+    assert!(
+        s.head
+            .as_ref()
+            .unwrap()
+            .full_due(ALPHA, NOW_MS + (day - 100) * 1000)
+    );
+}
+
+/// #1416 reconciliation: 50 deltas on the base make a full run due; an unreadable base run
+/// counts as old. Without a selected delta, a full selection is never due by age or count.
+#[test]
+fn delta_count_and_unknown_base_age_make_a_full_run_due() {
+    let base = Instant::now();
+    for (deltas, ended, due) in [
+        (49, Some(NOW_MS), false),
+        (50, Some(NOW_MS), true),
+        (1, None, true),
+    ] {
+        let mut s = ready(&[ALPHA], base);
+        s.set_head(delta_head(ALPHA, deltas, ended), base);
+        let decision = at(&mut s, &live(), base, 10);
+        let expected = if due {
+            Action::Start(ALPHA.into())
+        } else {
+            Action::None
+        };
+        assert_eq!(
+            decision.action, expected,
+            "{deltas} deltas, ended {ended:?}"
+        );
+    }
+    let mut s = ready(&[ALPHA], base);
+    s.set_head(head("h1", 1, &[]), base);
+    let decision = at(&mut s, &live(), base, 10 * 24 * 3600);
+    assert_eq!(decision.action, Action::None);
+    assert_eq!(decision.next_deadline, None);
+}
 
 #[test]
 fn starts_only_after_quiet_period() {
@@ -1006,6 +1076,10 @@ fn record(
         group_status: None,
         failure: None,
         origin,
+        settings_sha256: None,
+        resident: None,
+        coverage: None,
+        build_output_omitted: None,
     }
 }
 
@@ -1483,6 +1557,7 @@ impl AutoRunSources for FakeSources {
                 .iter()
                 .map(|name| ((*name).to_owned(), src.due.iter().any(|due| due == name)))
                 .collect(),
+            deltas: BTreeMap::new(),
         })
     }
 
@@ -1551,6 +1626,7 @@ impl Harness {
             spawn,
             closed: closed.clone(),
             published: published.clone(),
+            status_listener: Default::default(),
         };
         let thread = std::thread::spawn(move || run_loop(deps));
         Self {

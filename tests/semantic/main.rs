@@ -20,6 +20,7 @@ mod proptest_native_first;
 mod proptest_witness_rejoin;
 mod semantic_batch_queue;
 mod semantic_batch_store;
+mod semantic_delta_import;
 mod semantic_evidence;
 mod semantic_generated_import;
 mod semantic_history;

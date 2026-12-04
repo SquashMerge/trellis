@@ -1,5 +1,5 @@
 //! The trust-profile table through the real spawn path: every row's child
-//! environment is a closed allow-list, and restricted scip-python's child can
+//! environment is a closed allow-list, and restricted Pyrefly's child can
 //! resolve no interpreter. The stub stands in for each row's launcher.
 #![cfg(feature = "test-support")]
 use serde_json::{Value, json};
@@ -15,7 +15,6 @@ use trellis::producer::{
     detect::{Declared, Environment, Exe, Resolution, Verification},
     exec::{Hooks, Limits, ProducerSpec, spawn_producer},
     profiles::{self, Stub, Target},
-    worktree::write_bin_links,
 };
 
 use crate::support;
@@ -87,8 +86,10 @@ impl World {
             node: Some(exe(&stub_path(), &decl)),
             java: Some(exe(&decl.join("java"), &decl)),
             java_home: None,
+            build_tool: None,
             rustup: Some(exe(&decl.join("rustup"), &decl)),
             python3: Some(exe(&decl.join("python3"), &decl)),
+            site_packages: None,
         }
     }
 
@@ -215,13 +216,13 @@ fn restricted_python_child_cannot_resolve_interpreter() {
         &json!({"envdump": dump, "which": "python3,python,node"}),
     );
     let row = profiles::row(
-        Target::Real(ProducerName::ScipPython),
+        Target::Real(ProducerName::Pyrefly),
         TrustProfile::Restricted,
     )
     .unwrap();
     let pin = row.target.pin().unwrap();
-    // The stub is `node` and the mode file is `main.js`.
-    let resolution = world.resolution(&mode);
+    // The stub is the pyrefly executable.
+    let resolution = world.resolution(&stub_path());
     let run_text = run.display().to_string();
     let spec = profiles::command(
         &row,
@@ -234,22 +235,19 @@ fn restricted_python_child_cannot_resolve_interpreter() {
         8192,
     );
     assert_eq!(spec.env["PATH"], format!("{run_text}/bin"));
-    write_bin_links(&run, &spec.bin_links).unwrap();
+    assert!(spec.bin_links.is_empty());
     assert_eq!(spec.argv[0], stub_path().display().to_string());
-    spawn(spec.argv.clone(), spec.env.clone(), &run);
+    assert!(spec.argv.contains(&"--skip-interpreter-query".to_owned()));
+    assert!(!spec.argv.contains(&"--site-package-path".to_owned()));
+    // The stub reads its mode from `--mode-file` right after its own name.
+    let mut argv = spec.argv.clone();
+    argv.splice(1..1, ["--mode-file".to_owned(), mode.display().to_string()]);
+    spawn(argv, spec.env.clone(), &run);
     let report = read(&dump);
     assert!(report["which"]["python3"].is_null());
     assert!(report["which"]["python"].is_null());
-    assert!(!report["which"]["node"].is_null());
+    assert!(report["which"]["node"].is_null());
     assert_eq!(report["env"]["PATH"], format!("{run_text}/bin"));
-    let bin: Vec<_> = fs::read_dir(run.join("bin"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(bin, ["node"]);
-    assert!(
-        spec.argv
-            .contains(&format!("{run_text}/producer-config/environment.json")),
-        "--environment supplies an empty package list"
-    );
+    // Nothing is linked into the run's `bin`.
+    assert!(!run.join("bin").exists());
 }

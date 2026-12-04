@@ -7,8 +7,8 @@
 use super::detect::{Declared, Resolution, RuntimeExecutable, rustup_toolchain};
 use super::{ProducerName, TrustProfile};
 pub use crate::producer_profiles::{
-    Generated, Omission, Row, Rules, SCIP_TYPESCRIPT_TSCONFIG, STUB_NAME, Target, refusal, row,
-    rows, rules,
+    Generated, Omission, PYREFLY_PROJECT_CONFIG, Row, Rules, SCIP_TYPESCRIPT_TSCONFIG, STUB_NAME,
+    Target, refusal, row, rows, rules,
 };
 use crate::scip_admission::PinnedProducer;
 use serde::Serialize;
@@ -135,7 +135,7 @@ pub fn command(
         ("LANG".to_owned(), lang().to_owned()),
     ]);
     let launcher = text(&resolution.launcher);
-    let mut bin_links = Vec::new();
+    let bin_links = Vec::new();
     let node_dir = resolution.node.as_ref().map(|node| node.dir.as_path());
     let heap = format!("--max-old-space-size={}", node_heap_mib(memory_mib));
     let argv: Vec<String>;
@@ -164,50 +164,68 @@ pub fn command(
             ];
             path = path_with(&node_dir.into_iter().collect::<Vec<_>>());
         }
-        (Target::Real(ProducerName::ScipPython), trust) => {
-            let node = resolution.node.as_ref();
+        (Target::Real(ProducerName::Pyrefly), trust) => {
             let mut v = vec![
-                node.map(|n| text(&n.path)).unwrap_or_default(),
-                heap,
                 launcher,
-                "index".into(),
-                "--project-name".into(),
+                "check".into(),
+                // The worktree's own: the checkout's in the trusted profile, else the one the
+                // row generates, so Pyrefly never searches the run directory's ancestors.
+                "--config".into(),
+                "pyproject.toml".into(),
+                "--report-scip".into(),
+                out,
+                "--report-scip-project-name".into(),
                 rules
-                    .arg("--project-name")
+                    .arg(super::settings::PYTHON_PROJECT_NAME_FLAG)
                     .unwrap_or(super::settings::PYTHON_PROJECT_NAME)
                     .to_owned(),
-                // Without it scip-python runs `git`, which is not on the child's PATH, and
-                // then fails on the undefined version.
-                "--project-version".into(),
+                "--report-scip-project-version".into(),
                 rules
-                    .arg("--project-version")
+                    .arg(super::settings::PYTHON_PROJECT_VERSION_FLAG)
                     .unwrap_or(super::settings::PYTHON_PROJECT_VERSION)
                     .to_owned(),
-                "--output".into(),
-                out,
+                // Pyrefly never runs an interpreter; the trusted profile names the
+                // environment's site-packages instead (#1506).
+                "--skip-interpreter-query".into(),
+                "--output-format".into(),
+                "omit-errors".into(),
+                "--summary=none".into(),
             ];
-            if trust == TrustProfile::Restricted {
+            // The module roots the plan derived, longest first, and only those (#1506).
+            // With none derived, the checkout root alone.
+            v.push("--disable-search-path-heuristics=true".into());
+            let search = super::settings::PYREFLY_SEARCH_PATH;
+            let roots: Vec<&str> = rules
+                .args
+                .iter()
+                .filter(|(flag, _)| *flag == search)
+                .map(|(_, root)| root.as_str())
+                .collect();
+            for root in if roots.is_empty() { vec!["."] } else { roots } {
+                v.extend([search.to_owned(), root.to_owned()]);
+            }
+            // The names of the sources no import can name (#1506), when there are any.
+            let names = super::settings::PYREFLY_MODULE_NAMES;
+            if rules.generated.iter().any(|file| file.path == names) {
+                v.extend(["--module-names".into(), format!("{run}/{names}")]);
+            }
+            if trust == TrustProfile::Trusted
+                && let Some(site) = &resolution.site_packages
+            {
                 v.extend([
-                    "--environment".into(),
-                    format!("{run}/producer-config/environment.json"),
+                    "--site-package-path".into(),
+                    text(&site.path),
+                    "--python-version".into(),
+                    site.python_version.clone(),
                 ]);
-                path = format!("{run}/bin");
-                if let Some(node) = node {
-                    bin_links.push(BinLink {
-                        name: "node".into(),
-                        target: node.path.clone(),
-                    });
-                }
-            } else {
-                let dirs: Vec<&Path> = resolution
-                    .python3
-                    .iter()
-                    .chain(resolution.node.iter())
-                    .map(|exe| exe.dir.as_path())
-                    .collect();
-                path = path_with(&dirs);
             }
             argv = v;
+            // Pyrefly runs nothing: the restricted child's PATH names only the run's `bin`,
+            // which holds nothing.
+            path = match trust {
+                TrustProfile::Restricted => format!("{run}/bin"),
+                TrustProfile::Trusted => SYSTEM_PATH.join(":"),
+            };
         }
         (Target::Real(ProducerName::ScipJava), trust) => {
             let mut v = vec![launcher, "index".into(), "--output".into(), out];
@@ -216,22 +234,33 @@ pub fn command(
                 v.extend(["--build-tool".into(), tool.to_owned()]);
             }
             argv = v;
-            let java_dir = resolution.java.as_ref().map(|java| java.dir.as_path());
-            path = path_with(&java_dir.into_iter().collect::<Vec<_>>());
+            // The resolved JDK (#1510): scip-java 0.14 provisions none, and reads JAVA_HOME.
+            // A trusted run without a wrapper in the checkout also finds `gradle` or `mvn`.
+            let dirs: Vec<&Path> = resolution
+                .java
+                .iter()
+                .chain(resolution.build_tool.iter().map(|tool| &tool.exe))
+                .map(|exe| exe.dir.as_path())
+                .collect();
+            path = path_with(&dirs);
             if let Some(home) = &resolution.java_home {
                 env.insert("JAVA_HOME".into(), text(home));
             }
-            env.insert("COURSIER_CACHE".into(), text(&declared.coursier_cache));
-            env.insert(
-                "COURSIER_ARCHIVE_CACHE".into(),
-                text(&declared.coursier_archive_cache),
-            );
-            match trust {
-                TrustProfile::Restricted => {
-                    env.insert("COURSIER_MODE".into(), "offline".into());
+            if trust == TrustProfile::Trusted {
+                env.insert("GRADLE_OPTS".into(), "-Dorg.gradle.daemon=false".into());
+                // Trellis-owned build tool homes (#1510), kept across runs.
+                for (name, dir) in declared_caches(row, declared) {
+                    env.insert(name.into(), text(&dir));
                 }
-                TrustProfile::Trusted => {
-                    env.insert("GRADLE_OPTS".into(), "-Dorg.gradle.daemon=false".into());
+                // Maven 3.9 reads its settings from Java's `user.home`, which the JVM takes from
+                // the account, not `HOME`, so a Maven build gets the Trellis-owned home there.
+                // `mvn` expands `MAVEN_OPTS` unquoted, so the properties go through
+                // `JDK_JAVA_OPTIONS`, which the `java` launcher parses with quotes.
+                // A home no quoting can pass was refused when the plan was prepared.
+                if rules.arg("--build-tool") == Some("Maven")
+                    && let Ok(options) = maven_java_options(declared)
+                {
+                    env.insert("JDK_JAVA_OPTIONS".into(), options);
                 }
             }
         }
@@ -271,6 +300,13 @@ pub fn command(
     }
 }
 
+/// Whether a run of `row` that exited with `code` wrote its index: on 0, and for Pyrefly also
+/// on 1, its exit after writing the index when the check found type errors (#1506). Pyrefly
+/// exits 1 on an error of its own too; the run tells them apart by the index.
+pub fn exit_writes_index(row: &Row, code: i32) -> bool {
+    code == 0 || (row.target == Target::Real(ProducerName::Pyrefly) && code == 1)
+}
+
 /// Whether runs of `row` keep their `CARGO_TARGET_DIR` build data for the next run of the
 /// same checkout (#1414): rust-analyzer's build scripts and proc macros. A test-support daemon
 /// with `TRELLIS_TEST_PRODUCER_BUILD_DATA=1` gives the test stub one as well.
@@ -284,20 +320,72 @@ pub fn keeps_build_data(row: &Row) -> bool {
     }
 }
 
-/// Cache locations the row's environment declares to the producer.
+/// `value` as one quoted `JDK_JAVA_OPTIONS` argument: in double quotes, or in single quotes when
+/// it holds a double quote. The launcher strips the quotes and keeps spaces; it has no escape,
+/// so a value holding both quote characters has no quoting.
+pub fn java_option_quoted(value: &str) -> Option<String> {
+    match (value.contains('"'), value.contains('\'')) {
+        (true, true) => None,
+        (true, false) => Some(format!("'{value}'")),
+        (false, _) => Some(format!("\"{value}\"")),
+    }
+}
+
+/// A Maven build's `JDK_JAVA_OPTIONS` (#1510): Java's `user.home` and `maven.repo.local` in the
+/// Trellis-owned Maven home. A home path that holds both `'` and `"` cannot be quoted, and is
+/// the typed refusal `invalid_request`.
+pub fn maven_java_options(declared: &Declared) -> anyhow::Result<String> {
+    let maven = maven_home(declared);
+    let quoted = |path: &Path| {
+        java_option_quoted(&text(path)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid_request: the Trellis Maven home {} holds both ' and \", which \
+                 JDK_JAVA_OPTIONS cannot quote; use a HOME without both",
+                maven.display()
+            )
+        })
+    };
+    Ok(format!(
+        "-Duser.home={} -Dmaven.repo.local={}",
+        quoted(&maven)?,
+        quoted(&maven.join("repository"))?
+    ))
+}
+
+/// The Trellis-owned Gradle user home of trusted scip-java runs (#1510).
+pub fn gradle_home(declared: &Declared) -> PathBuf {
+    declared.build_tool_home.join("gradle")
+}
+
+/// The Trellis-owned Maven user home of trusted scip-java runs (#1510); its `repository` is
+/// the local repository.
+pub fn maven_home(declared: &Declared) -> PathBuf {
+    declared.build_tool_home.join("maven")
+}
+
+/// Cache locations the row's environment declares to the producer. Trusted scip-java runs
+/// share the Trellis-owned Gradle and Maven user homes, which a run creates when absent.
 pub fn declared_caches(row: &Row, declared: &Declared) -> Vec<(&'static str, PathBuf)> {
-    match row.target {
-        Target::Real(ProducerName::ScipJava) => vec![
-            ("COURSIER_CACHE", declared.coursier_cache.clone()),
-            (
-                "COURSIER_ARCHIVE_CACHE",
-                declared.coursier_archive_cache.clone(),
-            ),
+    match (row.target, row.trust) {
+        (Target::Real(ProducerName::ScipJava), TrustProfile::Trusted) => vec![
+            ("GRADLE_USER_HOME", gradle_home(declared)),
+            ("MAVEN_USER_HOME", maven_home(declared)),
         ],
-        Target::Real(ProducerName::RustAnalyzer) => vec![
+        (Target::Real(ProducerName::RustAnalyzer), _) => vec![
             ("RUSTUP_HOME", declared.rustup_home.clone()),
             ("CARGO_HOME", declared.cargo_home.clone()),
         ],
+        _ => Vec::new(),
+    }
+}
+
+/// The declared caches a run of `row` creates before it starts, private to the user: the
+/// Trellis-owned build tool homes of trusted scip-java (#1510).
+pub fn created_caches(row: &Row, declared: &Declared) -> Vec<PathBuf> {
+    match (row.target, row.trust) {
+        (Target::Real(ProducerName::ScipJava), TrustProfile::Trusted) => {
+            vec![gradle_home(declared), maven_home(declared)]
+        }
         _ => Vec::new(),
     }
 }
@@ -360,7 +448,7 @@ pub struct Policies {
 /// filesystem or network sandbox.
 pub fn policies(row: &Row) -> Policies {
     use Decision::{Allow, Deny};
-    use Enforcement::{Advisory, NotEnforced, Structural};
+    use Enforcement::{NotEnforced, ProducerFlag, Structural};
     let restricted = row.trust == TrustProfile::Restricted;
     let mut all = Policies {
         network: policy(
@@ -389,23 +477,18 @@ pub fn policies(row: &Row) -> Policies {
                 "no package manager runs, so no lifecycle script can",
             );
         }
-        Target::Real(ProducerName::ScipPython) => {
-            all.javascript_lifecycle_scripts = policy(
-                Deny,
-                Structural,
-                "no package manager runs, so no lifecycle script can",
-            );
+        Target::Real(ProducerName::Pyrefly) => {
             all.python_environment_inspection = if restricted {
                 policy(
                     Deny,
-                    Structural,
-                    "child PATH is only the run's bin directory holding node; pyproject.toml is omitted; an empty --environment package list is supplied; not an OS sandbox, so an interpreter path hard-coded in the producer is not prevented",
+                    ProducerFlag,
+                    "--skip-interpreter-query and no --site-package-path: Pyrefly runs no interpreter and reads no installed package; pyproject.toml is omitted and the child PATH is the run's empty bin directory; not an OS sandbox",
                 )
             } else {
                 policy(
                     Allow,
                     NotEnforced,
-                    "the declared python3 directory comes first on PATH, pyproject.toml is included and --environment is omitted",
+                    "the declared python3's site-packages is passed with --site-package-path and read; --skip-interpreter-query, so no interpreter runs; pyproject.toml is included",
                 )
             };
         }
@@ -413,8 +496,8 @@ pub fn policies(row: &Row) -> Policies {
             if restricted {
                 all.network = policy(
                     Deny,
-                    Advisory,
-                    "COURSIER_MODE=offline; a missing cached JDK fails the run instead of downloading",
+                    NotEnforced,
+                    "the Trellis-written lsif-java.json declares no dependencies and scip-java 0.14 provisions no JDK, so nothing asks for a download; the network is not isolated",
                 );
                 all.package_manager = policy(
                     Deny,
@@ -435,12 +518,12 @@ pub fn policies(row: &Row) -> Policies {
                 all.network = policy(
                     Allow,
                     NotEnforced,
-                    "Gradle or Maven may download dependencies into the run's private HOME and the declared Coursier caches",
+                    "the project's Gradle or Maven, or its wrapper, may download distributions and dependencies into the Trellis-owned GRADLE_USER_HOME and MAVEN_USER_HOME",
                 );
                 all.package_manager = policy(
                     Allow,
                     NotEnforced,
-                    "scip-java runs the project's Gradle or Maven build; GRADLE_OPTS=-Dorg.gradle.daemon=false",
+                    "scip-java runs the project's Gradle or Maven build, through the checkout's wrapper when it has one; GRADLE_OPTS=-Dorg.gradle.daemon=false",
                 );
                 all.java_build_logic = policy(
                     Allow,
@@ -539,14 +622,16 @@ pub fn run_generation(row: &Row, resolution: &Resolution) -> GenerationTable {
     let mut runtime = Vec::new();
     match row.target {
         Target::Stub => {}
-        Target::Real(ProducerName::ScipTypescript | ProducerName::ScipPython) => {
+        Target::Real(ProducerName::ScipTypescript) => {
             observed.extend([ProducerVersion, Component::Runtime]);
             runtime.extend(node.map(|exe| RuntimeEntry {
                 name: exe.name,
                 sha256: exe.sha256,
             }));
         }
-        Target::Real(ProducerName::ScipJava | ProducerName::RustAnalyzer) => {
+        Target::Real(
+            ProducerName::ScipJava | ProducerName::Pyrefly | ProducerName::RustAnalyzer,
+        ) => {
             observed.extend([ProducerVersion, ProducerExecutable]);
         }
     }

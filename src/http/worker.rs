@@ -838,11 +838,15 @@ impl DaemonState {
         }
     }
 
-    /// Hold the worker at the start of its next step until the guard drops.
+    /// Hold the worker between iterations until the guard drops. Taking it
+    /// waits for the iteration in flight, including the gc, retention or
+    /// semantic unit that follows its step, so a held worker writes nothing.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn hold_worker_for_tests(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.worker_hold.write().unwrap()
+        self.worker_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Make the next retention unit due now, and run `hook` as it begins.
@@ -1231,11 +1235,22 @@ impl DaemonState {
 
     /// Bump the state version and wake state waiters (read readiness, close).
     pub(crate) fn note_state_change(&self) {
-        // Under the state lock, so a waiter that checked the version cannot
-        // miss this notification.
-        let _state = self.runtime.lock().unwrap();
-        self.state_version.fetch_add(1, Ordering::AcqRel);
-        self.state_changed.notify_all();
+        {
+            // Under the state lock, so a waiter that checked the version cannot
+            // miss this notification.
+            let _state = self.runtime.lock().unwrap();
+            self.state_version.fetch_add(1, Ordering::AcqRel);
+            self.state_changed.notify_all();
+        }
+        let listener = self.state_listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener();
+        }
+    }
+
+    /// Tell `listener` after every bump of the state signal (#1456), or nobody.
+    pub(crate) fn set_state_listener(&self, listener: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.state_listener.lock().unwrap() = listener;
     }
 
     /// The runtime state version a waiter records before re-checking.
@@ -1349,6 +1364,15 @@ fn worker_loop_with_wait(
             state.fail_requested_gc();
             return;
         }
+        // A test hold covers the whole iteration: the step and the gc, retention
+        // or semantic unit after it. Those units write the index too (#1486).
+        // A test that panicked while holding it has already failed; its poison
+        // must not stop the worker.
+        #[cfg(feature = "test-support")]
+        let _held = state
+            .worker_hold
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         semantic.before_foreground(&state);
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.worker_step()));
         if step.is_err() {

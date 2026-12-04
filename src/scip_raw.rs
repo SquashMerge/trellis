@@ -17,7 +17,10 @@ pub mod cargo_targets;
 pub mod module_roots;
 pub(crate) use cargo_targets::CargoTargetsContinuation;
 pub use cargo_targets::{CargoTarget, CargoTargets, CargoTargetsBuilder};
-pub use module_roots::ModuleRoots;
+pub use module_roots::{
+    ModuleRoots, ambiguous_module_name, longest_first, python_identifier, python_root,
+    python_source_roots, src_rooted,
+};
 
 pub const DECODER_VERSION: &str = "scip-0.10.0/CapturedScipFactV1/2";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,6 +45,10 @@ pub enum ScipCaptureError {
     MissingProof,
     NonUniqueProof,
     DigestCollision,
+    /// A document's resolver declined it: a delta's base artifact copy of a document the
+    /// delta does not inherit (#1416). The decoder drops the whole document unit; it never
+    /// leaves the decoder.
+    Skip,
 }
 impl std::fmt::Display for ScipCaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -59,6 +66,7 @@ impl ScipCaptureError {
             Self::MissingProof => "missing proof",
             Self::NonUniqueProof => "non-unique proof",
             Self::DigestCollision => "digest collision",
+            Self::Skip => "skipped document",
         }
     }
 }
@@ -1237,43 +1245,79 @@ fn unresolved_module_marker(
 
 /// Whether a definition occurrence of `symbol` has the shape of a pinned producer's raw
 /// file/module marker for the document at `path`: the only occurrence whose range may be empty.
-/// A scip-typescript marker must also name its document under its authenticated root
-/// ([`unresolved_module_marker`]); that binding is checked separately.
+/// Pyrefly writes Python symbols in the `scip-python` scheme, markers included (#1506). A
+/// scip-typescript marker must also name its document under its authenticated root
+/// ([`unresolved_module_marker`]); that binding is checked separately. Admission binds a Python
+/// marker to its module root ([`admitted_module_marker`]); this shape check, which the import
+/// uses on admitted claims, accepts its path below any ancestor directory.
 pub(crate) fn module_marker_shape(language: &str, path: &str, symbol: &str) -> bool {
-    use types::descriptor::Suffix;
+    python_marker_module(language, symbol).map_or_else(
+        || typescript_marker_shape(language, symbol),
+        |module| {
+            module == ambiguous_module_name(path)
+                || python_document_module(path).is_some_and(|document| {
+                    document == module || document.ends_with(&format!(".{module}"))
+                })
+        },
+    )
+}
+
+/// Whether `symbol` is a module marker of the document at `path` under `roots`: a Python
+/// marker names the document's path below its module root ([`python_root`]), or the unique
+/// name the plan gives a document whose module path is ambiguous, which is derived from this
+/// document's path alone ([`ambiguous_module_name`]); nothing else (#1506).
+fn admitted_module_marker(roots: &ModuleRoots, language: &str, path: &str, symbol: &str) -> bool {
+    python_marker_module(language, symbol).map_or_else(
+        || typescript_marker_shape(language, symbol),
+        |module| {
+            module == ambiguous_module_name(path)
+                || python_document_module(roots.python_module_relative(path))
+                    .is_some_and(|document| document == module)
+        },
+    )
+}
+
+fn typescript_marker_shape(language: &str, symbol: &str) -> bool {
     let Ok(symbol) = scip::symbol::parse_symbol(symbol) else {
         return false;
     };
-    let package =
-        |descriptor: &types::Descriptor| descriptor.suffix.enum_value() == Ok(Suffix::Package);
-    match (language, symbol.scheme.as_str()) {
-        ("javascript" | "typescript", "scip-typescript") => {
-            module_roots::typescript_module_path(&symbol).is_some()
-        }
-        ("python", "scip-python") => {
-            symbol
-                .descriptors
-                .split_last()
-                .is_some_and(|(last, prefix)| {
-                    last.suffix.enum_value() == Ok(Suffix::Meta)
-                        && last.name == "__init__"
-                        && !prefix.is_empty()
-                        && prefix.iter().all(package)
-                        && path
-                            .strip_suffix("/__init__.py")
-                            .or_else(|| path.strip_suffix(".py"))
-                            .is_some_and(|path| {
-                                prefix
-                                    .iter()
-                                    .map(|descriptor| descriptor.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(".")
-                                    == path.replace('/', ".")
-                            })
-                })
-        }
-        _ => false,
+    matches!(
+        (language, symbol.scheme.as_str()),
+        ("javascript" | "typescript", "scip-typescript")
+    ) && module_roots::typescript_module_path(&symbol).is_some()
+}
+
+/// The dotted module a Python marker names: `__init__` meta after package descriptors.
+fn python_marker_module(language: &str, symbol: &str) -> Option<String> {
+    use types::descriptor::Suffix;
+    if language != "python" {
+        return None;
     }
+    let symbol = scip::symbol::parse_symbol(symbol).ok()?;
+    if symbol.scheme != "scip-python" {
+        return None;
+    }
+    let (last, prefix) = symbol.descriptors.split_last()?;
+    (last.suffix.enum_value() == Ok(Suffix::Meta)
+        && last.name == "__init__"
+        && !prefix.is_empty()
+        && prefix
+            .iter()
+            .all(|descriptor| descriptor.suffix.enum_value() == Ok(Suffix::Package)))
+    .then(|| {
+        prefix
+            .iter()
+            .map(|descriptor| descriptor.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    })
+}
+
+/// The dotted module path of a Python document path, relative as given.
+fn python_document_module(path: &str) -> Option<String> {
+    path.strip_suffix("/__init__.py")
+        .or_else(|| path.strip_suffix(".py"))
+        .map(|path| path.replace('/', "."))
 }
 
 /// The raw values of an occurrence's primary or enclosing range, when they have a valid shape.
@@ -1324,8 +1368,14 @@ fn raw_range_values(o: &types::Occurrence, enclosing: bool) -> Option<[i32; 4]> 
 /// ruling 2026-11-03, #652): a reversed primary or enclosing range, or an empty primary or
 /// enclosing range on an occurrence that is not a module marker by shape. An empty marker that
 /// does not name its document stays an artifact error (#443, `check_module_markers`).
-fn range_problem(o: &types::Occurrence, language: &str, path: &str) -> Option<[i32; 4]> {
-    let marker = o.symbol_roles & 1 != 0 && module_marker_shape(language, path, &o.symbol);
+fn range_problem(
+    roots: &ModuleRoots,
+    o: &types::Occurrence,
+    language: &str,
+    path: &str,
+) -> Option<[i32; 4]> {
+    let marker =
+        o.symbol_roles & 1 != 0 && admitted_module_marker(roots, language, path, &o.symbol);
     [false, true]
         .into_iter()
         .filter_map(|enclosing| raw_range_values(o, enclosing))
@@ -1486,7 +1536,7 @@ fn cap_document(
         entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
         let o = types::Occurrence::parse_from_bytes(&bytes[payload])
             .map_err(|_| invalid("protobuf parse"))?;
-        if let Some(values) = range_problem(&o, language, path) {
+        if let Some(values) = range_problem(artifact.module_roots, &o, language, path) {
             report_invalid_range(language, path, ordinal, values);
             cap = DocumentCap::InvalidRange;
         }
@@ -1748,7 +1798,8 @@ impl<R: Read> ScipDecodeContinuation<R> {
             }
             if let Some(tool) = meta.tool_info.as_ref() {
                 unknown(&tool.special_fields)?;
-                if !tool.name.is_empty() && tool.name != artifact.producer_id
+                if !tool.name.is_empty()
+                    && tool.name != crate::scip_vocab::scip_tool_name(artifact.producer_id)
                     || !tool.version.is_empty() && tool.version != artifact.producer_version
                 {
                     return Err(invalid("tool binding"));
@@ -1802,8 +1853,13 @@ impl<R: Read> ScipDecodeContinuation<R> {
         cancel: &CancelFlag,
     ) -> Result<(), ScipCaptureError> {
         let wire_digest = sha(&unit.bytes);
+        // A skipped document authors nothing: no claim, no symbol and no document row, so a
+        // delta's re-emitted copy replaces its base copy whole (#1416). Its source is not read.
         let (d, source, cap) =
-            self.admit_document(artifact, resolve, unit, budget, limits, cancel)?;
+            match self.admit_document(artifact, resolve, unit, budget, limits, cancel) {
+                Err(ScipCaptureError::Skip) => return Ok(()),
+                admitted => admitted?,
+            };
         // An unread source (#576) is admitted with no claims: the producer read the real
         // file, so its text and positions can't be bound to the stored placeholder, and
         // nothing it said there can be anchored. Every source-independent check still runs.
@@ -1891,7 +1947,8 @@ impl<R: Read> ScipDecodeContinuation<R> {
             }
             let source = resolve(&d.relative_path, &d.language)?;
             let problem = d.occurrences.iter().enumerate().find_map(|(ordinal, o)| {
-                range_problem(o, &source.language, &d.relative_path).map(|values| (ordinal, values))
+                range_problem(artifact.module_roots, o, &source.language, &d.relative_path)
+                    .map(|values| (ordinal, values))
             });
             if let Some((ordinal, values)) = problem {
                 // Owner ruling 2026-11-03 (#652): the document keeps no claim; the rest

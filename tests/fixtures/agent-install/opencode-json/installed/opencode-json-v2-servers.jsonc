@@ -1,0 +1,20 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "everything": {
+        "type": "local",
+        "command": ["npx", "-y", "server-everything"],
+      },
+      "trellis": {
+        "type": "local",
+        "command": [
+          "/opt/trellis/bin/trellis",
+          "mcp",
+          "--workspace",
+          "/work/repo"
+        ]
+      },
+    },
+  },
+}

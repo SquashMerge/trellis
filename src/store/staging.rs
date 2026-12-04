@@ -57,9 +57,11 @@ const STAGE_SCHEMA: &str = "
 CREATE TABLE header(singleton INTEGER PRIMARY KEY CHECK(singleton=1), descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL);
 CREATE TABLE sources(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT NOT NULL, byte_length INTEGER NOT NULL, UNIQUE(language,path));
 CREATE INDEX sources_path ON sources(path);
-CREATE TABLE coverage(source_ord INTEGER PRIMARY KEY REFERENCES sources(ord), artifact INTEGER, exclusion TEXT, CHECK((artifact IS NULL)<>(exclusion IS NULL)));
+CREATE TABLE coverage(source_ord INTEGER PRIMARY KEY REFERENCES sources(ord), artifact INTEGER, exclusion TEXT, inherited INTEGER NOT NULL DEFAULT 0 CHECK(inherited IN (0,1)), CHECK((artifact IS NULL)<>(exclusion IS NULL)));
 CREATE INDEX coverage_artifact ON coverage(artifact, source_ord);
-CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, languages TEXT NOT NULL, sha256 TEXT NOT NULL UNIQUE, byte_length INTEGER NOT NULL, documents INTEGER NOT NULL DEFAULT 0, claims INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, languages TEXT NOT NULL, sha256 TEXT NOT NULL, byte_length INTEGER NOT NULL, documents INTEGER NOT NULL DEFAULT 0, claims INTEGER NOT NULL DEFAULT 0, base INTEGER NOT NULL DEFAULT 0 CHECK(base IN (0,1)), UNIQUE(sha256, base));
+CREATE TABLE delta_base(singleton INTEGER PRIMARY KEY CHECK(singleton=1), batch_id INTEGER NOT NULL, descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL, captured_revision TEXT NOT NULL, captured_generation TEXT NOT NULL, captured_index_revision INTEGER NOT NULL);
+CREATE TABLE base_documents(language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT, byte_length INTEGER, artifact INTEGER, exclusion TEXT, PRIMARY KEY(language, path)) WITHOUT ROWID;
 CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3)), UNIQUE(artifact,path));
 CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL, canonical_bytes BLOB NOT NULL, symbol TEXT, presence INTEGER NOT NULL, target_root INTEGER, target_lib INTEGER NOT NULL DEFAULT 0, target_package TEXT, target_version TEXT, UNIQUE(artifact,fact_digest));
 CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
@@ -119,6 +121,65 @@ pub fn stage_dir_name(request_id: &str, incarnation: &str) -> Result<String> {
         "index_failed: stage name"
     );
     Ok(format!("{STAGE_PREFIX}{request_id}-{incarnation}"))
+}
+
+/// A delta's base artifact `k` is staged at ordinal `BASE_ARTIFACT_OFFSET + k` (#1416), so its
+/// claims, documents and coverage rows never share an ordinal with the delta's own artifacts.
+pub const BASE_ARTIFACT_OFFSET: u32 = 1 << 16;
+
+/// The full base batch a delta stage joins with (#1416): its raw batch, its descriptor and the
+/// pin of its captured revision C. A full batch's stage has none.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedDeltaBase {
+    pub batch_id: i64,
+    pub descriptor_sha256: String,
+    pub descriptor: crate::batch_descriptor::Descriptor,
+    pub captured_pin: crate::model::IndexPin,
+}
+
+impl StagedDeltaBase {
+    /// Records the base in a new stage.
+    pub(crate) fn write(&self, conn: &Connection, descriptor_bytes: &[u8]) -> Result<()> {
+        conn.execute(
+            "INSERT INTO delta_base VALUES(1,?1,?2,?3,?4,?5,?6)",
+            params![
+                self.batch_id,
+                self.descriptor_sha256,
+                descriptor_bytes,
+                self.descriptor.source_revision,
+                self.captured_pin.index_generation.to_string(),
+                i64::try_from(self.captured_pin.index_revision)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The stage's base, if it is a delta's.
+    pub(crate) fn read(conn: &Connection) -> Result<Option<Self>> {
+        type Row = (i64, String, Vec<u8>, String, i64);
+        let row: Option<Row> = conn
+            .prepare_cached(
+                "SELECT batch_id,descriptor_sha256,descriptor_bytes,captured_generation,captured_index_revision FROM delta_base",
+            )?
+            .query_row([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .optional()?;
+        row.map(
+            |(batch_id, descriptor_sha256, bytes, generation, revision)| {
+                Ok(Self {
+                    batch_id,
+                    descriptor_sha256,
+                    descriptor: crate::batch_descriptor::Descriptor::parse(&bytes)?,
+                    captured_pin: crate::model::IndexPin {
+                        index_generation: generation.parse()?,
+                        index_revision: u64::try_from(revision)?,
+                    },
+                })
+            },
+        )
+        .transpose()
+    }
 }
 
 pub fn artifact_file(dir: &Path, ordinal: u32) -> PathBuf {

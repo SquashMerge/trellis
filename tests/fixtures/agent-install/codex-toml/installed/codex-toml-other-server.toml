@@ -1,0 +1,13 @@
+# Codex settings
+model = "gpt-5"
+
+[mcp_servers.other]
+command = "other" # inline note
+args = ["--x"]
+
+[profiles.fast]
+model = "gpt-5-mini"
+
+[mcp_servers.trellis]
+command = "/opt/trellis/bin/trellis"
+args = ["mcp", "--workspace", "/work/repo"]

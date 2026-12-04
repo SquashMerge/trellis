@@ -17,6 +17,9 @@ for transport, attribution and limits.
 
 ## Start with reviewed layers
 
+For copyable, validated starting points for seven common stacks, see
+[Starter architecture templates](rules-starter-templates.md).
+
 ```toml
 version = 1
 
@@ -48,6 +51,8 @@ Omitting `[layer_policy]` or either key is equivalent to setting that key to
 `"forbid"`. Set `peers = "allow"` or `shared_outbound = "allow"` explicitly to
 allow that direction. An exact reviewed exception can approve an individual pair
 without changing its underlying deviation status.
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): `unassigned = "forbid"` makes each production file in no layer a deviating `$unassigned` instance.*
+*Amended by [#1376: `rules for`, what governs a path before an edit](amendments/rules/1376-rules-for.md): `trellis rules for` and `trellis_rules_for` give each path's layer, the layers it may and may not reference and the policy key that decides each, before the file exists.*
 
 An integer `order` is explicit: lower means higher, equal integers are peers.
 (#783: with two or more detected apps, `order` is compared only within an app.
@@ -87,6 +92,7 @@ For an observed production structural reference pair:
 | Unassigned endpoint or unresolved mapping/ownership | unknown |
 
 (#783: a pair between layers that share no app is `unknown` with reason `cross_app`. See [Amendment (#783)](#amendment-783-apps-and-per-app-layers).)
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): a layer with `production = false` is one no production source outside such a layer may reach; each such reference is also a deviating `$non_production` instance, beside its `$layers` row.*
 
 Conformance describes **that observed structural pair**, not the absence of hidden
 semantic dependencies in a module. A stricter no-skipping rule is not implicit.
@@ -145,6 +151,7 @@ references and MCP result are unchanged. The Architecture layer inventory carrie
 Include tests and fixtures restores those contributions. This scoped heat rule does
 not change stored roles or policy. Client-side expansion and collapsing do not change
 metric population.
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): `display` stays presentation only; the policy key is `production = false`, which `display = "hidden"` does not imply.*
 Rules edits preserve the field like any other authored text.
 
 ## Amendment (#783): apps and per-app layers
@@ -278,6 +285,7 @@ never counted as a deviation and never fails `trellis rules check`. It stays `un
 A later amendment then decides how a matched interface reports. The
 [implementation notes (#784)](#implementation-notes-784) give the per-app counts that
 `trellis rules check` prints.
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md#ruling-4-scope): ruling 4 governs `$layers` order only; an access rule, `$non_production` included, may deviate on a cross-app pair, which stays `unknown` with `cross_app` under `$layers`.*
 
 The `rules:v2` instance shape is unchanged. Production and test rows, exact counts,
 evidence and sampling are unchanged.
@@ -856,6 +864,8 @@ and version constraints are evidence, not identity. Unknown fields and invalid
 identifiers are located `invalid_rules` errors. Repeats within a layer deduplicate;
 two different layers selecting one external identity are a located ambiguity.
 These arrays share existing configuration collection/work bounds.
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `[[access_rules]]` select packages, npm scopes or layers and say which sources may use them; `npm_scope` and `layer` are not accepted in `deny` or `external`.*
+*Amended by [#1270: module and item paths in access rules](amendments/rules/1270-path-selectors.md): a Rust package selector of `[[access_rules]]` may name a `path` inside the package; `path` is not accepted in `deny` or `external`.*
 
 `[external_policy]` accepts only optional `deny`. An absent or empty list means no
 external bans. Every positively observed matching external edge emits a reserved
@@ -864,6 +874,7 @@ Nonmatches emit no `$external` row; absent edges do not prove absence. Aggregate
 by source module, external identity and production/test site role with the
 existing exact counts and bounded samples. Test-only instances never fail the
 production CLI check. Unproved roots stay unknown, never guessed to match a ban.
+*Amended by [#1269: the Rust dependency-declaration policy](amendments/rules/1269-dependency-declarations.md): `declarations = true` on a Rust `deny` entry also makes each workspace member that declares the package a deviating `$declarations` instance, one per member and role.*
 
 `$layers` still checks direction for assigned external destinations. A ban and a
 layer violation can both be reported: two policy instances, not two references.
@@ -902,6 +913,8 @@ top-level key, a map of authored `[apps.<name>]` tables; see
 and `implements`. Keys combine with AND; entries within `paths` or `language`
 combine with OR. Languages are `java`, `rust`, `python`, `javascript`, `typescript`. Name patterns
 match the measured nullable name; null never receives an invented name.
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `access_rules` is a twelfth top-level key, whose IDs share one set with `[[rules]]`.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): `centralize` is a thirteenth top-level key, whose IDs share the one set, and an access rule may select an endpoint.*
 
 `extends` and `implements` **selectors** match direct header syntax spelling where
 the grammar distinguishes it, not resolved ancestry. An unavailable or unsupported
@@ -1205,6 +1218,7 @@ Supported mapping is deliberately narrow:
   (`type Alias = Enum; Alias::Variant`) or through `Self`; and a glob over an enum
   (`use Enum::*;`), which keeps its scope's other names unknown as any glob it cannot
   expand does.
+  *Amended by [#1270: module and item paths in access rules](amendments/rules/1270-path-selectors.md): a leading `::` path and a use through an imported path or a crate-root alias resolve to their package with the path they name; a path that may reach a package only through a glob, a re-export or a macro's scope stays unknown with a named reason.*
 - **JavaScript and TypeScript:** the two languages share one resolver. Static
   relative imports/reexports/side-effect imports (also `import type`,
   `export type` and `import x = require("m")`) try the extensionless candidates
@@ -1360,6 +1374,7 @@ production counts determine failure.
 A mixed file can therefore contribute production and test references separately.
 Older baseline wording that classified feature-only test-support seams as test
 must not override Decision 0011.
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): a client call is an endpoint site with the #788 role, except that a Rust site gated only by `test-support` is test only when `test_features` names it.*
 
 ## Reviewed exceptions, not count baselines
 
@@ -1411,6 +1426,9 @@ source set does not match. Portable targets are invalid for declaration rules. D
 closed-schema violations are located `invalid_rules` errors, not partial results.
 Module exceptions never accept package destinations, and `$external` has no
 exceptions; narrow a ban through a reviewed policy edit.
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): an access-rule ID takes the `$layers` file-pair form.*
+*Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): `$non_production` takes the same file-pair form when a layer has `production = false`.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): centralize rules take no exceptions, and an access-rule instance with an endpoint destination takes none.*
 
 An exception keeps the underlying status, constraints, exact reference counts and
 evidence, sets `excepted=true` and records its original reason. It is excluded from
@@ -1472,6 +1490,9 @@ revision, never a bare revision. MCP uses the object pair instead. CLI reference
 defaults to 5 sample sites per edge; MCP references and the prompt use the same default. Both accept
 1–50; neither sample limit changes exact site counts or rule results.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
+*Amended by [#1475: the ratchet counts calls not judged](amendments/rules/1475-ratchet-unjudged-calls.md): the CLI's check JSON also gives each source's calls a `within` access rule did not judge, as `unjudgedCalls`; the MCP tools leave it out.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): with an endpoint selector, the CLI's check JSON also gives each source's unresolved endpoint calls, as `unresolvedEndpointCalls`; the MCP tools leave it out.*
+*Amended by [#1376: `rules for`, what governs a path before an edit](amendments/rules/1376-rules-for.md): `trellis rules for --path PATH` answers what governs each of 1 to 20 file paths.*
 
 ## Work bounds and located failures
 
@@ -1486,6 +1507,7 @@ to each raw source extraction and to deduplicated selected sites across the requ
 Reference samples accept at most 50 sites per edge. Snapshot admission also caps the
 inventory at 100,000 documents and 2 GiB of aggregate stored input. These bounds
 refuse the entire result rather than silently dropping evidence.
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): resource evaluation is charged to the rules allowance, and over it fails `bounded_work: centralize resource budget`.*
 
 **Stored input (owner ruling 2026-11-26, [#1321](https://github.com/SquashMerge/trellis/issues/1321)).**
 The aggregate stored input is what the snapshot reads: each document's captured source and
@@ -1647,6 +1669,7 @@ source-set/language/package/standard-library tuple defines external equality.
 No path, SID, native declaration, DocumentKey, source metric or semantic call target
 is invented for a package. A config descriptor is exactly
 `{path:".trellis/rules.toml",source:"checkout-config",contentHash}`.
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): `Destination` gains `{kind:"endpoint",method,pathTemplate}`.*
 
 ### References data
 
@@ -1720,6 +1743,8 @@ carry no separate current-target flag); its module is the declaration's file.
   an external binding resolves the site without a destination unless structural
   evidence proved a package. An ambiguous or unresolved binding keeps the
   structural result.
+
+  *Amended by [#1493: the `self` leaf of a Rust use list is a reference candidate](amendments/contract-v1/1493-use-list-self-leaf.md): a `path as _` import site is bound by the binding where its path ends.*
 - A measured call with a resolved internal binding that no structural site covers
   (a method call, say) becomes a `call` site, and a resolved internal `type`
   reference likewise a `type` site; one site per range, a call first. A target in
@@ -1911,6 +1936,8 @@ Evidence = {document:DocumentKey,revisionId:string,range:Range,
             owner?:SiteOwner|null,target?:ReferenceTarget|null,targetReason?:TargetReason|null}
 Counts = {comparable:UInt,conforms:UInt,deviates:UInt,unknown:UInt,excepted:UInt}
 ```
+*Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): access-rule instances, in the same shape, beside `$layers` and `$external`.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): centralize and endpoint access-rule instances, with `owners` and evidence `request`, beside them.*
 
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the diff of two check evaluations, with new, fixed, unconfirmed and unchanged deviations.*
 
@@ -1935,6 +1962,8 @@ identities they observed, and never narrows layer assignment;
 ruling 2026-10-31, #559). Empty
 or absent layers disables `$layers` instances,
 not this informational list, ordinary declaration rules or references.
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): under `unassigned = "forbid"` each listed production module is also a deviating `$unassigned` instance with a null destination.*
+*Amended by [#1269: the Rust dependency-declaration policy](amendments/rules/1269-dependency-declarations.md): a dependency-declaration instance, one per rule, member, package and role, has the member's crate root as `target`, the package as `destination`, no evidence and `referenceCount:0`; the CLI payload adds `unprovedManifests`.*
 
 Counts are independent for production and tests. `comparable` includes exceptions;
 excepted instances are excluded from the three status totals while their status
@@ -2047,6 +2076,8 @@ requests indexing. Any later file edit uses the agent's ordinary authorized tool
 [MCP Amendment (#783)](mcp-readonly-pilot-contract.md#amendment-783-per-app-layers-in-the-proposal-prompt).
 #794: it lists the effective apps, authored first, and explains how to author `[apps]`
 tables; see [Amendment (#794)](#amendment-794-authored-apps).)
+
+*Amended by [#1371: the proposal prompt proposes a rules summary block](amendments/mcp-readonly-pilot-contract/1371-rules-summary-block.md): the agent also proposes a `trellis:rules` summary block of the rules for the agent instruction file, for human review.*
 
 MCP request and complete response bounds still apply, including prompt messages,
 errors, summary text and LF. The larger static tool-catalog allowance does not

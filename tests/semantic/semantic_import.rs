@@ -12,8 +12,25 @@ use trellis::{
     scip_raw::{CapturedScipInventory, ScipCaptureError},
     semantic_batch::testing,
     semantic_evidence as semantic,
-    semantic_import::{MeasuredFacts, join_inventory},
+    semantic_import::{JoinedFacts, MeasuredFacts},
 };
+
+/// The real join, admitted at `encoding`, except that a Python inventory, whose documents carry
+/// Pyrefly's Unicode scalar positions (#1506), is admitted at that encoding where a caller names
+/// the UTF-16 one the other admitted languages share.
+fn join_inventory(
+    inventory: &CapturedScipInventory,
+    native: &native::Artifact,
+    sources: &std::collections::BTreeMap<native::DocumentKey, Vec<u8>>,
+    encoding: u8,
+) -> anyhow::Result<JoinedFacts> {
+    let scalar = inventory
+        .claims
+        .iter()
+        .any(|claim| claim.envelope.position_encoding == 3);
+    let encoding = if encoding == 2 && scalar { 3 } else { encoding };
+    trellis::semantic_import::join_inventory(inventory, native, sources, encoding)
+}
 
 fn admit(
     capture: &Capture,
@@ -577,7 +594,8 @@ fn admitted_case_with_calls(
     let (path, producer_name, encoding) = match language {
         "java" => ("src/A.java", "scip-java", 2),
         "javascript" => ("src/A.js", "scip-typescript", 2),
-        "python" => ("src/A.py", "scip-python", 2),
+        // Pyrefly counts Unicode scalar values (#1506).
+        "python" => ("src/A.py", "pyrefly", 3),
         "rust" => ("src/A.rs", "rust-analyzer", 1),
         _ => panic!("unsupported test language"),
     };
@@ -590,24 +608,19 @@ fn admitted_case_with_calls(
         let mut occurrence = types::Occurrence::new();
         let prefix = &source[..start];
         let line = prefix.bytes().filter(|c| *c == b'\n').count();
-        let col = prefix.rsplit('\n').next().unwrap().encode_utf16().count();
-        let width = source[start..end].encode_utf16().count();
-        let col = if encoding == 1 {
-            prefix.rsplit('\n').next().unwrap().len()
-        } else {
-            col
+        let units = |text: &str| match encoding {
+            1 => text.len(),
+            3 => text.chars().count(),
+            _ => text.encode_utf16().count(),
         };
-        let width = if encoding == 1 { end - start } else { width };
+        let col = units(prefix.rsplit('\n').next().unwrap());
+        let width = units(&source[start..end]);
         occurrence.range = vec![line as i32, col as i32, (col + width) as i32];
         occurrence.symbol = symbol.into();
         occurrence.symbol_roles = roles;
         if semantic_calls.contains(&start) {
             let close = source[end..].find(')').unwrap() + end + 1;
-            let enclosing_width = if encoding == 1 {
-                close - start
-            } else {
-                source[start..close].encode_utf16().count()
-            };
+            let enclosing_width = units(&source[start..close]);
             occurrence.enclosing_range =
                 vec![line as i32, col as i32, (col + enclosing_width) as i32];
         }
@@ -693,9 +706,11 @@ fn admitted_files_case(
     (root, native, sources, inventory)
 }
 
-// First documents emitted by scip-typescript and scip-python for the producer
-// fixtures in issue #420. Preserve the actual marker roles, symbol, absent kind,
-// and (for TypeScript) enclosing range instead of inventing a module enum kind.
+// First documents emitted by scip-typescript (issue #420) and Pyrefly 1.6.0-dev.2 (#1506, with
+// `--report-scip-project-name trellis-workspace --report-scip-project-version 0`) for the
+// producer fixtures. Preserve the actual marker roles, symbol, absent kind, Pyrefly's
+// document position encoding, and (for TypeScript) enclosing range instead of inventing a
+// module enum kind.
 const JAVASCRIPT_MODULE_DOCUMENT: &str = concat!(
     "0a087372632f612e6a7312500a030000001241736369702d74797065736372697074206e706d207472656c6c69732d70",
     "726f64756365722d666978747572652d6a7320312e302e30207372632f60612e6a73602f18013a040000030012580a03",
@@ -715,13 +730,14 @@ const JAVASCRIPT_MODULE_DOCUMENT: &str = concat!(
 );
 
 const PYTHON_MODULE_DOCUMENT: &str = concat!(
-    "0a0f706b672f5f5f696e69745f5f2e7079123d0a030000001234736369702d707974686f6e20707974686f6e20747265",
-    "6c6c69732d776f726b7370616365203020706b672f5f5f696e69745f5f3a1801123c0a030000071233736369702d7079",
-    "74686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f56455253494f4e2e18011a44",
-    "0a34736369702d707974686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f5f5f69",
-    "6e69745f5f3a1a0c286d6f64756c652920706b671a510a33736369702d707974686f6e20707974686f6e207472656c6c",
-    "69732d776f726b7370616365203020706b672f56455253494f4e2e1a1a606060707974686f6e0a6275696c74696e732e",
-    "7374720a606060",
+    "2206707974686f6e0a0f706b672f5f5f696e69745f5f2e7079123d0a030000001234736369702d707974686f6e207079",
+    "74686f6e207472656c6c69732d776f726b7370616365203020706b672f5f5f696e69745f5f3a1801123c0a0300000712",
+    "33736369702d707974686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f56455253",
+    "494f4e2e18011a520a34736369702d707974686f6e20707974686f6e207472656c6c69732d776f726b73706163652030",
+    "20706b672f5f5f696e69745f5f3a1a1a606060707974686f6e0a286d6f64756c652920706b670a6060601a650a337363",
+    "69702d707974686f6e20707974686f6e207472656c6c69732d776f726b7370616365203020706b672f56455253494f4e",
+    "2e1a2e606060707974686f6e0a28636f6e7374616e74292056455253494f4e3a204c69746572616c5b2731275d0a6060",
+    "603003",
 );
 
 fn real_module_document(language: &str) -> (scip::types::Document, &'static str, &'static str) {
@@ -732,7 +748,7 @@ fn real_module_document(language: &str) -> (scip::types::Document, &'static str,
             "scip-typescript",
             "export function greet(name) {\n  return \"hello \" + name;\n}\n",
         ),
-        "python" => (PYTHON_MODULE_DOCUMENT, "scip-python", "VERSION = \"1\"\n"),
+        "python" => (PYTHON_MODULE_DOCUMENT, "pyrefly", "VERSION = \"1\"\n"),
         _ => unreachable!(),
     };
     (
@@ -2110,7 +2126,7 @@ fn distinct_admitted_proofs_on_one_anchor_preserve_joins_and_ambiguity() {
 fn exact_callee_use_binds_with_or_without_matching_enclosing_range() {
     let source = "function f(){ f(); }";
     let offset = source.rfind('f').unwrap();
-    // No enclosing range, as scip-typescript, scip-java and scip-python emit (#444), and a
+    // No enclosing range, as scip-typescript, scip-java and Pyrefly emit (#444), and a
     // producer enclosing range that joins exactly to the same measured invocation.
     for enclosing in [&[][..], &[offset][..]] {
         let (_root, native, sources, inventory) = admitted_case_with_calls(
@@ -3264,6 +3280,114 @@ fn admitted_import_alias_requires_exact_native_alias_declaration() {
             reference.roles
         );
     }
+}
+
+/// #1493: rust-analyzer gives the `self` leaf of `use crate::m::{self, C}` module `m`'s
+/// symbol, as real rust-analyzer 1.99.1 output does: the module's definition spans its whole
+/// file and the leaf's occurrence carries no role. The native `self` candidate joins it, so
+/// the leaf resolves to the module's file declaration, where `C` resolves to `C`.
+#[test]
+fn rust_use_list_self_leaf_joins_and_resolves_to_its_module() {
+    use protobuf::{EnumOrUnknown, Message};
+    use scip::types;
+    let lib = "pub mod m;\npub mod user;\n";
+    let module = "pub struct C;\n";
+    let user = "use crate::m::{self, C};\n";
+    let module_symbol = "rust-analyzer cargo fixture 0.1.0 m/";
+    let type_symbol = "rust-analyzer cargo fixture 0.1.0 m/C#";
+    let leaf = user.find("self").unwrap() as i32;
+    let name = user.find("C}").unwrap() as i32;
+    let type_at = module.find('C').unwrap() as i32;
+    let occurrence = |range: Vec<i32>, symbol: &str, roles: i32| {
+        let mut occurrence = types::Occurrence::new();
+        occurrence.range = range;
+        occurrence.symbol = symbol.into();
+        occurrence.symbol_roles = roles;
+        occurrence
+    };
+    let symbol = |symbol: &str, kind: i32, display: &str| {
+        let mut info = types::SymbolInformation::new();
+        info.symbol = symbol.into();
+        info.kind = EnumOrUnknown::from_i32(kind);
+        info.display_name = display.into();
+        info
+    };
+    let document = |path: &str, occurrences, symbols| {
+        let mut document = types::Document::new();
+        document.language = "rust".into();
+        document.relative_path = path.into();
+        document.position_encoding = EnumOrUnknown::from_i32(1);
+        document.occurrences = occurrences;
+        document.symbols = symbols;
+        document
+    };
+    let mut index = types::Index::new();
+    index.documents.push(document("src/lib.rs", vec![], vec![]));
+    index.documents.push(document(
+        "src/m.rs",
+        vec![
+            occurrence(vec![0, 0, 1, 0], module_symbol, 1),
+            occurrence(vec![0, type_at, type_at + 1], type_symbol, 1),
+        ],
+        vec![symbol(module_symbol, 29, "m"), symbol(type_symbol, 49, "C")],
+    ));
+    index.documents.push(document(
+        "src/user.rs",
+        vec![
+            occurrence(vec![0, leaf, leaf + 4], module_symbol, 0),
+            occurrence(vec![0, name, name + 1], type_symbol, 0),
+        ],
+        vec![],
+    ));
+    let bytes = index.write_to_bytes().unwrap();
+    let (_root, native, sources, inventory) = admitted_files_case(
+        "rust",
+        "rust-analyzer",
+        &[
+            ("src/lib.rs", lib),
+            ("src/m.rs", module),
+            ("src/user.rs", user),
+        ],
+        &bytes,
+    );
+    let output = join_inventory(&inventory, &native, &sources, 1).unwrap();
+    let target_of = |at: i32| {
+        let reference = output
+            .references
+            .iter()
+            .find(|r| r.document.path == "src/user.rs" && r.range.start == at as usize)
+            .unwrap_or_else(|| panic!("no reference at {at}"));
+        assert_eq!(reference.resolution, semantic::Resolution::Resolved);
+        match &reference.declared_target {
+            Some(semantic::Target::Internal {
+                syntax_id,
+                document,
+                ..
+            }) => (
+                document.path.clone(),
+                syntax_id.clone(),
+                reference.spelling.clone(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    };
+    let declaration = |kind: &str| {
+        native
+            .declarations
+            .iter()
+            .find(|d| d.document.path == "src/m.rs" && d.kind == kind)
+            .unwrap()
+            .syntax_id
+            .clone()
+    };
+    assert_eq!(
+        target_of(leaf),
+        ("src/m.rs".into(), declaration("module"), "self".into())
+    );
+    assert_eq!(
+        target_of(name),
+        ("src/m.rs".into(), declaration("type"), "C".into())
+    );
 }
 
 #[test]

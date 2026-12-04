@@ -57,6 +57,17 @@
       "runtime": "trellis.native.syntax@native-v10 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.1; UTF-8; source-only extractionInputs []."
     },
     {
+      "name": "trellis-native-v21-javascript-test-support",
+      "status": "recorded",
+      "version": "native-v21",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-03",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; #1493 extractor (the self leaf of a Rust use list is a reference candidate; no JavaScript or TypeScript construct changes) on main d5c7bb84; JavaScript draft corpus captured twice byte-identical; descriptor and both captures reproducible from the README commands",
+      "artifactDigest": "sha256:5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "executableHash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "runtime": "trellis.native.syntax@native-v21 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.2; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
+    },
+    {
       "name": "trellis-native-v20-javascript-test-support",
       "status": "recorded",
       "version": "native-v20",
@@ -110,6 +121,17 @@
       "artifactDigest": "sha256:52146f9e02702038ec4ebf7a5958da378ea9b718e2f270e618ed5bfebe89e78c",
       "executableHash": "52146f9e02702038ec4ebf7a5958da378ea9b718e2f270e618ed5bfebe89e78c",
       "runtime": "trellis.native.syntax@native-v16 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.1; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
+    },
+    {
+      "name": "trellis-native-v21-typescript-test-support",
+      "status": "recorded",
+      "version": "native-v21",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-03",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; #1493 extractor (the self leaf of a Rust use list is a reference candidate; no JavaScript or TypeScript construct changes) on main d5c7bb84; TypeScript draft corpus captured twice byte-identical; descriptor and both captures reproducible from the README commands",
+      "artifactDigest": "sha256:5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "executableHash": "5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836",
+      "runtime": "trellis.native.syntax@native-v21 test-support capture build; nativeExtractor hash includes capture adapter and test-support feature flag; tree-sitter 0.27.2; tree-sitter-typescript 0.23.2; UTF-8; source-only extractionInputs []."
     },
     {
       "name": "trellis-native-v20-typescript-test-support",
@@ -224,13 +246,13 @@
     {
       "name": "scip-java",
       "status": "recorded",
-      "version": "0.12.3",
+      "version": "0.0.0-SNAPSHOT",
       "installedAtCapture": true,
-      "capturedOn": "2026-09-27",
-      "installMethod": "coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java",
-      "artifactDigest": "sha256:5bef376c8960f1b25fcbf1156bb3f61b4d3f338d94b6bbd1a474d2db957a36ff",
-      "executableHash": "5bef376c8960f1b25fcbf1156bb3f61b4d3f338d94b6bbd1a474d2db957a36ff",
-      "runtime": "coursier-managed Temurin javac selected by the build config jvm field: 17.0.20.1 by default, 25.0.4.1 verified with jvm 25; system OpenJDK 25.0.3",
+      "capturedOn": "2026-12-04",
+      "installMethod": "https://github.com/scip-code/scip-java/releases/download/v0.14.2/scip-java-v0.14.2",
+      "artifactDigest": "sha256:6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
+      "executableHash": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
+      "runtime": "scip-java 0.14.2 (org.scip-code:scip-java), upstream's release launcher, one file for every target; it reports its version as 0.0.0-SNAPSHOT (an upstream packaging defect), which is the pinned version text; runs on the JDK Trellis resolves and passes as JAVA_HOME",
       "positionEncoding": "utf16"
     },
     {
@@ -243,19 +265,47 @@
       "artifactDigest": "sha512-k+AtsrqmS41Sd5qjkZlHcmvoSQIvBOonRj4jpgp0KNFM6aqvMGpdSuPUqrUcg8ENTKjUbfaUVszgQwq3bCOvwA==",
       "executableHash": "fa4c8398393d2743e1306fdc7eaccfaafe488690bbfed481354abbf5a33559b9",
       "runtime": "Node 24.11.1",
-      "positionEncoding": "utf16"
+      "positionEncoding": "utf16",
+      "deltaMode": {
+        "driverSha256": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
+        "typescriptVersion": "5.9.3",
+        "qualification": {
+          "harnessVersion": 3,
+          "recordedOn": "2026-12-02",
+          "corpora": ["order-probe", "union-order", "typescript-mixed", "javascript-fixture", "medium-cohort", "trellis"],
+          "steps": 71,
+          "result": "passed"
+        }
+      }
     },
     {
-      "name": "scip-python",
+      "name": "pyrefly",
       "status": "recorded",
-      "version": "0.6.6",
+      "version": "1.6.0-dev.2",
       "installedAtCapture": true,
-      "capturedOn": "2026-09-27",
-      "installMethod": "npm install -g @sourcegraph/scip-python@0.6.6",
-      "artifactDigest": "sha512-qoKL1Rggg0o5newAFbCFAKlS0AjWxG5MA+mC28BtgxOv0DhO4zdL8u7151FxEppDpXMVvm7+yXSjXotoVH9cMQ==",
-      "executableHash": "be8e0a1ec180423c60e9f2c2672c208f49a35ab690ac0f8f1259e4223dbd6e42",
-      "runtime": "Node 24.11.1",
-      "positionEncoding": "utf16"
+      "capturedOn": "2026-12-03",
+      "installMethod": "https://github.com/pyrefly-org/pyrefly/releases/download/1.6.0-dev.2/pyrefly-{asset}.tar.gz",
+      "artifactDigest": "sha256:baf21ab611c4789657726cb76219afa9ed86bef0592691142957b792d90cf97d",
+      "executableHash": "baf21ab611c4789657726cb76219afa9ed86bef0592691142957b792d90cf97d",
+      "targetPins": [
+        {
+          "target": "aarch64-apple-darwin",
+          "executableHash": "baf21ab611c4789657726cb76219afa9ed86bef0592691142957b792d90cf97d",
+          "version": "1.6.0-dev.2"
+        },
+        {
+          "target": "aarch64-unknown-linux-gnu",
+          "executableHash": "7b8c8fdecb7ffc7bfeffa4b20ecdea00721fb85277f0c84062795c8f8951ad1e",
+          "version": "1.6.0-dev.2"
+        },
+        {
+          "target": "x86_64-unknown-linux-gnu",
+          "executableHash": "3c25a9e09291c322886a56e62669c252f2c43f6ac3ecc2e8cc1cd7c6c6801e8c",
+          "version": "1.6.0-dev.2"
+        }
+      ],
+      "runtime": "native executable; no runtime",
+      "positionEncoding": "unicodeScalar"
     },
     {
       "name": "rust-analyzer",
@@ -269,15 +319,18 @@
       "targetPins": [
         {
           "target": "aarch64-apple-darwin",
-          "executableHash": "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf"
+          "executableHash": "c49b740c47bab39f8bb088737d5b53816909f503fd1dfecc3d4ebc6d815e9abf",
+          "version": "1.99.1 (58cf8f9c 2026-10-13)"
         },
         {
           "target": "aarch64-unknown-linux-gnu",
-          "executableHash": "8b04261f15b2967c5bd1b3060e1ddc39c6e29c5f45ae7b389b05e4c0237aa446"
+          "executableHash": "8b04261f15b2967c5bd1b3060e1ddc39c6e29c5f45ae7b389b05e4c0237aa446",
+          "version": "1.99.1 (58cf8f9 2026-10-13)"
         },
         {
           "target": "x86_64-unknown-linux-gnu",
-          "executableHash": "e800226d398f8f8f501319b887bf04da8e14da877a2df382dc1bf6e4748b9839"
+          "executableHash": "e800226d398f8f8f501319b887bf04da8e14da877a2df382dc1bf6e4748b9839",
+          "version": "1.99.1 (58cf8f9 2026-10-13)"
         }
       ],
       "runtime": "Rust 1.99.1 toolchain",

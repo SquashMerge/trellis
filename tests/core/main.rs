@@ -21,12 +21,14 @@ mod semantic_batch_support;
 #[path = "../support/producer.rs"]
 mod support;
 
+mod access_rules;
 mod apps;
 mod architecture_external;
 mod architecture_semantic;
 mod architecture_store;
 mod architecture_view;
 mod behavior;
+mod centralize;
 mod classes;
 mod dependencies;
 mod dependency_declarations;
@@ -46,6 +48,7 @@ mod privacy;
 mod python_behavior;
 mod python_source_roots;
 mod rules;
+mod rules_starter_templates;
 mod rust_behavior;
 mod rust_member_packages;
 mod rust_workspace_members;
@@ -60,3 +63,4 @@ mod sequence_pele_fixtures;
 mod store;
 mod synthetic_cohorts;
 mod topology;
+mod unassigned_rules;
