@@ -1,0 +1,17 @@
+# Amendment (#1270): Rust path selectors in `trellis_rules_for`
+
+- **Issue:** [#1270](https://github.com/SquashMerge/trellis/issues/1270)
+- **Owner ruling:** an optional `path` on Rust package selectors in `[[access_rules]]` (owner ruling 2026-11-20 on the Combine rules-language request; recorded in [#1270](https://github.com/SquashMerge/trellis/issues/1270)); the rules amendment is [#1270: module and item paths in access rules](../rules/1270-path-selectors.md)
+- **Date:** 2026-11-20
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [The tool](1376-rules-for.md#the-tool)
+
+`trellis_rules_for` lists each access rule's `selects` entries as the rules file spells them.
+A Rust package selector with a `path` ([#1270](../rules/1270-path-selectors.md)) is listed as
+`{language,package,stdlib,path}`, with `path` its segments, raw identifiers without `r#`. Listing
+it as `{language,package,stdlib}` would claim the whole package, so the `Selector` schema gains
+that closed variant, after the endpoint one.
+
+No other tool, schema or answer changes: the check, explain and diff tools keep the
+`rules:v2` shape, and the new unknown reasons are values of the existing free-text
+`unresolved` and `reason` fields. toolVersion 44 after #1500/#1505: #1505 takes 43. `toolVersion` is **44** (previously 43, #1505).

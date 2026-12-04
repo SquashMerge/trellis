@@ -40,6 +40,7 @@ allow_only_from = ["ipc", "app/web/src/ipc/**"]
 | `reason` | Optional, nonblank. Documentation only; it is not echoed in results. |
 
 *Amended by [#1270: module and item paths in access rules](1270-path-selectors.md): a Rust `{language,package,stdlib}` selector may add `path`, a module or item inside the package; an edge into a package a rule selects only by path is an instance through its sites under the paths alone, and `unknown` when it has only sites that may or may not lie under them.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): `select` takes a fourth form, `{resource = "endpoint", path_template, method?}`.*
 
 A rule has a mode, `within`, or both. `npm_scope` and `layer` are not accepted in
 `[external_policy] deny` or a layer's `external`. Every violation is a located
@@ -147,4 +148,5 @@ its destination as JSON, so no two pairs share an identity. It counts an access-
 instance with an external package destination; `$external` rows stay uncounted.
 *Amended by [#1475: the ratchet counts calls not judged](1475-ratchet-unjudged-calls.md): a pair whose count fell while its source's calls not judged by a `within` rule rose is lost coverage.*
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is a rule pair with the destination `null` and no references.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): an endpoint pair is keyed by `{kind,method,pathTemplate}`, and it also loses coverage through a rise from its partner's source.*
 *Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): declaration instances, `$declarations` ones included, are counted with their package and 0 references, and one lost with its manifest's proof is lost coverage.*

@@ -430,6 +430,13 @@ fn each_invalid_path_fails_at_its_key() {
         (rule("{layer='model',path=['x']}", forbid), "['x']"),
         (
             rule(
+                "{resource='endpoint',path_template='/api/x',path=['x']}",
+                forbid,
+            ),
+            "['x']",
+        ),
+        (
+            rule(
                 "{language='rust',package='serde',stdlib=false,path=['de']}",
                 "declare_only_in=['app']",
             ),

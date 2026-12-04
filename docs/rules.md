@@ -52,6 +52,7 @@ Omitting `[layer_policy]` or either key is equivalent to setting that key to
 allow that direction. An exact reviewed exception can approve an individual pair
 without changing its underlying deviation status.
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](amendments/rules/1267-unassigned-forbid.md): `unassigned = "forbid"` makes each production file in no layer a deviating `$unassigned` instance.*
+*Amended by [#1376: `rules for`, what governs a path before an edit](amendments/rules/1376-rules-for.md): `trellis rules for` and `trellis_rules_for` give each path's layer, the layers it may and may not reference and the policy key that decides each, before the file exists.*
 
 An integer `order` is explicit: lower means higher, equal integers are peers.
 (#783: with two or more detected apps, `order` is compared only within an app.
@@ -913,6 +914,7 @@ and `implements`. Keys combine with AND; entries within `paths` or `language`
 combine with OR. Languages are `java`, `rust`, `python`, `javascript`, `typescript`. Name patterns
 match the measured nullable name; null never receives an invented name.
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `access_rules` is a twelfth top-level key, whose IDs share one set with `[[rules]]`.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): `centralize` is a thirteenth top-level key, whose IDs share the one set, and an access rule may select an endpoint.*
 
 `extends` and `implements` **selectors** match direct header syntax spelling where
 the grammar distinguishes it, not resolved ancestry. An unavailable or unsupported
@@ -1372,6 +1374,7 @@ production counts determine failure.
 A mixed file can therefore contribute production and test references separately.
 Older baseline wording that classified feature-only test-support seams as test
 must not override Decision 0011.
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): a client call is an endpoint site with the #788 role, except that a Rust site gated only by `test-support` is test only when `test_features` names it.*
 
 ## Reviewed exceptions, not count baselines
 
@@ -1425,6 +1428,7 @@ Module exceptions never accept package destinations, and `$external` has no
 exceptions; narrow a ban through a reviewed policy edit.
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): an access-rule ID takes the `$layers` file-pair form.*
 *Amended by [#1268: `production = false` layers and `$non_production`](amendments/rules/1268-non-production-layers.md): `$non_production` takes the same file-pair form when a layer has `production = false`.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): centralize rules take no exceptions, and an access-rule instance with an endpoint destination takes none.*
 
 An exception keeps the underlying status, constraints, exact reference counts and
 evidence, sets `excepted=true` and records its original reason. It is excluded from
@@ -1487,6 +1491,8 @@ defaults to 5 sample sites per edge; MCP references and the prompt use the same 
 1–50; neither sample limit changes exact site counts or rule results.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): `trellis rules diff --base GENERATION:REVISION` compares two retained revisions under the current rules file.*
 *Amended by [#1475: the ratchet counts calls not judged](amendments/rules/1475-ratchet-unjudged-calls.md): the CLI's check JSON also gives each source's calls a `within` access rule did not judge, as `unjudgedCalls`; the MCP tools leave it out.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): with an endpoint selector, the CLI's check JSON also gives each source's unresolved endpoint calls, as `unresolvedEndpointCalls`; the MCP tools leave it out.*
+*Amended by [#1376: `rules for`, what governs a path before an edit](amendments/rules/1376-rules-for.md): `trellis rules for --path PATH` answers what governs each of 1 to 20 file paths.*
 
 ## Work bounds and located failures
 
@@ -1501,6 +1507,7 @@ to each raw source extraction and to deduplicated selected sites across the requ
 Reference samples accept at most 50 sites per edge. Snapshot admission also caps the
 inventory at 100,000 documents and 2 GiB of aggregate stored input. These bounds
 refuse the entire result rather than silently dropping evidence.
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): resource evaluation is charged to the rules allowance, and over it fails `bounded_work: centralize resource budget`.*
 
 **Stored input (owner ruling 2026-11-26, [#1321](https://github.com/SquashMerge/trellis/issues/1321)).**
 The aggregate stored input is what the snapshot reads: each document's captured source and
@@ -1662,6 +1669,7 @@ source-set/language/package/standard-library tuple defines external equality.
 No path, SID, native declaration, DocumentKey, source metric or semantic call target
 is invented for a package. A config descriptor is exactly
 `{path:".trellis/rules.toml",source:"checkout-config",contentHash}`.
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): `Destination` gains `{kind:"endpoint",method,pathTemplate}`.*
 
 ### References data
 
@@ -1929,6 +1937,7 @@ Evidence = {document:DocumentKey,revisionId:string,range:Range,
 Counts = {comparable:UInt,conforms:UInt,deviates:UInt,unknown:UInt,excepted:UInt}
 ```
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): access-rule instances, in the same shape, beside `$layers` and `$external`.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): centralize and endpoint access-rule instances, with `owners` and evidence `request`, beside them.*
 
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the diff of two check evaluations, with new, fixed, unconfirmed and unchanged deviations.*
 

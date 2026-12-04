@@ -27,33 +27,48 @@ fn layer_status(
     let (Some(s), Some(t)) = (source, target) else {
         return ("unknown", vec!["layer_unassigned".into()]);
     };
+    match layer_verdict(config, scope, s, t) {
+        ("unknown", key) => ("unknown", vec![key.into()]),
+        (status, _) => (status, vec![]),
+    }
+}
+
+/// The `$layers` verdict of a reference from layer `s` to layer `t`, and the policy key that
+/// decides it (#1376): `same_layer`, `order`, `peers`, `shared`, `shared_outbound`, `may_use`
+/// or `cross_app`. Only `cross_app` is `unknown`.
+pub(super) fn layer_verdict(
+    config: &Config,
+    scope: &AppScope,
+    s: &str,
+    t: &str,
+) -> (&'static str, &'static str) {
     let from = &config.layers[s];
     let to = &config.layers[t];
     if s == t {
-        return ("conforms", vec![]);
+        return ("conforms", "same_layer");
     }
     if !scope.share(s, t) {
         // #1131: a use one app declares of another's layers is judged; any other stays
         // interface evidence.
         return match scope.declared_use(s, t) {
-            Some(true) => ("conforms", vec![]),
-            Some(false) => ("deviates", vec![]),
-            None => ("unknown", vec!["cross_app".into()]),
+            Some(true) => ("conforms", "may_use"),
+            Some(false) => ("deviates", "may_use"),
+            None => ("unknown", "cross_app"),
         };
     }
     if to.order.is_none() {
-        return ("conforms", vec![]);
+        return ("conforms", "shared");
     }
-    let policy = match (from.order, to.order) {
-        (Some(a), Some(b)) if a < b => return ("conforms", vec![]),
-        (Some(a), Some(b)) if a > b => return ("deviates", vec![]),
-        (Some(_), Some(_)) => config.peers.as_deref(),
-        _ => config.shared_outbound.as_deref(),
+    let (policy, key) = match (from.order, to.order) {
+        (Some(a), Some(b)) if a < b => return ("conforms", "order"),
+        (Some(a), Some(b)) if a > b => return ("deviates", "order"),
+        (Some(_), Some(_)) => (config.peers.as_deref(), "peers"),
+        _ => (config.shared_outbound.as_deref(), "shared_outbound"),
     };
     if policy == Some("allow") {
-        ("conforms", vec![])
+        ("conforms", key)
     } else {
-        ("deviates", vec![])
+        ("deviates", key)
     }
 }
 pub(super) fn portable_source_set<'a>(
@@ -273,7 +288,9 @@ fn evaluate_with_layers_workers<'a>(
     workers: usize,
 ) -> Result<Evaluation<'a>> {
     let base = prepare_with_workers(config, snapshot, paths, check, workers)?;
-    evaluate_prepared(config, &base, refs, paths, check)
+    // #1273: a resource rule reads the snapshot's interfaces, extracted for this request.
+    let interfaces = super::centralize::extract(config, &base, snapshot, check)?;
+    evaluate_prepared(config, &base, refs, interfaces.as_ref(), paths, check)
 }
 
 /// The references of `snapshot` that the evaluation of each of `configs` can use: with every
@@ -454,6 +471,7 @@ fn prepare_with_workers(
         before_document: None,
     }
     .run(&documents, &mut work, workers, check)?;
+    let file_modules = super::centralize::file_modules(config, snapshot, &mut work, check)?;
     Ok(RulesBase {
         limit,
         source_set: source_set.map(str::to_owned),
@@ -463,21 +481,28 @@ fn prepare_with_workers(
         apps: apps.0,
         unread_manifests: apps.1,
         call_oracle,
+        file_modules,
         declarations,
         path_selections: config.path_selections(),
     })
 }
 
 /// Layer and external policy over `refs`, joined with the prepared declaration rows of the
-/// documents `paths` selects.
+/// documents `paths` selects. A file with a resource rule (#1273) also reads `interfaces`,
+/// the revision's extraction with its test calls; any other file ignores it.
 pub(crate) fn evaluate_prepared<'a>(
     config: &'a Config,
     base: &RulesBase,
     refs: &'a Projection,
+    interfaces: Option<&crate::interfaces::Extraction>,
     paths: &[String],
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
     let filter = path_filter(config, paths)?;
+    ensure!(
+        !config.has_resource_rules() || interfaces.is_some(),
+        "store_unavailable: rules interface evidence absent"
+    );
     // #1266: `within` judges every call site, so it needs the projection's call classes.
     ensure!(
         !config.has_within() || refs.calls.is_some(),
@@ -563,6 +588,20 @@ pub(crate) fn evaluate_prepared<'a>(
     if !config.layers.is_empty() {
         join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
     }
+    // #1273: resource instances, beside `$layers`, `$external` and the access rules.
+    let unresolved_endpoints = match interfaces.filter(|_| config.has_resource_rules()) {
+        Some(interfaces) => super::centralize::evaluate(
+            config,
+            base,
+            interfaces,
+            &filter,
+            &mut instances,
+            &mut test_only,
+            &mut work,
+            check,
+        )?,
+        None => Vec::new(),
+    };
     select_prepared(base, &filter, &mut instances, &mut test_only, check)?;
     select_unassigned(base, &filter, &assignments, &mut instances, check)?;
     let declared = super::dependency_declarations::DeclarationRows {
@@ -627,7 +666,15 @@ pub(crate) fn evaluate_prepared<'a>(
     }
     if !config.access_rules.is_empty() {
         let unproven = unjudged.values().map(|(_, calls)| calls).sum();
-        limitations.push(access_limitation(refs, &filter, unproven, check)?);
+        let endpoints = config.access_index.selects_endpoints().then(|| {
+            unresolved_endpoints
+                .iter()
+                .map(|source| source["calls"].as_u64().unwrap_or(0) as usize)
+                .sum()
+        });
+        limitations.push(access_limitation(
+            refs, &filter, unproven, endpoints, check,
+        )?);
     }
     // #1475: the per-source figures behind the limitation's call count, for the CLI;
     // MCP leaves the field out.
@@ -651,10 +698,16 @@ pub(crate) fn evaluate_prepared<'a>(
             .iter()
             .filter(|row| scope.bucket(&assignments, row).is_none()),
     );
-    Ok(Evaluation {
-        data: json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
+    let mut data = json!({"rulesVersion":"rules:v2","indexGeneration":refs.data["indexGeneration"],"indexRevision":refs.data["indexRevision"],"rulesFile":descriptor(config),
         "counts":counts(&instances),"apps":app_counts,"noApp":{"counts":no_app},"testCounts":counts(&test_only),"instances":instances,"testOnly":test_only,"unassigned":unassigned,"unassignedFileCount":unassigned_files,"externalPackages":external_packages,
-        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]}),
+        "partialFiles":partial_files,"limitations":limitations,UNJUDGED_CALLS:unjudged_calls,super::UNPROVED_MANIFESTS:unproved_manifests,"semanticDocumentStatus":refs.data["semanticDocumentStatus"],"partial":refs.data["partial"]});
+    // #1273: with an endpoint selector, each source's unresolved endpoint calls, for the CLI,
+    // the rules diff and the ratchet; MCP leaves the field out.
+    if config.access_index.selects_endpoints() {
+        data[UNRESOLVED_ENDPOINT_CALLS] = json!(unresolved_endpoints);
+    }
+    Ok(Evaluation {
+        data,
         layers: assignments,
     })
 }
@@ -743,11 +796,19 @@ fn assign_external<'a>(
 /// Only the CLI prints it; MCP leaves it out.
 pub(crate) const UNJUDGED_CALLS: &str = "unjudgedCalls";
 
-/// The one limitation of access rules (#1266): what they did not judge.
+/// The check payload's per-source count of production client calls with no proved endpoint
+/// (#1273): `[{target, calls}]`, present only when an access rule selects an endpoint. Their
+/// sum is the access limitation's endpoint count. The rules diff and the ratchet read them as
+/// their sources' unknown evidence; MCP leaves the field out.
+pub(crate) const UNRESOLVED_ENDPOINT_CALLS: &str = "unresolvedEndpointCalls";
+
+/// The one limitation of access rules (#1266): what they did not judge. With an endpoint
+/// selector (#1273), it also counts the production client calls with no proved endpoint.
 fn access_limitation(
     refs: &Projection,
     filter: &[GlobSet],
     unproven: usize,
+    endpoints: Option<usize>,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<String> {
     let mut unresolved = 0usize;
@@ -763,10 +824,14 @@ fn access_limitation(
             unresolved += 1;
         }
     }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let endpoints = endpoints.map_or(String::new(), |n| {
+        format!(", {n} unresolved endpoint call{}", plural(n))
+    });
     Ok(format!(
-        "Access rules: {unresolved} unresolved reference{} and {unproven} call{} whose inheritance could not be proved, from the selected sources, were not judged.",
-        if unresolved == 1 { "" } else { "s" },
-        if unproven == 1 { "" } else { "s" },
+        "Access rules: {unresolved} unresolved reference{}{endpoints} and {unproven} call{} whose inheritance could not be proved, from the selected sources, were not judged.",
+        plural(unresolved),
+        plural(unproven),
     ))
 }
 
@@ -1191,7 +1256,13 @@ pub fn explain(
     destination: Option<&Value>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Value> {
-    if let Some(destination) = destination.filter(|d| {
+    if let Some(destination) = destination.filter(|d| d["kind"] == "endpoint") {
+        // #1273: an endpoint destination is exactly `{kind, method, pathTemplate}`.
+        ensure!(
+            super::valid_endpoint(destination),
+            "invalid_request: malformed endpoint destination"
+        );
+    } else if let Some(destination) = destination.filter(|d| {
         d.get("kind").is_some() || d.get("package").is_some() || d.get("standardLibrary").is_some()
     }) {
         let identity: crate::references::external::ExternalIdentity =

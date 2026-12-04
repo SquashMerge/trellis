@@ -548,6 +548,10 @@ impl CheckoutRuntime {
         arguments: &serde_json::Value,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<serde_json::Value> {
+        // #1376: `rules for` reads the rules file and the head's stored roles; no core.
+        if kind == "for" {
+            return response.rules_for(arguments, check);
+        }
         let parsed = crate::store::EvidenceResponse::architecture_arguments(kind, arguments)?;
         check()?;
         let config = response.architecture_config(kind, &parsed)?;

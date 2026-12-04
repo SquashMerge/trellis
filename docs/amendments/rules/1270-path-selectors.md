@@ -31,10 +31,13 @@ error:
 | --- | --- | --- |
 | `path = []` | `selector` | the list |
 | A segment that is not a Rust identifier: a raw one (`r#fs`) is read as the plain one; `_` alone, `crate`, `self`, `super` and `Self` name no item of a package | `selector` | the segment |
-| `path` with a `language` other than `rust`, or on an `npm_scope` or `layer` selector | `selector` | the list |
+| `path` with a `language` other than `rust`, or on an `npm_scope`, `layer` or endpoint (#1273) selector | `selector` | the list |
 | `path` in a rule with `declare_only_in` | `selector` | the list |
 | `path` in `[external_policy] deny` or a layer's `external` | `schema` | the key (an unknown field) |
 | `path` that is not a list of strings | `schema` | the value |
+
+`trellis_rules_for` lists such a selector with its `path`
+([MCP amendment](../mcp-readonly-pilot-contract/1270-rules-for-path-selectors.md)).
 
 A rule that selects a package both whole and by path selects it whole. Its paths in one
 package are read together: a path another of them starts with adds nothing.

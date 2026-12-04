@@ -28,6 +28,7 @@ mod architecture_semantic;
 mod architecture_store;
 mod architecture_view;
 mod behavior;
+mod centralize;
 mod classes;
 mod dependencies;
 mod dependency_declarations;

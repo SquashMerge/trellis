@@ -3,7 +3,7 @@ use super::detect::{
 };
 use super::profiles::{Stub, Target};
 use super::{ProducerName, TrustProfile};
-use crate::scip_admission::PinnedProducer;
+use crate::scip_admission::{PinnedProducer, TargetPin};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -214,7 +214,11 @@ fn rust_pin(pins: &[(&str, &[u8])]) -> PinnedProducer {
     let mut pinned = pin(ProducerName::RustAnalyzer);
     pinned.target_pins = pins
         .iter()
-        .map(|(target, bytes)| ((*target).to_owned(), hex::encode(Sha256::digest(bytes))))
+        .map(|(target, bytes)| TargetPin {
+            target: (*target).to_owned(),
+            executable_hash: hex::encode(Sha256::digest(bytes)),
+            version: pinned.version.clone(),
+        })
         .collect();
     pinned
 }
