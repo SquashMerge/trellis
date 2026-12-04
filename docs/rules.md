@@ -865,6 +865,7 @@ identifiers are located `invalid_rules` errors. Repeats within a layer deduplica
 two different layers selecting one external identity are a located ambiguity.
 These arrays share existing configuration collection/work bounds.
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `[[access_rules]]` select packages, npm scopes or layers and say which sources may use them; `npm_scope` and `layer` are not accepted in `deny` or `external`.*
+*Amended by [#1270: module and item paths in access rules](amendments/rules/1270-path-selectors.md): a Rust package selector of `[[access_rules]]` may name a `path` inside the package; `path` is not accepted in `deny` or `external`.*
 
 `[external_policy]` accepts only optional `deny`. An absent or empty list means no
 external bans. Every positively observed matching external edge emits a reserved
@@ -1217,6 +1218,7 @@ Supported mapping is deliberately narrow:
   (`type Alias = Enum; Alias::Variant`) or through `Self`; and a glob over an enum
   (`use Enum::*;`), which keeps its scope's other names unknown as any glob it cannot
   expand does.
+  *Amended by [#1270: module and item paths in access rules](amendments/rules/1270-path-selectors.md): a leading `::` path and a use through an imported path or a crate-root alias resolve to their package with the path they name; a path that may reach a package only through a glob, a re-export or a macro's scope stays unknown with a named reason.*
 - **JavaScript and TypeScript:** the two languages share one resolver. Static
   relative imports/reexports/side-effect imports (also `import type`,
   `export type` and `import x = require("m")`) try the extensionless candidates

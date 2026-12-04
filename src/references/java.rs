@@ -599,6 +599,7 @@ fn bucket_resolution(
         targets,
         proof: BTreeSet::from([declaration.document]),
         residual: None,
+        item: None,
     })
 }
 fn standard_library(
