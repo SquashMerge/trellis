@@ -664,13 +664,9 @@ impl CheckoutRuntime {
         config: Option<&crate::rules::Config>,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<serde_json::Value> {
-        use anyhow::Context;
-        let text = arguments
-            .get("patch")
-            .and_then(serde_json::Value::as_str)
-            .context("invalid_request: patch")?;
+        let text = crate::rules::patch_argument(arguments)?;
         // The CLI's bound; the MCP tool's smaller one is checked with its arguments.
-        let patch = crate::rules::parse_patch(text, crate::rules::CLI_PATCH_BYTES)?;
+        let patch = crate::rules::parse_patch(&text, crate::rules::CLI_PATCH_BYTES)?;
         check()?;
         let config = config.ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
         let head = response.selected_pin(None)?;
@@ -678,6 +674,7 @@ impl CheckoutRuntime {
             parsed.pin.is_none_or(|pin| pin == head),
             "revision conflict: a proposed change applies to the admitted head only"
         );
+        crate::architecture_core::check_supported(&patch)?;
         let proposed = crate::rules::proposed_rules(&patch, config)?;
         check()?;
         let head_core = self.architecture_core_for_read(

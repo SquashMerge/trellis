@@ -578,3 +578,50 @@ fn semantic_evidence_is_dropped_into_changed_documents_and_kept_bindings_are_pos
     assert_eq!(of("src/b.rs"), Some(crate::rules::SemanticStanding::None));
     assert_eq!(of("src/c.rs"), Some(crate::rules::SemanticStanding::None));
 }
+
+/// Prime review: a rename from an admitted source to a path indexing ignores still applies its
+/// hunks to the source's stored bytes, as `git apply --check` does: a mismatch is a conflict,
+/// and a match removes the source.
+#[test]
+fn a_rename_to_an_ignored_path_verifies_the_source_preimage() {
+    let base = checkout(&BASE);
+    let rename = |removed: &str| {
+        format!(
+            "diff --git a/src/low.rs b/README.md\nsimilarity index 50%\nrename from src/low.rs\nrename to README.md\n--- a/src/low.rs\n+++ b/README.md\n@@ -1 +1 @@\n-{removed}\n+# low\n"
+        )
+    };
+    let error = proposal_diff(&base, &rename("pub fn walk() {}"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        error,
+        "patch_conflict: file section 1, hunk 1 does not apply at the pinned revision"
+    );
+    let diff = proposal_diff(&base, &rename("pub fn run() {}")).unwrap();
+    assert_eq!(
+        diff["proposal"]["files"],
+        json!([{"path":"src/low.rs","language":"rust","change":"deleted","evaluated":"source"},
+            {"path":"README.md","language":null,"change":"added","evaluated":"ignored"}])
+    );
+}
+
+/// Prime review: an ignore file can change which existing sources indexing admits, so a
+/// patch that changes one is refused in v1, before any core is built.
+#[test]
+fn a_patch_that_changes_an_ignore_file_is_refused() {
+    let base = checkout(&BASE);
+    for path in [".gitignore", "src/.ignore"] {
+        let patch = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+low.rs\n"
+        );
+        let error = proposal_diff(&base, &patch).err().unwrap().to_string();
+        assert_eq!(
+            error,
+            "invalid_request: proposal_unsupported: changing an ignore file (.gitignore or .ignore), which can change the sources indexing admits"
+        );
+        let parsed = parse_patch(&patch, CLI_PATCH_BYTES).unwrap();
+        assert!(crate::architecture_core::inert(&parsed).is_none());
+        assert!(crate::architecture_core::check_supported(&parsed).is_err());
+    }
+}

@@ -18,6 +18,8 @@ pub(crate) const PROPOSED_BYTES: usize = 8 * 1024 * 1024;
 pub const MCP_PATCH_BYTES: usize = 16_384;
 /// The most bytes a patch may have from the CLI, well inside the daemon's 1 MiB frame.
 pub const CLI_PATCH_BYTES: usize = 512 * 1024;
+/// The marker git writes after a line that has no final newline.
+const NO_NEWLINE: &str = "\\ No newline at end of file";
 /// A path is at most this many bytes, as a `Path` everywhere else is.
 const PATH_BYTES: usize = 4096;
 
@@ -221,6 +223,37 @@ fn refuse(line: usize, reason: &str) -> anyhow::Error {
     anyhow::anyhow!("invalid_request: patch line {line}: {reason}")
 }
 
+/// The base64 length of a patch of [`CLI_PATCH_BYTES`]: the CLI sends its patch as base64, so
+/// JSON escaping cannot carry a patch it accepts past the daemon's 1 MiB frame.
+const CLI_PATCH_BASE64: usize = CLI_PATCH_BYTES.div_ceil(3) * 4;
+
+/// A diff call's patch: the MCP tool's `patch` text, or the CLI's `patchBase64`, decoded under
+/// the CLI's bound and as UTF-8.
+pub(crate) fn patch_argument(arguments: &serde_json::Value) -> Result<std::borrow::Cow<'_, str>> {
+    use base64::Engine;
+    if let Some(text) = arguments.get("patch").and_then(serde_json::Value::as_str) {
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    let encoded = arguments
+        .get("patchBase64")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("invalid_request: patch"))?;
+    ensure!(
+        encoded.len() <= CLI_PATCH_BASE64,
+        "invalid_request: patch: larger than {CLI_PATCH_BYTES} bytes"
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| anyhow::anyhow!("invalid_request: patch: invalid base64"))?;
+    ensure!(
+        bytes.len() <= CLI_PATCH_BYTES,
+        "invalid_request: patch: larger than {CLI_PATCH_BYTES} bytes"
+    );
+    String::from_utf8(bytes)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| anyhow::anyhow!("invalid_request: patch: not UTF-8"))
+}
+
 /// Parses `text` as a git-format unified diff of at most `max_bytes` bytes, with at most
 /// [`PATCH_FILES`] file sections and [`PATCH_HUNKS`] hunks.
 pub(crate) fn parse_patch(text: &str, max_bytes: usize) -> Result<Patch> {
@@ -357,7 +390,14 @@ pub(crate) fn parse_patch(text: &str, max_bytes: usize) -> Result<Patch> {
                 });
                 i += 1;
                 if lines.get(i).is_some_and(|line| line.starts_with('\\')) {
-                    // `\ No newline at end of file` ends the line before it.
+                    // Exactly `\ No newline at end of file` ends the line before it; any other
+                    // backslash line is refused.
+                    if lines[i] != NO_NEWLINE {
+                        return Err(refuse(
+                            i + 1,
+                            "invalid `\\ No newline at end of file` marker",
+                        ));
+                    }
                     body.last_mut().expect("a hunk line").newline = false;
                     i += 1;
                 }
@@ -607,7 +647,20 @@ pub(crate) fn proposed_rules(patch: &Patch, live: &super::Config) -> Result<Opti
             format!("rules file is larger than {} bytes", super::CONFIG_BYTES),
         ));
     }
-    super::parse(&text).map(Some)
+    super::parse(&text).map(Some).map_err(|error| {
+        // The diagnostic keeps its typed kind and coordinates; its message is the server's,
+        // since a parser's message can quote the patch's text.
+        match error.downcast::<super::RuleError>() {
+            Ok(mut rule) => {
+                rule.message = format!(
+                    "the proposed rules file is invalid here ({}); its text is not repeated",
+                    rule.kind
+                );
+                rule.into()
+            }
+            Err(error) => error,
+        }
+    })
 }
 
 #[cfg(test)]

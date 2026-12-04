@@ -59,6 +59,7 @@ pub(crate) fn proposal_value(digest: &str, files: &[ProposalFile]) -> Value {
 /// The files of a patch that changes nothing a core reads, when it is one: each path is one
 /// indexing ignores by its path alone. Its proposal is the head, so no core is built.
 pub(crate) fn inert(patch: &Patch) -> Option<Vec<ProposalFile>> {
+    check_supported(patch).ok()?;
     let (documents, manifests) = (BTreeMap::new(), BTreeMap::new());
     patch
         .changes()
@@ -167,6 +168,24 @@ fn classify<'a>(
     }
 }
 
+/// The ignore files capture honours in every directory (#586): changing one can change which
+/// existing sources indexing admits.
+const IGNORE_FILES: [&str; 2] = [".gitignore", ".ignore"];
+
+/// Refuse what v1 does not model before anything is read: a patch that changes an ignore file
+/// could drop or admit sources the head has, which the overlay cannot know without the disk.
+pub(crate) fn check_supported(patch: &Patch) -> Result<()> {
+    for change in patch.changes() {
+        let name = change.path.rsplit('/').next().unwrap_or(change.path);
+        if IGNORE_FILES.contains(&name) {
+            return Err(unsupported(
+                "changing an ignore file (.gitignore or .ignore), which can change the sources indexing admits",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn unsupported(what: &str) -> anyhow::Error {
     anyhow::anyhow!("invalid_request: proposal_unsupported: {what}")
 }
@@ -225,6 +244,7 @@ fn overlay(
     proposal: &ProposalInputs<'_>,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Vec<ProposalFile>, BTreeSet<crate::rules::DocumentPath>)> {
+    check_supported(proposal.patch)?;
     let snapshot = &input.snapshot;
     let documents: BTreeMap<&str, usize> = snapshot
         .documents
@@ -312,7 +332,6 @@ fn overlay(
             (old, new) => {
                 // A deletion, an addition, or a rename: the deletion of `old` and the addition
                 // of `new` with `old`'s bytes patched.
-                let renamed = old.is_some() && new.is_some();
                 for (_, kind) in [&old, &new].into_iter().flatten() {
                     match kind {
                         Kind::Manifest(_) => {
@@ -326,13 +345,16 @@ fn overlay(
                         _ => {}
                     }
                 }
+                // Every hunk whose preimage Trellis holds is applied, whatever the new path
+                // is: a deletion must remove every line, and a rename's hunks must match the
+                // old bytes even when the new path is one indexing ignores.
+                let applied = match base {
+                    Some(base) => Some(patch.apply(base)?),
+                    None => None,
+                };
                 if let Some((path, kind)) = &old {
                     match kind {
                         Kind::Source(_, Some(i)) => {
-                            if !renamed {
-                                // A deletion's hunks must remove every line.
-                                patch.apply(base.flatten())?;
-                            }
                             replaced.insert(*i, None);
                             record(&mut files, path, FileChange::Deleted, "source");
                         }
@@ -347,12 +369,11 @@ fn overlay(
                             ));
                         }
                         Kind::Source(language, None) => {
-                            let Some(base) = base else {
+                            let Some(text) = applied else {
                                 return Err(unsupported(
                                     "renaming a file Trellis does not index into a source",
                                 ));
                             };
-                            let text = patch.apply(base)?;
                             bytes = bytes.saturating_add(text.len());
                             added.push((path.to_string(), text, language));
                             record(&mut files, path, FileChange::Added, "source");

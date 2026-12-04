@@ -19,9 +19,11 @@ The other fourteen tools, their schemas and their answers are unchanged.
   head with the patch applied, evaluated in memory under the
   [proposal rules](../rules/1376-proposed-diff.md). An `expectedBasis` must be the head;
   any other revision is `revision_conflict`. A patch the server cannot parse, or a proposal v1
-  does not support (adding or deleting a build manifest, removing the rules file), is
-  `invalid_request`; its message names the patch line, section or bound, and never echoes
-  the patch.
+  does not support (adding or deleting a build manifest, removing the rules file, changing a
+  `.gitignore` or `.ignore` file), is `invalid_request`; its message names the patch line,
+  section or bound, and never echoes the patch. A patched rules file that does not parse is
+  the located `invalid_rules`, whose diagnostic keeps its kind and coordinates with a
+  server-owned message.
 - **Data** is the rules diff answer, with the optional `proposal:{digest,files}` object that
   only a proposal's answer has, and the proposal's `limitations`. A change the proposal alone
   has carries no `nextCall`. Paging is unchanged: each page re-sends the same `patch`.

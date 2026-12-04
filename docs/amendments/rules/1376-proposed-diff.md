@@ -29,10 +29,14 @@ trellis rules diff --format json --workspace /absolute/checkout --patch FILE
   A rename is the deletion of its old path and the addition of its new one, as the diff
   detects no renames. Git's C-quoted paths are decoded strictly and must be UTF-8 and
   well-formed checkout-relative paths. Binary patches, copies, mode-only changes, two
-  sections that change one path, hunks out of order and hunk counts that disagree with the
-  body are refused as `invalid_request`, naming the patch line.
+  sections that change one path, hunks out of order, hunk counts that disagree with the
+  body, and any backslash line other than the exact `\ No newline at end of file` are
+  refused as `invalid_request`, naming the patch line.
 - **Bounds.** The patch is at most 16,384 bytes on the MCP tool, which the request line bounds
-  too, and 524,288 (512 KiB) on the CLI, which reads no further. It has at most 64 file
+  too, and 524,288 (512 KiB) on the CLI, which reads no further. The CLI sends it to the
+  daemon as base64 (at most 699,052 bytes), which the daemon decodes under the same bound,
+  so JSON escaping cannot carry a patch within the bound past the daemon's 1 MiB request
+  frame. It has at most 64 file
   sections and 2,048 hunks. The proposed files are at most 8 MiB together, once applied.
   Each bound is checked while the patch is parsed or applied, and nothing in a refusal
   echoes the patch's text.
@@ -45,6 +49,9 @@ the live file the head side is evaluated under, read once. Each hunk applies at 
 line, with exact context and removed lines: there is no fuzz and no offset search. A hunk
 that does not match, an added path the head has, a changed or deleted path it does not, and a
 deletion that leaves a line are each `patch_conflict`, naming the file section and the hunk.
+Every hunk whose old bytes Trellis holds is applied to them, whatever the new path is: a
+rename of a source to a path indexing ignores still fails on a hunk that does not match,
+as `git apply --check` does.
 
 What each path is:
 
@@ -53,7 +60,8 @@ What each path is:
   proposed bytes. Larger than the checkout's `max_file_bytes`, it is kept as its file module,
   as capture keeps one.
 - **`.trellis/rules.toml`** puts the proposal under the patched file, parsed as `rules check`
-  parses it: an invalid one is its located `invalid_rules`. This is [#1459](1459-base-workspace.md)'s
+  parses it: an invalid one is its located `invalid_rules`, with its kind and coordinates
+  and a server-owned message, never the patch's text. This is [#1459](1459-base-workspace.md)'s
   "each side under its own file". Removing or renaming it is refused.
 - **A build manifest the core reads** (`Cargo.toml`, `package.json`, `pyproject.toml`,
   `pom.xml`, `build.gradle` and `build.gradle.kts` at any depth; at the root also
@@ -61,6 +69,9 @@ What each path is:
   `jsconfig.json`) is overlaid when the head captured it. Adding, deleting or renaming one is
   refused in v1, as `invalid_request: proposal_unsupported`, because capture's manifest
   retention is not path-pure.
+- **An ignore file** (`.gitignore` or `.ignore`, at any depth) is refused, as
+  `invalid_request: proposal_unsupported`: changing one can drop or admit sources the head
+  has, which the overlay cannot know without reading the disk.
 - **Any other path** is `ignored`. It cannot change the answer. A patch of ignored paths
   only is answered from the head's core, with no build.
 
@@ -84,8 +95,9 @@ Semantic evidence follows contract-v1's freshness rules, conservatively:
   manifest. Verdicts treat `fresh` and `possiblyStale` alike (#936), so this changes labels
   only. A patch of the rules file alone changes no label.
 
-**What this supports.** A `new` or `fixed` change of the syntax tier (layer assignment and
-`$unassigned`; `$layers`, access rules and `$external` on native sites; manifests and
+**What this supports.** Except for the manifest discovery and stored-total cases under
+[Limitations](#limitations), a `new` or `fixed` change of the syntax tier (layer assignment
+and `$unassigned`; `$layers`, access rules and `$external` on native sites; manifests and
 declarations; endpoints) equals what applying the patch and running the #1373 diff gives at
 the first native publication. A change that rests on semantic evidence is only more
 conservative: the #1373 guards make it `unconfirmed` (`semanticEvidence`) rather than `new` or
@@ -115,13 +127,15 @@ The CLI fails when `new` is not empty, as it does for any diff.
 - **Ignored new paths.** A new path is evaluated as indexing would admit it, without the
   checkout's `.gitignore` and `.ignore` files, so a path Git would ignore is still
   evaluated. The answer says so.
-- **Newly captured manifests.** Capture keeps a nested manifest only when its directory holds
-  a source of its language. An added source can therefore make a manifest that the head did
-  not capture captured once the change is applied, and the overlay, which reads no disk,
-  does not see it. The proposal is evaluated without that manifest.
-- **The stored total.** The overlay's proposed bytes, at most 8 MiB, are not charged again
-  against Read A's 2 GiB stored-input total. A head within 8 MiB of that total could give a
-  proposal an answer where the applied change would be refused.
+- **Manifest discovery.** Capture keeps a nested manifest only while its directory, or a
+  directory below it, holds a source of a language it serves. Adding the first such source
+  can make a manifest the head did not capture appear once the change is applied, and
+  removing the last can make a captured one disappear. The overlay reads no disk and keeps
+  the head's manifests, so its answer can differ from the applied change's there.
+- **The stored total.** Read A's 2 GiB stored-input total counts each document's source
+  bytes, its decoded native rows and the retained inputs. The overlay is not charged again
+  against it, and its proposed text does not bound what the applied revision would add, so a
+  head near that total can answer a proposal whose applied change would be refused.
 - **Edits are full builds too.** Every proposal, an edit of existing files included, is one
   full core build (see [Computation and limits](#computation-and-limits)). It is not routed
   through the incremental planner, whose second read selects semantic rows from the index.
@@ -141,8 +155,10 @@ The CLI fails when `new` is not empty, as it does for any diff.
   `building` failure. The MCP read waits for it outside its read within the call deadline,
   and the CLI within its own. A retry, and each later page, sends the same patch and reads the
   finished outcome.
-- **Cost.** The proposal is charged what a published revision of its shape would be: snapshot
-  admission, `reference_limit`, `rules_limit` and `bounded_work` from the overlay. Every
+- **Cost.** The proposal's computation is bounded as a published revision of its shape
+  would be: `reference_limit`, `rules_limit` and `bounded_work` from the overlay. Read A's
+  stored-input total is the head's, not recharged for the overlay (see
+  [Limitations](#limitations)). Every
   proposal is one full core build with no metrics: a fresh Read A and Read B of the head, the
   native extraction of the changed files, and transiently a third core in memory beside the
   owner's two. An added or deleted file would need a full build in the planner anyway

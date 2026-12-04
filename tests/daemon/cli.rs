@@ -4866,6 +4866,28 @@ fn rules_diff_checks_a_patch_from_a_file_or_stdin() {
         "{}",
         String::from_utf8_lossy(&over.stderr)
     );
+    // Prime review: a patch just under the bound whose text JSON escapes up to six times (a
+    // control character) still reaches the daemon, which reads it as base64.
+    let line = format!("+{}\n", "\u{1}\"\\".repeat(1024));
+    let lines = (512 * 1024 - 200) / line.len();
+    let escaped = format!(
+        "diff --git a/notes/escaped.txt b/notes/escaped.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes/escaped.txt\n@@ -0,0 +1,{lines} @@\n{}",
+        line.repeat(lines)
+    );
+    assert!(
+        escaped.len() <= 512 * 1024 && serde_json::to_string(&escaped).unwrap().len() > 1024 * 1024
+    );
+    let near = diff(std::path::Path::new("-"), Some(&escaped));
+    assert!(
+        near.status.success(),
+        "{}",
+        String::from_utf8_lossy(&near.stderr)
+    );
+    let near: Value = serde_json::from_slice(&near.stdout).unwrap();
+    assert_eq!(
+        near["payload"]["proposal"]["files"],
+        serde_json::json!([{"path":"notes/escaped.txt","language":null,"change":"added","evaluated":"ignored"}])
+    );
     assert_eq!(
         fs::read_to_string(root.join("src/low.rs")).unwrap(),
         "pub fn run() {}\n"

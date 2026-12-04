@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) mod dependencies;
 mod proposal;
 
-pub(crate) use proposal::{ProposalInputs, ProposedCore, inert, proposal_value, propose};
+pub(crate) use proposal::{
+    ProposalInputs, ProposedCore, check_supported, inert, proposal_value, propose,
+};
 
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

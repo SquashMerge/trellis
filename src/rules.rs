@@ -49,7 +49,9 @@ use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
 pub use patch::{CLI_PATCH_BYTES, MCP_PATCH_BYTES};
-pub(crate) use patch::{FileChange, PROPOSED_BYTES, Patch, parse_patch, proposed_rules};
+pub(crate) use patch::{
+    FileChange, PROPOSED_BYTES, Patch, parse_patch, patch_argument, proposed_rules,
+};
 pub(crate) use rules_for::{PathFacts, rules_for};
 pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 

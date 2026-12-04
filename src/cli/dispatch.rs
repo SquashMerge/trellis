@@ -113,8 +113,13 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
                     (None, Some(path), _) => {
                         arguments["baseWorkspace"] = serde_json::json!(base_workspace_path(path)?)
                     }
+                    // Base64, so JSON escaping cannot carry a patch within the bound past the
+                    // daemon's 1 MiB frame (#1376).
                     (None, None, Some(source)) => {
-                        arguments["patch"] = serde_json::json!(read_patch(source)?)
+                        use base64::Engine;
+                        arguments["patchBase64"] = serde_json::json!(
+                            base64::engine::general_purpose::STANDARD.encode(read_patch(source)?)
+                        )
                     }
                     (None, None, None) => {
                         anyhow::bail!("invalid_argument: --base, --base-workspace or --patch")

@@ -259,3 +259,109 @@ fn a_patched_rules_file_is_parsed_and_located() {
             .starts_with("invalid_request: proposal_unsupported")
     );
 }
+
+/// Prime review: only the exact `\ No newline at end of file` ends a line without its newline;
+/// any other backslash line, after a removed or an added line, is a located refusal.
+#[test]
+fn only_the_exact_no_newline_marker_is_accepted() {
+    let exact = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n";
+    assert_eq!(
+        parse(exact).unwrap().files[0].apply(Some("a\n")).unwrap(),
+        "b"
+    );
+    for (text, line) in [
+        (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n\\ arbitrary text\n",
+            7,
+        ),
+        (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n\\ No newline at end of file!\n+b\n",
+            6,
+        ),
+    ] {
+        assert_eq!(
+            message(parse(text).unwrap_err()),
+            format!(
+                "invalid_request: patch line {line}: invalid `\\ No newline at end of file` marker"
+            ),
+            "{text:?}"
+        );
+    }
+}
+
+/// Prime review: a refused proposed rules file keeps its typed kind and coordinates, and its
+/// message never repeats the patch's text.
+#[test]
+fn a_refused_proposed_rules_file_never_echoes_the_patch() {
+    let live =
+        crate::rules::parse("version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n")
+            .unwrap();
+    let patch = |body: &str| {
+        parse(&format!(
+            "diff --git a/.trellis/rules.toml b/.trellis/rules.toml\n--- a/.trellis/rules.toml\n+++ b/.trellis/rules.toml\n{body}"
+        ))
+        .unwrap()
+    };
+    for (body, line) in [
+        // An unknown key.
+        ("@@ -3 +3,2 @@\n order = 1\n+SENTINEL_KEY = 1\n", 4),
+        // An invalid value a validator would interpolate.
+        (
+            "@@ -4 +4 @@\n-paths = [\"src/high.rs\"]\n+paths = [\"SENTINEL_VALUE[\"]\n",
+            4,
+        ),
+    ] {
+        let error = proposed_rules(&patch(body), &live).err().unwrap();
+        let diagnostic = crate::rules::diagnostic(&error).expect("a located diagnostic");
+        let text = diagnostic.to_string();
+        assert!(!text.contains("SENTINEL"), "{text}");
+        assert!(!error.to_string().contains("SENTINEL"), "{error}");
+        assert_eq!(diagnostic["line"], line, "{diagnostic}");
+        assert_eq!(diagnostic["code"], "invalid_rules");
+        assert!(
+            diagnostic["kind"]
+                .as_str()
+                .is_some_and(|kind| !kind.is_empty())
+        );
+    }
+}
+
+/// Prime review: the CLI sends its patch as base64, decoded under the CLI's bound.
+#[test]
+fn a_cli_patch_arrives_as_base64_within_the_bound() {
+    use base64::Engine;
+    let encode = |text: &[u8]| base64::engine::general_purpose::STANDARD.encode(text);
+    let arguments = serde_json::json!({"patchBase64": encode(EDIT.as_bytes())});
+    let decoded = patch_argument(&arguments).unwrap();
+    assert_eq!(decoded, EDIT);
+    assert_eq!(
+        patch_argument(&serde_json::json!({"patch": EDIT})).unwrap(),
+        EDIT
+    );
+    let at_bound = vec![b'a'; CLI_PATCH_BYTES];
+    assert_eq!(
+        patch_argument(&serde_json::json!({"patchBase64": encode(&at_bound)}))
+            .unwrap()
+            .len(),
+        CLI_PATCH_BYTES
+    );
+    for (value, expected) in [
+        (
+            encode(&vec![b'a'; CLI_PATCH_BYTES + 1]),
+            format!("invalid_request: patch: larger than {CLI_PATCH_BYTES} bytes"),
+        ),
+        (
+            "not base64!".to_owned(),
+            "invalid_request: patch: invalid base64".to_owned(),
+        ),
+        (
+            encode(&[0xff, 0xfe]),
+            "invalid_request: patch: not UTF-8".to_owned(),
+        ),
+    ] {
+        let error = patch_argument(&serde_json::json!({"patchBase64": value}))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), expected);
+    }
+}

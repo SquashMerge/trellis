@@ -70,7 +70,9 @@ impl EvidenceResponse {
                 None
             }
             // #1376 part 2: a proposed change's base is the admitted head.
-            "diff" if arguments.get("patch").is_some() => {
+            "diff"
+                if arguments.get("patch").is_some() || arguments.get("patchBase64").is_some() =>
+            {
                 ensure!(arguments.get("base").is_none(), "invalid_request: base");
                 None
             }
