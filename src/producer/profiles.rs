@@ -191,6 +191,19 @@ pub fn command(
                 "omit-errors".into(),
                 "--summary=none".into(),
             ];
+            // The module roots the plan derived, longest first, and only those (#1506).
+            // With none derived, the checkout root alone.
+            v.push("--disable-search-path-heuristics=true".into());
+            let search = super::settings::PYREFLY_SEARCH_PATH;
+            let roots: Vec<&str> = rules
+                .args
+                .iter()
+                .filter(|(flag, _)| *flag == search)
+                .map(|(_, root)| root.as_str())
+                .collect();
+            for root in if roots.is_empty() { vec!["."] } else { roots } {
+                v.extend([search.to_owned(), root.to_owned()]);
+            }
             // The names of the sources no import can name (#1506), when there are any.
             let names = super::settings::PYREFLY_MODULE_NAMES;
             if rules.generated.iter().any(|file| file.path == names) {

@@ -321,7 +321,7 @@ fn pyrefly_asset() -> &'static str {
 }
 
 /// #1506: Pyrefly needs no runtime, so a missing or unpinned binary is all doctor reports; its
-/// install needs `curl` and `tar`.
+/// install needs `curl`, `tar` and the `gzip` GNU tar runs.
 #[test]
 fn pyrefly_is_missing_or_unverifiable_and_installs_with_curl_and_tar() {
     let host = Host::new(&["a.py"]);
@@ -339,7 +339,11 @@ fn pyrefly_is_missing_or_unverifiable_and_installs_with_curl_and_tar() {
         .collect();
     assert_eq!(
         needs,
-        [("curl", &json!(["install"])), ("tar", &json!(["install"]))]
+        [
+            ("curl", &json!(["install"])),
+            ("tar", &json!(["install"])),
+            ("gzip", &json!(["install"]))
+        ]
     );
     // A binary that is not the pinned one.
     write_exe(&host.bin().join("pyrefly"), b"#!/bin/sh\n");
@@ -396,6 +400,19 @@ fn install_pyrefly_installs_nothing_that_is_not_the_pin() {
             archive.display()
         ),
     );
+    // GNU tar runs `gzip` from the PATH; without it the install is refused before anything runs.
+    let output = host.cli(&["producer", "install", "pyrefly", "--yes"]);
+    assert!(
+        text(&output.stderr).contains("prerequisite_missing: gzip"),
+        "{output:?}"
+    );
+    let gzip = ["/usr/bin/gzip", "/bin/gzip"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(&gzip, host.bin().join("gzip")).unwrap();
+    assert_eq!(host.recorded(), None, "nothing ran");
     let output = host.cli(&["producer", "install", "pyrefly", "--yes", "--json"]);
     assert!(!output.status.success(), "{output:?}");
     let stderr = text(&output.stderr);

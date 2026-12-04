@@ -95,7 +95,8 @@ pub fn run_pinned_install(
     // Every tool the command runs, found on the declared PATH before anything runs.
     let tools: Vec<&str> = match &command {
         InstallCommand::Run { argv } => vec![argv[0].as_str()],
-        InstallCommand::Release(_) => vec!["curl", "tar"],
+        // GNU tar runs `gzip` itself, from the same PATH.
+        InstallCommand::Release(_) => vec!["curl", "tar", "gzip"],
     };
     let mut programs = Vec::new();
     for tool in tools {

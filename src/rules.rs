@@ -14,6 +14,7 @@ use toml::Spanned;
 
 mod access;
 mod apps;
+mod centralize;
 mod declarations;
 mod dependency_declarations;
 mod diff;
@@ -21,6 +22,7 @@ mod evaluate;
 mod glob_language;
 mod inheritance;
 mod parse;
+mod rules_for;
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,
@@ -28,18 +30,23 @@ pub(crate) use apps::{
 };
 #[cfg(test)]
 use apps::{LayerMatcher, effective_apps, validate_apps};
+pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
 pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
 pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
-pub(crate) use evaluate::{UNJUDGED_CALLS, evaluate_prepared, evaluate_with_layers, prepare};
+pub(crate) use evaluate::{
+    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_with_layers, prepare,
+};
 pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]
 use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
+pub(crate) use rules_for::{PathFacts, rules_for};
+pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 
 pub const RULES_PATH: &str = ".trellis/rules.toml";
 /// The reserved rule of a Cargo dependency declaration of a denied package (#1269).
@@ -118,6 +125,9 @@ struct Raw {
     /// Access rules (#1266).
     #[serde(default)]
     access_rules: Vec<Spanned<RawAccessRule>>,
+    /// Resource centralization rules (#1273).
+    #[serde(default)]
+    centralize: Vec<Spanned<RawCentralize>>,
     #[serde(default)]
     exceptions: Vec<Spanned<RawException>>,
     /// Authored apps (#794).
@@ -264,8 +274,8 @@ struct RawAccessRule {
     declare_only_in: Option<Spanned<Vec<Spanned<String>>>>,
     reason: Option<Spanned<String>>,
 }
-/// One authored access-rule selector (#1266): exactly one of `package`, `npm_scope` and
-/// `layer`, checked after the decode.
+/// One authored access-rule selector (#1266): exactly one of `package`, `npm_scope`,
+/// `layer` and (#1273) `resource`, checked after the decode.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAccessSelector {
@@ -274,6 +284,20 @@ struct RawAccessSelector {
     npm_scope: Option<String>,
     stdlib: Option<bool>,
     layer: Option<String>,
+    /// `"endpoint"` (#1273), with `path_template` and an optional `method`.
+    resource: Option<String>,
+    path_template: Option<String>,
+    method: Option<String>,
+}
+/// One `[[centralize]]` table (#1273).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCentralize {
+    id: Spanned<String>,
+    resources: Option<Spanned<Vec<Spanned<String>>>>,
+    owner: Option<Spanned<String>>,
+    access: Option<Spanned<String>>,
+    reason: Option<Spanned<String>>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -392,6 +416,8 @@ pub struct Config {
     access_rules: Vec<access::AccessRule>,
     /// The access rules by what they select.
     access_index: access::AccessIndex,
+    /// The authored `[[centralize]]` rules in written order (#1273).
+    centralize: Vec<centralize::CentralizeRule>,
     exceptions: Vec<Exception>,
     peers: Option<String>,
     shared_outbound: Option<String>,
@@ -451,6 +477,13 @@ impl Config {
         self.access_rules.iter().any(|rule| rule.within)
     }
 
+    /// Whether the file has a resource rule (#1273): a `[[centralize]]` rule or an access rule
+    /// that selects an endpoint. Only then are interfaces extracted for it with their test
+    /// calls, and its evaluation reads them.
+    pub(crate) fn has_resource_rules(&self) -> bool {
+        !self.centralize.is_empty() || self.access_index.selects_endpoints()
+    }
+
     /// Whether `[layer_policy] unassigned = "forbid"` makes each production file in no layer
     /// a `$unassigned` deviation (#1267).
     pub(crate) fn forbids_unassigned(&self) -> bool {
@@ -494,6 +527,23 @@ impl Config {
             })
             .collect()
     }
+}
+
+/// Whether a destination is an endpoint's (#1273): exactly `{kind:"endpoint", method,
+/// pathTemplate}`, a nonblank method and a rooted path template.
+pub fn valid_endpoint(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == 3
+            && object.get("kind").and_then(Value::as_str) == Some("endpoint")
+            && object
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|method| !method.is_empty() && method.len() <= 64)
+            && object
+                .get("pathTemplate")
+                .and_then(Value::as_str)
+                .is_some_and(|template| template.starts_with('/') && template.len() <= 4096)
+    })
 }
 
 pub(crate) fn languages(s: &str) -> bool {
@@ -785,6 +835,9 @@ pub(crate) struct RulesBase {
     unread_manifests: usize,
     /// What classifies call sites for `within` access rules (#1266), when the file has one.
     call_oracle: Option<inheritance::CallOracle>,
+    /// Every document's file module by path (#1273), when the file has a resource rule: the
+    /// source of a call site's instance, whatever sources a read selects.
+    file_modules: BTreeMap<String, Value>,
     /// The Cargo dependency declarations the declaration policy judges (#1269).
     declarations: dependency_declarations::Prepared,
 }
@@ -813,6 +866,7 @@ impl RulesBase {
             apps,
             unread_manifests,
             call_oracle,
+            file_modules,
             declarations,
         } = self;
         json!({
@@ -834,6 +888,7 @@ impl RulesBase {
             "apps": apps,
             "unreadManifests": unread_manifests,
             "callOracle": call_oracle.as_ref().map(inheritance::CallOracle::canonical),
+            "fileModules": file_modules,
             "declarations": declarations.canonical(),
         })
     }
@@ -882,6 +937,9 @@ mod non_production_tests;
 
 #[cfg(test)]
 mod unassigned_tests;
+
+#[cfg(test)]
+mod rules_for_tests;
 
 #[cfg(test)]
 pub(crate) mod inheritance_tests;

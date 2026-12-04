@@ -499,6 +499,7 @@ fn the_rules_diff_sees_declarations_as_definite_pairs() {
             check,
             standing,
             workspace: None,
+            guards: None,
         }
     }
     let answer = diff(side(&base, &standing), side(&head, &standing), &mut || {
@@ -593,11 +594,13 @@ fn diff_of(base: &Snapshot, head: &Snapshot) -> Value {
             check: &base,
             standing: &standing,
             workspace: None,
+            guards: None,
         },
         DiffSide {
             check: &head,
             standing: &standing,
             workspace: None,
+            guards: None,
         },
         &mut || Ok(()),
     )
@@ -816,6 +819,7 @@ fn the_prerequisite_check_is_linear_in_members_sharing_a_package() {
                 check,
                 standing: &standing,
                 workspace: None,
+                guards: None,
             };
             let answer = diff(side(&base), side(&head), &mut || Ok(())).unwrap();
             assert_eq!(answer["counts"]["fixed"], members, "{answer}");

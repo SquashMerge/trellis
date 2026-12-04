@@ -467,7 +467,7 @@ pub(crate) fn settings_for(
         }
         Target::Real(Pyrefly) => {
             let settings = super::settings::python(rules, inputs, row.trust, overrides)?;
-            super::settings::pyrefly_module_names(rules, &basis.requested_paths)?;
+            super::settings::pyrefly_module_names(rules, &basis.requested_paths, inputs)?;
             Ok(settings)
         }
         Target::Real(ScipJava) => {

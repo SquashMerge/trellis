@@ -45,7 +45,7 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
   for (const result of [{messages}, {resultType: "complete", messages}]) {
     assert.ok(GetPromptResultSchema.safeParse(result).success);
   }
-  assert.equal(tools.length, 14);
+  assert.equal(tools.length, 15);
   assert.ok(!tools.some(tool => tool.name === "trellis_propose_rules"));
 });
 
@@ -54,15 +54,16 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the fourteen-tool order and unchanged schemas are explicit", () => {
+test("the fifteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
     "trellis_read_source", "trellis_call_graph", "trellis_references", "trellis_rules_check",
     "trellis_rules_explain", "trellis_show", "trellis_endpoints", "trellis_rules_diff",
+    "trellis_rules_for",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 40);
+  assert.equal(describe.toolVersion.const, 42);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -376,9 +377,12 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
   // #851: an `app` filter of these fails as the rules check does, and answers `building`
   // while the core builds (#1278).
   const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph"];
+  // #1376: rules_for fails as the rules tools do, but reads no core, so never `building`.
+  const rulesFor = ["trellis_rules_for"];
   // #930: every tool may answer `response_too_large` for a finished answer over the cap.
   const codesOf = (name) => [...resolved,
-    ...(architecture.includes(name) ? ["invalid_rules", "rules_not_found", "bounded_work"]
+    ...(architecture.includes(name) || rulesFor.includes(name)
+      ? ["invalid_rules", "rules_not_found", "bounded_work"]
       : appFiltered.includes(name) ? ["invalid_rules", "bounded_work"] : []),
     "response_too_large", "workspace_selection_failed",
     ...(architecture.includes(name) || appFiltered.includes(name) ? ["building"] : [])];

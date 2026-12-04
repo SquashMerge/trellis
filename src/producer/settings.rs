@@ -21,6 +21,7 @@ use super::TrustProfile;
 use super::profiles::{Generated, Rules};
 use super::tsconfig::CONFIG_UNRESOLVED;
 use super::worktree::{RetainedInputs, RootInput};
+use crate::scip_raw::python_identifier as identifier;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,13 +41,8 @@ pub const PYTHON_PROJECT_NAME: &str = "trellis-workspace";
 pub const PYTHON_PROJECT_VERSION: &str = "0";
 /// The module names Pyrefly checks unimportable files under, under the run directory (#1506).
 pub const PYREFLY_MODULE_NAMES: &str = "producer-config/pyrefly-module-names.json";
-/// Python's keywords: a path component spelling one cannot be imported.
-const PYTHON_KEYWORDS: [&str; 35] = [
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
+/// The Pyrefly flag each module root is passed as (#1506).
+pub const PYREFLY_SEARCH_PATH: &str = "--search-path";
 /// The Pyrefly flags the two Python settings are passed as.
 pub const PYTHON_PROJECT_NAME_FLAG: &str = "--report-scip-project-name";
 pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
@@ -990,39 +986,142 @@ pub fn python(
     Ok(settings)
 }
 
-/// The dotted module name of a Python source at `path` that no import can name, because a
-/// component of its path is not an identifier, such as `tools/metrics-bench/run.py` or
-/// `scripts/gen-docs.py`; `None` for one that can be imported, and for one with a non-ASCII
-/// component, which is left to Pyrefly.
-fn unimportable_module_name(path: &str) -> Option<String> {
-    let stem = path
+/// The module path of a Python source below its module root (`roots` longest first), as
+/// components: the extension and a trailing `__init__` dropped (#1506). `None` for a source
+/// that is not a `.py` or `.pyi` file, or that names its root itself.
+fn python_module_parts<'p>(roots: &[String], path: &'p str) -> Option<Vec<&'p str>> {
+    let relative = match crate::scip_raw::python_root(roots, path) {
+        "" => path,
+        root => &path[root.len() + 1..],
+    };
+    let stem = relative
         .strip_suffix(".py")
-        .or_else(|| path.strip_suffix(".pyi"))?;
+        .or_else(|| relative.strip_suffix(".pyi"))?;
     let mut parts: Vec<&str> = stem.split('/').collect();
     if parts.last() == Some(&"__init__") {
         parts.pop();
     }
-    let identifier = |part: &&str| {
-        part.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && !PYTHON_KEYWORDS.contains(part)
-    };
-    (!parts.is_empty() && parts.iter().all(|part| part.is_ascii()) && !parts.iter().all(identifier))
-        .then(|| parts.join("."))
+    (!parts.is_empty()).then_some(parts)
 }
 
-/// Pyrefly names a source no import can name `__unknown__`, in every document alike, and its
-/// `__unknown__` module marker names no document, so admission would exclude the document
-/// (#1506). The plan gives each such source its path as a dotted module name instead, the name
-/// scip-python gave it, in a generated `--module-names` file keyed by worktree path. No import
-/// can spell these names, so they shadow no importable module. With none, nothing is written.
-pub fn pyrefly_module_names(rules: &mut Rules, paths: &[String]) -> Result<()> {
-    let names: BTreeMap<&str, String> = paths
+/// Pyrefly's module roots and module names for the requested Python `paths` (#1506).
+///
+/// - **Roots.** The source roots the retained root `pyproject.toml` declares, as admission reads
+///   them, that hold a requested source, longest first; then `src` when a source is an
+///   importable package or module directly under a top-level `src/` and no declared root holds
+///   it (a conventional src layout, the root pyright adds by default); then the checkout root.
+///   They are passed as `--search-path`, with Pyrefly's own search-path heuristics off, so
+///   Pyrefly names each source by its path below its root, as admission requires.
+/// - **Unimportable sources.** Pyrefly names a source no import can name `__unknown__`, shared
+///   by every such document, and its marker names no document. A source with a module path
+///   component that is not an identifier (and no `.` inside one) gets its dotted module path
+///   instead, the name admission expects; no importable module can have it.
+/// - **Ambiguous sources.** Two sources whose module paths meet (`pkg/foo.bar.py` and
+///   `pkg/foo/bar.py`, `a/b.c-d.py` and `a/b/c-d.py`, a source under a root and one at the top
+///   with the same path below it) would name one module. When exactly one of them (with its
+///   `.pyi` stub) is importable, every other gets its path-bound identity
+///   ([`crate::scip_raw::ambiguous_module_name`]), which holds a `/` no path-derived name can;
+///   otherwise all of them do. Admission binds that name to that document
+///   alone, so the document is admitted under an identity nothing else has, and nothing
+///   aliases. (Excluding it instead would leave a source with no claims, and the import then
+///   asserts no external target in the language at all.)
+///
+/// The names go in a generated `--module-names` file keyed by worktree path; with none, nothing
+/// is written.
+pub fn pyrefly_module_names(
+    rules: &mut Rules,
+    paths: &[String],
+    inputs: &RetainedInputs,
+) -> Result<()> {
+    let declared = inputs
+        .config
         .iter()
-        .filter_map(|path| Some((path.as_str(), unimportable_module_name(path)?)))
-        .collect();
+        .find(|input| input.path == PYPROJECT)
+        .map(|input| crate::scip_raw::python_source_roots(&input.bytes))
+        .unwrap_or_default();
+    let roots = crate::scip_raw::longest_first(declared.into_iter().filter(|root| {
+        paths.iter().any(|path| {
+            path.strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }));
+    for root in &roots {
+        rules.args.push((PYREFLY_SEARCH_PATH, root.clone()));
+    }
+    // A conventional src layout (#1506): `src` after the declared roots, before the checkout.
+    let src = !roots.iter().any(|root| root == "src")
+        && paths
+            .iter()
+            .any(|path| crate::scip_raw::python_root(&roots, path) == "src");
+    if src {
+        rules.args.push((PYREFLY_SEARCH_PATH, "src".into()));
+    }
+    rules.args.push((PYREFLY_SEARCH_PATH, ".".into()));
+    // Each module path, with the sources (by stem, so a `.py` and its `.pyi` are one) that have it.
+    let mut modules: BTreeMap<String, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+    for path in paths {
+        let Some(parts) = python_module_parts(&roots, path) else {
+            continue;
+        };
+        let stem = path
+            .strip_suffix(".pyi")
+            .or_else(|| path.strip_suffix(".py"))
+            .unwrap_or(path);
+        modules
+            .entry(parts.join("."))
+            .or_default()
+            .entry(stem)
+            .or_default()
+            .push(path);
+    }
+    let mut names: BTreeMap<&str, String> = BTreeMap::new();
+    // A source below `src` that the rule roots at the checkout: Pyrefly would name it from `src`.
+    let below_src = |path: &str| {
+        src && path.starts_with("src/") && crate::scip_raw::python_root(&roots, path).is_empty()
+    };
+    for (module, stems) in &modules {
+        let importable = |paths: &Vec<&str>| {
+            python_module_parts(&roots, paths[0])
+                .is_some_and(|parts| parts.iter().all(|part| identifier(part)))
+        };
+        if stems.len() > 1 {
+            let kept: Vec<&&str> = stems
+                .iter()
+                .filter(|(_, paths)| importable(paths))
+                .map(|(stem, _)| stem)
+                .collect();
+            for (stem, paths) in stems {
+                for path in paths {
+                    if kept.len() != 1 || kept[0] != stem {
+                        names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+                    } else if below_src(path) {
+                        // The importable one keeps its name, from the checkout.
+                        names.insert(path, module.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some((_, paths)) = stems.iter().next() else {
+            continue;
+        };
+        let parts = python_module_parts(&roots, paths[0]).unwrap_or_default();
+        let plain = parts
+            .iter()
+            .all(|part| part.is_ascii() && !part.contains('.'));
+        // Pyrefly names a source below `src` from that root, so one the rule roots at the
+        // checkout (`src/__init__.py`, `src/my-tool/x.py`, `src/foo.bar.py`) always gets an
+        // override: its checkout-relative name, or, when a component holds a `.`, its
+        // path-bound identity, since that dotted name could be another module's.
+        let below = below_src(paths[0]);
+        for path in paths {
+            if below && !plain {
+                names.insert(path, crate::scip_raw::ambiguous_module_name(path));
+            } else if plain && (below || !parts.iter().all(|part| identifier(part))) {
+                names.insert(path, module.clone());
+            }
+        }
+    }
     if !names.is_empty() {
         rules.generated.push(Generated {
             path: PYREFLY_MODULE_NAMES.into(),

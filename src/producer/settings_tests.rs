@@ -1522,7 +1522,8 @@ fn setup_cfg_multiline_options_do_not_refuse_metadata_fallback() {
 }
 
 /// #1506: a Python source no import can name gets its path as a dotted module name, in a
-/// generated `--module-names` file; importable sources and non-ASCII paths are left to Pyrefly.
+/// generated `--module-names` file; importable sources, a keyword component (`pkg/class/x.py`)
+/// and non-ASCII paths are left to Pyrefly.
 #[test]
 fn pyrefly_names_unimportable_sources_by_their_path() {
     let paths = [
@@ -1554,7 +1555,6 @@ fn pyrefly_names_unimportable_sources_by_their_path() {
         assert_eq!(
             names,
             json!({
-                "pkg/class/x.py": "pkg.class.x",
                 "stubs/odd-name.pyi": "stubs.odd-name",
                 "tools/gen-docs.py": "tools.gen-docs",
                 "tools/metrics-bench/run.py": "tools.metrics-bench.run",
@@ -1589,4 +1589,204 @@ fn pyrefly_names_unimportable_sources_by_their_path() {
             .any(|file| file.path == settings::PYREFLY_MODULE_NAMES)
     );
     assert_eq!(arg(&plan, "--module-names"), None);
+}
+
+/// trellisbot review on #1514 and Prime2: Pyrefly itself names a dotted basename as a dotted
+/// module, so two sources whose module paths meet would name one module. When exactly one of
+/// them is importable it keeps the name; every other gets a unique name no import can spell,
+/// which admission then excludes. Sources and their `.pyi` stubs are one module.
+#[test]
+fn pyrefly_module_names_never_alias_a_module() {
+    let names = |files: &[(&str, &str)], paths: &[&str]| -> (Value, Value) {
+        let (plan, rules) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            files,
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let names = rules
+            .generated
+            .iter()
+            .find(|file| file.path == settings::PYREFLY_MODULE_NAMES)
+            .map_or(json!({}), |file| {
+                serde_json::from_slice(&file.bytes).unwrap()
+            });
+        (names, plan)
+    };
+    let ambiguous = |names: &Value, path: &str| {
+        names[path].as_str().is_some_and(|name| {
+            name == crate::scip_raw::ambiguous_module_name(path) && name.contains('/')
+        })
+    };
+    // `pkg/foo.bar.py` and the importable `pkg/foo/bar.py`: the importable one keeps it.
+    let (found, _) = names(
+        &[],
+        &["pkg/foo.bar.py", "pkg/foo/bar.py", "pkg/foo/__init__.py"],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // Neither importable: both get unique names, distinct from each other.
+    let (found, _) = names(&[], &["a/b.c-d.py", "a/b/c-d.py"]);
+    assert!(
+        ambiguous(&found, "a/b.c-d.py") && ambiguous(&found, "a/b/c-d.py"),
+        "{found}"
+    );
+    assert_ne!(found["a/b.c-d.py"], found["a/b/c-d.py"]);
+    // A source and its stub are one module and share the dotted name; a module and a package
+    // of one name are not.
+    let (found, _) = names(
+        &[],
+        &[
+            "x-y.py",
+            "x-y.pyi",
+            "z-w.py",
+            "z-w/__init__.py",
+            "q-r/s.py",
+            "2024/report.py",
+        ],
+    );
+    assert_eq!(found["x-y.py"], "x-y");
+    assert_eq!(found["x-y.pyi"], "x-y");
+    assert!(
+        ambiguous(&found, "z-w.py") && ambiguous(&found, "z-w/__init__.py"),
+        "{found}"
+    );
+    assert_eq!(found["q-r/s.py"], "q-r.s");
+    assert_eq!(found["2024/report.py"], "2024.report");
+    // A conventional src layout with nothing declared: a source there and one at the top with
+    // the same path below it meet, so neither keeps the name; a source below `src` that the
+    // convention does not root there is named from the checkout explicitly.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/pkg/a.py",
+            "pkg/a.py",
+            "src/pkg/b.py",
+            "src/__init__.py",
+            "src/my-tool/x.py",
+        ],
+    );
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+    assert_eq!(found["src/__init__.py"], "src");
+    assert_eq!(found["src/my-tool/x.py"], "src.my-tool.x");
+    // Prime2 on #1514: a src layout (`src/keep.py`) with a dotted `src/foo.bar.py`, which
+    // Pyrefly would name `foo.bar` from `src`, as it names `foo/bar.py`: it gets its path-bound
+    // identity; `foo/bar.py` keeps its own name.
+    let (found, _) = names(
+        &[],
+        &[
+            "src/keep.py",
+            "src/foo.bar.py",
+            "foo/__init__.py",
+            "foo/bar.py",
+        ],
+    );
+    assert!(ambiguous(&found, "src/foo.bar.py"), "{found}");
+    assert_eq!(found.as_object().unwrap().len(), 1, "{found}");
+    // The path-bound identity is disjoint from every name a path gives: a hyphenated file named
+    // like another source's identity gets its own, different name.
+    let lookalike = crate::scip_raw::ambiguous_module_name("pkg/foo.bar.py").replace('/', "-");
+    let lookalike_path = format!("{lookalike}.py");
+    let (found, _) = names(
+        &[],
+        &[
+            "pkg/foo.bar.py",
+            "pkg/foo/bar.py",
+            "pkg/foo/__init__.py",
+            &lookalike_path,
+        ],
+    );
+    assert!(ambiguous(&found, "pkg/foo.bar.py"), "{found}");
+    assert_eq!(found[lookalike_path.as_str()], lookalike.as_str());
+    assert_ne!(found["pkg/foo.bar.py"], found[lookalike_path.as_str()]);
+    // Under a declared `src` root, a source there and one at the top with the same path below
+    // it meet; neither is preferred, so neither keeps the name.
+    let src = [(
+        "pyproject.toml",
+        "[tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n",
+    )];
+    let (found, _) = names(&src, &["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py"]);
+    assert!(
+        ambiguous(&found, "src/pkg/a.py") && ambiguous(&found, "pkg/a.py"),
+        "{found}"
+    );
+    assert!(found.get("src/pkg/b.py").is_none(), "{found}");
+}
+
+/// #1506: the declared source roots that hold a requested source are passed to Pyrefly, longest
+/// first, then the checkout root, with its own search-path heuristics off; in either profile.
+#[test]
+fn pyrefly_search_paths_are_the_declared_module_roots() {
+    let pyproject = "[tool.uv.workspace]\nmembers = [\"plugins/x\", \"empty\"]\n\
+                     [tool.setuptools]\npackage-dir = { \"\" = \"src\" }\n";
+    for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            trust,
+            &[("pyproject.toml", pyproject)],
+            &["src/pkg/a.py", "plugins/x/m/b.py", "tools/c.py"],
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let at = argv
+            .iter()
+            .position(|arg| *arg == "--disable-search-path-heuristics=true")
+            .unwrap();
+        assert_eq!(
+            argv[at + 1..at + 7],
+            [
+                "--search-path",
+                "plugins/x",
+                "--search-path",
+                "src",
+                "--search-path",
+                "."
+            ],
+            "{trust:?}"
+        );
+    }
+    // No declared root: a conventional src layout's `src`, then the checkout root; with no
+    // source there, the checkout root alone.
+    let search_paths = |paths: &[&str]| -> Vec<String> {
+        let (plan, _) = planned_with_paths(
+            ProducerName::Pyrefly,
+            TrustProfile::Restricted,
+            &[("pyproject.toml", "[project]\nname = \"layout\"\n")],
+            paths,
+            &Overrides::default(),
+        )
+        .unwrap();
+        let argv: Vec<&str> = plan["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        argv.windows(2)
+            .filter(|pair| pair[0] == "--search-path")
+            .map(|pair| pair[1].to_owned())
+            .collect()
+    };
+    assert_eq!(
+        search_paths(&["src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py"]),
+        ["src", "."]
+    );
+    assert_eq!(search_paths(&["src/mod.py"]), ["src", "."]);
+    assert_eq!(
+        search_paths(&["src/__init__.py", "src/my-tool/x.py"]),
+        ["."]
+    );
+    assert_eq!(search_paths(&["pkg/a.py"]), ["."]);
 }

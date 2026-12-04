@@ -1203,16 +1203,16 @@ fn every_python_scan_is_charged_and_an_exhausted_budget_is_typed() {
     let plain = "def f():\n    return 1\n";
     let shot = snapshot(&[("lib/plain.py", plain)]);
     let mut work = Work::new(plain.len() - 1);
-    let error = super::python::Sources::new(&shot, &mut work, &mut || Ok(()))
+    let error = super::python::Sources::new(&shot, false, &mut work, &mut || Ok(()))
         .err()
         .unwrap();
     assert_eq!(error.to_string(), BUDGET);
     let mut work = Work::new(plain.len());
-    super::python::Sources::new(&shot, &mut work, &mut || Ok(())).unwrap();
+    super::python::Sources::new(&shot, false, &mut work, &mut || Ok(())).unwrap();
     // A candidate is charged again to be parsed.
     let shot = snapshot(&[("cli/client.py", CLIENT)]);
     let mut work = Work::new(2 * CLIENT.len() - 1);
-    let error = super::python::Sources::new(&shot, &mut work, &mut || Ok(()))
+    let error = super::python::Sources::new(&shot, false, &mut work, &mut || Ok(()))
         .err()
         .unwrap();
     assert_eq!(error.to_string(), BUDGET);
