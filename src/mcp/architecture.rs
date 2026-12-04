@@ -222,7 +222,7 @@ WORKFLOW
 2. Refine particular areas by calling trellis_references with expectedBasis set to evidenceBasis below, paths globs for the area, and offset to page. (A future groupBy aggregation, #775, will make this step cheaper.)
 3. Draft rules.toml and test it with trellis_rules_check and trellis_rules_explain against the same expectedBasis; those tools read the checkout's current rules.toml, so they evaluate a draft only after a human applies it.
 4. Pull exact file-level edges from trellis_references only when writing baseline exceptions.
-5. With the rules diff, propose a short summary block for the checkout's agent instruction file, as its own diff for human review, so agents that later edit the checkout see the rules before they write code. Derive it only from the proposed rules.toml, never from the evidence. It has three parts. Layers: each layer's name, its order or shared, and its path globs, grouped by app when the layers are per app. Dependencies: the allowed directions (downward, within a layer, into a shared layer) and the ones that deviate (upward always; cross-peer and shared-to-ordered unless an explicit peers="allow" or shared_outbound="allow" overrides the default, which the block names). Pointer: one line saying .trellis/rules.toml is the source of truth and trellis_rules_check checks a change against it. The block is the lines from <!-- trellis:rules begin --> to <!-- trellis:rules end -->, each marker a whole line of its own, so a later refresh replaces only that block: replace an existing trellis:rules block in place, otherwise add the block at the end of the file after one blank line, and keep every other line, the trellis:tools block included. The file is AGENTS.md. Claude Code skips AGENTS.md when the checkout has a CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md, unless CLAUDE.md imports @AGENTS.md or links to it; then also propose the same block for .claude/rules/trellis.md. Never create a CLAUDE.md."##;
+5. With the rules diff, propose a short summary block for the checkout's agent instruction file, as its own diff for human review, so agents that later edit the checkout see the rules before they write code. Derive it only from the proposed rules.toml, never from the evidence. It has three parts. Layers: each layer's name, its order or shared, and its path globs, grouped by app when the layers are per app. Dependencies: within one app, and between an app and a shared layer that serves it, the allowed directions (downward, within a layer, into a shared layer) and the ones that deviate (upward always; cross-peer and shared-to-ordered unless an explicit peers="allow" or shared_outbound="allow" overrides the default, which the block names); between two apps, the authored may_use: a reference into a layer the source app's may_use lists conforms, one into another layer of an app its may_use names deviates, and one into an app its may_use does not name is unknown, not a deviation. Pointer: one line saying .trellis/rules.toml is the source of truth and trellis_rules_check checks a change against it. The block is the lines from <!-- trellis:rules begin --> to <!-- trellis:rules end -->, each marker a whole line of its own, so a later refresh replaces only that block: replace an existing trellis:rules block in place, otherwise add the block at the end of the file after one blank line, and keep every other line, the trellis:tools block included. The file is always AGENTS.md. Also propose the same block for .claude/rules/trellis.md exactly when trellis install would route Claude Code's instructions there (#1378): for example, a CLAUDE.md only in a directory above the checkout needs it, but a .claude/CLAUDE.md that imports AGENTS.md does not. Never create a CLAUDE.md."##;
 
 pub fn prompt_result(envelope: Value, modern: bool) -> Value {
     if let Some(error) = envelope.get("error") {
@@ -1383,13 +1383,17 @@ mod tests {
         assert_eq!(begin, "<!-- trellis:rules begin -->");
         assert_eq!(end, "<!-- trellis:rules end -->");
         let skill = include_str!("../../skills/propose-rules/SKILL.md");
-        // The skill wraps its lines, so both texts are compared with runs of whitespace
-        // collapsed to one space.
-        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The skill wraps its lines and puts names in code spans, so both texts are
+        // compared without backticks and with runs of whitespace collapsed to one space.
+        let flat = |text: &str| {
+            text.replace('`', "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         for text in [flat(PROMPT_HEAD), flat(skill)] {
             assert_eq!(text.matches(begin.as_str()).count(), 1);
             assert_eq!(text.matches(end.as_str()).count(), 1);
-            // Each part is in both texts; the skill adds Markdown code spans around names.
             for part in [
                 "propose a short summary block",
                 "Derive it only from the proposed",
@@ -1404,7 +1408,15 @@ mod tests {
                 "each marker a whole line of its own",
                 "after one blank line",
                 "trellis:tools",
+                "between two apps, the authored may_use",
+                "lists conforms",
+                "names deviates",
+                "is unknown, not a deviation",
+                "The file is always AGENTS.md",
                 ".claude/rules/trellis.md",
+                "would route Claude Code's instructions there (#1378)",
+                "only in a directory above the checkout needs it",
+                "imports AGENTS.md does not",
                 "Never create a ",
             ] {
                 assert!(text.contains(part), "{part}");

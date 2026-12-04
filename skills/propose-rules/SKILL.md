@@ -43,10 +43,14 @@ same work through the tools.
    proposed `rules.toml`, never from the evidence. It has three parts:
    - **Layers:** each layer's name, its order or shared, and its path globs, grouped by
      app when the layers are per app.
-   - **Dependencies:** the allowed directions (downward, within a layer, into a shared
-     layer) and the ones that deviate: upward always; cross-peer and shared-to-ordered
-     unless an explicit `peers="allow"` or `shared_outbound="allow"` overrides the
-     default, which the block names.
+   - **Dependencies:** within one app, and between an app and a shared layer that serves
+     it, the allowed directions (downward, within a layer, into a shared layer) and the
+     ones that deviate: upward always; cross-peer and shared-to-ordered unless an
+     explicit `peers="allow"` or `shared_outbound="allow"` overrides the default, which
+     the block names. And between two apps, the authored `may_use`: a reference into a
+     layer the source app's `may_use` lists conforms, one into another layer of an app
+     its `may_use` names deviates, and one into an app its `may_use` does not name is
+     unknown, not a deviation.
    - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
      `trellis_rules_check` checks a change against it.
 
@@ -54,10 +58,11 @@ same work through the tools.
    `<!-- trellis:rules end -->`, each marker a whole line of its own, so a later refresh
    replaces only that block. Replace an existing `trellis:rules` block in place,
    otherwise add the block at the end of the file after one blank line, and keep every
-   other line, the `trellis:tools` block included. The file is `AGENTS.md`. Claude Code
-   skips `AGENTS.md` when the checkout has a `CLAUDE.md`, `.claude/CLAUDE.md` or
-   `CLAUDE.local.md`, unless `CLAUDE.md` imports `@AGENTS.md` or links to it; then also
-   propose the same block for `.claude/rules/trellis.md`. Never create a `CLAUDE.md`.
+   other line, the `trellis:tools` block included. The file is always `AGENTS.md`. Also
+   propose the same block for `.claude/rules/trellis.md` exactly when `trellis install`
+   would route Claude Code's instructions there (#1378): for example, a `CLAUDE.md` only
+   in a directory above the checkout needs it, but a `.claude/CLAUDE.md` that imports
+   `AGENTS.md` does not. Never create a `CLAUDE.md`.
 
 ## Rules of evidence
 

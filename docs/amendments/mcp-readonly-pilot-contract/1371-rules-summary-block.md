@@ -17,10 +17,15 @@ rules for that file.
   from the proposed `rules.toml`, never from the evidence, and has three parts:
   - **Layers:** each layer's name, its order or shared, and its path globs, grouped by app
     when the layers are per app.
-  - **Dependencies:** the allowed directions (downward, within a layer, into a shared
-    layer) and the ones that deviate: upward always; cross-peer and shared-to-ordered
-    unless an explicit `peers="allow"` or `shared_outbound="allow"` overrides the default,
-    which the block names.
+  - **Dependencies:** within one app, and between an app and a shared layer that serves
+    it, the allowed directions (downward, within a layer, into a shared layer) and the
+    ones that deviate: upward always; cross-peer and shared-to-ordered unless an explicit
+    `peers="allow"` or `shared_outbound="allow"` overrides the default, which the block
+    names. Between two apps the layer order does not apply, so the block describes the
+    authored [`may_use`](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use):
+    a reference into a layer the source app's `may_use` lists conforms, one into another
+    layer of an app its `may_use` names deviates, and one into an app its `may_use` does
+    not name is unknown, not a deviation.
   - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
     `trellis_rules_check` checks a change against it.
 - **Markers.** The block is the lines from `<!-- trellis:rules begin -->` to
@@ -30,11 +35,12 @@ rules for that file.
   `trellis:rules` block is replaced in place, a new one goes at the end of the file after
   one blank line, and every other line, the `trellis:tools` block included, is kept. So a
   later refresh replaces only that block.
-- **Which file.** `AGENTS.md`. Claude Code skips `AGENTS.md` when the checkout has a
-  `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`, unless `CLAUDE.md` imports
-  `@AGENTS.md` or links to it; then the same block is also proposed for
-  `.claude/rules/trellis.md`, as #1378 routes Claude Code's instructions. The prompt never
-  asks for a new `CLAUDE.md`.
+- **Which file.** Always `AGENTS.md`. The same block is also proposed for
+  `.claude/rules/trellis.md` exactly when `trellis install` would route Claude Code's
+  instructions there ([#1378](../../agent-install.md#per-client)). For example, a
+  `CLAUDE.md` only in a directory above the checkout needs it, but a `.claude/CLAUDE.md`
+  that imports `AGENTS.md` does not. The prompt states the rule by reference and does not
+  restate #1378's routing. It never asks for a new `CLAUDE.md`.
 - **Unchanged:** Trellis writes no files. The prompt, like the rest of its output, asks for
   a diff for human review, and any edit uses the agent's ordinary authorized tools. The
   `propose-rules` skill's workflow carries the same step. `prompts/list`, the prompt's
