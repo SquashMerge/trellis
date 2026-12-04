@@ -169,6 +169,21 @@ pub(crate) const NESTED_CONFIG_INPUTS: &[(&str, &[&str])] = &[
     ("build.gradle.kts", &["java"]),
 ];
 
+/// TypeScript project configs named `tsconfig.<name>.json`, such as Angular's
+/// `tsconfig.app.json` and `tsconfig.spec.json`, which a `references` entry names (#1511).
+/// Each is a config input at the root and in every directory strictly below it that holds a
+/// JavaScript or TypeScript source, directly or nested, at most
+/// [`MAX_PROJECT_CONFIG_INPUTS`] per capture in path order. `tsconfig.json` itself is a
+/// root and a nested config input.
+pub(crate) fn is_project_config_name(name: &str) -> bool {
+    name.strip_prefix("tsconfig.")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|middle| !middle.is_empty())
+}
+
+/// The most `tsconfig.<name>.json` inputs one capture admits (#1511).
+pub(crate) const MAX_PROJECT_CONFIG_INPUTS: usize = 256;
+
 /// The nested config file names admitted above a source with `extension`.
 pub(crate) fn nested_config_names(extension: &str) -> impl Iterator<Item = &'static str> + '_ {
     NESTED_CONFIG_INPUTS

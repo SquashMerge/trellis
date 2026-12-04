@@ -451,6 +451,15 @@ fn project_references_keep_scip_typescript_on_its_batch_command() {
     };
     assert!(serves(&row, &[references(json!([]))]));
     assert!(!serves(&row, &[references(json!(["a/tsconfig.json"]))]));
+    // #1511: an Angular-style checkout is several programs, so its automatic runs use the
+    // batch command, which follows the references and keeps each file's first document.
+    assert!(!serves(
+        &row,
+        &[references(json!([
+            "tsconfig.app.json",
+            "tsconfig.spec.json"
+        ]))]
+    ));
 }
 
 // --- rust-analyzer's driver (#1419) ---

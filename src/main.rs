@@ -772,13 +772,16 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
                 .map(|identity| identity.root)),
         })
         .map_err(|error| format!("{error:#}"));
-    let report = doctor::report(
+    let mut report = doctor::report(
         workspace
             .as_ref()
             .map(Option::as_deref)
             .map_err(Clone::clone),
         declared.as_ref().map_err(Clone::clone),
     );
+    if let Ok(Some(root)) = &workspace {
+        doctor::add_checkout_coverage(&mut report, root);
+    }
     if args.json {
         print_json(&report)
     } else {

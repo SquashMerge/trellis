@@ -212,7 +212,7 @@ fn pyrefly_project_config() -> Generated {
 /// every nested input of that file name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Omission {
-    pub path: &'static str,
+    pub path: std::borrow::Cow<'static, str>,
     pub reason: String,
 }
 
@@ -250,12 +250,12 @@ pub fn rules(row: &Row) -> Rules {
         (Target::Real(ProducerName::ScipJava), TrustProfile::Restricted) => Rules {
             omit: JAVA_BUILD_FILES
                 .map(|path| Omission {
-                    path,
+                    path: path.into(),
                     reason: "java build logic is denied in the restricted profile".into(),
                 })
                 .into_iter()
                 .chain([Omission {
-                    path: "lsif-java.json",
+                    path: "lsif-java.json".into(),
                     reason: "the restricted profile writes its own lsif-java.json; the checkout's can name dependencies to fetch".into(),
                 }])
                 .collect(),
@@ -278,7 +278,7 @@ pub fn rules(row: &Row) -> Rules {
                 "mypy.ini",
             ]
             .map(|path| Omission {
-                    path,
+                path: path.into(),
                     reason: "a captured file that can configure the environment and search \
                              paths Pyrefly uses"
                         .into(),

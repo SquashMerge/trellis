@@ -318,6 +318,8 @@ struct Finish {
     error_code: Option<String>,
     import: Option<ImportOutcome>,
     diagnostics: Option<Diagnostics>,
+    /// An imported TypeScript run's coverage (#1511).
+    coverage: Option<crate::producer_records::Coverage>,
 }
 
 impl Finish {
@@ -328,6 +330,7 @@ impl Finish {
             error_code: Some(code.into()),
             import: None,
             diagnostics: None,
+            coverage: None,
         }
     }
 
@@ -544,6 +547,7 @@ impl Run<'_> {
                 ),
                 import: None,
                 diagnostics: None,
+                coverage: None,
             },
             _ => Finish {
                 state: RunState::Cancelled,
@@ -551,6 +555,7 @@ impl Run<'_> {
                 error_code: Some("cancelled".to_owned()),
                 import: None,
                 diagnostics: None,
+                coverage: None,
             },
         };
         match diagnostics {
@@ -1592,12 +1597,26 @@ impl Run<'_> {
         test_fault("TRELLIS_TEST_PRODUCER_FAIL_WAIT")?;
         let imported = import::wait(store, self.ctx.scheduler, &options, id)?;
         let finish = if imported.is_done() {
+            // From the published report, which counts each document's settled assignment: a
+            // delta's inherited documents count as covered or excluded as its base left them.
+            let coverage = reports_coverage(row.target)
+                .then(|| {
+                    imported.report.as_ref().and_then(|report| {
+                        crate::producer_records::Coverage::from_report(
+                            report,
+                            row.target.languages(),
+                            &typescript_config(&prepared.settings),
+                        )
+                    })
+                })
+                .flatten();
             Finish {
                 state: RunState::Done,
                 outcome: "imported",
                 error_code: None,
                 import: Some(imported),
                 diagnostics,
+                coverage,
             }
         } else {
             let code = imported
@@ -1849,6 +1868,7 @@ impl ProducerOwner {
             origin: active.origin,
             settings_sha256: Some(plan::settings_sha256(&prepared.settings)),
             resident: None,
+            coverage: None,
             build_output_omitted: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
@@ -1906,6 +1926,7 @@ impl ProducerOwner {
             record.process = None;
             record.diagnostics = finish.diagnostics.clone();
             record.failure = failure.clone();
+            record.coverage = finish.coverage.clone();
             if let Some(imported) = &finish.import {
                 record.request_id = Some(imported.request_id.clone());
             }
@@ -1944,8 +1965,50 @@ impl ProducerOwner {
             })),
             "diagnostics": finish.diagnostics,
             "failure": failure,
+            "coverage": finish.coverage,
             "buildOutputOmitted": run.recorder.record.build_output_omitted,
         }))
+    }
+}
+
+/// Whether a run of `target` records its coverage (#1511): scip-typescript's, and the
+/// test-support stand-in's, so delta coverage is tested without a producer.
+fn reports_coverage(target: profiles::Target) -> bool {
+    target == profiles::Target::Real(super::ProducerName::ScipTypescript)
+        || (cfg!(feature = "test-support") && target == profiles::Target::Stub)
+}
+
+/// The project configs a scip-typescript run used, from its settings (#1511): the root
+/// project and the configs its `references` reach.
+fn typescript_config(settings: &[super::settings::Setting]) -> String {
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| setting.value.clone())
+    };
+    let project = value("typescript.project")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let project = if project == "generated" {
+        "the generated tsconfig.json".to_owned()
+    } else {
+        project
+    };
+    let references: Vec<String> = value("typescript.projectReferences")
+        .and_then(|value| {
+            value.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if references.is_empty() {
+        format!("{project}, with no project references")
+    } else {
+        format!("{project}, referencing {}", references.join(", "))
     }
 }
 

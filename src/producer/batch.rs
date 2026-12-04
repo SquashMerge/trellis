@@ -171,6 +171,69 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
     Ok(scan)
 }
 
+/// `bytes` without every document after the first with the same `relative_path`, in the
+/// order the artifact holds them, or `None` when no path repeats (#1511). Every other field
+/// is kept byte for byte, in order.
+pub fn first_documents(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        bytes.len() as u64 <= BatchLimits::PRODUCTION.artifact_bytes,
+        "limit_exceeded: producer artifact bytes"
+    );
+    let mut seen = BTreeSet::new();
+    let mut repeated = false;
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let tag = varint(bytes, &mut at)?;
+        let mut document = None;
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+            }
+            1 | 5 => {
+                let width = if tag & 7 == 1 { 8 } else { 4 };
+                ensure!(at + width <= bytes.len(), invalid("artifact wire"));
+                at += width;
+            }
+            2 => {
+                let len = usize::try_from(varint(bytes, &mut at)?)
+                    .map_err(|_| invalid("artifact wire"))?;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| invalid("artifact wire"))?;
+                if tag >> 3 == 2 {
+                    document = Some(&bytes[at..end]);
+                }
+                at = end;
+            }
+            _ => return Err(invalid("artifact wire")),
+        }
+        if let Some(document) = document {
+            let mut path = None;
+            for_each_field(document, |number, field| {
+                if let (1, Field::Bytes(relative)) = (number, field) {
+                    path = Some(relative.to_vec());
+                }
+                Ok(())
+            })?;
+            if let Some(path) = path
+                && !seen.insert(path)
+            {
+                repeated = true;
+                continue;
+            }
+            ensure!(
+                seen.len() <= MAX_SCANNED_DOCUMENTS,
+                invalid("artifact documents")
+            );
+        }
+        kept.extend_from_slice(&bytes[start..at]);
+    }
+    Ok(repeated.then_some(kept))
+}
+
 /// Whether the index at `path` names a document: its top-level fields are read in order up to
 /// the first `Index.documents` field (2), skipping each other field's payload unread, and that
 /// one document frame must lie wholly inside the file and hold a non-empty UTF-8
@@ -619,6 +682,24 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
 /// language.
 pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<WrittenBatch> {
     let (mut artifact, mut artifact_sha256) = read_artifact(spec.dir)?;
+    // scip-typescript 0.4.0 emits a file once for every project that includes it (#1511):
+    // the first document emitted wins, as scip-typescript 0.5.1 and later keep it. The kept
+    // bytes are frozen into the snapshot the descriptor names.
+    let deduplicated = if spec.pin.name == super::ProducerName::ScipTypescript.as_str() {
+        first_documents(&artifact)?
+    } else {
+        None
+    };
+    if let Some(bytes) = deduplicated.as_ref() {
+        artifact_sha256 = hex::encode(Sha256::digest(bytes));
+    }
+    let deduplicated = match deduplicated {
+        Some(bytes) => {
+            artifact = bytes;
+            true
+        }
+        None => false,
+    };
     let mut scan = scan_artifact(&artifact)?;
     // scip-java names the generated sources of a Gradle or Maven build, under build output
     // directories the checkout's inventory never holds; they are dropped before admission and
@@ -647,9 +728,9 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             });
         }
     }
-    // A frozen copy, and a copy without the dropped documents (#1510), take the snapshot
-    // slot, which retention strips like the producer's own output.
-    let artifact_path = if spec.snapshot || build_output_omitted.is_some() {
+    // A frozen copy, and a copy without repeated (#1511) or dropped (#1510) documents, take
+    // the snapshot slot, which retention strips like the producer's own output.
+    let artifact_path = if spec.snapshot || deduplicated || build_output_omitted.is_some() {
         let dir = spec.dir.join("snapshot");
         fs::DirBuilder::new()
             .mode(0o700)

@@ -77,6 +77,9 @@ pub struct ProducerReport {
     /// outside the declared `PATH`.
     pub hint: Option<String>,
     pub prerequisites: Vec<Prerequisite>,
+    /// The low-coverage warning of the producer's newest imported run in this checkout
+    /// (#1511), or `null`.
+    pub coverage_warning: Option<String>,
 }
 
 /// The whole doctor reply.
@@ -517,6 +520,42 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         install_command,
         hint,
         prerequisites,
+        coverage_warning: None,
+    }
+}
+
+/// Fill each producer's `coverageWarning` from the run records of the checkout at
+/// `workspace`, read from its producer state without the daemon or the index. State that
+/// cannot be read adds nothing: doctor still reports. The records are read from storage, which
+/// owns them and executes nothing, not through a producer sibling: doctor reaches only
+/// detection and the profiles (`producer_spawn_inventory`).
+pub fn add_checkout_coverage(report: &mut Report, workspace: &Path) {
+    let runs = (|| -> anyhow::Result<Vec<crate::store::producer_state::RunRecord>> {
+        use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
+        let roots = TopologyRoots::production()?;
+        let identity = WorkspaceIdentity::discover_unattached(Some(workspace), workspace)?;
+        Ok(
+            match crate::store::producer_state::StateDir::existing(&roots, &identity)? {
+                Some(state) => state.runs()?,
+                None => Vec::new(),
+            },
+        )
+    })()
+    .unwrap_or_default();
+    add_coverage(report, &runs);
+}
+
+/// Fill each producer's `coverageWarning` from the checkout's run records, newest first
+/// (#1511): the warning of its newest imported run. Records that cannot be read add nothing.
+pub fn add_coverage(report: &mut Report, runs: &[crate::store::producer_state::RunRecord]) {
+    for entry in &mut report.producers {
+        entry.coverage_warning = runs
+            .iter()
+            .find(|record| {
+                record.producer == entry.name && record.outcome.as_deref() == Some("imported")
+            })
+            .and_then(|record| record.coverage.as_ref())
+            .and_then(|coverage| coverage.warning.clone());
     }
 }
 
@@ -609,6 +648,9 @@ pub fn render_producer(entry: &ProducerReport) -> String {
     if let Some(command) = &entry.install_command {
         let _ = writeln!(out, "  install: {command}");
         let _ = writeln!(out, "    or: trellis producer install {}", entry.name);
+    }
+    if let Some(warning) = &entry.coverage_warning {
+        let _ = writeln!(out, "  warning: {warning}");
     }
     for need in entry.prerequisites.iter().filter(|need| !need.present) {
         let _ = writeln!(
