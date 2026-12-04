@@ -334,7 +334,23 @@
         }
       ],
       "runtime": "Rust 1.99.1 toolchain",
-      "positionEncoding": "utf8"
+      "positionEncoding": "utf8",
+      "deltaMode": {
+        "driverSourceSha256": "e47e1971f1b3de119e2bb259998afaeb9b0b1d893dd94edc21bf53fb1df204a1",
+        "driverSha256": {
+          "aarch64-apple-darwin": "47edc4cc35e916abdd2df3782b8d7232efe10e1ff4348bddc6eec9be0c4e245f",
+          "aarch64-unknown-linux-gnu": "10b47525ce042f2db315204f9ea82840d8a5b2b4f482fb3ea7c3994133d06b95",
+          "x86_64-unknown-linux-gnu": "8fa86f6ad30611feb2e7f510ab849d345d0a1e6b77aacdf5ee8a25ab95169dd8"
+        },
+        "rustAnalyzerVersion": "1.99.1 (58cf8f9c 2026-10-13)",
+        "qualification": {
+          "harnessVersion": 2,
+          "recordedOn": "2026-12-04",
+          "corpora": ["targets", "packages", "dispatch", "inheritance", "build-inputs", "scip-rust-analyzer", "partial-calls", "producers-rust", "trellis"],
+          "steps": 49,
+          "result": "passed"
+        }
+      }
     }
   ],
   "toolchains": [
