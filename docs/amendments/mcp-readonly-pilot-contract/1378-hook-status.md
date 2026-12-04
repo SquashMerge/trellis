@@ -3,7 +3,7 @@
 - **Issue:** [#1378](https://github.com/SquashMerge/trellis/issues/1378)
 - **Owner ruling:** a new top-level read-only `trellis doctor`, plus A2, a read-only daemon query for the last hook poll (owner, 2026-12-03, recommendation 6 of the #1378 design note).
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1378 rulings (all ten design recommendations, Copilot ruling B), as confirmed in review.
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 #1378 asks `trellis doctor` to report whether the hooks actually fire. Doctor can't read a

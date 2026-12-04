@@ -3,7 +3,7 @@
 - **Issue:** [#1378](https://github.com/SquashMerge/trellis/issues/1378)
 - **Owner ruling:** adopt A1 (`trellis events pending --hook-input`), so installed hooks don't depend on `jq` or shell quoting (owner, 2026-12-03, recommendation 7 of the #1378 design note).
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1378 rulings (all ten design recommendations, Copilot ruling B), as confirmed in review.
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 This extends [#1463's events hook](1463-events-prompt-hook.md). Everything else in #1463 is
