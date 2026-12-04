@@ -137,6 +137,41 @@ impl EvidenceResponse {
         })
     }
 
+    /// `rules_for` (#1376): what the reviewed rules say of each of `arguments.paths` (1 to 20
+    /// distinct file paths, which need not exist), from the live rules file and the paths
+    /// alone. The admitted head gives only the answer's basis and each indexed path's stored
+    /// language and role, so it needs no architecture core and never answers `building`.
+    pub(crate) fn rules_for(
+        &self,
+        arguments: &serde_json::Value,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        let paths: Vec<String> = arguments
+            .get("paths")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .filter(|paths: &Vec<String>| {
+                (1..=crate::rules::RULES_FOR_PATHS).contains(&paths.len())
+                    && paths
+                        .iter()
+                        .all(|path| crate::rules::valid_rules_for_path(path))
+                    && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
+            })
+            .context("invalid_request: paths")?;
+        check()?;
+        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
+            .context("rules_not_found")?;
+        let (pin, stored) = self.rules_for_files(&paths)?;
+        let facts: Vec<crate::rules::PathFacts> = paths
+            .into_iter()
+            .zip(stored)
+            .map(|(path, stored)| crate::rules::PathFacts { path, stored })
+            .collect();
+        let mut payload = crate::rules::rules_for(&config, &facts, check)?;
+        payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
+        payload["indexRevision"] = serde_json::json!(pin.index_revision);
+        Ok(payload)
+    }
+
     /// Materialize one captured-source architecture view in this admitted snapshot.
     pub fn architecture_response(
         &self,

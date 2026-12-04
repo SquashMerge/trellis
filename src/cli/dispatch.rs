@@ -119,6 +119,14 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
             },
             true,
         ),
+        Command::Rules(RulesArgs {
+            command: RulesCommand::For(args),
+        }) => call(
+            "rules_for",
+            &args.workspace,
+            serde_json::json!({"paths":args.paths}),
+            true,
+        ),
         Command::References(args) => call(
             "references",
             &args.workspace,
@@ -382,6 +390,9 @@ pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) ->
             );
             Ok(())
         }
+        Command::Rules(RulesArgs {
+            command: RulesCommand::For(_),
+        }) => report_architecture_error(value),
         Command::Rules(_) => {
             report_architecture_error(value)?;
             ensure!(

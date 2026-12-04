@@ -810,6 +810,9 @@ impl SelectedRead<'_> {
                 let base = base.map(|base| (base, identity));
                 cli_architecture_read(checkout, base, "diff", args, request_deadline)
             }
+            Operation::RulesFor => {
+                cli_architecture_read(checkout, None, "for", args, request_deadline)
+            }
             Operation::References => {
                 cli_architecture_read(checkout, None, "references", args, request_deadline)
             }
