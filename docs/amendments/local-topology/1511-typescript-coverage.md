@@ -3,7 +3,7 @@
 - **Issue:** [#1511](https://github.com/SquashMerge/trellis/issues/1511)
 - **Owner ruling:** follow TypeScript project references, and warn on low coverage (owner, 2026-12-03, recorded on [#1511](https://github.com/SquashMerge/trellis/issues/1511))
 - **Date:** 2026-12-03
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-04 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1511 ruling (follow project references; warn on low coverage), with project-local widening and the 25% threshold confirmed in review.
 - **Amends:** [T09 — Semantic producer orchestration (#21)](../../local-topology.md#t09--semantic-producer-orchestration-21)
 
 **Run record and reply.** An imported scip-typescript run records
