@@ -50,17 +50,27 @@ def archive_name(version, target):
     return "trellis-{}-{}.tar.gz".format(version, target)
 
 
-def package(binary, license_path, version, target, epoch, output_dir):
+# The resident rust-analyzer driver (#1419), beside `trellis` when the pin qualifies one for the
+# target. `tools/resident-ra/build.py pinned` names it; the release fetches it by that hash.
+DRIVER = "trellis-rust-analyzer-driver"
+
+
+def package(binary, license_path, version, target, epoch, output_dir, driver=None, driver_sha256=None):
     name = archive_name(version, target)
     if not 0 <= epoch <= 0xffffffff:
         raise ValueError("source date epoch must fit the gzip timestamp")
+    members = [(binary, "trellis", 0o755), (license_path, "LICENSE", 0o644)]
+    if driver is not None:
+        if sha256(driver.read_bytes()) != driver_sha256:
+            raise ValueError("the rust-analyzer driver is not the pinned one")
+        members.append((driver, DRIVER, 0o755))
     output_dir.mkdir(parents=True, exist_ok=True)
     archive = output_dir / name
     # Explicit metadata excludes filesystem ownership, times and permissions.
     with archive.open("wb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=epoch, compresslevel=9) as compressed:
             with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-                for path, member, mode in ((binary, "trellis", 0o755), (license_path, "LICENSE", 0o644)):
+                for path, member, mode in members:
                     data = path.read_bytes()
                     info = tarfile.TarInfo(member)
                     info.size, info.mode, info.mtime = len(data), mode, epoch
@@ -71,8 +81,9 @@ def package(binary, license_path, version, target, epoch, output_dir):
 def archived_files(archive):
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
-        if [member.name for member in members] != ["trellis", "LICENSE"] or not all(m.isfile() for m in members):
-            raise ValueError("release archive must contain only trellis and LICENSE regular files")
+        names = [member.name for member in members]
+        if names not in (["trellis", "LICENSE"], ["trellis", "LICENSE", DRIVER]) or not all(m.isfile() for m in members):
+            raise ValueError("release archive must contain only trellis, LICENSE and the pinned driver as regular files")
         return {member.name: tar.extractfile(member).read() for member in members}
 
 
@@ -129,6 +140,8 @@ def provenance(archive, source_root, version, target, commit, smoke_report):
         "webAssetsSha256": {path: sha256(data) for path, data in inputs.items() if path.startswith("web/")},
         "smokeReportSha256": sha256(smoke_report.read_bytes()),
     }
+    if DRIVER in files:
+        result["driverSha256"] = sha256(files[DRIVER])
     Path(str(archive) + ".sha256").write_text(digest + "  " + archive.name + "\n")
     Path(str(archive) + ".provenance.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return result
@@ -246,6 +259,8 @@ def main():
     pack.add_argument("--target", choices=TARGETS, required=True)
     pack.add_argument("--source-date-epoch", dest="epoch", type=int, required=True)
     pack.add_argument("--output-dir", type=Path, required=True)
+    pack.add_argument("--driver", type=Path)
+    pack.add_argument("--driver-sha256")
     prov = commands.add_parser("provenance")
     prov.add_argument("--archive", type=Path, required=True)
     prov.add_argument("--source-root", type=Path, required=True)

@@ -460,7 +460,8 @@ fn selected_case(change_b: &str) {
         let mut doc = scip::types::Document::new();
         doc.relative_path = "src/C.py".into();
         doc.language = "python".into();
-        doc.position_encoding = EnumOrUnknown::from_i32(2);
+        // Pyrefly counts Unicode scalar values (#1506).
+        doc.position_encoding = EnumOrUnknown::from_i32(3);
         let mut definition = scip::types::Occurrence::new();
         definition.range = vec![0, 4, 10];
         definition.symbol = "scip-python pkg helper().".into();
@@ -470,7 +471,7 @@ fn selected_case(change_b: &str) {
         let (python_descriptor, python_digest) = write_batch(
             &index_db,
             &root,
-            "scip-python",
+            "pyrefly",
             &[(
                 "python",
                 &["src/C.py"],
@@ -479,7 +480,7 @@ fn selected_case(change_b: &str) {
             &[],
             ".trellis-semantic-batch-python",
         );
-        digests.insert("scip-python", python_digest.clone());
+        digests.insert("pyrefly", python_digest.clone());
         run(
             &home,
             &import_args(
@@ -1733,7 +1734,7 @@ fn selected_case(change_b: &str) {
         );
         assert_eq!(
             work["producerIds"],
-            json!(["scip-python", "scip-typescript"]),
+            json!(["pyrefly", "scip-typescript"]),
             "{work}"
         );
         assert_eq!(
@@ -1897,14 +1898,18 @@ fn selected_case(change_b: &str) {
             let good: Vec<_> = snapshot
                 .coverage
                 .iter()
-                .filter(|row| row.producer_id == "scip-python" && row.requested)
+                .filter(|row| row.producer_id == "pyrefly" && row.requested)
                 .collect();
             assert!(!good.is_empty());
             assert!(good.iter().all(|row| {
                 row.selected && row.state == trellis::semantic_evidence::CoverageState::Complete
             }));
-            assert!(snapshot.provenance.iter().any(|proof|
-                proof.producer_id == "scip-python" && proof.derived_from.is_some()));
+            assert!(
+                snapshot
+                    .provenance
+                    .iter()
+                    .any(|proof| proof.producer_id == "pyrefly" && proof.derived_from.is_some())
+            );
         } else {
             assert!(snapshot.provenance.is_empty());
         }
@@ -1981,7 +1986,7 @@ fn selected_case(change_b: &str) {
             "forked selected FULL/LOCAL report differs",
         );
         if change_b == "oracle_fork_healthy_two_producers" {
-            for producer in ["scip-typescript", "scip-python"] {
+            for producer in ["scip-typescript", "pyrefly"] {
                 assert!(
                     snapshot.coverage.iter().any(|row| {
                         row.producer_id == producer

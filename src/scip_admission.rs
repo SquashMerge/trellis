@@ -10,11 +10,11 @@ use std::path::Path;
 
 pub(crate) use crate::producer_pin::host_target;
 pub use crate::producer_pin::{
-    PinnedProducer, pinned_producer, pinned_producer_by_id, producer_languages,
+    PinnedProducer, TargetPin, pinned_producer, pinned_producer_by_id, producer_languages,
     reference_install_method,
 };
 pub use crate::producer_profiles::{STUB_PRODUCER, run_languages, stub_languages};
-pub use crate::scip_vocab::{REFERENCE_TRUST_ORIGIN, SYNTHETIC_TRUST_ORIGIN};
+pub use crate::scip_vocab::{REFERENCE_TRUST_ORIGIN, SYNTHETIC_TRUST_ORIGIN, scip_tool_name};
 pub(crate) use crate::scip_vocab::{admission, file_uri, order, path};
 
 /// The languages of each producer the witness fast path accepts. `scip-java` is omitted on
@@ -61,7 +61,7 @@ mod tests {
             witness_languages("scip-typescript"),
             Some(&["javascript", "typescript"][..])
         );
-        assert_eq!(witness_languages("scip-python"), Some(&["python"][..]));
+        assert_eq!(witness_languages("pyrefly"), Some(&["python"][..]));
         assert_eq!(witness_languages("rust-analyzer"), Some(&["rust"][..]));
         assert_eq!(witness_languages("scip-java"), None);
         assert_eq!(witness_languages("trellis-synthetic-scip"), None);

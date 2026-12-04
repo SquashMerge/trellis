@@ -1,0 +1,1 @@
+[{"name":"invert the union's arms","ops":[{"op":"replace","path":"src/b.js","from":"? left : right","to":"? right : left"}]}]

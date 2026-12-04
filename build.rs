@@ -28,6 +28,62 @@ fn main() {
         extractor_hash(&modules, &manifest, &lock, test_support)
     );
     semantic_join_inputs();
+    resident_driver();
+    rust_analyzer_driver_source();
+}
+
+/// The SHA-256 of the resident rust-analyzer driver's sources (#1419), as
+/// `TRELLIS_RA_DRIVER_SOURCE_SHA256`: its manifest, lockfile, `ide` patch and every source file,
+/// each as its path, a NUL, its length and its bytes, in path order. A pin's rust-analyzer delta
+/// mode names it, so a driver change ships only with a new harness record.
+fn rust_analyzer_driver_source() {
+    use sha2::{Digest, Sha256};
+    const ROOT: &str = "drivers/rust-analyzer";
+    let mut files = vec![
+        format!("{ROOT}/Cargo.toml"),
+        format!("{ROOT}/Cargo.lock"),
+        format!("{ROOT}/ide-compute-only.patch"),
+    ];
+    let mut sources: Vec<String> = std::fs::read_dir(format!("{ROOT}/src"))
+        .unwrap_or_else(|error| panic!("read {ROOT}/src: {error}"))
+        .map(|entry| entry.expect("driver source entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    sources.sort();
+    files.extend(sources);
+    println!("cargo:rerun-if-changed={ROOT}/src");
+    let mut hash = Sha256::new();
+    for file in &files {
+        println!("cargo:rerun-if-changed={file}");
+        let bytes = std::fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
+        hash.update(file.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    let hex: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("cargo:rustc-env=TRELLIS_RA_DRIVER_SOURCE_SHA256={hex}");
+}
+
+/// The resident scip-typescript driver Trellis writes into a server's directory (#1417): its
+/// SHA-256, as `TRELLIS_TS_DRIVER_SHA256`, is the driver entry of a resident batch's
+/// `generation.runtime`, the hash the driver must report in its ready line, and the hash a pin's
+/// qualified `deltaMode` names.
+fn resident_driver() {
+    use sha2::{Digest, Sha256};
+    const DRIVER: &str = "src/producer/drivers/scip-typescript-resident.cjs";
+    println!("cargo:rerun-if-changed={DRIVER}");
+    let bytes = std::fs::read(DRIVER).unwrap_or_else(|error| panic!("read {DRIVER}: {error}"));
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("cargo:rustc-env=TRELLIS_TS_DRIVER_SHA256={hex}");
 }
 
 /// Hashes the semantic join's inputs into `TRELLIS_SEMANTIC_JOIN_INPUTS_HASH` (Decision 0021

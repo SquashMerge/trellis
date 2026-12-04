@@ -218,6 +218,10 @@ fn regular_read(
     }
     Ok(bytes)
 }
+/// The largest executable image a capture admits: it must be a regular file no larger
+/// than this. Linux debug test-support binaries outgrew 512 MiB (#1495); the running
+/// image is hashed in bounded chunks, so this bounds read time, not memory.
+const EXECUTABLE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -584,7 +588,7 @@ impl RunningExecutable {
     fn from_file(path: PathBuf, file: fs::File) -> Result<Self> {
         let initial = stamp(&file.metadata()?);
         ensure!(
-            initial.kind == 2 && (1..=512 * 1024 * 1024).contains(&initial.len),
+            initial.kind == 2 && (1..=EXECUTABLE_MAX_BYTES).contains(&initial.len),
             "unsafe or oversized running executable"
         );
         let mut image = Self {
@@ -593,8 +597,7 @@ impl RunningExecutable {
             initial,
             digest: String::new(),
         };
-        let bytes = image.read_file(&Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
-        image.digest = hash(&bytes);
+        image.digest = image.hash_file(&Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
         Ok(image)
     }
     fn verify_stat(&self) -> Result<()> {
@@ -604,7 +607,9 @@ impl RunningExecutable {
             .map_err(|_| anyhow::anyhow!("running executable lock poisoned"))?;
         self.check_file(&file)
     }
-    fn read_file(&self, cancel: &CancelFlag) -> Result<Arc<[u8]>> {
+    /// The SHA-256 of the whole image, streamed in fixed chunks so memory stays bounded
+    /// whatever the image's size (#1495). It equals [`hash`] of the image's bytes.
+    fn hash_file(&self, cancel: &CancelFlag) -> Result<String> {
         use std::io::{Seek, SeekFrom};
         let mut file = self
             .file
@@ -612,26 +617,25 @@ impl RunningExecutable {
             .map_err(|_| anyhow::anyhow!("running executable lock poisoned"))?;
         self.check_file(&file)?;
         file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 65536];
+        let mut digest = Sha256::new();
+        let mut len = 0u64;
+        let mut buffer = vec![0u8; 1024 * 1024];
         loop {
             check(cancel)?;
             let n = file.read(&mut buffer)?;
             if n == 0 {
                 break;
             }
+            len += n as u64;
             ensure!(
-                (bytes.len() as u64) + (n as u64) <= 512 * 1024 * 1024,
+                len <= EXECUTABLE_MAX_BYTES,
                 "running executable exceeded byte limit"
             );
-            bytes.extend_from_slice(&buffer[..n]);
+            digest.update(&buffer[..n]);
         }
         self.check_file(&file)?;
-        ensure!(
-            bytes.len() as u64 == self.initial.len,
-            "running executable bytes drift"
-        );
-        Ok(Arc::from(bytes))
+        ensure!(len == self.initial.len, "running executable bytes drift");
+        Ok(hex::encode(digest.finalize()))
     }
     fn check_file(&self, file: &fs::File) -> Result<()> {
         let now = stamp(&file.metadata()?);
@@ -860,7 +864,7 @@ impl Capture {
         } else {
             admit_input(
                 exe.clone(),
-                512 * 1024 * 1024,
+                EXECUTABLE_MAX_BYTES,
                 None,
                 cancel,
                 &source_identities,
@@ -1040,7 +1044,7 @@ impl Capture {
     }
     fn input_cap(&self, path: &Path) -> u64 {
         if path == self.executable_path {
-            512 * 1024 * 1024
+            EXECUTABLE_MAX_BYTES
         } else {
             crate::skipped_config::CONFIG_INPUT_MAX_BYTES.max(16 * 1024 * 1024)
         }
@@ -1733,6 +1737,47 @@ mod tests {
             error.to_string().contains("executable"),
             "changing the pinned inode must fail its stat check: {error:#}"
         );
+    }
+    #[test]
+    fn executable_bound_admits_over_512_mib_and_refuses_over_the_cap() {
+        // Sparse files: no image bytes are written, only the length is set (#1495).
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("debug-test-bin");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(512 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        let image =
+            RunningExecutable::from_file(big.clone(), fs::File::open(&big).unwrap()).unwrap();
+        image.verify_stat().unwrap();
+        assert_eq!(image.initial.len, 512 * 1024 * 1024 + 1);
+        fs::remove_file(&big).unwrap();
+
+        let huge = dir.path().join("oversized-bin");
+        let file = fs::File::create(&huge).unwrap();
+        file.set_len(EXECUTABLE_MAX_BYTES + 1).unwrap();
+        drop(file);
+        let error = RunningExecutable::from_file(huge.clone(), fs::File::open(&huge).unwrap())
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("oversized running executable"),
+            "{error:#}"
+        );
+        fs::remove_file(&huge).unwrap();
+    }
+    #[test]
+    fn streamed_executable_digest_equals_the_whole_buffer_hash() {
+        // Longer than one read chunk, and not a multiple of it.
+        let bytes: Vec<u8> = (0..(2 * 1024 * 1024 + 4099))
+            .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native-bin");
+        fs::write(&path, &bytes).unwrap();
+        let image =
+            RunningExecutable::from_file(path.clone(), fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(image.digest, hash(&bytes));
+        assert_eq!(image.digest, hash(&fs::read(&path).unwrap()));
     }
     #[cfg(unix)]
     #[test]

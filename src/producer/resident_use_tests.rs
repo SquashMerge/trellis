@@ -1,0 +1,704 @@
+//! The resident use's protocol checks and mode decision (#1417), one case per rule.
+use super::*;
+use crate::batch_descriptor::{Generation, GenerationOrigin};
+use std::io::Cursor;
+
+fn ready(sha: &str, version: &str) -> String {
+    json!({
+        "v": 1, "type": "ready", "driverSha256": sha, "scipTypescript": version,
+        "typescript": "5.9.3", "node": "v24.11.1",
+    })
+    .to_string()
+}
+
+#[test]
+fn the_ready_line_must_name_the_compiled_driver_and_the_pinned_version() {
+    let line = ready(DRIVER_SHA256, "0.4.0");
+    assert_eq!(check_ready(&line, "0.4.0").unwrap().typescript, "5.9.3");
+    let error = |line: &str| check_ready(line, "0.4.0").unwrap_err().to_string();
+    assert_eq!(
+        error(&ready(&"0".repeat(64), "0.4.0")),
+        "resident: driver hash mismatch"
+    );
+    assert_eq!(
+        error(&ready(DRIVER_SHA256, "0.3.9")),
+        "resident: scip-typescript version mismatch"
+    );
+    assert_eq!(error("{not json"), "resident: malformed ready line");
+    let mut extra: Value = serde_json::from_str(&line).unwrap();
+    extra["more"] = json!(1);
+    assert_eq!(error(&extra.to_string()), "resident: malformed ready line");
+    let mut kind: Value = serde_json::from_str(&line).unwrap();
+    kind["type"] = json!("done");
+    assert_eq!(error(&kind.to_string()), "resident: malformed ready line");
+}
+
+#[test]
+fn a_protocol_line_is_bounded_and_complete() {
+    let mut ok = Cursor::new(b"{\"a\":1}\nrest".to_vec());
+    assert_eq!(read_line(&mut ok).unwrap(), "{\"a\":1}");
+    let mut eof = Cursor::new(Vec::new());
+    assert_eq!(
+        read_line(&mut eof).unwrap_err().to_string(),
+        "resident: end of output"
+    );
+    let mut cut = Cursor::new(b"{\"a\":".to_vec());
+    assert_eq!(
+        read_line(&mut cut).unwrap_err().to_string(),
+        "resident: end of output"
+    );
+    let mut long = Cursor::new(vec![b'x'; MAX_LINE + 2]);
+    assert_eq!(
+        read_line(&mut long).unwrap_err().to_string(),
+        "resident: line over 1 MiB"
+    );
+    let mut exact = vec![b'x'; MAX_LINE];
+    exact.push(b'\n');
+    assert_eq!(read_line(&mut Cursor::new(exact)).unwrap().len(), MAX_LINE);
+    let mut binary = Cursor::new(vec![0xff, b'\n']);
+    assert_eq!(
+        read_line(&mut binary).unwrap_err().to_string(),
+        "resident: line is not UTF-8"
+    );
+}
+
+#[test]
+fn replies_are_typed_and_bound_to_their_request() {
+    let done = |value: Value| parse_reply(&value.to_string(), "u1");
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"full","typescript":"5.9.3","emitted":["a.ts"]})).unwrap(),
+        Reply::Full { reason: None, engine: "5.9.3".into(), documents: None }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"full","reason":"global scope","typescript":"5.9.3","emitted":[]})).unwrap(),
+        Reply::Full { reason: Some("global scope".into()), engine: "5.9.3".into(), documents: None }
+    );
+    let delta = done(json!({"v":1,"id":"u1","type":"done","mode":"delta","typescript":"5.9.3","reemitted":["a.ts","b.ts"],"emitted":["a.ts"]})).unwrap();
+    let Reply::Delta {
+        reemitted, emitted, ..
+    } = delta
+    else {
+        panic!("{delta:?}")
+    };
+    assert_eq!(reemitted.len(), 2);
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"stateMismatch","revision":"r0"})).unwrap(),
+        Reply::StateMismatch
+    );
+    let error = |value: Value| done(value).unwrap_err().to_string();
+    assert_eq!(
+        error(
+            json!({"v":1,"id":"u2","type":"done","mode":"full","typescript":"5.9.3","emitted":[]})
+        ),
+        "resident: reply to another request"
+    );
+    assert_eq!(
+        error(json!({"v":1,"id":"u1","type":"error","code":"config","message":"m"})),
+        "resident: driver error (config)"
+    );
+    // An emitted document the driver did not count as re-emitted, or nothing emitted.
+    assert_eq!(
+        error(
+            json!({"v":1,"id":"u1","type":"done","mode":"delta","typescript":"t","reemitted":["a"],"emitted":["b"]})
+        ),
+        "resident: malformed reply"
+    );
+    assert_eq!(
+        error(
+            json!({"v":1,"id":"u1","type":"done","mode":"delta","typescript":"t","reemitted":["a"],"emitted":[]})
+        ),
+        "resident: malformed reply"
+    );
+    assert_eq!(
+        error(json!({"v":2,"id":"u1","type":"stateMismatch"})),
+        "resident: malformed reply"
+    );
+    assert_eq!(
+        error(json!({"v":1,"id":"u1","type":"done","mode":"other"})),
+        "resident: malformed reply"
+    );
+    assert_eq!(
+        error(json!({"v":1,"id":"u1","type":"done","extra":1})),
+        "resident: malformed reply"
+    );
+}
+
+#[test]
+fn a_delta_reply_stays_within_the_request_and_the_qualified_typescript() {
+    let set = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|p| (*p).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    check_delta(&set(&["a.ts"]), &set(&["a.ts", "b.ts"]), "5.9.3", "5.9.3").unwrap();
+    assert_eq!(
+        check_delta(&set(&["c.ts"]), &set(&["a.ts"]), "5.9.3", "5.9.3")
+            .unwrap_err()
+            .to_string(),
+        "resident: re-emitted document outside the request"
+    );
+    assert_eq!(
+        check_delta(&set(&["a.ts"]), &set(&["a.ts"]), "5.8.0", "5.9.3")
+            .unwrap_err()
+            .to_string(),
+        "resident: delta from another engine"
+    );
+}
+
+#[test]
+fn requests_carry_the_delta_and_name_the_output_under_out() {
+    let changed = vec!["a.ts".to_owned()];
+    let deleted = vec!["c.ts".to_owned()];
+    let step = Step {
+        changed: &changed,
+        added: &[],
+        deleted: &deleted,
+        others: &[],
+    };
+    let full = request("u1", "r1", "file:///run/worktree", &Op::Full, step);
+    assert_eq!(full["op"], "full");
+    assert_eq!(full["output"], "out/u1.scip");
+    assert_eq!(full["projectRoot"], "file:///run/worktree");
+    // A full emission re-reads the step's documents as well.
+    assert_eq!(full["changed"], json!(["a.ts"]));
+    assert_eq!(full.get("typescript"), None);
+    let delta = request(
+        "u2",
+        "r2",
+        "file:///run/worktree",
+        &Op::Delta {
+            from: "r1".into(),
+            base: DeltaBase {
+                base_descriptor_sha256: "b".repeat(64),
+                base_source_revision: "r0".into(),
+            },
+            typescript: Some("5.9.3".into()),
+        },
+        step,
+    );
+    assert_eq!(delta["op"], "delta");
+    assert_eq!(
+        (delta["from"].as_str(), delta["base"].as_str()),
+        (Some("r1"), Some("r0"))
+    );
+    assert_eq!(delta["changed"], json!(["a.ts"]));
+    assert_eq!(delta["deleted"], json!(["c.ts"]));
+    assert_eq!(delta["typescript"], "5.9.3");
+    assert_eq!(
+        cancel_request("u2"),
+        json!({"v": 1, "op": "cancel", "id": "u2"})
+    );
+}
+
+#[test]
+fn the_driver_entry_joins_the_runtime_in_name_order() {
+    let node = GenerationRuntime {
+        name: "node".into(),
+        sha256: "a".repeat(64),
+    };
+    let ts = Driver::TypeScript;
+    let runtime = with_driver(vec![node.clone(), runtime_entry(&ts)], &ts);
+    assert_eq!(runtime, vec![node.clone(), runtime_entry(&ts)]);
+    assert_eq!(runtime_entry(&ts).sha256, DRIVER_SHA256);
+    let ra = rust_driver();
+    let runtime = with_driver(vec![node.clone()], &ra);
+    assert_eq!(runtime[0], node);
+    assert_eq!(runtime[1].name, "trellis-rust-analyzer-driver");
+    assert_eq!(runtime[1].sha256, "d".repeat(64));
+    assert_eq!(
+        DRIVER_SHA256,
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(DRIVER))
+    );
+}
+
+// --- Mode ---
+
+fn pin() -> PinnedProducer {
+    crate::producer_pin::pinned_producer_by_id("scip-typescript").unwrap()
+}
+
+fn ours() -> Ours {
+    Ours {
+        pin: pin(),
+        trust: TrustProfile::Restricted,
+        runtime: with_driver(
+            vec![GenerationRuntime {
+                name: "node".into(),
+                sha256: "a".repeat(64),
+            }],
+            &Driver::TypeScript,
+        ),
+        settings_sha256: "s".repeat(64),
+        components: DescriptorComponents {
+            toolchain_hash: "1".repeat(64),
+            config_hash: "2".repeat(64),
+            dependency_hash: "3".repeat(64),
+        },
+        source_set_id: "set".into(),
+    }
+}
+
+/// A full base batch whose identity and components equal `ours`.
+fn base(ours: &Ours) -> SelectedBase {
+    let pin = &ours.pin;
+    let descriptor = json!({
+        "formatVersion": 1,
+        "trustOrigin": pin.trust_origin,
+        "profileId": pin.profile_id,
+        "decoderVersion": "d",
+        "producer": {
+            "name": pin.name, "version": pin.version, "identityKind": "executable",
+            "executableHash": pin.executable_hash, "positionEncoding": pin.position_encoding,
+            "languages": pin.languages,
+        },
+        "sourceSet": {"id": ours.source_set_id, "rootId": "root", "languages": [], "dependencies": []},
+        "sourceRevision": "r0",
+        "sourceManifestHash": "m".repeat(64),
+        "components": {
+            "toolchainHash": ours.components.toolchain_hash,
+            "configHash": ours.components.config_hash,
+            "dependencyHash": ours.components.dependency_hash,
+        },
+        "metadata": {"projectRoot": "file:///r/worktree", "protocolVersion": 0, "textDocumentEncoding": 1},
+        "completion": "complete",
+        "totals": {"sourceDocuments": 0, "coveredDocuments": 0, "excludedDocuments": 0, "inheritedDocuments": 0, "pageBytes": 0, "artifactBytes": 0},
+        "pages": [],
+        "artifacts": [],
+        "generation": null,
+        "delta": null,
+    });
+    let mut descriptor: Descriptor = serde_json::from_value(descriptor)
+        .unwrap_or_else(|error| panic!("descriptor fixture: {error}"));
+    descriptor.generation = Some(Generation {
+        origin: GenerationOrigin::TrellisRun,
+        generation_id: "run".into(),
+        trust_profile: Some(GenerationTrust::Restricted),
+        runtime: ours.runtime.clone(),
+        observed: Vec::new(),
+        asserted: Vec::new(),
+    });
+    SelectedBase {
+        descriptor_sha256: "b".repeat(64),
+        descriptor,
+        settings_sha256: Some(ours.settings_sha256.clone()),
+    }
+}
+
+fn facts<'a>(ours: &'a Ours, base: Option<&'a SelectedBase>) -> ModeFacts<'a> {
+    ModeFacts {
+        qualified: Some("5.9.3"),
+        full_requested: false,
+        emitted: Some("r1"),
+        inputs_changed: false,
+        base,
+        ours,
+    }
+}
+
+#[test]
+fn every_condition_holds_so_the_use_asks_for_a_delta_on_the_base() {
+    let ours = ours();
+    let base = base(&ours);
+    assert_eq!(
+        decide(&facts(&ours, Some(&base))),
+        Mode::Delta {
+            from: "r1".into(),
+            base: DeltaBase {
+                base_descriptor_sha256: "b".repeat(64),
+                base_source_revision: "r0".into(),
+            },
+            engine: "5.9.3".into(),
+        }
+    );
+}
+
+#[test]
+fn each_failed_condition_makes_the_use_full() {
+    let ours = ours();
+    let good = base(&ours);
+    let full = |facts: ModeFacts<'_>| match decide(&facts) {
+        Mode::Full(reason) => reason,
+        mode => panic!("expected full, got {mode:?}"),
+    };
+    assert_eq!(
+        full(ModeFacts {
+            qualified: None,
+            ..facts(&ours, Some(&good))
+        }),
+        "not qualified"
+    );
+    assert_eq!(
+        full(ModeFacts {
+            full_requested: true,
+            ..facts(&ours, Some(&good))
+        }),
+        "reconciliation"
+    );
+    assert_eq!(
+        full(ModeFacts {
+            emitted: None,
+            ..facts(&ours, Some(&good))
+        }),
+        "first use"
+    );
+    assert_eq!(
+        full(ModeFacts {
+            inputs_changed: true,
+            ..facts(&ours, Some(&good))
+        }),
+        "inputs changed"
+    );
+    assert_eq!(full(facts(&ours, None)), "no base");
+
+    let with = |change: &dyn Fn(&mut SelectedBase)| {
+        let mut base = base(&ours);
+        change(&mut base);
+        base
+    };
+    let identity = [
+        with(&|b| {
+            b.descriptor.delta = Some(DeltaBase {
+                base_descriptor_sha256: "c".repeat(64),
+                base_source_revision: "r".into(),
+            })
+        }),
+        with(&|b| b.descriptor.producer.executable_hash = "e".repeat(64)),
+        with(&|b| b.descriptor.producer.version = "0.3.0".into()),
+        with(&|b| b.descriptor.profile_id = "other".into()),
+        // A CLI batch: no driver entry in its runtime.
+        with(&|b| {
+            b.descriptor
+                .generation
+                .as_mut()
+                .unwrap()
+                .runtime
+                .truncate(1)
+        }),
+        with(&|b| {
+            b.descriptor.generation.as_mut().unwrap().trust_profile = Some(GenerationTrust::Trusted)
+        }),
+        with(&|b| b.descriptor.generation = None),
+        with(&|b| b.settings_sha256 = Some("t".repeat(64))),
+        with(&|b| b.settings_sha256 = None),
+    ];
+    for base in &identity {
+        assert_eq!(full(facts(&ours, Some(base))), "base identity", "{base:?}");
+    }
+    let components = [
+        with(&|b| b.descriptor.components.toolchain_hash = "9".repeat(64)),
+        with(&|b| b.descriptor.components.config_hash = "9".repeat(64)),
+        with(&|b| b.descriptor.components.dependency_hash = "9".repeat(64)),
+        with(&|b| b.descriptor.source_set.id = "other".into()),
+    ];
+    for base in &components {
+        assert_eq!(full(facts(&ours, Some(base))), "base components");
+    }
+}
+
+#[test]
+fn the_record_notes_how_the_use_went() {
+    let full = Reply::Full {
+        reason: None,
+        engine: "t".into(),
+        documents: None,
+    };
+    assert_eq!(
+        note(&full, &Mode::Full("first use")),
+        "resident: full (first use)"
+    );
+    let escalated = Reply::Full {
+        reason: Some("global scope".into()),
+        engine: "t".into(),
+        documents: None,
+    };
+    let asked = Mode::Delta {
+        from: "r".into(),
+        base: DeltaBase {
+            base_descriptor_sha256: "b".into(),
+            base_source_revision: "c".into(),
+        },
+        engine: "t".into(),
+    };
+    assert_eq!(
+        note(&escalated, &asked),
+        "resident: full (escalated: global scope)"
+    );
+    let delta = Reply::Delta {
+        engine: "t".into(),
+        reemitted: BTreeSet::new(),
+        emitted: BTreeSet::new(),
+        documents: None,
+    };
+    assert_eq!(note(&delta, &asked), "resident: delta");
+}
+
+#[test]
+fn project_references_keep_scip_typescript_on_its_batch_command() {
+    use crate::producer::settings::{Setting, Source};
+    let row = profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Restricted,
+    )
+    .unwrap();
+    let references = |value: Value| Setting {
+        name: "typescript.projectReferences",
+        value,
+        source: Source::Default,
+        from: Vec::new(),
+        detail: String::new(),
+    };
+    assert!(serves(&row, &[references(json!([]))]));
+    assert!(!serves(&row, &[references(json!(["a/tsconfig.json"]))]));
+}
+
+// --- rust-analyzer's driver (#1419) ---
+
+fn rust_driver() -> Driver {
+    Driver::RustAnalyzer {
+        path: PathBuf::from("/opt/trellis/trellis-rust-analyzer-driver"),
+        sha256: "d".repeat(64),
+    }
+}
+
+#[test]
+fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analyzer() {
+    let sha = "d".repeat(64);
+    let pinned = "1.99.1 (58cf8f9c 2026-10-13)";
+    let line = |sha: &str, version: &str| {
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
+    };
+    check_rust_ready(&line(&sha, pinned), &sha, pinned).unwrap();
+    let error = |line: &str| {
+        check_rust_ready(line, &sha, pinned)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(&line(&"0".repeat(64), pinned)),
+        "resident: driver hash mismatch"
+    );
+    assert_eq!(
+        error(&line(&sha, "1.98.1 (abc 2026-09-01)")),
+        "resident: rust-analyzer version mismatch"
+    );
+    // scip-typescript's ready line is not rust-analyzer's.
+    assert_eq!(
+        error(&ready(&sha, "0.4.0")),
+        "resident: malformed ready line"
+    );
+}
+
+#[test]
+fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
+    let done = |value: Value| parse_reply(&value.to_string(), "u1");
+    let documents = json!([{"path": "src/lib.rs", "sha256": "a".repeat(64)}]);
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"delta","rustAnalyzer":"1.99.1","reemitted":["src/lib.rs"],"emitted":["src/lib.rs"],"documents":documents})).unwrap(),
+        Reply::Delta {
+            engine: "1.99.1".into(),
+            reemitted: BTreeSet::from(["src/lib.rs".to_owned()]),
+            emitted: BTreeSet::from(["src/lib.rs".to_owned()]),
+            documents: Some(vec![("src/lib.rs".into(), "a".repeat(64))]),
+        }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"cancelled","revision":"r2"})).unwrap(),
+        Reply::Cancelled {
+            revision: Some("r2".into())
+        }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"cancelled","revision":null})).unwrap(),
+        Reply::Cancelled { revision: None }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"reload","reason":"build input build.rs"})).unwrap(),
+        Reply::Reload {
+            reason: "build input build.rs".into()
+        }
+    );
+    // A reply without the field has no echo, which `check_documents` refuses.
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[]})).unwrap(),
+        Reply::Full { reason: None, engine: "1.99.1".into(), documents: None }
+    );
+    assert_eq!(
+        done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"documents":[{"path":"a.rs"}]}))
+            .unwrap_err()
+            .to_string(),
+        "resident: malformed reply"
+    );
+}
+
+#[test]
+fn every_echoed_text_must_be_the_captured_revisions_and_cover_the_artifact() {
+    let manifest = ServerManifest {
+        version: 1,
+        revision: "r1".into(),
+        emitted: None,
+        documents: [
+            ("src/lib.rs".to_owned(), ("rust".to_owned(), "a".repeat(64))),
+            (
+                "src/main.rs".to_owned(),
+                ("rust".to_owned(), "b".repeat(64)),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        inputs: Default::default(),
+    };
+    let emitted = |paths: &[&str]| -> BTreeSet<String> {
+        paths.iter().map(|path| (*path).to_owned()).collect()
+    };
+    let lib = vec![("src/lib.rs".to_owned(), "a".repeat(64))];
+    check_documents(Some(&lib), &emitted(&["src/lib.rs"]), &manifest).unwrap();
+    let error = |documents: Option<&[(String, String)]>, artifact: &[&str]| {
+        check_documents(documents, &emitted(artifact), &manifest)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(Some(&[("src/lib.rs".into(), "b".repeat(64))]), &[]),
+        "resident: analysed text differs from the captured revision"
+    );
+    // A text Trellis did not write is not the captured revision's either.
+    assert_eq!(
+        error(Some(&[("src/other.rs".into(), "a".repeat(64))]), &[]),
+        "resident: analysed text differs from the captured revision"
+    );
+    // No echo at all, or none for a document of the artifact.
+    assert_eq!(error(None, &[]), "resident: no analysed-text echo");
+    assert_eq!(
+        error(Some(&lib), &["src/lib.rs", "src/main.rs"]),
+        "resident: emitted document without an echo"
+    );
+}
+
+#[test]
+fn rust_analyzers_command_runs_the_copied_driver_under_the_pinned_toolchain() {
+    use crate::producer::detect::{Declared, Environment, Resolution, Verification};
+    let pin = crate::producer_pin::pinned_producer_by_id("rust-analyzer").unwrap();
+    let row = profiles::row(
+        Target::Real(ProducerName::RustAnalyzer),
+        TrustProfile::Trusted,
+    )
+    .unwrap();
+    let resolution = Resolution {
+        launcher: PathBuf::from("/home/u/.cargo/bin/rustup"),
+        verification: Verification {
+            method: "testStub",
+            observed: String::new(),
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        rustup: None,
+        python3: None,
+        site_packages: None,
+    };
+    let declared = Declared::new(&Environment {
+        path: "/usr/bin".into(),
+        home: "/home/u".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let rules = profiles::rules(&row);
+    let command = command(
+        &row,
+        &resolution,
+        &declared,
+        None,
+        &pin,
+        &rules,
+        SERVER_PLACEHOLDER,
+        8192,
+        &rust_driver(),
+    )
+    .unwrap();
+    assert_eq!(
+        command.argv,
+        [
+            "/home/u/.cargo/bin/rustup",
+            "run",
+            crate::producer::detect::rustup_toolchain(&pin),
+            "../driver/trellis-rust-analyzer-driver",
+            "--driver-sha256",
+            &"d".repeat(64),
+        ]
+    );
+    assert_eq!(
+        command.env.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some("{serverDir}/target")
+    );
+}
+
+#[test]
+fn a_copied_rust_driver_must_have_the_verified_hash() {
+    let scratch = tempfile::tempdir().unwrap();
+    let installed = scratch.path().join("installed");
+    fs::write(&installed, b"driver bytes").unwrap();
+    let sha256 = hex::encode(Sha256::digest(b"driver bytes"));
+    let server = scratch.path().join("server");
+    fs::create_dir(&server).unwrap();
+    prepare_dirs(
+        &server,
+        &Driver::RustAnalyzer {
+            path: installed.clone(),
+            sha256,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(server.join("driver").join(RUST_DRIVER_FILE)).unwrap(),
+        b"driver bytes"
+    );
+    let other = scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let error = prepare_dirs(
+        &other,
+        &Driver::RustAnalyzer {
+            path: installed,
+            sha256: "0".repeat(64),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "resident: driver hash mismatch");
+}
+
+/// The resident ready check compares the driver's version, which the toolchain's own
+/// rust-analyzer reports, with the host target's pinned text (#1498): on every pinned target, a
+/// driver reporting that target's version is accepted and the other text is refused.
+#[test]
+fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
+    let pin = crate::producer_pin::pinned_producer_by_id("rust-analyzer").unwrap();
+    let host = crate::producer_pin::pinned_producer_by_id("rust-analyzer")
+        .and_then(|pin| {
+            pin.target_pin(&crate::scip_admission::host_target())
+                .map(|target| target.version.clone())
+        })
+        .expect("the host target is pinned");
+    assert_eq!(pin.version, host, "the pin is the host target's");
+    let sha = "d".repeat(64);
+    let line = |version: &str| {
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
+    };
+    for target in &pin.target_pins {
+        let accepted = check_rust_ready(&line(&target.version), &sha, &target.version);
+        assert!(accepted.is_ok(), "{}", target.target);
+    }
+    let other = pin
+        .target_pins
+        .iter()
+        .map(|target| target.version.clone())
+        .find(|version| *version != pin.version);
+    if let Some(other) = other {
+        assert_eq!(
+            check_rust_ready(&line(&other), &sha, &pin.version)
+                .unwrap_err()
+                .to_string(),
+            "resident: rust-analyzer version mismatch"
+        );
+    }
+}

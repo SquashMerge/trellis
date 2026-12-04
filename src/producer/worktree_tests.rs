@@ -167,26 +167,45 @@ fn trusted_java_includes_build_files() {
     assert!(!exists(&dir, "lsif-java.json"));
 }
 
+/// The restricted worktree omits the checkout's `pyproject.toml` and holds the generated one
+/// Pyrefly is configured by instead (#1506).
 #[test]
 fn restricted_python_omits_pyproject() {
-    let dir = run(
-        &retained(),
-        ProducerName::ScipPython,
-        TrustProfile::Restricted,
-    );
-    assert!(!exists(&dir, "pyproject.toml"));
+    let dir = run(&retained(), ProducerName::Pyrefly, TrustProfile::Restricted);
     assert!(exists(&dir, "pkg/b.py"));
     assert_eq!(
-        fs::read(dir.path().join("producer-config/environment.json")).unwrap(),
-        b"[]"
+        fs::read(dir.path().join("worktree/pyproject.toml")).unwrap(),
+        profiles::PYREFLY_PROJECT_CONFIG
     );
+    assert!(!dir.path().join("producer-config").exists());
 }
 
 #[test]
 fn trusted_python_includes_pyproject() {
-    let dir = run(&retained(), ProducerName::ScipPython, TrustProfile::Trusted);
-    assert!(exists(&dir, "pyproject.toml"));
+    let dir = run(&retained(), ProducerName::Pyrefly, TrustProfile::Trusted);
+    // The checkout's own, not the generated default.
+    assert_eq!(
+        fs::read(dir.path().join("worktree/pyproject.toml")).unwrap(),
+        b"[project]\n"
+    );
     assert!(!dir.path().join("producer-config").exists());
+}
+
+/// A trusted checkout without a `pyproject.toml` gets the generated one (#1506).
+#[test]
+fn trusted_python_without_pyproject_gets_the_generated_one() {
+    let mut source = retained();
+    source
+        .config
+        .retain(|entry| entry["path"] != "pyproject.toml");
+    source
+        .dependencies
+        .retain(|entry| entry["path"] != "pyproject.toml");
+    let dir = run(&source, ProducerName::Pyrefly, TrustProfile::Trusted);
+    assert_eq!(
+        fs::read(dir.path().join("worktree/pyproject.toml")).unwrap(),
+        profiles::PYREFLY_PROJECT_CONFIG
+    );
 }
 
 /// #581: a config input captured unread is refused, never written as that file.
@@ -259,7 +278,7 @@ fn context_hash(source: &Retained, rules: &profiles::Rules) -> String {
 fn context_uses_profile_omissions_but_keeps_supplied_and_unknown_inputs() {
     let rules = profiles::rules(
         &profiles::row(
-            Target::Real(ProducerName::ScipPython),
+            Target::Real(ProducerName::Pyrefly),
             TrustProfile::Restricted,
         )
         .unwrap(),
@@ -310,11 +329,7 @@ fn context_uses_profile_omissions_but_keeps_supplied_and_unknown_inputs() {
     assert_ne!(context_hash(&source, &rules), original);
 
     let trusted = profiles::rules(
-        &profiles::row(
-            Target::Real(ProducerName::ScipPython),
-            TrustProfile::Trusted,
-        )
-        .unwrap(),
+        &profiles::row(Target::Real(ProducerName::Pyrefly), TrustProfile::Trusted).unwrap(),
     );
     let trusted_original = context_hash(&source, &trusted);
     source

@@ -34,6 +34,7 @@ fn abandoned_record(id: &str) -> RunRecord {
         failure: None,
         origin: RunOrigin::Manual,
         settings_sha256: None,
+        resident: None,
     }
 }
 

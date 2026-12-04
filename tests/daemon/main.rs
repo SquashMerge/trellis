@@ -18,6 +18,7 @@ mod semantic_batch_support;
 #[path = "../support/producer.rs"]
 mod support;
 
+mod agent_install_cli;
 mod build_identity;
 mod cli;
 mod cli_activation;
@@ -39,5 +40,6 @@ mod index_coordinator;
 mod metrics_ranked;
 mod pre_startup_read;
 mod requests;
+mod rules_diff_workspace;
 mod telemetry;
 mod watch;

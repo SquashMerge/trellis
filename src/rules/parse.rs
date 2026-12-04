@@ -3,8 +3,9 @@
 use super::{
     AppUse, AuthoredApp, COLLECTION_LIMIT, CONFIG_BYTES, Config, ConfigTarget, Constraint,
     Exception, ExceptionKind, ExceptionTarget, ExternalSelector, InterfaceWrapper, Layer,
-    LayerPattern, PATTERN_LIMIT, RULES_PATH, Raw, RawApp, RawAppUses, RawException, RawInterfaces,
-    RawLayer, RawRole, RawRule, RawSpecifier, Rule, Selector, WrapperMethod, error, languages,
+    LayerPattern, PATTERN_LIMIT, RULES_PATH, Raw, RawApp, RawAppUses, RawException,
+    RawExternalSelector, RawInterfaces, RawLayer, RawRole, RawRule, RawSpecifier, Rule, Selector,
+    WrapperMethod, error, languages,
 };
 use crate::architecture_inputs::SpecifierMapping;
 use anyhow::Result;
@@ -135,11 +136,15 @@ fn app_names(
     }
     Ok(names)
 }
+/// External selectors, and of them those with `declarations = true` (#1269). `declarations`
+/// is accepted only in `[external_policy] deny` (`deny`), on a Rust package that is not the
+/// standard library.
 fn external_selectors(
     text: &str,
-    selectors: &[Spanned<ExternalSelector>],
+    selectors: &[Spanned<RawExternalSelector>],
     budget: &mut usize,
-) -> Result<BTreeSet<ExternalSelector>> {
+    deny: bool,
+) -> Result<(BTreeSet<ExternalSelector>, BTreeSet<ExternalSelector>)> {
     if selectors.len() > COLLECTION_LIMIT {
         return Err(error(
             text,
@@ -150,6 +155,7 @@ fn external_selectors(
         ));
     }
     let mut selected = BTreeSet::new();
+    let mut declared = BTreeSet::new();
     for selector in selectors {
         *budget += 1;
         if *budget > PATTERN_LIMIT {
@@ -175,9 +181,29 @@ fn external_selectors(
                 "invalid canonical external package identity",
             ));
         }
-        selected.insert(value.clone());
+        let identity = ExternalSelector {
+            language: value.language.clone(),
+            package: value.package.clone(),
+            stdlib: value.stdlib,
+        };
+        if let Some(declarations) = value.declarations {
+            let message = if !deny {
+                Some("declarations is accepted only in [external_policy] deny")
+            } else if value.language != "rust" || value.stdlib {
+                Some("declarations applies only to a Rust package with stdlib = false")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Err(error(text, selector.span(), "selector", "token", message));
+            }
+            if declarations {
+                declared.insert(identity.clone());
+            }
+        }
+        selected.insert(identity);
     }
-    Ok(selected)
+    Ok((selected, declared))
 }
 fn target_valid(t: &ConfigTarget) -> bool {
     !t.source_set.is_empty()
@@ -196,8 +222,11 @@ pub fn parse(text: &str) -> Result<Config> {
     let raw = decode(text)?;
     let peers = parse_policy(text, raw.layer_policy.peers)?;
     let shared_outbound = parse_policy(text, raw.layer_policy.shared_outbound)?;
+    let forbid_unassigned =
+        parse_policy(text, raw.layer_policy.unassigned)?.is_some_and(|policy| policy == "forbid");
     let mut patterns = 0;
-    let external_deny = external_selectors(text, &raw.external_policy.deny, &mut patterns)?;
+    let (external_deny, declaration_deny) =
+        external_selectors(text, &raw.external_policy.deny, &mut patterns, true)?;
     let layers = parse_layers(text, raw.layers, &mut patterns)?;
     let apps = authored_apps(text, raw.apps)?;
     let wrappers = interface_wrappers(text, raw.interfaces)?;
@@ -206,15 +235,20 @@ pub fn parse(text: &str) -> Result<Config> {
     let roles = parse_roles(text, raw.roles, &mut patterns)?;
     let (rules, mut ids) = parse_rules(text, raw.rules, &roles)?;
     // #1266: access rules follow `[[rules]]` and share its one ID set.
-    let access_rules = super::access::parse_access_rules(
+    let mut access_rules = super::access::parse_access_rules(
         text,
         raw.access_rules,
         &layers,
         &mut ids,
         &mut patterns,
     )?;
+    // #1268: the `production = false` layers are one more access rule, `$non_production`.
+    access_rules.extend(super::access::non_production(&layers));
     let access_ids: BTreeSet<String> = access_rules.iter().map(|rule| rule.id.clone()).collect();
-    let exceptions = parse_exceptions(text, raw.exceptions, &ids, &access_ids)?;
+    // #1273: centralize rules follow the access rules and share the one ID set.
+    let centralize = super::centralize::parse(text, raw.centralize, &mut ids)?;
+    let centralize_ids: BTreeSet<String> = centralize.iter().map(|rule| rule.id.clone()).collect();
+    let exceptions = parse_exceptions(text, raw.exceptions, &ids, &access_ids, &centralize_ids)?;
     Ok(Config {
         text: text.into(),
         content_hash: hex::encode(Sha256::digest(text.as_bytes())),
@@ -223,10 +257,13 @@ pub fn parse(text: &str) -> Result<Config> {
         rules,
         access_index: super::access::AccessIndex::new(&access_rules),
         access_rules,
+        centralize,
         exceptions,
         peers,
         shared_outbound,
+        forbid_unassigned,
         external_deny,
+        declaration_deny,
         apps,
         wrappers,
         test_features,
@@ -270,6 +307,7 @@ fn decode(text: &str) -> Result<Raw> {
         raw.roles.len(),
         raw.rules.len(),
         raw.access_rules.len(),
+        raw.centralize.len(),
         raw.exceptions.len(),
         raw.apps.len(),
     ]
@@ -373,6 +411,24 @@ fn parse_layer(
             }
         })
         .transpose()?;
+    // #1268: `production = false` names native modules that no production source may reach,
+    // so it needs paths, and a shared layer is one every app it serves may use.
+    let production = match &layer.production {
+        Some(value) if !*value.get_ref() => {
+            let message = if layer.shared == Some(true) {
+                Some("production = false is not allowed on a shared layer")
+            } else if layer.paths.is_empty() {
+                Some("production = false needs a layer with paths, not only external")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return Err(error(text, value.span(), "schema", "token", message));
+            }
+            false
+        }
+        _ => true,
+    };
     let app = layer.app.map(|v| app_name(text, v)).transpose()?;
     if let (Some((_, span)), None) = (&app, layer.order) {
         return Err(error(
@@ -405,10 +461,11 @@ fn parse_layer(
         .collect::<Result<Vec<_>>>()?;
     globs.sort_by(|a, b| a.text.cmp(&b.text));
     globs.dedup_by(|a, b| a.text == b.text);
-    let external = external_selectors(text, &layer.external, patterns)?;
+    let (external, _) = external_selectors(text, &layer.external, patterns, false)?;
     Ok(Layer {
         order: layer.order,
         display,
+        production,
         app,
         apps,
         patterns: globs,
@@ -620,10 +677,21 @@ fn parse_exceptions(
     raw: Vec<Spanned<RawException>>,
     ids: &BTreeSet<String>,
     access: &BTreeSet<String>,
+    centralize: &BTreeSet<String>,
 ) -> Result<Vec<Exception>> {
     let mut exceptions = Vec::new();
     let mut exception_keys = BTreeSet::new();
     for raw in raw {
+        // #1273 (owner ruling 2026-12-03, OQ-4): centralize rules take no exceptions in v1.
+        if centralize.contains(raw.get_ref().rule.get_ref()) {
+            return Err(error(
+                text,
+                raw.get_ref().rule.span(),
+                "reference",
+                "token",
+                "centralize rules take no exceptions",
+            ));
+        }
         exceptions.push(parse_exception(
             text,
             &raw,
@@ -642,7 +710,11 @@ fn parse_exception(
     exception_keys: &mut BTreeSet<ExceptionKey>,
 ) -> Result<Exception> {
     let e = raw.get_ref();
-    if !(ids.contains(e.rule.get_ref()) || e.rule.get_ref() == "$layers") {
+    // `access` also holds `$non_production` when a layer has `production = false` (#1268).
+    if !(ids.contains(e.rule.get_ref())
+        || e.rule.get_ref() == "$layers"
+        || access.contains(e.rule.get_ref()))
+    {
         return Err(error(
             text,
             e.rule.span(),

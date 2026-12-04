@@ -130,6 +130,18 @@ class PackagingTests(unittest.TestCase):
             self.assertTrue(all((m.uid, m.gid, m.uname, m.gname, m.mtime) == (0, 0, "", "", 1710000000) for m in members))
         self.assertEqual(release.archived_files(first), {"trellis": self.binary.read_bytes(), "LICENSE": self.license.read_bytes()})
 
+    def test_a_pinned_driver_is_archived_beside_trellis(self):
+        driver = self.root / "driver"
+        driver.write_bytes(b"driver bytes")
+        digest = hashlib.sha256(b"driver bytes").hexdigest()
+        with self.assertRaisesRegex(ValueError, "not the pinned one"):
+            release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "bad", driver, "0" * 64)
+        archive = release.package(self.binary, self.license, "0.1.0", LINUX, 1710000000, self.root / "out", driver, digest)
+        with tarfile.open(archive, "r:gz") as tar:
+            self.assertEqual([(m.name, m.mode) for m in tar.getmembers()],
+                             [("trellis", 0o755), ("LICENSE", 0o644), (release.DRIVER, 0o755)])
+        self.assertEqual(release.archived_files(archive)[release.DRIVER], b"driver bytes")
+
     def tagged_repo(self):
         source = self.root / "source"
         source.mkdir()

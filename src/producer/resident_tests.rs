@@ -394,6 +394,7 @@ fn request(key: &str) -> AcquireRequest {
         timeout: TIMEOUT,
         prepare: Box::new(|dir| Ok(spec(dir))),
         handshake: Box::new(ping),
+        build_data: None,
     }
 }
 
@@ -634,6 +635,37 @@ fn a_dropped_lease_stops_the_server_but_a_failed_one_counts() {
     assert_eq!(status["consecutiveFailures"], 1);
 }
 
+/// A run that fails on its own state discards the server (#1417): it is stopped, and that stop
+/// is not a failure.
+#[test]
+fn a_discarded_lease_stops_the_server_without_a_failure() {
+    let h = H::new();
+    h.acquire("k")
+        .unwrap()
+        .discard("stopped: run failed (stale_basis)");
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["reason"], "stopped: run failed (stale_basis)");
+    assert_eq!(status["consecutiveFailures"], 0);
+}
+
+/// A restart (#1419: an inputs change) discards the lease and acquires at once: the
+/// acquisition waits for the stop the monitor has not carried out yet, and starts a new server,
+/// rather than refusing as busy.
+#[test]
+fn an_acquisition_right_after_a_discard_waits_for_the_stop_and_starts_anew() {
+    let h = H::new();
+    let lease = h.acquire("k").unwrap();
+    let first = lease.server_id().to_owned();
+    lease.discard("stopped: inputs changed");
+    let lease = h.acquire("k").expect("a new server, not busy");
+    assert_ne!(lease.server_id(), first);
+    assert_eq!(h.spawner.count(), 2);
+    lease.complete();
+    assert_eq!(h.status()["consecutiveFailures"], 0);
+}
+
 #[test]
 fn a_warm_up_outlives_the_cancelled_acquisition_that_started_it() {
     let h = Arc::new(H::new());
@@ -827,6 +859,70 @@ fn a_failed_prepare_is_a_failed_start_and_leaves_no_directory() {
         fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
         0
     );
+}
+
+/// A prepare that fails on the acquiring run's own state (a moved head, a busy store) started
+/// nothing: the acquisition refuses with the run's typed line, and no failure or back-off is
+/// charged (#1417 review).
+#[test]
+fn a_run_state_failure_in_prepare_counts_no_failure() {
+    let h = H::new();
+    let mut request = request("k");
+    request.prepare = Box::new(|_| {
+        Err(anyhow::Error::new(RunStateError(
+            "stale_basis: head revision changed".to_owned(),
+        )))
+    });
+    assert_eq!(
+        h.owner
+            .acquire_server(request, &AtomicBool::new(false))
+            .err(),
+        Some(Refusal::RunFailed(
+            "stale_basis: head revision changed".to_owned()
+        ))
+    );
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["nextStartAt"], Value::Null, "{status}");
+    assert_eq!(
+        status["lastExit"]["reason"],
+        "stopped: run failed (stale_basis)"
+    );
+    assert_eq!(
+        fs::read_dir(h.dirs.base.path().join(STUB)).unwrap().count(),
+        0
+    );
+    // The next acquisition starts at once: there is no back-off.
+    assert!(h.acquire("k").is_ok());
+}
+
+/// A supersession that lands after a cold prepare checked the head: the worktree sync sees the
+/// cancel and fails with its plain `cancelled`. That is the run's cancel, not the server's
+/// failure: the acquisition refuses as cancelled, with no failure and no back-off (#1417 review).
+#[test]
+fn a_cancel_seen_by_a_cold_prepare_counts_no_failure() {
+    let h = H::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut request = request("k");
+    let raised = cancel.clone();
+    request.prepare = Box::new(move |_| {
+        // The head check passed; then the run is superseded and the sync stops on its flag.
+        raised.store(true, Ordering::SeqCst);
+        crate::producer_profiles::check_cancel(&raised)?;
+        unreachable!("the sync stops on the raised flag")
+    });
+    assert_eq!(
+        h.owner.acquire_server(request, &cancel).err(),
+        Some(Refusal::Cancelled)
+    );
+    h.owner.settle();
+    let status = h.status();
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    assert_eq!(status["nextStartAt"], Value::Null, "{status}");
+    assert_eq!(status["lastExit"]["reason"], "stopped: start cancelled");
+    // The next acquisition starts at once: there is no back-off.
+    assert!(h.acquire("k").is_ok());
 }
 
 // --- Owning transitions (review of #1446) ---

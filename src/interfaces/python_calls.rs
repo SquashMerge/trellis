@@ -5,7 +5,7 @@ use super::calls::client_segments;
 use super::js::verb;
 use super::python::{Arg, Args, Bound, Doc, Python, visit};
 use super::rust_calls::{UNKNOWN, path as url_path};
-use super::{ClientCall, ClientPrefix, LineIndex, test_span};
+use super::{CallRole, ClientCall, ClientPrefix, LineIndex, test_span};
 use crate::native_evidence::Range;
 use crate::references::{callers::Callers, work::Work};
 use anyhow::Result;
@@ -63,7 +63,15 @@ pub(super) fn extract(
                 start: call.start_byte(),
                 end: call.end_byte(),
             };
-            if call.has_error() || test_span(doc.input, &range) {
+            if call.has_error() {
+                continue;
+            }
+            let role = if doc.test || test_span(doc.input, &range) {
+                CallRole::Test
+            } else {
+                CallRole::Production
+            };
+            if role != CallRole::Production && !py.keep_tests {
                 continue;
             }
             let Some((method, path)) = read(doc, call, work, check)? else {
@@ -79,6 +87,7 @@ pub(super) fn extract(
                 Some((path, prefix)) => (Some(path), prefix),
                 None => (None, ClientPrefix::Written),
             };
+            let (caller, caller_reason) = callers.get(call_id.as_deref(), &range);
             calls.push(ClientCall {
                 prefix,
                 method: method.map(str::to_owned),
@@ -86,7 +95,10 @@ pub(super) fn extract(
                 path_template,
                 document: doc.input.key.clone(),
                 lines: lines.lines(&range),
-                caller: callers.get(call_id.as_deref(), &range).0,
+                caller,
+                caller_reason,
+                other_method: None,
+                role,
                 call_id,
                 range,
             });
@@ -153,7 +165,7 @@ fn read<'t>(
         None => match args.get("method", Some(0)) {
             Arg::Given(method) => reader
                 .exact(method, work, check)?
-                .and_then(|text| verb(&text)),
+                .and_then(|text| super::client_verb(&text)),
             _ => None,
         },
     };

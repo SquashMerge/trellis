@@ -166,6 +166,100 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
     Ok(scan)
 }
 
+/// Whether the index at `path` names a document: its top-level fields are read in order up to
+/// the first `Index.documents` field (2), skipping each other field's payload unread, and that
+/// one document frame must lie wholly inside the file and hold a non-empty UTF-8
+/// `relative_path` (field 1) of at most `MAX_PATH_BYTES`. Only that frame's other fields are
+/// skipped, and only the path's bytes are read. A file that cannot be read, or whose top level
+/// is not well-formed up to there, names none.
+pub fn names_a_document(path: &Path) -> bool {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    /// A varint, refused as [`varint`] refuses it: past 64 bits, or more than ten bytes.
+    fn varint(reader: &mut impl Read) -> Option<u64> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let mut byte = [0_u8];
+            reader.read_exact(&mut byte).ok()?;
+            if shift == 63 && byte[0] > 1 {
+                return None;
+            }
+            value |= u64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    /// Skip `len` bytes, which must end at or before `end`.
+    fn skip(reader: &mut (impl Read + Seek), len: u64, end: u64) -> Option<()> {
+        let at = reader.stream_position().ok()?;
+        let to = at.checked_add(len).filter(|to| *to <= end)?;
+        reader.seek(SeekFrom::Start(to)).ok()?;
+        Some(())
+    }
+    /// Whether the document frame from the current position to `end` holds a path.
+    fn document_path(reader: &mut (impl Read + Seek), end: u64) -> Option<bool> {
+        while reader.stream_position().ok()? < end {
+            let tag = varint(reader)?;
+            match (tag >> 3, tag & 7) {
+                (1, 2) => {
+                    let len = varint(reader)?;
+                    let at = reader.stream_position().ok()?;
+                    if len == 0
+                        || len > MAX_PATH_BYTES as u64
+                        || at.checked_add(len).is_none_or(|to| to > end)
+                    {
+                        return Some(false);
+                    }
+                    let mut bytes = vec![0_u8; len as usize];
+                    reader.read_exact(&mut bytes).ok()?;
+                    return Some(std::str::from_utf8(&bytes).is_ok());
+                }
+                (_, 0) => {
+                    varint(reader)?;
+                }
+                (_, 1) => skip(reader, 8, end)?,
+                (_, 2) => {
+                    let len = varint(reader)?;
+                    skip(reader, len, end)?;
+                }
+                (_, 5) => skip(reader, 4, end)?,
+                _ => return None,
+            }
+        }
+        Some(false)
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(size) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    while let Some(tag) = varint(&mut reader) {
+        let named = match (tag >> 3, tag & 7) {
+            (2, 2) => {
+                return varint(&mut reader)
+                    .and_then(|len| {
+                        let end = reader.stream_position().ok()?.checked_add(len)?;
+                        if end > size {
+                            return None;
+                        }
+                        document_path(&mut reader, end)
+                    })
+                    .unwrap_or(false);
+            }
+            (_, 0) => varint(&mut reader).map(|_| ()),
+            (_, 2) => varint(&mut reader).and_then(|len| skip(&mut reader, len, size)),
+            _ => None,
+        };
+        if named.is_none() {
+            return false;
+        }
+    }
+    false
+}
+
 /// The generation object a Trellis run records for its table row.
 pub fn run_generation(
     table: &GenerationTable,
@@ -360,6 +454,15 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         ARTIFACT_PATH
     };
     let scan = scan_artifact(&artifact)?;
+    // A delta's artifact holds only documents the producer says it re-emitted (#1417).
+    if let Some(delta) = &spec.delta
+        && !scan
+            .documents
+            .iter()
+            .all(|path| delta.reemitted.contains(path))
+    {
+        return Err(invalid("delta artifact outside its re-emitted documents"));
+    }
     let generation = &spec.generation;
     let admitted = StageInput::generated(
         spec.workspace,
@@ -389,9 +492,9 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     artifact_languages.dedup();
 
     // A run on a hash-verified executable records the version that executable reported, so
-    // the descriptor and the artifact agree by construction (#1126). The pin's text is the
-    // reference host's capture, and a binary pinned for another target can report a
-    // different one. Every other batch, and an artifact that reports none, records the pin's.
+    // the descriptor and the artifact agree by construction (#1126). Every other batch, and an
+    // artifact that reports none, records the pin's text, which is the host target's for a
+    // producer pinned per target (#1498).
     let producer_version = if generation.records_reported_version() && !scan.tool_version.is_empty()
     {
         let version = utf8(&scan.tool_version)?;

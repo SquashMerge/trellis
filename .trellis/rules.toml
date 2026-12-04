@@ -249,6 +249,8 @@ paths = [
   "tools/synthetic-cohorts/generate.mjs", "tools/synthetic-cohorts/test/**",
   "docs/semantic-evidence/check-policy.mjs", "docs/semantic-evidence/id-test-vectors/**",
   "build.rs", "build/**", "examples/**",
+  # Resident producer drivers and their qualification harnesses (#1419, #1508).
+  "drivers/**", "tools/resident-*/**",
 ]
 
 # The mod imports the web app's scripts as `trellis-web:<name>` (#1131), which its esbuild

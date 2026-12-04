@@ -1179,10 +1179,16 @@ impl ParserState<'_> {
         }
         let reference_kind = match self.file.language.as_str() {
             "java" => matches!(n.kind(), "identifier" | "type_identifier"),
-            "rust" => matches!(
-                n.kind(),
-                "identifier" | "type_identifier" | "field_identifier"
-            ),
+            // The `self` leaf of a use list (`use a::b::{self, C}`) names module `a::b`, and
+            // rust-analyzer gives it that module's occurrence (#1493). No other `self` is a
+            // candidate: `self as m` joins through `m`, and a path's or value's `self` is not
+            // an import of a module.
+            "rust" => {
+                matches!(
+                    n.kind(),
+                    "identifier" | "type_identifier" | "field_identifier"
+                ) || (n.kind() == "self" && n.parent().is_some_and(|p| p.kind() == "use_list"))
+            }
             "python" => n.kind() == "identifier",
             "javascript" => matches!(
                 n.kind(),

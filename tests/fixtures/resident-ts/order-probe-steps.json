@@ -1,0 +1,8 @@
+[
+ {"name":"a stops reading the lib type literal","ops":[{"op":"replace","path":"a.ts","from":"const s = AbortSignal.timeout(5); return { s, retries: 1 };","to":"return { s: 1, retries: 1 };"}]},
+ {"name":"a reads it again","ops":[{"op":"replace","path":"a.ts","from":"return { s: 1, retries: 1 };","to":"const s = AbortSignal.timeout(6); return { s, retries: 1 };"}]},
+ {"name":"a's object literal gains a property first","ops":[{"op":"replace","path":"a.ts","from":"return { s, retries: 1 };","to":"return { zero: 0, s, retries: 1 };"}]},
+ {"name":"an earlier file starts reading it","ops":[{"op":"write","path":"0first.ts","text":"export const z = AbortSignal.timeout(0);\n"}]},
+ {"name":"the earlier file is deleted","ops":[{"op":"delete","path":"0first.ts"}]},
+ {"name":"b changes only its body","ops":[{"op":"replace","path":"b.ts","from":"const local = 1;","to":"const local = 2;"}]}
+]

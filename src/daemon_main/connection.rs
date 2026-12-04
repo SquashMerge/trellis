@@ -105,6 +105,14 @@ pub(crate) fn dispatch_connection(
             let result = search.gc_report();
             write_daemon_reply(&mut stream, &result_reply(request.id, result))
         }
+        Route::EventsPending => {
+            let result = events_pending_result(&request, &registry, &runtime);
+            write_daemon_reply(&mut stream, &result_reply(request.id, result))
+        }
+        Route::EventsHookStatus => {
+            let result = events_hook_status_result(&request, &registry, &runtime);
+            write_daemon_reply(&mut stream, &result_reply(request.id, result))
+        }
         Route::Read(kind, policy) => read_connection(
             stream,
             &ReadCtx {
@@ -342,6 +350,76 @@ fn cli_api_result(
     Ok(serde_json::json!({"status": status, "body": body}))
 }
 
+/// `trellis events pending` (#1463): one poll of a client prompt hook's session. The payload
+/// is closed: `{session, workspace}`. The checkout is resolved read-only, as an MCP event
+/// stream resolves it: no marker, attachment, activation or Git. The reply lists the pending
+/// events as fixed sentences, now delivered, and `ready`: whether every one of the session's
+/// subscriptions has a baseline (adopted at registration when its kind was already observed,
+/// else from the owner's first reading after it).
+fn events_pending_result(
+    request: &protocol::Request,
+    registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<serde_json::Value> {
+    let payload = request
+        .payload
+        .as_object()
+        .filter(|payload| {
+            payload
+                .keys()
+                .all(|key| key == "session" || key == "workspace")
+        })
+        .context("invalid_request: events_pending takes only session and workspace")?;
+    let session = payload
+        .get("session")
+        .and_then(serde_json::Value::as_str)
+        .filter(|session| mcp::event_prompt::valid_session_id(session))
+        .context(mcp::event_prompt::SESSION_INVALID)?;
+    let workspace = payload
+        .get("workspace")
+        .and_then(serde_json::Value::as_str)
+        .context("invalid_request: missing workspace")?;
+    let identity = registry::event_checkout(std::path::Path::new(workspace))
+        .map_err(|error| anyhow::anyhow!("workspace_selection_failed: {}", error.reason()))?;
+    let poll = runtime.block_on(async {
+        registry
+            .lock()
+            .await
+            .hook_events_pending(session, &identity)
+    });
+    Ok(serde_json::json!({
+        "events": mcp::event_prompt::render(&poll.events),
+        "registered": poll.registered,
+        "ready": poll.ready,
+    }))
+}
+
+/// `trellis doctor` (#1378, amendment A2): whether the checkout's events hook fires. The
+/// payload is closed: `{workspace}`, resolved read-only as `events_pending` resolves it. The
+/// reply is `{hookSessions, newestPollAgeSec}` from the in-memory hook sessions: nothing is
+/// registered, expired or evicted, and no checkout is activated or attached.
+fn events_hook_status_result(
+    request: &protocol::Request,
+    registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<serde_json::Value> {
+    let workspace = request
+        .payload
+        .as_object()
+        .filter(|payload| payload.keys().all(|key| key == "workspace"))
+        .and_then(|payload| payload.get("workspace"))
+        .and_then(serde_json::Value::as_str)
+        .context("invalid_request: events_hook_status takes only workspace")?;
+    let identity = registry::event_checkout(std::path::Path::new(workspace))
+        .map_err(|error| anyhow::anyhow!("workspace_selection_failed: {}", error.reason()))?;
+    let (sessions, newest) =
+        runtime.block_on(async { registry.lock().await.hook_status(&identity) });
+    Ok(serde_json::json!({
+        "hookSessions": sessions,
+        "newestPollAgeSec": newest,
+    }))
+}
+
 fn result_reply<T: Serialize>(id: u64, result: Result<T>) -> protocol::Reply {
     protocol::Reply {
         id,
@@ -487,6 +565,10 @@ fn run_read(
     let checkout = in_read_scope(policy.read_scope, activation_deadline, || {
         activate_checkout(ctx, &identity, activation_deadline)
     })?;
+    let args = request.payload.get("args").context("missing args")?;
+    // #1459: a rules diff's base worktree is selected and activated beside the head's, so the
+    // first index of each runs at once.
+    let base = select_base_checkout(ctx, &identity, args, activation_deadline)?;
     // The activation above is the one MCP and serve use: it starts startup
     // reconciliation, the first index and the watcher. A read with no head
     // to answer from waits for that first head, then gets its own budget.
@@ -496,8 +578,13 @@ fn run_read(
         } else {
             request_deadline
         };
+    let request_deadline = match &base {
+        Some(base) if await_base_first_head(&base.runtime, progress)? => {
+            Instant::now() + read_budget
+        }
+        _ => request_deadline,
+    };
     *answered_deadline = request_deadline;
-    let args = request.payload.get("args").context("missing args")?;
     // Pauses a read-only request after activation, so a fixture can take
     // index-use contention before the selected read (#687).
     #[cfg(all(feature = "test-support", unix))]
@@ -521,6 +608,7 @@ fn run_read(
     let read = SelectedRead {
         ctx,
         checkout: &checkout,
+        base: base.as_ref(),
         identity: &identity,
         args,
         metrics_options: metrics_options.as_ref(),
@@ -617,6 +705,8 @@ fn activate_checkout(
 struct SelectedRead<'a> {
     ctx: &'a ReadCtx<'a>,
     checkout: &'a registry::CheckoutRuntime,
+    /// #1459: a rules diff's base worktree, when it names one.
+    base: Option<&'a BaseCheckout>,
     identity: &'a WorkspaceIdentity,
     args: &'a serde_json::Value,
     metrics_options: Option<&'a MetricsRequest>,
@@ -704,6 +794,7 @@ impl SelectedRead<'_> {
         let Self {
             ctx,
             checkout,
+            base,
             identity,
             args,
             metrics_options,
@@ -743,11 +834,17 @@ impl SelectedRead<'_> {
                 .context("invalid_argument: semanticProducerId must be a string")?,
             }),
             Operation::RulesCheck => {
-                cli_architecture_read(checkout, "check", args, request_deadline)
+                cli_architecture_read(checkout, None, "check", args, request_deadline)
             }
-            Operation::RulesDiff => cli_architecture_read(checkout, "diff", args, request_deadline),
+            Operation::RulesDiff => {
+                let base = base.map(|base| (base, identity));
+                cli_architecture_read(checkout, base, "diff", args, request_deadline)
+            }
+            Operation::RulesFor => {
+                cli_architecture_read(checkout, None, "for", args, request_deadline)
+            }
             Operation::References => {
-                cli_architecture_read(checkout, "references", args, request_deadline)
+                cli_architecture_read(checkout, None, "references", args, request_deadline)
             }
             Operation::Metrics => {
                 let options = metrics_options.expect("metrics options validated");
@@ -766,8 +863,11 @@ impl SelectedRead<'_> {
     }
 }
 
+/// One CLI architecture read. A rules diff across worktrees (#1459) also names its base
+/// worktree and the head's identity: it waits for both owners, then reads both checkouts.
 fn cli_architecture_read(
     checkout: &registry::CheckoutRuntime,
+    base: Option<(&BaseCheckout, &WorkspaceIdentity)>,
     kind: &str,
     args: &serde_json::Value,
     request_deadline: Instant,
@@ -779,23 +879,78 @@ fn cli_architecture_read(
     // The owner finishes the first read after a publication; leave time to
     // answer. The wait comes before read admission, and again if the head
     // moved meanwhile.
-    let (response, catching_up, result) = loop {
+    let (response, base_response, catching_up, result) = loop {
         let wait = request_deadline
             .saturating_duration_since(Instant::now())
             .saturating_sub(Duration::from_secs(1));
         checkout.await_architecture_tool(kind, args, wait, &mut check);
+        if let Some((base, _)) = base {
+            let wait = request_deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(Duration::from_secs(1));
+            let head = serde_json::json!({});
+            base.runtime
+                .await_architecture_tool("check", &head, wait, &mut check);
+        }
         let (response, catching_up) = checkout.evidence_response()?;
-        let result = checkout.architecture_tool(&response, kind, args, &mut check);
+        let (base_response, catching_up, result) = match base {
+            None => (
+                None,
+                catching_up,
+                checkout.architecture_tool(&response, kind, args, &mut check),
+            ),
+            Some((base, head)) => {
+                let (base_response, base_catching_up) =
+                    base.runtime.evidence_for_selected(&base.selected)?;
+                let root = head.root.to_str().context("non-UTF8 workspace")?;
+                let result = checkout.rules_diff_across(
+                    &response,
+                    root,
+                    &base.runtime,
+                    &base_response,
+                    &base.root,
+                    args,
+                    &mut check,
+                );
+                (Some(base_response), catching_up || base_catching_up, result)
+            }
+        };
         let building = result.as_ref().err().is_some_and(|error| {
             error
                 .downcast_ref::<trellis::http::ArchitectureBuilding>()
                 .is_some()
         });
         if !building || wait.is_zero() {
-            break (response, catching_up, result);
+            break (response, base_response, catching_up, result);
         }
-        drop(response);
+        drop((response, base_response));
         std::thread::sleep(Duration::from_millis(1));
+    };
+    // #1459: both admitted reads stay held until the reply is built, and each is fenced by its
+    // final checks before it is sent, a located diagnostic as much as a payload.
+    #[cfg(all(feature = "test-support", unix))]
+    if base_response.is_some()
+        && let Some(path) = std::env::var_os("TRELLIS_TEST_RULES_DIFF_BASE_SOCKET")
+    {
+        use std::io::{Read, Write};
+        let mut fixture =
+            std::os::unix::net::UnixStream::connect(path).expect("connect rules diff base fixture");
+        fixture
+            .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+            .unwrap();
+        fixture
+            .write_all(b"B")
+            .expect("report rules diff base admitted");
+        fixture
+            .read_exact(&mut [0])
+            .expect("release rules diff base fixture");
+    }
+    let finish = |value: serde_json::Value| {
+        let value = match &base_response {
+            Some(base_response) => base_response.finish(value)?,
+            None => value,
+        };
+        response.finish(value)
     };
     match result {
         Ok(payload) => {
@@ -806,11 +961,18 @@ fn cli_architecture_read(
                 "response_too_large"
             );
             check()?;
-            response.finish(value)
+            finish(value)
         }
         Err(error) => {
             if let Some(diagnostic) = trellis::rules::diagnostic(&error) {
-                response.finish(serde_json::json!({"catchingUp":catching_up,"error":diagnostic}))
+                let mut reply = serde_json::json!({"catchingUp":catching_up,"error":diagnostic});
+                // #1459: the located error is the base worktree's rules file.
+                if let Some((base, _)) = base
+                    && error.downcast_ref::<registry::BaseRulesSide>().is_some()
+                {
+                    reply["baseWorkspace"] = serde_json::json!(base.root);
+                }
+                finish(reply)
             } else {
                 Err(error)
             }
@@ -1045,6 +1207,159 @@ fn reply_to_read(
     Ok(())
 }
 
+/// #1459: the base worktree of `rules diff --base-workspace`, selected for this session and
+/// activated as any selected checkout is: a normal checkout to the daemon.
+struct BaseCheckout {
+    runtime: Arc<registry::CheckoutRuntime>,
+    selected: registry::SelectedCheckout,
+    /// The worktree's root, as its hints name it.
+    root: String,
+}
+
+/// #1459: the base worktree a rules diff names in `baseWorkspace`, or `None` for any other read.
+/// It must be an existing Git worktree other than the head's; it is resolved, attached and
+/// activated as an MCP selection is, and nothing outside it is followed. Each refusal is typed:
+/// `base_workspace_not_found`, `base_workspace_not_checkout`, `base_workspace_is_head`, or
+/// `base_workspace_unavailable` when it cannot be selected by `deadline`.
+fn select_base_checkout(
+    ctx: &ReadCtx,
+    launch: &WorkspaceIdentity,
+    args: &serde_json::Value,
+    deadline: Instant,
+) -> Result<Option<BaseCheckout>> {
+    let ReadCtx {
+        operation,
+        session,
+        registry,
+        runtime,
+        ..
+    } = *ctx;
+    let Some(path) = args
+        .get("baseWorkspace")
+        .filter(|_| operation == Operation::RulesDiff)
+    else {
+        return Ok(None);
+    };
+    let path = base_workspace_path(path.as_str().unwrap_or_default())?;
+    let path = path.as_path();
+    let unattached = WorkspaceIdentity::discover_unattached(Some(path), path)
+        .map_err(|error| anyhow::anyhow!("base_workspace_not_checkout: {error}"))?;
+    match std::fs::symlink_metadata(unattached.root.join(".git")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace is not a Git worktree")
+        }
+        Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
+    }
+    // Only Git's own answer proves a non-worktree; a probe that cannot finish proves nothing.
+    match registry::probe_worktree_root(&unattached.root, deadline) {
+        registry::WorktreeProbe::Root => {}
+        registry::WorktreeProbe::NotWorktree => anyhow::bail!(
+            "base_workspace_not_checkout: Git does not take the base workspace as a worktree root"
+        ),
+        registry::WorktreeProbe::Unavailable => {
+            anyhow::bail!("base_workspace_unavailable: the Git worktree probe did not finish")
+        }
+    }
+    ensure!(
+        unattached.root_key != launch.root_key,
+        "base_workspace_is_head: the base workspace is the head's worktree"
+    );
+    TopologyRoots::production()?.reject_root_overlap(&unattached)?;
+    let root = unattached
+        .root
+        .to_str()
+        .context("base_workspace_not_checkout: non-UTF8 path")?
+        .to_owned();
+    // Git runs while the selection is prepared, with no registry guard held.
+    let selected = loop {
+        let probe = runtime.block_on(async { registry.lock().await.selection_probe() });
+        let selected = probe
+            .prepare(launch, &unattached.root)
+            .and_then(|prepared| {
+                runtime.block_on(async { registry.lock().await.select_prepared(session, prepared) })
+            });
+        match selected {
+            Ok(selected) => break selected,
+            Err(error) if error.retryable() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => anyhow::bail!("base_workspace_unavailable: {}", error.reason()),
+        }
+    };
+    loop {
+        let key = &selected.identity.root_key;
+        let activated = runtime.block_on(async { registry.lock().await.activate(key) });
+        match activated {
+            Ok(runtime) => {
+                return Ok(Some(BaseCheckout {
+                    runtime,
+                    selected,
+                    root,
+                }));
+            }
+            Err(error) if trellis::store::cli_read_retryable_contention(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(trellis::store::cli_read_busy_expired());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => anyhow::bail!("base_workspace_unavailable: {error:#}"),
+        }
+    }
+}
+
+/// #1459: the `baseWorkspace` path a caller sent, checked before anything resolves it: an
+/// absolute path, spelled without `.`, `..` or trailing separators (so `alias/` and `alias/.`
+/// are `alias`), whose final component exists and is a directory, not a symlink. #839's
+/// selection never follows a final symlink into another root, whatever its spelling.
+fn base_workspace_path(raw: &str) -> Result<PathBuf> {
+    let path = std::path::Path::new(raw);
+    ensure!(
+        !raw.is_empty() && raw.len() <= 4096 && path.is_absolute(),
+        "invalid_argument: baseWorkspace must be an absolute path"
+    );
+    // `components` drops `.` and repeated or trailing separators; `..` is refused, since a
+    // lexical parent of a symlinked directory is not its parent.
+    ensure!(
+        path.components().all(|component| matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )),
+        "base_workspace_not_checkout: the base workspace path has a `..` component"
+    );
+    let path: PathBuf = path.components().collect();
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("base_workspace_not_found: no directory at the base workspace path")
+        }
+        Err(error) => anyhow::bail!("base_workspace_unavailable: {error}"),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace path is a symlink")
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            anyhow::bail!("base_workspace_not_checkout: the base workspace is not a directory")
+        }
+        Ok(_) => Ok(path),
+    }
+}
+
+/// #1459: the base worktree's first head, waited for as the head's is. A base whose index
+/// cannot answer is `base_workspace_unavailable`, with the cause.
+fn await_base_first_head(
+    base: &registry::CheckoutRuntime,
+    progress: &mut dyn FnMut(String),
+) -> Result<bool> {
+    let mut progress = |message: String| progress(format!("{message} (base workspace)"));
+    await_first_head(base, CLI_READ_WAIT, &mut progress).map_err(|error| {
+        if error.to_string() == trellis::daemon::protocol::DAEMON_STOPPING_MESSAGE {
+            error
+        } else {
+            anyhow::anyhow!("base_workspace_unavailable: {error:#}")
+        }
+    })
+}
+
 /// Run `read` under one read deadline (#142) when `scoped`.
 fn in_read_scope<T>(scoped: bool, deadline: Instant, read: impl FnOnce() -> T) -> T {
     if scoped {
@@ -1146,6 +1461,48 @@ fn await_first_head(
             deadline
                 .min(last + CLI_FIRST_INDEX_PROGRESS)
                 .saturating_duration_since(now),
+        );
+    }
+}
+
+#[cfg(test)]
+mod base_workspace_path_tests {
+    use super::base_workspace_path;
+
+    /// #1459 review: a symlinked final component is refused under every spelling, and a
+    /// directory's spellings all name the directory.
+    #[test]
+    fn a_final_symlink_is_refused_however_it_is_spelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap().join("worktree");
+        std::fs::create_dir(&dir).unwrap();
+        let alias = dir.with_file_name("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let alias = alias.to_str().unwrap();
+        for spelling in [alias.to_owned(), format!("{alias}/"), format!("{alias}/.")] {
+            let error = base_workspace_path(&spelling).unwrap_err().to_string();
+            assert!(
+                error.starts_with("base_workspace_not_checkout: "),
+                "{spelling}: {error}"
+            );
+        }
+        let plain = dir.to_str().unwrap();
+        for spelling in [plain.to_owned(), format!("{plain}/"), format!("{plain}/./")] {
+            assert_eq!(base_workspace_path(&spelling).unwrap(), dir, "{spelling}");
+        }
+        let parent = format!("{plain}/../worktree");
+        assert!(base_workspace_path(&parent).is_err());
+        assert!(
+            base_workspace_path("relative/path")
+                .unwrap_err()
+                .to_string()
+                .starts_with("invalid_argument: ")
+        );
+        assert!(
+            base_workspace_path(&format!("{plain}/missing"))
+                .unwrap_err()
+                .to_string()
+                .starts_with("base_workspace_not_found: ")
         );
     }
 }

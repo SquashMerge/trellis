@@ -75,6 +75,8 @@ struct SourceSet {
 /// A proved member that owns crate roots alone, as [`Workspace::crate_manifests`] lists it.
 pub(super) struct CrateManifest<'a> {
     pub source_set: &'a str,
+    /// The member's package name.
+    pub package: &'a str,
     /// The member's directory, `""` for the root package.
     pub dir: &'a str,
     pub table: &'a toml::Table,
@@ -82,12 +84,29 @@ pub(super) struct CrateManifest<'a> {
     pub inherited: Option<&'a toml::Table>,
     /// The crate root files the member owns alone.
     pub roots: Vec<&'a str>,
+    /// Its library crate root, when it owns that alone.
+    pub library: Option<&'a str>,
 }
 
 /// The proved Cargo workspace members of each source set.
 #[derive(Default, Debug)]
 pub(super) struct Workspace {
     sets: BTreeMap<String, SourceSet>,
+    /// Each captured manifest a package or member needs that proves nothing (#1269), by source
+    /// set and path: a root manifest that is unreadable, does not parse, has an unreadable
+    /// `[workspace]` or a `[package]` that is not a proved package, and a member manifest
+    /// that the root's `members` match and that is unreadable, does not parse or is not a
+    /// proved package.
+    unproved: Vec<(String, String)>,
+}
+
+/// The path of the manifest in `dir`.
+fn manifest_path(dir: &str) -> String {
+    if dir.is_empty() {
+        ROOT.to_owned()
+    } else {
+        format!("{dir}/{ROOT}")
+    }
 }
 
 fn parse(manifest: &ManifestInput, work: &mut Work) -> Result<Option<toml::Table>> {
@@ -385,6 +404,34 @@ fn target_roots(dir: &str, table: &toml::Table) -> BTreeSet<String> {
 /// written: `[dependencies]` and `[dev-dependencies]` (or the legacy `[dev_dependencies]`),
 /// also under `[target.<cfg>]`. Build dependencies, in either spelling, serve `build.rs`.
 pub(super) fn dependency_tables(table: &toml::Table) -> Vec<(String, &toml::Table)> {
+    tables(
+        table,
+        &["dependencies", "dev-dependencies", "dev_dependencies"],
+    )
+}
+
+/// Each dependency table of a manifest that declares packages (#1269): those of
+/// [`dependency_tables`] and the build tables, `[build-dependencies]` and the legacy
+/// `[build_dependencies]`, also under `[target.<cfg>]`.
+pub(super) fn declaration_tables(table: &toml::Table) -> Vec<(String, &toml::Table)> {
+    tables(
+        table,
+        &[
+            "dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "build-dependencies",
+            "build_dependencies",
+        ],
+    )
+}
+
+/// The tables of `sections` in a manifest, at its top level and under each `[target.<cfg>]`,
+/// with each section as written.
+fn tables<'t>(
+    table: &'t toml::Table,
+    sections: &'static [&'static str],
+) -> Vec<(String, &'t toml::Table)> {
     let targets = table
         .get("target")
         .and_then(toml::Value::as_table)
@@ -397,12 +444,10 @@ pub(super) fn dependency_tables(table: &toml::Table) -> Vec<(String, &toml::Tabl
     std::iter::once((String::new(), table))
         .chain(targets)
         .flat_map(|(prefix, parent)| {
-            ["dependencies", "dev-dependencies", "dev_dependencies"]
-                .into_iter()
-                .filter_map(move |section| {
-                    let deps = parent.get(section)?.as_table()?;
-                    Some((format!("{prefix}{section}"), deps))
-                })
+            sections.iter().filter_map(move |section| {
+                let deps = parent.get(*section)?.as_table()?;
+                Some((format!("{prefix}{section}"), deps))
+            })
         })
         .collect()
 }
@@ -414,6 +459,8 @@ impl Workspace {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut by_set: BTreeMap<&str, BTreeMap<&str, &ManifestInput>> = BTreeMap::new();
+        // The directories of the captured manifests whose content is unreadable.
+        let mut unreadable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for manifest in manifests {
             super::owner_step(work, check)?;
             let dir = match manifest.path.strip_suffix(ROOT) {
@@ -429,15 +476,32 @@ impl Workspace {
                     .entry(&manifest.source_set_id)
                     .or_default()
                     .insert(dir, manifest);
+            } else {
+                unreadable
+                    .entry(&manifest.source_set_id)
+                    .or_default()
+                    .push(dir);
             }
         }
         let mut result = Self::default();
-        for (source_set, manifests) in by_set {
+        let mut unproved: Vec<(String, String)> = Vec::new();
+        let sets: std::collections::BTreeSet<&str> =
+            by_set.keys().chain(unreadable.keys()).copied().collect();
+        let none = BTreeMap::new();
+        for source_set in sets {
             check()?;
+            let manifests = by_set.get(source_set).unwrap_or(&none);
+            let unread = unreadable.get(source_set).map_or(&[][..], Vec::as_slice);
+            let mut unprove =
+                |dir: &str| unproved.push((source_set.to_owned(), manifest_path(dir)));
             let Some(root_manifest) = manifests.get("") else {
+                if unread.contains(&"") {
+                    unprove("");
+                }
                 continue;
             };
             let Some(root) = parse(root_manifest, work)? else {
+                unprove("");
                 continue;
             };
             let nested: Vec<&str> = manifests
@@ -446,8 +510,15 @@ impl Workspace {
                 .filter(|d| !d.is_empty())
                 .collect();
             let Some(dirs) = member_dirs(&root, &nested) else {
+                unprove("");
                 continue;
             };
+            // Unreadable member manifests prove nothing; `member_dirs` read the root above.
+            let unread_nested: Vec<&str> =
+                unread.iter().copied().filter(|d| !d.is_empty()).collect();
+            for dir in member_dirs(&root, &unread_nested).unwrap_or_default() {
+                unprove(dir);
+            }
             // Every retained package manifest, member or not, names target roots: a file two
             // of them name can be compiled under two editions.
             let mut claims: BTreeMap<String, usize> = BTreeMap::new();
@@ -460,10 +531,15 @@ impl Workspace {
             if let Some(mut member) = member("", &root, &root) {
                 member.uniform_paths = uniform_paths(&root, &root);
                 tables.push((member, root.clone()));
+            } else if root.contains_key("package") {
+                unprove("");
             }
             for &dir in &nested {
                 super::owner_step(work, check)?;
                 let Some(table) = parse(manifests[dir], work)? else {
+                    if dirs.contains(&dir) {
+                        unprove(dir);
+                    }
                     continue;
                 };
                 for path in target_roots(dir, &table) {
@@ -472,11 +548,14 @@ impl Workspace {
                 }
                 discovered.extend(target_dirs(dir, &table));
                 absolute |= absolute_target(&table);
-                if dirs.contains(&dir)
-                    && let Some(mut member) = member(dir, &table, &root)
-                {
-                    member.uniform_paths = uniform_paths(&table, &root);
-                    tables.push((member, table));
+                if dirs.contains(&dir) {
+                    match member(dir, &table, &root) {
+                        Some(mut member) => {
+                            member.uniform_paths = uniform_paths(&table, &root);
+                            tables.push((member, table));
+                        }
+                        None => unprove(dir),
+                    }
                 }
             }
             ensure!(
@@ -604,6 +683,7 @@ impl Workspace {
             }
             result.sets.insert(source_set.to_owned(), set);
         }
+        result.unproved = unproved;
         Ok(result)
     }
 
@@ -624,16 +704,35 @@ impl Workspace {
             }
             for (member, roots) in roots {
                 let member = &set.members[member];
+                let library = member
+                    .library
+                    .as_deref()
+                    .filter(|library| roots.contains(library));
                 result.push(CrateManifest {
                     source_set,
+                    package: &member.package,
                     dir: &member.dir,
                     table: &member.table,
                     inherited: set.inherited.as_ref(),
                     roots,
+                    library,
                 });
             }
         }
         result
+    }
+
+    /// The captured manifests a package or member needs that prove nothing (#1269).
+    pub(super) fn unproved(&self) -> &[(String, String)] {
+        &self.unproved
+    }
+
+    /// The package names of every proved member, crate roots or not (#1269).
+    pub(super) fn member_packages(&self) -> std::collections::BTreeSet<&str> {
+        self.sets
+            .values()
+            .flat_map(|set| set.members.iter().map(|member| member.package.as_str()))
+            .collect()
     }
 
     /// The crate root at `path`, when a proved member owns it alone.

@@ -498,6 +498,16 @@ fn no_trigger_starts_a_producer() {
         diffed["result"]["structuredContent"]["data"]["rulesDiffVersion"],
         "rules-diff:v1"
     );
+    // #1376: rules_for reads the rules file and the head's stored roles.
+    let governed = mcp.answered(
+        "trellis_rules_for",
+        json!({"schemaVersion": 1, "paths": ["javascript/u00000.js", "javascript/new.js"]}),
+    );
+    fx.assert_no_producer_started("trellis_rules_for");
+    assert_eq!(
+        governed["result"]["structuredContent"]["data"]["paths"][1]["layer"]["name"],
+        "app"
+    );
     drop(mcp);
 
     // Positive controls: the detector fires for each marker and for a run directory.

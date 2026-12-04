@@ -24,6 +24,7 @@ published fails as any stale pin does: `revision_conflict` or `pin_expired`. It 
 back to another revision, and no partial result is returned. Optional source `paths`
 globs select the same sources on both sides. A missing rules file is `rules_not_found`,
 and an invalid one is the located `invalid_rules`.
+*Amended by [#1459: the rules diff against another worktree](1459-base-workspace.md): `--base-workspace` takes the base from another worktree's head, each side under its own rules file.*
 
 ```sh
 trellis rules diff --format json --workspace /absolute/checkout --base GENERATION:REVISION [--pin GENERATION:REVISION] [--path GLOB]...
@@ -42,6 +43,9 @@ declaration-rule instance is identified by its rule, source `{language,path}` an
 declaration SID. Renames are not detected: a moved file's deviations are fixed under the
 old path and new under the new one.
 *Amended by [#1266: access rules](1266-access-rules.md): an access-rule instance is a pair, identified as `$layers` is.*
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is identified by its rule, its source and a null destination.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): a resource instance is identified by its rule, source and endpoint destination.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration is a pair from its member's crate root to its package.*
 
 ## Classification
 
@@ -75,6 +79,9 @@ applies:
 
 Missing evidence therefore never makes a deviation look fixed, and a producer catching up
 never makes one look new.
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance rests on no evidence, so it is new or fixed unconditionally, never unconfirmed.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): a resource change is judged on its source and every co-owner, and never on semantic evidence.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): a Cargo dependency declaration follows from the manifests, so it is new or fixed when its member's manifest is proved on both sides, and unconfirmed otherwise.*
 
 ## Answer
 
@@ -117,6 +124,7 @@ Side = {status:"conforms"|"deviates"|"unknown",excepted:boolean,referenceCount:U
   revisions and rules file always give the same answer.
 - Before the evidence conditions split off `unconfirmed`, the identities of `new`, `fixed`
   and `unchanged` are exactly the deviating sets of the two `rules check` answers, compared.
+*Amended by [#1459: the rules diff against another worktree](1459-base-workspace.md): across worktrees the answer adds `baseWorkspace`, and each hint names its side's worktree.*
 
 ## Computation and limits
 

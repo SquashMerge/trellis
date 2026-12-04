@@ -1,0 +1,164 @@
+"""The equality harness fails closed (#1419 review): bounded reads, a cancel probe that needs a
+matching acknowledgment in time, echo coverage, and delta checks that never pass on a missing
+comparison. Run with `python3 -m unittest discover -s tools/resident-ra -p 'test_*.py'`."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+
+# A driver speaking just enough of the protocol: `mode` decides how it answers a cancel.
+FAKE = textwrap.dedent("""
+    import json, sys, time
+    mode = sys.argv[1]
+    def send(value):
+        sys.stdout.write(json.dumps(value) + "\\n"); sys.stdout.flush()
+    send({"v": 1, "type": "ready", "driverSha256": "x", "rustAnalyzer": "1"})
+    pending = None
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("op") == "full":
+            pending = request["id"]
+            continue
+        if request.get("op") != "cancel":
+            continue
+        if mode == "ack":
+            send({"v": 1, "id": pending, "type": "cancelled", "revision": None})
+        elif mode == "done":
+            send({"v": 1, "id": pending, "type": "done", "mode": "full"})
+        elif mode == "error":
+            send({"v": 1, "id": pending, "type": "error", "code": "x"})
+        elif mode == "wrong":
+            send({"v": 1, "id": "another", "type": "cancelled"})
+        elif mode == "exit":
+            sys.exit(0)
+        # "ignore": no answer at all
+""")
+
+
+def varint(n):
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def field(number, payload):
+    return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+
+def index(paths, tool_version="1"):
+    meta = field(2, field(2, tool_version.encode()))
+    return field(1, meta) + b"".join(field(2, field(1, path.encode())) for path in paths)
+
+
+class FakeDriverTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.script = Path(self.dir.name) / "fake.py"
+        self.script.write_text(FAKE)
+
+    def driver(self, mode):
+        driver = harness.Driver([sys.executable, str(self.script), mode], self.dir.name, None,
+                                Path(self.dir.name) / "log", 10)
+        self.addCleanup(driver.stop)
+        return driver
+
+    def test_an_acknowledged_cancel_passes(self):
+        passed, record = harness.cancel_probe(self.driver("ack"), "file:///w")
+        self.assertTrue(passed, record)
+
+    def test_an_ignored_cancel_fails_within_the_grace(self):
+        started = time.monotonic()
+        passed, record = harness.cancel_probe(self.driver("ignore"), "file:///w")
+        self.assertFalse(passed)
+        self.assertIn("not acknowledged", record["reason"])
+        self.assertLess(time.monotonic() - started, harness.CANCEL_GRACE + 1)
+
+    def test_any_other_reply_fails(self):
+        for mode in ("error", "wrong"):
+            passed, record = harness.cancel_probe(self.driver(mode), "file:///w")
+            self.assertFalse(passed, mode)
+            self.assertIn("unexpected", record["reason"])
+
+    def test_a_request_that_always_completes_first_proves_nothing(self):
+        passed, record = harness.cancel_probe(self.driver("done"), "file:///w")
+        self.assertFalse(passed)
+        self.assertEqual(record["reason"], "no cancel demonstrated")
+        self.assertEqual(len(record["attempts"]), harness.CANCEL_ATTEMPTS)
+
+    def test_a_driver_that_ends_or_falls_silent_is_an_error(self):
+        driver = self.driver("exit")
+        driver.write({"v": 1, "op": "cancel", "id": "x"})
+        with self.assertRaisesRegex(harness.HarnessError, "driver ended"):
+            driver.read(10)
+        with self.assertRaisesRegex(harness.HarnessError, "no reply within"):
+            self.driver("ignore").read(0.2)
+
+
+class CheckTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        (self.dir / "a.rs").write_text("a")
+        (self.dir / "b.rs").write_text("b")
+
+    def artifact(self, paths, name="out.scip", tool_version="1"):
+        path = self.dir / name
+        path.write_bytes(index(paths, tool_version))
+        return path
+
+    def echo(self, *paths):
+        import hashlib
+        return [{"path": p, "sha256": hashlib.sha256((self.dir / p).read_bytes()).hexdigest()} for p in paths]
+
+    def test_echo_must_be_present_and_cover_the_artifact(self):
+        reply = {"artifact": self.artifact(["a.rs", "b.rs"])}
+        self.assertEqual(harness.echo_problems(reply, self.dir), ["no analysed-text echo"])
+        reply["documents"] = self.echo("a.rs")
+        self.assertEqual(harness.echo_problems(reply, self.dir), ["emitted b.rs without an echo"])
+        reply["documents"] = self.echo("a.rs", "b.rs")
+        self.assertEqual(harness.echo_problems(reply, self.dir), [])
+        reply["documents"][0]["sha256"] = "0" * 64
+        self.assertEqual(harness.echo_problems(reply, self.dir), ["echoed hash of a.rs differs from the worktree"])
+
+    def corpus(self):
+        corpus = harness.Corpus.__new__(harness.Corpus)
+        corpus.name = "probe"
+        corpus.record = {"failures": []}
+        return corpus
+
+    def test_a_delta_never_passes_on_a_missing_comparison(self):
+        corpus = self.corpus()
+        documents = {"a.rs": field(1, b"a.rs"), "b.rs": field(1, b"b.rs")}
+        # The reply says it emitted b.rs too, but the artifact holds only a.rs.
+        reply = {"artifact": self.artifact(["a.rs"]), "emitted": ["a.rs", "b.rs"], "reemitted": ["a.rs", "b.rs"]}
+        corpus.check_delta(reply, documents, documents, "step")
+        self.assertTrue(any("re-emitted without its output" in f for f in corpus.record["failures"]))
+        self.assertTrue(any("the artifact holds" in f for f in corpus.record["failures"]))
+        # A document changed in the CLI's output but left out of the delta is not closed.
+        corpus = self.corpus()
+        changed = dict(documents, **{"b.rs": field(1, b"b.rs") + field(4, b"x")})
+        reply = {"artifact": self.artifact(["a.rs"]), "emitted": ["a.rs"], "reemitted": ["a.rs"]}
+        corpus.check_delta(reply, changed, documents, "step")
+        self.assertTrue(any("changed outside the delta" in f for f in corpus.record["failures"]))
+
+    def test_the_first_difference_names_the_metadata(self):
+        left = self.artifact(["a.rs"], "left.scip", "1.99.1 (58cf8f9c 2026-10-13)")
+        right = self.artifact(["a.rs"], "right.scip", "1.99.1 (58cf8f9 2026-10-13)")
+        difference = harness.first_difference(left, right)
+        self.assertTrue(difference.startswith("metadata:"), difference)
+        self.assertIn("58cf8f9 2026", difference)
+        self.assertIsNone(harness.first_difference(left, left))
+
+
+if __name__ == "__main__":
+    unittest.main()

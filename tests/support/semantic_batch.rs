@@ -264,9 +264,12 @@ impl BatchFixture {
             trust_origin: "referenceProfile",
             profile_id: profile["profileId"].as_str().unwrap().into(),
             name: producer.into(),
-            version: entry["version"].as_str().unwrap().into(),
+            // The version and hash of the host target's pin, which a profile row alone
+            // doesn't name (#1498).
+            version: trellis::scip_admission::pinned_producer_by_id(producer)
+                .unwrap()
+                .version,
             identity_kind: "executable",
-            // The pin of the host's target, which a profile row alone doesn't name.
             executable_hash: trellis::scip_admission::pinned_producer_by_id(producer)
                 .unwrap()
                 .executable_hash,
@@ -336,7 +339,7 @@ impl BatchFixture {
         metadata.project_root = format!("file://{}", self.root.display());
         metadata.text_document_encoding = EnumOrUnknown::from_i32(1);
         let mut tool = scip::types::ToolInfo::new();
-        tool.name = self.producer.name.clone();
+        tool.name = trellis::scip_admission::scip_tool_name(&self.producer.name).into();
         tool.version = self.producer.version.clone();
         metadata.tool_info = Some(tool).into();
         index.metadata = Some(metadata).into();

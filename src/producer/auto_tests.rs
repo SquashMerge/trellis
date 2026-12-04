@@ -1077,6 +1077,7 @@ fn record(
         failure: None,
         origin,
         settings_sha256: None,
+        resident: None,
     }
 }
 

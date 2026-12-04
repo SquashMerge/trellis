@@ -39,12 +39,15 @@ allow_only_from = ["ipc", "app/web/src/ipc/**"]
 | `within` | Optional, only when every `select` entry is `{layer}`. The one value is `"forbid_calls"`. |
 | `reason` | Optional, nonblank. Documentation only; it is not echoed in results. |
 
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): `select` takes a fourth form, `{resource = "endpoint", path_template, method?}`.*
+
 A rule has a mode, `within`, or both. `npm_scope` and `layer` are not accepted in
 `[external_policy] deny` or a layer's `external`. Every violation is a located
 `invalid_rules` error: unknown layers and IDs, and a mode that lists a selected layer, are
 `reference`; selector shapes, including `within` beside a non-layer selector, are
 `selector`; globs are `glob`; collections over their bounds are `too_large`; and the rest
 are `schema`. Access rules are parsed after `[[rules]]` and before `[[exceptions]]`.
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): `declare_only_in` is a third mode, whose instances are the selected Rust packages' Cargo declarations by workspace members.*
 
 **Instances between layers.** Each observed reference edge whose destination a rule selects,
 and whose source is not in the destination's own layer, is one instance of the rule.
@@ -137,7 +140,12 @@ The `rules:v2` shape is unchanged.
 source `{language,path}` and portable destination, as for `$layers`
 ([#1373](1373-rules-diff.md#identity)): any instance with a destination is a pair.
 
+<a id="ratchet"></a>
 **Ratchet.** `tools/rules-ratchet.py` records every deviating or excepted pair of a rule
 other than `$layers` apart from the `$layers` pairs, keyed by its rule, its source path and
 its destination as JSON, so no two pairs share an identity. It counts an access-rule
 instance with an external package destination; `$external` rows stay uncounted.
+*Amended by [#1475: the ratchet counts calls not judged](1475-ratchet-unjudged-calls.md): a pair whose count fell while its source's calls not judged by a `within` rule rose is lost coverage.*
+*Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is a rule pair with the destination `null` and no references.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): an endpoint pair is keyed by `{kind,method,pathTemplate}`, and it also loses coverage through a rise from its partner's source.*
+*Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): declaration instances, `$declarations` ones included, are counted with their package and 0 references, and one lost with its manifest's proof is lost coverage.*

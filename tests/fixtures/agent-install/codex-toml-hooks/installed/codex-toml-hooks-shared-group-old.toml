@@ -1,0 +1,13 @@
+model = "gpt-5"
+
+[hooks]
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "echo hi"
+
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "/opt/trellis/bin/trellis events pending --hook-input --workspace /work/repo 2>/dev/null || true # trellis:events"
+timeout = 10

@@ -1263,8 +1263,6 @@ impl DaemonState {
     }
 
     pub(super) fn worker_step(self: &Arc<Self>) -> anyhow::Result<()> {
-        #[cfg(feature = "test-support")]
-        let _held = self.worker_hold.read().unwrap();
         let result = self.worker_step_inner();
         self.publish_fifo_pending();
         // A path that replaced the watcher's signals without publishing its

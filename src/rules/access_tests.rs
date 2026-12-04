@@ -742,10 +742,14 @@ fn the_rules_diff_sees_access_rule_changes() {
         DiffSide {
             check: &base,
             standing: &standing,
+            workspace: None,
+            guards: None,
         },
         DiffSide {
             check: &head,
             standing: &standing,
+            workspace: None,
+            guards: None,
         },
         &mut || Ok(()),
     )
