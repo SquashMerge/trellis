@@ -6,8 +6,10 @@ publish = false
 license = "MIT"
 description = "Trellis's resident Pyrefly SCIP driver (#1508)"
 
-# The driver is its own workspace: building Trellis never compiles Pyrefly.
+# The driver is its own workspace: building Trellis never compiles Pyrefly. Pyrefly's own crates,
+# under `vendor/`, belong to Pyrefly's workspace, whose lints and settings they inherit.
 [workspace]
+exclude = ["vendor"]
 
 # Pyrefly at the pinned release, 1.6.0-dev.2 (commit 1747027061d8ebf0eb3387e69c26eeb62af9279e),
 # with the three-hunk `pyrefly-driver.patch`. `tools/resident-pyrefly/build.py prepare` fetches
@@ -28,10 +30,6 @@ sha2 = "0.11"
 libc = "0.2"
 # The CLI's allocator on macOS and Linux (pyrefly/bin/main.rs).
 tikv-jemallocator = "0.7.0"
-
-# Pyrefly's own workspace patch, which a path dependency does not carry.
-[patch.crates-io]
-backtrace = { git = "https://github.com/rust-lang/backtrace-rs", rev = "df979dcf80027eb047d7bb9e0874710c15009f31" }
 
 [profile.release]
 debug = 0
