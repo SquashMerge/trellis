@@ -10,10 +10,11 @@ From the 2026-11-12 owner dogfood and the #983 refactoring analysis: compact out
 incoming calls still repeated what an agent rarely reads. Each outgoing call carried its
 optional name hints and an `owner@byte:N:text` site label, and an incoming answer for one
 language carried four more `scopeCoverage` rows that count nothing in its searched scope.
-`toolVersion` is **41** (previously 40, #1266). Full answers are unchanged. For compact
-answers only, this section wins over the #528 compact-mode bullet, the `CallItem` and
-`NativeCandidates` text of W4 and the shared table, and the incoming `scopeCoverage`
-text. It also replaces #715's sentence that incoming `scopeCoverage` keeps its shape.
+`toolVersion` is **43** (previously 42, #1273); toolVersion 43 after #1502/#1500, which
+took 41 and 42 first. Full answers are unchanged. For compact answers only, this section
+wins over the #528 compact-mode bullet, the `CallItem` and `NativeCandidates` text of W4
+and the shared table, and the incoming `scopeCoverage` text. It also replaces #715's
+sentence that incoming `scopeCoverage` keeps its shape.
 
 - **Outgoing calls.** With `compact:true` each call omits `displayKey` and
   `nativeCandidates`. `lines` and `calleeText` locate the call, and `callId` stays its
@@ -38,9 +39,9 @@ text. It also replaces #715's sentence that incoming `scopeCoverage` keeps its s
   rows, and full answers keep all five.
 - **Catalog.** `CallItem` no longer requires `displayKey` or `nativeCandidates`; incoming
   data's `scopeCoverage` takes one to five rows instead of exactly five; the two
-  descriptions name what compact omits; and describe's `toolVersion` constant is 41. The
-  modern `tools/list` frame is 228,788 bytes and the legacy one 228,731, 38 fewer than at
-  `toolVersion` 40 (228,826 and 228,769), under the 245,760-byte budget (#1455).
+  descriptions name what compact omits; and describe's `toolVersion` constant is 43. The
+  modern `tools/list` frame is 239,855 bytes and the legacy one 239,798, 38 fewer than at
+  `toolVersion` 42 (239,893 and 239,836), under the 253,952-byte budget (#1376).
 - **Measured.** Projection fixtures in the shapes of the dogfood answers, as complete
   JSON-RPC lines (bytes):
 

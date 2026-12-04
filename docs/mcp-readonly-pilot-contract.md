@@ -681,6 +681,7 @@ changes, only the order of rows within two arrays. This section wins over the #7
   Descriptions are unchanged.
 - **Sizes.** The compact catalog is 243,410 bytes before and 220,646 after. The modern `tools/list` frame is 221,003 bytes (legacy 220,946), 22,764 bytes smaller. By rule: failures 15,867, `$schema` 1,368, fragments 1,760, `Range` 1,512, nullable definitions 846, null folding 767, pattern 644. A test keeps the frame at most 225,280 bytes: the named headroom plus 20,480 bytes of the recovered space. A change that needs more amends this budget. **Amended by owner ruling 2026-11-09 (#851):** the limit is now 235,520 bytes (230 KiB), the named headroom plus 10,240 bytes of the recovered space, so that `trellis_endpoints` fits ([Amendment (#851)](#amendment-851-apps-in-describe-an-app-filter-and-trellis_endpoints)). The 245,760-byte named headroom limit is unchanged.
   *Amended by [#1455: the catalog budget is the named headroom](amendments/mcp-readonly-pilot-contract/1455-catalog-budget.md): the frame budget is 245,760 bytes (the named headroom), not 235,520.*
+  *Amended by [#1376: `trellis_rules_for`, and a 253,952-byte catalog budget](amendments/mcp-readonly-pilot-contract/1376-rules-for.md): the frame budget is 253,952 bytes, 8 KiB under the catalog cap.*
 - **Checks.** Tests check that every schema is self-contained and has no `$schema`. They also check that the compacted failure schemas of all twelve tools accept exactly the failures the earlier shapes accepted, using an independent oracle over a matrix of codes, reasons, flags and fields, through the SDK's own validator. As before, real responses validate.
 - **Unchanged:** every tool, input, output, bound and description, every definition not named above, and the catalog's order.
 
@@ -726,6 +727,7 @@ changes, only the order of rows within two arrays. This section wins over the #7
 - **Extraction without a rules file.** The core now extracts interfaces whenever detected plus authored apps number two or more, with or without a rules file, so `trellis_endpoints` answers rule-less checkouts. The browser summary, which needs rules, is unchanged. A read that assigns apps or serves endpoints takes only a core built under exactly the checkout's current rules state: the current file's, or no file once it is removed (and the owner builds the right one while the read waits). A core built under a removed or other file never answers it, so its extraction never reaches an answer whose `extracted` is decided by the current file; the endpoint stage refuses such a core (`store_unavailable`) rather than projecting it.
 - **Catalog.** One change: describe's `apps` and description, the five `app` inputs and description sentences, the two failure codes on three tools, the `app` hint, the `trellis_endpoints` entry and `toolVersion` 24. The schemas stay self-contained, with local `$ref`s only and no `$schema` (#836). The modern `tools/list` frame is 232,468 bytes (legacy 232,411), 11,198 bytes more than at `toolVersion` 23, against the 235,520-byte compacted-frame limit (owner ruling 2026-11-09, #851) and the unchanged 245,760-byte named headroom limit. `trellis_endpoints` is 9,363 compact bytes.
   *Amended by [#1455: the catalog budget is the named headroom](amendments/mcp-readonly-pilot-contract/1455-catalog-budget.md): the frame budget is 245,760 bytes (the named headroom), not 235,520.*
+  *Amended by [#1376: `trellis_rules_for`, and a 253,952-byte catalog budget](amendments/mcp-readonly-pilot-contract/1376-rules-for.md): the frame budget is 253,952 bytes, 8 KiB under the catalog cap.*
 - **Choices beyond the issue text.** The name-or-manifest `app` value naming every same-named app; check filtering rows only, with whole counts; the 500-name find scan; the call graph not checking its root; the `building`/`invalidRules` describe states instead of waiting; the per-row call-site samples (5, or 50 in the single-endpoint form); exact `method` and `pathTemplate` matching; and extraction without a rules file.
 
 ## Amendment (#855): the proposal prompt's closed grammar accepts `interfaces`
@@ -1079,6 +1081,7 @@ meaning, clipping rules and errors unchanged. The three new flat closed inputs a
 | `trellis_rules_explain` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,rule:string,target:Target,destination?:Destination,limit?:UInt,offset?:UInt}` |
 
 *Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md): a fourth read-only rules tool compares two retained revisions; `toolVersion` 38.*
+*Amended by [#1376: `trellis_rules_for`, and a 253,952-byte catalog budget](amendments/mcp-readonly-pilot-contract/1376-rules-for.md): a fifth read-only rules tool says what governs each of 1 to 20 file paths before an edit; `toolVersion` 41.*
 
 `Target` is exactly `{sourceSetId,language,path,sid}` with native canonical SID,
 full document identity and indexed checkout-relative path. `rule` is nonempty,
@@ -1118,6 +1121,7 @@ instance keeps exact `referenceCount`, status and constraints, and adds
 edges, instances or counts. An out-of-range integer fails `range_too_large`. The
 `trellis rules check` CLI keeps every evidence entry.
 *Amended by [#1266: explain takes any instance's destination](amendments/mcp-readonly-pilot-contract/1266-access-rule-destinations.md): `destination` is valid with any rule.*
+*Amended by [#1273: endpoint destinations in the rules tools](amendments/mcp-readonly-pilot-contract/1273-resource-destinations.md): `Destination` gains an endpoint variant, rule evidence a `request` and centralize instances `owners`; `toolVersion` 41.*
 
 **Paging (#448).** `paths` selects sources before anything is measured, so unrelated
 modules never consume response bytes. Each tool's arrays form one ordered sequence:

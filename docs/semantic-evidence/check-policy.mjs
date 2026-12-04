@@ -363,8 +363,9 @@ const HARDWARE_SHAPE = {
   semanticProducers: list({
     ...pin("executableHash"),
     positionEncoding: optional(text(/^(utf8|utf16|unicodeScalar)$/)),
-    // Decision 0017 Amendment 6: a producer whose binary differs per target.
-    targetPins: optional(list({target: text(/^[a-z0-9_]+(-[a-z0-9_]+)+$/), executableHash: hex64}, "target")),
+    // Decision 0017 Amendment 6: a producer whose binary differs per target, and (#1498) the
+    // version text that target's binary reports.
+    targetPins: optional(list({target: text(/^[a-z0-9_]+(-[a-z0-9_]+)+$/), executableHash: hex64, version: nonEmpty}, "target")),
     // #1417 A3: a pin's qualified delta mode, the equality-harness result for one driver.
     deltaMode: optional({
       driverSha256: hex64, typescriptVersion: nonEmpty,
@@ -651,12 +652,27 @@ function selfTest(documents) {
       ["fractional nested count", ["observed", "ssd", "capacityTB"], 0.5],
     ]) shape(label, /invalid number/, set(route, value));
     shape("duplicate producer", /semanticProducers\[3\]\.name: duplicate name/, (d) => { d.semanticProducers.push({...d.semanticProducers[0]}); });
+    // #1498: each target pin records the version its binary reports, which may differ.
+    const targetPins = [
+      {target: "aarch64-apple-darwin", executableHash: hex, version: "2.0.0 (0123abcd 2026-10-13)"},
+      {target: "x86_64-unknown-linux-gnu", executableHash: otherHex(hex), version: "2.0.0 (0123abc 2026-10-13)"},
+    ];
+    const perTarget = structuredClone(fixture);
+    perTarget.semanticProducers[0].targetPins = structuredClone(targetPins);
+    assert.doesNotThrow(() => checkDocument(buffer(perTarget), HARDWARE), "per-target versions"); cases++;
     shape("duplicate target pin", /targetPins\[1\]\.target: duplicate target/, (d) => {
-      const row = {target: "aarch64-apple-darwin", executableHash: hex};
+      const row = targetPins[0];
       d.semanticProducers[0].targetPins = [row, row];
     });
     shape("bad target pin hash", /targetPins\[0\]\.executableHash: invalid format/, (d) => {
-      d.semanticProducers[0].targetPins = [{target: "aarch64-apple-darwin", executableHash: `sha256:${hex}`}];
+      d.semanticProducers[0].targetPins = [{...targetPins[0], executableHash: `sha256:${hex}`}];
+    });
+    shape("missing target pin version", /targetPins\[1\]\.version: missing field/, (d) => {
+      const {version: _, ...unversioned} = targetPins[1];
+      d.semanticProducers[0].targetPins = [targetPins[0], unversioned];
+    });
+    shape("blank target pin version", /targetPins\[0\]\.version: invalid format/, (d) => {
+      d.semanticProducers[0].targetPins = [{...targetPins[0], version: " "}];
     });
     shape("duplicate toolchain", /toolchains\[1\]\.name: duplicate name/, (d) => { d.toolchains.push({...d.toolchains[0]}); });
     shape("empty toolchains", /toolchains: expected at least 1 entries/, (d) => { d.toolchains = []; });
