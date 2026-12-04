@@ -4,7 +4,7 @@
 - **Owner ruling:** the #1378 design note's ten recommendations, approved by the owner on 2026-12-03: install writes only the client files for the chosen clients and scope, after preview and confirmation; it never writes Trellis state; it never executes a command read from a config file, and runs only an installed client CLI.
 - **Date:** 2026-12-03
 - **Review:** folds in the Prime and trellisbot findings on PR #1503 (preview before confirmation, apply-time recheck, user content, precedence and routing) and the owner's Copilot ruling B (2026-12-03: register in the workspace-root `.mcp.json`).
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-03 #1378 rulings (all ten design recommendations, Copilot ruling B), as confirmed in review.
 - **Amends:** [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities)
 
 T02 lists the state Trellis owns. `trellis install` and `trellis uninstall` (#1378) add no
@@ -45,8 +45,8 @@ row to it, and this rule bounds what they may write instead.
   (such as each OpenCode config), not only the one install prefers. Uninstall removes Trellis
   entries from all of them, and from every route install may have used (Claude Code's `AGENTS.md` block and `.claude/rules/trellis.md`). Claude's routing
   counts `CLAUDE.md` files above the checkout and reads imports as Claude does (CommonMark code
-  spans, which may cross line endings within a paragraph, and fences skipped; a backtick
-  after an odd run of backslashes is escaped); an import it can't prove routes Claude to the owned rules file,
+  spans, which may cross line endings within a paragraph, and fences skipped; outside a code span,
+  a backtick after an odd run of backslashes is escaped; inside a span, backslashes are literal); an import it can't prove routes Claude to the owned rules file,
   which always loads. Where client behaviour depends on what the files can't show (a client
   version or setting), doctor says so.
 - **No command from a config file.** They, and `trellis doctor`, never execute a command read
