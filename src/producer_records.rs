@@ -73,3 +73,39 @@ pub struct Failure {
     pub peak_rss_bytes: u64,
     pub stderr_lines: Vec<String>,
 }
+
+/// How much of the checkout a TypeScript run covered (#1511): its documents among the
+/// admitted JavaScript and TypeScript sources, and a warning when they are under
+/// [`LOW_COVERAGE_PERCENT`] of them.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Coverage {
+    pub documents: u64,
+    pub sources: u64,
+    pub warning: Option<String>,
+}
+
+/// A TypeScript run that covers under this share of the checkout's admitted JavaScript and
+/// TypeScript sources warns (#1511). A project's own config may leave tests, fixtures and
+/// scripts out, so a healthy project can cover well under all of them; the configurations
+/// this catches, such as one that lists only entry files, a referenced project TypeScript
+/// could not load, or sources outside every project, cover a few percent.
+pub const LOW_COVERAGE_PERCENT: u64 = 25;
+
+impl Coverage {
+    /// The coverage of `documents` among `sources`, warning when it is low. `config` names
+    /// the project configs the run used.
+    pub fn of(documents: u64, sources: u64, config: &str) -> Self {
+        let warning = (sources > 0 && documents.saturating_mul(100) < sources.saturating_mul(LOW_COVERAGE_PERCENT))
+            .then(|| {
+                format!(
+                    "low coverage: the run's documents cover {documents} of the checkout's {sources} admitted JavaScript and TypeScript sources, under {LOW_COVERAGE_PERCENT}%; the project config was {config}. A config that lists only some files, a referenced project TypeScript could not load, or sources outside every project leave files without semantic evidence"
+                )
+            });
+        Self {
+            documents,
+            sources,
+            warning,
+        }
+    }
+}

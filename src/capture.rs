@@ -4,7 +4,8 @@ pub use crate::capture_records::{
     SourceOperations, is_root_input, is_root_toolchain_input, root_inputs,
 };
 pub(crate) use crate::capture_records::{
-    EXTRACTOR_INPUT_KEY, NESTED_CONFIG_INPUTS, language_of_path,
+    EXTRACTOR_INPUT_KEY, MAX_PROJECT_CONFIG_INPUTS, NESTED_CONFIG_INPUTS, SCRIPT_EXTENSIONS,
+    is_project_config_name, language_of_path,
 };
 use crate::{
     indexer::IndexOptions,
@@ -356,9 +357,21 @@ pub(crate) fn nested_config_input(root: &Path, path: &Path) -> bool {
         && path.starts_with(root)
         && path.parent() != Some(root)
 }
-/// The workspace inventory and its sources, and the ignore files the walk left unread
-/// because they are over their cap.
-type Walked = (BTreeMap<PathBuf, Stamp>, Vec<PathBuf>, BTreeSet<PathBuf>);
+/// A TypeScript project config input: a `tsconfig.<name>.json` at or below the root (#1511).
+pub(crate) fn project_config_input(root: &Path, path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_project_config_name)
+        && path.starts_with(root)
+}
+/// The workspace inventory and its sources, the ignore files the walk left unread because
+/// they are over their cap, and the `tsconfig.<name>.json` files it met (#1511).
+type Walked = (
+    BTreeMap<PathBuf, Stamp>,
+    Vec<PathBuf>,
+    BTreeSet<PathBuf>,
+    Vec<PathBuf>,
+);
 
 /// The walk's `.ignore` and `.gitignore` rules (#586). The `ignore` walker reads every ignore
 /// file it meets whole, following a symlink, so the walk loads them itself instead:
@@ -493,6 +506,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         });
     let mut inventory = BTreeMap::new();
     let mut sources = Vec::new();
+    let mut project_configs = Vec::new();
     for entry in builder.build() {
         check(cancel)?;
         let entry = entry.context("workspace walk failed")?;
@@ -507,6 +521,13 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
                 sources.push(path.to_owned());
             }
             inventory.insert(path.to_owned(), item);
+        } else if kind.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_project_config_name)
+        {
+            project_configs.push(path.to_owned());
         }
         ensure!(
             sources.len() <= 100_000,
@@ -525,7 +546,8 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         rules.load(dir);
     }
     let oversized = std::mem::take(&mut rules.oversized);
-    Ok((inventory, sources, oversized))
+    project_configs.sort();
+    Ok((inventory, sources, oversized, project_configs))
 }
 
 /// The languages of the sources an index capture of `root` would admit, by the same
@@ -533,7 +555,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
 pub fn languages_present(root: &Path) -> Result<BTreeSet<&'static str>> {
     let root = fs::canonicalize(root)?;
     let cancel = CancelFlag::default();
-    let (_, sources, _) = walk(
+    let (_, sources, _, _) = walk(
         &root,
         crate::skipped_config::CONFIG_INPUT_MAX_BYTES,
         &cancel,
@@ -761,7 +783,8 @@ impl Capture {
         let config_cap = options
             .max_config_bytes
             .min(crate::skipped_config::CONFIG_INPUT_MAX_BYTES);
-        let (inventory, sources, unread_ignores) = walk(&root, config_cap, cancel)?;
+        let (inventory, sources, unread_ignores, project_configs) =
+            walk(&root, config_cap, cancel)?;
         ensure!(
             !running_executable.is_some() || !sources.contains(&exe),
             "running executable pathname conflicts with source"
@@ -840,6 +863,28 @@ impl Capture {
             if metadata(&path)?.is_some_and(|item| item.kind != 2) {
                 continue;
             }
+            admit_input(
+                path,
+                config_cap,
+                Some(&mut skipped_inputs),
+                cancel,
+                &source_identities,
+                &mut input_identities,
+                &mut inputs,
+                &mut input_bytes,
+            )?;
+        }
+        // `tsconfig.<name>.json` project configs (#1511), at the root and above JavaScript and
+        // TypeScript sources, as the walk met them, at most `MAX_PROJECT_CONFIG_INPUTS`.
+        let script_dirs = nested_package_dirs(&root, &sources, SCRIPT_EXTENSIONS);
+        let project_configs = project_configs
+            .into_iter()
+            .filter(|path| {
+                path.parent()
+                    .is_some_and(|dir| dir == root || script_dirs.contains(dir))
+            })
+            .take(MAX_PROJECT_CONFIG_INPUTS);
+        for path in project_configs {
             admit_input(
                 path,
                 config_cap,
@@ -1002,7 +1047,7 @@ impl Capture {
             metadata(&self.admission_root)?.as_ref() == Some(&self.root_stamp),
             "workspace root drift"
         );
-        let (inventory, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
+        let (inventory, _, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
         if inventory != self.inventory {
             return Err(WorkspaceInventoryDrift.into());
         }
@@ -1101,7 +1146,9 @@ impl Capture {
                     roles.push(format!("ignore:{relative}"));
                 } else if is_root_toolchain_input(relative.as_str()) {
                     roles.push(format!("toolchain:{relative}"));
-                } else if is_root_input(relative.as_str()) || nested_config_input(&self.root, path)
+                } else if is_root_input(relative.as_str())
+                    || nested_config_input(&self.root, path)
+                    || project_config_input(&self.root, path)
                 {
                     roles.push(format!("config:{relative}"));
                 }
@@ -1223,7 +1270,10 @@ impl Capture {
                     roles.push(format!("ignore:{rel}"));
                 } else if is_root_toolchain_input(rel.as_str()) {
                     roles.push(format!("toolchain:{rel}"));
-                } else if is_root_input(rel.as_str()) || nested_config_input(&self.root, path) {
+                } else if is_root_input(rel.as_str())
+                    || nested_config_input(&self.root, path)
+                    || project_config_input(&self.root, path)
+                {
                     roles.push(format!("config:{rel}"));
                 }
             }
@@ -1655,6 +1705,92 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<SourceInputDrift>().unwrap().0,
             "input inventory drift"
+        );
+    }
+
+    /// #1511: `tsconfig.<name>.json` project configs are config inputs at the root and above
+    /// JavaScript and TypeScript sources, as the walk meets them, at most
+    /// `MAX_PROJECT_CONFIG_INPUTS` in path order.
+    #[test]
+    fn project_configs_are_admitted_at_the_root_and_above_script_sources() {
+        let workspace = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let binary = exe.path().join("extractor");
+        fs::write(&binary, b"binary").unwrap();
+        let root = workspace.path();
+        for (path, text) in [
+            ("src/main.ts", "export const a = 1;\n"),
+            ("tsconfig.json", "{}"),
+            ("tsconfig.app.json", "{\"files\": [\"src/main.ts\"]}"),
+            ("tsconfig.spec.json", "{}"),
+            ("apps/web/src/index.ts", "export const b = 1;\n"),
+            ("apps/web/tsconfig.lib.json", "{}"),
+            // Not project configs, or not above a script source, or ignored.
+            ("tsconfig..json", "{}"),
+            ("tsconfig.json.bak", "{}"),
+            ("docs/tsconfig.docs.json", "{}"),
+            ("py/tsconfig.py.json", "{}"),
+            ("py/a.py", "a = 1\n"),
+            ("ignored/tsconfig.x.json", "{}"),
+            ("ignored/x.ts", "export const x = 1;\n"),
+            (".gitignore", "ignored/\n"),
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), text).unwrap();
+        }
+        let options = IndexOptions::new(root.to_owned());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let capture =
+            Capture::admit_with_executable(&options, &cancel, &|_| {}, binary.clone()).unwrap();
+        let inputs = capture.persisted_inputs().unwrap();
+        let configs: Vec<&str> = inputs
+            .iter()
+            .filter(|(_, observed)| matches!(observed, CaptureInputObservation::Present { .. }))
+            .filter_map(|(key, _)| key.strip_prefix("config:"))
+            .filter(|path| path.contains("tsconfig."))
+            .collect();
+        assert_eq!(
+            configs,
+            [
+                "apps/web/tsconfig.lib.json",
+                "tsconfig.app.json",
+                "tsconfig.json",
+                "tsconfig.spec.json"
+            ]
+        );
+        assert!(matches!(
+            &inputs["config:tsconfig.app.json"],
+            CaptureInputObservation::Present { hash, .. }
+                if hash == &super::hash(b"{\"files\": [\"src/main.ts\"]}")
+        ));
+        capture.native_input_fingerprints().unwrap();
+        capture.verify(&cancel).unwrap();
+        // An edit is an input change.
+        fs::write(root.join("tsconfig.app.json"), "{\"files\": []}").unwrap();
+        assert!(capture.verify(&cancel).is_err());
+
+        // At most `MAX_PROJECT_CONFIG_INPUTS`, the first in path order.
+        let many = tempfile::tempdir().unwrap();
+        fs::write(many.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        for n in 0..=MAX_PROJECT_CONFIG_INPUTS {
+            fs::write(many.path().join(format!("tsconfig.p{n:03}.json")), "{}").unwrap();
+        }
+        let capture = Capture::admit_with_executable(
+            &IndexOptions::new(many.path().to_owned()),
+            &cancel,
+            &|_| {},
+            binary,
+        )
+        .unwrap();
+        let inputs = capture.persisted_inputs().unwrap();
+        let admitted: Vec<&String> = inputs
+            .keys()
+            .filter(|key| key.starts_with("config:tsconfig.p"))
+            .collect();
+        assert_eq!(admitted.len(), MAX_PROJECT_CONFIG_INPUTS);
+        assert_eq!(
+            admitted.last().unwrap().as_str(),
+            format!("config:tsconfig.p{:03}.json", MAX_PROJECT_CONFIG_INPUTS - 1)
         );
     }
 

@@ -844,6 +844,7 @@ mod tests {
                     origin: super::super::producer_state::RunOrigin::Manual,
                     settings_sha256: None,
                     resident: None,
+                    coverage: None,
                     request_id: None,
                     created_at: n as u64,
                     finished_at: Some(n as u64),

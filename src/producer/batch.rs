@@ -166,6 +166,69 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
     Ok(scan)
 }
 
+/// `bytes` without every document after the first with the same `relative_path`, in the
+/// order the artifact holds them, or `None` when no path repeats (#1511). Every other field
+/// is kept byte for byte, in order.
+pub fn first_documents(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        bytes.len() as u64 <= BatchLimits::PRODUCTION.artifact_bytes,
+        "limit_exceeded: producer artifact bytes"
+    );
+    let mut seen = BTreeSet::new();
+    let mut repeated = false;
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let tag = varint(bytes, &mut at)?;
+        let mut document = None;
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+            }
+            1 | 5 => {
+                let width = if tag & 7 == 1 { 8 } else { 4 };
+                ensure!(at + width <= bytes.len(), invalid("artifact wire"));
+                at += width;
+            }
+            2 => {
+                let len = usize::try_from(varint(bytes, &mut at)?)
+                    .map_err(|_| invalid("artifact wire"))?;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| invalid("artifact wire"))?;
+                if tag >> 3 == 2 {
+                    document = Some(&bytes[at..end]);
+                }
+                at = end;
+            }
+            _ => return Err(invalid("artifact wire")),
+        }
+        if let Some(document) = document {
+            let mut path = None;
+            for_each_field(document, |number, field| {
+                if let (1, Field::Bytes(relative)) = (number, field) {
+                    path = Some(relative.to_vec());
+                }
+                Ok(())
+            })?;
+            if let Some(path) = path
+                && !seen.insert(path)
+            {
+                repeated = true;
+                continue;
+            }
+            ensure!(
+                seen.len() <= MAX_SCANNED_DOCUMENTS,
+                invalid("artifact documents")
+            );
+        }
+        kept.extend_from_slice(&bytes[start..at]);
+    }
+    Ok(repeated.then_some(kept))
+}
+
 /// The generation object a Trellis run records for its table row.
 pub fn run_generation(
     table: &GenerationTable,
@@ -233,6 +296,10 @@ pub struct WrittenBatch {
     pub descriptor: PathBuf,
     pub descriptor_sha256: String,
     pub source_revision: String,
+    /// The descriptor's totals of requested-language documents: those the artifact covers or
+    /// a delta inherits, and all of them (#1511).
+    pub documents: u64,
+    pub sources: u64,
 }
 
 struct Pages {
@@ -347,8 +414,23 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
 /// one of the artifact's languages and the artifact omits it, and `notRequested` for any other
 /// language.
 pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<WrittenBatch> {
-    let (artifact, artifact_sha256) = read_artifact(spec.dir)?;
-    let artifact_path = if spec.snapshot {
+    let (mut artifact, mut artifact_sha256) = read_artifact(spec.dir)?;
+    // scip-typescript 0.4.0 emits a file once for every project that includes it (#1511):
+    // the first document emitted wins, as scip-typescript 0.5.1 and later keep it. The kept
+    // bytes are frozen into the snapshot the descriptor names.
+    let deduplicated = if spec.pin.name == super::ProducerName::ScipTypescript.as_str() {
+        first_documents(&artifact)?
+    } else {
+        None
+    };
+    if let Some(bytes) = deduplicated.as_ref() {
+        artifact_sha256 = hex::encode(Sha256::digest(bytes));
+    }
+    let snapshot = spec.snapshot || deduplicated.is_some();
+    if let Some(bytes) = deduplicated {
+        artifact = bytes;
+    }
+    let artifact_path = if snapshot {
         let dir = spec.dir.join("snapshot");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -425,6 +507,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     let mut coverage = Pages::new(PageKind::Coverage, "coverage");
     let (mut source_documents, mut covered, mut excluded, mut inherited) =
         (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut not_requested = 0_u64;
     let mut inventory = reader.inventory()?;
     while let Some(document) = inventory.next_document()? {
         let native::DocumentKey { language, path, .. } = &document.key;
@@ -456,6 +539,9 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
             } else {
                 (None, Some("failed"), false)
             };
+        if exclusion == Some("notRequested") {
+            not_requested += 1;
+        }
         if artifact_ordinal.is_some() {
             covered += 1;
         } else if inherits {
@@ -545,6 +631,8 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         descriptor: path,
         descriptor_sha256: scip_raw::sha(&bytes),
         source_revision: descriptor.source_revision,
+        documents: covered + inherited,
+        sources: covered + inherited + excluded - not_requested,
     })
 }
 

@@ -1151,11 +1151,18 @@ fn unfollowable_project_references_are_typed_refusals() {
             vec![
                 (
                     "tsconfig.json".to_owned(),
-                    root(r#"[{"path": "./tsconfig.app.json"}]"#),
+                    root(r#"[{"path": "./app.json"}]"#),
                 ),
-                ("tsconfig.app.json".to_owned(), "{}".to_owned()),
+                ("app.json".to_owned(), "{}".to_owned()),
             ],
-            "a config not named tsconfig.json",
+            "a config not named tsconfig.json or tsconfig.<name>.json",
+        ),
+        (
+            vec![(
+                "tsconfig.json".to_owned(),
+                root(r#"[{"path": "./tsconfig.app.json"}]"#),
+            )],
+            "capture retained no tsconfig.app.json",
         ),
         (
             vec![("tsconfig.json".to_owned(), root(r#""./a""#))],
@@ -1484,4 +1491,194 @@ fn setup_cfg_multiline_options_do_not_refuse_metadata_fallback() {
     assert_eq!(setting(&plan, "python.projectVersion")["value"], "1.0");
     assert_eq!(arg(&plan, "--project-name"), Some("example"));
     assert_eq!(arg(&plan, "--project-version"), Some("1.0"));
+}
+
+// #1511: Angular-style project references and entry-only projects.
+
+const ANGULAR_ROOT: &str = r#"{
+  // JSONC, as the Angular CLI writes it.
+  "compilerOptions": {"strict": true},
+  "files": [],
+  "references": [{"path": "./tsconfig.app.json"}, {"path": "./tsconfig.spec.json"}],
+}"#;
+const ANGULAR_APP: &str = r#"{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {"outDir": "./out-tsc/app", "types": []},
+  "files": ["src/main.ts"],
+  "include": ["src/**/*.d.ts"],
+}"#;
+const ANGULAR_SPEC: &str = r#"{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*.spec.ts", "src/**/*.d.ts"],
+}"#;
+
+fn generated_json(rules: &Rules, path: &str) -> Option<Value> {
+    rules
+        .generated
+        .iter()
+        .find(|file| file.path == path && !file.default_only)
+        .map(|file| serde_json::from_slice(&file.bytes).unwrap())
+}
+
+#[test]
+fn angular_references_are_followed_and_an_entry_only_project_is_widened() {
+    let files = [
+        ("tsconfig.json", ANGULAR_ROOT),
+        ("tsconfig.app.json", ANGULAR_APP),
+        ("tsconfig.spec.json", ANGULAR_SPEC),
+    ];
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        setting(&plan, "typescript.projectReferences")["value"],
+        json!(["tsconfig.app.json", "tsconfig.spec.json"])
+    );
+    // The app project lists only its entry file, so the worktree gets a copy that also
+    // includes every source under its directory; everything else in it is kept.
+    let app = generated_json(&rules, "worktree/tsconfig.app.json").unwrap();
+    assert_eq!(
+        app,
+        json!({
+            "extends": "./tsconfig.json",
+            "compilerOptions": {"outDir": "./out-tsc/app", "types": []},
+            "files": ["src/main.ts"],
+            "include": ["src/**/*.d.ts", "**/*"],
+        })
+    );
+    // The solution-style root lists no files and the spec project includes by pattern: both
+    // are used as they are.
+    assert!(generated_json(&rules, "worktree/tsconfig.json").is_none());
+    assert!(generated_json(&rules, "worktree/tsconfig.spec.json").is_none());
+    let omitted = plan["inputs"]["omitted"].as_array().unwrap();
+    assert_eq!(omitted.len(), 1, "{omitted:?}");
+    assert_eq!(omitted[0]["path"], "tsconfig.app.json");
+    assert!(
+        omitted[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lists entry files"),
+        "{omitted:?}"
+    );
+    // The copy is part of the plan: editing the app config changes the hash.
+    let mut edited = files;
+    edited[1].1 = r#"{"files": ["src/other.ts"]}"#;
+    let (changed, _) =
+        planned(ProducerName::ScipTypescript, &edited, &Overrides::default()).unwrap();
+    assert_ne!(plan["planSha256"], changed["planSha256"]);
+}
+
+#[test]
+fn an_entry_only_root_is_widened_and_keeps_its_exclude() {
+    let root = r#"{"compilerOptions": {"baseUrl": "./"}, "include": ["web/**/*.d.ts"], "files": ["web/main.ts"], "exclude": ["**/*.e2e.ts"]}"#;
+    let (_, rules) = planned(
+        ProducerName::ScipTypescript,
+        &[("tsconfig.json", root)],
+        &Overrides::default(),
+    )
+    .unwrap();
+    let covered = generated_json(&rules, "worktree/tsconfig.json").unwrap();
+    assert_eq!(covered["include"], json!(["web/**/*.d.ts", "**/*"]));
+    assert_eq!(covered["exclude"], json!(["**/*.e2e.ts"]));
+    assert_eq!(covered["files"], json!(["web/main.ts"]));
+}
+
+#[test]
+fn an_inherited_include_is_rebased_into_the_widened_copy() {
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"files": [], "references": [{"path": "apps/web/tsconfig.app.json"}]}"#,
+        ),
+        (
+            "tsconfig.base.json",
+            r#"{"include": ["typings/**/*.d.ts", "${configDir}/env.d.ts"]}"#,
+        ),
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"extends": ["./tsconfig.mid", "../../tsconfig.base.json"], "files": ["src/main.ts"]}"#,
+        ),
+        // A later `extends` entry wins: the base's `include`, not this one's.
+        ("apps/web/tsconfig.mid.json", r#"{"include": ["mid/**"]}"#),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    let covered = generated_json(&rules, "worktree/apps/web/tsconfig.app.json").unwrap();
+    assert_eq!(
+        covered["include"],
+        json!(["../../typings/**/*.d.ts", "${configDir}/env.d.ts", "**/*"])
+    );
+    // Nothing to inherit: only the widening pattern.
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json", "files": ["a.ts"]}"#,
+        ),
+        ("tsconfig.base.json", "{}"),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap()["include"],
+        json!(["**/*"])
+    );
+}
+
+#[test]
+fn projects_that_list_no_entry_files_are_not_widened() {
+    for root in [
+        "{}",
+        r#"{"files": []}"#,
+        r#"{"include": ["src"]}"#,
+        r#"{"files": null, "include": ["src"]}"#,
+    ] {
+        let (plan, rules) = planned(
+            ProducerName::ScipTypescript,
+            &[("tsconfig.json", root)],
+            &Overrides::default(),
+        )
+        .unwrap();
+        assert!(
+            rules.generated.iter().all(|file| file.default_only),
+            "{root}: {:?}",
+            rules.generated
+        );
+        assert_eq!(plan["inputs"]["omitted"], json!([]), "{root}");
+    }
+    // A jsconfig.json project is read through the generated tsconfig and is left alone.
+    let (_, rules) = planned(
+        ProducerName::ScipTypescript,
+        &[("jsconfig.json", r#"{"files": ["a.js"]}"#)],
+        &Overrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap(),
+        serde_json::from_slice::<Value>(super::tsconfig::JSCONFIG_PROJECT).unwrap()
+    );
+}
+
+#[test]
+fn a_malformed_entry_project_is_a_typed_refusal() {
+    for (files, expected) in [
+        (
+            vec![("tsconfig.json", r#"{"files": "a.ts"}"#)],
+            "tsconfig.json: files is not an array",
+        ),
+        (
+            vec![("tsconfig.json", r#"{"files": ["a.ts"], "include": "src"}"#)],
+            "tsconfig.json: include is not an array of strings",
+        ),
+        (
+            vec![
+                (
+                    "tsconfig.json",
+                    r#"{"extends": "./tsconfig.a.json", "files": ["a.ts"]}"#,
+                ),
+                ("tsconfig.a.json", r#"{"extends": "./tsconfig.b.json"}"#),
+                ("tsconfig.b.json", r#"{"extends": "./tsconfig.a.json"}"#),
+            ],
+            "extends itself",
+        ),
+    ] {
+        let error = typescript_refusal(&files);
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
 }

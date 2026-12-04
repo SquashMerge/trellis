@@ -66,6 +66,53 @@ fn artifact_scan_reads_project_root_and_documents() {
     );
 }
 
+/// Concatenated `Index` messages, as scip-typescript writes one per document, each document
+/// tagged with a `language` so a test can tell which copy was kept.
+fn stream(documents: &[(&str, &str)]) -> Vec<u8> {
+    let mut bytes = artifact("", &[]);
+    for (path, tag) in documents {
+        let mut index = scip::types::Index::new();
+        let mut document = scip::types::Document::new();
+        document.relative_path = (*path).into();
+        document.language = (*tag).into();
+        index.documents.push(document);
+        bytes.extend(index.write_to_bytes().unwrap());
+    }
+    bytes
+}
+
+/// #1511: scip-typescript 0.4.0 emits a file once per project that includes it; the first
+/// document emitted is kept, every other field stays byte for byte.
+#[test]
+fn first_documents_keeps_the_first_emitted_copy_of_each_path() {
+    let repeated = stream(&[
+        ("src/a.ts", "app"),
+        ("src/typings.d.ts", "app"),
+        ("src/a.spec.ts", "spec"),
+        ("src/typings.d.ts", "spec"),
+        ("src/a.ts", "spec"),
+    ]);
+    let kept = batch::first_documents(&repeated).unwrap().unwrap();
+    assert_eq!(
+        kept,
+        stream(&[
+            ("src/a.ts", "app"),
+            ("src/typings.d.ts", "app"),
+            ("src/a.spec.ts", "spec"),
+        ])
+    );
+    let index = scip::types::Index::parse_from_bytes(&kept).unwrap();
+    assert!(index.metadata.is_some());
+    assert_eq!(index.documents.len(), 3);
+    assert_eq!(index.documents[1].language, "app");
+    // Nothing repeats: nothing to rewrite.
+    assert_eq!(
+        batch::first_documents(&stream(&[("a.ts", "x"), ("b.ts", "x")])).unwrap(),
+        None
+    );
+    assert!(batch::first_documents(&[0x12, 0x05, 0x0a]).is_err());
+}
+
 #[test]
 fn artifact_scan_is_bounded() {
     let code = |bytes: &[u8]| scan_artifact(bytes).unwrap_err().to_string();
@@ -575,6 +622,28 @@ mod with_store {
                 "{languages:?}: {error}"
             );
         }
+    }
+
+    /// #1511: a scip-typescript artifact that repeats a document imports its first copy: the
+    /// batch freezes the kept bytes into the snapshot and names that.
+    #[test]
+    fn a_repeated_scip_typescript_document_keeps_its_first_copy() {
+        let world = world(&js(&["a", "b"]));
+        let repeated = super::stream(&[
+            ("src/a.js", "first"),
+            ("src/b.js", "first"),
+            ("src/a.js", "second"),
+        ]);
+        let (dir, descriptor) = write(&world, &repeated).unwrap();
+        let kept = super::stream(&[("src/a.js", "first"), ("src/b.js", "first")]);
+        assert_eq!(descriptor.artifacts[0].relative_path, batch::SNAPSHOT_PATH);
+        assert_eq!(fs::read(dir.join(batch::SNAPSHOT_PATH)).unwrap(), kept);
+        assert_eq!(descriptor.artifacts[0].sha256, crate::scip_raw::sha(&kept));
+        assert_eq!(descriptor.totals.covered_documents, 2);
+        assert_eq!(descriptor.completion, crate::scip_raw::Completion::Complete);
+        // An artifact with no repeat keeps its own path.
+        let (_, descriptor) = write_again(&world, &artifact("", &["src/a.js", "src/b.js"]));
+        assert_eq!(descriptor.artifacts[0].relative_path, batch::ARTIFACT_PATH);
     }
 
     fn write_again(world: &World, bytes: &[u8]) -> (PathBuf, Descriptor) {

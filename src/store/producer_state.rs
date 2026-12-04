@@ -209,6 +209,10 @@ pub struct RunRecord {
     /// `resident: backoff`. `None` when the run never tried one.
     #[serde(default)]
     pub resident: Option<String>,
+    /// The documents of an imported TypeScript run among the checkout's JavaScript and
+    /// TypeScript sources, with a low-coverage warning (#1511). `None` for other runs.
+    #[serde(default)]
+    pub coverage: Option<crate::producer_records::Coverage>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

@@ -19,6 +19,7 @@
 use super::profiles::{Generated, Omission, Rules};
 use super::settings::{Origin, Setting, Source, TsProject};
 use super::worktree::{RetainedInputs, RootInput};
+use crate::capture_records::{MAX_PROJECT_CONFIG_INPUTS, is_project_config_name};
 use crate::jsonc::parse_jsonc;
 use anyhow::Result;
 use serde_json::Value;
@@ -638,7 +639,7 @@ fn resolve_root(
                     "extends \"{specifier}\", which the checkout's node_modules does not hold ({reason}); the generated tsconfig.json replaces it"
                 );
                 rules.omit.push(Omission {
-                    path: root_path,
+                    path: root_path.into(),
                     reason: reason.clone(),
                 });
                 return Ok(Some(reason));
@@ -659,7 +660,7 @@ fn resolve_root(
         .map(String::as_str)
         .collect();
     rules.omit.push(Omission {
-        path: root_path,
+        path: root_path.into(),
         reason: format!(
             "extends {}, supplied from the checkout's node_modules; a copy with extends rewritten to the supplied files is generated",
             packages
@@ -730,7 +731,7 @@ pub fn apply(
             for path in [TSCONFIG, JSCONFIG] {
                 if find(path).is_some() {
                     rules.omit.push(Omission {
-                        path,
+                        path: path.into(),
                         reason: format!(
                             "--ts-project generated: the generated tsconfig.json is used instead of the root {path}"
                         ),
@@ -757,7 +758,7 @@ pub fn apply(
                 && !extends_root(&root.bytes, JSCONFIG)
             {
                 rules.omit.push(Omission {
-                    path: JSCONFIG,
+                    path: JSCONFIG.into(),
                     reason: "--ts-project tsconfig.json: the root jsconfig.json is not used".into(),
                 });
             }
@@ -774,7 +775,7 @@ pub fn apply(
             let root = find(JSCONFIG).ok_or_else(|| missing(JSCONFIG))?;
             if find(TSCONFIG).is_some() {
                 rules.omit.push(Omission {
-                    path: TSCONFIG,
+                    path: TSCONFIG.into(),
                     reason: "--ts-project jsconfig.json: a generated tsconfig.json extending the root jsconfig.json replaces it".into(),
                 });
             }
@@ -807,13 +808,15 @@ pub const MAX_REFERENCES: usize = 64;
 
 /// The `typescript.projectReferences` setting (#717): the project configs scip-typescript
 /// reaches through `references` from the chosen root `tsconfig.json`, followed as it follows
-/// them (each reference names a directory holding a `tsconfig.json`, or that file). Every
-/// config reached must be a retained input, which capture retains above JavaScript and
-/// TypeScript sources, so the worktree holds it and the plan hashes it; scip-typescript would
-/// otherwise skip a missing one silently. A reference that leaves the checkout, names another
-/// file name, or reaches a config that is not retained, a malformed `references`, a
+/// them (each reference names a directory holding a `tsconfig.json`, or a `.json` file).
+/// Every config reached must be a retained input, which capture retains above JavaScript and
+/// TypeScript sources (`tsconfig.json` and, #1511, `tsconfig.<name>.json` such as Angular's
+/// `tsconfig.app.json`), so the worktree holds it and the plan hashes it; scip-typescript
+/// would otherwise skip a missing one silently. A reference that leaves the checkout, names
+/// another file name, or reaches a config that is not retained, a malformed `references`, a
 /// referenced config with a package `extends` (only the root's is supplied, #799), and more
-/// than [`MAX_REFERENCES`] configs are the typed refusal.
+/// than [`MAX_REFERENCES`] configs are the typed refusal. The count bounds the walk's depth
+/// too: each config is followed once.
 pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting> {
     let name = "typescript.projectReferences";
     let none = |detail: &str| Setting {
@@ -885,9 +888,10 @@ pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting>
                     refuse(format!("{path} references {shown:?}, outside the checkout"))
                 })?;
             let target = if joined.ends_with(".json") {
-                if joined != TSCONFIG && !joined.ends_with("/tsconfig.json") {
+                let file = joined.rsplit('/').next().unwrap_or(&joined);
+                if file != TSCONFIG && !is_project_config_name(file) {
                     return Err(refuse(format!(
-                        "{path} references {shown:?}, a config not named tsconfig.json, which capture does not retain"
+                        "{path} references {shown:?}, a config not named tsconfig.json or tsconfig.<name>.json, which capture does not retain"
                     )));
                 }
                 joined
@@ -901,7 +905,7 @@ pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting>
             }
             let Some(referenced) = find(&target) else {
                 return Err(refuse(format!(
-                    "{path} references {shown:?}, but capture retained no {target}: a nested tsconfig.json is retained only above JavaScript or TypeScript sources"
+                    "{path} references {shown:?}, but capture retained no {target}: a nested tsconfig.json or tsconfig.<name>.json is retained only above JavaScript or TypeScript sources, and at most {MAX_PROJECT_CONFIG_INPUTS} tsconfig.<name>.json files are"
                 )));
             };
             if seen.len() > MAX_REFERENCES + 1 {
@@ -925,4 +929,228 @@ pub fn references(inputs: &RetainedInputs, project: &Setting) -> Result<Setting>
         detail: "references of the root tsconfig.json, followed as scip-typescript follows them"
             .into(),
     })
+}
+
+/// The `include` pattern a files-only project is widened with: TypeScript's own default
+/// `include`, every source under the config's directory that its options admit.
+pub const COVER_PATTERN: &str = "**/*";
+
+/// Widen every followed project that lists entry files (#1511). scip-typescript indexes only
+/// the files a config names (`files` and `include` matches), not the files they import, so a
+/// project with a non-empty `files` of its own, such as Angular's `tsconfig.app.json`
+/// (`files: ["src/main.ts"]`, `include: ["src/**/*.d.ts"]`), would index its entry files and
+/// leave everything they reach without evidence. Such a config is replaced in the worktree by
+/// a copy that also includes [`COVER_PATTERN`]: its own `include`, or the one it inherits
+/// through a relative `extends` (rebased as TypeScript rebases it), plus every source under
+/// its directory. Its compiler options, `files`, `exclude`, `extends` and `references` are
+/// kept, so its `exclude` still applies and its program's options are unchanged. The plan
+/// lists the config under `omitted` and the copy under `generatedConfig`.
+///
+/// Projects are the chosen root `tsconfig.json` and the configs `references` reaches; a
+/// `jsconfig.json` or generated project is left alone. A `files` or `include` that is not an
+/// array of strings is the typed refusal, as TypeScript would not load the project.
+pub fn cover_entry_projects(
+    rules: &mut Rules,
+    inputs: &RetainedInputs,
+    project: &Setting,
+    references: &Setting,
+) -> Result<()> {
+    if project.value.as_str() != Some(TSCONFIG) {
+        return Ok(());
+    }
+    let mut projects = vec![TSCONFIG.to_owned()];
+    projects.extend(
+        references
+            .value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    let refuse = |reason: String| anyhow::anyhow!("{CONFIG_UNRESOLVED}: {reason}");
+    for path in projects {
+        let worktree_path = format!("worktree/{path}");
+        let bytes = match rules
+            .generated
+            .iter()
+            .find(|file| file.path == worktree_path && !file.default_only)
+        {
+            Some(file) => file.bytes.clone(),
+            None => match inputs.config.iter().find(|file| file.path == path) {
+                Some(file) => file.bytes.clone(),
+                None => continue,
+            },
+        };
+        let Some(mut config) = parse_jsonc(&bytes).filter(Value::is_object) else {
+            return Err(refuse(format!("{path} is not a JSON object")));
+        };
+        let entries = match config.get("files") {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(items)) => items.len(),
+            Some(_) => return Err(refuse(format!("{path}: files is not an array"))),
+        };
+        if entries == 0 {
+            continue;
+        }
+        let mut include = match config.get("include") {
+            None | Some(Value::Null) => {
+                let mut walk = IncludeWalk {
+                    inputs,
+                    rules,
+                    reading: vec![path.clone()],
+                    reads: 0,
+                };
+                walk.inherited(&path, &config)
+                    .map_err(|reason| refuse(format!("{path}: {reason}")))?
+                    .unwrap_or_default()
+            }
+            Some(own) => strings(own)
+                .ok_or_else(|| refuse(format!("{path}: include is not an array of strings")))?,
+        };
+        if !include.iter().any(|pattern| pattern == COVER_PATTERN) {
+            include.push(COVER_PATTERN.to_owned());
+        }
+        config["include"] = Value::from(include);
+        let reason = format!(
+            "lists entry files (files), and scip-typescript indexes only the files a config names, not the files they import: a copy that also includes \"{COVER_PATTERN}\" is generated"
+        );
+        match rules.omit.iter_mut().find(|omission| omission.path == path) {
+            Some(omission) => omission.reason = format!("{}; it {reason}", omission.reason),
+            None => rules.omit.push(Omission {
+                path: path.clone().into(),
+                reason: format!("it {reason}"),
+            }),
+        }
+        rules.generated.retain(|file| file.path != worktree_path);
+        rules.generated.push(Generated {
+            path: worktree_path,
+            bytes: serde_json::to_vec(&config)?,
+            default_only: false,
+        });
+    }
+    Ok(())
+}
+
+/// The strings of a JSON array of strings.
+fn strings(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The `include` a config inherits through relative `extends`, read from the retained
+/// configs and the files the plan supplies (#799), at most [`MAX_CHAIN_FILES`] of them.
+struct IncludeWalk<'a> {
+    inputs: &'a RetainedInputs,
+    rules: &'a Rules,
+    /// Configs still being read, so a cycle is refused instead of followed.
+    reading: Vec<String>,
+    reads: usize,
+}
+
+impl IncludeWalk<'_> {
+    /// The bytes of the config at checkout-relative `path`, as the worktree holds it: a file
+    /// the plan generates in its place, else the retained one. A default-only generated file
+    /// gives way to a retained one, so it is never a base here.
+    fn bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let worktree_path = format!("worktree/{path}");
+        if let Some(file) = self
+            .rules
+            .generated
+            .iter()
+            .find(|file| file.path == worktree_path && !file.default_only)
+        {
+            return Some(file.bytes.clone());
+        }
+        self.inputs
+            .config
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.bytes.clone())
+    }
+
+    /// The `include` the config at `path` inherits, rebased to its directory. TypeScript
+    /// applies an `extends` list in order, so a later base's `include` wins. A base the
+    /// worktree does not hold is skipped: TypeScript does not load that project.
+    fn inherited(&mut self, path: &str, config: &Value) -> Result<Option<Vec<String>>, String> {
+        let extends = extends_of(config).map_err(|failure| match failure {
+            Failure::Invalid(reason) | Failure::Missing(reason) => reason,
+        })?;
+        for specifier in extends.iter().rev() {
+            if !is_path(specifier) || specifier.starts_with('/') {
+                continue;
+            }
+            let Some(joined) = join(parent(path), specifier) else {
+                continue;
+            };
+            let candidates = if joined.ends_with(".json") {
+                vec![joined]
+            } else {
+                vec![joined.clone(), format!("{joined}.json")]
+            };
+            let Some((base, bytes)) = candidates
+                .into_iter()
+                .find_map(|candidate| self.bytes(&candidate).map(|bytes| (candidate, bytes)))
+            else {
+                continue;
+            };
+            if self.reading.contains(&base) {
+                return Err(format!("{base} extends itself"));
+            }
+            self.reads += 1;
+            if self.reads > MAX_CHAIN_FILES {
+                return Err(format!(
+                    "the extends chain reads more than {MAX_CHAIN_FILES} files"
+                ));
+            }
+            let base_config = parse_jsonc(&bytes)
+                .filter(Value::is_object)
+                .ok_or_else(|| format!("{base} is not a JSON object"))?;
+            let found = match base_config.get("include") {
+                None | Some(Value::Null) => {
+                    self.reading.push(base.clone());
+                    let found = self.inherited(&base, &base_config)?;
+                    self.reading.pop();
+                    found.map(|patterns| {
+                        patterns
+                            .iter()
+                            .map(|pattern| rebase(pattern, parent(path), parent(&base)))
+                            .collect()
+                    })
+                }
+                Some(own) => Some(
+                    strings(own)
+                        .ok_or_else(|| format!("{base}: include is not an array of strings"))?
+                        .iter()
+                        .map(|pattern| rebase(pattern, parent(path), parent(&base)))
+                        .collect(),
+                ),
+            };
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `pattern`, relative to the directory `to`, rewritten relative to the directory `from`, as
+/// TypeScript rebases an inherited `include`. Rooted and `${configDir}` patterns are kept.
+fn rebase(pattern: &str, from: &str, to: &str) -> String {
+    if pattern.starts_with('/') || pattern.starts_with("${configDir}") {
+        return pattern.to_owned();
+    }
+    let from: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
+    let to: Vec<&str> = to.split('/').filter(|part| !part.is_empty()).collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts = vec![".."; from.len() - common];
+    parts.extend(&to[common..]);
+    if parts.is_empty() {
+        pattern.to_owned()
+    } else {
+        format!("{}/{pattern}", parts.join("/"))
+    }
 }

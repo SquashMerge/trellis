@@ -1,0 +1,16 @@
+{
+  // A solution-style root, as the Angular CLI writes it: no files of its own, and one
+  // referenced project per build target (#1511).
+  "compileOnSave": false,
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "es2020",
+    "moduleResolution": "node",
+    "experimentalDecorators": true,
+    "strict": true,
+    "baseUrl": "./",
+    "paths": { "@app/*": ["src/app/*"] },
+  },
+  "files": [],
+  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.spec.json" }],
+}

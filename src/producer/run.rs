@@ -318,6 +318,8 @@ struct Finish {
     error_code: Option<String>,
     import: Option<ImportOutcome>,
     diagnostics: Option<Diagnostics>,
+    /// An imported TypeScript run's coverage (#1511).
+    coverage: Option<crate::producer_records::Coverage>,
 }
 
 impl Finish {
@@ -328,6 +330,7 @@ impl Finish {
             error_code: Some(code.into()),
             import: None,
             diagnostics: None,
+            coverage: None,
         }
     }
 
@@ -543,6 +546,7 @@ impl Run<'_> {
                 ),
                 import: None,
                 diagnostics: None,
+                coverage: None,
             },
             _ => Finish {
                 state: RunState::Cancelled,
@@ -550,6 +554,7 @@ impl Run<'_> {
                 error_code: Some("cancelled".to_owned()),
                 import: None,
                 diagnostics: None,
+                coverage: None,
             },
         };
         match diagnostics {
@@ -1572,6 +1577,15 @@ impl Run<'_> {
                 error_code: None,
                 import: Some(imported),
                 diagnostics,
+                coverage: (row.target
+                    == profiles::Target::Real(super::ProducerName::ScipTypescript))
+                .then(|| {
+                    crate::producer_records::Coverage::of(
+                        written.documents,
+                        written.sources,
+                        &typescript_config(&prepared.settings),
+                    )
+                }),
             }
         } else {
             let code = imported
@@ -1823,6 +1837,7 @@ impl ProducerOwner {
             origin: active.origin,
             settings_sha256: Some(plan::settings_sha256(&prepared.settings)),
             resident: None,
+            coverage: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
         // activation) never takes it for a crash leftover (#1239).
@@ -1879,6 +1894,7 @@ impl ProducerOwner {
             record.process = None;
             record.diagnostics = finish.diagnostics.clone();
             record.failure = failure.clone();
+            record.coverage = finish.coverage.clone();
             if let Some(imported) = &finish.import {
                 record.request_id = Some(imported.request_id.clone());
             }
@@ -1917,7 +1933,42 @@ impl ProducerOwner {
             })),
             "diagnostics": finish.diagnostics,
             "failure": failure,
+            "coverage": finish.coverage,
         }))
+    }
+}
+
+/// The project configs a scip-typescript run used, from its settings (#1511): the root
+/// project and the configs its `references` reach.
+fn typescript_config(settings: &[super::settings::Setting]) -> String {
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| setting.value.clone())
+    };
+    let project = value("typescript.project")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let project = if project == "generated" {
+        "the generated tsconfig.json".to_owned()
+    } else {
+        project
+    };
+    let references: Vec<String> = value("typescript.projectReferences")
+        .and_then(|value| {
+            value.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if references.is_empty() {
+        format!("{project}, with no project references")
+    } else {
+        format!("{project}, referencing {}", references.join(", "))
     }
 }
 
