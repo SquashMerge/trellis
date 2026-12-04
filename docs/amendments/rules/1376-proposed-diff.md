@@ -110,6 +110,23 @@ The answer is the #1373 answer, with these differences:
 
 The CLI fails when `new` is not empty, as it does for any diff.
 
+## Limitations
+
+- **Ignored new paths.** A new path is evaluated as indexing would admit it, without the
+  checkout's `.gitignore` and `.ignore` files, so a path Git would ignore is still
+  evaluated. The answer says so.
+- **Newly captured manifests.** Capture keeps a nested manifest only when its directory holds
+  a source of its language. An added source can therefore make a manifest that the head did
+  not capture captured once the change is applied, and the overlay, which reads no disk,
+  does not see it. The proposal is evaluated without that manifest.
+- **The stored total.** The overlay's proposed bytes, at most 8 MiB, are not charged again
+  against Read A's 2 GiB stored-input total. A head within 8 MiB of that total could give a
+  proposal an answer where the applied change would be refused.
+- **Edits are full builds too.** Every proposal, an edit of existing files included, is one
+  full core build (see [Computation and limits](#computation-and-limits)). It is not routed
+  through the incremental planner, whose second read selects semantic rows from the index.
+  This is accepted until measurements call for it (owner, 2026-12-04).
+
 ## Computation and limits
 
 - **The owner builds it.** The checkout's Architecture owner builds the proposal's core, after
