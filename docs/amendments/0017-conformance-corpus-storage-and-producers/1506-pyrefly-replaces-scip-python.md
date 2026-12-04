@@ -30,7 +30,8 @@
 
 3. **Install.** The row's `installMethod` is the release URL with `{asset}` for the host
    target's asset. `trellis producer install pyrefly` fetches it with `curl` (https only,
-   bounded) into a private directory beside `~/.local/bin`, extracts `pyrefly` with `tar`,
+   bounded) into a private directory beside `~/.local/bin`, extracts `pyrefly` with `tar`
+   (which needs `gzip` on the PATH; a missing one is `prerequisite_missing`),
    and moves it to `~/.local/bin/pyrefly` only when its SHA-256 is the host target's pin; any
    other bytes install nothing (`install_failed`). Python needs no Node.
 4. **What its artifacts carry.** Pyrefly names its SCIP writer `scip-pyrefly` in
@@ -49,14 +50,22 @@
    documents share symbols and their module marker names no document; admission would exclude
    them. The plan passes `--module-names` with a generated file that names each such source by
    its path as a dotted name, which is what scip-python named it and what the Python marker rule
-   expects. No import can spell these names. The marker rule is unchanged.
+   expects. It maps a source only when a path component is not a syntactic identifier, so no
+   module importable from any root can have the name, and never one with a `.` inside a
+   component, whose dotted name is ambiguous, nor a name two sources would share; those stay
+   Pyrefly's, and their documents are excluded as before. The marker rule is unchanged.
 6. **Generation.** A Trellis run observes `producerVersion` and `producerExecutable`, with no
    runtime, as for scip-java and rust-analyzer; Amendment 8's recorded version applies to it.
 7. **Exit status.** `pyrefly check` exits 1 after writing its index when the check finds type
    errors. A run that exits 1 is a success only when the index exists and names a document;
    Pyrefly also exits 1 on an error of its own, which leaves no index or only its metadata, and
    that is `producer_failed`. Every other non-zero exit is `producer_failed`, as before.
-8. **scip-python is retired.** Its hardware-profile row, producer id, install command and
+8. **Accepted gap.** On a 1,100-file project Pyrefly admits more internal and external uses
+   than scip-python and leaves far fewer unresolved, but resolves 2.9% fewer internal calls,
+   because it cannot resolve imports of an uninstalled uv workspace member; the owner accepted
+   that gap on 2026-12-04, with the follow-up in
+   [#1516](https://github.com/SquashMerge/trellis/issues/1516).
+9. **scip-python is retired.** Its hardware-profile row, producer id, install command and
    profile rows are removed. Pre-release, nothing is migrated: Python evidence is produced by
    Pyrefly from the next run, and a `producers.toml` table for `scip-python` names an unknown
    producer.
