@@ -321,11 +321,9 @@ mod tests {
             .iter()
             .find(|doc| doc.key.path == "src/lib.rs")
             .unwrap();
-        let mut parser = crate::measured_parse::parser();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .unwrap();
-        let tree = parser.parse(&doc.file.text, None).unwrap();
+        // The tree the references build parses for it.
+        let unparsed = snapshot.unparsed.contains(&doc.key);
+        let (tree, _) = crate::references::syntax(doc, unparsed, &mut || Ok(())).unwrap();
         let mut work = Work::new(crate::references::work::reference_limit(1, text.len()));
         let sites = super::super::extract(doc, &tree, &mut work, &mut || Ok(())).unwrap();
         (sites, work.used)
