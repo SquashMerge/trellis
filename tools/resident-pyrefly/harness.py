@@ -58,6 +58,7 @@ sys.path.insert(0, str(HERE))
 sys.path.append(str(HERE.parent / "resident-ra"))
 import scip_read  # noqa: E402
 import edits as edit_gen  # noqa: E402
+import python_plan  # noqa: E402
 
 HARNESS_VERSION = 1
 CANCEL_GRACE = 2.0
@@ -72,36 +73,10 @@ ROOT_CONFIGS = ("pyproject.toml", "setup.cfg", "pyrightconfig.json", "uv.lock", 
 PROJECT_NAME, PROJECT_VERSION = "trellis-workspace", "0"
 PROJECT_CONFIG = b"# Written by Trellis: the checkout supplies no pyproject.toml to this Pyrefly run.\n"
 MODULE_NAMES = "producer-config/pyrefly-module-names.json"
-PYTHON_KEYWORDS = {
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
-    "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 
 
 class HarnessError(Exception):
     """A failure that ends a corpus: a timeout, a dead driver, a malformed or unexpected reply."""
-
-
-def unimportable_module_name(path):
-    """The dotted name #1506 gives a source no import can name (`settings::
-    unimportable_module_name`), or None."""
-    if path.endswith(".pyi"):
-        stem = path[:-4]
-    elif path.endswith(".py"):
-        stem = path[:-3]
-    else:
-        return None
-    parts = stem.split("/")
-    if parts[-1] == "__init__":
-        parts.pop()
-
-    def identifier(part):
-        return (part[:1].isascii() and (part[:1].isalpha() or part[:1] == "_")
-                and all(c.isascii() and (c.isalnum() or c == "_") for c in part)
-                and part not in PYTHON_KEYWORDS)
-    if parts and all(part.isascii() for part in parts) and not all(identifier(p) for p in parts):
-        return ".".join(parts)
-    return None
 
 
 def tree_rss_kib(pid):
@@ -283,16 +258,17 @@ class Corpus:
         print("FAIL {0}: {1}".format(self.name, what), flush=True)
 
     def check_args(self):
-        """The batch row's check arguments for the tree as it is now (#1506)."""
+        """The batch row's check arguments for the tree as it is now (#1506): its module roots
+        as `--search-path`, with Pyrefly's heuristics off, and its module names."""
         args = ["--config", "pyproject.toml", "--report-scip-project-name", PROJECT_NAME,
                 "--report-scip-project-version", PROJECT_VERSION, "--skip-interpreter-query",
-                "--output-format", "omit-errors", "--summary=none"]
-        names = {}
-        for path in self.worktree.rglob("*.py"):
-            relative = str(path.relative_to(self.worktree))
-            name = unimportable_module_name(relative)
-            if name:
-                names[relative] = name
+                "--output-format", "omit-errors", "--summary=none",
+                "--disable-search-path-heuristics=true"]
+        paths = sorted(str(p.relative_to(self.worktree)) for p in self.worktree.rglob("*.py"))
+        pyproject = self.worktree / "pyproject.toml"
+        search, names = python_plan.plan(paths, pyproject.read_bytes() if pyproject.is_file() else None)
+        for root in search:
+            args += ["--search-path", root]
         if names:
             target = self.server / MODULE_NAMES
             target.parent.mkdir(parents=True, exist_ok=True)

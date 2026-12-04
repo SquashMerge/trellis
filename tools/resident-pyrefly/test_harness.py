@@ -1,6 +1,6 @@
 """The resident Pyrefly harness fails closed (#1508): delta checks never pass on a missing
 comparison, a document whose admitted evidence changed outside a delta fails while a
-presentation-only change is recorded, the batch row's module names are reproduced, and the edit
+presentation-only change is recorded, the batch row's module roots and names are reproduced, and the edit
 generator gives valid, seeded steps. Run with
 `python3 -m unittest discover -s tools/resident-pyrefly -p 'test_*.py'`."""
 import ast
@@ -13,6 +13,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 import edits  # noqa: E402
+import python_plan  # noqa: E402
 
 
 def varint(n):
@@ -86,15 +87,47 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(corpus.record["failures"])
 
 
-class ModuleNameTests(unittest.TestCase):
-    """The same names as #1506's `settings::unimportable_module_name`."""
+class PlanTests(unittest.TestCase):
+    """The batch row's roots and module names, as `settings_tests` pins them for the plan."""
 
-    def test_unimportable_paths_get_their_dotted_path(self):
-        self.assertEqual(harness.unimportable_module_name("tools/verify-61-gate.py"), "tools.verify-61-gate")
-        self.assertEqual(harness.unimportable_module_name("a/class/b.py"), "a.class.b")
-        self.assertEqual(harness.unimportable_module_name("x-y/__init__.py"), "x-y")
-        for path in ("pkg/core.py", "pkg/__init__.py", "README.md", "_p/m2.py"):
-            self.assertIsNone(harness.unimportable_module_name(path), path)
+    def names(self, paths, pyproject=None):
+        return python_plan.plan(paths, pyproject)[1]
+
+    def ambiguous(self, names, path):
+        return names.get(path) == python_plan.ambiguous_module_name(path) and "/" in names[path]
+
+    def test_module_names_never_alias_a_module(self):
+        found = self.names(["pkg/foo.bar.py", "pkg/foo/bar.py", "pkg/foo/__init__.py"])
+        self.assertTrue(self.ambiguous(found, "pkg/foo.bar.py"), found)
+        self.assertEqual(len(found), 1)
+        found = self.names(["a/b.c-d.py", "a/b/c-d.py"])
+        self.assertTrue(self.ambiguous(found, "a/b.c-d.py") and self.ambiguous(found, "a/b/c-d.py"))
+        found = self.names(["x-y.py", "x-y.pyi", "z-w.py", "z-w/__init__.py", "q-r/s.py", "2024/report.py"])
+        self.assertEqual((found["x-y.py"], found["x-y.pyi"]), ("x-y", "x-y"))
+        self.assertTrue(self.ambiguous(found, "z-w.py") and self.ambiguous(found, "z-w/__init__.py"))
+        self.assertEqual((found["q-r/s.py"], found["2024/report.py"]), ("q-r.s", "2024.report"))
+        found = self.names(["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py", "src/__init__.py", "src/my-tool/x.py"])
+        self.assertTrue(self.ambiguous(found, "src/pkg/a.py") and self.ambiguous(found, "pkg/a.py"))
+        self.assertNotIn("src/pkg/b.py", found)
+        self.assertEqual((found["src/__init__.py"], found["src/my-tool/x.py"]), ("src", "src.my-tool.x"))
+        found = self.names(["src/keep.py", "src/foo.bar.py", "foo/__init__.py", "foo/bar.py"])
+        self.assertTrue(self.ambiguous(found, "src/foo.bar.py"))
+        self.assertEqual(len(found), 1)
+        src = b'[tool.setuptools]\npackage-dir = { "" = "src" }\n'
+        found = self.names(["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py"], src)
+        self.assertTrue(self.ambiguous(found, "src/pkg/a.py") and self.ambiguous(found, "pkg/a.py"))
+        self.assertNotIn("src/pkg/b.py", found)
+
+    def test_search_paths_are_the_declared_roots_then_src_then_the_checkout(self):
+        pyproject = (b'[tool.uv.workspace]\nmembers = ["plugins/x", "empty"]\n'
+                     b'[tool.setuptools]\npackage-dir = { "" = "src" }\n')
+        search, _ = python_plan.plan(["src/pkg/a.py", "plugins/x/m/b.py", "tools/c.py"], pyproject)
+        self.assertEqual(search, ["plugins/x", "src", "."])
+        layout = b'[project]\nname = "layout"\n'
+        self.assertEqual(python_plan.plan(["src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py"], layout)[0],
+                         ["src", "."])
+        self.assertEqual(python_plan.plan(["src/mod.py"], layout)[0], ["src", "."])
+        self.assertEqual(python_plan.plan(["src/__init__.py", "src/my-tool/x.py"], layout)[0], ["."])
 
 
 class EditTests(unittest.TestCase):

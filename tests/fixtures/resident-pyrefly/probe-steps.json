@@ -291,6 +291,88 @@
   "expect": "delta"
  },
  {
+  "id": "src-layout-signature",
+  "kind": "src-layout",
+  "replace": {
+   "src/probe_src/core.py": [
+    [
+     "def scale(n: int) -> int:",
+     "def scale(n: int, k: int = 3) -> int:"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "a module rooted at the conventional src (--search-path src)"
+ },
+ {
+  "id": "src-layout-return",
+  "kind": "src-layout",
+  "replace": {
+   "src/probe_src/core.py": [
+    [
+     "def scale(n: int) -> int:",
+     "def scale(n: int) -> str:"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "below-src-unrooted",
+  "kind": "src-layout",
+  "replace": {
+   "src/my-tool/x.py": [
+    [
+     "VALUE = scale(2)",
+     "VALUE = scale(4)"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "a source below src that the src rule does not root: named from the checkout by --module-names"
+ },
+ {
+  "id": "ambiguous-identity",
+  "kind": "ambiguous",
+  "replace": {
+   "amb/foo.bar.py": [
+    [
+     "return \"dotted\"",
+     "return \"changed\""
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "amb/foo.bar.py meets the importable amb/foo/bar.py: its path-bound trellis-ambiguous identity"
+ },
+ {
+  "id": "ambiguous-sibling",
+  "kind": "ambiguous",
+  "replace": {
+   "amb/foo/bar.py": [
+    [
+     "def bar_value() -> int:",
+     "def bar_value() -> str:"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "the importable one keeps the module name; its user re-solves"
+ },
+ {
+  "id": "unimportable-tool",
+  "kind": "module-names",
+  "replace": {
+   "tools/run-me.py": [
+    [
+     "make(1)",
+     "make(2)"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
   "id": "add-file",
   "kind": "file-set",
   "add": {
