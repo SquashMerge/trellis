@@ -28,8 +28,8 @@ pub enum ProducerName {
     ScipJava,
     #[serde(rename = "scip-typescript")]
     ScipTypescript,
-    #[serde(rename = "scip-python")]
-    ScipPython,
+    #[serde(rename = "pyrefly")]
+    Pyrefly,
     #[serde(rename = "rust-analyzer")]
     RustAnalyzer,
 }
@@ -38,7 +38,7 @@ impl ProducerName {
     pub const ALL: [Self; 4] = [
         Self::ScipJava,
         Self::ScipTypescript,
-        Self::ScipPython,
+        Self::Pyrefly,
         Self::RustAnalyzer,
     ];
 
@@ -46,7 +46,7 @@ impl ProducerName {
         match self {
             Self::ScipJava => "scip-java",
             Self::ScipTypescript => "scip-typescript",
-            Self::ScipPython => "scip-python",
+            Self::Pyrefly => "pyrefly",
             Self::RustAnalyzer => "rust-analyzer",
         }
     }
@@ -188,6 +188,23 @@ pub struct Generated {
 pub const SCIP_TYPESCRIPT_TSCONFIG: &[u8] =
     br#"{"compilerOptions":{"allowJs":true,"jsx":"preserve","target":"es2022","module":"commonjs"}}"#;
 
+/// The `pyproject.toml` a Pyrefly run is configured by when the worktree has none (#1506): in
+/// the restricted profile, which omits the checkout's, or in a checkout without one. Pyrefly
+/// runs with `--config pyproject.toml`, so it never searches the run directory's ancestors for a
+/// configuration; without a `[tool.pyrefly]` table this file only marks the project root, and
+/// Pyrefly configures the project as it does an unconfigured one.
+pub const PYREFLY_PROJECT_CONFIG: &[u8] =
+    b"# Written by Trellis: the checkout supplies no pyproject.toml to this Pyrefly run.\n";
+
+/// The worktree's `pyproject.toml` when the run supplies none.
+fn pyrefly_project_config() -> Generated {
+    Generated {
+        path: "worktree/pyproject.toml".into(),
+        bytes: PYREFLY_PROJECT_CONFIG.to_vec(),
+        default_only: true,
+    }
+}
+
 /// A captured root input the row leaves out of the worktree. A `path` of `*/name` leaves out
 /// every nested input of that file name.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -246,19 +263,21 @@ pub fn rules(row: &Row) -> Rules {
             }],
             args: Vec::new(),
         },
-        (Target::Real(ProducerName::ScipPython), TrustProfile::Restricted) => Rules {
+        (Target::Real(ProducerName::Pyrefly), TrustProfile::Restricted) => Rules {
             omit: ["pyproject.toml", "pyrightconfig.json"]
                 .map(|path| Omission {
                     path,
-                    reason: "a captured file that can configure the interpreter pyright uses"
+                    reason: "a captured file that can configure the environment and search \
+                             paths Pyrefly uses"
                         .into(),
                 })
                 .to_vec(),
-            generated: vec![Generated {
-                path: "producer-config/environment.json".into(),
-                bytes: b"[]".to_vec(),
-                default_only: false,
-            }],
+            generated: vec![pyrefly_project_config()],
+            args: Vec::new(),
+        },
+        (Target::Real(ProducerName::Pyrefly), TrustProfile::Trusted) => Rules {
+            omit: Vec::new(),
+            generated: vec![pyrefly_project_config()],
             args: Vec::new(),
         },
         (Target::Real(ProducerName::ScipTypescript), _) => Rules {

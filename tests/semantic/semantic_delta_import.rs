@@ -273,6 +273,7 @@ impl World {
             java_home: None,
             rustup: None,
             python3: None,
+            site_packages: None,
         };
         let pin = row.target.pin().unwrap();
         let delta = delta.map(|reemitted| {

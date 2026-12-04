@@ -1,4 +1,5 @@
-//! Real scip-typescript (JavaScript mode) and scip-python through the restricted profile.
+//! Real scip-typescript (JavaScript mode) and Pyrefly through the restricted profile, and Pyrefly
+//! through the trusted one.
 //! Each producer has a default variant that skips with `SKIP producer_unavailable: <reason>`
 //! when it is not provisioned (CI), and a strict `#[ignore]` variant that fails instead and
 //! prints an `E2E-EVIDENCE` line on pass. Nothing is installed.
@@ -15,7 +16,7 @@ const TYPESCRIPT: Case = Case {
     trust: "restricted",
 };
 const PYTHON: Case = Case {
-    producer: "scip-python",
+    producer: "pyrefly",
     fixture: "python",
     extension: "py",
     trust: "restricted",
@@ -214,14 +215,78 @@ fn scip_typescript_package_extends_restricted_end_to_end_strict() {
 }
 
 #[test]
-fn scip_python_restricted_end_to_end() {
+fn pyrefly_restricted_end_to_end() {
     real::run_case(&PYTHON, Availability::SkipIfUnavailable);
 }
 
 #[test]
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
-fn scip_python_restricted_end_to_end_strict() {
+fn pyrefly_restricted_end_to_end_strict() {
     assert!(real::run_case(&PYTHON, Availability::Required).is_some());
+}
+
+/// #1506: Pyrefly exits 1 when its check finds type errors, after writing the index. The run is
+/// done and imports that index.
+fn pyrefly_type_errors(availability: Availability) -> Option<String> {
+    let checkout = support::start_checkout(
+        |root| {
+            real::copy_tree(&real::fixture_dir("python"), root);
+            std::fs::write(
+                root.join("pkg/broken.py"),
+                "from pkg.a import greet\n\n\ndef answer() -> int:\n    return greet(undefined_name)\n",
+            )
+            .unwrap();
+        },
+        &[],
+    );
+    let plan = availability.resolve(
+        "pyrefly",
+        real::plan(&checkout, "pyrefly", "restricted", &[]),
+    )?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        "pyrefly",
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{}",
+            crate::child::failure(
+                format_args!("pyrefly run: no JSON on stdout ({error})"),
+                &output,
+                Some(&checkout.daemon_stderr()),
+            )
+        )
+    });
+    assert_eq!(reply["diagnostics"]["exit"]["code"], 1, "{reply}");
+    assert_eq!(reply["state"], "done", "{reply}");
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    let artifacts = reply["import"]["report"]["artifacts"].as_array().unwrap();
+    let covered: u64 = artifacts
+        .iter()
+        .filter_map(|a| a["documents"].as_u64())
+        .sum();
+    assert_eq!(covered, 4, "{reply}");
+    let line = format!(
+        "E2E-EVIDENCE producer=pyrefly trustProfile=restricted exit=1 state=done documents={covered}"
+    );
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn pyrefly_exit_one_with_an_index_is_done() {
+    pyrefly_type_errors(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn pyrefly_exit_one_with_an_index_is_done_strict() {
+    assert!(pyrefly_type_errors(Availability::Required).is_some());
 }
 
 #[test]
@@ -395,7 +460,7 @@ mod omitted_python_context {
             .graph_query(
                 &GraphQuery {
                     root_syntax_id: root.to_owned(),
-                    semantic_producer_id: Some("scip-python".into()),
+                    semantic_producer_id: Some("pyrefly".into()),
                     depth: 2,
                     max_nodes: 20,
                     max_calls: 20,
@@ -449,7 +514,7 @@ mod omitted_python_context {
         environment.insert("HOME".into(), json!(std::env::var("HOME").unwrap()));
         let request = plan::PlanRequest {
             version: 1,
-            producer: "scip-python".into(),
+            producer: "pyrefly".into(),
             trust_profile: TrustProfile::Restricted,
             limits: plan::LimitsRequest {
                 timeout_secs: plan::DEFAULT_TIMEOUT_SECS,
@@ -466,7 +531,7 @@ mod omitted_python_context {
                 let (_, reason) = error
                     .split_once("producer_unavailable: ")
                     .unwrap_or_else(|| panic!("plan failed without typed unavailability: {error}"));
-                availability.resolve("scip-python", Err(reason.to_owned()))?;
+                availability.resolve("pyrefly", Err(reason.to_owned()))?;
                 unreachable!("an unavailable required producer must fail, not continue");
             }
         };
@@ -490,14 +555,14 @@ mod omitted_python_context {
                 worktree::materialize(reader, &rules, &dir, &cancel)
             })
             .unwrap();
-        assert!(!dir.join("worktree/pyproject.toml").exists());
+        // The checkout's pyproject.toml is omitted; the generated one configures Pyrefly.
+        assert_eq!(
+            fs::read(dir.join("worktree/pyproject.toml")).unwrap(),
+            profiles::PYREFLY_PROJECT_CONFIG
+        );
         assert_eq!(
             fs::read(dir.join("worktree/requirements.txt")).unwrap(),
             requirements
-        );
-        assert_eq!(
-            fs::read(dir.join("producer-config/environment.json")).unwrap(),
-            b"[]"
         );
         for name in ["home", "tmp", "out", "logs"] {
             fs::DirBuilder::new()
@@ -530,7 +595,14 @@ mod omitted_python_context {
         )
         .unwrap();
         assert_eq!(outcome.ending, exec::Ending::Exited, "{outcome:?}");
-        assert_eq!(outcome.diagnostics.exit.code, Some(0), "{outcome:?}");
+        assert!(
+            outcome
+                .diagnostics
+                .exit
+                .code
+                .is_some_and(|code| profiles::exit_writes_index(&prepared.row, code)),
+            "{outcome:?}"
+        );
         let written = store
             .with_native_reader(captured, |reader| {
                 batch::write_batch(
@@ -657,7 +729,7 @@ mod omitted_python_context {
         assert_eq!(versions(&store, native), prior_versions);
         assert_eq!(current_native.1, prior_native.1);
         println!(
-            "B3-RED-READY real=scip-python trust=restricted facts={} samePythonVids=true omittedPyprojectChanged=true",
+            "B3-RED-READY real=pyrefly trust=restricted facts={} samePythonVids=true omittedPyprojectChanged=true",
             prior_semantic.provenance.len()
         );
         for coverage in prior_semantic
@@ -666,7 +738,7 @@ mod omitted_python_context {
             .filter(|coverage| coverage.selected)
         {
             let projection = store
-                .semantic_projection_at(native, "scip-python", "python", &coverage.document_path)
+                .semantic_projection_at(native, "pyrefly", "python", &coverage.document_path)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -741,7 +813,7 @@ mod omitted_python_context {
         let included = publish_native(&store, &options, &cancel);
         assert_eq!(versions(&store, included), prior_versions);
         let projection = store
-            .semantic_projection_at(included, "scip-python", "python", "pkg/b.py")
+            .semantic_projection_at(included, "pyrefly", "python", "pkg/b.py")
             .unwrap()
             .unwrap();
         assert_eq!(projection.semantic_status, SemanticStatus::CatchingUp);
@@ -760,33 +832,35 @@ mod omitted_python_context {
         );
         assert_eq!(
             store
-                .semantic_projection_at(native, "scip-python", "python", "pkg/b.py")
+                .semantic_projection_at(native, "pyrefly", "python", "pkg/b.py")
                 .unwrap()
                 .unwrap()
                 .semantic_status,
             SemanticStatus::OlderBasis
         );
         println!(
-            "E2E-EVIDENCE producer=scip-python trustProfile=restricted omitted=pyproject.toml included=requirements.txt basis={prior:?} native={native:?} olderBasis=true effectiveFreshness=possiblyStale includedChange=catchingUp"
+            "E2E-EVIDENCE producer=pyrefly trustProfile=restricted omitted=pyproject.toml included=requirements.txt basis={prior:?} native={native:?} olderBasis=true effectiveFreshness=possiblyStale includedChange=catchingUp"
         );
         Some(())
     }
 
     #[test]
-    fn scip_python_restricted_omitted_context_keeps_older_basis() {
+    fn pyrefly_restricted_omitted_context_keeps_older_basis() {
         run(Availability::SkipIfUnavailable);
     }
 
     #[test]
     #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
-    fn scip_python_restricted_omitted_context_keeps_older_basis_strict() {
+    fn pyrefly_restricted_omitted_context_keeps_older_basis_strict() {
         assert!(run(Availability::Required).is_some());
     }
 }
 
-/// #717: in the trusted profile the plan reads scip-python's `--project-name` and
-/// `--project-version` from the fixture's `pyproject.toml`, and the pinned scip-python names
-/// the fixture's own symbols with them. An override replaces the derived name.
+/// #717: in the trusted profile the plan reads Pyrefly's `--report-scip-project-name` and
+/// `--report-scip-project-version` from the fixture's `pyproject.toml`, and the pinned Pyrefly
+/// names the fixture's own symbols with them. An override replaces the derived name. #1506: an
+/// editable install of the checkout in the declared `python3`'s virtual environment, with a
+/// stale distribution version, does not rename them.
 mod python_project_settings {
     use super::{Availability, omitted_python_context::publish_native, real};
     use protobuf::Message;
@@ -806,9 +880,15 @@ mod python_project_settings {
         store::Store,
     };
 
-    /// The package prefix of the symbols scip-python gives the fixture's `pkg/a.py`, with the
-    /// plan's settings, or `None` after the typed skip.
-    fn package(availability: Availability, overrides: Overrides) -> Option<(String, Value)> {
+    /// The package prefixes of the symbols Pyrefly gives the fixture's `pkg/a.py` and of the
+    /// `greet` reference in `pkg/b.py`, with the plan's settings, or `None` after the typed skip.
+    /// With `editable`, the checkout holds a virtual environment with an editable install of
+    /// itself, whose `python3` the declared `PATH` names first.
+    fn package(
+        availability: Availability,
+        overrides: Overrides,
+        editable: bool,
+    ) -> Option<(String, String, Value)> {
         let temp = tempfile::Builder::new()
             .prefix("python-project-settings-")
             .tempdir_in("/tmp")
@@ -817,17 +897,24 @@ mod python_project_settings {
         fs::create_dir(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
         real::copy_tree(&real::fixture_dir("python"), &root);
+        if editable {
+            editable_install(&root);
+        }
         let store = Store::open_for_tests(&temp.path().join("state"), &root).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let captured = publish_native(&store, &IndexOptions::new(root.clone()), &cancel);
         let mut environment = serde_json::Map::new();
         for (name, value) in real::real_producer_env() {
+            let value = match name.as_str() {
+                "PATH" if editable => format!("{}:{value}", root.join(".venv/bin").display()),
+                _ => value,
+            };
             environment.insert(name, json!(value));
         }
         environment.insert("HOME".into(), json!(std::env::var("HOME").unwrap()));
         let request = plan::PlanRequest {
             version: 1,
-            producer: "scip-python".into(),
+            producer: "pyrefly".into(),
             trust_profile: TrustProfile::Trusted,
             limits: plan::LimitsRequest {
                 timeout_secs: plan::DEFAULT_TIMEOUT_SECS,
@@ -844,7 +931,7 @@ mod python_project_settings {
                 let (_, reason) = error
                     .split_once("producer_unavailable: ")
                     .unwrap_or_else(|| panic!("plan failed without typed unavailability: {error}"));
-                availability.resolve("scip-python", Err(reason.to_owned()))?;
+                availability.resolve("pyrefly", Err(reason.to_owned()))?;
                 unreachable!("an unavailable required producer must fail, not continue");
             }
         };
@@ -890,7 +977,14 @@ mod python_project_settings {
         )
         .unwrap();
         assert_eq!(outcome.ending, exec::Ending::Exited, "{outcome:?}");
-        assert_eq!(outcome.diagnostics.exit.code, Some(0), "{outcome:?}");
+        assert!(
+            outcome
+                .diagnostics
+                .exit
+                .code
+                .is_some_and(|code| profiles::exit_writes_index(&prepared.row, code)),
+            "{outcome:?}"
+        );
         let index = scip::types::Index::parse_from_bytes(
             &fs::read(dir.join(batch::ARTIFACT_PATH)).unwrap(),
         )
@@ -906,8 +1000,53 @@ mod python_project_settings {
             .map(|occurrence| occurrence.symbol.as_str())
             .find(|symbol| symbol.contains("`pkg.a`/"))
             .expect("a pkg.a symbol");
-        let package = symbol.split(' ').take(4).collect::<Vec<_>>().join(" ");
-        Some((package, planned))
+        let package = |symbol: &str| symbol.split(' ').take(4).collect::<Vec<_>>().join(" ");
+        let reference = index
+            .documents
+            .iter()
+            .find(|document| document.relative_path == "pkg/b.py")
+            .expect("pkg/b.py is indexed")
+            .occurrences
+            .iter()
+            .find(|occurrence| {
+                occurrence.symbol_roles & 1 == 0 && occurrence.symbol.ends_with("/greet().")
+            })
+            .expect("pkg/b.py references greet")
+            .symbol
+            .clone();
+        Some((package(symbol), package(&reference), planned))
+    }
+
+    /// A virtual environment in the checkout, as `pip install -e .` leaves it: a `.pth` that
+    /// puts the checkout on `sys.path`, and the project's distribution at a stale version
+    /// naming `pkg` as its top-level module. Its `python3` is never run.
+    fn editable_install(root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let venv = root.join(".venv");
+        let site = venv.join("lib/python3.12/site-packages");
+        let dist = site.join("trellis_producer_fixture_py-0.0.1.dist-info");
+        fs::create_dir_all(&dist).unwrap();
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "version_info = 3.12.4\n").unwrap();
+        let python = venv.join("bin/python3");
+        fs::write(&python, "#!/bin/sh\nexit 97\n").unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            site.join("_trellis_producer_fixture_py.pth"),
+            format!("{}\n", root.display()),
+        )
+        .unwrap();
+        fs::write(
+            dist.join("METADATA"),
+            "Metadata-Version: 2.1\nName: trellis-producer-fixture-py\nVersion: 0.0.1\n",
+        )
+        .unwrap();
+        fs::write(dist.join("top_level.txt"), "pkg\n").unwrap();
+        fs::write(
+            dist.join("RECORD"),
+            "_trellis_producer_fixture_py.pth,,\ntrellis_producer_fixture_py-0.0.1.dist-info/METADATA,,\n",
+        )
+        .unwrap();
     }
 
     fn setting<'a>(plan: &'a Value, name: &str) -> &'a Value {
@@ -920,7 +1059,7 @@ mod python_project_settings {
     }
 
     fn check(availability: Availability) -> Option<String> {
-        let (derived, plan) = package(availability, Overrides::default())?;
+        let (derived, _, plan) = package(availability, Overrides::default(), false)?;
         assert_eq!(setting(&plan, "python.projectName")["source"], "project");
         assert_eq!(
             setting(&plan, "python.projectName")["value"],
@@ -932,30 +1071,73 @@ mod python_project_settings {
             "scip-python python trellis-producer-fixture-py 1.0.0"
         );
         // Negative control: the override, not the file, names the package.
-        let (overridden, plan) = package(
+        let (overridden, _, plan) = package(
             availability,
             Overrides {
                 python_project_name: Some("given-name".into()),
                 ..Overrides::default()
             },
+            false,
         )?;
         assert_eq!(setting(&plan, "python.projectName")["source"], "override");
         assert_eq!(overridden, "scip-python python given-name 1.0.0");
         let line = format!(
-            "E2E-EVIDENCE producer=scip-python trustProfile=trusted derivedPackage={derived:?} overriddenPackage={overridden:?}"
+            "E2E-EVIDENCE producer=pyrefly trustProfile=trusted derivedPackage={derived:?} overriddenPackage={overridden:?}"
         );
         println!("{line}");
         Some(line)
     }
 
     #[test]
-    fn scip_python_trusted_uses_the_pyproject_project() {
+    fn pyrefly_trusted_uses_the_pyproject_project() {
         check(Availability::SkipIfUnavailable);
     }
 
     #[test]
     #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
-    fn scip_python_trusted_uses_the_pyproject_project_strict() {
+    fn pyrefly_trusted_uses_the_pyproject_project_strict() {
         assert!(check(Availability::Required).is_some());
+    }
+
+    /// #1506: the plan names the venv's site-packages and no interpreter is queried, so the
+    /// editable install's `.pth` is not followed: the definitions and the cross-module reference
+    /// name the project, not the stale installed distribution.
+    fn check_editable(availability: Availability) -> Option<String> {
+        let (defined, referenced, plan) = package(availability, Overrides::default(), true)?;
+        let argv = plan["command"]["argv"].as_array().unwrap();
+        let site = argv
+            .iter()
+            .position(|arg| arg == "--site-package-path")
+            .expect("the venv's site-packages is named");
+        assert!(
+            argv[site + 1]
+                .as_str()
+                .unwrap()
+                .ends_with("/.venv/lib/python3.12/site-packages"),
+            "{argv:?}"
+        );
+        assert!(
+            argv.contains(&json!("--skip-interpreter-query")),
+            "{argv:?}"
+        );
+        let project = "scip-python python trellis-producer-fixture-py 1.0.0";
+        assert_eq!(defined, project);
+        assert_eq!(referenced, project);
+        let line = format!(
+            "E2E-EVIDENCE producer=pyrefly trustProfile=trusted editableInstall=true definedPackage={defined:?} referencePackage={referenced:?}"
+        );
+        println!("{line}");
+        Some(line)
+    }
+
+    #[test]
+    fn pyrefly_editable_install_names_project_symbols_as_the_project() {
+        check_editable(Availability::SkipIfUnavailable);
+    }
+
+    #[test]
+    #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+    fn pyrefly_editable_install_names_project_symbols_as_the_project_strict() {
+        assert!(check_editable(Availability::Required).is_some());
     }
 }

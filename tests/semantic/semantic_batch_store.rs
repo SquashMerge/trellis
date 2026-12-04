@@ -3316,7 +3316,8 @@ fn empty_document_languages_bind_through_batch_publication_and_stored_rejoin() {
 }
 
 // These marker fields are copied from the real scip-typescript 0.4.0 and scip-python
-// 0.6.6 outputs diagnosed in #423. Both omit SymbolInformation.kind (numeric 0).
+// 0.6.6 outputs diagnosed in #423; Pyrefly writes the same Python marker (#1506). All omit
+// SymbolInformation.kind (numeric 0).
 fn real_module_marker_batch(language: &str) {
     let (files, a, b, marker_symbols) = match language {
         "javascript" => (
@@ -4441,7 +4442,7 @@ fn rust_whole_document_definition_of_a_non_module_kind_resolves_nothing() {
 fn python_whole_document_module_definition_binds_nothing() {
     let module = ("src/b.py", "def g(): pass\ndef h(): pass\n");
     let (join, _) = module_definition_join(
-        ("scip-python", "python"),
+        ("pyrefly", "python"),
         module,
         ("src/a.py", "import b\nb.g()\n"),
         "b",
@@ -6077,7 +6078,7 @@ fn each_head_selected_batch_keeps_its_capture_and_import_past_the_grace() {
     world.store.set_retention_clock_for_tests(1_001, 1);
     local_edit(&world, "src/D.js", "function later(){ }\n", &counts);
     world.store.set_retention_clock_for_tests(1_002, 2);
-    let mut fixture = world.fixture().reference("scip-python");
+    let mut fixture = world.fixture().reference("pyrefly");
     fixture.artifact("python", vec![DocSpec::new("src/C.py")]);
     let python = world.write(&fixture);
     world.publish(&python).unwrap();
@@ -6171,7 +6172,7 @@ fn a_reselected_batch_brings_its_pending_import_revision_back() {
         )
     });
     world.store.set_retention_clock_for_tests(1_000, 0);
-    let mut q = world.fixture().reference("scip-python");
+    let mut q = world.fixture().reference("pyrefly");
     q.artifact("python", vec![DocSpec::new("src/Q.py")]);
     world.publish(&world.write(&q)).unwrap();
     let captured = world.store.index_baseline().unwrap();
@@ -6239,7 +6240,7 @@ fn a_partly_released_import_revision_is_not_brought_back() {
         )
     });
     world.store.set_retention_clock_for_tests(1_000, 0);
-    let mut q = world.fixture().reference("scip-python");
+    let mut q = world.fixture().reference("pyrefly");
     q.artifact("python", vec![DocSpec::new("src/Q.py")]);
     world.publish(&world.write(&q)).unwrap();
     let (a, b) = definitions_docs();
@@ -9023,7 +9024,7 @@ fn python_direct_and_constructor_calls_expand_the_call_graph() {
         .symbol(&record, 7, &[])
         .symbol(&save, 26, &[])
         .symbol(&helper, 17, &[]);
-    let mut fixture = world.fixture().reference("scip-python");
+    let mut fixture = world.fixture().reference("pyrefly");
     fixture.artifact("python", vec![lib_doc, main_doc]);
     let descriptor = world.write(&fixture);
     let (pin, admitted, _) = world.publish(&descriptor).unwrap();

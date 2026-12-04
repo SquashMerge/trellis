@@ -166,6 +166,49 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
     Ok(scan)
 }
 
+/// Whether the index at `path` names a document: its top-level fields are read in order up to
+/// the first `Index.documents` field (2), skipping each other field's payload unread. A file
+/// that cannot be read, or whose top level is not well-formed up to there, names none.
+pub fn names_a_document(path: &Path) -> bool {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    fn varint(reader: &mut impl Read) -> Option<u64> {
+        let mut value = 0_u64;
+        for shift in (0..64).step_by(7) {
+            let mut byte = [0_u8];
+            reader.read_exact(&mut byte).ok()?;
+            value |= u64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    while let Some(tag) = varint(&mut reader) {
+        match (tag >> 3, tag & 7) {
+            (2, 2) => return true,
+            (_, 0) => {
+                if varint(&mut reader).is_none() {
+                    return false;
+                }
+            }
+            (_, 2) => {
+                let skipped = varint(&mut reader)
+                    .and_then(|len| i64::try_from(len).ok())
+                    .and_then(|len| reader.seek(SeekFrom::Current(len)).ok());
+                if skipped.is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The generation object a Trellis run records for its table row.
 pub fn run_generation(
     table: &GenerationTable,

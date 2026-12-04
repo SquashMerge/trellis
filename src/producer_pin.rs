@@ -224,7 +224,7 @@ pub fn producer_languages(producer_id: &str) -> Option<&'static [&'static str]> 
     match producer_id {
         "scip-java" => Some(&["java"]),
         "scip-typescript" => Some(&["javascript", "typescript"]),
-        "scip-python" => Some(&["python"]),
+        "pyrefly" => Some(&["python"]),
         "rust-analyzer" => Some(&["rust"]),
         _ => None,
     }
@@ -605,7 +605,7 @@ mod tests {
                 &["javascript", "typescript"][..],
                 vec![Language::Javascript, Language::Typescript],
             ),
-            ("scip-python", &["python"][..], vec![Language::Python]),
+            ("pyrefly", &["python"][..], vec![Language::Python]),
             ("rust-analyzer", &["rust"][..], vec![Language::Rust]),
         ] {
             let row = profile
@@ -664,9 +664,7 @@ mod tests {
         assert_eq!(mode.qualification.result, "passed");
         assert!(delta_qualified(&pin));
         // Another reference pin records none.
-        assert!(!delta_qualified(
-            &pinned_producer_by_id("scip-python").unwrap()
-        ));
+        assert!(!delta_qualified(&pinned_producer_by_id("pyrefly").unwrap()));
     }
 
     /// A native driver change ships only with a new harness record (#1419 A4, #1508 A4): a

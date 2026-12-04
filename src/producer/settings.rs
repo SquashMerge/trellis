@@ -9,9 +9,10 @@
 //! is analyzed. Nothing else is turned on: never all features, so a platform feature such as
 //! `metal` stays off. The workspace members are recorded with it.
 //!
-//! scip-python: `--project-name` and `--project-version` from the root `pyproject.toml` the
-//! way scip-python 0.6.6 infers them itself (`[project]`, then `[tool.poetry]` for a key
-//! `[project]` lacks), in the trusted profile, whose worktree holds that file.
+//! Pyrefly: `--report-scip-project-name` and `--report-scip-project-version` from the root
+//! `pyproject.toml` the way Pyrefly infers them itself (`[project]`, then `[tool.poetry]` for a
+//! key `[project]` lacks), else the root `setup.cfg`, in the trusted profile, whose worktree
+//! holds those files (#717, #1506).
 //!
 //! scip-java: the build tool scip-java 0.12.3 detects from the retained root build files and
 //! `lsif-java.json`, in the trusted profile; two build tools together are contradictory.
@@ -32,11 +33,23 @@ pub const MAX_FEATURES: usize = 256;
 const MAX_FEATURE_BYTES: usize = 128;
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const TARGET_TABLES: [&str; 4] = ["bin", "test", "bench", "example"];
-/// scip-python's `--project-name` when nothing else sets it.
+/// Pyrefly's `--report-scip-project-name` when nothing else sets it.
 pub const PYTHON_PROJECT_NAME: &str = "trellis-workspace";
-/// scip-python's `--project-version` when nothing else sets it; without one scip-python runs
-/// `git`, which is not on the child's `PATH`.
+/// Pyrefly's `--report-scip-project-version` when nothing else sets it, so the project's
+/// symbols name a version.
 pub const PYTHON_PROJECT_VERSION: &str = "0";
+/// The module names Pyrefly checks unimportable files under, under the run directory (#1506).
+pub const PYREFLY_MODULE_NAMES: &str = "producer-config/pyrefly-module-names.json";
+/// Python's keywords: a path component spelling one cannot be imported.
+const PYTHON_KEYWORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+/// The Pyrefly flags the two Python settings are passed as.
+pub const PYTHON_PROJECT_NAME_FLAG: &str = "--report-scip-project-name";
+pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
 const PYPROJECT: &str = "pyproject.toml";
 const SETUP_CFG: &str = "setup.cfg";
 const MAX_PYTHON_VALUE_BYTES: usize = 256;
@@ -131,11 +144,11 @@ impl Overrides {
                 "invalid_request: typescriptProject applies to scip-typescript only"
             );
         }
-        let python = producer == super::ProducerName::ScipPython.as_str();
+        let python = producer == super::ProducerName::Pyrefly.as_str();
         if let Some(name) = &self.python_project_name {
             ensure!(
                 python,
-                "invalid_request: pythonProjectName applies to scip-python only"
+                "invalid_request: pythonProjectName applies to pyrefly only"
             );
             ensure!(
                 valid_python_name(name),
@@ -145,7 +158,7 @@ impl Overrides {
         if let Some(version) = &self.python_project_version {
             ensure!(
                 python,
-                "invalid_request: pythonProjectVersion applies to scip-python only"
+                "invalid_request: pythonProjectVersion applies to pyrefly only"
             );
             ensure!(
                 valid_python_version(version),
@@ -693,9 +706,9 @@ pub fn valid_python_version(version: &str) -> bool {
         && matches(version.to_ascii_lowercase().as_bytes(), 0, &VERSION_PARTS)
 }
 
-/// `key` of the root `pyproject.toml` as scip-python 0.6.6 infers it: `[project]`'s, else
+/// `key` of the root `pyproject.toml` as Pyrefly infers it: `[project]`'s, else
 /// `[tool.poetry]`'s when `[project]` has no such key, with the section it came from. Where
-/// scip-python silently drops a value that is not a string, this refuses it.
+/// Pyrefly silently drops a value that is not a string, this refuses it.
 fn pyproject_value(
     manifest: &toml::Table,
     key: &str,
@@ -845,7 +858,7 @@ fn setup_cfg_value(
     }
 }
 
-/// One scip-python setting read from `pyproject.toml`, else `setup.cfg`.
+/// One Pyrefly SCIP setting read from `pyproject.toml`, else `setup.cfg`.
 struct PythonKey<'a> {
     key: &'static str,
     flag: &'static str,
@@ -856,11 +869,11 @@ struct PythonKey<'a> {
     what: &'static str,
 }
 
-/// scip-python's settings: `python.projectName` and `python.projectVersion`, passed as
-/// `--project-name` and `--project-version`, from the root `pyproject.toml` as scip-python
-/// reads it, else the root `setup.cfg` `[metadata]` (#717). Only the trusted worktree holds
-/// `pyproject.toml`; the restricted profile omits it, so there neither file is read and the
-/// defaults apply unless overridden.
+/// Pyrefly's SCIP settings: `python.projectName` and `python.projectVersion`, passed as
+/// `--report-scip-project-name` and `--report-scip-project-version`, from the root
+/// `pyproject.toml` as Pyrefly reads it, else the root `setup.cfg` `[metadata]` (#717, #1506).
+/// Only the trusted worktree holds `pyproject.toml`; the restricted profile omits it, so there
+/// neither file is read and the defaults apply unless overridden.
 pub fn python(
     rules: &mut Rules,
     inputs: &RetainedInputs,
@@ -881,7 +894,7 @@ pub fn python(
     let keys = [
         PythonKey {
             key: "name",
-            flag: "--project-name",
+            flag: PYTHON_PROJECT_NAME_FLAG,
             name: "python.projectName",
             overridden: overrides.python_project_name.as_ref(),
             default: PYTHON_PROJECT_NAME,
@@ -890,7 +903,7 @@ pub fn python(
         },
         PythonKey {
             key: "version",
-            flag: "--project-version",
+            flag: PYTHON_PROJECT_VERSION_FLAG,
             name: "python.projectVersion",
             overridden: overrides.python_project_version.as_ref(),
             default: PYTHON_PROJECT_VERSION,
@@ -975,6 +988,49 @@ pub fn python(
         settings.push(setting);
     }
     Ok(settings)
+}
+
+/// The dotted module name of a Python source at `path` that no import can name, because a
+/// component of its path is not an identifier, such as `tools/metrics-bench/run.py` or
+/// `scripts/gen-docs.py`; `None` for one that can be imported, and for one with a non-ASCII
+/// component, which is left to Pyrefly.
+fn unimportable_module_name(path: &str) -> Option<String> {
+    let stem = path
+        .strip_suffix(".py")
+        .or_else(|| path.strip_suffix(".pyi"))?;
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    if parts.last() == Some(&"__init__") {
+        parts.pop();
+    }
+    let identifier = |part: &&str| {
+        part.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !PYTHON_KEYWORDS.contains(part)
+    };
+    (!parts.is_empty() && parts.iter().all(|part| part.is_ascii()) && !parts.iter().all(identifier))
+        .then(|| parts.join("."))
+}
+
+/// Pyrefly names a source no import can name `__unknown__`, in every document alike, and its
+/// `__unknown__` module marker names no document, so admission would exclude the document
+/// (#1506). The plan gives each such source its path as a dotted module name instead, the name
+/// scip-python gave it, in a generated `--module-names` file keyed by worktree path. No import
+/// can spell these names, so they shadow no importable module. With none, nothing is written.
+pub fn pyrefly_module_names(rules: &mut Rules, paths: &[String]) -> Result<()> {
+    let names: BTreeMap<&str, String> = paths
+        .iter()
+        .filter_map(|path| Some((path.as_str(), unimportable_module_name(path)?)))
+        .collect();
+    if !names.is_empty() {
+        rules.generated.push(Generated {
+            path: PYREFLY_MODULE_NAMES.into(),
+            bytes: serde_json::to_vec(&names)?,
+            default_only: false,
+        });
+    }
+    Ok(())
 }
 
 /// scip-java's `java.buildTool`. The trusted profile passes it as `--build-tool`; the

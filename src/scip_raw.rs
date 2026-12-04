@@ -1242,6 +1242,7 @@ fn unresolved_module_marker(
 
 /// Whether a definition occurrence of `symbol` has the shape of a pinned producer's raw
 /// file/module marker for the document at `path`: the only occurrence whose range may be empty.
+/// Pyrefly writes Python symbols in the `scip-python` scheme, markers included (#1506).
 /// A scip-typescript marker must also name its document under its authenticated root
 /// ([`unresolved_module_marker`]); that binding is checked separately.
 pub(crate) fn module_marker_shape(language: &str, path: &str, symbol: &str) -> bool {
@@ -1753,7 +1754,8 @@ impl<R: Read> ScipDecodeContinuation<R> {
             }
             if let Some(tool) = meta.tool_info.as_ref() {
                 unknown(&tool.special_fields)?;
-                if !tool.name.is_empty() && tool.name != artifact.producer_id
+                if !tool.name.is_empty()
+                    && tool.name != crate::scip_vocab::scip_tool_name(artifact.producer_id)
                     || !tool.version.is_empty() && tool.version != artifact.producer_version
                 {
                     return Err(invalid("tool binding"));
