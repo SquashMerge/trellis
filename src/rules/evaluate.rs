@@ -9,6 +9,7 @@ use super::{
 };
 use crate::references::{
     EdgeCalls, Projection, SemanticMetadata, Snapshot,
+    item_path::{EdgePaths, PathSelection},
     work::{self, Work},
 };
 use anyhow::{Context, Result, ensure};
@@ -306,7 +307,15 @@ pub fn project_for_rules(
     sample_limit: usize,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Projection> {
-    if !configs.iter().any(|config| config.has_within()) {
+    // #1270: the paths of every file's access rules, matched at each site before sampling.
+    let selections: Vec<_> = configs
+        .iter()
+        .flat_map(|config| config.path_selections())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let within = configs.iter().any(|config| config.has_within());
+    if !within && selections.is_empty() {
         return crate::references::project_where(
             snapshot,
             paths,
@@ -317,16 +326,20 @@ pub fn project_for_rules(
             check,
         );
     }
-    let mut work = Work::new(work::rules_limit(
-        snapshot.documents.len(),
-        work::snapshot_bytes(snapshot, check)?,
-    ));
-    let oracle = super::inheritance::build(
-        snapshot,
-        &mut work,
-        crate::parallel::default_workers(),
-        check,
-    )?;
+    let oracle = if within {
+        let mut work = Work::new(work::rules_limit(
+            snapshot.documents.len(),
+            work::snapshot_bytes(snapshot, check)?,
+        ));
+        Some(super::inheritance::build(
+            snapshot,
+            &mut work,
+            crate::parallel::default_workers(),
+            check,
+        )?)
+    } else {
+        None
+    };
     crate::references::project_classified(
         snapshot,
         paths,
@@ -334,7 +347,12 @@ pub fn project_for_rules(
         files,
         test_features,
         sample_limit,
-        &oracle,
+        crate::references::SiteRules {
+            calls: oracle
+                .as_ref()
+                .map(|oracle| oracle as &dyn crate::references::CallClassifier),
+            paths: &selections,
+        },
         check,
     )
 }
@@ -465,6 +483,7 @@ fn prepare_with_workers(
         call_oracle,
         file_modules,
         declarations,
+        path_selections: config.path_selections(),
     })
 }
 
@@ -488,6 +507,14 @@ pub(crate) fn evaluate_prepared<'a>(
     ensure!(
         !config.has_within() || refs.calls.is_some(),
         "store_unavailable: access rule call classes absent"
+    );
+    // #1270: and its path rules need the projection's per-site path matches.
+    ensure!(
+        config
+            .path_selections()
+            .iter()
+            .all(|selection| refs.path_selections.binary_search(selection).is_ok()),
+        "store_unavailable: access rule path matches absent"
     );
     let source_set = base.source_set.as_deref();
     let semantic = base.semantic;
@@ -545,7 +572,12 @@ pub(crate) fn evaluate_prepared<'a>(
                 .as_ref()
                 .and_then(|calls| calls.get(&(test, index)));
             join.edge_rows(
-                EdgeInput { edge, test, calls },
+                EdgeInput {
+                    edge,
+                    test,
+                    calls,
+                    paths: EdgePathMatches { refs, test, index },
+                },
                 rows,
                 &mut unjudged,
                 &mut work,
@@ -809,6 +841,22 @@ struct EdgeInput<'v> {
     edge: &'v Value,
     test: bool,
     calls: Option<&'v EdgeCalls>,
+    paths: EdgePathMatches<'v>,
+}
+
+/// Where the projection keeps one edge's sites under each path selection (#1270).
+struct EdgePathMatches<'v> {
+    refs: &'v Projection,
+    test: bool,
+    index: usize,
+}
+
+impl EdgePathMatches<'_> {
+    /// The edge's sites under `selection`; `None` when none matches or is unknown.
+    fn get(&self, selection: &PathSelection) -> Option<&EdgePaths> {
+        let at = self.refs.path_selections.binary_search(selection).ok()?;
+        self.refs.paths.get(&(self.test, self.index, at))
+    }
 }
 
 /// What the reference passes of `evaluate_prepared` read: the source filter and the layer of
@@ -835,7 +883,12 @@ impl PolicyJoin<'_, '_> {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let EdgeInput { edge, test, calls } = input;
+        let EdgeInput {
+            edge,
+            test,
+            calls,
+            paths,
+        } = input;
         let Self {
             config,
             filter,
@@ -961,6 +1014,54 @@ impl PolicyJoin<'_, '_> {
                 json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
                     "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":calls.judged,
                     "kindCounts":{"call":calls.judged,"type":0,"import":0,"reference":0},"projection":edge["projection"]})
+            } else if let Some(selection) = external
+                .as_ref()
+                .and_then(|package| rule.paths.get(package))
+            {
+                // #1270: a package selected by path: only its sites under the paths. A proved
+                // match wins over a site that may or may not be one, which stays in the
+                // details; with no match, the instance is unknown.
+                let Some(mode) = &rule.mode else {
+                    continue;
+                };
+                let Some(found) = paths.get(selection) else {
+                    continue;
+                };
+                ensure!(
+                    work.charge(1 + found.matched_sites.len() + found.unknown_sites.len()),
+                    "bounded_work: rules reference evidence budget"
+                );
+                let mut unresolved: Vec<&str> = found.reasons.iter().copied().collect();
+                if test {
+                    unresolved.push("test_only");
+                }
+                let (status, count, kinds, sites) = if found.matched > 0 {
+                    let status = if mode.deviates(path, source_layer) {
+                        "deviates"
+                    } else {
+                        "conforms"
+                    };
+                    (
+                        status,
+                        found.matched,
+                        &found.matched_kinds,
+                        &found.matched_sites,
+                    )
+                } else {
+                    (
+                        "unknown",
+                        found.unknown,
+                        &found.unknown_kinds,
+                        &found.unknown_sites,
+                    )
+                };
+                let evidence: Vec<Value> = sites
+                    .iter()
+                    .map(|site| reference_evidence(module, site))
+                    .collect();
+                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":count,
+                    "kindCounts":kinds,"projection":edge["projection"]})
             } else {
                 let Some(mode) = &rule.mode else {
                     continue;

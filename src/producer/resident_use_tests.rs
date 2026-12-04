@@ -594,6 +594,7 @@ fn rust_analyzers_command_runs_the_copied_driver_under_the_pinned_toolchain() {
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
         site_packages: None,

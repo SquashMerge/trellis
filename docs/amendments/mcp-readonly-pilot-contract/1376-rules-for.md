@@ -27,6 +27,7 @@ their answers are unchanged, except that describe's `toolVersion` is the constan
   `{rulesForVersion:"rules-for:v1",indexGeneration,indexRevision,rulesFile,layerPolicy,denied,paths:Governance[],limitations}`.
   The answer is whole. It is never paged, and one over the 65,536-byte response cap fails
   `response_too_large`.
+  *Amended by [#1270: Rust path selectors in `trellis_rules_for`](1270-rules-for-path-selectors.md): a Rust package selector with a `path` is listed as `{language,package,stdlib,path}`; `toolVersion` 44.*
 - **Envelope.** `evidenceBasis` is the admitted head the answer read, for each indexed path's
   stored language and role. `partial` is false, because nothing in the answer is sampled
   evidence. `warnings` is empty, with no `syntaxOnly` note.

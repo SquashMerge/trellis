@@ -254,6 +254,12 @@ pub(super) struct RustExecution {
     /// The private glob a site's resolution read in its tree, recorded for a later build
     /// that resolves the site again without the tree (#1315).
     glob: Option<GlobUse>,
+    /// Every name a named import binds, in any scope, and whether any glob is `pub`: which
+    /// paths could pass through a re-export (#1270). Read from the catalog on first use.
+    imported: Option<(BTreeSet<String>, bool)>,
+    /// `import_target`'s answers, by the import's scope and start and the imports followed
+    /// (#1270).
+    import_targets: BTreeMap<(usize, usize, usize), Option<ExternalPath>>,
     pub(super) work: Work,
 }
 
@@ -333,6 +339,8 @@ impl RustExecution {
             memos: true,
             statement_owner: None,
             glob: None,
+            imported: None,
+            import_targets: BTreeMap::new(),
             work,
         }
     }
@@ -1322,6 +1330,8 @@ impl RustResolver<'_> {
         self.execution.prelude_memo.clear();
         self.execution.path_memo.clear();
         self.execution.import_memo.clear();
+        self.execution.imported = None;
+        self.execution.import_targets.clear();
     }
     fn proves_known_macro(
         &mut self,
@@ -3101,10 +3111,26 @@ impl RustResolver<'_> {
                     let source_set = &docs[document].key.source_set_id;
                     let root = self.root(at).expect("proved root");
                     let root_path = &docs[self.scopes[root].document].key.path;
+                    // #1270: a glob over a crate-root alias of a dependency (`use std as s;
+                    // pub use s::*;`) is a glob over that dependency: one named import of the
+                    // scope, read no further.
+                    let package = |name: &String| {
+                        !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
+                            && packages.resolve(source_set, root_path, name).is_some()
+                    };
                     let declared_external = !import.uncertain
                         && import.path.first().is_some_and(|name| {
-                            !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
-                                && packages.resolve(source_set, root_path, name).is_some()
+                            package(name) || {
+                                let mut named = self.scopes[at].imports.named(name);
+                                match (named.next(), named.next()) {
+                                    (Some(alias), None) => {
+                                        !alias.uncertain
+                                            && !alias.star
+                                            && alias.path.first().is_some_and(package)
+                                    }
+                                    _ => false,
+                                }
+                            }
                         });
                     if !declared_external {
                         return Ok(true);
@@ -3241,30 +3267,42 @@ impl RustResolver<'_> {
             return Ok(SiteResolution::unknown("rust_module_ownership_unproved"));
         }
         let import = self.find_import_at(scope, site, check)?;
-        let path = import
-            .as_ref()
-            .map(|i| i.path.clone())
-            .or_else(|| parts(&site.spelling));
+        // A leading `::` (#1270) names a crate of the extern prelude, never a local name.
+        let (path, global) = match &import {
+            Some(import) => (Some(import.path.clone()), false),
+            None => match site.spelling.trim_start().strip_prefix("::") {
+                Some(rest) => (parts(rest), true),
+                None => (parts(&site.spelling), false),
+            },
+        };
+        let excluding = import.as_ref().map(|i| (i.start, i.end));
+        let star = import.as_ref().is_some_and(|i| i.star);
+        let mut reason = None;
         if let Some(path) = &path
             && !import.as_ref().is_some_and(|i| i.uncertain)
         {
-            match self.external_binding(
-                scope,
-                path,
-                packages,
-                docs,
-                import.as_ref().map(|i| (i.start, i.end)),
-                false,
-                check,
-            )? {
-                Some(external::RustBinding::Package(package)) => {
-                    return self.record_external(package, external_packages, check);
+            let found = if global {
+                self.global_package(scope, &path[0], packages, docs, check)?
+                    .map(|binding| ExternalPath::of(binding, path))
+            } else {
+                self.external_path(scope, path, excluding, 0, packages, docs, check)?
+            };
+            match found {
+                Some(ExternalPath::Package(package, segments)) => {
+                    let item = ItemPath { segments, star };
+                    return self.record_external(package, item, external_packages, check);
                 }
-                Some(external::RustBinding::Conflict) => {
+                Some(ExternalPath::Conflict) => {
                     return Ok(SiteResolution::unknown("rust_dependency_conflict"));
                 }
+                Some(ExternalPath::Unknown(why)) => reason = Some(why),
                 None => {}
             }
+        }
+        if global {
+            return Ok(SiteResolution::unknown(
+                reason.unwrap_or("rust_path_unsupported"),
+            ));
         }
         let context = ResolveContext {
             packages,
@@ -3295,12 +3333,592 @@ impl RustResolver<'_> {
                 self.path(scope, &import.path, true, 1, &mut route, context, check)?
             }
         } else {
-            match parts(&site.spelling) {
-                Some(path) => self.site_path(scope, path, &mut route, context, check)?,
+            match &path {
+                Some(path) => self.site_path(scope, path.clone(), &mut route, context, check)?,
                 None => return Ok(SiteResolution::unknown("rust_path_unsupported")),
             }
         };
-        self.publish_names(site, &import, names, shadowed, unused, check)
+        let mut result = self.publish_names(site, &import, names, shadowed, unused, check)?;
+        // #1270: a path the resolver could not settle may reach a package through a glob, a
+        // macro's expansion or a re-export; it stays unknown, under that named reason.
+        if result.targets.is_empty()
+            && result.residual.is_some()
+            && let Some(path) = &path
+        {
+            let reason = match reason {
+                Some(reason) => Some(reason),
+                None => self.unsettled_reason(scope, path, excluding, context, check)?,
+            };
+            if let Some(reason) = reason {
+                result.residual = Some(reason);
+            }
+        }
+        Ok(result)
+    }
+    /// The package a path that starts with `::` names (#1270): its first segment read in the
+    /// extern prelude alone, where no local name can take its place. Edition 2015 reads such
+    /// a path from the crate root instead, so a crate not proved to be of edition 2018 or
+    /// later needs its root to bind the name by nothing but an `extern crate` of that name,
+    /// and to be read whole.
+    fn global_package(
+        &mut self,
+        scope: usize,
+        first: &str,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<external::RustBinding>> {
+        self.step(check)?;
+        let Some(root) = self.root(scope) else {
+            return Ok(None);
+        };
+        if !self.uniform.contains(&root) {
+            let at = &self.scopes[root];
+            if at.cut
+                || at.opaque
+                || at
+                    .explicit
+                    .get(&(TYPE, first.to_owned()))
+                    .is_some_and(|bindings| bindings.iter().any(|b| !b.own_crate))
+                || at.imports.named(first).next().is_some()
+                || at.imports.stars().next().is_some()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(self.prelude_binding(scope, first, packages, docs))
+    }
+    /// What the extern prelude binds as `first` for the crate of `scope`.
+    fn prelude_binding(
+        &self,
+        scope: usize,
+        first: &str,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+    ) -> Option<external::RustBinding> {
+        let root = self.root(scope)?;
+        let root_path = &docs[self.scopes[root].document].key.path;
+        let source_set = &docs[self.scopes[scope].document].key.source_set_id;
+        packages.binding(source_set, root_path, first)
+    }
+    /// What `path`, read from `scope`, reaches in an external package (#1270): directly
+    /// through its first segment, as `external_binding` reads it, or through the one named
+    /// import that binds its first segment in the nearest scope that binds it, from `scope`
+    /// up to its module, whose own path is read the same way, for at most four imports in
+    /// all. `excluding` is the import whose own path this is, `edges` the imports followed so
+    /// far. A glob in a scope passed on the way that could bring in the first segment, or a
+    /// scope a macro's expansion could bind it in, leaves a path that reaches a package
+    /// unknown under that reason. `None` when the path reaches no package this way, such as
+    /// a path into the checkout's own modules.
+    #[allow(clippy::too_many_arguments)] // The lookup's scope, path and captured context.
+    fn external_path(
+        &mut self,
+        scope: usize,
+        path: &[String],
+        excluding: Option<(usize, usize)>,
+        edges: usize,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<ExternalPath>> {
+        self.step(check)?;
+        let Some(first) = path.first() else {
+            return Ok(None);
+        };
+        if let Some(binding) =
+            self.external_binding(scope, path, packages, docs, excluding, false, check)?
+        {
+            return Ok(Some(ExternalPath::of(binding, path)));
+        }
+        if matches!(first.as_str(), "crate" | "self" | "super") || self.root(scope).is_none() {
+            return Ok(None);
+        }
+        // Edition 2015 reads a `use` path from the crate root: where the root binds the name
+        // otherwise, the two readings can differ.
+        if excluding.is_some()
+            && self.root(scope) != Some(self.scopes[scope].module)
+            && self.root_reading(scope, first, check)? == RootReading::Other
+        {
+            return Ok(None);
+        }
+        let Some(walk) = self.named_walk(scope, first, excluding, check)? else {
+            return Ok(None);
+        };
+        let NamedWalk {
+            at,
+            named,
+            macro_seen,
+            passed,
+        } = &walk;
+        let (at, macro_seen) = (*at, *macro_seen);
+        let [import] = named.as_slice() else {
+            // No scope binds it by name: past a macro's scope, the extern prelude could name it,
+            // which `external_binding` could not prove. Several named imports, or none, are
+            // not read on.
+            return Ok((named.is_empty()
+                && macro_seen
+                && self.prelude_binding(scope, first, packages, docs).is_some())
+            .then_some(ExternalPath::Unknown(item_path::THROUGH_MACRO)));
+        };
+        if import.uncertain || edges >= FOLLOW {
+            return Ok(None);
+        }
+        // A path into the checkout's own modules reaches no package this way.
+        if import
+            .path
+            .first()
+            .is_none_or(|first| matches!(first.as_str(), "crate" | "self" | "super"))
+        {
+            return Ok(None);
+        }
+        // A glob in a scope passed on the way binds before the import does.
+        let mut glob_seen = false;
+        for &passed in passed {
+            let excluded = excluding.filter(|_| passed == scope);
+            let stars: Vec<Import> = self.scopes[passed]
+                .imports
+                .stars()
+                .filter(|import| excluded != Some((import.start, import.end)))
+                .cloned()
+                .collect();
+            for star in stars {
+                match self.glob_offers(passed, &star, first, edges, packages, docs, check)? {
+                    GlobOffer::Nothing => {}
+                    GlobOffer::Package => glob_seen = true,
+                    GlobOffer::Other => return Ok(None),
+                }
+            }
+        }
+        // The import's own path reads the same for every path through it; the rest follows.
+        let found = self
+            .import_target(at, import, edges + 1, packages, docs, check)?
+            .map(|found| match found {
+                ExternalPath::Package(package, mut segments) => {
+                    segments.extend_from_slice(&path[1..]);
+                    ExternalPath::Package(package, segments)
+                }
+                other => other,
+            });
+        Ok(match found {
+            Some(ExternalPath::Package(..)) if macro_seen => {
+                Some(ExternalPath::Unknown(item_path::THROUGH_MACRO))
+            }
+            Some(ExternalPath::Package(..)) if glob_seen => {
+                Some(ExternalPath::Unknown(item_path::THROUGH_GLOB))
+            }
+            found => found,
+        })
+    }
+    /// The nearest scope, from `scope` up to its module, that binds `first` by an item or a
+    /// named import (#1270), other than the import `excluding`: `None` for an item, which is
+    /// the checkout's own, or a scope with something skipped; else the scope's named imports
+    /// of it (none when no scope binds it by name), whether a scope on the way is opaque, and
+    /// the scopes passed before it.
+    fn named_walk(
+        &mut self,
+        scope: usize,
+        first: &str,
+        excluding: Option<(usize, usize)>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<NamedWalk>> {
+        let mut macro_seen = false;
+        let mut passed = Vec::new();
+        let mut at = scope;
+        loop {
+            self.step(check)?;
+            let current = &self.scopes[at];
+            if current.cut || current.explicit.contains_key(&(TYPE, first.to_owned())) {
+                return Ok(None);
+            }
+            macro_seen |= current.opaque;
+            let excluded = excluding.filter(|_| at == scope);
+            let named: Vec<Import> = current
+                .imports
+                .named(first)
+                .filter(|import| excluded != Some((import.start, import.end)))
+                .cloned()
+                .collect();
+            let parent = current.parent;
+            let last = at == current.module || parent.is_none();
+            if named.is_empty() {
+                passed.push(at);
+            }
+            if !named.is_empty() || last {
+                self.charge(named.len(), check)?;
+                return Ok(Some(NamedWalk {
+                    at,
+                    named,
+                    macro_seen,
+                    passed,
+                }));
+            }
+            at = parent.expect("a block has a parent");
+        }
+    }
+    /// Whether the glob `import` of scope `at` could bring in `name` (#1270): a glob over a
+    /// path into an external package could (its names are not known), a glob over a module of
+    /// the checkout could when it exports the name or names it does not know.
+    #[allow(clippy::too_many_arguments)] // The glob's scope and the lookup's captured context.
+    fn glob_offers(
+        &mut self,
+        at: usize,
+        import: &Import,
+        name: &str,
+        edges: usize,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<GlobOffer> {
+        self.step(check)?;
+        if import.uncertain {
+            return Ok(GlobOffer::Other);
+        }
+        if self.glob_of_package(at, import, edges, packages, docs, check)? {
+            return Ok(GlobOffer::Package);
+        }
+        let expanded = self.expand(
+            at,
+            import,
+            1,
+            &mut BTreeSet::new(),
+            ResolveContext {
+                packages,
+                docs,
+                waive_external: false,
+                foreign: false,
+            },
+            Some(name),
+            check,
+        )?;
+        let offered = expanded.unknown_set
+            || expanded
+                .names
+                .get(&(TYPE, name.to_owned()))
+                .is_some_and(|b| b.unknown || !b.candidates.is_empty());
+        Ok(if offered {
+            GlobOffer::Other
+        } else {
+            GlobOffer::Nothing
+        })
+    }
+    /// Whether the glob `import` of scope `at` is over a path into an external package
+    /// (#1270), read as `external_path` reads it.
+    #[allow(clippy::too_many_arguments)] // The glob's scope and the lookup's captured context.
+    fn glob_of_package(
+        &mut self,
+        at: usize,
+        import: &Import,
+        edges: usize,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        Ok(!import.uncertain
+            && edges < FOLLOW
+            && matches!(
+                self.import_target(at, import, edges + 1, packages, docs, check)?,
+                Some(ExternalPath::Package(..))
+            ))
+    }
+    /// What the path of `import`, an import of scope `at`, reaches in an external package, as
+    /// `external_path` reads it with `edges` imports followed (#1270). Every site that passes
+    /// through the import reads the same answer, so it is remembered by the import and
+    /// `edges`, and a later read is charged a step.
+    #[allow(clippy::too_many_arguments)] // The import's scope and the lookup's captured context.
+    fn import_target(
+        &mut self,
+        at: usize,
+        import: &Import,
+        edges: usize,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<ExternalPath>> {
+        let key = (at, import.start, edges);
+        if self.memos()
+            && let Some(found) = self.execution.import_targets.get(&key).cloned()
+        {
+            self.step(check)?;
+            return Ok(found);
+        }
+        let excluding = Some((import.start, import.end));
+        let found =
+            self.external_path(at, &import.path, excluding, edges, packages, docs, check)?;
+        if self.memos() {
+            self.execution.import_targets.insert(key, found.clone());
+        }
+        Ok(found)
+    }
+    /// Why a path the resolver could not settle stays unknown, when it may reach a package
+    /// (#1270): a glob over a package's path in a scope of its lookup that binds the first
+    /// segment by no item or named import (`use std::*; fs::read(..)`), or a path whose
+    /// prefix names a module of the checkout that binds the next segment by an import of a
+    /// package's path (a re-export, or a `crate::`, `self::` or `super::` path to an import).
+    fn unsettled_reason(
+        &mut self,
+        scope: usize,
+        path: &[String],
+        excluding: Option<(usize, usize)>,
+        context: ResolveContext<'_, '_>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<&'static str>> {
+        let ResolveContext { packages, docs, .. } = context;
+        let first = &path[0];
+        if !matches!(first.as_str(), "crate" | "self" | "super") {
+            let mut at = scope;
+            loop {
+                self.step(check)?;
+                let current = &self.scopes[at];
+                let excluded = excluding.filter(|_| at == scope);
+                if current.explicit.contains_key(&(TYPE, first.clone()))
+                    || current
+                        .imports
+                        .named(first)
+                        .any(|import| excluded != Some((import.start, import.end)))
+                {
+                    break;
+                }
+                let stars: Vec<Import> = current
+                    .imports
+                    .stars()
+                    .filter(|import| excluded != Some((import.start, import.end)))
+                    .cloned()
+                    .collect();
+                for import in stars {
+                    if self.glob_of_package(at, &import, 0, packages, docs, check)? {
+                        return Ok(Some(item_path::THROUGH_GLOB));
+                    }
+                }
+                if at == self.scopes[at].module {
+                    break;
+                }
+                match self.scopes[at].parent {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+        }
+        Ok(self
+            .reexported(scope, path, excluding, 0, context, check)?
+            .then_some(item_path::THROUGH_REEXPORT))
+    }
+    /// Whether a prefix of `path`, read from `scope`, names a module of the checkout that binds
+    /// the next segment by an import of a package's path, through a `pub` glob over one, or by
+    /// an import whose own path does so (#1270). A first segment bound by a named import is
+    /// read through that import's path first. At most four imports are followed in all, and
+    /// only a segment some module could re-export from a package is looked up.
+    #[allow(clippy::too_many_arguments)] // The lookup's scope, path and captured context.
+    fn reexported(
+        &mut self,
+        scope: usize,
+        path: &[String],
+        excluding: Option<(usize, usize)>,
+        edges: usize,
+        context: ResolveContext<'_, '_>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.step(check)?;
+        if path.len() < 2 || edges >= FOLLOW {
+            return Ok(false);
+        }
+        if !matches!(path[0].as_str(), "crate" | "self" | "super")
+            && let Some((at, import)) = self.named_binding(scope, &path[0], excluding, check)?
+        {
+            let mut full = import.path.clone();
+            full.extend_from_slice(&path[1..]);
+            let excluding = Some((import.start, import.end));
+            return self.reexported(at, &full, excluding, edges + 1, context, check);
+        }
+        let ResolveContext { packages, docs, .. } = context;
+        for end in 1..path.len() {
+            // Only a segment some module could re-export from a package is looked up.
+            if !self.may_reexport(&path[end], packages, docs, check)? {
+                continue;
+            }
+            let mut route = BTreeSet::new();
+            let import = excluding.is_some();
+            let names = self.path(scope, &path[..end], import, 1, &mut route, context, check)?;
+            let module = names
+                .names
+                .get(&(TYPE, path[end - 1].clone()))
+                .filter(|bucket| !names.unknown_set && !bucket.unknown)
+                .filter(|bucket| bucket.candidates.len() == 1)
+                .and_then(|bucket| bucket.candidates.values().next())
+                .and_then(|candidate| candidate.module);
+            let Some(module) = module else {
+                continue;
+            };
+            let name = &path[end];
+            let named: Vec<Import> = self.scopes[module]
+                .imports
+                .named(name)
+                .filter(|import| !import.uncertain)
+                .cloned()
+                .collect();
+            for found in &named {
+                let mut full = found.path.clone();
+                full.extend_from_slice(&path[end + 1..]);
+                let excluding = Some((found.start, found.end));
+                if self
+                    .external_path(module, &full, excluding, edges + 1, packages, docs, check)?
+                    .is_some()
+                    || self.reexported(module, &full, excluding, edges + 1, context, check)?
+                {
+                    return Ok(true);
+                }
+            }
+            if named.is_empty()
+                && !self.scopes[module]
+                    .explicit
+                    .contains_key(&(TYPE, name.clone()))
+            {
+                let stars: Vec<Import> = self.scopes[module]
+                    .imports
+                    .stars()
+                    .filter(|import| import.public)
+                    .cloned()
+                    .collect();
+                for star in stars {
+                    if self.glob_of_package(module, &star, edges, packages, docs, check)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+    /// The one certain named import that binds `name` in the nearest scope, from `scope` up to
+    /// its module, that binds it by an item or a named import, with that scope; `None` for an
+    /// item, several imports, an uncertain one or a scope with something skipped.
+    fn named_binding(
+        &mut self,
+        scope: usize,
+        name: &str,
+        excluding: Option<(usize, usize)>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<(usize, Import)>> {
+        let mut at = scope;
+        loop {
+            self.step(check)?;
+            let current = &self.scopes[at];
+            if current.cut || current.explicit.contains_key(&(TYPE, name.to_owned())) {
+                return Ok(None);
+            }
+            let excluded = excluding.filter(|_| at == scope);
+            let mut named = current
+                .imports
+                .named(name)
+                .filter(|import| excluded != Some((import.start, import.end)));
+            match (named.next(), named.next()) {
+                (None, _) => {}
+                (Some(import), None) if !import.uncertain => return Ok(Some((at, import.clone()))),
+                _ => return Ok(None),
+            }
+            if at == current.module {
+                return Ok(None);
+            }
+            match current.parent {
+                Some(parent) => at = parent,
+                None => return Ok(None),
+            }
+        }
+    }
+    /// Whether some module could re-export `name` from a package (#1270), conservatively: a
+    /// name some import binds whose path starts with a name its crate's extern prelude binds,
+    /// or whose path spells a name already found, through aliases and re-exports of any
+    /// length; or any name, once a `pub` glob's path starts with or spells such a name. Read
+    /// from the catalog once per build: a worklist over the imports indexed by the names
+    /// their paths spell, so each import and each found name is read once, each step charged.
+    fn may_reexport(
+        &mut self,
+        name: &str,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        if self.execution.imported.is_none() {
+            let imported = self.reexport_candidates(packages, docs, check)?;
+            self.execution.imported = Some(imported);
+        }
+        let (names, public_glob) = self.execution.imported.as_ref().expect("computed");
+        Ok(*public_glob || names.contains(name))
+    }
+    /// The names [`Self::may_reexport`] reads, and whether a `pub` glob makes every name one.
+    fn reexport_candidates(
+        &mut self,
+        packages: &external::RustPackages,
+        docs: &[&DocumentInput],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(BTreeSet<String>, bool)> {
+        // Each import that binds a name or is a `pub` glob: what it binds, whether it is such
+        // a glob, and whether its path starts with a name the extern prelude binds.
+        let mut imports: Vec<(Option<String>, bool, bool)> = Vec::new();
+        // The imports that are no seed, by each distinct name their paths spell.
+        let mut spelling: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for index in 0..self.catalog.scopes.len() {
+            let count = self.catalog.scopes[index].imports.all.len();
+            self.charge(count, check)?;
+            for position in 0..count {
+                let import = &self.catalog.scopes[index].imports.all[position];
+                let Some(first) = import.path.first() else {
+                    continue;
+                };
+                let bound = (!import.star)
+                    .then(|| import.binding_name().map(str::to_owned))
+                    .flatten();
+                let glob = import.star && import.public;
+                if bound.is_none() && !glob {
+                    continue;
+                }
+                let seed = !matches!(first.as_str(), "crate" | "self" | "super")
+                    && self.prelude_binding(index, first, packages, docs).is_some();
+                let at = imports.len();
+                if !seed {
+                    let segments: BTreeSet<&String> = import.path.iter().collect();
+                    for segment in segments {
+                        spelling.entry(segment.clone()).or_default().push(at);
+                    }
+                }
+                imports.push((bound, glob, seed));
+            }
+        }
+        let mut names = BTreeSet::new();
+        let mut public_glob = false;
+        let mut done = vec![false; imports.len()];
+        let mut queue = Vec::new();
+        for (at, (bound, glob, seed)) in imports.iter().enumerate() {
+            if !seed {
+                continue;
+            }
+            self.step(check)?;
+            done[at] = true;
+            public_glob |= glob;
+            if let Some(bound) = bound
+                && names.insert(bound.clone())
+            {
+                queue.push(bound.clone());
+            }
+        }
+        // A found name makes every import whose path spells it a candidate, once.
+        while let Some(found) = queue.pop() {
+            if public_glob {
+                break;
+            }
+            for &at in spelling.get(&found).into_iter().flatten() {
+                self.step(check)?;
+                if std::mem::replace(&mut done[at], true) {
+                    continue;
+                }
+                let (bound, glob, _) = &imports[at];
+                public_glob |= glob;
+                if let Some(bound) = bound
+                    && names.insert(bound.clone())
+                {
+                    queue.push(bound.clone());
+                }
+            }
+        }
+        Ok((names, public_glob))
     }
     /// The names a site's own path reaches from `scope` (#1210). A block that cannot bind
     /// the first segment answers nothing there, so the lexical walk would climb past it: the
@@ -3393,6 +4011,7 @@ impl RustResolver<'_> {
     fn record_external(
         &mut self,
         package: external::ExternalPackage,
+        item: ItemPath,
         external_packages: &mut BTreeMap<external::ExternalIdentity, external::ExternalPackage>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<SiteResolution> {
@@ -3407,6 +4026,7 @@ impl RustResolver<'_> {
         }
         Ok(SiteResolution {
             targets: BTreeSet::from([Target::External(identity)]),
+            item: Some(item),
             ..SiteResolution::default()
         })
     }
@@ -3578,6 +4198,45 @@ impl RustResolver<'_> {
         }
         Ok(result)
     }
+}
+/// What a path reaches in an external package (#1270).
+#[derive(Clone)]
+enum ExternalPath {
+    /// The package, and the path's segments below its root.
+    Package(external::ExternalPackage, Vec<String>),
+    /// The first segment is bound to two identities by its crate's manifest (#1265).
+    Conflict,
+    /// It may reach a package, but only through a glob or past a macro's expansion: never
+    /// assumed to match a path or not.
+    Unknown(&'static str),
+}
+impl ExternalPath {
+    fn of(binding: external::RustBinding, path: &[String]) -> Self {
+        match binding {
+            external::RustBinding::Package(package) => Self::Package(package, path[1..].to_vec()),
+            external::RustBinding::Conflict => Self::Conflict,
+        }
+    }
+}
+/// What [`RustResolver::named_walk`] finds (#1270).
+struct NamedWalk {
+    /// The scope it stopped at.
+    at: usize,
+    /// That scope's named imports of the name; none when no scope binds it by name.
+    named: Vec<Import>,
+    /// A scope on the way, that one included, is opaque.
+    macro_seen: bool,
+    /// The scopes passed before it, which bind the name by neither an item nor a named import.
+    passed: Vec<usize>,
+}
+/// What a glob could bring into its scope as one name (#1270).
+enum GlobOffer {
+    /// Not that name: the glob is over a module of the checkout whose exports are known.
+    Nothing,
+    /// Anything: the glob is over a path into an external package.
+    Package,
+    /// That name, or names it does not know, from the checkout's own modules.
+    Other,
 }
 /// One child of a scanned node, with what the attributes before it said about it. Data only:
 /// each pass of `scan` destructures it into the names its statements use.
@@ -4032,8 +4691,8 @@ fn plain_name(doc: &DocumentInput, name: Node<'_>) -> String {
 /// An identifier, a raw one without its `r#`; `None` for anything else.
 fn identifier(value: &str) -> Option<String> {
     let name = value.strip_prefix("r#").unwrap_or(value);
-    (!name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric()))
-        .then(|| name.to_owned())
+    // #1270 review: rustc's identifier shape (`XID_Start` or `_`, then `XID_Continue`).
+    item_path::identifier(name).then(|| name.to_owned())
 }
 /// The module path of a restricted visibility other than `pub(crate)` (#1209): `pub(self)`
 /// and `pub(super)` read as `pub(in self)` and `pub(in super)`. Only a path that starts with
@@ -4757,10 +5416,14 @@ mod cache_tests {
         assert_eq!(descriptor.evidence.len(), 2);
         let (mut catalog, mut execution) = catalog(Vec::new());
         let mut resolver = catalog.resolver(&mut execution);
+        let root = || ItemPath {
+            segments: Vec::new(),
+            star: false,
+        };
         let mut local = BTreeMap::new();
         for call in 1..=3 {
             resolver
-                .record_external(descriptor.clone(), &mut local, &mut || Ok(()))
+                .record_external(descriptor.clone(), root(), &mut local, &mut || Ok(()))
                 .unwrap();
             assert_eq!(resolver.execution.work.used, call * 2);
             assert_eq!(local.len(), 1);
@@ -4768,7 +5431,7 @@ mod cache_tests {
         }
         let mut other_source = BTreeMap::new();
         resolver
-            .record_external(descriptor, &mut other_source, &mut || Ok(()))
+            .record_external(descriptor, root(), &mut other_source, &mut || Ok(()))
             .unwrap();
         assert_eq!(resolver.execution.work.used, 8);
         assert_eq!(other_source.len(), 1);
@@ -5043,7 +5706,7 @@ mod memo_tests {
         let files = [(
             "src/lib.rs",
             "mod a { pub fn f() {} }\nfn f() { { { a::f(); } } a::f(); }\n\
-             fn g() { use std::fmt as a; { a::f(); } }\n",
+             fn g() { use self::a as a; { a::f(); } }\n",
         )];
         let snapshot = snapshot(&files);
         let Read {
@@ -5095,6 +5758,58 @@ mod memo_tests {
                 .is_some_and(|&blocked| blocked)
         );
         assert!(catalog.execution.prelude_memo.len() > 2);
+    }
+
+    /// #1512 review: the re-export candidates are read in one charged pass, linear in the
+    /// imports, however the aliases are ordered: a chain written last link first is found
+    /// whole, and a budget one step short fails typed `bounded_work`.
+    #[test]
+    fn reexport_candidates_are_linear_in_a_reverse_alias_chain() {
+        const LINKS: usize = 2_000;
+        let mut text: String = (1..=LINKS)
+            .rev()
+            .map(|i| format!("pub use a{} as a{i};\n", i - 1))
+            .collect();
+        text.push_str("use std::fs as a0;\n");
+        let files = [("src/lib.rs", text.as_str())];
+        let snapshot = snapshot(&files);
+        let Read {
+            docs,
+            packages,
+            catalog: (semantic, mut execution),
+            ..
+        } = read(&snapshot);
+        let last = format!("a{LINKS}");
+        let mut run = |limit: usize| {
+            let mut catalog = semantic.clone();
+            execution.work = Work::new(limit);
+            execution.imported = None;
+            let mut resolver = catalog.resolver(&mut execution);
+            let found = resolver.may_reexport(&last, &packages, &docs, &mut || Ok(()));
+            (
+                found.map_err(|e| e.to_string()),
+                resolver.execution.work.used,
+            )
+        };
+        let (found, used) = run(usize::MAX);
+        assert_eq!(found, Ok(true));
+        assert!(used <= 3 * LINKS, "{used} steps for {LINKS} links");
+        let (short, _) = run(used - 1);
+        assert!(
+            short
+                .unwrap_err()
+                .contains("bounded_work: reference Rust resolution")
+        );
+        // An unrelated name stays out.
+        let mut catalog = semantic.clone();
+        execution.work = Work::new(usize::MAX);
+        execution.imported = None;
+        let mut resolver = catalog.resolver(&mut execution);
+        assert!(
+            !resolver
+                .may_reexport("unrelated", &packages, &docs, &mut || Ok(()))
+                .unwrap()
+        );
     }
 
     /// The first proof passes in the first pass, its walk remembered as reaching the root;
