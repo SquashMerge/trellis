@@ -475,10 +475,11 @@ struct ProducerPlanArgs {
     /// scip-typescript: the project config to use instead of the one the plan chooses.
     #[arg(long, value_parser = ["tsconfig.json", "jsconfig.json", "generated"])]
     ts_project: Option<String>,
-    /// scip-python: the `--project-name` to pass instead of the `pyproject.toml` name.
+    /// pyrefly: the `--report-scip-project-name` to pass instead of the `pyproject.toml` name.
     #[arg(long)]
     python_project_name: Option<String>,
-    /// scip-python: the `--project-version` to pass instead of the `pyproject.toml` version.
+    /// pyrefly: the `--report-scip-project-version` to pass instead of the `pyproject.toml`
+    /// version.
     #[arg(long)]
     python_project_version: Option<String>,
     /// scip-java, trusted profile: the build tool to run instead of the one the plan detects.

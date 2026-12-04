@@ -445,7 +445,7 @@ function checkDocument(bytes, file) {
   validateExact(value, SCHEMAS[file], `${file}:$`);
   if (file === HARDWARE) {
     for (const [index, producer] of value.semanticProducers.entries()) {
-      if (["scip-java", "scip-typescript", "scip-python", "rust-analyzer"].includes(producer.name) &&
+      if (["scip-java", "scip-typescript", "pyrefly", "rust-analyzer"].includes(producer.name) &&
           !own(producer, "positionEncoding"))
         fail(`${file}:$.semanticProducers[${index}].positionEncoding`, "missing field");
     }
@@ -564,7 +564,7 @@ function selfTest(documents) {
           delete document[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${key}`);
         } else if (key === "positionEncoding" && route[0] === "semanticProducers" &&
-                   !["scip-java", "scip-typescript", "scip-python", "rust-analyzer"].includes(value.name)) {
+                   !["scip-java", "scip-typescript", "pyrefly", "rust-analyzer"].includes(value.name)) {
           const document = structuredClone(base);
           delete at(document)[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
@@ -644,6 +644,11 @@ function selfTest(documents) {
     shape("missing encoding", /semanticProducers\[1\]\.positionEncoding: missing field/, (d) => {
       d.semanticProducers[1].name = "scip-java";
       delete d.semanticProducers[1].positionEncoding;
+    });
+    // #1506: Pyrefly is a pinned reference producer, so its encoding is required too.
+    shape("missing pyrefly encoding", /semanticProducers\[2\]\.positionEncoding: missing field/, (d) => {
+      d.semanticProducers[2].name = "pyrefly";
+      delete d.semanticProducers[2].positionEncoding;
     });
     shape("invalid encoding", /semanticProducers\[1\]\.positionEncoding: invalid format/, (d) => { d.semanticProducers[1].positionEncoding = "utf32"; });
     shape("missing digest", /semanticProducers\[1\]\.artifactDigest: missing field/, (d) => { delete d.semanticProducers[1].artifactDigest; });

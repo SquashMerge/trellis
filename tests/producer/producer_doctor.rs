@@ -181,9 +181,16 @@ fn pinned_install_commands_come_from_the_profile_pins() {
             .display()
     };
     assert_eq!(command(ProducerName::ScipTypescript), TS_INSTALL);
+    // #1506: Pyrefly's host-target release binary, checked against that target's pin.
+    let pin = trellis::scip_admission::pinned_producer_by_id("pyrefly").unwrap();
     assert_eq!(
-        command(ProducerName::ScipPython),
-        "npm install -g @sourcegraph/scip-python@0.6.6"
+        command(ProducerName::Pyrefly),
+        format!(
+            "curl https://github.com/pyrefly-org/pyrefly/releases/download/1.6.0-dev.2/pyrefly-{}.tar.gz, \
+             then install its pyrefly at /home/u/.local/bin/pyrefly once its sha256 is {}",
+            pyrefly_asset(),
+            pin.executable_hash
+        )
     );
     assert_eq!(
         command(ProducerName::ScipJava),
@@ -235,15 +242,15 @@ fn only_the_checkouts_languages_are_relevant() {
     let report = host.doctor();
     assert_eq!(report["languages"], json!(["typescript"]));
     assert_eq!(entry(&report, "scip-typescript")["relevant"], true);
-    for other in ["scip-python", "scip-java", "rust-analyzer"] {
+    for other in ["pyrefly", "scip-java", "rust-analyzer"] {
         assert_eq!(entry(&report, other)["relevant"], false, "{other}");
     }
     let stdout = text(&host.cli(&["producer", "doctor"]).stdout);
     assert!(
-        stdout.contains("Not needed for this checkout: scip-java, scip-python, rust-analyzer"),
+        stdout.contains("Not needed for this checkout: scip-java, pyrefly, rust-analyzer"),
         "{stdout}"
     );
-    assert!(!stdout.contains("scip-python (python"), "{stdout}");
+    assert!(!stdout.contains("pyrefly (python"), "{stdout}");
 }
 
 #[test]
@@ -288,19 +295,143 @@ fn a_package_without_a_driver_module_is_prerequisite_missing() {
 
 #[test]
 fn another_version_is_wrong_version_with_both_versions() {
-    let host = Host::new(&["a.py"]);
-    host.npm_package("scip-python", "0.6.5");
+    let host = Host::new(&["a.ts"]);
+    host.npm_package("scip-typescript", "0.3.9");
     host.node();
     let report = host.doctor();
-    let entry = entry(&report, "scip-python");
+    let entry = entry(&report, "scip-typescript");
     assert_eq!(entry["state"], "wrongVersion", "{entry}");
-    assert_eq!(entry["found"], "0.6.5");
-    assert_eq!(entry["pinned"], "0.6.6");
+    assert_eq!(entry["found"], "0.3.9");
+    assert_eq!(entry["pinned"], "0.4.0");
     let stdout = text(&host.cli(&["producer", "doctor"]).stdout);
     assert!(
-        stdout.contains("wrongVersion (found 0.6.5, pinned 0.6.6)"),
+        stdout.contains("wrongVersion (found 0.3.9, pinned 0.4.0)"),
         "{stdout}"
     );
+}
+
+/// The release asset of the host target (#1506).
+fn pyrefly_asset() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macos-arm64",
+        ("macos", _) => "macos-x86_64",
+        (_, "aarch64") => "linux-arm64",
+        _ => "linux-x86_64",
+    }
+}
+
+/// #1506: Pyrefly needs no runtime, so a missing or unpinned binary is all doctor reports; its
+/// install needs `curl`, `tar` and the `gzip` GNU tar runs.
+#[test]
+fn pyrefly_is_missing_or_unverifiable_and_installs_with_curl_and_tar() {
+    let host = Host::new(&["a.py"]);
+    let report = host.doctor();
+    let py = entry(&report, "pyrefly");
+    assert_eq!(py["state"], "missing", "{py}");
+    assert_eq!(py["reason"], "no pyrefly on the declared PATH");
+    assert_eq!(py["languages"], json!(["python"]));
+    assert_eq!(py["trustProfile"], "restricted");
+    let needs: Vec<(&str, &Value)> = py["prerequisites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|need| (need["name"].as_str().unwrap(), &need["neededFor"]))
+        .collect();
+    assert_eq!(
+        needs,
+        [
+            ("curl", &json!(["install"])),
+            ("tar", &json!(["install"])),
+            ("gzip", &json!(["install"]))
+        ]
+    );
+    // A binary that is not the pinned one.
+    write_exe(&host.bin().join("pyrefly"), b"#!/bin/sh\n");
+    let report = host.doctor();
+    let py = entry(&report, "pyrefly");
+    assert_eq!(py["state"], "unverifiable", "{py}");
+    assert!(
+        py["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("executable sha256"),
+        "{py}"
+    );
+}
+
+/// #1506: `producer install pyrefly` fetches the pinned release with `curl`, and installs
+/// nothing when its binary is not the pin.
+#[test]
+fn install_pyrefly_installs_nothing_that_is_not_the_pin() {
+    let host = Host::new(&["a.py"]);
+    // No curl: refused before anything runs.
+    let output = host.cli(&["producer", "install", "pyrefly", "--yes"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("prerequisite_missing: curl"),
+        "{output:?}"
+    );
+    // A release archive whose pyrefly is not the pinned binary.
+    let content = host.root().join("content");
+    fs::create_dir_all(&content).unwrap();
+    fs::write(content.join("pyrefly"), b"not the pinned pyrefly").unwrap();
+    let archive = host.root().join("release.tar.gz");
+    let tar = ["/usr/bin/tar", "/bin/tar"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .unwrap();
+    assert!(
+        Command::new(&tar)
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&content)
+            .arg("pyrefly")
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::os::unix::fs::symlink(&tar, host.bin().join("tar")).unwrap();
+    host.recording_tool(
+        "curl",
+        &format!(
+            "while [ $# -gt 1 ]; do if [ \"$1\" = --output ]; then /bin/cp '{}' \"$2\"; exit $?; fi; shift; done; exit 22",
+            archive.display()
+        ),
+    );
+    // GNU tar runs `gzip` from the PATH; without it the install is refused before anything runs.
+    let output = host.cli(&["producer", "install", "pyrefly", "--yes"]);
+    assert!(
+        text(&output.stderr).contains("prerequisite_missing: gzip"),
+        "{output:?}"
+    );
+    let gzip = ["/usr/bin/gzip", "/bin/gzip"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(&gzip, host.bin().join("gzip")).unwrap();
+    assert_eq!(host.recorded(), None, "nothing ran");
+    let output = host.cli(&["producer", "install", "pyrefly", "--yes", "--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("install_failed: the downloaded pyrefly has sha256 "),
+        "{stderr}"
+    );
+    let recorded = host.recorded().unwrap();
+    assert!(
+        recorded.contains(&format!(
+            "https://github.com/pyrefly-org/pyrefly/releases/download/1.6.0-dev.2/pyrefly-{}.tar.gz\n",
+            pyrefly_asset()
+        )),
+        "{recorded}"
+    );
+    let local_bin = host.home().join(".local/bin");
+    assert!(!local_bin.join("pyrefly").exists());
+    // The private directory the release was fetched into is gone.
+    assert_eq!(fs::read_dir(&local_bin).unwrap().count(), 0);
 }
 
 #[test]

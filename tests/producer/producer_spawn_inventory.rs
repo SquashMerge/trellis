@@ -411,7 +411,7 @@ fn spawn_sites_are_closed_inventory() {
         (("src/main.rs", "std::env::current_exe()?"), 2),
         (("src/producer/exec.rs", "&spec.argv[0]"), 1),
         // The pinned install command, run only by the explicit `producer install` (#880).
-        (("src/producer/install.rs", "&program"), 1),
+        (("src/producer/install.rs", "program"), 1),
         (("src/store/topology.rs", "executable"), 1),
     ]);
     let mut actual: BTreeMap<(String, String), usize> = BTreeMap::new();

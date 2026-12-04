@@ -4,13 +4,24 @@
 //! checks the producer again with `producer doctor`. It never installs a prerequisite. The
 //! daemon, `producer plan`, `run`, `pickup`, auto-runs and every read never reach this module;
 //! the producer spawn inventory test enforces that.
+//!
+//! Pyrefly's command is a pinned release archive (#1506): `curl` fetches it into a private
+//! directory beside the destination, `tar` extracts its one executable, and the executable is
+//! moved into place only when its SHA-256 is the host target's pin.
 
 use super::ProducerName;
 use super::detect::Declared;
-use super::doctor::{self, ProducerReport, State};
-use anyhow::{Result, bail};
+use super::doctor::{self, InstallCommand, ProducerReport, ReleaseInstall, State};
+use anyhow::{Context, Result, bail};
+use std::ffi::OsStr;
+use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::ExitStatus;
+
+/// The largest release archive `curl` fetches.
+const MAX_RELEASE_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const PREREQUISITE_MISSING: &str = "prerequisite_missing";
 pub const CONFIRMATION_REQUIRED: &str = "confirmation_required";
@@ -81,12 +92,19 @@ pub fn run_pinned_install(
             missing.join("; ")
         );
     }
-    let Some(program) = doctor::on_path(&command.argv[0], declared) else {
-        bail!(
-            "{PREREQUISITE_MISSING}: no {} on the declared PATH; nothing was run",
-            command.argv[0]
-        );
+    // Every tool the command runs, found on the declared PATH before anything runs.
+    let tools: Vec<&str> = match &command {
+        InstallCommand::Run { argv } => vec![argv[0].as_str()],
+        // GNU tar runs `gzip` itself, from the same PATH.
+        InstallCommand::Release(_) => vec!["curl", "tar", "gzip"],
     };
+    let mut programs = Vec::new();
+    for tool in tools {
+        let Some(program) = doctor::on_path(tool, declared) else {
+            bail!("{PREREQUISITE_MISSING}: no {tool} on the declared PATH; nothing was run");
+        };
+        programs.push(program);
+    }
     if let Confirmation::Ask = confirmation {
         let stdin = std::io::stdin();
         if !stdin.is_terminal() {
@@ -108,22 +126,124 @@ pub fn run_pinned_install(
     if let Some(dir) = &create {
         std::fs::create_dir_all(dir)?;
     }
-    let mut child = std::process::Command::new(&program);
-    child.args(&command.argv[1..]);
-    if let ChildOutput::Stderr = child_output {
-        child.stdout(std::io::stderr());
-    }
-    if producer == ProducerName::RustAnalyzer {
-        // Adding the component must never install the toolchain, a prerequisite.
-        child.env("RUSTUP_AUTO_INSTALL", "0");
-    }
-    let status = child.status()?;
-    if !status.success() {
-        bail!(
-            "{INSTALL_FAILED}: `{}` exited with {status}",
-            command.display()
-        );
+    match &command {
+        InstallCommand::Run { argv } => {
+            // Adding the component must never install the toolchain, a prerequisite.
+            let rustup = producer == ProducerName::RustAnalyzer;
+            let status = run(&programs[0], &argv[1..], &child_output, rustup)?;
+            if !status.success() {
+                bail!(
+                    "{INSTALL_FAILED}: `{}` exited with {status}",
+                    command.display()
+                );
+            }
+        }
+        InstallCommand::Release(release) => {
+            install_release(release, &programs[0], &programs[1], &child_output)?;
+        }
     }
     let after = doctor::check(producer, declared);
     Ok(after)
+}
+
+/// Run one install tool with `args`, its stdout as `child_output` says.
+fn run(
+    program: &Path,
+    args: &[impl AsRef<OsStr>],
+    child_output: &ChildOutput,
+    rustup: bool,
+) -> Result<ExitStatus> {
+    let mut child = std::process::Command::new(program);
+    child.args(args);
+    if let ChildOutput::Stderr = child_output {
+        child.stdout(std::io::stderr());
+    }
+    if rustup {
+        child.env("RUSTUP_AUTO_INSTALL", "0");
+    }
+    Ok(child.status()?)
+}
+
+/// Fetch `release` with `curl`, extract its executable with `tar` into a private directory
+/// beside the destination, and move it into place only when its SHA-256 is the pinned one. The
+/// private directory is removed on every exit; a failure leaves the destination as it was.
+pub fn install_release(
+    release: &ReleaseInstall,
+    curl: &Path,
+    tar: &Path,
+    child_output: &ChildOutput,
+) -> Result<()> {
+    let dir = release
+        .destination
+        .parent()
+        .context("install destination has no directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".trellis-install-")
+        .tempdir_in(dir)
+        .with_context(|| format!("create a private directory in {}", dir.display()))?;
+    let archive = staging.path().join("release.tar.gz");
+    let max = MAX_RELEASE_BYTES.to_string();
+    let fetch: [&OsStr; 13] = [
+        "--fail".as_ref(),
+        "--location".as_ref(),
+        "--silent".as_ref(),
+        "--show-error".as_ref(),
+        "--proto".as_ref(),
+        "=https".as_ref(),
+        "--proto-redir".as_ref(),
+        "=https".as_ref(),
+        "--max-filesize".as_ref(),
+        max.as_ref(),
+        "--output".as_ref(),
+        archive.as_os_str(),
+        release.url.as_ref(),
+    ];
+    let status = run(curl, &fetch, child_output, false)?;
+    if !status.success() {
+        bail!(
+            "{INSTALL_FAILED}: `curl` exited with {status} fetching {}; nothing was installed",
+            release.url
+        );
+    }
+    let extract: [&OsStr; 5] = [
+        "-xzf".as_ref(),
+        archive.as_os_str(),
+        "-C".as_ref(),
+        staging.path().as_os_str(),
+        release.member.as_ref(),
+    ];
+    let status = run(tar, &extract, child_output, false)?;
+    if !status.success() {
+        bail!(
+            "{INSTALL_FAILED}: `tar` exited with {status} extracting {}; nothing was installed",
+            release.member
+        );
+    }
+    let extracted = staging.path().join(release.member);
+    if !fs::symlink_metadata(&extracted).is_ok_and(|meta| meta.is_file()) {
+        bail!(
+            "{INSTALL_FAILED}: the archive holds no regular file {}; nothing was installed",
+            release.member
+        );
+    }
+    let observed = super::detect::sha256_of(&extracted)
+        .map_err(|error| anyhow::anyhow!("{INSTALL_FAILED}: {error}; nothing was installed"))?;
+    if observed != release.sha256 {
+        bail!(
+            "{INSTALL_FAILED}: the downloaded {} has sha256 {observed}, not the pinned {}; \
+             nothing was installed",
+            release.member,
+            release.sha256
+        );
+    }
+    fs::set_permissions(&extracted, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&extracted, &release.destination).with_context(|| {
+        format!(
+            "{INSTALL_FAILED}: move {} to {}",
+            release.member,
+            release.destination.display()
+        )
+    })?;
+    Ok(())
 }

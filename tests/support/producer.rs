@@ -48,7 +48,7 @@ pub fn tripwire_dir(tmp: &Path) -> (PathBuf, PathBuf) {
     for name in [
         "scip-java",
         "scip-typescript",
-        "scip-python",
+        "pyrefly",
         "rust-analyzer",
         "rustup",
         "node",
