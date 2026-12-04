@@ -96,10 +96,39 @@ class EvidenceTests(unittest.TestCase):
         a = document([occurrence(r)], symbols=symbol(field(4, field(1, b"t") + number(3, 1))))
         self.differs(a, document([occurrence(r)], symbols=symbol(field(4, field(1, b"t") + number(2, 1)))))
 
-    def test_unknown_fields_are_compared_raw(self):
-        occ = occurrence(field(1, packed(0, 1, 2)))
-        self.differs(document([occ], extra=number(9, 1)), document([occ], extra=number(9, 2)))
-        self.differs(document([occurrence(field(1, packed(0, 1, 2)), extra=number(15, 1))]), document([occ]))
+    def refused(self, data):
+        with self.assertRaisesRegex(ValueError, "unknown SCIP field"):
+            scip_read.evidence(data)
+
+    def test_unknown_fields_are_refused_at_every_depth(self):
+        r = field(1, packed(0, 1, 2))
+        # In the document and in an occurrence.
+        self.refused(document([occurrence(r)], extra=number(9, 1)))
+        self.refused(document([occurrence(r, extra=number(15, 1))]))
+        # #1521 review: one varint field added to a valid typed range, and to a valid relationship.
+        self.refused(document([occurrence(field(8, single(1, 2, 3) + number(4, 1)))]))
+        self.refused(document([occurrence(r, extra=field(11, multi(0, 0, 1, 9) + number(7, 1)))]))
+        relationship = field(1, b"t") + number(3, 1) + number(6, 1)
+        self.refused(document([occurrence(r)], symbols=field(3, field(1, b"s") + field(4, relationship))))
+        # In presentation data too: a diagnostic, and a signature's document and its occurrence.
+        self.refused(document([occurrence(r, extra=field(6, number(1, 1) + number(9, 1)))]))
+        signature = field(1, b"sig") + field(2, occurrence(r, extra=number(12, 1)))
+        self.refused(document([occurrence(r)], symbols=field(3, field(1, b"s") + field(7, signature))))
+        self.refused(document([occurrence(r)], symbols=field(3, field(1, b"s") + number(2, 1))))
+
+    def test_a_field_of_the_wrong_wire_type_is_refused(self):
+        r = field(1, packed(0, 1, 2))
+        self.refused(document([occurrence(r)], extra=field(6, b"utf8")))
+        self.refused(document([occurrence(field(8, field(1, b"1")))]))
+        self.refused(document([occurrence(r, extra=field(3, b"roles"))]))
+
+    def test_valid_presentation_and_signature_data_is_accepted(self):
+        r = field(1, packed(0, 1, 2))
+        diagnostic = number(1, 1) + field(2, b"E1") + field(3, b"msg") + field(4, b"src") + field(5, packed(1, 2))
+        signature = field(1, b"sig") + field(4, b"python") + field(5, b"def f()") + number(6, 1) + field(2, occurrence(r))
+        data = document([occurrence(r, extra=field(6, diagnostic))],
+                        symbols=field(3, field(1, b"s") + field(7, signature)))
+        scip_read.evidence(data)
 
     def test_presentation_text_is_not_evidence(self):
         r = field(1, packed(0, 1, 2))

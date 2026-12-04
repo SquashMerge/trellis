@@ -130,6 +130,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(python_plan.plan(["src/__init__.py", "src/my-tool/x.py"], layout)[0], ["."])
 
 
+class CaptureTests(unittest.TestCase):
+    def test_the_corpus_copy_takes_the_root_inputs_trellis_captures(self):
+        import re
+        source = (Path(__file__).resolve().parents[2] / "src/capture_records.rs").read_text()
+        start = source.index("pub const ROOT_CONFIG_INPUTS")
+        block = source[start:source.index("];", start)]
+        self.assertEqual(harness.ROOT_CONFIGS, tuple(re.findall(r'^\s+"([^"]+)",', block, re.M)))
+        for name in ("pytest.ini", "tox.ini", "pyrefly.toml", ".pyrefly.toml", "mypy.ini"):
+            self.assertIn(name, harness.ROOT_CONFIGS)
+
+
 class EditTests(unittest.TestCase):
     def test_generated_steps_are_seeded_unique_and_parse(self):
         root = Path(tempfile.mkdtemp())

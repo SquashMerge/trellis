@@ -43,20 +43,38 @@ driver change needs no re-approval. The producer ID stays `pyrefly`: a full emis
   document text the driver analysed for it, every document of its artifact included (a delta's
   retained outputs too), and each must be the captured revision's, as the server's
   `worktree.json` records it. Anything else fails the use, which falls back to the batch command.
+- **The selected config.** Both the batch command and the resident one pass `--config
+  pyproject.toml`, so the worktree's `pyproject.toml` (the checkout's in the trusted profile,
+  else the one Trellis writes) is the only Pyrefly config a run selects. A sibling `pyrefly.toml`
+  or `.pyrefly.toml` does not change the selected config: one with `project-excludes`, for
+  example, is not honoured.
 - **Captured configs.** Capture admits eight more root project inputs, appended to the root
   config inputs in this order: `pyrefly.toml`, `.pyrefly.toml`, `mypy.ini`, `pytest.ini`,
-  `.pytest.ini`, `pytest.toml`, `.pytest.toml` and `tox.ini`. Like every root config input, each is
-  a revision header dependency, enters the config hash, and is written into a batch run's and a
-  server's worktree, so a batch run and a resident one read the same files. Pyrefly reads them
-  once, when a check and its SCIP writer are set up: its own configs, `mypy.ini` as a project-root
-  marker, and pytest's configs, from which the writer marks test code. The restricted profile
-  omits `pyrefly.toml`, `.pyrefly.toml` and `mypy.ini`, as it omits `pyproject.toml` and
-  `pyrightconfig.json`, since each can name an interpreter or search paths; it supplies pytest's
-  configs and `tox.ini`, which name neither.
+  `.pytest.ini`, `pytest.toml`, `.pytest.toml` and `tox.ini`. They are captured because a check
+  can read them once, when it and its SCIP writer are set up: pytest's configs (`pytest.ini`,
+  `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `tox.ini`, and `setup.cfg`, already captured),
+  from which the writer marks test code; `mypy.ini`, a project-root marker; and Pyrefly's own
+  config names, which the selected config makes inert but which are captured so that adding one
+  is a visible input change rather than an unseen file. Like every root config input, each is a
+  revision header dependency and enters the config hash, and a present one is written into a
+  batch run's and a server's worktree, so batch and resident runs read the same files; a
+  change to one restarts the server. The restricted profile omits `pyrefly.toml`,
+  `.pyrefly.toml` and `mypy.ini`, as it omits `pyproject.toml` and `pyrightconfig.json`, since
+  each can name an interpreter or search paths; it supplies pytest's configs and `tox.ini`, which
+  name neither.
+- **Every checkout's capture changes.** Capture records each root input whether or not it exists
+  (`absent` when it does not), and the published inventory must hold every one. So after an
+  upgrade every checkout's revision gains eight inventory entries, and its config hash changes,
+  even where none of the files exists. An index an earlier build published lacks those entries:
+  its reads refuse it as `incompatible_index` until the next capture republishes the head with
+  them, the normal rebuild of disposable derived state, with nothing migrated. Each producer's
+  selected batch then compares `possiblyStale` under freshness rule 2 (the config hash changed),
+  and automatic producers are due once, as for any manifest change (#1327).
 - **Reload.** A change to a captured config input changes the server's inputs, so the run restarts
   the server, as for rust-analyzer. The driver also answers `reload`, applying nothing, when a
-  delta's step names one of the files a check reads only at its start: Pyrefly's config files
-  (`pyproject.toml`, `pyrefly.toml`, `.pyrefly.toml`) and every file a loaded config extends;
+  delta's step names one of the files a check reads only at its start: the selected
+  `pyproject.toml`, conservatively Pyrefly's other config names (`pyrefly.toml`,
+  `.pyrefly.toml`), and every file a loaded config extends;
   `uv.lock`; the project-root markers `mypy.ini` and `pyrightconfig.json`; pytest's config files
   (`setup.cfg`, `tox.ini`, `pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`); `.pth`
   files; a typeshed `VERSIONS`; and any file under a site-packages directory. In version 1 a step

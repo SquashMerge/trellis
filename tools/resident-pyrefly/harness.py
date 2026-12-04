@@ -67,10 +67,45 @@ HARNESS_VERSION = 1
 CANCEL_GRACE = 2.0
 CANCEL_ATTEMPTS = 3
 SKIP_DIRS = {".git", "target", ".trellis", "node_modules", "__pycache__", ".venv", "venv", "vendor"}
-# Trellis captures these root files as config inputs (`capture_records::ROOT_CONFIG_INPUTS`);
-# the Python ones reach a Pyrefly run's worktree.
-ROOT_CONFIGS = ("pyproject.toml", "setup.cfg", "pyrightconfig.json", "uv.lock", "requirements.txt",
-                "poetry.lock", "Pipfile", "Pipfile.lock")
+# Trellis's root config inputs (`capture_records::ROOT_CONFIG_INPUTS`, the #64 boundary as #1508
+# amends it), which reach a run's worktree with the documents; `test_harness.py` keeps this list
+# equal to the Rust one. A corpus copy holds them as a trusted run's worktree does.
+ROOT_CONFIGS = (
+    "package.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "Cargo.toml",
+    "Cargo.lock",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.properties",
+    "pyproject.toml",
+    "requirements.txt",
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile",
+    "Pipfile.lock",
+    "pnpm-workspace.yaml",
+    "setup.cfg",
+    "pyrightconfig.json",
+    "lsif-java.json",
+    "pyrefly.toml",
+    ".pyrefly.toml",
+    "mypy.ini",
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "tox.ini",
+)
 # The batch row's arguments (#1506): Trellis's default SCIP project name and version, and the
 # worktree's own config, which Trellis writes when the checkout has none.
 PROJECT_NAME, PROJECT_VERSION = "trellis-workspace", "0"
