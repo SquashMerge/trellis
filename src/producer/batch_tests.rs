@@ -853,23 +853,42 @@ fn names_a_document_reads_only_up_to_the_first_document() {
     assert!(batch::names_a_document(&write("honest.scip", &honest)));
 }
 
-/// #1510 (Prime2): a `buildDir` inside a dollar-slashy string is not code, and a possible slashy
-/// string makes the script uncertain, so no configured directory is inferred.
+/// #1510 (supervisor ruling, and trellisbot 4799459232): in a Groovy script any `/` in code makes
+/// it uncertain, so no configured `buildDir` is inferred and only `build/` and `target/` are
+/// dropped.
 #[test]
-fn slashy_strings_hide_or_disable_the_build_dir() {
-    let dollar = "def sample = $/\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/$\n\
-                  buildDir = 'out'\n";
+fn a_groovy_slash_in_code_disables_the_build_dir() {
+    let active = "buildDir = 'out'\n";
+    for prefix in [
+        // trellisbot's and Prime2's probes.
+        "def example = $/\nbuildDir = 'archived'\n/$\n",
+        "def sample = /\nbuildDir = 'unused'\n/\n",
+        "def x = /* note */ /\nbuildDir = 'unused'\nend/\n",
+        "def f() { return /\nbuildDir = 'unused'\nend/ }\n",
+        "def s = $/ a $/$ buildDir = 'unused' /$\n",
+        // Division, intentionally uncertain too.
+        "def half = total / 2\n",
+    ] {
+        assert_eq!(
+            batch::configured_build_dir(&format!("{prefix}{active}"), false),
+            None,
+            "{prefix}"
+        );
+    }
+    // Slashes in comments and ordinary strings are not code.
     assert_eq!(
-        batch::configured_build_dir(dollar, false),
+        batch::configured_build_dir(
+            "// a/b\n/* c/d */\ndef p = 'e/f'\nbuildDir = 'out'\n",
+            false
+        ),
         Some("out".into())
     );
-    let dollar_only = "def sample = $/\nbuildDir = 'unused'\n/$\n";
-    assert_eq!(batch::configured_build_dir(dollar_only, false), None);
-    let slashy = "def sample = /\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/\n\
-                  buildDir = 'out'\n";
-    assert_eq!(batch::configured_build_dir(slashy, false), None);
+    // Kotlin has no slashy strings.
     assert_eq!(
-        batch::configured_build_dir("def half = total / 2\nbuildDir = 'out'\n", false),
+        batch::configured_build_dir(
+            "val half = total / 2\nlayout.buildDirectory.set(file(\"out\"))\n",
+            true
+        ),
         Some("out".into())
     );
 }

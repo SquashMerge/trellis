@@ -11,18 +11,20 @@ pub struct Masked {
     /// Comments and every string blanked: what is code. A reader finds a call or an assignment
     /// here, so text inside a comment or a string never counts.
     pub code: String,
-    /// A Groovy `/` that could open a slashy string (`/.../`), which the pass cannot tell from
-    /// division. The views are uncertain from there, so a reader infers no literal at all.
+    /// A Groovy script holds a `/` in code: one that is neither part of a `//` or `/* */`
+    /// comment nor inside an ordinary string. It could open a slashy (`/.../`) or dollar-slashy
+    /// (`$/.../$`) string, which the pass does not parse, so the views are uncertain and a reader
+    /// infers no literal at all. Division is rare in build scripts, and each reader's fallback is
+    /// safe.
     pub uncertain: bool,
 }
 
 /// The views of `text`, a `build.gradle` (`kotlin` false) or a `build.gradle.kts` script.
 /// Comments are `//` to the end of the line and `/* ... */`, nested in Kotlin. Strings are
-/// `"""..."""`, Groovy's `'''...'''` and dollar-slashy `$/.../$`, and `"..."` or `'...'` with
-/// backslash escapes, which end at the line's end. A Groovy `/` where an expression may start (at
-/// the start of a line, or after an operator, a separator or an opening bracket) could open a
-/// slashy string, so the views are [`Masked::uncertain`] from there. The pass is one linear scan,
-/// so it is bounded by the script's size.
+/// `"""..."""`, Groovy's triple-single-quoted strings, and `"..."` or `'...'` with backslash
+/// escapes, which end at the line's end. In a Groovy script, any other `/` in code makes it
+/// [`Masked::uncertain`] (supervisor ruling, 2026-12-04): Groovy's slashy and dollar-slashy
+/// strings are not parsed. The pass is one linear scan, so it is bounded by the script's size.
 pub fn mask(text: &str, kotlin: bool) -> Masked {
     let bytes = text.as_bytes();
     let mut with_strings = bytes.to_vec();
@@ -35,14 +37,6 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
         }
     };
     let starts = |at: usize, token: &[u8]| bytes[at..].starts_with(token);
-    // The end of the span from `at` closed by `close` after `open_len` bytes, or the script's
-    // end when nothing closes it.
-    let closed = |at: usize, open_len: usize, close: &[u8]| {
-        bytes[at + open_len..]
-            .windows(close.len())
-            .position(|window| window == close)
-            .map_or(bytes.len(), |n| at + open_len + n + close.len())
-    };
     let mut uncertain = false;
     let mut at = 0;
     while at < bytes.len() {
@@ -72,18 +66,16 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
             blank(&mut code, at, end);
             at = end;
         } else if starts(at, b"\"\"\"") || (!kotlin && starts(at, b"'''")) {
-            let end = closed(at, 3, &bytes[at..at + 3]);
+            let quote = &bytes[at..at + 3];
+            let end = bytes[at + 3..]
+                .windows(3)
+                .position(|window| window == quote)
+                .map_or(bytes.len(), |n| at + 3 + n + 3);
             blank(&mut with_strings, at, end);
             blank(&mut code, at, end);
             at = end;
-        } else if !kotlin && starts(at, b"$/") {
-            // Groovy's dollar-slashy string: `$/` opens it unambiguously, `/$` closes it.
-            let end = closed(at, 2, b"/$");
-            blank(&mut with_strings, at, end);
-            blank(&mut code, at, end);
-            at = end;
-        } else if !kotlin && bytes[at] == b'/' && may_start_expression(&bytes[..at]) {
-            // Possibly a slashy string, which only a parser could tell from division.
+        } else if !kotlin && bytes[at] == b'/' {
+            // Possibly a slashy or dollar-slashy string, which the pass does not parse.
             uncertain = true;
             break;
         } else if bytes[at] == b'"' || bytes[at] == b'\'' {
@@ -106,19 +98,5 @@ pub fn mask(text: &str, kotlin: bool) -> Masked {
         code_and_strings: view(with_strings),
         code: view(code),
         uncertain,
-    }
-}
-
-/// Whether an expression may start after `before`: at the start of the script or of a line, or
-/// after an operator, a separator or an opening bracket. After a name, a literal or a closing
-/// bracket, a `/` is division.
-fn may_start_expression(before: &[u8]) -> bool {
-    match before
-        .iter()
-        .rev()
-        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r'))
-    {
-        None | Some(b'\n') => true,
-        Some(byte) => b"=([{,;:!&|?~+-*%<>^".contains(byte),
     }
 }

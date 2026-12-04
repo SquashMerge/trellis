@@ -2249,33 +2249,51 @@ fn a_deep_empty_tree_spends_the_shared_entry_budget() {
     .unwrap();
 }
 
-/// #1510 (Prime2): Groovy's dollar-slashy string is a string, and a `/` that could open a slashy
-/// string makes the script uncertain, so no toolchain is inferred at all.
+/// #1510 (supervisor ruling): in a Groovy script any `/` in code, outside comments and ordinary
+/// strings, makes the script uncertain, so no toolchain is inferred at all: slashy and
+/// dollar-slashy strings are not parsed, and division is treated the same way.
 #[test]
-fn slashy_strings_hide_or_disable_the_toolchain() {
+fn a_groovy_slash_in_code_disables_the_toolchain() {
     let releases = |text: &str| -> Vec<u32> {
         settings::toolchain_releases(text, false)
             .into_iter()
             .collect()
     };
-    let dollar = "def sample = $/\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/$\n\
-                  java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
-    assert_eq!(releases(dollar), [25]);
-    let slashy = "def sample = /\nbuildDir = 'unused'\nJavaLanguageVersion.of(17)\n/\n\
-                  java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
-    assert!(releases(slashy).is_empty());
-    // Division is not a slashy string.
-    let division = "def half = total / 2\nJavaLanguageVersion.of(25)\n";
-    assert_eq!(releases(division), [25]);
-    // Kotlin has no slashy strings.
+    let active = "java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }\n";
+    for prefix in [
+        // Prime2's probes: a dollar-slashy and a slashy string holding a toolchain.
+        "def sample = $/\nJavaLanguageVersion.of(17)\n/$\n",
+        "def sample = /\nJavaLanguageVersion.of(17)\n/\n",
+        // A comment before a slashy string, `return` before one, and an escaped dollar-slashy
+        // close.
+        "def x = /* note */ /\nJavaLanguageVersion.of(17)\nend/\n",
+        "def f() { return /\nJavaLanguageVersion.of(17)\nend/ }\n",
+        "def s = $/ a $/$ JavaLanguageVersion.of(17) /$\n",
+        // Division, intentionally uncertain too.
+        "def half = total / 2\n",
+    ] {
+        assert!(
+            releases(&format!("{prefix}{active}")).is_empty(),
+            "{prefix}"
+        );
+    }
+    // Slashes in comments and ordinary strings are not code.
     assert_eq!(
-        settings::toolchain_releases("val x = 4 /\n2\nJavaLanguageVersion.of(21)", true)
+        releases(&format!(
+            "// a/b\n/* c/d */\ndef p = 'e/f' + \"g/h\" + '''i/j'''\n{active}"
+        )),
+        [25]
+    );
+    // Kotlin has no slashy strings: its division is code.
+    assert_eq!(
+        settings::toolchain_releases("val x = 4 / 2\nJavaLanguageVersion.of(21)", true)
             .into_iter()
             .collect::<Vec<_>>(),
         [21]
     );
     // An uncertain root build file sets no toolchain, so JAVA_HOME or the PATH runs the build.
-    let (settings, _) = java_in(&[("build.gradle", slashy)], &[]).unwrap();
+    let slashy = format!("def sample = /\nJavaLanguageVersion.of(17)\n/\n{active}");
+    let (settings, _) = java_in(&[("build.gradle", slashy.as_str())], &[]).unwrap();
     assert_eq!(
         named(&settings, settings::JAVA_TOOLCHAIN).value,
         Value::Null
