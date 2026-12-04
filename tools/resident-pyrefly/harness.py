@@ -35,8 +35,11 @@ usage:
 
 STEPS.json is a list of {"id", "kind", "replace"?: {path: [[old, new], ...]}, "add"?: {path:
 text}, "delete"?: [path], "site"?: {path: [[old, new], ...]}, "siteAdd"?: {path: text},
-"expect"?}: `old` occurs once in the base text; `site` and `siteAdd` edit the corpus's
-site-packages copy. `--generate` makes COUNT steps from the corpus (`edits.py`).
+"siteLink"?: {path: name}, "linkedTarget"?: {name: [[old, new], ...]}, "expect"?}: `old` occurs
+once in the base text; `site` and `siteAdd` edit the corpus's site-packages copy. `siteLink`
+first moves each named site-packages file out of the directory, leaves a symbolic link to it in
+its place and takes a full emission; `linkedTarget` then edits the moved file through its name,
+so the link itself is unchanged; the link is undone after the step. `--generate` makes COUNT steps from the corpus (`edits.py`).
 """
 import argparse
 import datetime
@@ -441,8 +444,35 @@ class Corpus:
         others = sorted(p for p in changed + added + deleted if not p.endswith(".py"))
         return python(changed), python(added), python(deleted), others
 
+    def link_site(self, links, base_cli):
+        """Move each site-packages file `links` names out of the directory, leave a symbolic link
+        to it in its place, and take a full emission there: it must equal the CLI's, which reads
+        through the link."""
+        targets = self.dir / "site-targets"
+        targets.mkdir(exist_ok=True)
+        for path, name in links.items():
+            (self.site / path).rename(targets / name)
+            (self.site / path).symlink_to(targets / name)
+        full = self.request("full")
+        self.check_full(full["artifact"], base_cli, "linked site-packages")
+        full["artifact"].unlink()
+
+    def unlink_site(self, links, base_cli):
+        targets = self.dir / "site-targets"
+        for path, name in links.items():
+            (self.site / path).unlink()
+            (targets / name).rename(self.site / path)
+        full = self.request("full")
+        self.check_full(full["artifact"], base_cli, "unlinked site-packages")
+        full["artifact"].unlink()
+
     def run_step(self, step, cli_docs, base_cli, timings):
         sid = step.get("id")
+        links = step.get("siteLink", {})
+        if links:
+            if not self.site:
+                raise HarnessError("step {0} links site-packages, which the corpus has none of".format(sid))
+            self.link_site(links, base_cli)
         saved = self.apply(step)
         changed, added, deleted, others = self.edited(step)
         reply = self.request("delta", changed=changed, added=added, deleted=deleted, others=others)
@@ -470,6 +500,8 @@ class Corpus:
             self.check_delta(back, cli_docs, cli_docs, "revert {0}".format(sid))
         back["artifact"].unlink()
         cli.unlink()
+        if links:
+            self.unlink_site(links, base_cli)
         self.record["steps"].append(row)
         print("step {0} {1} {2} {3:.3f}s".format(sid, step.get("kind"), mode, reply["wall"]), flush=True)
 
@@ -572,6 +604,8 @@ class Corpus:
             splice(self.site, path, pairs)
         for path, text in step.get("siteAdd", {}).items():
             create(self.site, path, text)
+        for name, pairs in step.get("linkedTarget", {}).items():
+            splice(self.dir / "site-targets", name, pairs)
         return saved
 
     def revert(self, step, saved):

@@ -427,6 +427,31 @@
   "expect": "reload"
  },
  {
+  "id": "linked-dist-info-version",
+  "kind": "site-packages",
+  "siteLink": {
+   "fakedep-1.0.dist-info/METADATA": "METADATA"
+  },
+  "linkedTarget": {
+   "METADATA": [
+    [
+     "Version: 1.0",
+     "Version: 1.10"
+    ]
+   ]
+  },
+  "replace": {
+   "app/unrelated.py": [
+    [
+     "return os.path.exists(p)",
+     "return not os.path.exists(p)"
+    ]
+   ]
+  },
+  "expect": "reload",
+  "note": "#1521 review: METADATA is a symbolic link whose target's version changes, and only app/unrelated.py is edited; app/installed.py names fakedep's version in its symbols, so the step reloads, or the delta would not be closed"
+ },
+ {
   "id": "dist-info-version",
   "kind": "site-packages",
   "site": {

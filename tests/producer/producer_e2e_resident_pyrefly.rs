@@ -235,14 +235,21 @@ fn resident_runs(availability: Availability) -> Option<String> {
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: full (first use)");
 
+    // A root pytest config reaches the real server as one of its inputs and restarts it
+    // (#1521 review): its new server's first use is a full emission.
+    edit(&checkout, "pytest.ini", "[pytest]\npython_files = *.py\n");
+    let records = ended(&checkout, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (inputs changed)");
+
     edit(
         &checkout,
         "pkg/b.py",
         "from pkg.a import greet\n\n\ndef welcome(user):\n    return greet(user) + greet(\"!\")\n",
     );
-    let records = ended(&checkout, 2);
-    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
-    assert_eq!(records[1]["resident"], "resident: delta", "{}", records[1]);
+    let records = ended(&checkout, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(records[2]["resident"], "resident: delta", "{}", records[2]);
 
     // The issue's acceptance: the delta's evidence equals a full import's.
     let mut mcp = Mcp::handshake(Mcp::start_in(

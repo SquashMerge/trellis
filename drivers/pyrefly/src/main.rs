@@ -430,6 +430,35 @@ struct Ran {
     echoed: BTreeMap<String, String>,
 }
 
+/// What the solutions hook saw: every solved document's path and analysed-text hash, and the
+/// first document the SCIP writer failed on.
+#[derive(Default)]
+struct Solved {
+    paths: BTreeMap<PathBuf, String>,
+    failed: Option<String>,
+}
+
+impl Solved {
+    fn record(&mut self, path: &Path, sha256: String, written: Result<()>) {
+        match written {
+            Ok(()) => {
+                self.paths.insert(path.to_path_buf(), sha256);
+            }
+            Err(error) => {
+                self.failed.get_or_insert_with(|| {
+                    format!("SCIP document of {}: {error:#}", path.display())
+                });
+            }
+        }
+    }
+}
+
+/// The `fault-injection` build's writer fault: a module whose text holds the marker fails, so
+/// the driver's tests can show that a writer error fails the use. Always false otherwise.
+fn write_fault(contents: &str) -> bool {
+    cfg!(feature = "fault-injection") && contents.contains("TRELLIS_DRIVER_WRITE_FAULT")
+}
+
 struct Driver {
     arguments: Arguments,
     root: PathBuf,
@@ -537,27 +566,26 @@ impl Driver {
         )?);
         // The writer's own hook (`ScipWriter::start`), which also records each re-solved
         // document and the hash of the text it was solved from.
-        let solved: Arc<Mutex<BTreeMap<PathBuf, String>>> = Default::default();
+        let solved: Arc<Mutex<Solved>> = Default::default();
         {
             let hook = writer.clone();
             let solved = solved.clone();
             let t = transaction.as_mut();
             t.set_solutions_hook(Some(Box::new(move |handle: &Handle, t| {
-                if let Err(error) = hook.write_document(t, handle) {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "driver: SCIP document of {}: {error:#}",
-                        handle.module()
-                    );
-                }
-                let sha = t
-                    .get_module_info(handle)
+                let module = t.get_module_info(handle);
+                let written = match &module {
+                    Some(module) if write_fault(module.contents()) => {
+                        Err(anyhow!("injected writer fault"))
+                    }
+                    _ => hook.write_document(t, handle),
+                };
+                let sha = module
                     .map(|module| sha256(module.contents().as_bytes()))
                     .unwrap_or_default();
                 solved
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(handle.path().as_path().to_path_buf(), sha);
+                    .record(handle.path().as_path(), sha, written);
             })));
             t.set_evict_answers_after_scip_hook(true);
             self.cancels.install(t.get_cancellation_handle());
@@ -571,6 +599,17 @@ impl Driver {
         {
             transaction.as_mut().set_solutions_hook(None);
             return Ok(None);
+        }
+        // A document the writer could not write fails the use, uncommitted: Trellis then runs the
+        // batch command, rather than taking a missing document for one with no output.
+        let failed = solved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .failed
+            .take();
+        if let Some(failed) = failed {
+            transaction.as_mut().set_solutions_hook(None);
+            bail!("{failed}");
         }
         let loaded_paths: BTreeSet<&Path> = loaded
             .iter()
@@ -593,7 +632,8 @@ impl Driver {
         let solved = Arc::try_unwrap(solved)
             .map_err(|_| anyhow!("the solutions hook outlived its transaction"))?
             .into_inner()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .paths;
         let solved = solved
             .into_iter()
             .filter(|(path, _)| loaded_paths.contains(path.as_path()))
@@ -929,6 +969,23 @@ mod tests {
         ] {
             assert!(parse(&bad).is_none(), "{bad}");
         }
+    }
+
+    /// A writer error is kept, not taken for a document with no output (#1521 review).
+    #[test]
+    fn a_writer_error_is_recorded_and_its_document_is_not_solved() {
+        let mut solved = Solved::default();
+        solved.record(Path::new("/w/a.py"), "aa".into(), Ok(()));
+        solved.record(Path::new("/w/b.py"), "bb".into(), Err(anyhow!("boom")));
+        solved.record(Path::new("/w/c.py"), "cc".into(), Err(anyhow!("later")));
+        assert_eq!(
+            solved.paths.keys().collect::<Vec<_>>(),
+            [Path::new("/w/a.py")]
+        );
+        assert_eq!(
+            solved.failed.as_deref(),
+            Some("SCIP document of /w/b.py: boom")
+        );
     }
 
     #[test]

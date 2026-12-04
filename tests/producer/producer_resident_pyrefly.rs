@@ -193,3 +193,58 @@ fn without_a_qualified_driver_pyrefly_keeps_its_batch_command() {
     assert_eq!(records[0]["resident"], "resident: no driver");
     assert!(requests(&world).is_empty());
 }
+
+/// A root pytest config is captured, reaches the server's worktree as one of its inputs, and
+/// restarts the server (#1521 review): the SCIP writer reads it once, to mark test code. Before
+/// #1508 it was neither captured nor retained, so no run saw it.
+#[test]
+fn a_new_pytest_config_reaches_the_server_and_restarts_it() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    edit(&world, "pytest.ini", "[pytest]\npython_files = *.js\n");
+    world.wait_hook(USE);
+    let full = world.artifact(|index| {
+        let tool = index.metadata.as_mut().unwrap().tool_info.as_mut().unwrap();
+        tool.arguments.push("restarted".into());
+    });
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (inputs changed)");
+    let status = resident(&world);
+    assert_eq!(
+        status["lastExit"]["reason"], "stopped: inputs changed",
+        "{status}"
+    );
+    assert_eq!(status["consecutiveFailures"], 0, "{status}");
+    // The new server's worktree holds it.
+    let servers = support::state_dir(&world.checkout).join("resident");
+    let found = walk_for(&servers, "pytest.ini");
+    assert!(
+        found
+            .iter()
+            .any(|path| path.ends_with("worktree/pytest.ini")),
+        "{found:?}"
+    );
+}
+
+/// Every file named `name` below `dir`.
+fn walk_for(dir: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk_for(&path, name));
+        } else if path.file_name().is_some_and(|file| file == name) {
+            found.push(path);
+        }
+    }
+    found
+}

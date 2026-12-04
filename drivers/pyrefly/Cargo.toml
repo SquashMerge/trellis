@@ -31,6 +31,15 @@ libc = "0.2"
 # The CLI's allocator on macOS and Linux (pyrefly/bin/main.rs).
 tikv-jemallocator = "0.7.0"
 
+[features]
+# Test builds only: a module whose text holds `TRELLIS_DRIVER_WRITE_FAULT` makes the SCIP writer
+# fail, so `tests/writer_fault.rs` can show a writer error fails the use. Released binaries are
+# built without it.
+fault-injection = []
+
+[dev-dependencies]
+tempfile = "3"
+
 [profile.release]
 debug = 0
 lto = "thin"

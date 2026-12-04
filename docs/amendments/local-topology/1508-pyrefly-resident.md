@@ -4,7 +4,7 @@
 - **Owner ruling:** build the resident Pyrefly delta producer in 0.3, as #1419 did for rust-analyzer, under the #1507 spike's conditions: the three-hunk Pyrefly patch (C1), the confirmed reload triggers with site-packages fingerprinted by the driver (C2), admitted-evidence equality with a full run as the delta bar (C3 a), a full emission from a fresh state (C4), and a cancel that names its request (owner, 2026-12-03; recorded on [#1508](https://github.com/SquashMerge/trellis/issues/1508))
 - **Date:** 2026-12-03
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
+- **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660), [#64 one-capture admission boundary](../../local-topology.md#64-one-capture-admission-boundary-intermediate-not-a-rebuild-lifecycle)
 
 This also amends the "Approval and trust" rule of [#1420: resident producer servers](1420-resident-producer-servers.md)
 and [#1417: a resident run is approved by its batch row's template](1417-resident-template.md),
@@ -43,23 +43,35 @@ driver change needs no re-approval. The producer ID stays `pyrefly`: a full emis
   document text the driver analysed for it, every document of its artifact included (a delta's
   retained outputs too), and each must be the captured revision's, as the server's
   `worktree.json` records it. Anything else fails the use, which falls back to the batch command.
-- **Reload.** A check reads some inputs once, when its configuration and SCIP writer are set up.
-  When a delta's step changes one, the driver applies nothing and answers `reload`, and the run
-  restarts the server as for an inputs change. They are: Pyrefly's config files
+- **Captured configs.** Capture admits eight more root project inputs, appended to the root
+  config inputs in this order: `pyrefly.toml`, `.pyrefly.toml`, `mypy.ini`, `pytest.ini`,
+  `.pytest.ini`, `pytest.toml`, `.pytest.toml` and `tox.ini`. Like every root config input, each is
+  a revision header dependency, enters the config hash, and is written into a batch run's and a
+  server's worktree, so a batch run and a resident one read the same files. Pyrefly reads them
+  once, when a check and its SCIP writer are set up: its own configs, `mypy.ini` as a project-root
+  marker, and pytest's configs, from which the writer marks test code. The restricted profile
+  omits `pyrefly.toml`, `.pyrefly.toml` and `mypy.ini`, as it omits `pyproject.toml` and
+  `pyrightconfig.json`, since each can name an interpreter or search paths; it supplies pytest's
+  configs and `tox.ini`, which name neither.
+- **Reload.** A change to a captured config input changes the server's inputs, so the run restarts
+  the server, as for rust-analyzer. The driver also answers `reload`, applying nothing, when a
+  delta's step names one of the files a check reads only at its start: Pyrefly's config files
   (`pyproject.toml`, `pyrefly.toml`, `.pyrefly.toml`) and every file a loaded config extends;
-  `uv.lock`; the project-root markers `mypy.ini` and `pyrightconfig.json`; pytest's config files,
-  from which the SCIP writer marks test code (`setup.cfg`, `tox.ini`, `pytest.ini`,
-  `.pytest.ini`, `pytest.toml`, `.pytest.toml`); `.pth` files; a typeshed `VERSIONS`; and any file
-  under a site-packages directory. In version 1 a step that adds, deletes or renames a document
-  also reloads. A config or dependency input Trellis retains changes the server's inputs, which
-  restarts it as for rust-analyzer.
+  `uv.lock`; the project-root markers `mypy.ini` and `pyrightconfig.json`; pytest's config files
+  (`setup.cfg`, `tox.ini`, `pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`); `.pth`
+  files; a typeshed `VERSIONS`; and any file under a site-packages directory. In version 1 a step
+  that adds, deletes or renames a document also reloads.
 - **Site-packages.** The site-packages directories and a custom typeshed lie outside the
   worktree, and Trellis's dependency hash does not cover them, so the driver fingerprints them
-  itself: each directory's top-level entries (name, kind, size, modification time), every
-  `*.dist-info` `METADATA` and `RECORD` file, and a custom typeshed's `VERSIONS` bytes. It takes
-  the fingerprint at every full emission and compares it at every delta; a difference answers
-  `reload`. An edit inside an installed module that leaves its package's directory entry
-  unchanged is not seen; the periodic full reconciliation corrects it.
+  itself, as Pyrefly reads them, through symbolic links: each directory's top-level entries (name,
+  the link it is if any, and the kind, size and modification time of what it names), the bytes of
+  every `*.dist-info` `METADATA` and `RECORD` and of every `.pth` file, and a custom typeshed's
+  `VERSIONS` bytes. It takes the fingerprint at every full emission and compares it at every
+  delta; a difference answers `reload`. An edit inside an installed module that leaves its
+  package's directory entry unchanged is not seen; the periodic full reconciliation corrects it.
+- **Writer errors.** When the SCIP writer fails on a document, the driver drops the transaction
+  uncommitted and answers `error`, in a full emission or a delta alike, so the run falls back to
+  the batch command. A document the writer failed on is never reported as one with no output.
 - **Cancel.** The protocol has `cancel`, so [#1419: a resident driver may acknowledge a cancel](1419-resident-cancel.md)
   applies. The cancel names its request: the driver cancels that request whether it is running
   or not yet started. A cancelled delta is dropped uncommitted, and the driver answers at the

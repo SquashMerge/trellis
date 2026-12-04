@@ -419,6 +419,8 @@ revision's native config, and so its config hash (owner ruling 2026-11-25, #1327
 still admitted and observed, but a new directory without an ignore file changes neither the config
 hash nor any producer's freshness. Adding, editing or removing an ignore file still changes the hash.
 
+*Amended by [#1508: Pyrefly's resident row runs the released driver](amendments/local-topology/1508-pyrefly-resident.md): eight more root project inputs, the configs Pyrefly reads once.*
+
 This is a non-adversarial writer check, not a filesystem security sandbox. A writer
 able to restore *all* observable identity, size, mtime, and ctime metadata between
 checks can evade it. Ancestor directory replacement is not capability-fenced.

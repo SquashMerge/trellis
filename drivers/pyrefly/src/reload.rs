@@ -52,12 +52,14 @@ pub fn reason(path: &Path, configs: &[PathBuf], site_packages: &[PathBuf]) -> Op
     None
 }
 
-/// A fingerprint of what Pyrefly reads outside the worktree: for every site-packages directory,
-/// each top-level entry's name, kind, size and modification time, and the size and modification
-/// time of every `*.dist-info/METADATA` and `RECORD` and `*.pth` file (an install, upgrade or
-/// removal changes these); and the bytes of a custom typeshed's `VERSIONS`. An edit inside an
-/// installed module that keeps its package's directory entry is not seen (a documented limit:
-/// the reconciliation full run picks it up).
+/// A fingerprint of what Pyrefly reads outside the worktree, as it reads it, through symbolic
+/// links: for every site-packages directory, each top-level entry's name, the link it is (if
+/// any), and the kind, size and modification time of what it names; the bytes of every
+/// `*.dist-info/METADATA` and `RECORD` (which name a dependency's package and version) and of
+/// every `*.pth` file; and the bytes of a custom typeshed's `VERSIONS`. An install, upgrade or
+/// removal, or an edit of a linked target, changes it. An edit inside an installed module that
+/// keeps its package's directory entry is not seen (a documented limit: the reconciliation full
+/// run picks it up).
 pub fn fingerprint(site_packages: &[PathBuf], typeshed_versions: Option<&Path>) -> String {
     let mut hash = Sha256::new();
     let mut put = |text: &str| {
@@ -66,6 +68,7 @@ pub fn fingerprint(site_packages: &[PathBuf], typeshed_versions: Option<&Path>) 
     };
     for root in site_packages {
         put(&root.to_string_lossy());
+        put(&stat(root));
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(root) {
             Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
             Err(error) => {
@@ -82,45 +85,53 @@ pub fn fingerprint(site_packages: &[PathBuf], typeshed_versions: Option<&Path>) 
                 .unwrap_or_default();
             if name.ends_with(".dist-info") {
                 for file in ["METADATA", "RECORD"] {
-                    put(&stat(&entry.join(file)));
+                    let file = entry.join(file);
+                    put(&stat(&file));
+                    put(&content(&file));
                 }
+            } else if name.ends_with(".pth") {
+                put(&content(&entry));
             }
         }
     }
     if let Some(versions) = typeshed_versions {
         put(&versions.to_string_lossy());
-        match std::fs::read(versions) {
-            Ok(bytes) => put(&hex(&Sha256::digest(&bytes))),
-            Err(error) => put(&format!("unreadable {}", error.kind())),
-        }
+        put(&stat(versions));
+        put(&content(versions));
     }
     hex(&hash.finalize())
 }
 
-/// A path's name, kind, size and modification time, without following a symbolic link.
+/// A path's name, the link it is (if any), and the kind, size and modification time of what it
+/// names, following links as Pyrefly's reads do.
 fn stat(path: &Path) -> String {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    match std::fs::symlink_metadata(path) {
+    let link = std::fs::read_link(path)
+        .map(|target| target.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match std::fs::metadata(path) {
         Ok(meta) => {
             use std::os::unix::fs::MetadataExt;
-            let kind = if meta.is_dir() {
-                "d"
-            } else if meta.is_symlink() {
-                "l"
-            } else {
-                "f"
-            };
+            let kind = if meta.is_dir() { "d" } else { "f" };
             format!(
-                "{name}\0{kind}\0{}\0{}.{}",
+                "{name}\0{link}\0{kind}\0{}\0{}.{}",
                 meta.len(),
                 meta.mtime(),
                 meta.mtime_nsec()
             )
         }
-        Err(error) => format!("{name}\0missing {}", error.kind()),
+        Err(error) => format!("{name}\0{link}\0missing {}", error.kind()),
+    }
+}
+
+/// The SHA-256 of a file's bytes, read through links, or why it could not be read.
+fn content(path: &Path) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => hex(&Sha256::digest(&bytes)),
+        Err(error) => format!("unreadable {}", error.kind()),
     }
 }
 
@@ -211,6 +222,34 @@ mod tests {
         // A typeshed VERSIONS edit.
         std::fs::write(&versions, "os: 3.1-\n").unwrap();
         assert_ne!(third, fingerprint(&roots, Some(&versions)));
+        // The target of a linked METADATA is edited: the link itself is unchanged, but what
+        // Pyrefly reads is not (#1521 review). Same size, same second, other bytes.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let target = elsewhere.join("METADATA");
+        std::fs::write(&target, "Name: dep\nVersion: 1.0\n").unwrap();
+        std::fs::remove_file(dist.join("METADATA")).unwrap();
+        std::os::unix::fs::symlink(&target, dist.join("METADATA")).unwrap();
+        let linked = fingerprint(&roots, Some(&versions));
+        std::fs::write(&target, "Name: dep\nVersion: 2.0\n").unwrap();
+        assert_ne!(linked, fingerprint(&roots, Some(&versions)));
+        // A linked package directory, retargeted.
+        let package_a = elsewhere.join("a");
+        let package_b = elsewhere.join("b");
+        std::fs::create_dir_all(&package_a).unwrap();
+        std::fs::create_dir_all(package_b.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&package_a, site.join("linked")).unwrap();
+        let before = fingerprint(&roots, Some(&versions));
+        std::fs::remove_file(site.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&package_b, site.join("linked")).unwrap();
+        assert_ne!(before, fingerprint(&roots, Some(&versions)));
+        // A linked .pth file's target, edited in place.
+        let pth = elsewhere.join("paths.pth");
+        std::fs::write(&pth, "/a\n").unwrap();
+        std::os::unix::fs::symlink(&pth, site.join("paths.pth")).unwrap();
+        let before = fingerprint(&roots, Some(&versions));
+        std::fs::write(&pth, "/b\n").unwrap();
+        assert_ne!(before, fingerprint(&roots, Some(&versions)));
         // A missing directory is a value of its own, not an error.
         assert_ne!(
             fingerprint(&[dir.join("gone")], None),

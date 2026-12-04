@@ -65,25 +65,58 @@ def load(path):
     return order, docs, ext, meta
 
 
+def signed(v):
+    """A varint as the signed int32/int64 protobuf wrote."""
+    return v - (1 << 64) if v >= 1 << 63 else v
+
+
+def typed_range(b, multi):
+    """A `SingleLineRange` (line, start, end) or `MultiLineRange` (start line, start character,
+    end line, end character) message, tagged with its variant."""
+    values = [0, 0, 0, 0] if multi else [0, 0, 0]
+    for f, v in fields(b):
+        if 1 <= f <= len(values) and isinstance(v, int):
+            values[f - 1] = signed(v)
+    return ("multiLine" if multi else "singleLine",) + tuple(values)
+
+
+def int_list(target, v):
+    """A repeated int32 field: packed (bytes) or one unpacked value."""
+    if isinstance(v, int):
+        target.append(signed(v))
+    else:
+        target.extend(packed(v))
+
+
 def occurrence(b):
-    o = {"range": [], "symbol": "", "roles": 0, "syntax": 0, "enclosing": []}
+    """An Occurrence's fields: the legacy `range` and `enclosing_range`, the typed range and
+    typed enclosing range (the oneof's variant and coordinates; the last one written wins, as a
+    protobuf oneof does), and any field this reader does not know, raw."""
+    o = {"range": [], "typed": None, "symbol": "", "roles": 0, "syntax": 0, "enclosing": [],
+         "typedEnclosing": None, "unknown": []}
     for f, v in fields(b):
         if f == 1:
-            o["range"] = packed(v)
+            int_list(o["range"], v)
         elif f == 2:
             o["symbol"] = bytes(v).decode()
         elif f == 3:
-            o["roles"] = v
+            o["roles"] = signed(v)
         elif f == 5:
             o["syntax"] = v
         elif f == 7:
-            o["enclosing"] = packed(v)
+            int_list(o["enclosing"], v)
+        elif f in (8, 9):
+            o["typed"] = typed_range(v, f == 9)
+        elif f in (10, 11):
+            o["typedEnclosing"] = typed_range(v, f == 11)
+        elif f not in (4, 6):  # override documentation and diagnostics are presentation
+            o["unknown"].append((f, v if isinstance(v, int) else bytes(v)))
     return o
 
 
 def symbol_info(b):
     s = {"symbol": "", "doc": [], "relationships": [], "kind": 0, "display": "", "signature": "",
-         "enclosing": ""}
+         "enclosing": "", "unknown": []}
     for f, v in fields(b):
         if f == 1:
             s["symbol"] = bytes(v).decode()
@@ -101,6 +134,8 @@ def symbol_info(b):
                     s["signature"] = bytes(x).decode()
         elif f == 8:
             s["enclosing"] = bytes(v).decode()
+        else:
+            s["unknown"].append((f, v if isinstance(v, int) else bytes(v)))
     return s
 
 
@@ -116,7 +151,7 @@ def relationship(b):
 
 
 def document(b):
-    d = {"path": "", "occ": [], "sym": []}
+    d = {"path": "", "language": "", "encoding": 0, "occ": [], "sym": [], "unknown": []}
     for f, v in fields(b):
         if f == 1:
             d["path"] = bytes(v).decode()
@@ -124,6 +159,12 @@ def document(b):
             d["occ"].append(occurrence(v))
         elif f == 3:
             d["sym"].append(symbol_info(v))
+        elif f == 4:
+            d["language"] = bytes(v).decode()
+        elif f == 6:
+            d["encoding"] = v
+        elif f != 5:  # text is presentation
+            d["unknown"].append((f, v if isinstance(v, int) else bytes(v)))
     return d
 
 
@@ -157,15 +198,19 @@ def explain(a, b):
 
 
 def evidence(b):
-    """A Document's admitted evidence (#1417 A5): its occurrences, symbols and relationships in
-    canonical order, with the fields Decision 0002 digests, and without the presentation text it
-    keeps out of every fact digest (documentation, signature documentation, diagnostics)."""
+    """A Document's admitted evidence (#1417 A5): its language and position encoding, and its occurrences,
+    symbols and relationships in canonical order, with the fields Decision 0002 digests (an
+    occurrence's legacy and typed ranges, the range variant included, symbol, roles, syntax kind
+    and enclosing ranges), and without the presentation text it keeps out of every fact digest
+    (documentation, signature documentation, override documentation, diagnostics). A field this
+    reader does not know is compared raw, so it can never compare equal by omission."""
     d = document(b)
-    occ = sorted((tuple(o["range"]), o["symbol"], o["roles"], o["syntax"], tuple(o["enclosing"]))
+    occ = sorted((tuple(o["range"]), o["typed"] or (), o["symbol"], o["roles"], o["syntax"],
+                  tuple(o["enclosing"]), o["typedEnclosing"] or (), tuple(o["unknown"]))
                  for o in d["occ"])
-    sym = sorted((s["symbol"], s["kind"], s["display"], s["enclosing"], tuple(sorted(s["relationships"])))
-                 for s in d["sym"])
-    return d["path"], occ, sym
+    sym = sorted((s["symbol"], s["kind"], s["display"], s["enclosing"], tuple(sorted(s["relationships"])),
+                  tuple(s["unknown"])) for s in d["sym"])
+    return d["path"], d["language"], d["encoding"], occ, sym, tuple(d["unknown"])
 
 
 def metadata(b):
