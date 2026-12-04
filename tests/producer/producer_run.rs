@@ -517,7 +517,7 @@ const V8_LAST_GC: &str = "[4242:0x7f8]   143012 ms: Mark-Compact 4055.8 (4130.1)
 const V8_FATAL: &str =
     "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
 
-/// V8's fatal heap-limit abort as scip-python printed it (#957): the last GCs, the fatal line,
+/// V8's fatal heap-limit abort as a Node producer printed it (#957): the last GCs, the fatal line,
 /// then a native stack longer than the kept lines (#975).
 fn v8_oom() -> String {
     let mut text = format!(

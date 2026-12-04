@@ -596,6 +596,7 @@ fn rust_analyzers_command_runs_the_copied_driver_under_the_pinned_toolchain() {
         java_home: None,
         rustup: None,
         python3: None,
+        site_packages: None,
     };
     let declared = Declared::new(&Environment {
         path: "/usr/bin".into(),

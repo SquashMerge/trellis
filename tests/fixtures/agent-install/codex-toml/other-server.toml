@@ -1,0 +1,9 @@
+# Codex settings
+model = "gpt-5"
+
+[mcp_servers.other]
+command = "other" # inline note
+args = ["--x"]
+
+[profiles.fast]
+model = "gpt-5-mini"

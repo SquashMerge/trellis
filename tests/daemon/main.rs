@@ -18,6 +18,7 @@ mod semantic_batch_support;
 #[path = "../support/producer.rs"]
 mod support;
 
+mod agent_install_cli;
 mod build_identity;
 mod cli;
 mod cli_activation;
