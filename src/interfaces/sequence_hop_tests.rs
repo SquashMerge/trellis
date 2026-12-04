@@ -50,6 +50,7 @@ fn call(id: &str, method: Option<&str>, template: Option<&str>, path: &str) -> C
         caller: None,
         caller_reason: Some("syntax_only"),
         other_method: None,
+        proved: true,
         role: super::CallRole::Production,
     }
 }

@@ -611,6 +611,7 @@ pub(crate) fn finish_incremental(
                 javascript_catalog_digest: javascript_digest,
                 java_catalog_digest: java_digest,
                 source_facts: facts,
+                rust_crates: Arc::new(super::RustCrates::new(&catalogs, &docs)),
                 producers,
                 document_status: docs
                     .iter()
@@ -858,6 +859,10 @@ impl ReferenceBase {
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
+    /// Every Rust document's crate bindings (#1274), whatever the scan selected.
+    pub(crate) fn rust_crates(&self) -> &Arc<super::RustCrates> {
+        &self.rust_crates
+    }
     pub(crate) fn rust_catalog_digest(&self) -> [u8; 32] {
         self.rust_catalog_digest
     }

@@ -577,6 +577,7 @@ fn test_calls_are_test_only_and_never_reach_interface_readers() {
             &shot,
             config.interface_wrappers(),
             &BTreeMap::new(),
+            &crate::interfaces::rust_crates_for_tests(&shot),
             &mut Work::new(usize::MAX),
             None,
             None,
@@ -603,6 +604,43 @@ fn test_calls_are_test_only_and_never_reach_interface_readers() {
 }
 
 #[test]
+fn two_rust_files_calling_one_endpoint_deviate_under_owner_file() {
+    // #1274 acceptance 3: Rust client calls are endpoint sites like any other client's.
+    let call = |name: &str| {
+        format!(
+            "use reqwest::Client;\npub async fn {name}(client: &Client, id: u32) {{ client.get(format!(\"/api/items/{{}}\", id)).send().await; }}\n"
+        )
+    };
+    let (a, b) = (call("a"), call("b"));
+    let mut shot = snapshot(&[
+        ("srv/app.js", SERVER),
+        ("cli/src/lib.rs", "mod a;\nmod b;\n"),
+        ("cli/src/a.rs", &a),
+        ("cli/src/b.rs", &b),
+    ]);
+    crate::interfaces::bind_client_crates(&mut shot);
+    let data = check(&centralize("file", "any"), &shot);
+    assert_eq!(
+        rows(&data, "instances", "one-owner"),
+        expect(&[
+            ("cli/src/a.rs", ITEM, "deviates", json!(2)),
+            ("cli/src/b.rs", ITEM, "deviates", json!(2)),
+        ]),
+        "{data}"
+    );
+    // Without the proved binding (#1274 acceptance 4, rules only) neither call is a site,
+    // and neither is an unknown row: `rows` lists those too.
+    let unbound = snapshot(&[
+        ("srv/app.js", SERVER),
+        ("cli/src/lib.rs", "mod a;\nmod b;\n"),
+        ("cli/src/a.rs", &a),
+        ("cli/src/b.rs", &b),
+    ]);
+    let data = check(&centralize("file", "any"), &unbound);
+    assert_eq!(rows(&data, "instances", "one-owner"), expect(&[]), "{data}");
+}
+
+#[test]
 fn a_test_support_site_is_production_unless_test_features_names_it() {
     // Decision 0011 (#988): `test-support` is production unless `test_features` names it.
     let client = r#"
@@ -610,11 +648,12 @@ use reqwest::Client;
 #[cfg(feature = "test-support")]
 pub async fn probe(client: &Client) { client.get("http://localhost:8080/api/items/1").send().await; }
 "#;
-    let shot = snapshot(&[
+    let mut shot = snapshot(&[
         ("srv/app.js", SERVER),
         ("web/a.js", GET_ITEM),
         ("probe/src/lib.rs", client),
     ]);
+    crate::interfaces::bind_client_crates(&mut shot);
     let text = centralize("file", "any");
     let data = check(&text, &shot);
     assert_eq!(
@@ -708,12 +747,12 @@ fn a_rules_file_without_resource_rules_never_reads_interfaces() {
     let config = parse(LAYERS).unwrap();
     let base = super::super::prepare(&config, &shot, &mut || Ok(())).unwrap();
     assert!(base.file_modules.is_empty());
+    let refs = crate::references::project(&shot, &[], 5, &mut || Ok(())).unwrap();
     assert!(
-        extract(&config, &base, &shot, &mut || Ok(()))
+        extract(&config, &base, &shot, &refs, &mut || Ok(()))
             .unwrap()
             .is_none()
     );
-    let refs = crate::references::project(&shot, &[], 5, &mut || Ok(())).unwrap();
     let plain = super::super::evaluate_prepared(&config, &base, &refs, None, &[], &mut || Ok(()))
         .unwrap()
         .data;
@@ -739,7 +778,8 @@ fn resource_work_past_its_budget_is_a_typed_refusal() {
     ]);
     let config = parse(&centralize("module", "any")).unwrap();
     let base = super::super::prepare(&config, &shot, &mut || Ok(())).unwrap();
-    let interfaces = extract(&config, &base, &shot, &mut || Ok(()))
+    let refs = crate::references::project(&shot, &[], 5, &mut || Ok(())).unwrap();
+    let interfaces = extract(&config, &base, &shot, &refs, &mut || Ok(()))
         .unwrap()
         .unwrap();
     let run = |limit: usize| {
@@ -1268,6 +1308,7 @@ fn a_written_trace_is_a_read_and_stays_unreadable_for_interfaces() {
         &shot,
         config.interface_wrappers(),
         &BTreeMap::new(),
+        &crate::interfaces::rust_crates_for_tests(&shot),
         &mut Work::new(usize::MAX),
         None,
         None,
