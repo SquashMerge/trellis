@@ -151,6 +151,25 @@ impl HookSessions {
         self.sessions.len()
     }
 
+    /// How many live sessions the checkout `key` has at `now`, and how long ago the most
+    /// recent of them polled (#1378, amendment A2). Read-only: it registers nothing and does
+    /// not expire or evict anything.
+    pub fn status(&self, key: &str, now: Instant) -> (usize, Option<Duration>) {
+        let live: Vec<Instant> = self
+            .sessions
+            .iter()
+            .filter(|((_, session_key), session)| {
+                session_key == key && now < session.last_poll + SESSION_IDLE
+            })
+            .map(|(_, session)| session.last_poll)
+            .collect();
+        let newest = live
+            .iter()
+            .max()
+            .map(|last| now.saturating_duration_since(*last));
+        (live.len(), newest)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }

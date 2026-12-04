@@ -36,14 +36,16 @@ const BODIES: [&str; 4] = [
     "annotation_type_body",
 ];
 
-/// The routes and client calls of every production Java document.
+/// The routes and client calls of every production Java document, and with `keep_tests`
+/// (#1273) the client calls of test code too, each with its role.
 pub(super) fn extract(
     snapshot: &Snapshot,
+    keep_tests: bool,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Vec<Route>, Vec<ClientCall>)> {
     let mut world = World::new(snapshot);
-    world.load(work, check)?;
+    world.load(keep_tests, work, check)?;
     if world.servers.is_empty() && world.clients.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -58,7 +60,7 @@ pub(super) fn extract(
         }
     }
     let routes = super::java_routes::extract(&world, &views, work, check)?;
-    let calls = super::java_calls::extract(&world.clients, &views, work, check)?;
+    let calls = super::java_calls::extract(&world.clients, &views, keep_tests, work, check)?;
     Ok((routes, calls))
 }
 
@@ -140,14 +142,25 @@ impl<'s> World<'s> {
         }
     }
 
-    /// Parses every server and client candidate.
-    fn load(&mut self, work: &mut Work, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    /// Parses every server and client candidate. With `keep_tests` (#1273), a test file that
+    /// may make client calls is a client candidate too; it is never a server candidate, and
+    /// no type lookup reaches it.
+    fn load(
+        &mut self,
+        keep_tests: bool,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         for (index, doc) in self.snapshot.documents.iter().enumerate() {
             check()?;
-            if doc.key.language != "java"
-                || self.snapshot.evidence_gaps.contains_key(&doc.key)
-                || test_file(doc)
-            {
+            if doc.key.language != "java" || self.snapshot.evidence_gaps.contains_key(&doc.key) {
+                continue;
+            }
+            if test_file(doc) {
+                if keep_tests && client_candidate(&doc.file.text) {
+                    self.clients.push(index);
+                    self.parse(index, work, check)?;
+                }
                 continue;
             }
             let name = doc.key.path.rsplit('/').next().unwrap_or(&doc.key.path);

@@ -56,7 +56,9 @@ pub struct Prerequisite {
     pub name: String,
     pub present: bool,
     /// `run` (a plan or run needs it), `install` (the pinned install command needs it),
-    /// `restrictedRun`, or `residentRun` (the resident driver needs it, #1417).
+    /// `restrictedRun`, `residentRun` (the resident driver needs it, #1417), or
+    /// `residentDelta` (resident delta runs need it; without it the batch command runs,
+    /// #1419).
     pub needed_for: Vec<&'static str>,
     pub detail: String,
 }
@@ -114,39 +116,106 @@ pub struct Diagnostic {
 pub const WORKSPACE_UNAVAILABLE: &str = "workspace_unavailable";
 pub const ENVIRONMENT_INVALID: &str = "environment_invalid";
 
-/// A pinned install command: the argv `producer install` runs, and nothing else.
+/// What `producer install` runs for a producer, and nothing else.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InstallCommand {
-    pub argv: Vec<String>,
+pub enum InstallCommand {
+    /// A pinned command: the argv, run as is.
+    Run { argv: Vec<String> },
+    /// A pinned release archive (#1506).
+    Release(ReleaseInstall),
+}
+
+/// A pinned release archive holding one executable (#1506): `curl` fetches `url`, `tar`
+/// extracts `member`, whose SHA-256 must equal the host target's pin before it is moved to
+/// `destination`. A mismatch installs nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleaseInstall {
+    pub url: String,
+    pub member: &'static str,
+    pub sha256: String,
+    pub destination: PathBuf,
 }
 
 impl InstallCommand {
     pub fn display(&self) -> String {
-        self.argv.join(" ")
+        match self {
+            Self::Run { argv } => argv.join(" "),
+            Self::Release(release) => format!(
+                "curl {url}, then install its {member} at {destination} once its sha256 is {sha256}",
+                url = release.url,
+                member = release.member,
+                destination = release.destination.display(),
+                sha256 = release.sha256,
+            ),
+        }
     }
 
-    /// The file the command writes, when it names one with `-o` (scip-java).
+    /// The file the command writes: the one a run command names with `-o` (scip-java), or a
+    /// release's destination.
     pub fn output(&self) -> Option<&Path> {
-        let at = self.argv.iter().position(|arg| arg == "-o")?;
-        self.argv.get(at + 1).map(Path::new)
+        match self {
+            Self::Run { argv } => {
+                let at = argv.iter().position(|arg| arg == "-o")?;
+                argv.get(at + 1).map(Path::new)
+            }
+            Self::Release(release) => Some(&release.destination),
+        }
     }
 }
 
 /// The tool each producer's pinned install command runs.
 fn install_tool(producer: ProducerName) -> &'static str {
     match producer {
-        ProducerName::ScipTypescript | ProducerName::ScipPython => "npm",
+        ProducerName::ScipTypescript => "npm",
         ProducerName::ScipJava => "coursier",
+        ProducerName::Pyrefly => "curl",
         ProducerName::RustAnalyzer => "rustup",
     }
 }
 
-/// The pinned install command for `producer`. The npm producers and scip-java run the
+/// The release asset name of each target Pyrefly publishes a binary for.
+fn pyrefly_asset(target: &str) -> Option<&'static str> {
+    match target {
+        "aarch64-apple-darwin" => Some("macos-arm64"),
+        "x86_64-apple-darwin" => Some("macos-x86_64"),
+        "aarch64-unknown-linux-gnu" => Some("linux-arm64"),
+        "x86_64-unknown-linux-gnu" => Some("linux-x86_64"),
+        _ => None,
+    }
+}
+
+/// Pyrefly's release install for `target`: the reference row's `installMethod` is the release
+/// URL with `{asset}` for the target's asset, and it must be an `https` URL of a `.tar.gz` that
+/// names the pinned version. The binary goes to `~/.local/bin/pyrefly`, and must have the hash
+/// pinned for `target`; a target with no pin has no install.
+pub fn pyrefly_release(home: &Path, target: &str) -> Option<ReleaseInstall> {
+    let pin = Target::Real(ProducerName::Pyrefly).pin()?;
+    let target_pin = pin.target_pin(target)?;
+    let template = crate::scip_admission::reference_install_method(ProducerName::Pyrefly.as_str())?;
+    let url = template.replace("{asset}", pyrefly_asset(target)?);
+    (url.starts_with("https://")
+        && url.ends_with(".tar.gz")
+        && url.contains(&format!("/{}/", pin.version))
+        && !url.contains(char::is_whitespace))
+    .then(|| ReleaseInstall {
+        url,
+        member: "pyrefly",
+        sha256: target_pin.executable_hash.clone(),
+        destination: home.join(".local/bin/pyrefly"),
+    })
+}
+
+/// The pinned install command for `producer`. scip-typescript and scip-java run the
 /// reference profile row's `installMethod`, split on whitespace, with a leading `~` of an
 /// argument expanded to the declared `home` (no shell is involved). The rust-analyzer row
 /// records the component and toolchain in prose, so its command adds the component to the
-/// pinned toolchain, as the provisioning table says.
+/// pinned toolchain, as the provisioning table says. Pyrefly installs the host target's
+/// release binary ([`pyrefly_release`]).
 pub fn pinned_install(producer: ProducerName, home: &Path) -> Option<InstallCommand> {
+    if producer == ProducerName::Pyrefly {
+        return pyrefly_release(home, &crate::scip_admission::host_target())
+            .map(InstallCommand::Release);
+    }
     let pin = Target::Real(producer).pin()?;
     let argv: Vec<String> = match producer {
         ProducerName::RustAnalyzer => [
@@ -173,7 +242,7 @@ pub fn pinned_install(producer: ProducerName, home: &Path) -> Option<InstallComm
     let version = detect::rustup_toolchain(&pin);
     (argv.first().map(String::as_str) == Some(install_tool(producer))
         && argv.iter().any(|arg| arg.ends_with(version)))
-    .then_some(InstallCommand { argv })
+    .then_some(InstallCommand::Run { argv })
 }
 
 /// The first declared `PATH` directory's executable `name`, as resolution finds it.
@@ -224,9 +293,16 @@ fn tool(name: &str, needed_for: Vec<&'static str>, declared: &Declared) -> Prere
 
 fn prerequisites(producer: ProducerName, declared: &Declared) -> Vec<Prerequisite> {
     match producer {
-        ProducerName::ScipTypescript | ProducerName::ScipPython => vec![
+        ProducerName::ScipTypescript => vec![
             tool("node", vec!["run", "install"], declared),
             tool("npm", vec!["install"], declared),
+        ],
+        // One native executable: nothing to run it, and a release archive to install it. GNU
+        // tar runs `gzip` from the PATH to read a `.tar.gz`.
+        ProducerName::Pyrefly => vec![
+            tool(install_tool(producer), vec!["install"], declared),
+            tool("tar", vec!["install"], declared),
+            tool("gzip", vec!["install"], declared),
         ],
         ProducerName::ScipJava => {
             let cached = scip_java_jdk_cached(declared);
@@ -316,6 +392,34 @@ fn resident_driver_modules(
     })
 }
 
+/// rust-analyzer's resident driver (#1419): `trellis-rust-analyzer-driver` beside `trellis`,
+/// qualified for the pin on this target. Without it automatic runs keep the batch command, so
+/// its absence does not change the producer's state.
+fn rust_resident_driver(producer: ProducerName) -> Option<Prerequisite> {
+    if producer != ProducerName::RustAnalyzer {
+        return None;
+    }
+    let pin = Target::Real(producer).pin()?;
+    let (present, detail) = match detect::rust_resident_driver(&pin) {
+        Ok(_) => (
+            true,
+            "a qualified trellis-rust-analyzer-driver is installed beside trellis".to_owned(),
+        ),
+        Err(note) => (
+            false,
+            format!(
+                "{note}: automatic runs use `rust-analyzer scip`; resident deltas need the released trellis-rust-analyzer-driver beside trellis, qualified for this pin and target"
+            ),
+        ),
+    };
+    Some(Prerequisite {
+        name: "rust-analyzer resident driver".to_owned(),
+        present,
+        needed_for: vec!["residentDelta"],
+        detail,
+    })
+}
+
 /// The trust profile a doctor check stands for: the default `restricted`, unless the
 /// producer has no restricted row.
 fn check_profile(target: Target) -> TrustProfile {
@@ -330,6 +434,7 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
     let target = Target::Real(producer);
     let trust = check_profile(target);
     let mut prerequisites = prerequisites(producer, declared);
+    prerequisites.extend(rust_resident_driver(producer));
     let pin = target.pin();
     let pinned = pin
         .as_ref()

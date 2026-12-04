@@ -13,16 +13,16 @@ use crate::producer_run::{STUB, World};
 use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
 use crate::support;
 
-const USE: &str = "use.sock";
-const PRESLOT: &str = "preslot.sock";
+pub(crate) const USE: &str = "use.sock";
+pub(crate) const PRESLOT: &str = "preslot.sock";
 /// After a use produced its artifact, before the batch is written and published.
-const USED: &str = "used.sock";
+pub(crate) const USED: &str = "used.sock";
 /// The automatic owner, just before it supersedes a run for a newer head.
 const PRESUPERSEDE: &str = "presupersede.sock";
 /// A cold start's prepare, before it reads the run's revision: no server is started yet.
 const PREPARE: &str = "prepare.sock";
 /// Quiet, minimum interval and backstop, in milliseconds.
-const FAST: (u64, u64, u64) = (50, 0, 200);
+pub(crate) const FAST: (u64, u64, u64) = (50, 0, 200);
 
 fn world(hooks: &[&'static str]) -> World {
     world_with(hooks, &[])
@@ -49,12 +49,12 @@ fn world_with(hooks: &[&'static str], faults: &[&str]) -> World {
     World::with_env(&hooks, &env)
 }
 
-fn log(world: &World) -> PathBuf {
+pub(crate) fn log(world: &World) -> PathBuf {
     world.stub_dir.path().join("driver.log")
 }
 
 /// The stub's mode: the batch command emits `emit`, the driver behaves as `driver`.
-fn mode(world: &World, emit: Option<PathBuf>, mut driver: Value) {
+pub(crate) fn mode(world: &World, emit: Option<PathBuf>, mut driver: Value) {
     driver["log"] = json!(log(world));
     let mut mode = json!({"driver": driver});
     if let Some(emit) = emit {
@@ -64,7 +64,7 @@ fn mode(world: &World, emit: Option<PathBuf>, mut driver: Value) {
 }
 
 /// Every request the driver received, in order.
-fn requests(world: &World) -> Vec<Value> {
+pub(crate) fn requests(world: &World) -> Vec<Value> {
     fs::read_to_string(log(world))
         .unwrap_or_default()
         .lines()
@@ -72,14 +72,14 @@ fn requests(world: &World) -> Vec<Value> {
         .collect()
 }
 
-fn rearm(world: &World, hook: &str) {
+pub(crate) fn rearm(world: &World, hook: &str) {
     let socket = world.hook(hook);
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_file(socket.with_extension("ready"));
 }
 
 /// Edit `path` and wait until the daemon's watcher publishes the new head.
-fn edit(world: &World, path: &str, text: &str) {
+pub(crate) fn edit(world: &World, path: &str, text: &str) {
     let before = world.status()["head"]["sourceRevision"].clone();
     fs::write(world.checkout.root.join(path), text).unwrap();
     trellis::testing::wait_until("head moved", || {
@@ -88,7 +88,7 @@ fn edit(world: &World, path: &str, text: &str) {
 }
 
 /// The automatic run records once `count` have ended.
-fn ended(world: &World, count: usize) -> Vec<Value> {
+pub(crate) fn ended(world: &World, count: usize) -> Vec<Value> {
     let mut seen = Vec::new();
     trellis::testing::wait_until(&format!("{count} automatic runs ended"), || {
         seen = auto_records(world)
@@ -101,7 +101,7 @@ fn ended(world: &World, count: usize) -> Vec<Value> {
 }
 
 /// `resident` of the stub in `producer status`.
-fn resident(world: &World) -> Value {
+pub(crate) fn resident(world: &World) -> Value {
     support::producer_status(&world.checkout)["producers"]
         .as_array()
         .unwrap()
@@ -112,7 +112,7 @@ fn resident(world: &World) -> Value {
 }
 
 /// The selection of the stub at the head: `(batch_id, base_batch_id, deltas_on_base)`.
-fn head_selection(world: &World) -> (i64, Option<i64>, i64) {
+pub(crate) fn head_selection(world: &World) -> (i64, Option<i64>, i64) {
     let db =
         Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     db.query_row(
@@ -126,7 +126,7 @@ fn head_selection(world: &World) -> (i64, Option<i64>, i64) {
 }
 
 /// The runtime names of the descriptor the selection's base batch was admitted with.
-fn base_runtime(world: &World) -> Vec<String> {
+pub(crate) fn base_runtime(world: &World) -> Vec<String> {
     let db =
         Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let (batch, base, _) = head_selection(world);
@@ -147,7 +147,7 @@ fn base_runtime(world: &World) -> Vec<String> {
 }
 
 /// A delta artifact for the published head that re-emits only `path`.
-fn delta_artifact(world: &World, path: &str) -> PathBuf {
+pub(crate) fn delta_artifact(world: &World, path: &str) -> PathBuf {
     let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
     let doc = DocSpec::new(path)
         .occurrence(&[0, 9, 15], &[], "pkg edited.", 1)

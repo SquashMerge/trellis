@@ -13,7 +13,7 @@ impl Slot {
     fn producer(self) -> &'static str {
         match self {
             Self::Js => "scip-typescript",
-            Self::Py => "scip-python",
+            Self::Py => "pyrefly",
         }
     }
     fn index(self) -> usize {
@@ -437,7 +437,7 @@ impl Machine {
         let h = self.head();
         let mut fixture = self.world.fixture().reference(match slot {
             Slot::Js => "scip-typescript",
-            Slot::Py => "scip-python",
+            Slot::Py => "pyrefly",
         });
         match slot {
             Slot::Js => {

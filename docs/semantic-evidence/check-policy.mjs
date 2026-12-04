@@ -350,6 +350,26 @@ const pin = (hashField) => ({
   installMethod: nonEmpty, artifactDigest, [hashField]: hex64, runtime: nonEmpty,
 });
 const HARDWARE = "hardware/mac-mini-m5-pro-v1.json";
+const TARGET = /^[a-z0-9_]+(-[a-z0-9_]+)+$/;
+const QUALIFICATION = {harnessVersion: count, recordedOn: date, corpora: list(nonEmpty), steps: count, result: text(/^passed$/)};
+const TYPESCRIPT_DELTA_MODE = {driverSha256: hex64, typescriptVersion: nonEmpty, qualification: QUALIFICATION};
+// A non-empty object from target triples to driver hashes.
+const targetHashes = (value, path) => {
+  if (!plain(value)) fail(path, "expected plain object");
+  const targets = Object.keys(value);
+  if (!targets.length) fail(path, "expected at least 1 entries, got 0");
+  for (const target of targets) {
+    validString(target, `${path} key`);
+    if (!TARGET.test(target)) fail(`${path}.${target}`, "invalid format target");
+    hex64(value[target], `${path}.${target}`);
+  }
+};
+const RUST_DELTA_MODE = {
+  driverSourceSha256: hex64, driverSha256: targetHashes, rustAnalyzerVersion: nonEmpty, qualification: QUALIFICATION,
+};
+// rust-analyzer's form is told apart by its version key; any other record is scip-typescript's.
+const deltaMode = (value, path) =>
+  validateExact(value, plain(value) && own(value, "rustAnalyzerVersion") ? RUST_DELTA_MODE : TYPESCRIPT_DELTA_MODE, path);
 const HARDWARE_SHAPE = {
   version: 1,
   profileId: nonEmpty,
@@ -365,12 +385,10 @@ const HARDWARE_SHAPE = {
     positionEncoding: optional(text(/^(utf8|utf16|unicodeScalar)$/)),
     // Decision 0017 Amendment 6: a producer whose binary differs per target, and (#1498) the
     // version text that target's binary reports.
-    targetPins: optional(list({target: text(/^[a-z0-9_]+(-[a-z0-9_]+)+$/), executableHash: hex64, version: nonEmpty}, "target")),
-    // #1417 A3: a pin's qualified delta mode, the equality-harness result for one driver.
-    deltaMode: optional({
-      driverSha256: hex64, typescriptVersion: nonEmpty,
-      qualification: {harnessVersion: count, recordedOn: date, corpora: list(nonEmpty), steps: count, result: text(/^passed$/)},
-    }),
+    targetPins: optional(list({target: text(TARGET), executableHash: hex64, version: nonEmpty}, "target")),
+    // #1417 A3: a pin's qualified delta mode, the equality-harness result for one driver;
+    // #1419 A4: rust-analyzer's names its driver sources and a released driver per target.
+    deltaMode: optional(deltaMode),
   }, "name"),
   // Decision 0017: each corpus PR that pins a toolchain adds its toolchains[] entry.
   toolchains: optional(list(pin("toolchainHash"), "name")),
@@ -427,7 +445,7 @@ function checkDocument(bytes, file) {
   validateExact(value, SCHEMAS[file], `${file}:$`);
   if (file === HARDWARE) {
     for (const [index, producer] of value.semanticProducers.entries()) {
-      if (["scip-java", "scip-typescript", "scip-python", "rust-analyzer"].includes(producer.name) &&
+      if (["scip-java", "scip-typescript", "pyrefly", "rust-analyzer"].includes(producer.name) &&
           !own(producer, "positionEncoding"))
         fail(`${file}:$.semanticProducers[${index}].positionEncoding`, "missing field");
     }
@@ -546,7 +564,7 @@ function selfTest(documents) {
           delete document[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${key}`);
         } else if (key === "positionEncoding" && route[0] === "semanticProducers" &&
-                   !["scip-java", "scip-typescript", "scip-python", "rust-analyzer"].includes(value.name)) {
+                   !["scip-java", "scip-typescript", "pyrefly", "rust-analyzer"].includes(value.name)) {
           const document = structuredClone(base);
           delete at(document)[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
@@ -627,6 +645,11 @@ function selfTest(documents) {
       d.semanticProducers[1].name = "scip-java";
       delete d.semanticProducers[1].positionEncoding;
     });
+    // #1506: Pyrefly is a pinned reference producer, so its encoding is required too.
+    shape("missing pyrefly encoding", /semanticProducers\[2\]\.positionEncoding: missing field/, (d) => {
+      d.semanticProducers[2].name = "pyrefly";
+      delete d.semanticProducers[2].positionEncoding;
+    });
     shape("invalid encoding", /semanticProducers\[1\]\.positionEncoding: invalid format/, (d) => { d.semanticProducers[1].positionEncoding = "utf32"; });
     shape("missing digest", /semanticProducers\[1\]\.artifactDigest: missing field/, (d) => { delete d.semanticProducers[1].artifactDigest; });
     shape("missing toolchain hash", /toolchains\[0\]\.toolchainHash: missing field/, (d) => { delete d.toolchains[0].toolchainHash; });
@@ -703,6 +726,16 @@ function selfTest(documents) {
   const variant = (change) => { const profile = structuredClone(snapshots[HARDWARE]); change(profile); return profile; };
   hardwareTests("committed", snapshots[HARDWARE]);
   hardwareTests("regrouped CPU", variant((p) => { p.observed.cpuCores = 18; p.observed.cpuCoreGroups = [7, 11]; }));
+  // #1419 A4: rust-analyzer's qualified delta mode names a released driver per target.
+  hardwareTests("rust-analyzer delta mode", variant((p) => {
+    const producer = p.semanticProducers.find((item) => item.name === "rust-analyzer");
+    producer.deltaMode = {
+      driverSourceSha256: "a".repeat(64),
+      driverSha256: {"aarch64-apple-darwin": "b".repeat(64)},
+      rustAnalyzerVersion: producer.version,
+      qualification: {harnessVersion: 1, recordedOn: "2026-12-03", corpora: ["trellis"], steps: 1, result: "passed"},
+    };
+  }));
   hardwareTests("added scip-go", variant((p) => {
     p.semanticProducers = p.semanticProducers.filter((producer) => producer.name !== "scip-go");
     p.semanticProducers.push({...entry("scip-go", "executableHash", `sha256:${hex}`), positionEncoding: "unicodeScalar"});

@@ -428,7 +428,14 @@ fn deviating_instances(
     let mut check = || -> anyhow::Result<()> { Ok(()) };
     let base = core.rules(config)?;
     let whole = core.references(&[], config.test_features(), 5, &mut check)?;
-    let evaluated = crate::rules::evaluate_prepared(config, base, &whole, &[], &mut check)?;
+    let evaluated = crate::rules::evaluate_prepared(
+        config,
+        base,
+        &whole,
+        core.rules_interfaces(config)?,
+        &[],
+        &mut check,
+    )?;
     let mut deviating = BTreeMap::new();
     for instance in evaluated.data["instances"].as_array().into_iter().flatten() {
         if instance["status"] != "deviates" {

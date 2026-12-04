@@ -21,6 +21,7 @@ mod native_navigation_fixture;
 #[cfg(test)]
 use cli::serve::serve_control_failure;
 use cli::{
+    agents,
     api::api_command,
     dispatch::{cli_call, report_cli_result},
     events::events_pending,
@@ -91,6 +92,58 @@ enum Command {
     Api(ApiArgs),
     /// Report Trellis events to clients without MCP Events, through their prompt hook.
     Events(EventsArgs),
+    /// Set up coding agents to use Trellis: register the MCP server, add a managed usage block
+    /// to their instruction files and, with --hooks, the events prompt hook. Previews every
+    /// change and asks first; writes no Trellis state.
+    Install(AgentInstallArgs),
+    /// Remove what `trellis install` wrote for the chosen agents. Previews and asks first.
+    Uninstall(AgentUninstallArgs),
+    /// Report how coding agents are set up to use Trellis: clean means `trellis install` would
+    /// change nothing. Read-only: runs nothing it reads from a config, needs no daemon, exits 0.
+    Doctor(DoctorArgs),
+}
+#[derive(Args)]
+struct AgentArgs {
+    /// The clients, comma-separated: claude, codex, cursor, copilot, opencode. Omitted:
+    /// install uses the clients it detects, uninstall the clients with Trellis entries; --yes
+    /// requires it.
+    #[arg(long, value_delimiter = ',', value_parser = ["claude", "codex", "cursor", "copilot", "opencode"])]
+    agents: Option<Vec<String>>,
+    /// The user scope instead of the project (Claude Code, Codex and OpenCode only).
+    #[arg(long)]
+    global: bool,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// Print the plan and exit without asking or writing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Apply without asking, for scripts. Requires --agents.
+    #[arg(long)]
+    yes: bool,
+    /// Print the plan, and the result, as JSON.
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct AgentInstallArgs {
+    #[command(flatten)]
+    agents: AgentArgs,
+    /// Also install the events prompt hook (Claude Code and Codex).
+    #[arg(long)]
+    hooks: bool,
+}
+#[derive(Args)]
+struct AgentUninstallArgs {
+    #[command(flatten)]
+    agents: AgentArgs,
+}
+#[derive(Args)]
+struct DoctorArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// Print the report as JSON.
+    #[arg(long)]
+    json: bool,
 }
 #[derive(Args)]
 struct EventsArgs {
@@ -108,8 +161,17 @@ enum EventsCommand {
 struct EventsPendingArgs {
     /// The client's session ID, such as Claude Code's `session_id`: 1 to 128 bytes of
     /// printable ASCII.
-    #[arg(long, allow_hyphen_values = true)]
-    session: String,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "hook_input",
+        conflicts_with = "hook_input"
+    )]
+    session: Option<String>,
+    /// Read the client hook's JSON input from stdin (at most 64 KiB) and take the session ID
+    /// from its `session_id`, as Claude Code and Codex hooks provide it (#1378).
+    #[arg(long)]
+    hook_input: bool,
     #[command(flatten)]
     workspace: WorkspaceArgs,
     /// `text`: one sentence per line; `json`: a JSON array of `{name, timestamp, message}`.
@@ -413,10 +475,11 @@ struct ProducerPlanArgs {
     /// scip-typescript: the project config to use instead of the one the plan chooses.
     #[arg(long, value_parser = ["tsconfig.json", "jsconfig.json", "generated"])]
     ts_project: Option<String>,
-    /// scip-python: the `--project-name` to pass instead of the `pyproject.toml` name.
+    /// pyrefly: the `--report-scip-project-name` to pass instead of the `pyproject.toml` name.
     #[arg(long)]
     python_project_name: Option<String>,
-    /// scip-python: the `--project-version` to pass instead of the `pyproject.toml` version.
+    /// pyrefly: the `--report-scip-project-version` to pass instead of the `pyproject.toml`
+    /// version.
     #[arg(long)]
     python_project_version: Option<String>,
     /// scip-java, trusted profile: the build tool to run instead of the one the plan detects.
@@ -656,6 +719,17 @@ async fn main() -> Result<()> {
         Command::Events(EventsArgs {
             command: EventsCommand::Pending(args),
         }) => events_pending(&args)?,
+        Command::Install(args) => agents::agents_command(
+            trellis::agent_install::Action::Install,
+            &args.agents,
+            args.hooks,
+        )?,
+        Command::Uninstall(args) => agents::agents_command(
+            trellis::agent_install::Action::Uninstall,
+            &args.agents,
+            false,
+        )?,
+        Command::Doctor(args) => agents::doctor_command(&args)?,
         Command::Gc(args) if !args.run => {
             ensure!(
                 args.workspace.workspace.is_none(),

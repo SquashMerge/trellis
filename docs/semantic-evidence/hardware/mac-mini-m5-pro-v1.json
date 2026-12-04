@@ -279,16 +279,33 @@
       }
     },
     {
-      "name": "scip-python",
+      "name": "pyrefly",
       "status": "recorded",
-      "version": "0.6.6",
+      "version": "1.6.0-dev.2",
       "installedAtCapture": true,
-      "capturedOn": "2026-09-27",
-      "installMethod": "npm install -g @sourcegraph/scip-python@0.6.6",
-      "artifactDigest": "sha512-qoKL1Rggg0o5newAFbCFAKlS0AjWxG5MA+mC28BtgxOv0DhO4zdL8u7151FxEppDpXMVvm7+yXSjXotoVH9cMQ==",
-      "executableHash": "be8e0a1ec180423c60e9f2c2672c208f49a35ab690ac0f8f1259e4223dbd6e42",
-      "runtime": "Node 24.11.1",
-      "positionEncoding": "utf16"
+      "capturedOn": "2026-12-03",
+      "installMethod": "https://github.com/pyrefly-org/pyrefly/releases/download/1.6.0-dev.2/pyrefly-{asset}.tar.gz",
+      "artifactDigest": "sha256:baf21ab611c4789657726cb76219afa9ed86bef0592691142957b792d90cf97d",
+      "executableHash": "baf21ab611c4789657726cb76219afa9ed86bef0592691142957b792d90cf97d",
+      "targetPins": [
+        {
+          "target": "aarch64-apple-darwin",
+          "executableHash": "baf21ab611c4789657726cb76219afa9ed86bef0592691142957b792d90cf97d",
+          "version": "1.6.0-dev.2"
+        },
+        {
+          "target": "aarch64-unknown-linux-gnu",
+          "executableHash": "7b8c8fdecb7ffc7bfeffa4b20ecdea00721fb85277f0c84062795c8f8951ad1e",
+          "version": "1.6.0-dev.2"
+        },
+        {
+          "target": "x86_64-unknown-linux-gnu",
+          "executableHash": "3c25a9e09291c322886a56e62669c252f2c43f6ac3ecc2e8cc1cd7c6c6801e8c",
+          "version": "1.6.0-dev.2"
+        }
+      ],
+      "runtime": "native executable; no runtime",
+      "positionEncoding": "unicodeScalar"
     },
     {
       "name": "rust-analyzer",

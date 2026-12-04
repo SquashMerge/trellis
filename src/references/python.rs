@@ -1241,11 +1241,9 @@ fn extend_proof(
     }
     Ok(())
 }
-/// Literal source-root directories the captured root `pyproject.toml` declares (#771):
-/// uv workspace `members`, setuptools `package-dir` `""` and `packages.find.where`, and
-/// the parent directories of hatch wheel `packages`. A malformed manifest, a non-string
-/// entry or an absolute, traversing or glob entry declares nothing. No nested manifest,
-/// installed distribution or `sys.path` is read.
+/// Literal source-root directories the captured root `pyproject.toml` declares (#771, #1506),
+/// as `crate::scip_raw::python_source_roots` reads them. No nested manifest, installed
+/// distribution or `sys.path` is read.
 fn source_roots(
     manifests: &[external::ManifestInput],
     work: &mut Work,
@@ -1262,54 +1260,11 @@ fn source_roots(
             continue;
         };
         charge(bytes.len(), work, check)?;
-        let table = std::str::from_utf8(bytes)
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Table>(text).ok());
+        // The same declared roots bind Pyrefly's module markers in admission (#1506).
+        let roots = crate::scip_raw::python_source_roots(bytes);
         check()?;
-        let Some(table) = table else { continue };
-        let strings = |path: &[&str]| -> Vec<&str> {
-            let mut value = table.get(path[0]);
-            for key in &path[1..] {
-                value = value.and_then(|value| value.get(key));
-            }
-            match value {
-                Some(toml::Value::Array(items)) => {
-                    items.iter().filter_map(toml::Value::as_str).collect()
-                }
-                Some(toml::Value::String(item)) if path.last() == Some(&"") => vec![item],
-                _ => Vec::new(),
-            }
-        };
-        let mut roots = BTreeSet::new();
-        for (entries, parent) in [
-            (strings(&["tool", "uv", "workspace", "members"]), false),
-            (strings(&["tool", "setuptools", "package-dir", ""]), false),
-            (
-                strings(&["tool", "setuptools", "packages", "find", "where"]),
-                false,
-            ),
-            (
-                strings(&["tool", "hatch", "build", "targets", "wheel", "packages"]),
-                true,
-            ),
-        ] {
-            for entry in entries {
-                charge(entry.len(), work, check)?;
-                let entry = entry.strip_prefix("./").unwrap_or(entry);
-                let entry = entry.strip_suffix('/').unwrap_or(entry);
-                let literal = entry.split('/').all(|segment| {
-                    !matches!(segment, "" | "." | "..")
-                        && !segment.contains(['\\', ':', '*', '?', '[', ']', '{', '}', '!'])
-                });
-                let root = if parent {
-                    entry.rsplit_once('/').map(|(root, _)| root)
-                } else {
-                    Some(entry)
-                };
-                if let Some(root) = root.filter(|_| literal) {
-                    roots.insert(root.to_owned());
-                }
-            }
+        for root in &roots {
+            charge(root.len(), work, check)?;
         }
         if !roots.is_empty() {
             result.insert(manifest.source_set_id.clone(), roots);

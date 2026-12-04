@@ -203,6 +203,7 @@ impl Inproc {
             java_home: None,
             rustup: None,
             python3: None,
+            site_packages: None,
         };
         let table = profiles::run_generation(&row, &resolution);
         let head = self.store.index_baseline()?;

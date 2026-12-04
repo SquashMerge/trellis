@@ -488,8 +488,9 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "destination") => {
             "`destination` must be the destination object from a trellis_rules_check \
-             instance: {sourceSetId, language, path, sid} or {kind:\"externalPackage\", \
-             sourceSetId, language, package, standardLibrary}"
+             instance: {sourceSetId, language, path, sid}, {kind:\"externalPackage\", \
+             sourceSetId, language, package, standardLibrary} or {kind:\"endpoint\", method, \
+             pathTemplate}"
         }
         ("trellis_search_symbols", "query") => {
             "`query` must be a nonempty string of at most 1024 bytes"

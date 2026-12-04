@@ -197,6 +197,7 @@ fn the_diff_identifies_an_unassigned_instance_by_rule_and_source() {
         check,
         standing: &standing,
         workspace: None,
+        guards: None,
     };
     let answer = diff(side(&base), side(&head), &mut || Ok(())).unwrap();
     assert_eq!(answer["counts"]["new"], 1, "{answer}");
@@ -268,6 +269,7 @@ fn weaker_evidence_on_the_other_side_never_suppresses_an_unassigned_change() {
         check,
         standing: &standing,
         workspace: None,
+        guards: None,
     };
     for (base, head, field, direction) in [
         (&weaker, &unassigned, "new", "appeared"),

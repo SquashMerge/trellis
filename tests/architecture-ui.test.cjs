@@ -889,6 +889,22 @@ test("#523: inspectors describe semantic evidence for mixed edges and bound rule
   assert.match(text(plain.get("architecture-inspector-content")), /Syntax evidence · not compiler-resolved calls.*structural reference sites/s);
 });
 
+test("#1273: a resource instance is named by its endpoint and offers no pair list or exception", async () => {
+  const h = harness(), payload = authoringFixture();
+  const endpoint = {kind:"endpoint", method:"GET", pathTemplate:"/api/items/{id}"};
+  Object.assign(payload.rules.instances[0], {rule:"one-owner", destination:endpoint, destinationLayer:null, owners:2});
+  h.setResponse(async () => ({payload})); await h.controller.refresh();
+  h.renders[0].options.onSelectModule(payload.modules[0]); await flush();
+  const rule = descendants(h.get("architecture-inspector-content")).find(item => item.tagName === "button" && item.textContent.startsWith("one-owner · "));
+  assert.ok(rule); assert.match(rule.textContent, / → GET \/api\/items\/\{id\}$/);
+  const before = h.detailCalls.length;
+  await rule.fire("click"); await flush();
+  assert.match(h.get("architecture-inspector-title").textContent, / → GET \/api\/items\/\{id\}$/);
+  const buttons = descendants(h.get("architecture-inspector-content")).filter(item => item.tagName === "button").map(item => item.textContent);
+  assert.ok(!buttons.includes("Add exception for this pair"));
+  assert.ok(h.detailCalls.slice(before).every(call => !call.url.includes("kind=pairs")), "no reference pairs are read for an endpoint");
+});
+
 // Deviations tree (#786): the module loads into node:vm with a small DOM stub and stub deps.
 const deviationsSource = ["../web/deviations-model.js", "../web/architecture-deviations.js"].map(file => fs.readFileSync(path.join(__dirname, file), "utf8")).join("\n");
 const plain = value => JSON.parse(JSON.stringify(value));

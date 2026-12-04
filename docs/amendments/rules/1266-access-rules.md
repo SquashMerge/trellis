@@ -39,6 +39,8 @@ allow_only_from = ["ipc", "app/web/src/ipc/**"]
 | `within` | Optional, only when every `select` entry is `{layer}`. The one value is `"forbid_calls"`. |
 | `reason` | Optional, nonblank. Documentation only; it is not echoed in results. |
 
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): `select` takes a fourth form, `{resource = "endpoint", path_template, method?}`.*
+
 A rule has a mode, `within`, or both. `npm_scope` and `layer` are not accepted in
 `[external_policy] deny` or a layer's `external`. Every violation is a located
 `invalid_rules` error: unknown layers and IDs, and a mode that lists a selected layer, are
@@ -145,4 +147,5 @@ its destination as JSON, so no two pairs share an identity. It counts an access-
 instance with an external package destination; `$external` rows stay uncounted.
 *Amended by [#1475: the ratchet counts calls not judged](1475-ratchet-unjudged-calls.md): a pair whose count fell while its source's calls not judged by a `within` rule rose is lost coverage.*
 *Amended by [#1267: `unassigned = "forbid"` makes unassigned production files deviations](1267-unassigned-forbid.md): a `$unassigned` instance is a rule pair with the destination `null` and no references.*
+*Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): an endpoint pair is keyed by `{kind,method,pathTemplate}`, and it also loses coverage through a rise from its partner's source.*
 *Amended by [#1269: the Rust dependency-declaration policy](1269-dependency-declarations.md): declaration instances, `$declarations` ones included, are counted with their package and 0 references, and one lost with its manifest's proof is lost coverage.*

@@ -10,8 +10,9 @@
   };
   // The pure display and helpers (architecture-display.js, loaded first).
   const {createDisplay, moduleKey, commonDirectory, groupModules, external, plural, BOX_CAP} = window.TrellisArchitectureDisplay;
-  const targetLabel = identity => external(identity)
-    ? `${identity.package} (${identity.language}${identity.standardLibrary ? " stdlib" : " package"})` : identity.path;
+  // #1273: a resource destination is an endpoint, named by its method and path template.
+  const targetLabel = identity => identity.kind === "endpoint" ? `${identity.method} ${identity.pathTemplate}`
+    : external(identity) ? `${identity.package} (${identity.language}${identity.standardLibrary ? " stdlib" : " package"})` : identity.path;
   const {metricValue, quartiles, relativeBand:band, exclusions} = window.TrellisMetricHeat;
   // Resize re-layout: the quiet period, and the width change that is worth a new drawing.
   const RESIZE_DEBOUNCE_MS = 150, RESIZE_SLACK = 8;
@@ -720,7 +721,8 @@
       paragraph(target, `${row.role} · ${r.status} · ${r.excepted ? `excepted: ${r.exceptionReason}` : "not excepted"} · ${r.referenceCount ?? 0} exact reference sites.`);
       paragraph(target, `Code ${window.TrellisIndexPin.label(payload)} · rules ${c.rulesHash}. ${ruleEvidence(r)}`);
       disclosure(target, "Captured rule evidence and constraints", r);
-      if (r.destination && r.target?.path) {
+      // A resource destination (#1273) is no module, so it has no reference pairs: its evidence is its call sites.
+      if (r.destination && r.destination.kind !== "endpoint" && r.target?.path) {
         const params = {kind:"pairs", role:row.role, source:JSON.stringify(r.target), target:JSON.stringify(r.destination)};
         detailList(target, params, active, pairItems(active), NO_PAIRS);
       } else paragraph(target, NO_PAIRS);
