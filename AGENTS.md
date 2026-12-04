@@ -63,7 +63,7 @@ Clean up operation-scoped requests on every exit, including dropped futures, wit
 
   A failure inside a loop is a defect to report with its log, not something to retry until it passes.
 - **Before submitting,** run `./tools/verify --lane lint` and the tests for what you changed. The lint lane runs `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings`, with and without `test-support`, on the toolchain pinned in `rust-toolchain.toml`, which CI also uses. Don't override it with `RUSTUP_TOOLCHAIN` or `+toolchain`.
-- **CI is the full verify.** CI runs every `./tools/verify` lane as its own job on Ubuntu and macOS, against the pull request merged with main. A pull request needs all of its CI jobs green before review and merge. Run the full `./tools/verify` locally only when CI can't run, or when a reviewer asks.
+- **CI is the full verify.** CI runs every `./tools/verify` lane as its own job on Ubuntu and macOS, against the pull request merged with main. Review starts as soon as a pull request is pushed and runs alongside CI, so needed changes are found before CI time is spent on a head that will be replaced. A pull request needs all of its CI jobs green before it is cleared and merged. Push once the lint lane and the tests for what you changed pass, and leave the full verify to CI. Run the full `./tools/verify` locally only when CI can't run, or when a reviewer asks.
 
 ## Where decisions live
 
