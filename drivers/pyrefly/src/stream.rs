@@ -14,8 +14,6 @@ use scip::types::{Index, Metadata, TextEncoding, ToolInfo};
 const METADATA: u8 = (1 << 3) | 2;
 const DOCUMENT: u8 = (2 << 3) | 2;
 const EXTERNAL_SYMBOL: u8 = (3 << 3) | 2;
-/// `Document.relative_path`.
-const RELATIVE_PATH: u8 = (1 << 3) | 2;
 
 /// The parts of a writer's stream.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -68,14 +66,33 @@ fn field(bytes: &[u8], at: &mut usize) -> Result<(u8, std::ops::Range<usize>)> {
     Ok((tag, range))
 }
 
-/// A `Document` message's `relative_path`: field 1, which protobuf writes first.
+/// A `Document` message's `relative_path` (field 1; protobuf writes `language`, field 4, first,
+/// in the order `scip.proto` declares them).
 fn relative_path(document: &[u8]) -> Result<String> {
-    if document.first() != Some(&RELATIVE_PATH) {
-        bail!("SCIP document without a leading relative_path");
-    }
     let mut at = 0;
-    let (_, range) = field(document, &mut at)?;
-    Ok(String::from_utf8(document[range].to_vec())?)
+    while at < document.len() {
+        let key = varint(document, &mut at)?;
+        let (number, wire) = (key >> 3, key & 7);
+        match wire {
+            0 => {
+                varint(document, &mut at)?;
+            }
+            1 | 5 => at += if wire == 1 { 8 } else { 4 },
+            2 => {
+                let length = usize::try_from(varint(document, &mut at)?)?;
+                let end = at
+                    .checked_add(length)
+                    .filter(|end| *end <= document.len())
+                    .ok_or_else(|| anyhow::anyhow!("truncated SCIP document"))?;
+                if number == 1 {
+                    return Ok(String::from_utf8(document[at..end].to_vec())?);
+                }
+                at = end;
+            }
+            _ => bail!("unexpected SCIP wire type {wire}"),
+        }
+    }
+    bail!("SCIP document without a relative_path")
 }
 
 /// Split a writer's stream: one leading metadata field, the documents, then the rest.
