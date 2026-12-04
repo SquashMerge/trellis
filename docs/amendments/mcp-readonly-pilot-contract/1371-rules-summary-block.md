@@ -17,15 +17,20 @@ rules for that file.
   from the proposed `rules.toml`, never from the evidence, and has three parts:
   - **Layers:** each layer's name, its order or shared, and its path globs, grouped by app
     when the layers are per app.
-  - **Dependencies:** within one app, and between an app and a shared layer that serves
-    it, the allowed directions (downward, within a layer, into a shared layer) and the
-    ones that deviate: upward always; cross-peer and shared-to-ordered unless an explicit
-    `peers="allow"` or `shared_outbound="allow"` overrides the default, which the block
-    names. Between two apps the layer order does not apply, so the block describes the
-    authored [`may_use`](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use):
-    a reference into a layer the source app's `may_use` lists conforms, one into another
-    layer of an app its `may_use` names deviates, and one into an app its `may_use` does
-    not name is unknown, not a deviation.
+  - **Dependencies:** with zero or one app, or when the two layers share an app (two
+    ordered layers of the same app, an ordered layer and a shared layer that serves that
+    app, or two shared layers that serve a common app), the ordinary directions:
+    downward, within a layer and into a shared layer are allowed; upward always deviates;
+    cross-peer and shared-to-ordered deviate unless an explicit `peers="allow"` or
+    `shared_outbound="allow"` overrides the default, which the block names. That is the
+    scope of the [#783 direction table](../../rules.md#amendment-783-apps-and-per-app-layers).
+    For two layers that share no app, the authored `may_use` decides, as
+    [#1131](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use)
+    says: if an app of the source layer declares `may_use` of an app of the destination
+    layer and lists the destination layer, the reference conforms; if such declarations
+    exist but none lists it, it deviates; if no app of the source layer declares
+    `may_use` of any app of the destination layer, it is unknown (`cross_app`), not a
+    deviation.
   - **Pointer:** one line saying `.trellis/rules.toml` is the source of truth and
     `trellis_rules_check` checks a change against it.
 - **Markers.** The block is the lines from `<!-- trellis:rules begin -->` to

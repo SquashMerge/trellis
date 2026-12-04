@@ -94,8 +94,8 @@ the agent to propose
 ([#1371](amendments/mcp-readonly-pilot-contract/1371-rules-summary-block.md)); install never
 writes it. A new block goes at the end of the file after one blank line. A file with a
 marker that isn't on a line of its own, a begin without an end, an end without a begin, a
-duplicate block or a nested one is refused (`managed_block_malformed`) and left untouched. The block's text comes from the binary, so it
-always matches the tools.
+duplicate block or a nested one is refused (`managed_block_malformed`) and left untouched.
+The tools block's text comes from the binary, so it always matches the tools.
 
 `AGENTS.md` is shared by several clients. Uninstalling one client keeps the block while
 another client still has a Trellis MCP entry in the checkout.
