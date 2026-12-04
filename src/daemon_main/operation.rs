@@ -23,6 +23,7 @@ pub(super) enum Operation {
     Metrics,
     RulesCheck,
     RulesDiff,
+    RulesFor,
     References,
     ProducerPlan,
     ProducerStatus,
@@ -133,6 +134,7 @@ impl Operation {
             "metrics" => Self::Metrics,
             "rules_check" => Self::RulesCheck,
             "rules_diff" => Self::RulesDiff,
+            "rules_for" => Self::RulesFor,
             "references" => Self::References,
             "producer_plan" => Self::ProducerPlan,
             "producer_status" => Self::ProducerStatus,
@@ -181,7 +183,8 @@ impl Operation {
                     reply: Chunked,
                 },
             ),
-            Self::Status | Self::Symbols | Self::Query => Route::Read(
+            // #1376: `rules for` reads no architecture core.
+            Self::Status | Self::Symbols | Self::Query | Self::RulesFor => Route::Read(
                 Checkout,
                 ReadPolicy {
                     budget: Fixed(CLI_READ_WAIT),
@@ -276,7 +279,8 @@ impl Operation {
 mod operation_policy_tests {
     use super::*;
 
-    const KNOWN: [&str; 23] = [
+    // A slice, so a new operation from any PR only adds its string here.
+    const KNOWN: &[&str] = &[
         "daemon_stop",
         "mcp",
         "api",
@@ -293,6 +297,7 @@ mod operation_policy_tests {
         "metrics",
         "rules_check",
         "rules_diff",
+        "rules_for",
         "references",
         "producer_plan",
         "producer_status",
@@ -327,6 +332,7 @@ mod operation_policy_tests {
                 | "metrics"
                 | "rules_check"
                 | "rules_diff"
+                | "rules_for"
                 | "references"
                 | "producer_plan"
                 | "producer_status"
@@ -356,6 +362,7 @@ mod operation_policy_tests {
                 | "metrics"
                 | "rules_check"
                 | "rules_diff"
+                | "rules_for"
                 | "references"
                 | "producer_plan"
                 | "producer_status"
@@ -377,6 +384,7 @@ mod operation_policy_tests {
                 | "metrics"
                 | "rules_check"
                 | "rules_diff"
+                | "rules_for"
                 | "references"
                 | "producer_plan"
         );
@@ -410,7 +418,8 @@ mod operation_policy_tests {
     #[test]
     fn every_operation_has_the_policy_its_string_had() {
         for operation in KNOWN
-            .into_iter()
+            .iter()
+            .copied()
             .chain(["", "bogus", "Status", "status ", "metrics2"])
         {
             let parsed = Operation::parse(operation);
@@ -425,7 +434,7 @@ mod operation_policy_tests {
 
     #[test]
     fn each_known_string_is_its_own_operation() {
-        let parsed: Vec<Operation> = KNOWN.into_iter().map(Operation::parse).collect();
+        let parsed: Vec<Operation> = KNOWN.iter().copied().map(Operation::parse).collect();
         for (index, operation) in parsed.iter().enumerate() {
             assert_ne!(*operation, Operation::Unknown, "{}", KNOWN[index]);
             assert!(!parsed[..index].contains(operation), "{}", KNOWN[index]);

@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub(crate) use crate::producer_pin::host_target;
 pub use crate::producer_pin::{
-    PinnedProducer, pinned_producer, pinned_producer_by_id, producer_languages,
+    PinnedProducer, TargetPin, pinned_producer, pinned_producer_by_id, producer_languages,
     reference_install_method,
 };
 pub use crate::producer_profiles::{STUB_PRODUCER, run_languages, stub_languages};

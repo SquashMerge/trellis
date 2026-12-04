@@ -264,9 +264,12 @@ impl BatchFixture {
             trust_origin: "referenceProfile",
             profile_id: profile["profileId"].as_str().unwrap().into(),
             name: producer.into(),
-            version: entry["version"].as_str().unwrap().into(),
+            // The version and hash of the host target's pin, which a profile row alone
+            // doesn't name (#1498).
+            version: trellis::scip_admission::pinned_producer_by_id(producer)
+                .unwrap()
+                .version,
             identity_kind: "executable",
-            // The pin of the host's target, which a profile row alone doesn't name.
             executable_hash: trellis::scip_admission::pinned_producer_by_id(producer)
                 .unwrap()
                 .executable_hash,

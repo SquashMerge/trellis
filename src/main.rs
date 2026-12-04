@@ -279,6 +279,20 @@ enum RulesCommand {
     /// checkout's current rules file, or (#1459) between another worktree's head and this
     /// checkout, each under its own rules file. Fails when the later revision adds a deviation.
     Diff(RulesDiffArgs),
+    /// What the reviewed rules say of each path before an edit (#1376): its layer, the layers
+    /// it may and may not reference and why, the access rules, roles and exceptions that apply,
+    /// and its role. A path need not exist yet.
+    For(RulesForArgs),
+}
+#[derive(Args)]
+struct RulesForArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    #[arg(long, default_value = "json", value_parser = ["json"])]
+    format: String,
+    /// A checkout-relative file path, not a glob; 1 to 20 distinct paths.
+    #[arg(long = "path", required = true)]
+    paths: Vec<String>,
 }
 #[derive(Args)]
 struct RulesCheckArgs {

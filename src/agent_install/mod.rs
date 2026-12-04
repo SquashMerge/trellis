@@ -517,40 +517,22 @@ fn read_text(path: &Path) -> Option<String> {
 const CLAUDE_FILES: [&str; 3] = ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
 
 /// The `@path` imports in a Claude instruction file's `text`. Claude Code skips fenced code
-/// blocks and code spans; this follows CommonMark for both (a fence closes with a run of the
-/// same character at least as long, a code span with a backtick run of exactly the opening
-/// length). It errs towards finding no import, which routes Claude to the owned rules file
-/// that always loads: it skips indented code, and a line with a backtick run that has no
-/// match on the line (a span may continue on the next line).
+/// blocks and code spans; this follows CommonMark for both. A fence closes with a run of the
+/// same character at least as long. A code span opens on a backtick run and closes on the
+/// next run of exactly that length in the same paragraph, across line endings; a blank line
+/// or a fence ends the paragraph, and a run left unclosed is literal text. Where it is unsure
+/// it finds no import, which routes Claude to the owned rules file that always loads: it
+/// joins Markdown blocks that aren't separated by a blank line (so a span may look longer, never
+/// shorter), and it skips indented code.
 fn claude_imports(text: &str) -> Vec<String> {
     let mut imports = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for line in text.lines() {
-        let trimmed = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed.len();
-        let run = |c: char| trimmed.chars().take_while(|x| *x == c).count();
-        if indent <= 3 {
-            match fence {
-                Some((c, n)) if run(c) >= n && trimmed[run(c)..].trim().is_empty() => {
-                    fence = None;
-                    continue;
-                }
-                None => {
-                    let opener = ['`', '~'].into_iter().find(|c| run(*c) >= 3);
-                    if let Some(c) = opener {
-                        fence = Some((c, run(c)));
-                        continue;
-                    }
-                }
-                Some(_) => {}
-            }
+    let mut paragraph: Vec<&str> = Vec::new();
+    let flush = |paragraph: &mut Vec<&str>, imports: &mut Vec<String>| {
+        if paragraph.is_empty() {
+            return;
         }
-        if fence.is_some() || indent >= 4 || line.starts_with('\t') {
-            continue;
-        }
-        let Some(outside) = outside_code_spans(line) else {
-            continue;
-        };
+        let outside = outside_code_spans(&paragraph.join("\n"));
         for token in outside.split_whitespace() {
             if let Some(path) = token.strip_prefix('@')
                 && !path.is_empty()
@@ -558,17 +540,61 @@ fn claude_imports(text: &str) -> Vec<String> {
                 imports.push(path.to_owned());
             }
         }
+        paragraph.clear();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let run = |c: char| trimmed.chars().take_while(|x| *x == c).count();
+        if let Some((c, n)) = fence {
+            if indent <= 3 && run(c) >= n && trimmed[run(c)..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indent <= 3
+            && let Some(c) = ['`', '~'].into_iter().find(|c| run(*c) >= 3)
+        {
+            flush(&mut paragraph, &mut imports);
+            fence = Some((c, run(c)));
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush(&mut paragraph, &mut imports);
+            continue;
+        }
+        // Indented code can't start a paragraph; inside one, the line continues it.
+        if paragraph.is_empty() && (indent >= 4 || line.starts_with('\t')) {
+            continue;
+        }
+        paragraph.push(line);
     }
+    flush(&mut paragraph, &mut imports);
     imports
 }
 
-/// `line` with its code spans blanked, or `None` when a backtick run has no matching run of
-/// the same length on the line.
-fn outside_code_spans(line: &str) -> Option<String> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
+/// `text` (one paragraph) with its code spans blanked. A backtick run opens a span closed by
+/// the next run of exactly the same length; with none, the run is literal. A backtick after
+/// an odd run of backslashes is escaped and opens nothing; backslash escapes don't apply
+/// inside a span.
+fn outside_code_spans(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < chars.len() {
+        // Outside a span, a backslash escapes the next character, so a backtick is escaped
+        // only after an odd run of backslashes (`\\` is an escaped backslash). Inside a span
+        // backslashes are literal; the search below skips spans whole, so it never sees them.
+        if chars[at] == '\\' {
+            let run = chars[at..].iter().take_while(|c| **c == '\\').count();
+            out.extend(std::iter::repeat_n('\\', run));
+            at += run;
+            if run % 2 == 1 && chars.get(at) == Some(&'`') {
+                out.push('`');
+                at += 1;
+            }
+            continue;
+        }
         if chars[at] != '`' {
             out.push(chars[at]);
             at += 1;
@@ -589,10 +615,18 @@ fn outside_code_spans(line: &str) -> Option<String> {
                 search += 1;
             }
         }
-        at = close?;
-        out.push(' ');
+        match close {
+            Some(end) => {
+                out.push(' ');
+                at = end;
+            }
+            None => {
+                out.extend(std::iter::repeat_n('`', length));
+                at += length;
+            }
+        }
     }
-    Some(out)
+    out
 }
 
 /// Whether the Claude instruction file `file` reaches the checkout's `AGENTS.md`: it is a

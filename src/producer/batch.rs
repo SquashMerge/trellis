@@ -398,9 +398,9 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     artifact_languages.dedup();
 
     // A run on a hash-verified executable records the version that executable reported, so
-    // the descriptor and the artifact agree by construction (#1126). The pin's text is the
-    // reference host's capture, and a binary pinned for another target can report a
-    // different one. Every other batch, and an artifact that reports none, records the pin's.
+    // the descriptor and the artifact agree by construction (#1126). Every other batch, and an
+    // artifact that reports none, records the pin's text, which is the host target's for a
+    // producer pinned per target (#1498).
     let producer_version = if generation.records_reported_version() && !scan.tool_version.is_empty()
     {
         let version = utf8(&scan.tool_version)?;

@@ -1456,6 +1456,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 {
                     readers::architecture_read(cx, name, args)
                 }
+                (architecture::RULES_FOR, Some(args)) => readers::rules_for_read(cx, args),
                 ("trellis_search_symbols", Some(args)) => search::search_read(cx, args),
                 ("trellis_find_symbols", Some(args)) => readers::find_read(cx, args),
                 ("trellis_declaration", Some(args)) => readers::declaration_read(cx, args),
@@ -1613,7 +1614,11 @@ fn finish_envelope(
     {
         envelope = tools::response_too_large(id, &envelope);
     }
-    if architecture::is_tool(name) || name == architecture::PROMPT_NAME {
+    // #1376: a rules_for answer is whole: it fits the response cap or fails typed.
+    if architecture::is_tool(name)
+        || name == architecture::PROMPT_NAME
+        || name == architecture::RULES_FOR
+    {
         // Tools page their arrays into the response cap; the prompt never pages.
         let paging = architecture::is_tool(name)
             .then(|| architecture::Paging::from_arguments(name, arguments.as_ref()));
