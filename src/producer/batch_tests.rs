@@ -616,6 +616,48 @@ fn names_a_document_reads_only_up_to_the_first_document() {
     // Bytes after the first document are not read.
     bytes.extend_from_slice(&[0xff; 8]);
     assert!(batch::names_a_document(&write("trailing.scip", &bytes)));
+    // The first document frame is truncated: its length runs past the end of the file.
+    let mut frame = scip::types::Document::new();
+    frame.relative_path = "pkg/a.py".into();
+    frame.language = "python".into();
+    let frame = frame.write_to_bytes().unwrap();
+    let mut truncated = header.clone();
+    truncated.push(0x12);
+    truncated.push(frame.len() as u8);
+    truncated.extend_from_slice(&frame[..frame.len() - 3]);
+    assert!(!batch::names_a_document(&write(
+        "truncated-document.scip",
+        &truncated
+    )));
+    // A path field whose bytes run past its frame.
+    let mut overrun = header.clone();
+    overrun.extend_from_slice(&[0x12, 0x04, 0x0a, 0x08, b'p', b'k']);
+    assert!(!batch::names_a_document(&write("overrun.scip", &overrun)));
+    // An empty path, written explicitly, and a document without one.
+    let mut empty = header.clone();
+    empty.extend_from_slice(&[0x12, 0x02, 0x0a, 0x00]);
+    assert!(!batch::names_a_document(&write("empty-path.scip", &empty)));
+    let mut pathless = scip::types::Document::new();
+    pathless.language = "python".into();
+    let mut without = index.clone();
+    without.documents.push(pathless);
+    assert!(!batch::names_a_document(&write(
+        "no-path.scip",
+        &without.write_to_bytes().unwrap()
+    )));
+    // A path that is not UTF-8.
+    let mut invalid = header.clone();
+    invalid.extend_from_slice(&[0x12, 0x03, 0x0a, 0x01, 0xff]);
+    assert!(!batch::names_a_document(&write("non-utf8.scip", &invalid)));
+    // Other fields of the frame before its path are skipped.
+    let mut later_path = header.clone();
+    later_path.extend_from_slice(&[
+        0x12, 0x0a, 0x22, 0x02, b'p', b'y', 0x0a, 0x04, b'a', b'.', b'p', b'y',
+    ]);
+    assert!(batch::names_a_document(&write(
+        "later-path.scip",
+        &later_path
+    )));
     // Empty, missing, truncated or malformed before a document: none.
     assert!(!batch::names_a_document(&write("empty.scip", b"")));
     assert!(!batch::names_a_document(&tmp.path().join("absent.scip")));
