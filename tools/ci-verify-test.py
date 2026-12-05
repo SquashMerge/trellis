@@ -217,8 +217,12 @@ class CiVerify(unittest.TestCase):
     def run_script(self, responses, env=None, **overrides):
         (self.dir / "gh-responses.json").write_text(json.dumps(responses))
         (self.dir / "pauses").unlink(missing_ok=True)
+        # A background job of a non-interactive shell, as under ./tools/verify,
+        # starts with SIGINT ignored, and a shell cannot trap a signal ignored
+        # on entry: give the script SIGINT's default, as a terminal would.
         proc = subprocess.Popen(["sh", str(SCRIPT)], cwd=self.dir, env={**(env or self.env), **overrides},
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         try:
             out, err = proc.communicate(timeout=BACKSTOP)
         except subprocess.TimeoutExpired:
