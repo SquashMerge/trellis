@@ -32,7 +32,10 @@ keeps the result itself.
   start's revision need not be retained, and it is never selected. Otherwise grade takes
   part 1's pin route, which needs the start retained: after a rules edit, grade evaluates both
   revisions under the current file while the start is retained, and is `rules_changed` once it
-  is released. A new index generation during the turn is still `baseline_released`.
+  is released. A new index generation during the turn is still `baseline_released`, whatever
+  the rules file did: grade compares the generation once settled, and the borrowed route compares
+  it again with the head its own read admits, since an in-place rebuild can replace it while
+  grade waits for the owner.
 - **Begin's reply** adds `borrowed`, whether the baseline kept the start's result:
   `{outcome:"recorded", indexGeneration, indexRevision, borrowed}`.
 - **Subagents.** `trellis hook grade --client claude` also handles Claude Code's

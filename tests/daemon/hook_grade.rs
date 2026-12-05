@@ -589,6 +589,40 @@ impl InProcess {
         start
     }
 
+    /// Rebuild the index in place to a new generation, as the worker does once a read finds the
+    /// head's stored source damaged (#903): the rebuilt head.
+    async fn rebuild_generation(&self) -> IndexPin {
+        let before = self.runtime.settled_for_tests(None).await.unwrap();
+        let roots = TopologyRoots::isolated_for_tests(
+            self._base.path().join("cache"),
+            self._base.path().join("data"),
+        );
+        let identity = WorkspaceIdentity::discover(Some(&self.root), &self.root).unwrap();
+        let db = rusqlite::Connection::open(roots.index_db(&identity)).unwrap();
+        let damaged = db
+            .execute(
+                "UPDATE document_versions SET source_bytes=zeroblob(length(source_bytes))
+                 WHERE vid IN (SELECT m.vid FROM revision_documents m
+                   JOIN native_revisions r ON r.id=m.revision_id
+                   JOIN index_metadata i ON r.published_index_revision=i.index_revision)",
+                [],
+            )
+            .unwrap();
+        assert!(damaged > 0);
+        drop(db);
+        let runtime = self.runtime.clone();
+        let refused = tokio::task::spawn_blocking(move || runtime.cli_symbols("", 50))
+            .await
+            .unwrap();
+        assert!(
+            refused.is_err(),
+            "the damaged source schedules the re-index"
+        );
+        let after = self.runtime.settled_for_tests(None).await.unwrap();
+        assert_ne!(after.index_generation, before.index_generation);
+        after
+    }
+
     /// Publish `edits` and wait until the checkout settled, the Architecture owner included.
     async fn publish_settled(&self, edits: &[(&str, &str)]) -> IndexPin {
         let head = self.publish(edits).await;
@@ -799,6 +833,29 @@ async fn a_long_turn_is_graded_from_its_borrowed_start() {
     assert_eq!(outcome, json!({"outcome": "checked", "report": report}));
     assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
     assert_eq!(outcome["report"]["new"][0]["source"], "src/low.rs");
+}
+
+/// #1541 review: grade compares the head's generation once settled, then waits for the owner
+/// and admits the diff's own read. When an in-place rebuild replaces the generation in
+/// between, the borrowed start result is never diffed against the new generation's head: the
+/// turn is `baseline_released`, with no report, as on the pin route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generation_replaced_while_grade_waits_releases_the_borrowed_start() {
+    let fixture = InProcess::new(CLEAN).await;
+    let (start, borrowed) = fixture.begin_as("s", "p1").await;
+    assert!(borrowed);
+    fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
+    let (reached, release) = fixture.pause_at("grade_settled").await;
+    let grade = fixture.spawn_turn(Phase::Grade, Some("p1"), Duration::from_secs(60));
+    arrived(reached).await;
+    let rebuilt = fixture.rebuild_generation().await;
+    assert_ne!(rebuilt.index_generation, start.index_generation);
+    release.send(()).unwrap();
+    let (outcome, _) = grade.await.unwrap();
+    assert_eq!(
+        outcome,
+        json!({"outcome": "not_checked", "reason": "baseline_released"})
+    );
 }
 
 /// Q4: at most four distinct results are borrowed across the daemon. A session at a result

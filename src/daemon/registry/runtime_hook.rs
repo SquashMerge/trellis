@@ -61,7 +61,8 @@ impl CheckoutRegistry {
     }
 
     /// Pause `hook_turn` at its named points: `begin_committing`, just before begin records,
-    /// and `grade_looked_up`, just after grade read its baseline.
+    /// `grade_looked_up`, just after grade read its baseline, and `grade_settled`, after grade
+    /// settled and compared the head's generation, just before the diff.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_turn_hook_for_tests(&mut self, hook: Arc<dyn Fn(&'static str) + Send + Sync>) {
@@ -141,12 +142,15 @@ impl CheckoutRuntime {
     /// on its signal until [`turn::DIFF_RESERVE`] before `deadline`, as a CLI architecture read
     /// waits. With a `borrowed` start result of the current rules file, the diff starts from that
     /// result and only the head is waited for; otherwise it is the pin route, which needs the
-    /// base revision retained. A failure the hook reports is the inner `Err`; external SQLite
-    /// contention is the outer one, for the caller's bounded retry.
+    /// base revision retained. A released start is `rules_changed` when the rules file is no
+    /// longer `start_rules`, and `baseline_released` otherwise, or whenever the index generation
+    /// was replaced. A failure the hook reports is the inner `Err`; external SQLite contention
+    /// is the outer one, for the caller's bounded retry.
     fn hook_rules_diff(
         &self,
         base: IndexPin,
         borrowed: Option<&turn::Borrowed>,
+        start_rules: Option<&str>,
         deadline: Instant,
     ) -> anyhow::Result<Result<Value, (Reason, Option<String>)>> {
         let args = json!({ "base": base });
@@ -205,11 +209,21 @@ impl CheckoutRuntime {
                 diagnostic["column"]
             );
             (Reason::InvalidRules, Some(at))
+        } else if error
+            .downcast_ref::<super::runtime_architecture::TurnGenerationReplaced>()
+            .is_some()
+        {
+            // A new generation releases the turn's start whatever the rules file did (§3.6).
+            (Reason::BaselineReleased, None)
         } else if error.downcast_ref::<crate::store::PinExpired>().is_some()
             || message.starts_with("revision conflict")
             || code == "pin_expired"
         {
-            (Reason::BaselineReleased, None)
+            if self.rules_hash().as_deref() != start_rules {
+                (Reason::RulesChanged, None)
+            } else {
+                (Reason::BaselineReleased, None)
+            }
         } else {
             match Reason::of_error(&message) {
                 Reason::Failed => (Reason::Failed, Some(code.to_owned())),
@@ -340,17 +354,16 @@ pub fn hook_turn(
             if head == baseline.pin {
                 return Ok(json!({"outcome": "checked", "report": null}));
             }
+            // The generation is compared again in the diff's own admitted read: a rebuild may
+            // replace it while grade waits for the owner.
+            reached(registry, handle, "grade_settled");
             let diff = match checkout.hook_rules_diff(
                 baseline.pin,
                 baseline.borrowed.as_ref(),
+                baseline.rules_hash.as_deref(),
                 deadline,
             )? {
                 Ok(diff) => diff,
-                Err((Reason::BaselineReleased, _))
-                    if checkout.rules_hash() != baseline.rules_hash =>
-                {
-                    return Ok(turn::not_checked(Reason::RulesChanged, None));
-                }
                 Err((reason, detail)) => return Ok(turn::not_checked(reason, detail)),
             };
             let Some(mut report) = turn::summarize(&diff) else {

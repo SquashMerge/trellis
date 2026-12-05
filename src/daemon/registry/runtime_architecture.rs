@@ -11,6 +11,19 @@ use std::time::{Duration, Instant};
 /// file, so the reply can say which worktree's file it is.
 #[derive(Debug)]
 pub struct BaseRulesSide;
+
+/// #1375 part 3: a hook turn's borrowed start result is of an index generation the admitted
+/// head no longer has, which releases the turn's start (design note §3.6).
+#[derive(Debug)]
+pub struct TurnGenerationReplaced;
+
+impl std::fmt::Display for TurnGenerationReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pin_expired: the turn start's index generation was replaced")
+    }
+}
+
+impl std::error::Error for TurnGenerationReplaced {}
 impl std::fmt::Display for BaseRulesSide {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("base workspace")
@@ -661,6 +674,8 @@ impl CheckoutRuntime {
     /// head. The base is the result itself, which needs no index read, so its revision need not
     /// be retained: `arguments`' `base` is not selected. A result of another rules file than
     /// the current one never answers: the diff is then the pin route's, `architecture_tool`.
+    /// An admitted head of another index generation than the result's fails
+    /// [`TurnGenerationReplaced`].
     pub(crate) fn rules_diff_borrowed(
         &self,
         response: &CheckoutEvidence,
@@ -679,6 +694,11 @@ impl CheckoutRuntime {
             return self.architecture_tool(response, "diff", arguments, check);
         }
         let head = response.selected_pin(parsed.pin())?;
+        // The base is never selected, so the admitted head's generation is compared here: a
+        // result of a replaced generation never answers, as a released pin never does (#1375).
+        if head.index_generation != borrowed.pin.index_generation {
+            return Err(TurnGenerationReplaced.into());
+        }
         let head_core = self.architecture_core_for_read(
             response,
             head,
