@@ -70,6 +70,8 @@ The shared workspace identity is that UUID, or `path-<root-key>` without Git. A 
 
 *Amended by [#1378: what `trellis install` writes](amendments/local-topology/1378-agent-install.md): client files only, after preview and confirmation, never Trellis state.*
 
+*Amended by [#1375: install writes the grade hook](amendments/local-topology/1375-grade-hook-install.md): `--hooks events,grade` and `--fail-on`.*
+
 An index publication changes generation only on creation/rebuild, advances revision on successful publication, and exposes one coherent validated graph/source snapshot. A failure leaves the prior committed snapshot intact, but cannot make an incompatible or invalid snapshot servable. The fact cache cannot be authoritative: a missing, corrupt, conflicting or unavailable entry falls back to extraction or reports extraction failure, never substitutes fabricated evidence. #10 chooses its tables and indexes to meet [#22](semantic-evidence/contract-v1.md) and its query budgets; no generic record-envelope table or future artifact placeholder is reserved here.
 
 Search-only native card facts and each declaration’s cardHash are stored per document version

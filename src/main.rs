@@ -96,7 +96,7 @@ enum Command {
     /// Commands a coding agent's hooks run (#1375).
     Hook(HookArgs),
     /// Set up coding agents to use Trellis: register the MCP server, add a managed usage block
-    /// to their instruction files and, with --hooks, the events prompt hook. Previews every
+    /// to their instruction files and, with --hooks, the events and grade hooks. Previews every
     /// change and asks first; writes no Trellis state.
     Install(AgentInstallArgs),
     /// Remove what `trellis install` wrote for the chosen agents. Previews and asks first.
@@ -131,9 +131,15 @@ struct AgentArgs {
 struct AgentInstallArgs {
     #[command(flatten)]
     agents: AgentArgs,
-    /// Also install the events prompt hook (Claude Code and Codex).
-    #[arg(long)]
-    hooks: bool,
+    /// Also install hooks (Claude Code and Codex), comma-separated: `events` (events in the
+    /// prompt) and `grade` (grade each turn against the rules). Bare `--hooks` installs both.
+    #[arg(long, num_args = 0.., value_delimiter = ',', value_parser = ["events", "grade"])]
+    hooks: Option<Vec<String>>,
+    /// The grade hook's mode: `new` blocks a stop, once per distinct result, when the turn
+    /// added a deviation; `none` reports only. Needs the grade hook in --hooks. Omitted, a
+    /// rerun keeps the installed grade hook's mode.
+    #[arg(long, value_parser = ["none", "new"], requires = "hooks")]
+    fail_on: Option<String>,
 }
 #[derive(Args)]
 struct AgentUninstallArgs {
@@ -763,15 +769,14 @@ async fn main() -> Result<()> {
         Command::Hook(HookArgs {
             command: HookCommand::Grade(args),
         }) => hook_grade(&args),
-        Command::Install(args) => agents::agents_command(
-            trellis::agent_install::Action::Install,
-            &args.agents,
-            args.hooks,
-        )?,
+        Command::Install(args) => {
+            let hooks = agents::requested_hooks(args.hooks.as_deref(), args.fail_on.as_deref())?;
+            agents::agents_command(trellis::agent_install::Action::Install, &args.agents, hooks)?
+        }
         Command::Uninstall(args) => agents::agents_command(
             trellis::agent_install::Action::Uninstall,
             &args.agents,
-            false,
+            Default::default(),
         )?,
         Command::Doctor(args) => agents::doctor_command(&args)?,
         Command::Gc(args) if !args.run => {

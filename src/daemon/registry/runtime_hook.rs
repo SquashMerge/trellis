@@ -70,6 +70,19 @@ impl CheckoutRegistry {
         self.test_turn_hook = Some(hook);
     }
 
+    /// `trellis doctor` (#1375): the checkout's live turn baselines and the age in whole
+    /// seconds of the newest grade among them. Read-only: nothing is recorded, expired or
+    /// evicted, and no checkout is activated or attached.
+    pub fn turn_status(
+        &self,
+        identity: &crate::store::topology::WorkspaceIdentity,
+    ) -> (usize, Option<u64>) {
+        let (baselines, newest) = self
+            .turn_baselines
+            .status(&identity.root_key, self.turn_now());
+        (baselines, newest.map(|age| age.as_secs()))
+    }
+
     /// The turn baselines recorded (#1375).
     #[cfg(feature = "test-support")]
     #[doc(hidden)]

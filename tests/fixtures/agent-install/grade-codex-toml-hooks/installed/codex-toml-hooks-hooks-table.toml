@@ -1,0 +1,14 @@
+model = "gpt-5"
+
+[hooks]
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "notify"
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "/opt/trellis/bin/trellis hook grade --client codex --fail-on new 2>/dev/null || true # trellis:grade"
+timeout = 45
