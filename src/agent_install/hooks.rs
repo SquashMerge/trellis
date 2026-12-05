@@ -166,12 +166,108 @@ pub fn grade_command(
 /// How a grade command spells `--fail-on new`.
 pub const FAIL_ON_NEW: &str = " --fail-on new";
 
-/// Whether a grade handler's command blocks on new deviations.
-pub fn fails_on_new(handler: &Value) -> bool {
-    handler
-        .get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|command| command.contains(&format!("{FAIL_ON_NEW} ")))
+/// The words of `command`'s first simple command as `sh` would split them, up to its first
+/// unquoted operator (`|`, `&`, `;`, `#`, a newline) and without redirections: whitespace
+/// separates words; single quotes, double quotes and backslashes quote. Nothing is expanded or
+/// run. `None` when a quote is left open.
+pub fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    // Whether the current word has begun (an empty quoted word counts), whether it has an
+    // unquoted redirection character in it, and whether it ends with one, so the next word is
+    // the redirection's target.
+    let (mut started, mut redirect, mut trailing) = (false, false, false);
+    let mut target = false;
+    let mut chars = command.chars();
+    let mut end_word =
+        |word: &mut String, started: &mut bool, redirect: &mut bool, trailing: &mut bool| {
+            if *started {
+                if !*redirect && !target {
+                    words.push(std::mem::take(word));
+                }
+                target = *redirect && *trailing;
+            }
+            word.clear();
+            (*started, *redirect, *trailing) = (false, false, false);
+        };
+    while let Some(c) = chars.next() {
+        // `>&2` and `<&0` duplicate a descriptor: the `&` is part of the redirection.
+        if c == '&' && trailing {
+            continue;
+        }
+        if !matches!(c, '<' | '>') && !c.is_whitespace() {
+            trailing = false;
+        }
+        match c {
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        other => word.push(other),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            escaped @ ('"' | '\\' | '$' | '`') => word.push(escaped),
+                            '\n' => {}
+                            other => {
+                                word.push('\\');
+                                word.push(other);
+                            }
+                        },
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                match chars.next() {
+                    Some('\n') | None => {}
+                    Some(other) => word.push(other),
+                }
+            }
+            '|' | '&' | ';' | '\n' => break,
+            '#' if !started => break,
+            '<' | '>' => {
+                started = true;
+                redirect = true;
+                trailing = true;
+                continue;
+            }
+            c if c.is_whitespace() => {
+                end_word(&mut word, &mut started, &mut redirect, &mut trailing)
+            }
+            other => {
+                started = true;
+                word.push(other);
+            }
+        }
+    }
+    end_word(&mut word, &mut started, &mut redirect, &mut trailing);
+    Some(words)
+}
+
+/// A grade handler's mode, read from its command's words as `hook grade` would parse them:
+/// `Some(true)` for `--fail-on new` or `--fail-on=new`, `Some(false)` for any other or no
+/// `--fail-on`, and `None` when the command can't be split.
+pub fn fails_on_new(handler: &Value) -> Option<bool> {
+    let words = shell_words(handler.get("command")?.as_str()?)?;
+    let mut mode = None;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--fail-on" {
+            mode = words.next().cloned();
+        } else if let Some(value) = word.strip_prefix("--fail-on=") {
+            mode = Some(value.to_owned());
+        }
+    }
+    Some(mode.as_deref() == Some("new"))
 }
 
 /// The hook handler install writes, with its timeout in seconds.

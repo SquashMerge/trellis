@@ -368,11 +368,11 @@ pub fn render(report: &Value) -> String {
     out.push_str("grade hook: ");
     out.push_str(&match grade["state"].as_str() {
         Some("graded") => format!(
-            "{} turn(s) recorded; last graded {} s ago\n",
+            "{} turn(s) recorded; last grade attempt {} s ago\n",
             grade["turnBaselines"], grade["newestGradeAgeSec"]
         ),
         Some("recorded") => format!(
-            "{} turn(s) recorded; none graded yet\n",
+            "{} turn(s) recorded; no grade attempted yet\n",
             grade["turnBaselines"]
         ),
         Some("never_recorded") => "no turn recorded since the daemon started\n".to_owned(),

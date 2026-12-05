@@ -224,8 +224,8 @@ pub struct Item {
     /// A hook handler's client event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<&'static str>,
-    /// A grade handler's mode as planned: `new` or `none`. When the handler is current, it
-    /// is the installed handler's.
+    /// An installed grade handler's own mode, `new` or `none`; absent when there is no
+    /// installed handler or its command can't be split into words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fail_on: Option<&'static str>,
 }
@@ -293,17 +293,21 @@ enum Edit {
     TomlServer { command: String, args: Vec<String> },
     /// The `tools` block.
     Block { content: String },
-    /// A hook's handler on `event` in a JSON settings or `hooks.json` file.
+    /// A hook's handler on `event` in a JSON settings or `hooks.json` file. `retained` is the
+    /// grade handler in `--fail-on new` mode when the request leaves the mode to the file:
+    /// [`Edit::resolved`] then picks `hook` or `retained` from the file's snapshot.
     JsonHook {
         kind: hooks::Hook,
         event: &'static str,
         hook: Value,
+        retained: Option<Value>,
     },
-    /// A hook's handler on `event` in TOML `[[hooks.<event>]]`.
+    /// A hook's handler on `event` in TOML `[[hooks.<event>]]`, as [`Edit::JsonHook`].
     TomlHook {
         kind: hooks::Hook,
         event: &'static str,
         hook: Value,
+        retained: Option<Value>,
     },
 }
 
@@ -376,11 +380,15 @@ impl Edit {
                     (state, None)
                 }
             },
-            Edit::JsonHook { kind, event, hook } => {
+            Edit::JsonHook {
+                kind, event, hook, ..
+            } => {
                 let found = hooks::json_hook(&json_text_value(text)?, event, kind.marker());
                 (compare(found, hook), None)
             }
-            Edit::TomlHook { kind, event, hook } => {
+            Edit::TomlHook {
+                kind, event, hook, ..
+            } => {
                 let found = toml_ops::find_hook(text, event, kind.marker())?
                     .map(|(_, handler, group)| group["hooks"][handler].clone());
                 (compare(found, hook), None)
@@ -388,20 +396,43 @@ impl Edit {
         })
     }
 
-    /// A hook handler's hook, event and, for the grade hook, mode.
-    fn hook(&self) -> Option<(hooks::Hook, &'static str, Option<&'static str>)> {
+    /// A hook handler's hook and event.
+    fn hook(&self) -> Option<(hooks::Hook, &'static str)> {
         match self {
-            Edit::JsonHook { kind, event, hook } | Edit::TomlHook { kind, event, hook } => {
-                let fail_on = (*kind == hooks::Hook::Grade).then(|| {
-                    if hooks::fails_on_new(hook) {
-                        "new"
-                    } else {
-                        "none"
-                    }
-                });
-                Some((*kind, event, fail_on))
+            Edit::JsonHook { kind, event, .. } | Edit::TomlHook { kind, event, .. } => {
+                Some((*kind, event))
             }
             _ => None,
+        }
+    }
+
+    /// The edit with a grade mode left to the file settled: `--fail-on new` when `blocking`,
+    /// the mode the file's snapshot has.
+    fn resolved(&self, blocking: bool) -> Edit {
+        match self {
+            Edit::JsonHook {
+                kind,
+                event,
+                retained: Some(retained),
+                ..
+            } if blocking => Edit::JsonHook {
+                kind: *kind,
+                event,
+                hook: retained.clone(),
+                retained: None,
+            },
+            Edit::TomlHook {
+                kind,
+                event,
+                retained: Some(retained),
+                ..
+            } if blocking => Edit::TomlHook {
+                kind: *kind,
+                event,
+                hook: retained.clone(),
+                retained: None,
+            },
+            edit => edit.clone(),
         }
     }
 
@@ -422,12 +453,12 @@ impl Edit {
             Edit::RemoveJsonServer { container } => remove_json_server(text, container),
             Edit::TomlServer { command, args } => toml_ops::set_server(text, command, args),
             Edit::Block { content } => block::upsert(text, block::TOOLS, content),
-            Edit::JsonHook { kind, event, hook } => {
-                hooks::set_json(&json_base(text), event, kind.marker(), hook)
-            }
-            Edit::TomlHook { kind, event, hook } => {
-                toml_ops::set_hook(text, event, kind.marker(), hook)
-            }
+            Edit::JsonHook {
+                kind, event, hook, ..
+            } => hooks::set_json(&json_base(text), event, kind.marker(), hook),
+            Edit::TomlHook {
+                kind, event, hook, ..
+            } => toml_ops::set_hook(text, event, kind.marker(), hook),
         }
     }
 
@@ -810,18 +841,26 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 }
             }
             let settings = layout.project(".claude/settings.local.json");
-            let fail_on_new = fail_on_new(request, client, &settings, false);
-            for edit in hook_edits(client, &hook_list, false, &|hook| match hook {
-                hooks::Hook::Events => {
-                    hooks::events_command(&request.trellis, hooks::Workspace::Path(checkout))
-                }
-                hooks::Hook::Grade => hooks::grade_command(
-                    &request.trellis,
+            for edit in
+                hook_edits(
                     client,
-                    hooks::Workspace::Path(checkout),
-                    fail_on_new,
-                ),
-            }) {
+                    &hook_list,
+                    false,
+                    request,
+                    &|hook, fail_on_new| match hook {
+                        hooks::Hook::Events => hooks::events_command(
+                            &request.trellis,
+                            hooks::Workspace::Path(checkout),
+                        ),
+                        hooks::Hook::Grade => hooks::grade_command(
+                            &request.trellis,
+                            client,
+                            hooks::Workspace::Path(checkout),
+                            fail_on_new,
+                        ),
+                    },
+                )
+            {
                 out.push(want(ItemKind::Hook, settings.clone(), edit));
             }
         }
@@ -832,14 +871,21 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 block.clone(),
             ));
             let settings = layout.env.home.join(".claude/settings.json");
-            let fail_on_new = fail_on_new(request, client, &settings, false);
             let workspace = || hooks::Workspace::Expression("\"$CLAUDE_PROJECT_DIR\"");
-            for edit in hook_edits(client, &hook_list, false, &|hook| match hook {
-                hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
-                hooks::Hook::Grade => {
-                    hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
-                }
-            }) {
+            for edit in
+                hook_edits(
+                    client,
+                    &hook_list,
+                    false,
+                    request,
+                    &|hook, fail_on_new| match hook {
+                        hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
+                        hooks::Hook::Grade => {
+                            hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
+                        }
+                    },
+                )
+            {
                 out.push(want(ItemKind::Hook, settings.clone(), edit));
             }
         }
@@ -871,12 +917,7 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                     .and_then(|text| toml_ops::has_hooks(&text).ok())
                     .unwrap_or(false);
                 let hooks_json = dir.join("hooks.json");
-                let fail_on_new = if toml_layer {
-                    fail_on_new(request, client, &config, true)
-                } else {
-                    fail_on_new(request, client, &hooks_json, false)
-                };
-                let command = |hook| match hook {
+                let command = |hook, fail_on_new| match hook {
                     hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
                     hooks::Hook::Grade => {
                         hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
@@ -885,12 +926,12 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 // A layer that declares hooks in config.toml gets the hooks there, since Codex
                 // warns when one layer mixes both formats. Uninstall looks in both.
                 if toml_layer || request.action == Action::Uninstall {
-                    for edit in hook_edits(client, &hook_list, true, &command) {
+                    for edit in hook_edits(client, &hook_list, true, request, &command) {
                         out.push(want(ItemKind::Hook, config.clone(), edit));
                     }
                 }
                 if !toml_layer || request.action == Action::Uninstall {
-                    for edit in hook_edits(client, &hook_list, false, &command) {
+                    for edit in hook_edits(client, &hook_list, false, request, &command) {
                         out.push(want(ItemKind::Hook, hooks_json.clone(), edit));
                     }
                 }
@@ -992,51 +1033,69 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
     out
 }
 
-/// The handlers of `hooks`, each hook's on every one of `client`'s events, in TOML or JSON,
-/// with the command `command` gives each hook.
+/// The handlers of `hooks`, each hook's on every one of `client`'s events, in TOML or JSON, with
+/// the command `command` gives each hook in a mode (`--fail-on new` or not). When the request leaves
+/// the grade hook's mode to the file, its edits carry both modes, and the planner picks one from
+/// the file's snapshot (see [`Edit::resolved`]).
 fn hook_edits(
     client: Client,
     hooks: &[hooks::Hook],
     toml: bool,
-    command: &dyn Fn(hooks::Hook) -> String,
+    request: &Request,
+    command: &dyn Fn(hooks::Hook, bool) -> String,
 ) -> Vec<Edit> {
     let mut out = Vec::new();
     for &kind in hooks {
-        let command = command(kind);
+        let mode = request.fail_on_new.unwrap_or(false);
+        let text = command(kind, mode);
+        let blocking = (kind == hooks::Hook::Grade && request.fail_on_new.is_none())
+            .then(|| command(kind, true));
         for &event in kind.events(client) {
-            let hook = hooks::handler(&command, kind.timeout_secs(event));
+            let timeout = kind.timeout_secs(event);
+            let hook = hooks::handler(&text, timeout);
+            let retained = blocking
+                .as_deref()
+                .map(|blocking| hooks::handler(blocking, timeout));
             out.push(if toml {
-                Edit::TomlHook { kind, event, hook }
+                Edit::TomlHook {
+                    kind,
+                    event,
+                    hook,
+                    retained,
+                }
             } else {
-                Edit::JsonHook { kind, event, hook }
+                Edit::JsonHook {
+                    kind,
+                    event,
+                    hook,
+                    retained,
+                }
             });
         }
     }
     out
 }
 
-/// The grade hook's mode for the file at `path`: the request's, or else the mode of the grade
-/// handlers installed there (report mode when there are none), so a rerun or doctor without
-/// `--fail-on` keeps it.
-fn fail_on_new(request: &Request, client: Client, path: &Path, toml: bool) -> bool {
-    if let Some(fail_on_new) = request.fail_on_new {
-        return fail_on_new;
+/// The installed handler of `kind` on `event` in a hook file's `text`, if any.
+fn installed_handler(text: &str, format: Format, kind: hooks::Hook, event: &str) -> Option<Value> {
+    match format {
+        Format::Json => hooks::json_hook(&json_text_value(text).ok()?, event, kind.marker()),
+        Format::Toml => toml_ops::find_hook(text, event, kind.marker())
+            .ok()
+            .flatten()
+            .map(|(_, handler, group)| group["hooks"][handler].clone()),
+        Format::Markdown => None,
     }
-    let Some(text) = read_text(path) else {
-        return false;
-    };
+}
+
+/// Whether `client`'s grade handlers in a hook file's `text` block on new deviations: any of
+/// them whose command's words carry `--fail-on new`. Report mode when there are none, or when a
+/// command can't be split.
+fn grade_blocks(text: &str, format: Format, client: Client) -> bool {
     hooks::Hook::Grade.events(client).iter().any(|event| {
-        let found = if toml {
-            toml_ops::find_hook(&text, event, hooks::GRADE_MARKER)
-                .ok()
-                .flatten()
-                .map(|(_, handler, group)| group["hooks"][handler].clone())
-        } else {
-            json_text_value(&text)
-                .ok()
-                .and_then(|value| hooks::json_hook(&value, event, hooks::GRADE_MARKER))
-        };
-        found.is_some_and(|handler| hooks::fails_on_new(&handler))
+        installed_handler(text, format, hooks::Hook::Grade, event)
+            .and_then(|handler| hooks::fails_on_new(&handler))
+            .unwrap_or(false)
     })
 }
 
@@ -1362,8 +1421,13 @@ fn plan_file(
             other.display()
         ));
     }
+    let format = wants[0].edit.format();
+    // A grade mode left to the file comes from this snapshot, the one apply rechecks, so a mode
+    // changed after it stops the run with `config_changed` rather than being undone.
+    let blocking = grade_blocks(&original, format, wants[0].client);
     let mut text = original.clone();
     for want in wants.iter() {
+        let edit = want.edit.resolved(blocking);
         let invalid = |error: String| {
             if error.starts_with(block::MALFORMED) || error.starts_with(files::FILE_REFUSED) {
                 error
@@ -1371,36 +1435,44 @@ fn plan_file(
                 format!("{CONFIG_INVALID}: {}: {error}", path.display())
             }
         };
-        let (state, command) = want.edit.state(&original).map_err(invalid)?;
+        let (state, command) = edit.state(&original).map_err(invalid)?;
         // A legacy location that holds nothing is not an entry of the client's.
         let legacy_absent =
-            matches!(want.edit, Edit::RemoveJsonServer { .. }) && state == ItemState::Absent;
+            matches!(edit, Edit::RemoveJsonServer { .. }) && state == ItemState::Absent;
         if !legacy_absent {
-            let hook = want.edit.hook();
+            let hook = edit.hook();
+            // The installed grade handler's own mode, whatever install would write.
+            let fail_on = match hook {
+                Some((hooks::Hook::Grade, event)) => {
+                    installed_handler(&original, format, hooks::Hook::Grade, event)
+                        .and_then(|handler| hooks::fails_on_new(&handler))
+                        .map(|new| if new { "new" } else { "none" })
+                }
+                _ => None,
+            };
             plan.items.push(Item {
                 client: want.client,
                 kind: want.kind,
                 path: path.to_owned(),
                 state,
                 command,
-                hook: hook.map(|(hook, _, _)| hook),
-                event: hook.map(|(_, event, _)| event),
-                fail_on: hook.and_then(|(_, _, fail_on)| fail_on),
+                hook: hook.map(|(hook, _)| hook),
+                event: hook.map(|(_, event)| event),
+                fail_on,
             });
         }
         text = match request.action {
-            Action::Install => want.edit.install(&text),
-            Action::Uninstall if keep_shared && matches!(want.edit, Edit::Block { .. }) => Ok(text),
+            Action::Install => edit.install(&text),
+            Action::Uninstall if keep_shared && matches!(edit, Edit::Block { .. }) => Ok(text),
             Action::Uninstall
-                if keep_shared_mcp.is_some() && matches!(want.edit, Edit::JsonServer { .. }) =>
+                if keep_shared_mcp.is_some() && matches!(edit, Edit::JsonServer { .. }) =>
             {
                 Ok(text)
             }
-            Action::Uninstall => want.edit.uninstall(&text),
+            Action::Uninstall => edit.uninstall(&text),
         }
         .map_err(invalid)?;
     }
-    let format = wants[0].edit.format();
     let after = if request.action == Action::Uninstall
         && before.is_some()
         && text != original

@@ -90,6 +90,7 @@ fn kinds() -> Vec<FixtureKind> {
                 kind: hooks::Hook::Events,
                 event: "UserPromptSubmit",
                 hook: hook.clone(),
+                retained: None,
             },
         },
         FixtureKind {
@@ -107,6 +108,7 @@ fn kinds() -> Vec<FixtureKind> {
                 kind: hooks::Hook::Events,
                 event: "UserPromptSubmit",
                 hook: hook.clone(),
+                retained: None,
             },
         },
         // #1375: the grade hook's stop handler, over the same inputs, beside a user's own
@@ -118,6 +120,7 @@ fn kinds() -> Vec<FixtureKind> {
                 kind: hooks::Hook::Grade,
                 event: "Stop",
                 hook: grade,
+                retained: None,
             },
         },
         FixtureKind {
@@ -127,6 +130,7 @@ fn kinds() -> Vec<FixtureKind> {
                 kind: hooks::Hook::Grade,
                 event: "Stop",
                 hook: grade_codex,
+                retained: None,
             },
         },
         FixtureKind {
@@ -200,7 +204,9 @@ fn with_entry(edit: &Edit, mut value: Value) -> Value {
                 .unwrap()
                 .insert("trellis".into(), toml_ops::server_value(command, args));
         }
-        Edit::JsonHook { kind, event, hook } => {
+        Edit::JsonHook {
+            kind, event, hook, ..
+        } => {
             let groups = value
                 .as_object_mut()
                 .unwrap()
@@ -216,7 +222,9 @@ fn with_entry(edit: &Edit, mut value: Value) -> Value {
                 None => list.push(json!({"hooks": [hook]})),
             }
         }
-        Edit::TomlHook { kind, event, hook } => {
+        Edit::TomlHook {
+            kind, event, hook, ..
+        } => {
             let groups = value["hooks"]
                 .as_object_mut()
                 .unwrap()
