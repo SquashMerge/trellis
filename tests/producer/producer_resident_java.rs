@@ -669,19 +669,55 @@ fn a_stop_after_a_reap_signals_no_child() {
     );
 }
 
-/// An aggregate over the artifact bound is the typed limit, not a driver error.
+/// An aggregate over the artifact bound is the typed limit, not a driver error, and the refused
+/// aggregate is not kept: retries on the same server leave nothing in `tmp/` (Prime2, #1548).
 #[test]
 fn an_aggregate_over_the_artifact_bound_is_the_typed_limit() {
     let (mut driver, _) = Driver::start_with(
         &[],
         &[("TRELLIS_TEST_PRODUCER_LIMITS", r#"{"artifactBytes": 16}"#)],
     );
-    let reply = driver.full("f1", "r1");
-    assert_eq!(
-        reply,
-        json!({"v": 1, "id": "f1", "type": "limitExceeded", "limit": "producer artifact bytes"})
-    );
-    assert!(!driver.server.join("out/f1.scip").exists());
+    for id in ["f1", "f2"] {
+        let reply = driver.full(id, "r1");
+        assert_eq!(
+            reply,
+            json!({"v": 1, "id": id, "type": "limitExceeded", "limit": "producer artifact bytes"})
+        );
+        assert!(!driver.server.join(format!("out/{id}.scip")).exists());
+        let scratch: Vec<_> = fs::read_dir(driver.server.join("tmp"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(scratch.is_empty(), "{id}: {scratch:?}");
+    }
+}
+
+/// A stop that has begun keeps a pending build from starting: the build is held just before its
+/// spawn, the stop is held once it owns the child slot, and the build is released into it. The
+/// driver exits without having run Gradle (Prime2, #1548).
+#[test]
+fn a_stop_keeps_a_pending_build_from_starting() {
+    let hold = tempfile::tempdir().unwrap();
+    let at = |point: &str| hold.path().join(point);
+    let dir = hold.path().to_str().unwrap().to_owned();
+    let (mut driver, _) = Driver::start_with(&[], &[("TRELLIS_TEST_JAVA_DRIVER_HOLD", &dir)]);
+    driver.send(&json!({
+        "v": 1, "id": "f1", "revision": "r1", "projectRoot": "file:///checkout",
+        "output": "out/f1.scip", "op": "full", "changed": [], "added": [], "deleted": [],
+        "others": [],
+    }));
+    trellis::testing::wait_until("the build is about to spawn", || at("spawn").exists());
+    // SAFETY: the driver is this test's child, not yet reaped.
+    unsafe {
+        libc::kill(driver.child.id() as i32, libc::SIGTERM);
+    }
+    trellis::testing::wait_until("the stop holds the child slot", || at("stopping").exists());
+    fs::write(at("spawn.go"), "").unwrap();
+    trellis::testing::wait_until("the build reached its spawn", || at("spawning").exists());
+    fs::write(at("stopping.go"), "").unwrap();
+    assert!(!driver.child.wait().unwrap().success());
+    assert!(driver.builds().is_empty(), "{:?}", driver.builds());
 }
 
 /// A descendant that keeps the build's output open after the build exits does not hold the

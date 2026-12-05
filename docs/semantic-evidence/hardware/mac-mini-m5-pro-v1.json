@@ -255,7 +255,7 @@
       "runtime": "scip-java 0.14.2 (org.scip-code:scip-java), upstream's release launcher, one file for every target; it reports its version as 0.0.0-SNAPSHOT (an upstream packaging defect), which is the pinned version text; runs on the JDK Trellis resolves and passes as JAVA_HOME",
       "positionEncoding": "utf16",
       "deltaMode": {
-        "driverSha256": "116f66b4efbf802fbb9b944579524bf7e1d54f1de359cc25355182088a4d1566",
+        "driverSha256": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea",
         "launcherSha256": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
         "qualification": {
           "harnessVersion": 1,

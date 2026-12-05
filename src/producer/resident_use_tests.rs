@@ -1085,9 +1085,18 @@ fn a_busy_resident_build_keeps_its_failure_reason() {
     let failure = super::super::failure::summarize("scip-java", true, Some(&busy)).unwrap();
     assert_eq!(failure.reason.as_deref(), Some("build_tool_busy"));
     assert_eq!(failure.exit, "code 1");
+    // The build's last lines are the summary's diagnostics (Prime2, #1548).
+    assert_eq!(
+        failure.stderr_lines,
+        [
+            "> Task :compileJava",
+            "Timeout waiting to lock journal cache (/g/journal-1). It is currently in use by another Gradle instance.",
+        ]
+    );
     let failed = build_failure_diagnostics(&["Compilation failed".to_owned()]);
     let failure = super::super::failure::summarize("scip-java", true, Some(&failed)).unwrap();
     assert_eq!(failure.reason, None);
+    assert_eq!(failure.stderr_lines, ["Compilation failed"]);
 }
 
 #[test]

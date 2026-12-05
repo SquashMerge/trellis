@@ -275,23 +275,7 @@ impl Daemons {
                     return;
                 }
             }
-            // The build in flight: the slot is held from here to the exit, so the child cannot be
-            // reaped in between, and a reaped child has already left the slot.
-            let slot = CHILD.lock();
-            if let Ok(pid) = &slot
-                && **pid > 0
-            {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "resident-java-driver: stopping the build in flight"
-                );
-                // SAFETY: an unreaped child of this process: reaping it takes this lock.
-                unsafe {
-                    libc::kill(**pid, libc::SIGKILL);
-                }
-            }
-            daemons.stop();
-            std::process::exit(128 + i32::from(byte));
+            shutdown(&daemons, 128 + i32::from(byte));
         });
         Ok(())
     }
@@ -323,34 +307,109 @@ impl Daemons {
                 std::io::stderr(),
                 "resident-java-driver: limit_exceeded: producer memory ({used} bytes with the Gradle daemon)"
             );
-            self.stop();
-            std::process::exit(3);
+            shutdown(self, 3);
         }
     }
 }
 
-/// The build or aggregate the driver is running (0 for none). It is set at spawn and cleared in
-/// the same critical section that reaps the child, so whoever holds it may signal a non-zero PID:
-/// that PID is still the driver's unreaped child.
-static CHILD: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
+/// The build or aggregate the driver is running (`pid` 0 for none), and whether the driver is
+/// stopping. The PID is set in the critical section that spawns the child and cleared in the one
+/// that reaps it, so whoever holds the slot may signal a non-zero PID: that PID is still the
+/// driver's unreaped child. A stop holds the slot to the exit, and no child is spawned once it
+/// has begun.
+struct Slot {
+    pid: i32,
+    stopping: bool,
+}
+
+static CHILD: std::sync::Mutex<Slot> = std::sync::Mutex::new(Slot {
+    pid: 0,
+    stopping: false,
+});
+
+fn child_slot() -> std::sync::MutexGuard<'static, Slot> {
+    CHILD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Stop the driver (the owner's signal, or the memory bound): no build starts from here, since
+/// the slot is held to the exit; the build in flight is killed; the daemons are stopped (a last
+/// registry scan included); then the driver exits with `code`.
+fn shutdown(daemons: &Daemons, code: i32) -> ! {
+    let mut slot = child_slot();
+    slot.stopping = true;
+    hold("stopping");
+    if slot.pid > 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "resident-java-driver: stopping the build in flight"
+        );
+        // SAFETY: an unreaped child of this process: reaping it takes this slot.
+        unsafe {
+            libc::kill(slot.pid, libc::SIGKILL);
+        }
+    }
+    daemons.stop();
+    std::process::exit(code);
+}
+
+/// Spawn `command` and register the child in the same critical section, unless a stop has
+/// begun: a stop then either finds the child registered or keeps it from starting.
+fn spawn(command: &mut Command) -> Result<std::process::Child> {
+    hold("spawn");
+    mark("spawning");
+    let mut slot = child_slot();
+    ensure!(!slot.stopping, "resident-java-driver: stopping");
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawn {}", command.get_program().to_string_lossy()))?;
+    slot.pid = child.id() as i32;
+    Ok(child)
+}
 
 /// Reap `child` if it has exited (`block`: wait for it), clearing [`CHILD`] in the same critical
 /// section. A test-support hook can hold the driver just after a reap.
 fn reap(child: &mut std::process::Child, block: bool) -> std::io::Result<Option<ExitStatus>> {
-    let mut slot = CHILD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = child_slot();
     let status = if block {
         Some(child.wait()?)
     } else {
         child.try_wait()?
     };
     if status.is_some() {
-        *slot = 0;
+        slot.pid = 0;
         drop(slot);
         reaped_hook();
     }
     Ok(status)
+}
+
+/// Test support: with `TRELLIS_TEST_JAVA_DRIVER_HOLD=<dir>`, the driver creates `<dir>/<point>`
+/// and waits until `<dir>/<point>.go` exists. The points: `spawn`, before a child is spawned,
+/// and `stopping`, once a stop holds the child slot.
+fn hold(point: &str) {
+    #[cfg(feature = "test-support")]
+    if let Some(dir) = std::env::var_os("TRELLIS_TEST_JAVA_DRIVER_HOLD") {
+        let dir = PathBuf::from(dir);
+        let _ = fs::write(dir.join(point), b"");
+        let go = dir.join(format!("{point}.go"));
+        while !go.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = point;
+}
+
+/// Test support: with `TRELLIS_TEST_JAVA_DRIVER_HOLD=<dir>`, create `<dir>/<point>`.
+fn mark(point: &str) {
+    #[cfg(feature = "test-support")]
+    if let Some(dir) = std::env::var_os("TRELLIS_TEST_JAVA_DRIVER_HOLD") {
+        let _ = fs::write(PathBuf::from(dir).join(point), b"");
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = point;
 }
 
 /// Test support: with `TRELLIS_TEST_JAVA_DRIVER_REAPED=<path>`, after a child is reaped the
@@ -708,7 +767,11 @@ impl Driver {
             }
         };
         let id = request.id.clone();
-        match self.request(&request, input) {
+        let outcome = self.request(&request, input);
+        // The use's scratch aggregate never outlives it: an emitted one was moved or copied out,
+        // and a refused, cancelled or failed one is not kept, as the server is.
+        let _ = fs::remove_file(self.scratch(&id));
+        match outcome {
             Ok(outcome) => self.reply(&request, outcome),
             Err(error) => {
                 // Whatever the target root holds now is not an emission the driver can stand on.
@@ -723,6 +786,11 @@ impl Driver {
                        "message": format!("{error:#}").chars().take(4096).collect::<String>()})
             }
         }
+    }
+
+    /// Where a use's aggregate is written before it is checked: `tmp/<id>.scip`.
+    fn scratch(&self, id: &str) -> PathBuf {
+        self.config.server.join(format!("tmp/{id}.scip"))
     }
 
     fn reply(&self, request: &Request, outcome: Outcome) -> Value {
@@ -771,7 +839,7 @@ impl Driver {
             Build::Failed { reason, tail } => Ok(Outcome::BuildFailed { reason, tail }),
             Build::Done { full_recompile } => {
                 self.prune()?;
-                let aggregate = self.config.server.join(format!("tmp/{}.scip", request.id));
+                let aggregate = self.scratch(&request.id);
                 if self.aggregate(&aggregate, &request.id, input)? {
                     return Ok(Outcome::Cancelled);
                 }
@@ -835,7 +903,7 @@ impl Driver {
             Build::Failed { reason, tail } => return Ok(Outcome::BuildFailed { reason, tail }),
             Build::Done { .. } => {}
         }
-        let aggregate = self.config.server.join(format!("tmp/{}.scip", request.id));
+        let aggregate = self.scratch(&request.id);
         if self.aggregate(&aggregate, &request.id, input)? {
             return Ok(Outcome::Cancelled);
         }
@@ -1145,15 +1213,11 @@ fn run(mut command: Command, log: &Path, id: &str, input: &mut Input) -> Result<
         written: 0,
         scan: Scan::default(),
     }));
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn {}", command.get_program().to_string_lossy()))?;
-    if let Ok(mut slot) = CHILD.lock() {
-        *slot = child.id() as i32;
-    }
+        .stderr(Stdio::piped());
+    let mut child = spawn(&mut command)?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (done, drained) = mpsc::channel();
     let mut readers = Vec::new();

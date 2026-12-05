@@ -1043,9 +1043,10 @@ pub fn check_delta(
     Ok(())
 }
 
-/// The diagnostics of a resident scip-java build that failed (#1547): its last lines stand in for
-/// a producer's output tail, so the run's failure summary gives the reason a batch run's would,
-/// `build_tool_busy` included (#1528).
+/// The diagnostics of a resident scip-java build that failed (#1547): its last lines (Gradle's
+/// combined output) stand in for a producer's stderr tail, so the run's failure summary carries
+/// them as its `stderrLines` and gives the reason a batch run's would, `build_tool_busy`
+/// included (#1528).
 pub fn build_failure_diagnostics(tail: &[String]) -> super::Diagnostics {
     super::Diagnostics {
         exit: super::ExitReport {
@@ -1053,7 +1054,7 @@ pub fn build_failure_diagnostics(tail: &[String]) -> super::Diagnostics {
             ..super::ExitReport::default()
         },
         memory_enforcement: "sampled".to_owned(),
-        stdout_tail: tail.join("\n"),
+        stderr_tail: tail.join("\n"),
         ..super::Diagnostics::default()
     }
 }
