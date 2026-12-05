@@ -540,20 +540,23 @@ class CiVerify(unittest.TestCase):
                     self.assertEqual(len(self.calls("gh")), 2)
 
     def test_a_watchdog_stopped_before_it_records_its_timer_still_stops_it(self):
-        # Deliver the stop between the watchdog starting its timer and recording
-        # the timer's PID, on every bounded call: a copy of the script that has
-        # the watchdog signal itself at exactly that point. The run must still
-        # answer, and no timer may outlive it (run_script checks the group).
+        # Deliver the stop, on every bounded call, just before the watchdog
+        # starts its timer (so it kills a timer it has only just forked) or
+        # between starting it and recording its PID: a copy of the script that
+        # has the watchdog signal itself at exactly that point. The run must
+        # still answer, and no timer may outlive it (run_script checks the group).
         launch = '    sleep "$call_timeout_s" &\n'
+        stop = """    sh -c 'kill -USR1 "$PPID"'\n"""
         text = SCRIPT.read_text()
         self.assertEqual(text.count(launch), 1)
         probe = self.dir / "ci-verify-probe.sh"
-        probe.write_text(text.replace(launch, launch + """    sh -c 'kill -USR1 "$PPID"'\n"""))
-        for runs, expected in ((six(), 0), (six("failure"), 1)):
-            with self.subTest(conclusion=runs[0]["conclusion"]):
-                (self.dir / "gh-calls").unlink(missing_ok=True)
-                code, err = self.run_script([[], runs], script=probe)
-                self.assertEqual(code, expected, err)
+        for at, patched in (("before", stop + launch), ("after", launch + stop)):
+            probe.write_text(text.replace(launch, patched))
+            for runs, expected in ((six(), 0), (six("failure"), 1)):
+                with self.subTest(stop=at, conclusion=runs[0]["conclusion"]):
+                    (self.dir / "gh-calls").unlink(missing_ok=True)
+                    code, err = self.run_script([[], runs], script=probe)
+                    self.assertEqual(code, expected, err)
 
     def test_without_a_clock_override_the_real_clock_and_defaults_apply(self):
         # Production sets none of CI_VERIFY_*: the clock is `date +%s` and
