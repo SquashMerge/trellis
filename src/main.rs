@@ -1106,8 +1106,30 @@ fn exec_with_requested_allocator() -> Result<()> {
     Err(error).context("restart the daemon with MallocSpaceEfficient=1")
 }
 
+/// Mark every descriptor this process inherited beyond stdio close-on-exec, so the daemon it
+/// starts does not keep them. The daemon outlives its starter: an inherited pipe it kept
+/// would hold off EOF for whoever reads that pipe until the daemon exits. A parent can leak
+/// such a descriptor without meaning to: macOS has no atomic close-on-exec `pipe`, so a pipe
+/// another thread of the parent was creating can reach a child spawned at that moment. The
+/// CLI's own descriptors are close-on-exec already, so marking them changes nothing.
+fn close_inherited_on_exec() {
+    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    let descriptors: Vec<libc::c_int> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in descriptors {
+        // The listing's own descriptor is closed by now: that call fails harmlessly.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
 fn start_daemon() -> std::io::Result<client::StartOutcome> {
     use std::os::unix::process::CommandExt;
+    close_inherited_on_exec();
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .arg("daemon")
