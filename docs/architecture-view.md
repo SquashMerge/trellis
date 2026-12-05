@@ -612,6 +612,27 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
     written with no base (or a base with an empty path), joined under the base URL's path
     with `ClientPrefix` joined (so its match is `wrapperInferred`), and unreadable when the
     base is unknown. Anything else is unreadable and `unresolved`.
+- **Local JavaScript wrappers (#943).** Propagate paths through exactly one source-resolved,
+  same-document `const` arrow declared before its call, with parenthesized plain identifier
+  parameters and a returned built-in/configured request wrapper or fetch call. Each site's
+  plain string literal arguments substitute by parameter identity; missing or other arguments
+  contribute `{}`. Template-literal arguments, including herdr's architecture, details and
+  methods suffixes, remain unresolved. TypeScript parameter nodes and bare-parameter arrows
+  are currently rejected. Reject aliases, duplicate/shadowed bindings, writes, spread/default/
+  rest/pattern parameters, outer argument spreads, nested callables, declarations, catch,
+  alternate returns, eval and parse errors. No cross-document or second-level propagation.
+  Global fetch roots must be unbound; a named wrapper transport may instead have one preceding
+  same-document `const` binding in an enclosing scope. All other uses of either transport or
+  wrapper name must be direct calls. This deliberately rejects unrelated same-name bindings
+  and non-call receiver uses such as `window.x`. Inner spreads, unreadable options and supplied
+  parameters forwarded outside the path (including shorthand properties) leave the method
+  unreadable and cannot match either verb. Root paths before adding configured prefixes;
+  dynamic-leading, relative and absolute-URL arguments cannot manufacture rooted paths.
+  Index identifier uses once per document and memoize declaration/body/transport verdicts
+  by declarator position; charge traversal and repeated substitution bytes before copying.
+  Keep existing direct/body evidence. Every propagated match is `wrapperInferred`, even if
+  the wrapper adds no prefix, under the proposed
+  [confidence amendment](amendments/contract-v1/943-local-wrapper-arguments.md).
 - **Segment matching.** Methods must be equal, or the route is `ANY`. A literal segment must equal a literal
   segment. A server `{name}` matches exactly one segment, and `{*name}` matches the rest.
   A client substitution segment matches only a server `{name}` or `{*name}`. If nothing
