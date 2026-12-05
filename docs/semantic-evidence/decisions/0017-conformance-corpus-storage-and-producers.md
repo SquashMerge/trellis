@@ -15,6 +15,8 @@
 
    *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md).*
 
+   *Amended by [#1545: the delta harness compares relationships](../../amendments/0017-conformance-corpus-storage-and-producers/1545-harness-relationships.md).*
+
    *Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md).*
 
    *Amended by [#1528: trusted scip-java runs in the real checkout](../../amendments/local-topology/1528-trusted-java-in-checkout.md).*
