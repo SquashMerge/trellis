@@ -287,8 +287,7 @@ fn a_resolved_base_keeps_no_more_samples_than_its_limit() {
 /// evidence". With the bound lowered to what this revision has, the read answers; one
 /// site fewer and it fails typed, although no single file is over the bound.
 ///
-/// The lowered bound is process-wide, like the other users of this hook: nextest runs
-/// each test in its own process.
+/// The lowered bound belongs to this read's thread, not other concurrent tests.
 #[cfg(feature = "test-support")]
 #[test]
 fn the_site_bound_counts_every_selected_file_of_the_request() {
@@ -302,12 +301,86 @@ fn the_site_bound_counts_every_selected_file_of_the_request() {
     assert!(by_file.values().filter(|&&count| count > 0).count() > 1);
     assert!(by_file.values().all(|&count| count < sites));
 
-    set_site_limit_for_tests(sites);
+    let mut limit = set_site_limit_for_tests(sites);
     assert_eq!(read(&snapshot, 5), whole.data);
-    set_site_limit_for_tests(sites - 1);
+    limit.set(sites - 1);
     let error = project_with_workers(&snapshot, &[], 5, 1, &mut || Ok(())).unwrap_err();
     assert_eq!(error.to_string(), "bounded_work: reference site count");
-    set_site_limit_for_tests(SITES);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn site_limit_override_restores_nested_scopes_and_unwinding() {
+    assert_eq!(site_limit(), SITES);
+    {
+        let mut outer = set_site_limit_for_tests(11);
+        {
+            let _inner = set_site_limit_for_tests(3);
+            assert_eq!(site_limit(), 3);
+        }
+        assert_eq!(site_limit(), 11);
+        outer.set(7);
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _inner = set_site_limit_for_tests(0);
+                panic!("unwind the site budget scope");
+            })
+            .is_err()
+        );
+        assert_eq!(site_limit(), 7);
+    }
+    assert_eq!(site_limit(), SITES);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn site_limit_override_is_isolated_and_propagated_to_parallel_reads() {
+    let snapshot = four_language_snapshot();
+    let (ready, started) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    let _requester = set_site_limit_for_tests(0);
+    let captured = ReferenceWorkLimitForTests::capture();
+    std::thread::scope(|scope| {
+        let snapshot = &snapshot;
+        let worker = scope.spawn(move || {
+            assert_eq!(
+                site_limit(),
+                SITES,
+                "unrelated threads keep production bounds"
+            );
+            project_with_workers(snapshot, &[], 5, 4, &mut || Ok(())).unwrap();
+            let _worker = set_site_limit_for_tests(1);
+            {
+                let _applied = captured.apply();
+                ready.send(()).unwrap();
+                resumed.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+                let error = project_with_workers(snapshot, &[], 5, 4, &mut || Ok(())).unwrap_err();
+                assert_eq!(error.to_string(), "bounded_work: reference site count");
+            }
+            assert_eq!(site_limit(), 1, "worker's previous budget is restored");
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let _applied = captured.apply();
+                    panic!("unwind a captured site budget");
+                })
+                .is_err()
+            );
+            assert_eq!(site_limit(), 1);
+        });
+        started.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        {
+            let _other = set_site_limit_for_tests(SITES);
+            project_with_workers(snapshot, &[], 5, 4, &mut || Ok(())).unwrap();
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                site_limit(),
+                SITES,
+                "overlapping worker cannot change this read"
+            );
+        }
+        assert_eq!(site_limit(), 0);
+    });
 }
 
 /// One file of each language family, each with a reference its catalog resolves.

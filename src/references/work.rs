@@ -57,22 +57,32 @@ thread_local! {
         const { std::cell::Cell::new(REFERENCE_CEILING) };
 }
 
-/// A captured build budget. Capture on the requester thread, carry it in the build context,
-/// and call `apply` on the worker around full computation or each prepare/finish stage.
-/// Catalog and file workers receive explicit per-job limits; they do not inherit thread state.
+/// Captured build budgets (reference work and sites). Capture on the requester thread,
+/// carry them in the build context, and call `apply` on the worker around full computation
+/// or each prepare/finish stage.
+/// Catalog and file-preparation workers receive explicit per-job work limits; they do not
+/// inherit thread state. Site admission runs on the computing/finishing thread, after
+/// parallel preparation, for both newly resolved sources and retained-source replay.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy)]
-pub struct ReferenceWorkLimitForTests(usize);
+pub struct ReferenceWorkLimitForTests {
+    work: usize,
+    sites: usize,
+}
 
 #[cfg(feature = "test-support")]
 impl ReferenceWorkLimitForTests {
     pub fn capture() -> Self {
-        Self(TEST_REFERENCE_LIMIT.get())
+        Self {
+            work: TEST_REFERENCE_LIMIT.get(),
+            sites: super::site_limit(),
+        }
     }
 
     pub fn apply(self) -> ReferenceWorkLimitGuardForTests {
         ReferenceWorkLimitGuardForTests {
-            previous: TEST_REFERENCE_LIMIT.replace(self.0),
+            previous: TEST_REFERENCE_LIMIT.replace(self.work),
+            _sites: super::set_site_limit_for_tests(self.sites),
             thread: std::marker::PhantomData,
         }
     }
@@ -84,6 +94,7 @@ impl ReferenceWorkLimitForTests {
 #[must_use]
 pub struct ReferenceWorkLimitGuardForTests {
     previous: usize,
+    _sites: super::SiteLimitGuardForTests,
     thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -105,7 +116,11 @@ impl Drop for ReferenceWorkLimitGuardForTests {
 /// is unchanged. For another worker, explicitly capture and apply `ReferenceWorkLimitForTests`.
 #[cfg(feature = "test-support")]
 pub fn set_reference_work_limit_for_tests(limit: usize) -> ReferenceWorkLimitGuardForTests {
-    ReferenceWorkLimitForTests(limit).apply()
+    ReferenceWorkLimitForTests {
+        work: limit,
+        sites: super::site_limit(),
+    }
+    .apply()
 }
 pub(crate) fn rules_limit(documents: usize, bytes: usize) -> usize {
     scaled_limit(documents, bytes, (5_000_000, 10_000, 256), RULES_CEILING)
