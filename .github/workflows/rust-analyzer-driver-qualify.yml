@@ -1,0 +1,161 @@
+name: rust-analyzer driver qualification
+# Qualifies a published resident rust-analyzer driver (#1419) for one Linux target, as amendment
+# A4 requires before a pin names it (#1533): the full equality harness on that target, over the
+# rust-analyzer fixtures, the other `scip-rust-analyzer*` fixtures, the Rust producer fixture and
+# the Trellis checkout at the driver's tag, under the pinned toolchain and its rust-analyzer.
+# The corpora are those of the aarch64-apple-darwin qualification
+# (tools/resident-ra/qualification-ra-driver-e47e1971f1b3.json).
+#
+# On the Trellis checkout each `build.rs` input restarts the driver once, so one run took over
+# 5 h on the reference Mac, and a hosted job has 6 h. `harness.py --shard K/N` splits the run
+# over N jobs: each makes every full, final and cancel check, and the order and step checks for
+# every Nth document and step. `merge.py` joins them into one record, which a pin pull request
+# checks in as tools/resident-ra/qualification-<tag>-<target>.json. Dispatch it from the
+# default branch; it never runs on a pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Driver release tag (ra-driver-<12 hex>)
+        required: true
+        type: string
+      target:
+        description: Linux target to qualify
+        required: true
+        type: choice
+        options:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+      shards:
+        description: Jobs to split the harness over (1 to 32)
+        required: true
+        default: '8'
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: rust-analyzer-driver-qualify-${{ inputs.tag }}-${{ inputs.target }}
+  cancel-in-progress: false
+env:
+  TAG: ${{ inputs.tag }}
+  TARGET: ${{ inputs.target }}
+  SHARDS: ${{ inputs.shards }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      runner: ${{ steps.plan.outputs.runner }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        name: Check the inputs and choose the runner
+        run: |
+          [[ "$TAG" =~ ^ra-driver-[0-9a-f]{12}$ ]] || { echo "::error::tag must be ra-driver-<12 hex>"; exit 1; }
+          if ! [[ "$SHARDS" =~ ^[1-9][0-9]?$ ]] || (( SHARDS > 32 )); then
+            echo "::error::shards must be 1 to 32"; exit 1
+          fi
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu) runner=ubuntu-24.04 ;;
+            aarch64-unknown-linux-gnu) runner=ubuntu-24.04-arm ;;
+            *) echo "::error::not a Linux release target: $TARGET"; exit 1 ;;
+          esac
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "shards=$(jq -cn --argjson n "$SHARDS" '[range($n)]')" >> "$GITHUB_OUTPUT"
+
+  harness:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    # Under the hosted 6 h (360 min) limit: setup, then the harness step's own 320 min bound,
+    # then the upload. With 8 shards a job's share of the Mac's run is about 40 min, plus each
+    # shard's own CLI run and full emissions of the Trellis checkout (about 10 min on the Mac),
+    # so a hosted runner several times slower than the Mac still fits.
+    timeout-minutes: 345
+    env:
+      DRIVER: driver/trellis-rust-analyzer-driver-${{ inputs.target }}
+      SHARD: ${{ matrix.shard }}/${{ inputs.shards }}
+      OUT: out/harness-${{ inputs.target }}-${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v7
+      # The Trellis corpus: the tree the driver was released from.
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: corpus/trellis
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Check the tag names its driver sources
+        run: test "$TAG" = "ra-driver-$(python3 corpus/trellis/tools/resident-ra/build.py source-hash | cut -c1-12)"
+      - name: Download the published driver and check its hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          asset="trellis-rust-analyzer-driver-$TARGET"
+          gh release download "$TAG" --pattern "$asset" --pattern "$asset.sha256" --dir driver
+          (cd driver && sha256sum --check --strict "$asset.sha256")
+          digest=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq ".assets[] | select(.name == \"$asset\") | .digest")
+          test "$digest" = "sha256:$(sha256sum "driver/$asset" | cut -d' ' -f1)"
+          chmod +x "driver/$asset"
+          echo "$digest $asset"
+      - name: Install the pinned toolchain and its rust-analyzer
+        run: |
+          rustup show active-toolchain
+          rustup component add rust-analyzer --toolchain 1.99.1
+      - name: Equality harness, shard ${{ matrix.shard }} of ${{ inputs.shards }}
+        timeout-minutes: 320
+        shell: bash
+        run: |
+          mkdir -p out
+          df -h . "$RUNNER_TEMP"
+          python3 -I tools/resident-ra/harness.py --driver "$DRIVER" --toolchain 1.99.1 \
+            --out "$OUT.json" --mismatch-dir "out/mismatches-${{ matrix.shard }}" \
+            --scratch "$RUNNER_TEMP/harness" --shard "$SHARD" \
+            --corpus targets=tests/fixtures/scip-rust-analyzer-targets/workspace:tests/fixtures/resident-ra/targets-steps.json \
+            --corpus packages=tests/fixtures/scip-rust-analyzer-packages/workspace:tests/fixtures/resident-ra/packages-steps.json \
+            --corpus dispatch=tests/fixtures/scip-rust-analyzer-dispatch/workspace \
+            --corpus inheritance=tests/fixtures/scip-rust-analyzer-inheritance/workspace \
+            --corpus build-inputs=tests/fixtures/resident-ra/build-inputs:tests/fixtures/resident-ra/build-inputs-steps.json \
+            --corpus scip-rust-analyzer=tests/fixtures/scip-rust-analyzer/workspace \
+            --corpus partial-calls=tests/fixtures/scip-rust-analyzer-partial-calls/workspace \
+            --corpus producers-rust=tests/fixtures/producers/rust \
+            --corpus trellis=corpus/trellis --generate trellis=24 \
+            2>&1 | tee "$OUT.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: harness-${{ inputs.target }}-${{ matrix.shard }}
+          path: out/
+          if-no-files-found: ignore
+
+  record:
+    needs: [plan, harness]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: harness-${{ inputs.target }}-*
+          path: shards
+          merge-multiple: true
+      - name: Join the shards into one qualification record
+        run: |
+          mkdir record
+          cp shards/*.log record/ || true
+          python3 -I tools/resident-ra/merge.py --target "$TARGET" \
+            --out "record/qualification-$TAG-$TARGET.json" shards/*.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: qualification-${{ inputs.tag }}-${{ inputs.target }}
+          path: record/
+          if-no-files-found: ignore

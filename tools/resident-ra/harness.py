@@ -28,12 +28,18 @@ Every `done` reply's echoed document hashes are checked against the worktree.
 usage:
   harness.py --driver BIN --toolchain 1.99.1 --out RESULT.json --scratch DIR
              --corpus NAME=PATH[:STEPS.json] ... [--generate NAME=COUNT] [--timeout SECS]
+             [--shard K/N]
 
 STEPS.json is a list of {"id", "kind", "files": {path: [[start, end, text], ...]}, "add"?:
 {path: text}, "delete"?: [path], "expect"?}: byte offsets into the base text of edited files
 (`edits.py` writes them), files the step creates, and files it removes. `--generate` makes COUNT steps from
 the base index instead. The result also records warm-up, resident set sizes and each step's
 edit-to-emission time, and holds no host paths.
+
+`--shard K/N` splits one qualification over N runs (#1533): each run makes every check of every
+corpus except that the order and steps checks cover only the documents and steps whose index is
+K modulo N. Every shard still checks the full emission at the start and the end, and the cancel.
+`merge.py` joins the N results into one record and checks that they cover every document and step.
 """
 import argparse
 import datetime
@@ -395,7 +401,7 @@ class Corpus:
         self.record["documents"] = len(order)
         # Order: each document emitted alone, and alone in its artifact.
         alone = escalated = reloaded = 0
-        for path in order:
+        for path in shard_of(order, self.args.shard):
             reply = self.request("delta", changed=[path], base="r{0}".format(self.revision))
             if reply.get("reloaded"):
                 reloaded += 1
@@ -415,6 +421,9 @@ class Corpus:
         self.record["checks"]["aloneEscalated"] = escalated
         self.record["checks"]["aloneReloaded"] = reloaded
         steps = self.load_steps(base_cli)
+        if self.args.shard:
+            self.record["plannedSteps"] = len(steps)
+            steps = shard_of(steps, self.args.shard)
         full = self.request("full")
         full["artifact"].unlink()
         base_text = {}
@@ -514,6 +523,25 @@ class Corpus:
             (self.worktree / path).unlink()
 
 
+def shard_of(items, shard):
+    """The items a shard (K, N) covers: those whose index is K modulo N; all without a shard."""
+    if not shard:
+        return list(items)
+    index, count = shard
+    return [item for at, item in enumerate(items) if at % count == index]
+
+
+def parse_shard(value):
+    index, _, count = (value or "").partition("/")
+    try:
+        index, count = int(index), int(count)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--shard is K/N")
+    if not 0 <= index < count:
+        raise argparse.ArgumentTypeError("--shard K/N needs 0 <= K < N")
+    return index, count
+
+
 def split(files):
     """A step's Rust documents and its other documents, as Trellis lists them."""
     rust = sorted(path for path in files if path.endswith(".rs"))
@@ -552,6 +580,8 @@ def main():
     parser.add_argument("--generate", action="append")
     parser.add_argument("--timeout", type=float, default=1800.0,
                         help="the bound on every driver reply and CLI run, in seconds")
+    parser.add_argument("--shard", type=parse_shard, help="K/N: cover only the documents and "
+                        "steps whose index is K modulo N (merge.py joins the shards)")
     parser.add_argument("--mismatch-dir", help="where the first mismatching artifacts are kept "
                         "(default: `mismatches` beside --out)")
     args = parser.parse_args()
@@ -586,6 +616,8 @@ def main():
         "result": "passed" if failures == 0 and corpora else "failed",
         "details": corpora,
     }
+    if args.shard:
+        result["shard"] = list(args.shard)
     Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k != "details"}))
     sys.exit(0 if result["result"] == "passed" else 1)
