@@ -161,6 +161,6 @@ command is an executable file and whether it is the `trellis` you ran (it compar
 never runs them), whether Claude Code's `disableAllHooks` is in effect, whether a `CLAUDE.md`
 hides the `AGENTS.md` block from Claude, and the Codex `AGENTS.md` warnings above. It asks a
 running daemon when the events hook last polled this checkout, and how many turns the grade
-hook has recorded here and when it last graded one; it never starts the daemon. Codex hook trust lives in Codex, so doctor can only remind you of it.
+hook has recorded here and when a grade last found one of them (a grade attempt, whatever its outcome); it never starts the daemon. Codex hook trust lives in Codex, so doctor can only remind you of it.
 
 It is read-only, needs no daemon, takes `--json` and always exits 0.

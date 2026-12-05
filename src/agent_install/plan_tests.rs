@@ -14,10 +14,15 @@ struct World {
 
 impl World {
     fn new() -> World {
+        World::with_checkout("repo")
+    }
+
+    /// A world whose checkout directory is called `name`.
+    fn with_checkout(name: &str) -> World {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let home = root.join("home");
-        let checkout = root.join("repo");
+        let checkout = root.join(name);
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(checkout.join(".git")).unwrap();
         World {
@@ -1356,12 +1361,17 @@ fn doctor_reports_the_grade_hooks_states() {
             "never_recorded",
             "no turn recorded since the daemon started",
         ),
-        (2, None, "recorded", "2 turn(s) recorded; none graded yet"),
+        (
+            2,
+            None,
+            "recorded",
+            "2 turn(s) recorded; no grade attempted yet",
+        ),
         (
             2,
             Some(7),
             "graded",
-            "2 turn(s) recorded; last graded 7 s ago",
+            "2 turn(s) recorded; last grade attempt 7 s ago",
         ),
     ] {
         let report = claude_project_report(
@@ -1377,4 +1387,190 @@ fn doctor_reports_the_grade_hooks_states() {
         assert_eq!(report["gradeHook"]["turnBaselines"], baselines);
         assert!(doctor::render(&report).contains(shown), "{shown}");
     }
+}
+
+/// Review of #1539: the mode is read from the command's words as the shell splits them, never
+/// by substring: a quoted workspace that contains `--fail-on new` is report mode, and the
+/// `--fail-on=new` spelling the CLI also accepts is blocking.
+#[test]
+fn the_grade_mode_comes_from_the_commands_words() {
+    let mode = |command: &str| hooks::fails_on_new(&json!({ "command": command }));
+    let installed = hooks::grade_command(
+        Path::new("/opt/trellis/bin/trellis"),
+        Client::Claude,
+        hooks::Workspace::Path(Path::new("/work/a --fail-on new b")),
+        false,
+    );
+    assert!(
+        installed.contains("'/work/a --fail-on new b'"),
+        "{installed}"
+    );
+    assert_eq!(mode(&installed), Some(false));
+    let blocking = hooks::grade_command(
+        Path::new("/opt/trellis/bin/trellis"),
+        Client::Claude,
+        hooks::Workspace::Path(Path::new("/work/it's")),
+        true,
+    );
+    assert_eq!(mode(&blocking), Some(true));
+    for (command, expected) in [
+        (
+            "trellis hook grade --fail-on=new 2>/dev/null || true # trellis:grade",
+            Some(true),
+        ),
+        (
+            "trellis hook grade --fail-on none || true # trellis:grade",
+            Some(false),
+        ),
+        (
+            "trellis hook grade \"--fail-on\" \"new\" # trellis:grade",
+            Some(true),
+        ),
+        (
+            "trellis hook grade --workspace \"$CLAUDE_PROJECT_DIR\" 2>&1 # --fail-on new",
+            Some(false),
+        ),
+        ("trellis hook grade > --fail-on new", Some(false)),
+        ("trellis hook grade; x --fail-on new", Some(false)),
+        ("trellis hook grade '--fail-on new", None),
+    ] {
+        assert_eq!(mode(command), expected, "{command}");
+    }
+    assert_eq!(
+        hooks::shell_words(r#"a 'b c' "d \"e\"" f\ g 2>/dev/null h >&2 i"#).unwrap(),
+        ["a", "b c", "d \"e\"", "f g", "h", "i"]
+    );
+
+    // A checkout whose path holds the text installs and reruns in report mode.
+    let world = World::with_checkout("a --fail-on new b");
+    let mut request = world.request(Action::Install, &[Client::Claude]);
+    request.hooks = vec![hooks::Hook::Grade];
+    world.apply(&request);
+    let rerun = super::plan(&world.env, &request);
+    assert!(rerun.is_empty(), "{:?}", changed(&rerun));
+    assert!(
+        rerun
+            .items
+            .iter()
+            .filter(|item| item.hook == Some(hooks::Hook::Grade))
+            .all(|item| item.fail_on == Some("none")),
+        "{:?}",
+        rerun.items
+    );
+
+    // Handlers written by hand with `--fail-on=new` keep blocking when install updates them.
+    let world = World::new();
+    let manual =
+        "/old/trellis hook grade --client claude --fail-on=new 2>/dev/null || true # trellis:grade";
+    let settings = json!({"hooks": {
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": manual, "timeout": 10}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": manual, "timeout": 45}]}]
+    }});
+    world.write(".claude/settings.local.json", &format!("{settings:#}\n"));
+    let mut request = world.request(Action::Install, &[Client::Claude]);
+    request.hooks = vec![hooks::Hook::Grade];
+    let plan = world.apply(&request);
+    assert!(
+        plan.items
+            .iter()
+            .filter(|item| item.hook == Some(hooks::Hook::Grade))
+            .all(|item| item.state == ItemState::Different && item.fail_on == Some("new")),
+        "{:?}",
+        plan.items
+    );
+    let path = world.checkout.join(".claude/settings.local.json");
+    for event in ["UserPromptSubmit", "Stop"] {
+        let found = handlers(&path, event);
+        assert!(
+            found[0].0.starts_with("/opt/trellis/bin/trellis ")
+                && found[0].0.contains(" --fail-on new 2>/dev/null"),
+            "{found:?}"
+        );
+    }
+}
+
+/// Review of #1539: a mode left to the file is read from the snapshot apply rechecks, so a mode
+/// the user changes after planning stops the run with `config_changed` instead of being undone,
+/// and the next plan keeps it.
+#[test]
+fn a_mode_changed_after_planning_is_kept() {
+    let world = World::new();
+    let mut request = world.request(Action::Install, &[Client::Claude]);
+    request.hooks = vec![hooks::Hook::Grade];
+    world.apply(&request);
+    let path = world.checkout.join(".claude/settings.local.json");
+    let report_mode = fs::read_to_string(&path).unwrap();
+    // A plan that adds the events hook beside the report-mode grade hook.
+    request.hooks = hooks::Hook::ALL.to_vec();
+    let plan = super::plan(&world.env, &request);
+    assert_eq!(changed(&plan), ["settings.local.json"]);
+    let blocking = report_mode.replace(" 2>/dev/null", " --fail-on new 2>/dev/null");
+    let error = apply(&plan, &mut |target| {
+        if target == path {
+            fs::write(target, &blocking).unwrap();
+        }
+    })
+    .unwrap_err();
+    assert!(error.starts_with("config_changed: "), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), blocking);
+    let plan = world.apply(&request);
+    assert!(
+        plan.items
+            .iter()
+            .filter(|item| item.hook == Some(hooks::Hook::Grade))
+            .all(|item| item.state == ItemState::Current && item.fail_on == Some("new")),
+        "{:?}",
+        plan.items
+    );
+    assert!(
+        handlers(&path, "Stop")[0].0.contains(" --fail-on new "),
+        "{:?}",
+        handlers(&path, "Stop")
+    );
+}
+
+/// Review of #1539: doctor reports each installed grade handler's own mode. With one handler
+/// blocking and the other not, install keeps blocking, so the report-mode one is `different`
+/// and shown as `none`.
+#[test]
+fn doctor_reports_each_handlers_installed_mode() {
+    let world = World::new();
+    let mut request = world.request(Action::Install, &[Client::Claude]);
+    request.hooks = vec![hooks::Hook::Grade];
+    request.fail_on_new = Some(true);
+    world.apply(&request);
+    let path = world.checkout.join(".claude/settings.local.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let value: Value = serde_json::from_str(&text).unwrap();
+    let blocking = value["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let report = blocking.replace(" --fail-on new", "");
+    // Only the prompt handler's command is switched to report mode.
+    let mixed = text.replacen(&blocking, &report, 1);
+    assert_ne!(mixed, text);
+    fs::write(&path, mixed).unwrap();
+    let report = claude_project_report(&world, doctor::HookStatus::DaemonNotRunning);
+    let grade: Vec<(String, String, String)> = report["claude"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["hook"] == "grade")
+        .map(|item| {
+            (
+                item["event"].as_str().unwrap().to_owned(),
+                item["state"].as_str().unwrap().to_owned(),
+                item["failOn"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        grade,
+        [
+            ("UserPromptSubmit".into(), "different".into(), "none".into()),
+            ("Stop".into(), "current".into(), "new".into()),
+        ]
+    );
+    assert_eq!(report["claude"]["clean"], false);
 }

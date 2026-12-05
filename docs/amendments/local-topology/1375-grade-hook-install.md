@@ -25,16 +25,22 @@ apply-time recheck, user content kept, no command run from a config file, no Tre
   written into the command text, on both handlers, so the mode is part of the hook's state.
   Without `--fail-on`, install keeps the mode the installed grade handlers have (report mode
   when there are none), so a rerun and doctor see an installed `--fail-on new` hook as current.
+  The installed mode is read from the command's words as `sh` splits them (`--fail-on new` or
+  `--fail-on=new`), never by substring and never by running anything, and from the same
+  snapshot of the file that the plan edits and apply rechecks, so a mode changed after the
+  preview stops the run with `config_changed`.
 - **Uninstall** removes every Trellis hook, by marker and event, and the containers they leave
   empty, as it removed the events hook. A group with handlers, fields or comments of its own
   keeps them.
-- **Doctor** reports each handler by hook and event (absent, current or different) and a
-  grade hook's mode. A grade hook with only one of its two handlers is not clean, since it
+- **Doctor** reports each handler by hook and event (absent, current or different) and each
+  installed grade handler's own mode. A grade hook with only one of its two handlers is not clean, since it
   can't grade.
 - **Doctor's daemon query.** [`events_hook_status`](../mcp-readonly-pilot-contract/1378-hook-status.md)
   keeps its closed `{workspace}` payload. Its reply adds `turnBaselines`, how many of #1375's
-  turn baselines on that checkout are live (used within their 60-minute expiry), and
-  `newestGradeAgeSec`, how many whole seconds ago the most recently graded of them was graded,
-  or `null`. Like the session counts, it records, expires and evicts nothing. Doctor shows
-  "last graded N s ago", "none graded yet", "no turn recorded since the daemon started", or
+  turn baselines on that checkout are recorded and live (used within their 60-minute expiry), and
+  `newestGradeAgeSec`, how many whole seconds ago a grade last found one of those baselines,
+  or `null`. That is the last grade attempt, whatever its outcome: a grade that found its
+  baseline and then reported "not checked" counts. Like the session counts, it records,
+  expires and evicts nothing. Doctor shows "last grade attempt N s ago", "no grade attempted
+  yet", "no turn recorded since the daemon started", or
   that the daemon isn't running.

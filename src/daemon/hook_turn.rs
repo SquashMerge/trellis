@@ -396,7 +396,7 @@ struct Entry {
     ticket: u64,
     baseline: Option<Baseline>,
     last_used: Instant,
-    /// When the turn was last graded, if it was.
+    /// When a grade last found the turn's baseline, if one did, whatever its outcome.
     graded: Option<Instant>,
 }
 
