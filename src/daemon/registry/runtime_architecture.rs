@@ -5,7 +5,7 @@ use crate::http;
 use crate::model::IndexPin;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// #1459: the context of a rules diff's failure that comes from its base worktree's rules
 /// file, so the reply can say which worktree's file it is.
@@ -279,6 +279,9 @@ impl CheckoutRuntime {
 
     /// Before a CLI architecture read: wait at most `wait` for the owner. An MCP read waits
     /// after its admitted read found the core building (#1252).
+    ///
+    /// The whole wait ends `wait` from now: a diff's base and head waits draw from that one
+    /// cutoff, so together they never take longer (#1375).
     pub fn await_architecture_tool(
         &self,
         kind: &str,
@@ -286,6 +289,8 @@ impl CheckoutRuntime {
         wait: Duration,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) {
+        let cutoff = Instant::now() + wait;
+        let wait = || cutoff.saturating_duration_since(Instant::now());
         if let Ok(parsed) = crate::store::EvidenceResponse::architecture_arguments(kind, arguments)
         {
             // #1373: a diff waits for its base, an older retained revision the owner builds,
@@ -295,7 +300,7 @@ impl CheckoutRuntime {
                     Some(base),
                     ArchitectureRules::Evaluated,
                     true,
-                    wait,
+                    wait(),
                     check,
                 );
             }
@@ -307,7 +312,7 @@ impl CheckoutRuntime {
                 ArchitectureRules::Unused
             };
             // A scoped read waits like any other: it does not repeat the owner's build (#798).
-            self.await_architecture(parsed.pin(), rules, false, wait, check);
+            self.await_architecture(parsed.pin(), rules, false, wait(), check);
         }
     }
 

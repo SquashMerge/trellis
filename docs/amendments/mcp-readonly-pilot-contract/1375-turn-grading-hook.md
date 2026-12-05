@@ -31,15 +31,18 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
 - **The turn.** A turn starts when the user's prompt is submitted: begin records the settled
   head then, with the turn ID when the input has one. Grade accepts the baseline only for the
   same turn ID (both absent counts as the same), so a prompt hook that failed or timed out
-  gives `no_baseline` rather than grading two turns at once. A continuation a stop hook caused
-  fires no prompt and is graded against the same baseline.
+  gives `no_baseline` rather than grading two turns at once. A begin drops its key's previous
+  baseline before anything can fail, so a begin that does not record (it timed out, or the
+  checkout did not settle) leaves none, even for turns without IDs; of two overlapping begins
+  for one key, only the later records. A continuation a stop hook caused fires no prompt and is
+  graded against the same baseline.
 - **Baselines.** In daemon memory only, beside #1463's hook sessions and with their bounds:
   keyed by client session ID, agent ID (empty for the main agent) and checkout; a baseline
   expires 60 minutes after it was last used, and the daemon's lifecycle owner drops it at that
   deadline, with no thread of its own; the daemon keeps at most 32, and recording another evicts
   the one used least recently; a daemon restart loses them all. A baseline holds the turn's
-  index pin, its rules file's content hash, and the digest of the last result reported this
-  turn. It never keeps the daemon or a checkout alive and holds no revision: the index's
+  index pin, its rules file's content hash, and the digests of the results reported this turn
+  (at most 16). It never keeps the daemon or a checkout alive and holds no revision: the index's
   retention is unchanged (#1373 ruling, Decision 0006 §1).
 - **Settling.** Unlike #1463's poll, both phases activate the checkout as a CLI read does
   (#842). They then wait, on the runtime's state signal and never by polling, until startup
@@ -52,8 +55,10 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
 - **Bounds.** The command never starts the daemon. One deadline covers its connect, request
   and reply: a single non-blocking connect, and nothing is sent once the deadline has passed.
   Begin's bound is 2 s. Grade's is `--wait-secs`, 30 by default and 1 to 120. The daemon works
-  within that bound less 250 ms (a quarter of it, if less) for its reply, and stops waiting for
-  the owner 1 s before its own deadline, to leave the diff time to run.
+  within that bound less 250 ms (a quarter of it, if less) for its reply. Its waits for the
+  owner, for the base's result and then the head's, share one cutoff 1 s before its own
+  deadline, so together they leave the diff that time to run. (The same single cutoff now
+  bounds a CLI `rules diff`'s two waits.)
 - **Output.** Nothing when the turn added and fixed no deviation, including when its changes
   are only `unconfirmed` or only in `exceptions`, and for `rules_not_found`. Otherwise a report
   of at most 4 KiB: a headline with the counts and both revisions, one line per new and then
@@ -75,12 +80,14 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   | Not checked | `{"systemMessage":"Trellis: architecture not checked this turn (<why>)."}` | the same |
   | Nothing changed | no output | no output |
 
-- **Repeats and `--fail-on`.** Grade stores the digest of the reported `new` and `fixed`
-  identities in the baseline. The same result again in the same turn prints nothing in report
-  mode; with `--fail-on new` and new deviations it lets the turn stop with the user-only
-  `Trellis: N new architecture deviations remain this turn.` A changed result is reported, or
-  blocks, again. So each distinct result reaches the agent at most once a turn, and the hook
-  never drives Claude Code's continuation cap or an uncapped Codex loop. `--fail-on new` blocks
+- **Repeats and `--fail-on`.** Grade stores the digest of each reported result's `new` and
+  `fixed` identities in the baseline. A result already reported this turn, even after another
+  came between (A, B, then A again), is a repeat: it prints nothing in report mode, and with
+  `--fail-on new` and new deviations it lets the turn stop with the user-only `Trellis: N new
+  architecture deviations remain this turn.` A result not seen this turn is reported, or
+  blocks. After 16 distinct results in one turn, every result is a repeat. So each distinct
+  result reaches the agent at most once a turn, one turn is continued at most 16 times, and the
+  hook never drives Claude Code's continuation cap or an uncapped Codex loop. `--fail-on new` blocks
   only on `counts.new > 0`; `unconfirmed`, `fixed`, `exceptions` and every "not checked"
   outcome never block. It blocks through the JSON decision, never exit 2.
 - **Not checked.** Each is a user-only `systemMessage`, never sent to the model and never a
@@ -104,8 +111,10 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   begin, `{outcome:"checked", report}` for grade, with `report` null when nothing changed and
   otherwise `{indexRevision, baseRevision, counts:{new,fixed,unconfirmed}, new, fixed, repeat}`,
   or `{outcome:"not_checked", reason, detail?}`. Invalid arguments are `invalid_request`.
-- **Read-only.** Neither phase writes the index or any file, starts or approves a producer, or
-  enqueues work. The only state is the in-memory baseline.
+- **Read-only.** The operation itself writes neither the index nor any file, starts or approves
+  no producer, and enqueues no work; its only state is the in-memory baseline. The activation
+  it shares with every CLI read has that read's effects: the checkout's marker is published,
+  and an inactive checkout starts its startup reconciliation, first index and watcher.
 - **Limits.** The hook cannot tell who wrote what: an edit the user makes in an editor during
   the turn is charged to the turn. A rename is a fixed deviation under the old path and a new
   one under the new path (#1373). Entering a worktree mid-turn moves the grade to a checkout

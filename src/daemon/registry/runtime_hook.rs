@@ -12,18 +12,28 @@ impl CheckoutRegistry {
         self.clock_override.unwrap_or_else(Instant::now)
     }
 
-    /// Record `key`'s baseline for `turn`, replacing the one it had.
+    /// A begin for `key` starts: its baseline is dropped, and the ticket returned lets only
+    /// this begin record the next one.
+    pub fn turn_start(&mut self, key: TurnKey) -> u64 {
+        let now = self.turn_now();
+        let ticket = self.turn_baselines.start(key, now);
+        // A new expiry deadline for the lifecycle owner.
+        self.lifecycle.notify_one();
+        ticket
+    }
+
+    /// Record `key`'s baseline for `turn`, for the begin that took `ticket`.
     pub fn turn_begin(
         &mut self,
-        key: TurnKey,
+        key: &TurnKey,
+        ticket: u64,
         turn: Option<String>,
         pin: IndexPin,
         rules_hash: Option<String>,
-    ) {
+    ) -> bool {
         let now = self.turn_now();
-        self.turn_baselines.begin(key, turn, pin, rules_hash, now);
-        // A new expiry deadline for the lifecycle owner.
-        self.lifecycle.notify_one();
+        self.turn_baselines
+            .begin(key, ticket, turn, pin, rules_hash, now)
     }
 
     /// `key`'s baseline when it was recorded for `turn`.
@@ -77,10 +87,13 @@ impl CheckoutRuntime {
             anyhow::ensure!(Instant::now() < deadline, "deadline_exceeded");
             Ok(())
         };
+        // One cutoff for every wait for the owner, base and head together, which keeps the
+        // reserve for the diff.
+        let owner_cutoff = deadline
+            .checked_sub(turn::DIFF_RESERVE)
+            .unwrap_or_else(Instant::now);
         let error = loop {
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .saturating_sub(turn::DIFF_RESERVE);
+            let wait = owner_cutoff.saturating_duration_since(Instant::now());
             self.await_architecture_tool("diff", &args, wait, &mut check);
             let result = self.evidence_response().and_then(|(response, _)| {
                 let payload = self.architecture_tool(&response, "diff", &args, &mut check)?;
@@ -172,17 +185,23 @@ pub fn hook_turn(
     let turn_id = args.turn.as_deref();
     match args.phase {
         turn::Phase::Begin => {
+            // Before anything can fail: a begin that does not record leaves no baseline.
+            let ticket = handle.block_on(async { registry.lock().await.turn_start(key.clone()) });
             let head = match checkout.settle_until(deadline) {
                 Ok(head) => head,
                 Err(error) => return Ok(not_settled(error)),
             };
             let rules_hash = checkout.rules_hash();
-            handle.block_on(async {
+            let recorded = handle.block_on(async {
                 registry
                     .lock()
                     .await
-                    .turn_begin(key, args.turn.clone(), head, rules_hash)
+                    .turn_begin(&key, ticket, args.turn.clone(), head, rules_hash)
             });
+            if !recorded {
+                // A later begin for the same key started meanwhile: it records the turn.
+                return Ok(turn::not_checked(Reason::NoBaseline, None));
+            }
             Ok(json!({
                 "outcome": "recorded",
                 "indexGeneration": head.index_generation.to_string(),
