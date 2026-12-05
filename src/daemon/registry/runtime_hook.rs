@@ -142,9 +142,10 @@ impl CheckoutRuntime {
     /// on its signal until [`turn::DIFF_RESERVE`] before `deadline`, as a CLI architecture read
     /// waits. With a `borrowed` start result of the current rules file, the diff starts from that
     /// result and only the head is waited for; otherwise it is the pin route, which needs the
-    /// base revision retained. A released start is `rules_changed` when the rules file is no
-    /// longer `start_rules`, and `baseline_released` otherwise, or whenever the index generation
-    /// was replaced. A failure the hook reports is the inner `Err`; external SQLite contention
+    /// base revision retained. The admitted head's index generation is compared with the
+    /// start's before either route: a replaced generation is `baseline_released`, whatever the
+    /// rules file did. A released start of the same generation is `rules_changed` when the
+    /// rules file is no longer `start_rules`, and `baseline_released` otherwise. A failure the hook reports is the inner `Err`; external SQLite contention
     /// is the outer one, for the caller's bounded retry.
     fn hook_rules_diff(
         &self,
@@ -176,6 +177,12 @@ impl CheckoutRuntime {
                 None => self.await_architecture_tool("diff", &args, wait, &mut check),
             }
             let result = self.evidence_response().and_then(|(response, _)| {
+                // First, before either route evaluates or falls back: an admitted head of
+                // another index generation released the turn's start, whatever the rules file
+                // did (§3.6). An in-place rebuild can replace it while grade waits.
+                if response.selected_pin(None)?.index_generation != base.index_generation {
+                    return Err(TurnGenerationReplaced.into());
+                }
                 let payload = match route {
                     Some(borrowed) => {
                         self.rules_diff_borrowed(&response, &args, &borrowed.0, &mut check)?
@@ -209,10 +216,7 @@ impl CheckoutRuntime {
                 diagnostic["column"]
             );
             (Reason::InvalidRules, Some(at))
-        } else if error
-            .downcast_ref::<super::runtime_architecture::TurnGenerationReplaced>()
-            .is_some()
-        {
+        } else if error.downcast_ref::<TurnGenerationReplaced>().is_some() {
             // A new generation releases the turn's start whatever the rules file did (§3.6).
             (Reason::BaselineReleased, None)
         } else if error.downcast_ref::<crate::store::PinExpired>().is_some()
@@ -232,6 +236,19 @@ impl CheckoutRuntime {
         }))
     }
 }
+
+/// The head a diff's read admitted is of another index generation than the turn's start, which
+/// releases the start (#1375 design note §3.6).
+#[derive(Debug)]
+struct TurnGenerationReplaced;
+
+impl std::fmt::Display for TurnGenerationReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pin_expired: the turn start's index generation was replaced")
+    }
+}
+
+impl std::error::Error for TurnGenerationReplaced {}
 
 /// Run the test hook, if one is set, at `point`.
 fn reached(

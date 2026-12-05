@@ -839,23 +839,34 @@ async fn a_long_turn_is_graded_from_its_borrowed_start() {
 /// and admits the diff's own read. When an in-place rebuild replaces the generation in
 /// between, the borrowed start result is never diffed against the new generation's head: the
 /// turn is `baseline_released`, with no report, as on the pin route.
+///
+/// The same holds when the rules file also changed while grade was paused: the generation is
+/// compared before either route, so the pin route's refusal of the start is not
+/// `rules_changed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_generation_replaced_while_grade_waits_releases_the_borrowed_start() {
-    let fixture = InProcess::new(CLEAN).await;
-    let (start, borrowed) = fixture.begin_as("s", "p1").await;
-    assert!(borrowed);
-    fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
-    let (reached, release) = fixture.pause_at("grade_settled").await;
-    let grade = fixture.spawn_turn(Phase::Grade, Some("p1"), Duration::from_secs(60));
-    arrived(reached).await;
-    let rebuilt = fixture.rebuild_generation().await;
-    assert_ne!(rebuilt.index_generation, start.index_generation);
-    release.send(()).unwrap();
-    let (outcome, _) = grade.await.unwrap();
-    assert_eq!(
-        outcome,
-        json!({"outcome": "not_checked", "reason": "baseline_released"})
-    );
+    for rules_edit in [false, true] {
+        let fixture = InProcess::new(CLEAN).await;
+        let (start, borrowed) = fixture.begin_as("s", "p1").await;
+        assert!(borrowed);
+        fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
+        let (reached, release) = fixture.pause_at("grade_settled").await;
+        let grade = fixture.spawn_turn(Phase::Grade, Some("p1"), Duration::from_secs(60));
+        arrived(reached).await;
+        if rules_edit {
+            let rules = format!("{RULES}[layers.extra]\norder = 3\npaths = [\"src/lib.rs\"]\n");
+            fs::write(fixture.root.join(".trellis/rules.toml"), rules).unwrap();
+        }
+        let rebuilt = fixture.rebuild_generation().await;
+        assert_ne!(rebuilt.index_generation, start.index_generation);
+        release.send(()).unwrap();
+        let (outcome, _) = grade.await.unwrap();
+        assert_eq!(
+            outcome,
+            json!({"outcome": "not_checked", "reason": "baseline_released"}),
+            "rules edited: {rules_edit}"
+        );
+    }
 }
 
 /// Q4: at most four distinct results are borrowed across the daemon. A session at a result
