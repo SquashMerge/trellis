@@ -25,6 +25,7 @@ use cli::{
     api::api_command,
     dispatch::{cli_call, report_cli_result},
     events::events_pending,
+    hook::hook_grade,
     serve::{serve_via_daemon, stop_existing_daemon},
     transport::{daemon_request, send_daemon, socket_path},
 };
@@ -92,6 +93,8 @@ enum Command {
     Api(ApiArgs),
     /// Report Trellis events to clients without MCP Events, through their prompt hook.
     Events(EventsArgs),
+    /// Commands a coding agent's hooks run (#1375).
+    Hook(HookArgs),
     /// Set up coding agents to use Trellis: register the MCP server, add a managed usage block
     /// to their instruction files and, with --hooks, the events prompt hook. Previews every
     /// change and asks first; writes no Trellis state.
@@ -176,6 +179,38 @@ struct EventsPendingArgs {
     workspace: WorkspaceArgs,
     /// `text`: one sentence per line; `json`: a JSON array of `{name, timestamp, message}`.
     #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    format: String,
+}
+#[derive(Args)]
+struct HookArgs {
+    #[command(subcommand)]
+    command: HookCommand,
+}
+#[derive(Subcommand)]
+enum HookCommand {
+    /// Grade each agent turn against the rules (#1375). Run from the client's prompt hook, it
+    /// records the turn's start; run from its stop hook, it reports the architecture deviations
+    /// the turn added or fixed, as the client's hook JSON, and prints nothing when there are
+    /// none. Reads the hook's JSON input from stdin. Never starts the daemon; always exits 0.
+    Grade(HookGradeArgs),
+}
+#[derive(Args)]
+struct HookGradeArgs {
+    /// The client whose hook runs the command, which decides the output.
+    #[arg(long, value_parser = ["claude", "codex"])]
+    client: String,
+    /// The checkout, when the hook input has no `cwd`; the input's `cwd` comes first.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// `new`: block the stop, once per distinct result, when the turn added a deviation.
+    #[arg(long, value_parser = ["none", "new"], default_value = "none")]
+    fail_on: String,
+    /// How long the stop hook waits for the result, 1 to 120 seconds.
+    #[arg(long, default_value_t = trellis::daemon::hook_turn::DEFAULT_WAIT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=trellis::daemon::hook_turn::MAX_WAIT_SECS))]
+    wait_secs: u64,
+    /// `json`: print the outcome, with the hook output it gives, as one JSON object.
+    #[arg(long, hide = true, value_parser = ["hook", "json"], default_value = "hook")]
     format: String,
 }
 /// `trellis api` (#817). Prints the daemon's JSON answer on stdout. Exit 0 for a 2xx answer,
@@ -725,6 +760,9 @@ async fn main() -> Result<()> {
         Command::Events(EventsArgs {
             command: EventsCommand::Pending(args),
         }) => events_pending(&args)?,
+        Command::Hook(HookArgs {
+            command: HookCommand::Grade(args),
+        }) => hook_grade(&args),
         Command::Install(args) => agents::agents_command(
             trellis::agent_install::Action::Install,
             &args.agents,
@@ -1068,8 +1106,30 @@ fn exec_with_requested_allocator() -> Result<()> {
     Err(error).context("restart the daemon with MallocSpaceEfficient=1")
 }
 
+/// Mark every descriptor this process inherited beyond stdio close-on-exec, so the daemon it
+/// starts does not keep them. The daemon outlives its starter: an inherited pipe it kept
+/// would hold off EOF for whoever reads that pipe until the daemon exits. A parent can leak
+/// such a descriptor without meaning to: macOS has no atomic close-on-exec `pipe`, so a pipe
+/// another thread of the parent was creating can reach a child spawned at that moment. The
+/// CLI's own descriptors are close-on-exec already, so marking them changes nothing.
+fn close_inherited_on_exec() {
+    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    let descriptors: Vec<libc::c_int> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in descriptors {
+        // The listing's own descriptor is closed by now: that call fails harmlessly.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
 fn start_daemon() -> std::io::Result<client::StartOutcome> {
     use std::os::unix::process::CommandExt;
+    close_inherited_on_exec();
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .arg("daemon")
