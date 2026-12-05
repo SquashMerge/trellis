@@ -924,6 +924,11 @@ fn cli_architecture_read(
             break (response, base_response, catching_up, result);
         }
         drop((response, base_response));
+        // #1376 part 2: a proposal the owner is building is waited for on its signal, with
+        // no read held, before the read is admitted again.
+        if let Err(error) = &result {
+            checkout.await_architecture_proposal(error, wait, &mut check);
+        }
         std::thread::sleep(Duration::from_millis(1));
     };
     // #1459: both admitted reads stay held until the reply is built, and each is fenced by its

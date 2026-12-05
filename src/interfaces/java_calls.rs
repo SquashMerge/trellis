@@ -126,6 +126,7 @@ pub(super) fn extract(
                 caller,
                 caller_reason,
                 other_method: None,
+                proved: true,
                 role,
                 call_id,
                 range,

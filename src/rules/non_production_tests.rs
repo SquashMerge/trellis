@@ -319,6 +319,7 @@ fn the_rules_diff_keys_non_production_by_rule_source_and_destination() {
         standing: &standing,
         workspace: None,
         guards: None,
+        explain: true,
     };
     let diff = super::diff(side(&base), side(&head), &mut || Ok(())).unwrap();
     let new: Vec<_> = diff["new"]

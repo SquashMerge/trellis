@@ -25,6 +25,7 @@ back to another revision, and no partial result is returned. Optional source `pa
 globs select the same sources on both sides. A missing rules file is `rules_not_found`,
 and an invalid one is the located `invalid_rules`.
 *Amended by [#1459: the rules diff against another worktree](1459-base-workspace.md): `--base-workspace` takes the base from another worktree's head, each side under its own rules file.*
+*Amended by [#1376: a rules check of a proposed change](1376-proposed-diff.md): `--patch` (MCP `patch`) compares the head with the head plus a git-format patch, evaluated in memory.*
 
 ```sh
 trellis rules diff --format json --workspace /absolute/checkout --base GENERATION:REVISION [--pin GENERATION:REVISION] [--path GLOB]...
@@ -125,6 +126,7 @@ Side = {status:"conforms"|"deviates"|"unknown",excepted:boolean,referenceCount:U
 - Before the evidence conditions split off `unconfirmed`, the identities of `new`, `fixed`
   and `unchanged` are exactly the deviating sets of the two `rules check` answers, compared.
 *Amended by [#1459: the rules diff against another worktree](1459-base-workspace.md): across worktrees the answer adds `baseWorkspace`, and each hint names its side's worktree.*
+*Amended by [#1376: a rules check of a proposed change](1376-proposed-diff.md): a proposal's answer adds `proposal`, names the live rules file, and gives hints only for the head's instances.*
 
 ## Computation and limits
 
@@ -138,6 +140,7 @@ in the second of its two places, which is unchanged. Until then the answer is th
 that is not the head is computed in the request, as a `rules check --pin` is. Each core
 records every document's producer standing for this comparison. The CLI's reply keeps the
 64 MiB bound of the other architecture reads.
+*Amended by [#1376: a rules check of a proposed change](1376-proposed-diff.md): the owner builds a proposal's core in one digest-keyed slot, answering `building` until then.*
 
 *Amends [One computation per revision](../../architecture-view.md#one-computation-per-revision-556):*
 the owner's older place also serves a rules diff's base.

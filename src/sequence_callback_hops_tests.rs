@@ -250,7 +250,11 @@ fn a_hop_inside_a_rust_closure_is_shown() {
         "server/src/main.rs",
         "async fn health() {}\nfn router() -> Router {\n    Router::new().route(\"/health\", get(health))\n}\nfn main() {}\n",
     );
-    write(dir, "client/Cargo.toml", "[package]\nname = \"client\"\n");
+    write(
+        dir,
+        "client/Cargo.toml",
+        "[package]\nname = \"client\"\n[dependencies]\nreqwest = \"0.12\"\n",
+    );
     write(
         dir,
         "client/src/main.rs",

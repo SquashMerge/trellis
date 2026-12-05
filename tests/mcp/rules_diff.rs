@@ -301,3 +301,145 @@ async fn next_calls_of_a_selected_checkout_explain_at_that_checkout() {
     drop(client);
     thread.join().unwrap().unwrap();
 }
+
+/// #1376 part 2: `patch` checks a proposed change before it is written. The answer comes
+/// after `building` retries, from the owner's proposal slot, and a retry reads the same one;
+/// a patch that does not apply is `patch_conflict`; `base` with `patch`, and a request line
+/// over 16 KiB, are refused. Every answer validates against the catalog schema, and nothing
+/// is written to the checkout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_diff_checks_a_proposed_patch_before_it_is_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(
+        temp.path(),
+        &[
+            ("src/lib.rs", "mod high; mod low_a;\n"),
+            ("src/high.rs", "pub fn target() {}\n"),
+            ("src/low_a.rs", "pub fn run() {}\n"),
+            (".trellis/rules.toml", RULES),
+        ],
+    );
+    let head = {
+        let store = trellis::testing::retry_admission(|| {
+            trellis::store::Store::open_for_tests(temp.path(), &identity.root)
+        });
+        store.index_baseline().unwrap()
+    };
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(1376, &identity).unwrap();
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
+    let (mut client, mut reader, thread) = socket_session(&identity, &registry, 1376, None);
+    let (mut structured, mut id) = (Vec::new(), 0);
+    let patch = "diff --git a/src/low_a.rs b/src/low_a.rs\n--- a/src/low_a.rs\n+++ b/src/low_a.rs\n@@ -1 +1 @@\n-pub fn run() {}\n+pub fn run() { crate::high::target(); }\n";
+    let answer = call(
+        &mut client,
+        &mut reader,
+        &mut structured,
+        &mut id,
+        "trellis_rules_diff",
+        &json!({"schemaVersion":1,"patch":patch}),
+    );
+    let head_json = serde_json::to_value(head).unwrap();
+    assert_eq!(answer["evidenceBasis"], head_json);
+    let data = &answer["data"];
+    assert_eq!(data["base"], head_json);
+    assert_eq!(
+        data["counts"],
+        json!({"new":1,"fixed":0,"unconfirmed":0,"unchanged":0,"exceptions":0}),
+        "{answer}"
+    );
+    let new = &data["new"][0];
+    assert_eq!(new["source"]["path"], "src/low_a.rs");
+    assert_eq!(new["destination"]["path"], "src/high.rs");
+    assert!(new.get("nextCall").is_none());
+    assert_eq!(
+        data["proposal"]["files"],
+        json!([{"path":"src/low_a.rs","language":"rust","change":"modified","evaluated":"source"}])
+    );
+    assert_eq!(data["proposal"]["digest"].as_str().unwrap().len(), 64);
+    // A retry with the same patch and the head as its basis reads the same answer.
+    let again = call(
+        &mut client,
+        &mut reader,
+        &mut structured,
+        &mut id,
+        "trellis_rules_diff",
+        &json!({"schemaVersion":1,"patch":patch,"expectedBasis":head_json}),
+    );
+    assert_eq!(again["data"], answer["data"]);
+    let mut refused = |arguments: Value, code: &str| -> Value {
+        id += 1;
+        writeln!(
+            client,
+            "{}",
+            modern(
+                json!(id),
+                "tools/call",
+                json!({"name":"trellis_rules_diff","arguments":arguments})
+            )
+        )
+        .unwrap();
+        let reply = next_reply(&mut reader);
+        structured.push(json!({"name":"trellis_rules_diff",
+            "structuredContent":reply["result"]["structuredContent"]}));
+        tool(&reply, Some(code), true);
+        reply["result"]["structuredContent"].clone()
+    };
+    let conflict = refused(
+        json!({"schemaVersion":1,"patch":patch.replace("-pub fn run() {}", "-pub fn walk() {}")}),
+        "patch_conflict",
+    );
+    assert_eq!(conflict["error"]["retryable"], false);
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("file section 1, hunk 1"),
+        "{conflict}"
+    );
+    let both = refused(
+        json!({"schemaVersion":1,"patch":patch,"base":head_json}),
+        "invalid_request",
+    );
+    assert!(both.get("data").is_none());
+    let malformed = refused(
+        json!({"schemaVersion":1,"patch":"not a patch\n"}),
+        "invalid_request",
+    );
+    assert_eq!(
+        malformed["error"]["message"],
+        "Invalid patch: patch line 1: expected a `diff --git` line"
+    );
+    // A request line over 16 KiB is refused before any tool runs.
+    id += 1;
+    let long = format!(
+        "{patch}+// {}\n",
+        "x".repeat(trellis::rules::MCP_PATCH_BYTES)
+    );
+    writeln!(
+        client,
+        "{}",
+        modern(
+            json!(id),
+            "tools/call",
+            json!({"name":"trellis_rules_diff","arguments":{"schemaVersion":1,"patch":long}})
+        )
+    )
+    .unwrap();
+    let oversized = next_reply(&mut reader);
+    assert_eq!(oversized["error"]["code"], -32600, "{oversized}");
+    validate_structured_content(&structured);
+    // Nothing was written.
+    assert_eq!(
+        fs::read_to_string(identity.root.join("src/low_a.rs")).unwrap(),
+        "pub fn run() {}\n"
+    );
+    let store = trellis::testing::retry_admission(|| {
+        trellis::store::Store::open_for_tests(temp.path(), &identity.root)
+    });
+    assert_eq!(store.index_baseline().unwrap(), head);
+    drop(reader);
+    drop(client);
+    thread.join().unwrap().unwrap();
+}
