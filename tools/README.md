@@ -69,6 +69,23 @@ changes. Only its usage message still says `scripts/heavy_run.sh`.
 
 `verify-heavy-lease-test.py` (in the `checks` lane) covers how verify uses them.
 
+## MCP catalog fixture
+
+`tests/fixtures/mcp/catalog.json` is the reviewed golden of the MCP tool catalog
+(`entries()` in `src/mcp/catalog.rs`). Don't edit it by hand or patch code to print it. After
+a catalog change, or to settle a merge conflict in the fixture, take either side and run:
+
+```
+tools/bless-mcp-fixtures
+```
+
+It runs only `exact_full_catalog_and_bounds`, with `TRELLIS_BLESS_MCP_CATALOG=1`. The test
+rewrites the fixture from `entries()` (pretty-printed, keys sorted, trailing newline) and still
+checks the tool names and frame bounds. Review the diff and commit it.
+`tests/fixtures/mcp/protocol.json` is hand-maintained: it holds request inputs and expected
+responses with placeholders, so it isn't blessed; edit it directly (for example its
+`toolVersion`).
+
 ## Re-import identity harness
 
 `semantic-identity.py` checks that a change to the semantic import publishes the same evidence
