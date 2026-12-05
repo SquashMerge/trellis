@@ -6,11 +6,18 @@ use super::{
     ANY, CallRole, ClientCall, ClientPrefix, Confidence, LineIndex, Match, Route, Seg, charge,
     test_file, test_span,
 };
-use crate::native_evidence::{Call, Range};
+use crate::native_evidence::{Call, Declaration, DeclarationRole, Range};
 use crate::references::{DocumentInput, callers::Callers, work::Work};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook (#1532): how many calls on this thread had their role read from the
+    /// document's declarations.
+    static ROLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The receivers of `<owner>.request(path, options)`.
 const OWNERS: [&str; 2] = ["api", "owner"];
@@ -108,8 +115,73 @@ struct LocalWrapper<'t> {
 #[derive(Default)]
 struct LocalIndex<'t> {
     uses: BTreeMap<String, Vec<Node<'t>>>,
-    arrows: BTreeMap<String, ()>,
+    arrows: BTreeSet<String>,
     wrappers: BTreeMap<usize, Option<LocalWrapper<'t>>>,
+    /// Each transport root name's uses outside direct calls, read once (#1532).
+    roots: BTreeMap<String, Exception<'t>>,
+    /// Each wrapper name's uses outside direct calls, read once (#1532).
+    names: BTreeMap<String, Exception<'t>>,
+}
+
+/// A name's uses that are not direct calls of it, read once per document from its uses.
+#[derive(Clone, Copy)]
+enum Exception<'t> {
+    None,
+    One(Node<'t>),
+    /// Two or more, or one the check never admits.
+    Rejected,
+}
+
+/// The uses of `name` that `direct` does not accept: at most one, which `admit` accepts.
+/// Each name is read once per document, so every wrapper's check after it is O(1) (#1532).
+fn exception<'t>(
+    memo: &mut BTreeMap<String, Exception<'t>>,
+    uses: &BTreeMap<String, Vec<Node<'t>>>,
+    name: &str,
+    direct: impl Fn(Node<'t>) -> bool,
+    admit: impl Fn(Node<'t>) -> bool,
+    budget: &mut Budget<'_>,
+) -> Result<Exception<'t>> {
+    if let Some(&found) = memo.get(name) {
+        return Ok(found);
+    }
+    let mut found = Exception::None;
+    for &part in uses.get(name).into_iter().flatten() {
+        budget.step(1)?;
+        if direct(part) {
+            continue;
+        }
+        match found {
+            Exception::None if admit(part) => found = Exception::One(part),
+            _ => {
+                found = Exception::Rejected;
+                break;
+            }
+        }
+    }
+    budget.step(name.len())?;
+    memo.insert(name.to_owned(), found);
+    Ok(found)
+}
+
+/// Whether the use is the callee of a call.
+fn called(part: Node<'_>) -> bool {
+    part.parent().is_some_and(|parent| {
+        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(part)
+    })
+}
+
+/// The `const` declarator, with a value, that the use names.
+fn const_declarator(part: Node<'_>) -> Option<Node<'_>> {
+    part.parent().filter(|parent| {
+        parent.kind() == "variable_declarator"
+            && parent.child_by_field_name("name") == Some(part)
+            && parent.child_by_field_name("value").is_some()
+            && parent
+                .parent()
+                .and_then(|p| p.child(0))
+                .is_some_and(|keyword| keyword.kind() == "const")
+    })
 }
 
 /// What a client's path reads as.
@@ -245,12 +317,14 @@ impl<'w> Document<'w, '_> {
                 part.kind(),
                 "identifier" | "shorthand_property_identifier_pattern"
             ) {
-                budget.step(self.text(part).len())?;
-                index
-                    .uses
-                    .entry(self.text(part).to_owned())
-                    .or_default()
-                    .push(part);
+                let text = self.text(part);
+                budget.step(text.len())?;
+                match index.uses.get_mut(text) {
+                    Some(uses) => uses.push(part),
+                    None => {
+                        index.uses.insert(text.to_owned(), vec![part]);
+                    }
+                }
             }
             if part.kind() == "variable_declarator"
                 && part
@@ -262,19 +336,27 @@ impl<'w> Document<'w, '_> {
                     .filter(|n| n.kind() == "identifier")
             {
                 budget.step(self.text(name).len())?;
-                index.arrows.insert(self.text(name).to_owned(), ());
+                index.arrows.insert(self.text(name).to_owned());
             }
             stack.extend(super::js::children(part));
         }
+        let tests: Vec<&Declaration> = if self.test_doc {
+            Vec::new()
+        } else {
+            budget.step(self.doc.declarations.len())?;
+            self.doc
+                .declarations
+                .iter()
+                .filter(|d| d.role == DeclarationRole::Test)
+                .collect()
+        };
         let mut sites = Vec::new();
         for call in &self.doc.calls {
             budget.step(1)?;
-            let role = if self.test_doc || test_span(self.doc, &call.range) {
-                CallRole::Test
-            } else {
-                CallRole::Production
-            };
-            if role != CallRole::Production && !self.keep_tests {
+            // The callee first (#1532): only a candidate or a call of an indexed local
+            // arrow can be a client call, so only those pay for a role.
+            let is_candidate = candidate(self.doc, call, self.wrappers, self.axios);
+            if !is_candidate && index.arrows.is_empty() {
                 continue;
             }
             let Some(node) = self.call_node(&call.range).filter(|node| !node.has_error()) else {
@@ -283,7 +365,16 @@ impl<'w> Document<'w, '_> {
             let Some(function) = node.child_by_field_name("function") else {
                 continue;
             };
-            let form = if candidate(self.doc, call, self.wrappers, self.axios) {
+            if !is_candidate
+                && !(function.kind() == "identifier" && index.arrows.contains(self.text(function)))
+            {
+                continue;
+            }
+            let role = self.role(&tests, &call.range, budget)?;
+            if role != CallRole::Production && !self.keep_tests {
+                continue;
+            }
+            let form = if is_candidate {
                 self.form(function, budget)?
             } else {
                 None
@@ -328,6 +419,34 @@ impl<'w> Document<'w, '_> {
         Ok(())
     }
 
+    /// The call's role: test code by its file, or by the innermost declaration containing
+    /// it. Only a span inside some test declaration needs that scan, and it is charged.
+    fn role(
+        &self,
+        tests: &[&Declaration],
+        span: &Range,
+        budget: &mut Budget<'_>,
+    ) -> Result<CallRole> {
+        if self.test_doc {
+            return Ok(CallRole::Test);
+        }
+        #[cfg(test)]
+        ROLE_SCANS.set(ROLE_SCANS.get() + 1);
+        budget.step(1 + tests.len())?;
+        if !tests
+            .iter()
+            .any(|d| d.range.start <= span.start && span.end <= d.range.end)
+        {
+            return Ok(CallRole::Production);
+        }
+        budget.step(self.doc.declarations.len())?;
+        Ok(if test_span(self.doc, span) {
+            CallRole::Test
+        } else {
+            CallRole::Production
+        })
+    }
+
     /// Exactly one local `const` arrow wrapper level. The callee must resolve to its
     /// source declaration; no name-based wrapper inference or recursive expansion.
     fn local_wrapper(
@@ -337,7 +456,7 @@ impl<'w> Document<'w, '_> {
         index: &mut LocalIndex<'w>,
         budget: &mut Budget<'_>,
     ) -> Result<Option<(Path, Option<&'static str>)>> {
-        if callee.kind() != "identifier" || !index.arrows.contains_key(self.text(callee)) {
+        if callee.kind() != "identifier" || !index.arrows.contains(self.text(callee)) {
             return Ok(None);
         }
         let Value::Function {
@@ -383,7 +502,7 @@ impl<'w> Document<'w, '_> {
         node: Node<'w>,
         declaration: Node<'w>,
         name: Node<'w>,
-        index: &LocalIndex<'w>,
+        index: &mut LocalIndex<'w>,
         budget: &mut Budget<'_>,
     ) -> Result<Option<LocalWrapper<'w>>> {
         let Some(parameters) = node.child_by_field_name("parameters") else {
@@ -453,6 +572,8 @@ impl<'w> Document<'w, '_> {
         // Global fetch roots must be unbound. A named wrapper transport may
         // instead have one same-document const binding, with every other use
         // a direct call. Reject aliases, writes and unrelated same-name bindings.
+        // The uses are read once per root name; each wrapper then checks only that
+        // binding against its own declaration and root (#1532).
         let function = unwrap(function);
         let root = match function.kind() {
             "identifier" => function,
@@ -462,62 +583,55 @@ impl<'w> Document<'w, '_> {
             },
             _ => return Ok(None),
         };
-        let mut transport_binding = None;
-        for &part in index.uses.get(self.text(root)).into_iter().flatten() {
-            budget.step(1)?;
-            {
-                if matches!(form, Form::Wrapper(_))
-                    && part.parent().is_some_and(|parent| {
-                        parent.kind() == "variable_declarator"
-                            && parent.child_by_field_name("name") == Some(part)
-                            && parent.child_by_field_name("value").is_some()
-                            && parent.end_byte() <= declaration.start_byte()
-                            && parent
-                                .parent()
-                                .and_then(|p| p.parent())
-                                .is_some_and(|scope| {
-                                    scope.start_byte() <= root.start_byte()
-                                        && root.end_byte() <= scope.end_byte()
-                                })
-                            && parent
-                                .parent()
-                                .and_then(|p| p.child(0))
-                                .is_some_and(|keyword| keyword.kind() == "const")
-                    })
+        let uses = exception(
+            &mut index.roots,
+            &index.uses,
+            self.text(root),
+            |part| match part.parent() {
+                Some(parent)
+                    if parent.kind() == "member_expression"
+                        && parent.child_by_field_name("object") == Some(part) =>
                 {
-                    if transport_binding.replace(part).is_some() {
-                        return Ok(None);
-                    }
-                    continue;
+                    called(parent)
                 }
-                let target = match part.parent() {
-                    Some(parent)
-                        if parent.kind() == "member_expression"
-                            && parent.child_by_field_name("object") == Some(part) =>
-                    {
-                        parent
-                    }
-                    _ => part,
+                _ => called(part),
+            },
+            |part| const_declarator(part).is_some(),
+            budget,
+        )?;
+        match uses {
+            Exception::None => {}
+            Exception::One(binding) if matches!(form, Form::Wrapper(_)) => {
+                let Some(binding) = const_declarator(binding) else {
+                    return Ok(None);
                 };
-                if !target.parent().is_some_and(|parent| {
-                    parent.kind() == "call_expression"
-                        && parent.child_by_field_name("function") == Some(target)
-                }) {
+                if binding.end_byte() > declaration.start_byte()
+                    || !binding
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .is_some_and(|scope| {
+                            scope.start_byte() <= root.start_byte()
+                                && root.end_byte() <= scope.end_byte()
+                        })
+                {
                     return Ok(None);
                 }
             }
+            Exception::One(_) | Exception::Rejected => return Ok(None),
         }
         // Only this binding and direct calls of its name may occur in the document.
-        for &part in index.uses.get(self.text(name)).into_iter().flatten() {
-            budget.step(1)?;
-            if part != name
-                && !part.parent().is_some_and(|parent| {
-                    parent.kind() == "call_expression"
-                        && parent.child_by_field_name("function") == Some(part)
-                })
-            {
-                return Ok(None);
-            }
+        let uses = exception(
+            &mut index.names,
+            &index.uses,
+            self.text(name),
+            called,
+            |_| true,
+            budget,
+        )?;
+        match uses {
+            Exception::None => {}
+            Exception::One(only) if only == name => {}
+            Exception::One(_) | Exception::Rejected => return Ok(None),
         }
         let requested = arguments(request);
         let Some(&path) = requested.first() else {
@@ -1219,8 +1333,12 @@ mod tests {
     }
 
     fn run(files: &[(&str, &str)]) -> Extraction {
+        run_snapshot(&snapshot(files))
+    }
+
+    fn run_snapshot(shot: &Snapshot) -> Extraction {
         extract_all(
-            &snapshot(files),
+            shot,
             &[],
             &Default::default(),
             &mut Work::new(usize::MAX),
@@ -1343,6 +1461,113 @@ fn router() -> Router {
             400
         );
         assert!(work.used < limit / 10);
+    }
+
+    /// #1532: each wrapper's transport root is checked against one per-name verdict, not
+    /// every use of the root again.
+    #[test]
+    fn local_wrapper_roots_are_analysed_once_per_name() {
+        let wrappers = 2_000;
+        let mut client = String::new();
+        for i in 0..wrappers {
+            client.push_str(&format!(
+                "const w{i} = (p) => fetch(`/a/${{p}}`); w{i}(\"i\");\n"
+            ));
+        }
+        let shot = snapshot(&[("web/app.js", &client)]);
+        let limit = crate::references::work::rules_limit(shot.documents.len(), client.len());
+        let mut work = Work::new(limit);
+        let found =
+            extract_all(&shot, &[], &Default::default(), &mut work, &mut || Ok(())).unwrap();
+        let joined: Vec<_> = found
+            .calls
+            .iter()
+            .filter(|c| c.prefix == ClientPrefix::Joined)
+            .collect();
+        assert_eq!(joined.len(), wrappers);
+        assert!(
+            joined
+                .iter()
+                .all(|c| c.path_template.as_deref() == Some("/a/i")
+                    && c.method.as_deref() == Some("GET"))
+        );
+        eprintln!("work used {} of limit {limit}", work.used);
+        assert!(work.used < limit / 10, "{} of {limit}", work.used);
+    }
+
+    /// #1532: only a candidate or a call of a local arrow reads its role; the other calls
+    /// of a document with client calls read none.
+    #[test]
+    fn only_client_callees_read_a_role() {
+        let mut client =
+            String::from("const get = (p) => fetch(`/a/${p}`);\nget(\"i\");\nfetch('/health');\n");
+        for i in 0..20_000 {
+            client.push_str(&format!("function f{i}() {{ g(); }}\n"));
+        }
+        let shot = snapshot(&[("web/app.js", &client)]);
+        assert!(shot.documents[0].calls.len() > 20_000);
+        ROLE_SCANS.set(0);
+        let found = run_snapshot(&shot);
+        assert_eq!(
+            found
+                .calls
+                .iter()
+                .filter(|c| c.prefix == ClientPrefix::Joined)
+                .count(),
+            1
+        );
+        // The wrapper's own `fetch`, its local call and the direct `fetch`.
+        assert_eq!(ROLE_SCANS.get(), 3);
+    }
+
+    /// #1532: the declaration scan that finds a test-code call's role is charged.
+    #[test]
+    fn a_role_scan_inside_a_test_declaration_is_charged() {
+        let client = format!(
+            "function example() {{ fetch('/health'); }}\n{}",
+            "function pad() { return 1; }\n".repeat(500)
+        );
+        let used = |mark: bool| {
+            let mut shot = snapshot(&[("web/app.js", &client)]);
+            let doc = &mut shot.documents[0];
+            let site = doc.calls[0].range.clone();
+            for declaration in &mut doc.declarations {
+                if mark && declaration.name.as_deref() == Some("example") {
+                    declaration.role = crate::native_evidence::DeclarationRole::Test;
+                }
+            }
+            let declarations = doc.declarations.len();
+            let mut work = Work::new(usize::MAX);
+            let (kept, _) = crate::interfaces::extract_keeping(
+                &shot,
+                &[],
+                &Default::default(),
+                &crate::interfaces::rust_crates_for_tests(&shot),
+                &mut work,
+                None,
+                None,
+                true,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let role = kept
+                .calls
+                .iter()
+                .chain(&kept.test_calls)
+                .find(|c| c.range == site)
+                .unwrap()
+                .role;
+            (work.used, declarations, role)
+        };
+        let (plain, _, role) = used(false);
+        assert_eq!(role, CallRole::Production);
+        let (marked, declarations, role) = used(true);
+        assert_eq!(role, CallRole::Test);
+        assert!(declarations > 500);
+        assert!(
+            marked >= plain + declarations,
+            "{marked} < {plain} + {declarations}"
+        );
     }
 
     #[test]
