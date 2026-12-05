@@ -507,10 +507,7 @@ fn resident_status_follows_config_and_approval() {
     // `resident = true` without `enabled = true`: every pinned producer now has a resident row
     // (scip-typescript #1417's, rust-analyzer #1419's, pyrefly #1508's, scip-java #1547's), so
     // that is the case left that is unsupported.
-    support::write_producers_toml(
-        &world.checkout.root,
-        "[auto.scip-java]\nresident = true\n",
-    );
+    support::write_producers_toml(&world.checkout.root, "[auto.scip-java]\nresident = true\n");
     let invalid = wait("invalidConfig");
     assert_eq!(invalid["reason"], "producers.toml resident unsupported");
     assert_eq!(invalid["enabled"], false);
