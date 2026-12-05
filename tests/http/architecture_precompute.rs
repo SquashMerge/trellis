@@ -1891,18 +1891,13 @@ async fn architecture_incremental_site_limits() {
         .map(|source| source["sites"].as_u64().unwrap() as usize)
         .sum();
     assert!(sites >= 3);
-    struct ResetSites;
-    impl Drop for ResetSites {
-        fn drop(&mut self) {
-            trellis::references::set_site_limit_for_tests(250_000);
-        }
-    }
-    let _reset = ResetSites;
-    trellis::references::set_site_limit_for_tests(sites);
+    let mut limit = trellis::references::set_site_limit_for_tests(sites);
+    scheduler.capture_architecture_work_limit_for_tests();
     let at = format!("{text}// at\n");
     let pin = index_edit(&base, &runtime, &[("src/main.rs", Some(&at))]).await;
     assert_incremental(&published_attempt(&scheduler, pin), &["src/main.rs"], &[]);
-    trellis::references::set_site_limit_for_tests(sites - 1);
+    limit.set(sites - 1);
+    scheduler.capture_architecture_work_limit_for_tests();
     let beyond = format!("{text}// beyond\n");
     let pin = index_edit(&base, &runtime, &[("src/main.rs", Some(&beyond))]).await;
     let attempt = published_attempt(&scheduler, pin);
@@ -2895,15 +2890,18 @@ async fn an_over_budget_revision_still_answers_a_narrow_read() {
         ],
     )
     .await;
-    trellis::references::set_site_limit_for_tests(5);
+    let _limit = trellis::references::set_site_limit_for_tests(5);
     let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.capture_architecture_work_limit_for_tests();
     let before = scheduler.architecture_builds_for_tests();
     write_rules(&base, RULES);
     let (status, whole) = request(browser.clone().router(), &key, "").await;
     assert!(!status.is_success(), "{status} {whole}");
 
     let tool = runtime.clone();
+    let limits = trellis::references::ReferenceWorkLimitForTests::capture();
     let (references, rules, unscoped) = tokio::task::spawn_blocking(move || {
+        let _limits = limits.apply();
         let read = |kind: &str, arguments: Value| {
             tool.await_architecture_tool(
                 kind,

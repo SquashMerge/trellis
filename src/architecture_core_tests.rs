@@ -1804,15 +1804,9 @@ fn architecture_incremental_site_bound_counts_dirty_and_retained_before_sampling
         .core
         .canonical()
         .unwrap();
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            crate::references::set_site_limit_for_tests(250_000);
-        }
-    }
-    let _reset = Reset;
+    let mut site_limit = crate::references::set_site_limit_for_tests(sites);
     for limit in [sites, sites + 1] {
-        crate::references::set_site_limit_for_tests(limit);
+        site_limit.set(limit);
         let built = store
             .architecture_build_for_tests(Some(&base.core), None)
             .unwrap();
@@ -1836,7 +1830,7 @@ fn architecture_incremental_site_bound_counts_dirty_and_retained_before_sampling
             "sampling cannot reduce accepted-site admission"
         );
     }
-    crate::references::set_site_limit_for_tests(sites - 1);
+    site_limit.set(sites - 1);
     let attempted = store
         .architecture_build_for_tests(Some(&base.core), None)
         .err()
@@ -1847,6 +1841,49 @@ fn architecture_incremental_site_bound_counts_dirty_and_retained_before_sampling
         .unwrap();
     assert_eq!(attempted.to_string(), full.to_string());
     assert_eq!(full.to_string(), "bounded_work: reference site count");
+}
+
+#[test]
+fn architecture_incremental_site_context_applies_on_finish_worker() {
+    let (_state, _root, store) = incremental_checkout();
+    let captured = {
+        let _requester = crate::references::set_site_limit_for_tests(0);
+        crate::references::ReferenceWorkLimitForTests::capture()
+    };
+    let trace = Mutex::new(Default::default());
+    let mut plan = prepare_architecture(
+        ArchitectureReadA {
+            input: native_input(&store),
+            store: &store,
+            config: None,
+            measure: true,
+            progress: &|_| {},
+            trace: &trace,
+            work_limit: captured,
+        },
+        None,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let response = store.evidence_response().unwrap();
+    let read_b = response
+        .architecture_plan_read_b(&mut plan, &mut || Ok(()))
+        .unwrap();
+    let read_b = response.finish(read_b).unwrap();
+    drop(response);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let error = finish_architecture(plan, read_b, &mut || Ok(()))
+                    .err()
+                    .unwrap();
+                assert_eq!(error.to_string(), "bounded_work: reference site count");
+                store.architecture_build_for_tests(None, None).unwrap();
+            })
+            .join()
+            .unwrap();
+    });
+    store.architecture_build_for_tests(None, None).unwrap();
 }
 
 #[test]
