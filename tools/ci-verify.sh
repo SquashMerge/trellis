@@ -21,7 +21,8 @@
 # The deadline must stay below `verify_timeout_ms` in .factory.json, so the
 # factory never kills verify (a killed verify has no exit status and burns a
 # retry). Every git and gh call is bounded by CI_VERIFY_CALL_TIMEOUT_S for the
-# same reason. The settings below are overridable for tests.
+# same reason. The settings below are overridable for tests, and so is the
+# clock (CI_VERIFY_CLOCK, below).
 #
 # GH_TOKEN, when set, comes from the factory's environment. Nothing here prints
 # it or the push URL (which may carry credentials).
@@ -51,11 +52,25 @@ browser (macos-latest)
 tests (macos-latest)
 checks (macos-latest)"
 
+# The clock behind the deadline, the start wait, the outage window and the wait
+# between polls. Unset, as in production, it is the real clock: `date +%s` and
+# `sleep`. Tests name a command in CI_VERIFY_CLOCK that keeps virtual time
+# (`now` prints whole seconds, `sleep N` advances them by N and returns at
+# once), so which limit a run reaches never depends on the machine's speed.
+# The call watchdog in bounded() always uses real time: it bounds real processes.
+if [ -n "${CI_VERIFY_CLOCK:-}" ]; then
+  now() { "$CI_VERIFY_CLOCK" now; }
+  pause() { "$CI_VERIFY_CLOCK" sleep "$1"; }
+else
+  now() { date +%s; }
+  pause() { sleep "$1"; }
+fi
+
 say() { printf 'ci-verify: %s\n' "$*" >&2; }
 unavailable() { say "unavailable: $*"; exit 75; }
 internal() { say "internal error: $*"; exit 75; }
 
-started=$(date +%s)
+started=$(now)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/trellis-ci-verify.XXXXXX") || unavailable "cannot create a temporary directory"
 ref=""
 result=""
@@ -65,12 +80,17 @@ dog=""
 
 # Runs "$@" with its output in $tmp/out and $tmp/err, killed after
 # call_timeout_s so a hung connection cannot outlast the deadline.
+#
+# The watchdog is stopped with USR1, which the script does not trap. A TERM that
+# reached the watchdog before its own trap was set could hit the handler it
+# inherited from this shell's TERM trap and be lost (dash), so the wait for it
+# lasted the whole call_timeout_s (#1537). An untrapped USR1 that early ends it.
 bounded() {
   "$@" </dev/null >"$tmp/out" 2>"$tmp/err" &
   child=$!
   # The watchdog takes its sleep with it when it is stopped.
   (
-    trap 'kill "$nap"; exit 0' TERM
+    trap 'kill "$nap"; exit 0' USR1
     sleep "$call_timeout_s" &
     nap=$!
     wait "$nap" && kill "$child"
@@ -79,7 +99,7 @@ bounded() {
   rc=0
   wait "$child" || rc=$?
   child=""
-  kill "$dog" 2>/dev/null
+  kill -USR1 "$dog" 2>/dev/null
   wait "$dog" 2>/dev/null
   dog=""
   return "$rc"
@@ -94,7 +114,7 @@ cleanup() {
     *) [ "$code" = 75 ] || say "internal error: exit $code without a verdict"; code=75 ;;
   esac
   [ -z "$child" ] || kill "$child" 2>/dev/null
-  [ -z "$dog" ] || kill "$dog" 2>/dev/null
+  [ -z "$dog" ] || kill -USR1 "$dog" 2>/dev/null
   # Delete only the branch this run pushed.
   if [ -n "$pushed" ]; then
     if bounded git push origin --delete "$ref"; then
@@ -150,22 +170,22 @@ fetch() {
   if bounded gh api --hostname github.com --paginate "repos/$repo/commits/$sha/check-runs?filter=all&per_page=100" \
     --jq '.check_runs[] | select(.app.slug == "github-actions") | [.id, .name, .status, (.conclusion // "")] | @tsv'; then
     mv "$tmp/out" "$tmp/runs" || internal "cannot keep the API's answer"
-    last_ok=$(date +%s)
+    last_ok=$(now)
     return 0
   fi
   if [ "${1:-}" = baseline ] && grep '(HTTP 422)' "$tmp/err" | grep -qi 'no commit found for sha'; then
     say "GitHub does not know $sha yet; it has no earlier check runs"
     : >"$tmp/runs" || internal "cannot keep the API's answer"
-    last_ok=$(date +%s)
+    last_ok=$(now)
     return 0
   fi
   say "GitHub API call failed: $(head -c 300 "$tmp/err" | tr '\n' ' ')"
-  [ $(($(date +%s) - last_ok)) -lt "$outage_s" ] || unavailable "GitHub unreachable for ${outage_s} s"
+  [ $(($(now) - last_ok)) -lt "$outage_s" ] || unavailable "GitHub unreachable for ${outage_s} s"
   return 1
 }
 
 past_deadline() {
-  [ $(($(date +%s) - started)) -ge "$deadline_s" ]
+  [ $(($(now) - started)) -ge "$deadline_s" ]
 }
 
 # Both awk programs refuse (exit 3) a line that is not "id<TAB>name<TAB>status
@@ -176,7 +196,7 @@ well_formed='NF != 4 || $1 !~ /^[0-9]+$/ || $3 == "" || ($3 == "completed" && $4
 # runs created after this push (higher ids) answer it.
 until fetch baseline; do
   past_deadline && unavailable "deadline of ${deadline_s} s reached"
-  sleep "$poll_s"
+  pause "$poll_s"
 done
 baseline=$(awk -F '\t' "$well_formed"'
   $1 + 0 > m { m = $1 + 0 }
@@ -187,7 +207,7 @@ esac
 
 bounded git push --porcelain origin "$sha:$ref" || unavailable "git push of $ref failed: $(head -c 300 "$tmp/err" | tr '\n' ' ')"
 pushed=1
-pushed_at=$(date +%s)
+pushed_at=$(now)
 # A branch left behind by an earlier, killed verify already points here; the
 # push started nothing new, so that branch's runs are the answer.
 if grep -q '^=' "$tmp/out"; then
@@ -244,7 +264,7 @@ while :; do
         unavailable "$(sed -n 's/^unavailable \([^ ]*\) \(.*\)/\2 concluded \1;/p' "$tmp/verdict" | tr '\n' ' ')"
         ;;
       "VERDICT missing")
-        if [ $(($(date +%s) - pushed_at)) -ge "$start_wait_s" ]; then
+        if [ $(($(now) - pushed_at)) -ge "$start_wait_s" ]; then
           unavailable "not started after ${start_wait_s} s: $(sed -n 's/^missing - //p' "$tmp/verdict" | tr '\n' ';')"
         fi
         ;;
@@ -253,5 +273,5 @@ while :; do
     esac
   fi
   past_deadline && unavailable "deadline of ${deadline_s} s reached; still waiting: $(grep -v -e '^success ' -e '^VERDICT ' "$tmp/verdict" 2>/dev/null | sed 's/^[^ ]* [^ ]* //' | tr '\n' ';')"
-  sleep "$poll_s"
+  pause "$poll_s"
 done

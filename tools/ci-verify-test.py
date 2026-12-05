@@ -8,7 +8,15 @@ repeats) and applies the script's own --jq filter with the real jq. The first
 gh call is the script's look at the commit's runs before it pushes. With
 FAKE_LOCAL_COMMIT set, GitHub does not know the commit until it is pushed: gh
 answers those calls with 422 "No commit found for SHA" and they use up no
-scripted response."""
+scripted response.
+
+Time is virtual (#1537). CI_VERIFY_CLOCK names a fake clock that only moves when
+the script waits between polls, by exactly the poll interval, and that wait
+returns at once. So the deadline, start wait and outage window are reached
+after a fixed number of polls however slow the machine is, and no test asserts
+on elapsed real time. The only real-time bounds left are BACKSTOP, a hang
+backstop on each run that no test expects to reach, and the script's own call
+watchdog, set far beyond it so that it never fires in a test."""
 import json
 import os
 import re
@@ -17,7 +25,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -31,7 +38,8 @@ JQ = shutil.which("jq")
 REAL_AWK = shutil.which("awk")
 REAL_MV = shutil.which("mv")
 REAL_DATE = shutil.which("date")
-BACKSTOP = 60  # seconds; a hang backstop, not a speed bound
+REAL_SLEEP = shutil.which("sleep")
+BACKSTOP = 300  # seconds; a hang backstop, never an expected outcome
 TOKEN = "fake-token-never-printed"
 
 FAKE_GIT = r"""#!/bin/sh
@@ -65,13 +73,39 @@ FAKE_MV = r"""#!/bin/sh
 if [ -n "${{FAKE_MV_FAIL:-}}" ]; then echo "mv: cannot move" >&2; exit 1; fi
 exec {mv} "$@"
 """
+# The virtual clock (CI_VERIFY_CLOCK): `now` prints whole seconds, `sleep N`
+# advances them by N and returns at once. FAKE_CLOCK_GARBAGE makes it read
+# garbage; FAKE_SIGNAL_AT=pause sends the script FAKE_SIGNAL while it waits.
+FAKE_CLOCK = r"""#!/bin/sh
+f="$FAKE_DIR/clock"
+[ -f "$f" ] || echo 1000000 >"$f"
+t=$(cat "$f")
+case $1 in
+  now)
+    if [ -n "${FAKE_CLOCK_GARBAGE:-}" ]; then echo "not-a-time"; else echo "$t"; fi ;;
+  sleep)
+    case $2 in *[!0-9]* | "") echo "clock: whole seconds only, not '$2'" >&2; exit 2 ;; esac
+    printf '%s\n' "$2" >>"$FAKE_DIR/pauses"
+    echo $((t + $2)) >"$f"
+    if [ "${FAKE_SIGNAL_AT:-}" = pause ]; then kill -s "$FAKE_SIGNAL" "$PPID"; fi ;;
+  *) echo "clock: unknown command '$1'" >&2; exit 2 ;;
+esac
+"""
+
+# For the run on the real clock: `date` and `sleep` that record their arguments.
+# The poll's sleep returns at once; the call watchdog's sleep is real.
 FAKE_DATE = r"""#!/bin/sh
-if [ -n "${{FAKE_DATE_GARBAGE:-}}" ]; then echo "not-a-time"; exit 0; fi
+printf '%s\n' "$*" >>"$FAKE_DIR/date-calls"
 exec {date} "$@"
+"""
+FAKE_SLEEP = r"""#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_DIR/sleep-calls"
+[ "$1" = "$FAKE_POLL_SLEEP" ] && exit 0
+exec {sleep} "$@"
 """
 
 FAKE_GH = r"""#!{python}
-import json, os, subprocess, sys
+import json, os, signal, subprocess, sys
 d = os.environ["FAKE_DIR"]
 
 
@@ -88,6 +122,9 @@ with open(os.path.join(d, "gh-calls"), "a") as f:
 git_calls = os.path.join(d, "git-calls")
 pushed = os.path.exists(git_calls) and any(
     line.startswith("push --porcelain") for line in open(git_calls))
+if os.environ.get("FAKE_SIGNAL_AT") == "gh" and pushed:
+    # The script is waiting for this call: signal it now.
+    os.kill(os.getppid(), getattr(signal, "SIG" + os.environ["FAKE_SIGNAL"]))
 if os.environ.get("FAKE_LOCAL_COMMIT") and not pushed:
     with open(os.path.join(d, "gh-unknown"), "a") as f:
         f.write("x\n")
@@ -154,9 +191,10 @@ class CiVerify(unittest.TestCase):
         (bin_ / "gh").write_text(FAKE_GH.format(python=sys.executable, jq=JQ or "jq"))
         (bin_ / "awk").write_text(FAKE_AWK.format(awk=REAL_AWK))
         (bin_ / "mv").write_text(FAKE_MV.format(mv=REAL_MV))
-        (bin_ / "date").write_text(FAKE_DATE.format(date=REAL_DATE))
-        for name in ("git", "gh", "awk", "mv", "date"):
+        (bin_ / "clock").write_text(FAKE_CLOCK)
+        for name in ("git", "gh", "awk", "mv", "clock"):
             (bin_ / name).chmod(0o755)
+        self.bin = bin_
         self.env = {
             "PATH": f"{bin_}:/usr/bin:/bin",
             "HOME": str(self.dir),
@@ -165,23 +203,35 @@ class CiVerify(unittest.TestCase):
             "FAKE_SHA": SHA,
             "FAKE_PUSH_URL": "https://github.com/SquashMerge/trellis.git",
             "GH_TOKEN": TOKEN,
-            "CI_VERIFY_POLL_S": "0.05",
+            # Virtual seconds: each wait between polls is one of them.
+            "CI_VERIFY_CLOCK": str(bin_ / "clock"),
+            "CI_VERIFY_POLL_S": "1",
             "CI_VERIFY_OUTAGE_S": "1",
             "CI_VERIFY_START_WAIT_S": "30",
             "CI_VERIFY_DEADLINE_S": "40",
-            "CI_VERIFY_CALL_TIMEOUT_S": "20",
+            # Real seconds, and far beyond BACKSTOP: a fake that is merely slow
+            # is never killed, and a watchdog that is never stopped hangs the run.
+            "CI_VERIFY_CALL_TIMEOUT_S": "3600",
         }
 
-    def start(self, responses, **env):
+    def run_script(self, responses, env=None, **overrides):
         (self.dir / "gh-responses.json").write_text(json.dumps(responses))
-        return subprocess.Popen(["sh", str(SCRIPT)], cwd=self.dir, env={**self.env, **env},
+        (self.dir / "pauses").unlink(missing_ok=True)
+        proc = subprocess.Popen(["sh", str(SCRIPT)], cwd=self.dir, env={**(env or self.env), **overrides},
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-    def run_script(self, responses, **env):
-        proc = self.start(responses, **env)
-        out, err = proc.communicate(timeout=BACKSTOP)
+        try:
+            out, err = proc.communicate(timeout=BACKSTOP)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            self.fail(f"hang: ci-verify.sh still running after the {BACKSTOP} s backstop\n{err}")
         self.assertNotIn(TOKEN, out + err)
         return proc.returncode, err
+
+    def pauses(self):
+        """The waits between polls, in virtual seconds."""
+        path = self.dir / "pauses"
+        return path.read_text().split() if path.exists() else []
 
     def calls(self, tool):
         path = self.dir / f"{tool}-calls"
@@ -245,6 +295,8 @@ class CiVerify(unittest.TestCase):
         code, err = self.run_script([[], [], pending, pending, six()])
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.calls("gh")), 5)
+        # One wait of the poll interval after each unanswered poll.
+        self.assertEqual(self.pauses(), ["1", "1", "1"])
 
     def test_a_missing_check_never_counts_as_a_pass(self):
         five = [r for r in six() if r["name"] != "checks (macos-latest)"]
@@ -258,6 +310,9 @@ class CiVerify(unittest.TestCase):
         code, err = self.run_script([[], []], CI_VERIFY_START_WAIT_S="1")
         self.assertEqual(code, 75, err)
         self.assertIn("not started after 1 s", err)
+        # The start wait ends it one poll interval after the push, long before
+        # the 40 s deadline, however long each call really took.
+        self.assertEqual(self.pauses(), ["1"])
 
     def test_a_check_that_could_not_run_is_unavailable(self):
         for conclusion in ("cancelled", "startup_failure", "stale", "action_required", "skipped", "neutral"):
@@ -322,7 +377,9 @@ class CiVerify(unittest.TestCase):
         code, err = self.run_script([[], "down"])
         self.assertEqual(code, 75, err)
         self.assertIn("GitHub unreachable for 1 s", err)
+        self.assertNotIn("deadline", err)
         self.assertEqual(self.pushes()[-1], f"push origin --delete {REF}")
+        self.assertEqual(self.pauses(), ["1"])
 
     def test_a_broken_evaluator_never_passes(self):
         # Every check failed, or every check passed: an evaluator that fails, says
@@ -350,7 +407,7 @@ class CiVerify(unittest.TestCase):
     def test_a_shell_error_is_never_an_answer(self):
         # The clock reads garbage, so the script's arithmetic fails mid-run.
         pending = six(**{"tests (ubuntu-latest)": "in_progress"})
-        code, err = self.run_script([[], pending], FAKE_DATE_GARBAGE="1")
+        code, err = self.run_script([[], pending], FAKE_CLOCK_GARBAGE="1")
         self.assertEqual(code, 75, err)
         self.assertIn("without a verdict", err)
 
@@ -424,21 +481,40 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(self.pushes(), [f"push --porcelain origin {SHA}:{REF}"])
 
     def test_a_signal_while_waiting_deletes_the_pushed_branch(self):
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            with self.subTest(sig.name):
-                (self.dir / "git-calls").unlink(missing_ok=True)
-                (self.dir / "gh-calls").unlink(missing_ok=True)
-                proc = self.start([[], []])
-                # Two gh calls: the look before the push, then a poll after it.
-                deadline = time.monotonic() + BACKSTOP
-                while len(self.calls("gh")) < 2:
-                    self.assertLess(time.monotonic(), deadline, "the script never polled")
-                    time.sleep(0.02)
-                proc.send_signal(sig)
-                out, err = proc.communicate(timeout=BACKSTOP)
-                self.assertEqual(proc.returncode, 75, err)
-                self.assertEqual(self.pushes(), [f"push --porcelain origin {SHA}:{REF}",
-                                                 f"push origin --delete {REF}"])
+        # The signal comes while the script waits for a poll after the push
+        # (gh) or between polls (pause), sent by the fake it is waiting for.
+        for at in ("gh", "pause"):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(at=at, signal=sig.name):
+                    (self.dir / "git-calls").unlink(missing_ok=True)
+                    (self.dir / "gh-calls").unlink(missing_ok=True)
+                    code, err = self.run_script([[], []], FAKE_SIGNAL_AT=at, FAKE_SIGNAL=sig.name[3:])
+                    self.assertEqual(code, 75, err)
+                    self.assertNotIn("not started", err)
+                    self.assertEqual(self.pushes(), [f"push --porcelain origin {SHA}:{REF}",
+                                                     f"push origin --delete {REF}"])
+                    # The look before the push, then the poll the signal ended.
+                    self.assertEqual(len(self.calls("gh")), 2)
+
+    def test_without_a_clock_override_the_real_clock_and_defaults_apply(self):
+        # Production sets none of CI_VERIFY_*: the clock is `date +%s` and
+        # `sleep`, with the defaults (a 30 s poll, a 60 s call watchdog).
+        for name in ("date", "sleep"):
+            (self.bin / name).write_text({"date": FAKE_DATE, "sleep": FAKE_SLEEP}[name].format(
+                date=REAL_DATE, sleep=REAL_SLEEP))
+            (self.bin / name).chmod(0o755)
+        env = {k: v for k, v in self.env.items() if not k.startswith("CI_VERIFY_")}
+        code, err = self.run_script([[], [], six()], env=env, FAKE_POLL_SLEEP="30")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.pauses(), [])
+        dates = (self.dir / "date-calls").read_text().splitlines()
+        self.assertTrue(dates)
+        self.assertEqual(set(dates), {"+%s"})
+        sleeps = (self.dir / "sleep-calls").read_text().splitlines()
+        # One wait between polls; any other sleep is a call's watchdog (one that
+        # is stopped before it starts its sleep records nothing).
+        self.assertEqual(sleeps.count("30"), 1)
+        self.assertLessEqual(set(sleeps), {"30", "60"})
 
 
 class CiVerifyConfig(unittest.TestCase):
