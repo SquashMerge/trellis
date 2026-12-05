@@ -1462,6 +1462,39 @@ fn the_grade_mode_comes_from_the_commands_words() {
         ["a", "b c", "d \"e\"", "f g", "h", "i"]
     );
 
+    // Review of #1539: an unquoted redirection ends the word before it, as in `sh`, which
+    // passes `--fail-on=new` in `--fail-on=new>/dev/null` and `new` in
+    // `--fail-on new>/dev/null`; a quoted or escaped operator stays part of the word.
+    for (args, expected) in [
+        ("--fail-on=new>/dev/null", true),
+        ("--fail-on new>/dev/null", true),
+        ("--fail-on=new>>/tmp/log", true),
+        ("--fail-on=new 2>/dev/null", true),
+        ("--fail-on new 2>&1", true),
+        ("--fail-on=new>&2", true),
+        ("--fail-on <input new", true),
+        ("--fail-on 2>x new", true),
+        ("--fail-on=new 3<>x", true),
+        ("--fail-on=new'>'/dev/null", false),
+        ("\"--fail-on=new>/dev/null\"", false),
+        ("--fail-on=new\\>x", false),
+        ("--fail-on '>' new", false),
+        ("--fail-on >new", false),
+    ] {
+        let command = format!("trellis hook grade --client codex {args} # trellis:grade");
+        assert_eq!(mode(&command), Some(expected), "{command}");
+    }
+    for (command, expected) in [
+        ("2>x b", vec!["b"]),
+        ("\"2\">x b", vec!["2", "b"]),
+        ("a\"2\">x b", vec!["a2", "b"]),
+        ("a2>x b", vec!["a2", "b"]),
+        ("a>>x<y<<-EOF b <&0 c >|d e", vec!["a", "b", "c", "e"]),
+        ("a > x b", vec!["a", "b"]),
+    ] {
+        assert_eq!(hooks::shell_words(command).unwrap(), expected, "{command}");
+    }
+
     // A checkout whose path holds the text installs and reruns in report mode.
     let world = World::with_checkout("a --fail-on new b");
     let mut request = world.request(Action::Install, &[Client::Claude]);

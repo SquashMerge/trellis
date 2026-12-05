@@ -167,89 +167,108 @@ pub fn grade_command(
 pub const FAIL_ON_NEW: &str = " --fail-on new";
 
 /// The words of `command`'s first simple command as `sh` would split them, up to its first
-/// unquoted operator (`|`, `&`, `;`, `#`, a newline) and without redirections: whitespace
-/// separates words; single quotes, double quotes and backslashes quote. Nothing is expanded or
-/// run. `None` when a quote is left open.
+/// unquoted operator (`|`, `&`, `;`, `#` at a word's start, a newline), without redirections:
+/// whitespace separates words; single quotes, double quotes and backslashes quote. An unquoted
+/// `<` or `>` ends the word before it, as in `sh`; a run of unquoted digits right before it is
+/// the descriptor it redirects, not a word; the operator (`>`, `>>`, `>&`, `>|`, `<`, `<<`,
+/// `<<-`, `<&`, `<>`) and the word after it, its target, are not words either. Nothing is
+/// expanded or run. `None` when a quote is left open.
 pub fn shell_words(command: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    // Whether the current word has begun (an empty quoted word counts), whether it has an
-    // unquoted redirection character in it, and whether it ends with one, so the next word is
-    // the redirection's target.
-    let (mut started, mut redirect, mut trailing) = (false, false, false);
-    let mut target = false;
-    let mut chars = command.chars();
-    let mut end_word =
-        |word: &mut String, started: &mut bool, redirect: &mut bool, trailing: &mut bool| {
-            if *started {
-                if !*redirect && !target {
-                    words.push(std::mem::take(word));
+    /// The current word, whether it has begun (an empty quoted word counts), whether any of it
+    /// was quoted, and whether it is a redirection's target.
+    #[derive(Default)]
+    struct Word {
+        text: String,
+        started: bool,
+        quoted: bool,
+        target: bool,
+    }
+    impl Word {
+        fn end(&mut self, words: &mut Vec<String>) {
+            if self.started {
+                if self.target {
+                    self.target = false;
+                } else {
+                    words.push(std::mem::take(&mut self.text));
                 }
-                target = *redirect && *trailing;
             }
-            word.clear();
-            (*started, *redirect, *trailing) = (false, false, false);
-        };
+            self.text.clear();
+            (self.started, self.quoted) = (false, false);
+        }
+    }
+    let mut words = Vec::new();
+    let mut word = Word::default();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
-        // `>&2` and `<&0` duplicate a descriptor: the `&` is part of the redirection.
-        if c == '&' && trailing {
-            continue;
-        }
-        if !matches!(c, '<' | '>') && !c.is_whitespace() {
-            trailing = false;
-        }
         match c {
             '\'' => {
-                started = true;
+                (word.started, word.quoted) = (true, true);
                 loop {
                     match chars.next()? {
                         '\'' => break,
-                        other => word.push(other),
+                        other => word.text.push(other),
                     }
                 }
             }
             '"' => {
-                started = true;
+                (word.started, word.quoted) = (true, true);
                 loop {
                     match chars.next()? {
                         '"' => break,
                         '\\' => match chars.next()? {
-                            escaped @ ('"' | '\\' | '$' | '`') => word.push(escaped),
+                            escaped @ ('"' | '\\' | '$' | '`') => word.text.push(escaped),
                             '\n' => {}
                             other => {
-                                word.push('\\');
-                                word.push(other);
+                                word.text.push('\\');
+                                word.text.push(other);
                             }
                         },
-                        other => word.push(other),
+                        other => word.text.push(other),
                     }
                 }
             }
-            '\\' => {
-                started = true;
-                match chars.next() {
-                    Some('\n') | None => {}
-                    Some(other) => word.push(other),
+            '\\' => match chars.next() {
+                Some('\n') | None => {}
+                Some(other) => {
+                    (word.started, word.quoted) = (true, true);
+                    word.text.push(other);
                 }
-            }
+            },
             '|' | '&' | ';' | '\n' => break,
-            '#' if !started => break,
+            '#' if !word.started => break,
             '<' | '>' => {
-                started = true;
-                redirect = true;
-                trailing = true;
-                continue;
+                let descriptor = word.started
+                    && !word.quoted
+                    && !word.target
+                    && word.text.chars().all(|digit| digit.is_ascii_digit());
+                if descriptor {
+                    word.text.clear();
+                    word.started = false;
+                } else {
+                    word.end(&mut words);
+                }
+                match (c, chars.peek()) {
+                    ('>', Some('>' | '&' | '|')) | ('<', Some('&' | '>')) => {
+                        chars.next();
+                    }
+                    ('<', Some('<')) => {
+                        chars.next();
+                        if chars.peek() == Some(&'-') {
+                            chars.next();
+                        }
+                    }
+                    _ => {}
+                }
+                word.target = true;
             }
-            c if c.is_whitespace() => {
-                end_word(&mut word, &mut started, &mut redirect, &mut trailing)
-            }
+            c if c.is_whitespace() => word.end(&mut words),
             other => {
-                started = true;
-                word.push(other);
+                word.started = true;
+                word.text.push(other);
             }
         }
     }
-    end_word(&mut word, &mut started, &mut redirect, &mut trailing);
+    word.end(&mut words);
     Some(words)
 }
 
