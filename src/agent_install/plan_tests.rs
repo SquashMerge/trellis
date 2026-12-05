@@ -1012,9 +1012,10 @@ fn all_hooks(request: &mut Request) {
     request.hooks = hooks::Hook::ALL.to_vec();
 }
 
-/// #1375 test 11: the grade hook's two handlers go beside the events hook, for Claude Code and
-/// Codex in project and user scope, each in a group of its own, with the stop handler's
-/// timeout the default wait plus 15 s; the events hook's command is unchanged.
+/// #1375 test 11: the grade hook's handlers go beside the events hook, for Claude Code and
+/// Codex in project and user scope, each in a group of its own, with the stop handlers'
+/// timeout the default wait plus 15 s; the events hook's command is unchanged. Claude Code also
+/// gets the subagent handlers (part 3); Codex doesn't.
 #[test]
 fn grade_handlers_go_beside_the_events_hook_for_claude_and_codex_in_both_scopes() {
     let world = World::new();
@@ -1039,7 +1040,20 @@ fn grade_handlers_go_beside_the_events_hook_for_claude_and_codex_in_both_scopes(
             [(events, 10), (grade.clone(), 10)],
             "{file}"
         );
-        assert_eq!(handlers(&path, "Stop"), [(grade, 45)], "{file}");
+        assert_eq!(handlers(&path, "Stop"), [(grade.clone(), 45)], "{file}");
+        let subagents = if client == "claude" {
+            (vec![(grade.clone(), 10)], vec![(grade, 45)])
+        } else {
+            (vec![], vec![])
+        };
+        assert_eq!(
+            (
+                handlers(&path, "SubagentStart"),
+                handlers(&path, "SubagentStop")
+            ),
+            subagents,
+            "{file}"
+        );
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             value["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
@@ -1051,16 +1065,16 @@ fn grade_handlers_go_beside_the_events_hook_for_claude_and_codex_in_both_scopes(
     request.scope = Scope::Global;
     world.apply(&request);
     let home = &world.env.home;
-    let claude = handlers(&home.join(".claude/settings.json"), "Stop");
-    assert_eq!(
-        claude,
-        [(
-            format!(
-                "{trellis} hook grade --client claude --workspace \"$CLAUDE_PROJECT_DIR\" 2>/dev/null || true # trellis:grade"
-            ),
-            45
-        )]
+    let claude_grade = format!(
+        "{trellis} hook grade --client claude --workspace \"$CLAUDE_PROJECT_DIR\" 2>/dev/null || true # trellis:grade"
     );
+    for (event, timeout) in [("Stop", 45), ("SubagentStart", 10), ("SubagentStop", 45)] {
+        assert_eq!(
+            handlers(&home.join(".claude/settings.json"), event),
+            [(claude_grade.clone(), timeout)],
+            "{event}"
+        );
+    }
     let codex = handlers(&home.join(".codex/hooks.json"), "Stop");
     assert_eq!(
         codex,
@@ -1116,7 +1130,7 @@ fn grade_hook_reruns_are_idempotent_and_uninstall_restores_the_file() {
         .iter()
         .filter(|item| item.kind == ItemKind::Hook)
         .collect();
-    assert_eq!(hook_items.len(), 6, "{hook_items:?}");
+    assert_eq!(hook_items.len(), 8, "{hook_items:?}");
     assert!(
         hook_items
             .iter()
@@ -1133,6 +1147,8 @@ fn grade_hook_reruns_are_idempotent_and_uninstall_restores_the_file() {
         [
             (Client::Claude, Some("UserPromptSubmit")),
             (Client::Claude, Some("Stop")),
+            (Client::Claude, Some("SubagentStart")),
+            (Client::Claude, Some("SubagentStop")),
             (Client::Codex, Some("UserPromptSubmit")),
             (Client::Codex, Some("Stop")),
         ]
@@ -1201,7 +1217,7 @@ fn a_shared_hook_group_keeps_the_users_handlers() {
     );
 }
 
-/// #1375: `--fail-on new` is part of both grade handlers' command; without `--fail-on`, a
+/// #1375: `--fail-on new` is part of every grade handler's command; without `--fail-on`, a
 /// rerun keeps the installed mode, and `--fail-on none` switches it back.
 #[test]
 fn fail_on_new_is_written_kept_and_switched_back() {
@@ -1211,7 +1227,7 @@ fn fail_on_new_is_written_kept_and_switched_back() {
     request.fail_on_new = Some(true);
     world.apply(&request);
     let path = world.checkout.join(".claude/settings.local.json");
-    for event in ["UserPromptSubmit", "Stop"] {
+    for event in ["UserPromptSubmit", "Stop", "SubagentStart", "SubagentStop"] {
         let found = handlers(&path, event);
         assert!(
             found[0].0.contains(" --fail-on new 2>/dev/null"),
@@ -1255,6 +1271,15 @@ fn claude_project_report(world: &World, status: doctor::HookStatus) -> Value {
     out
 }
 
+/// Claude Code's grade handlers, in install order, each with its state.
+fn states(states: [&str; 4]) -> Vec<(String, String)> {
+    ["UserPromptSubmit", "Stop", "SubagentStart", "SubagentStop"]
+        .into_iter()
+        .zip(states)
+        .map(|(event, state)| (event.to_owned(), state.to_owned()))
+        .collect()
+}
+
 fn grade_states(report: &Value) -> Vec<(String, String)> {
     report["claude"]["items"]
         .as_array()
@@ -1279,14 +1304,7 @@ fn doctor_reports_the_grade_hooks_states() {
     // Not installed: absent, and still clean.
     world.apply(&world.request(Action::Install, &[Client::Claude]));
     let report = claude_project_report(&world, not_running());
-    let absent = || "absent".to_owned();
-    assert_eq!(
-        grade_states(&report),
-        [
-            ("UserPromptSubmit".into(), absent()),
-            ("Stop".into(), absent())
-        ]
-    );
+    assert_eq!(grade_states(&report), states(["absent"; 4]));
     assert_eq!(report["claude"]["clean"], true, "{report:#}");
     assert_eq!(report["gradeHook"]["state"], "daemon_not_running");
 
@@ -1296,14 +1314,7 @@ fn doctor_reports_the_grade_hooks_states() {
     request.fail_on_new = Some(true);
     world.apply(&request);
     let report = claude_project_report(&world, not_running());
-    let current = || "current".to_owned();
-    assert_eq!(
-        grade_states(&report),
-        [
-            ("UserPromptSubmit".into(), current()),
-            ("Stop".into(), current())
-        ]
-    );
+    assert_eq!(grade_states(&report), states(["current"; 4]));
     assert_eq!(report["claude"]["clean"], true, "{report:#}");
     let text = doctor::render(&report);
     assert!(
@@ -1328,25 +1339,35 @@ fn doctor_reports_the_grade_hooks_states() {
     );
     assert_eq!(report["claude"]["clean"], false, "{report:#}");
 
-    // Half installed: only the stop handler. It can't grade, so it isn't clean.
-    fs::write(&path, &original).unwrap();
-    let removed = hooks::remove_json(&original, PROMPT, hooks::GRADE_MARKER).unwrap();
-    fs::write(&path, removed).unwrap();
-    let report = claude_project_report(&world, not_running());
-    assert_eq!(
-        grade_states(&report),
-        [
-            ("UserPromptSubmit".into(), absent()),
-            ("Stop".into(), current())
-        ]
-    );
-    assert_eq!(report["claude"]["clean"], false, "{report:#}");
-    assert!(
-        report["claude"]["notes"]
-            .to_string()
-            .contains("needs both its UserPromptSubmit and Stop handlers"),
-        "{report:#}"
-    );
+    // Partly installed: no prompt handler, or no subagent handlers (as part 2 installed it).
+    // Either can't grade every turn, so it isn't clean.
+    for missing in [&[PROMPT][..], &["SubagentStart", "SubagentStop"]] {
+        let mut removed = original.clone();
+        for event in missing {
+            removed = hooks::remove_json(&removed, event, hooks::GRADE_MARKER).unwrap();
+        }
+        fs::write(&path, removed).unwrap();
+        let report = claude_project_report(&world, not_running());
+        let expected: Vec<(String, String)> = states(["current"; 4])
+            .into_iter()
+            .map(|(event, state)| {
+                let state = if missing.contains(&event.as_str()) {
+                    "absent".to_owned()
+                } else {
+                    state
+                };
+                (event, state)
+            })
+            .collect();
+        assert_eq!(grade_states(&report), expected);
+        assert_eq!(report["claude"]["clean"], false, "{report:#}");
+        assert!(
+            report["claude"]["notes"]
+                .to_string()
+                .contains("the grade hook needs all its handlers"),
+            "{report:#}"
+        );
+    }
 
     // The daemon's turn baselines.
     for (baselines, graded, state, shown) in [

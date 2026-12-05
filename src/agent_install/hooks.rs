@@ -1,6 +1,7 @@
 //! Hooks `trellis install --hooks` writes, for Claude Code and Codex, whose hooks share one JSON
 //! shape. The table is [`Hook`]: #1463's events hook on `UserPromptSubmit`, and #1375's grade
-//! hook on `UserPromptSubmit` (the turn's start) and `Stop` (the turn's grade). Hook arrays
+//! hook on `UserPromptSubmit` (the turn's start) and `Stop` (the turn's grade), and for Claude
+//! Code also on `SubagentStart` and `SubagentStop` (a subagent's own turn). Hook arrays
 //! have no ID field, so a Trellis handler is the one whose command ends with its hook's
 //! marker, a trailing shell comment such as `# trellis:events`, in its event's groups.
 //! Install owns a group only when the group holds just its handler; in a group the user
@@ -12,12 +13,12 @@ use std::path::Path;
 
 /// The events hook's marker.
 pub const EVENTS_MARKER: &str = "# trellis:events";
-/// The grade hook's marker, on both of its handlers.
+/// The grade hook's marker, on all of its handlers.
 pub const GRADE_MARKER: &str = "# trellis:grade";
 /// A prompt handler's timeout in seconds, as the quickstart documents it: above the events
 /// hook's 2 s bound and the grade hook's 2 s begin bound.
 pub const TIMEOUT_SECS: u64 = 10;
-/// The grade hook's stop handler's timeout: its default wait plus 15 s (#1375 §3.5).
+/// The grade hook's stop handlers' timeout: its default wait plus 15 s (#1375 §3.5).
 pub const GRADE_STOP_TIMEOUT_SECS: u64 = crate::daemon::hook_turn::DEFAULT_WAIT_SECS + 15;
 
 /// A hook install can write.
@@ -52,18 +53,23 @@ impl Hook {
         }
     }
 
-    /// The client events it has a handler on, in the order install adds them.
-    pub fn events(self) -> &'static [&'static str] {
-        match self {
-            Hook::Events => &["UserPromptSubmit"],
-            Hook::Grade => &["UserPromptSubmit", "Stop"],
+    /// The events of `client` it has a handler on, in the order install adds them. Only Claude
+    /// Code's subagent hooks are documented to carry the `agent_id` that keys a subagent's
+    /// turn (#1375 part 3), so Codex gets no subagent handlers.
+    pub fn events(self, client: super::Client) -> &'static [&'static str] {
+        match (self, client) {
+            (Hook::Events, _) => &["UserPromptSubmit"],
+            (Hook::Grade, super::Client::Claude) => {
+                &["UserPromptSubmit", "Stop", "SubagentStart", "SubagentStop"]
+            }
+            (Hook::Grade, _) => &["UserPromptSubmit", "Stop"],
         }
     }
 
     /// The handler's timeout on `event`, in seconds.
     pub fn timeout_secs(self, event: &str) -> u64 {
         match (self, event) {
-            (Hook::Grade, "Stop") => GRADE_STOP_TIMEOUT_SECS,
+            (Hook::Grade, "Stop" | "SubagentStop") => GRADE_STOP_TIMEOUT_SECS,
             _ => TIMEOUT_SECS,
         }
     }
@@ -123,7 +129,7 @@ pub fn events_command(trellis: &Path, workspace: Workspace) -> String {
     command
 }
 
-/// The grade hook's command, the same on both of its events: `hook grade` branches on the
+/// The grade hook's command, the same on all of its events: `hook grade` branches on the
 /// input's `hook_event_name`. The input's `cwd` names the checkout; `--workspace` is the
 /// fallback for input without one (#1375 Q7). `--fail-on new` is part of the text, so doctor
 /// sees the mode as part of the hook's state.

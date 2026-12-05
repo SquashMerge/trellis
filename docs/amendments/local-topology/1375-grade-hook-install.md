@@ -17,7 +17,8 @@ apply-time recheck, user content kept, no command run from a config file, no Tre
   two handlers running one command, `trellis hook grade --client <client>`, on
   `UserPromptSubmit` (timeout 10 s) and `Stop` (timeout 45 s, the default 30 s wait plus
   15 s). Both end with the marker `# trellis:grade`, and each goes in a group of its own.
-  Claude Code and Codex only.
+  Claude Code and Codex only. Part 3 adds Claude Code's `SubagentStart` and `SubagentStop`
+  handlers ([a hook turn borrows its start's result](../architecture-view/1375-borrowed-turn-base.md)).
 - **Scope.** Project scope adds `--workspace <checkout>`, the fallback for hook input without
   a `cwd`. Claude Code's user scope adds `--workspace "$CLAUDE_PROJECT_DIR"`, as the events
   hook does; Codex's user scope adds none.

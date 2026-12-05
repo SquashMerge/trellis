@@ -810,8 +810,8 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 }
             }
             let settings = layout.project(".claude/settings.local.json");
-            let fail_on_new = fail_on_new(request, &settings, false);
-            for edit in hook_edits(&hook_list, false, &|hook| match hook {
+            let fail_on_new = fail_on_new(request, client, &settings, false);
+            for edit in hook_edits(client, &hook_list, false, &|hook| match hook {
                 hooks::Hook::Events => {
                     hooks::events_command(&request.trellis, hooks::Workspace::Path(checkout))
                 }
@@ -832,9 +832,9 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 block.clone(),
             ));
             let settings = layout.env.home.join(".claude/settings.json");
-            let fail_on_new = fail_on_new(request, &settings, false);
+            let fail_on_new = fail_on_new(request, client, &settings, false);
             let workspace = || hooks::Workspace::Expression("\"$CLAUDE_PROJECT_DIR\"");
-            for edit in hook_edits(&hook_list, false, &|hook| match hook {
+            for edit in hook_edits(client, &hook_list, false, &|hook| match hook {
                 hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
                 hooks::Hook::Grade => {
                     hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
@@ -872,9 +872,9 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                     .unwrap_or(false);
                 let hooks_json = dir.join("hooks.json");
                 let fail_on_new = if toml_layer {
-                    fail_on_new(request, &config, true)
+                    fail_on_new(request, client, &config, true)
                 } else {
-                    fail_on_new(request, &hooks_json, false)
+                    fail_on_new(request, client, &hooks_json, false)
                 };
                 let command = |hook| match hook {
                     hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
@@ -885,12 +885,12 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 // A layer that declares hooks in config.toml gets the hooks there, since Codex
                 // warns when one layer mixes both formats. Uninstall looks in both.
                 if toml_layer || request.action == Action::Uninstall {
-                    for edit in hook_edits(&hook_list, true, &command) {
+                    for edit in hook_edits(client, &hook_list, true, &command) {
                         out.push(want(ItemKind::Hook, config.clone(), edit));
                     }
                 }
                 if !toml_layer || request.action == Action::Uninstall {
-                    for edit in hook_edits(&hook_list, false, &command) {
+                    for edit in hook_edits(client, &hook_list, false, &command) {
                         out.push(want(ItemKind::Hook, hooks_json.clone(), edit));
                     }
                 }
@@ -992,9 +992,10 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
     out
 }
 
-/// The handlers of `hooks`, each hook's on every one of its events, in TOML or JSON, with the
-/// command `command` gives each hook.
+/// The handlers of `hooks`, each hook's on every one of `client`'s events, in TOML or JSON,
+/// with the command `command` gives each hook.
 fn hook_edits(
+    client: Client,
     hooks: &[hooks::Hook],
     toml: bool,
     command: &dyn Fn(hooks::Hook) -> String,
@@ -1002,7 +1003,7 @@ fn hook_edits(
     let mut out = Vec::new();
     for &kind in hooks {
         let command = command(kind);
-        for &event in kind.events() {
+        for &event in kind.events(client) {
             let hook = hooks::handler(&command, kind.timeout_secs(event));
             out.push(if toml {
                 Edit::TomlHook { kind, event, hook }
@@ -1017,14 +1018,14 @@ fn hook_edits(
 /// The grade hook's mode for the file at `path`: the request's, or else the mode of the grade
 /// handlers installed there (report mode when there are none), so a rerun or doctor without
 /// `--fail-on` keeps it.
-fn fail_on_new(request: &Request, path: &Path, toml: bool) -> bool {
+fn fail_on_new(request: &Request, client: Client, path: &Path, toml: bool) -> bool {
     if let Some(fail_on_new) = request.fail_on_new {
         return fail_on_new;
     }
     let Some(text) = read_text(path) else {
         return false;
     };
-    hooks::Hook::Grade.events().iter().any(|event| {
+    hooks::Hook::Grade.events(client).iter().any(|event| {
         let found = if toml {
             toml_ops::find_hook(&text, event, hooks::GRADE_MARKER)
                 .ok()

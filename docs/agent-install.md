@@ -73,10 +73,11 @@ Copilot harness reads the workspace-root `.mcp.json` directly (owner ruling, 202
 - **`events`**: one `UserPromptSubmit` handler, `trellis events pending --hook-input`, ending
   with the marker `# trellis:events`. Its text doesn't change between Trellis versions, so
   Codex keeps trusting it.
-- **`grade`**: two handlers running the same `trellis hook grade --client <client>` command,
+- **`grade`**: handlers running the same `trellis hook grade --client <client>` command,
   ending with `# trellis:grade`. The `UserPromptSubmit` one records where the turn started
   (timeout 10 s); the `Stop` one grades the turn (timeout 45 s: its default 30 s wait plus
-  15 s). See [Grade each turn](quickstart.md#grade-each-turn).
+  15 s). For Claude Code, `SubagentStart` (10 s) and `SubagentStop` (45 s) do the same for
+  each subagent's own turn. See [Grade each turn](quickstart.md#grade-each-turn).
   - `--fail-on new` makes it block a stop, once per distinct result, when the turn added a
     deviation; `--fail-on none` switches back to reporting only. It needs the grade hook in
     `--hooks`. Without `--fail-on`, a rerun keeps the mode the installed hook has.
@@ -105,7 +106,7 @@ in the checkout you open. `trellis doctor` can't check that.
 - **Claude Code:** start `claude` in the checkout and approve the `trellis` server from
   `.mcp.json`.
 - **Codex:** trust the project, since Codex reads `.codex/` only in trusted projects, and
-  trust each new or changed hook in `/hooks`. The grade hook has two handlers to trust.
+  trust each new or changed hook in `/hooks`. The grade hook has two handlers to trust in Codex.
 
 ## The managed block
 

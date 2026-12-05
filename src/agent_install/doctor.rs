@@ -91,8 +91,8 @@ fn client_report(
             && matches!(item.state, ItemState::Current | ItemState::Different)
     });
     let mut notes: Vec<String> = Vec::new();
-    // A hook install didn't ask for is absent, not stale; a grade hook with only one of its
-    // two handlers can't grade, so the missing one is stale.
+    // A hook install didn't ask for is absent, not stale; a grade hook with only some of its
+    // handlers can't grade every turn, so a missing one is stale.
     let grade = |present: bool| {
         items.iter().any(|item| {
             item.kind == ItemKind::Hook
@@ -161,7 +161,7 @@ fn client_report(
         }
         if grade_partial {
             notes.push(
-                "the grade hook needs both its UserPromptSubmit and Stop handlers; trellis install --hooks grade adds the missing one".into(),
+                "the grade hook needs all its handlers (UserPromptSubmit and Stop, and for Claude Code SubagentStart and SubagentStop); trellis install --hooks grade adds the missing ones".into(),
             );
         }
         if scope == Scope::Global {

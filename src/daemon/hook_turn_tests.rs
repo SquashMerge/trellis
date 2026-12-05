@@ -35,7 +35,9 @@ fn hook_input_reads_required_and_optional_fields_within_its_bounds() {
     assert_eq!((codex.agent, codex.cwd), (None, None));
     assert!(!codex.stop_hook_active);
     assert_eq!(Phase::of_event(&codex.event), Some(Phase::Begin));
-    assert_eq!(Phase::of_event("SubagentStop"), None);
+    assert_eq!(Phase::of_event("SubagentStart"), Some(Phase::Begin));
+    assert_eq!(Phase::of_event("SubagentStop"), Some(Phase::Grade));
+    assert_eq!(Phase::of_event("PreToolUse"), None);
     let subagent =
         input(r#"{"session_id":"s","hook_event_name":"Stop","agent_id":"a-1"}"#).unwrap();
     assert_eq!(subagent.agent.as_deref(), Some("a-1"));
@@ -71,6 +73,52 @@ fn hook_input_reads_required_and_optional_fields_within_its_bounds() {
     ] {
         assert_eq!(input(&invalid), None, "{invalid:.60}");
     }
+}
+
+/// Part 3 (Q6): Claude Code's `SubagentStart` and `SubagentStop` are a subagent's begin and
+/// grade, keyed by its `agent_id` with no turn ID; without an `agent_id`, or from Codex, they
+/// are `invalid_input`. The main agent's turn keeps its turn ID.
+#[test]
+fn subagent_events_are_keyed_by_their_agent() {
+    let wait = Duration::from_secs(30);
+    let read = |event: &str, agent: Option<&str>| {
+        let mut value = json!({"session_id": "s", "hook_event_name": event, "prompt_id": "p"});
+        if let Some(agent) = agent {
+            value["agent_id"] = json!(agent);
+        }
+        input(&value.to_string()).unwrap()
+    };
+    let start = turn_args(&read("SubagentStart", Some("a-1")), Client::Claude, wait).unwrap();
+    assert_eq!(
+        start,
+        TurnArgs {
+            phase: Phase::Begin,
+            session: "s".into(),
+            turn: None,
+            agent: Some("a-1".into()),
+            wait: BEGIN_BOUND,
+        }
+    );
+    let stop = turn_args(&read("SubagentStop", Some("a-1")), Client::Claude, wait).unwrap();
+    assert_eq!(
+        (stop.phase, stop.turn, stop.wait),
+        (Phase::Grade, None, wait)
+    );
+    assert_eq!(stop.agent.as_deref(), Some("a-1"));
+    for (event, agent, client) in [
+        ("SubagentStart", None, Client::Claude),
+        ("SubagentStop", None, Client::Claude),
+        ("SubagentStop", Some("a-1"), Client::Codex),
+        ("PreToolUse", None, Client::Claude),
+    ] {
+        assert_eq!(
+            turn_args(&read(event, agent), client, wait),
+            None,
+            "{event}"
+        );
+    }
+    let main = turn_args(&read("Stop", None), Client::Codex, wait).unwrap();
+    assert_eq!((main.turn.as_deref(), main.agent), (Some("p"), None));
 }
 
 /// The daemon operation's arguments are closed and bounded, and the daemon's own budget
@@ -130,14 +178,18 @@ fn begin(
     now: Instant,
 ) -> u64 {
     let ticket = baselines.start(key(session), now);
-    assert!(baselines.begin(
-        &key(session),
-        ticket,
-        turn.map(str::to_owned),
-        pin(at),
-        None,
-        now
-    ));
+    assert_eq!(
+        baselines.begin(
+            &key(session),
+            ticket,
+            turn.map(str::to_owned),
+            pin(at),
+            None,
+            None,
+            now
+        ),
+        Some(false)
+    );
     ticket
 }
 
@@ -201,7 +253,11 @@ fn status_counts_a_checkouts_live_baselines_and_its_newest_grade() {
     let mut elsewhere = key("d");
     elsewhere.checkout = "other".into();
     let ticket = baselines.start(elsewhere.clone(), start);
-    assert!(baselines.begin(&elsewhere, ticket, None, pin(3), None, start));
+    assert!(
+        baselines
+            .begin(&elsewhere, ticket, None, pin(3), None, None, start)
+            .is_some()
+    );
     assert_eq!(baselines.status(&checkout, start), (2, None));
     let graded = start + Duration::from_secs(5);
     assert!(baselines.baseline(&key("a"), Some("p1"), graded).is_some());
@@ -231,9 +287,16 @@ fn a_begin_that_does_not_record_leaves_no_baseline() {
 
     let earlier = baselines.start(key("s"), now);
     let later = baselines.start(key("s"), now);
-    assert!(!baselines.begin(&key("s"), earlier, None, pin(4), None, now));
+    assert_eq!(
+        baselines.begin(&key("s"), earlier, None, pin(4), None, None, now),
+        None
+    );
     assert_eq!(baselines.baseline(&key("s"), None, now), None);
-    assert!(baselines.begin(&key("s"), later, None, pin(5), None, now));
+    assert!(
+        baselines
+            .begin(&key("s"), later, None, pin(5), None, None, now)
+            .is_some()
+    );
     assert_eq!(
         baselines.baseline(&key("s"), None, now).unwrap().pin,
         pin(5)
