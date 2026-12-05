@@ -3,7 +3,7 @@
 - **Issue:** [#1375](https://github.com/SquashMerge/trellis/issues/1375)
 - **Owner ruling:** the #1375 design note, approved by the owner on 2026-12-04, §3.4 and recommendations 3, 4 and 6: a turn baseline borrows the turn start's result from the Architecture owner rather than holding its revision, which leaves the index's retention and the #1373 ruling unchanged; a cap of 4 borrowed results across the daemon once a result's resident size is measured; and Claude Code's `SubagentStart`/`SubagentStop` grade a subagent's own turn. This is part 3 of 3.
 - **Date:** 2026-12-04
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-04 approval of the #1375 design note (Q3 borrowed turn-start result in part 3, Q4 cap, Q6 subagents), with the generation guard confirmed in Prime's source review.
 - **Amends:** [One computation per revision (#556)](../../architecture-view.md#one-computation-per-revision-556), [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 [Part 1](../mcp-readonly-pilot-contract/1375-turn-grading-hook.md) kept only the turn start's
