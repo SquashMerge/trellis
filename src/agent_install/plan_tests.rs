@@ -1484,6 +1484,20 @@ fn the_grade_mode_comes_from_the_commands_words() {
         let command = format!("trellis hook grade --client codex {args} # trellis:grade");
         assert_eq!(mode(&command), Some(expected), "{command}");
     }
+    // Only spaces and tabs separate words, as the default IFS does: a non-ASCII space in an
+    // unquoted path is part of the word, so the text around it is no option.
+    for space in ['\u{a0}', '\u{2003}', '\u{3000}'] {
+        let command = format!(
+            "trellis hook grade --client codex --workspace /work/a{space}--fail-on=new{space}b # trellis:grade"
+        );
+        assert_eq!(mode(&command), Some(false), "{command:?}");
+        let command = format!("trellis hook grade --fail-on{space}new # trellis:grade");
+        assert_eq!(mode(&command), Some(false), "{command:?}");
+    }
+    assert_eq!(
+        hooks::shell_words("a\tb \u{a0}c").unwrap(),
+        ["a", "b", "\u{a0}c"]
+    );
     for (command, expected) in [
         ("2>x b", vec!["b"]),
         ("\"2\">x b", vec!["2", "b"]),
