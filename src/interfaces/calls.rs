@@ -1306,6 +1306,7 @@ fn router() -> Router {
             &shot,
             &[],
             &Default::default(),
+            &crate::interfaces::rust_crates_for_tests(&shot),
             &mut Work::new(usize::MAX),
             None,
             None,
