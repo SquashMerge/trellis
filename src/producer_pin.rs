@@ -718,6 +718,22 @@ mod tests {
         assert!(!delta_qualified(&pinned_producer_by_id("pyrefly").unwrap()));
     }
 
+    /// A driver change ships only with a new harness record (#1547): scip-java's delta mode names
+    /// the driver compiled into this build and the pin's own launcher, with a passed
+    /// qualification.
+    #[test]
+    fn the_scip_java_delta_mode_names_the_compiled_driver() {
+        let pin = pinned_producer_by_id("scip-java").unwrap();
+        let mode = java_delta_mode(&pin).expect("scip-java records a delta mode");
+        assert_eq!(
+            mode.driver_sha256, JAVA_DRIVER_SHA256,
+            "the resident Java driver changed: re-run tools/resident-java/harness.py and record its result"
+        );
+        assert_eq!(mode.launcher_sha256, pin.executable_hash);
+        assert_eq!(mode.qualification.result, "passed");
+        assert!(java_delta_qualified(&pin));
+    }
+
     /// A native driver change ships only with a new harness record (#1419 A4, #1508 A4): a
     /// recorded delta mode names this checkout's driver sources and the pin's engine, with a
     /// passed qualification and a hash for each target it qualifies.
