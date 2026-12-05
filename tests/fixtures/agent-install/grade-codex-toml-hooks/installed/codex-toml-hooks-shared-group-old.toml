@@ -1,0 +1,19 @@
+model = "gpt-5"
+
+[hooks]
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "echo hi"
+
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "/old/trellis events pending --session x || true # trellis:events"
+timeout = 10
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "/opt/trellis/bin/trellis hook grade --client codex --fail-on new 2>/dev/null || true # trellis:grade"
+timeout = 45

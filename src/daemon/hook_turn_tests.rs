@@ -178,6 +178,35 @@ fn baselines_match_turns_expire_evict_and_suppress_repeats() {
     assert!(baselines.baseline(&key("new"), None, at).is_some());
 }
 
+/// `trellis doctor`'s status (#1375): the checkout's live baselines and its newest grade, read
+/// without expiring anything.
+#[test]
+fn status_counts_a_checkouts_live_baselines_and_its_newest_grade() {
+    let start = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    assert_eq!(baselines.status("root", start), (0, None));
+    baselines.begin(key("a"), Some("p1".into()), pin(3), None, start);
+    baselines.begin(key("b"), Some("p1".into()), pin(3), None, start);
+    let mut elsewhere = key("c");
+    elsewhere.checkout = "other".into();
+    baselines.begin(elsewhere, None, pin(3), None, start);
+    assert_eq!(baselines.status(&key("a").checkout, start), (2, None));
+    let graded = start + Duration::from_secs(5);
+    assert!(baselines.baseline(&key("a"), Some("p1"), graded).is_some());
+    let now = graded + Duration::from_secs(7);
+    assert_eq!(
+        baselines.status(&key("a").checkout, now),
+        (2, Some(Duration::from_secs(7)))
+    );
+    // Past its idle expiry a baseline no longer counts, though nothing was swept.
+    let late = start + BASELINE_IDLE;
+    assert_eq!(
+        baselines.status(&key("a").checkout, late),
+        (1, Some(late - graded))
+    );
+    assert_eq!(baselines.len(), 3);
+}
+
 /// A canned #1373 diff payload with `new`, `fixed` and `unconfirmed` rows.
 fn diff(new: Vec<Value>, fixed: Vec<Value>, unconfirmed: usize, exceptions: usize) -> Value {
     json!({

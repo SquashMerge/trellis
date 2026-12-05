@@ -1,7 +1,8 @@
 //! `trellis install`, `trellis uninstall` and `trellis doctor` (#1378): set up coding agents to
 //! use Trellis. For each chosen client this registers the MCP server in the client's own
 //! config format, writes a managed usage block into its instruction file and, with
-//! `--hooks`, installs #1463's events hook (Claude Code and Codex only).
+//! `--hooks`, installs #1463's events hook and #1375's grade hook (Claude Code and Codex
+//! only).
 //!
 //! The planner is a pure function of the environment value [`Env`], the [`Request`] and the
 //! files it reads: every client path is derived from [`Env`], never from a home lookup here.
@@ -174,8 +175,11 @@ pub struct Request {
     pub action: Action,
     pub scope: Scope,
     pub clients: Vec<Client>,
-    /// Install the events hook where the client has one. Uninstall always removes hooks.
-    pub hooks: bool,
+    /// The hooks to install where the client has hooks. Uninstall always removes them all.
+    pub hooks: Vec<hooks::Hook>,
+    /// Whether the grade hook blocks a stop on a new deviation (`--fail-on new`); `None`
+    /// keeps the mode the installed grade hook has, and is report mode when there is none.
+    pub fail_on_new: Option<bool>,
     /// The checkout (resolved). Required in project scope.
     pub checkout: Option<PathBuf>,
     /// The `trellis` executable to register (absolute).
@@ -214,6 +218,16 @@ pub struct Item {
     /// The executable the entry registers, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// A hook handler's hook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook: Option<hooks::Hook>,
+    /// A hook handler's client event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<&'static str>,
+    /// A grade handler's mode as planned: `new` or `none`. When the handler is current, it
+    /// is the installed handler's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_on: Option<&'static str>,
 }
 
 /// A client CLI command the plan runs (only `claude mcp`, for Claude Code's user scope).
@@ -279,10 +293,18 @@ enum Edit {
     TomlServer { command: String, args: Vec<String> },
     /// The `tools` block.
     Block { content: String },
-    /// The events hook in a JSON settings or `hooks.json` file.
-    JsonHook { hook: Value },
-    /// The events hook in TOML `[[hooks.UserPromptSubmit]]`.
-    TomlHook { hook: Value },
+    /// A hook's handler on `event` in a JSON settings or `hooks.json` file.
+    JsonHook {
+        kind: hooks::Hook,
+        event: &'static str,
+        hook: Value,
+    },
+    /// A hook's handler on `event` in TOML `[[hooks.<event>]]`.
+    TomlHook {
+        kind: hooks::Hook,
+        event: &'static str,
+        hook: Value,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,16 +376,33 @@ impl Edit {
                     (state, None)
                 }
             },
-            Edit::JsonHook { hook } => {
-                let found = hooks::json_hook(&json_text_value(text)?, hooks::EVENTS_MARKER);
+            Edit::JsonHook { kind, event, hook } => {
+                let found = hooks::json_hook(&json_text_value(text)?, event, kind.marker());
                 (compare(found, hook), None)
             }
-            Edit::TomlHook { hook } => {
-                let found = toml_ops::find_hook(text, hooks::EVENT, hooks::EVENTS_MARKER)?
+            Edit::TomlHook { kind, event, hook } => {
+                let found = toml_ops::find_hook(text, event, kind.marker())?
                     .map(|(_, handler, group)| group["hooks"][handler].clone());
                 (compare(found, hook), None)
             }
         })
+    }
+
+    /// A hook handler's hook, event and, for the grade hook, mode.
+    fn hook(&self) -> Option<(hooks::Hook, &'static str, Option<&'static str>)> {
+        match self {
+            Edit::JsonHook { kind, event, hook } | Edit::TomlHook { kind, event, hook } => {
+                let fail_on = (*kind == hooks::Hook::Grade).then(|| {
+                    if hooks::fails_on_new(hook) {
+                        "new"
+                    } else {
+                        "none"
+                    }
+                });
+                Some((*kind, event, fail_on))
+            }
+            _ => None,
+        }
     }
 
     fn install(&self, text: &str) -> Result<String, String> {
@@ -383,11 +422,11 @@ impl Edit {
             Edit::RemoveJsonServer { container } => remove_json_server(text, container),
             Edit::TomlServer { command, args } => toml_ops::set_server(text, command, args),
             Edit::Block { content } => block::upsert(text, block::TOOLS, content),
-            Edit::JsonHook { hook } => {
-                hooks::set_json(&json_base(text), hooks::EVENTS_MARKER, hook)
+            Edit::JsonHook { kind, event, hook } => {
+                hooks::set_json(&json_base(text), event, kind.marker(), hook)
             }
-            Edit::TomlHook { hook } => {
-                toml_ops::set_hook(text, hooks::EVENT, hooks::EVENTS_MARKER, hook)
+            Edit::TomlHook { kind, event, hook } => {
+                toml_ops::set_hook(text, event, kind.marker(), hook)
             }
         }
     }
@@ -399,15 +438,13 @@ impl Edit {
             }
             Edit::TomlServer { .. } => toml_ops::remove_server(text),
             Edit::Block { .. } => block::remove(text, block::TOOLS),
-            Edit::JsonHook { .. } => {
-                if hooks::json_hook(&json_text_value(text)?, hooks::EVENTS_MARKER).is_none() {
+            Edit::JsonHook { kind, event, .. } => {
+                if hooks::json_hook(&json_text_value(text)?, event, kind.marker()).is_none() {
                     return Ok(text.to_owned());
                 }
-                hooks::remove_json(text, hooks::EVENTS_MARKER)
+                hooks::remove_json(text, event, kind.marker())
             }
-            Edit::TomlHook { .. } => {
-                toml_ops::remove_hook(text, hooks::EVENT, hooks::EVENTS_MARKER)
-            }
+            Edit::TomlHook { kind, event, .. } => toml_ops::remove_hook(text, event, kind.marker()),
         }
     }
 }
@@ -731,7 +768,11 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
         edit,
     };
     let mut out = Vec::new();
-    let hooks_wanted = request.action == Action::Uninstall || request.hooks;
+    // Uninstall removes every hook, whatever it was asked.
+    let hook_list: Vec<hooks::Hook> = match request.action {
+        Action::Install => request.hooks.clone(),
+        Action::Uninstall => hooks::Hook::ALL.to_vec(),
+    };
     match (client, layout.scope) {
         (Client::Claude, Scope::Project) => {
             let checkout = layout.checkout.unwrap_or(Path::new("/"));
@@ -768,16 +809,20 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                     out.push(want(ItemKind::Instructions, rules, block.clone()));
                 }
             }
-            if hooks_wanted {
-                let command =
-                    hooks::events_command(&request.trellis, hooks::Workspace::Path(checkout));
-                out.push(want(
-                    ItemKind::Hook,
-                    layout.project(".claude/settings.local.json"),
-                    Edit::JsonHook {
-                        hook: hooks::handler(&command),
-                    },
-                ));
+            let settings = layout.project(".claude/settings.local.json");
+            let fail_on_new = fail_on_new(request, &settings, false);
+            for edit in hook_edits(&hook_list, false, &|hook| match hook {
+                hooks::Hook::Events => {
+                    hooks::events_command(&request.trellis, hooks::Workspace::Path(checkout))
+                }
+                hooks::Hook::Grade => hooks::grade_command(
+                    &request.trellis,
+                    client,
+                    hooks::Workspace::Path(checkout),
+                    fail_on_new,
+                ),
+            }) {
+                out.push(want(ItemKind::Hook, settings.clone(), edit));
             }
         }
         (Client::Claude, Scope::Global) => {
@@ -786,18 +831,16 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 layout.env.home.join(".claude/rules/trellis.md"),
                 block.clone(),
             ));
-            if hooks_wanted {
-                let command = hooks::events_command(
-                    &request.trellis,
-                    hooks::Workspace::Expression("\"$CLAUDE_PROJECT_DIR\""),
-                );
-                out.push(want(
-                    ItemKind::Hook,
-                    layout.env.home.join(".claude/settings.json"),
-                    Edit::JsonHook {
-                        hook: hooks::handler(&command),
-                    },
-                ));
+            let settings = layout.env.home.join(".claude/settings.json");
+            let fail_on_new = fail_on_new(request, &settings, false);
+            let workspace = || hooks::Workspace::Expression("\"$CLAUDE_PROJECT_DIR\"");
+            for edit in hook_edits(&hook_list, false, &|hook| match hook {
+                hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
+                hooks::Hook::Grade => {
+                    hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
+                }
+            }) {
+                out.push(want(ItemKind::Hook, settings.clone(), edit));
             }
         }
         (Client::Codex, scope) => {
@@ -819,30 +862,37 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 Scope::Global => layout.env.codex_home.join("AGENTS.md"),
             };
             out.push(want(ItemKind::Instructions, agents, block.clone()));
-            if hooks_wanted {
-                let workspace = match layout.checkout {
+            if !hook_list.is_empty() {
+                let workspace = || match layout.checkout {
                     Some(checkout) if project => hooks::Workspace::Path(checkout),
                     _ => hooks::Workspace::Cwd,
                 };
-                let hook = hooks::handler(&hooks::events_command(&request.trellis, workspace));
                 let toml_layer = read_text(&config)
                     .and_then(|text| toml_ops::has_hooks(&text).ok())
                     .unwrap_or(false);
-                // A layer that declares hooks in config.toml gets the hook there, since Codex
+                let hooks_json = dir.join("hooks.json");
+                let fail_on_new = if toml_layer {
+                    fail_on_new(request, &config, true)
+                } else {
+                    fail_on_new(request, &hooks_json, false)
+                };
+                let command = |hook| match hook {
+                    hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
+                    hooks::Hook::Grade => {
+                        hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
+                    }
+                };
+                // A layer that declares hooks in config.toml gets the hooks there, since Codex
                 // warns when one layer mixes both formats. Uninstall looks in both.
                 if toml_layer || request.action == Action::Uninstall {
-                    out.push(want(
-                        ItemKind::Hook,
-                        config,
-                        Edit::TomlHook { hook: hook.clone() },
-                    ));
+                    for edit in hook_edits(&hook_list, true, &command) {
+                        out.push(want(ItemKind::Hook, config.clone(), edit));
+                    }
                 }
                 if !toml_layer || request.action == Action::Uninstall {
-                    out.push(want(
-                        ItemKind::Hook,
-                        dir.join("hooks.json"),
-                        Edit::JsonHook { hook },
-                    ));
+                    for edit in hook_edits(&hook_list, false, &command) {
+                        out.push(want(ItemKind::Hook, hooks_json.clone(), edit));
+                    }
                 }
             }
         }
@@ -940,6 +990,53 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
         (Client::Cursor | Client::Copilot, Scope::Global) => {}
     }
     out
+}
+
+/// The handlers of `hooks`, each hook's on every one of its events, in TOML or JSON, with the
+/// command `command` gives each hook.
+fn hook_edits(
+    hooks: &[hooks::Hook],
+    toml: bool,
+    command: &dyn Fn(hooks::Hook) -> String,
+) -> Vec<Edit> {
+    let mut out = Vec::new();
+    for &kind in hooks {
+        let command = command(kind);
+        for &event in kind.events() {
+            let hook = hooks::handler(&command, kind.timeout_secs(event));
+            out.push(if toml {
+                Edit::TomlHook { kind, event, hook }
+            } else {
+                Edit::JsonHook { kind, event, hook }
+            });
+        }
+    }
+    out
+}
+
+/// The grade hook's mode for the file at `path`: the request's, or else the mode of the grade
+/// handlers installed there (report mode when there are none), so a rerun or doctor without
+/// `--fail-on` keeps it.
+fn fail_on_new(request: &Request, path: &Path, toml: bool) -> bool {
+    if let Some(fail_on_new) = request.fail_on_new {
+        return fail_on_new;
+    }
+    let Some(text) = read_text(path) else {
+        return false;
+    };
+    hooks::Hook::Grade.events().iter().any(|event| {
+        let found = if toml {
+            toml_ops::find_hook(&text, event, hooks::GRADE_MARKER)
+                .ok()
+                .flatten()
+                .map(|(_, handler, group)| group["hooks"][handler].clone())
+        } else {
+            json_text_value(&text)
+                .ok()
+                .and_then(|value| hooks::json_hook(&value, event, hooks::GRADE_MARKER))
+        };
+        found.is_some_and(|handler| hooks::fails_on_new(&handler))
+    })
 }
 
 /// A scope's OpenCode config files, the one OpenCode merges last (highest precedence) first:
@@ -1078,6 +1175,9 @@ fn claude_user_mcp(env: &Env, request: &Request, plan: &mut Plan) {
         path: env.home.join(".claude.json"),
         state,
         command: found.ok().flatten().as_ref().and_then(registered_command),
+        hook: None,
+        event: None,
+        fail_on: None,
     });
     let program = env.which("claude");
     let command = |argv: &[&str]| ClientCommand {
@@ -1182,7 +1282,8 @@ fn shared_block_kept(layout: &Layout, request: &Request, path: &Path) -> bool {
     let probe = Request {
         action: Action::Uninstall,
         clients: others.clone(),
-        hooks: false,
+        hooks: Vec::new(),
+        fail_on_new: None,
         ..request.clone()
     };
     let mut scratch = Plan::default();
@@ -1274,12 +1375,16 @@ fn plan_file(
         let legacy_absent =
             matches!(want.edit, Edit::RemoveJsonServer { .. }) && state == ItemState::Absent;
         if !legacy_absent {
+            let hook = want.edit.hook();
             plan.items.push(Item {
                 client: want.client,
                 kind: want.kind,
                 path: path.to_owned(),
                 state,
                 command,
+                hook: hook.map(|(hook, _, _)| hook),
+                event: hook.map(|(_, event, _)| event),
+                fail_on: hook.and_then(|(_, _, fail_on)| fail_on),
             });
         }
         text = match request.action {
@@ -1447,7 +1552,7 @@ pub fn installed(env: &Env, request: &Request) -> Vec<Client> {
     let probe = Request {
         action: Action::Uninstall,
         clients: Client::ALL.to_vec(),
-        hooks: true,
+        hooks: hooks::Hook::ALL.to_vec(),
         ..request.clone()
     };
     let plan = plan(env, &probe);
@@ -1562,6 +1667,7 @@ pub fn plan_json(request: &Request, plan: &Plan) -> Value {
         "agents": request.clients,
         "trellis": request.trellis,
         "hooks": request.hooks,
+        "failOn": request.fail_on_new.map(|new| if new { "new" } else { "none" }),
         "files": files,
         "commands": plan.commands,
         "items": plan.items,

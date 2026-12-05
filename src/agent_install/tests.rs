@@ -33,10 +33,31 @@ fn kinds() -> Vec<FixtureKind> {
     let stdio = json!({"type": "stdio", "command": trellis, "args": args()});
     let mut opencode = vec![trellis.clone()];
     opencode.extend(args());
-    let hook = hooks::handler(&hooks::events_command(
-        Path::new(TRELLIS),
-        hooks::Workspace::Path(Path::new(CHECKOUT)),
-    ));
+    let hook = hooks::handler(
+        &hooks::events_command(
+            Path::new(TRELLIS),
+            hooks::Workspace::Path(Path::new(CHECKOUT)),
+        ),
+        hooks::TIMEOUT_SECS,
+    );
+    let grade = hooks::handler(
+        &hooks::grade_command(
+            Path::new(TRELLIS),
+            Client::Claude,
+            hooks::Workspace::Path(Path::new(CHECKOUT)),
+            false,
+        ),
+        hooks::GRADE_STOP_TIMEOUT_SECS,
+    );
+    let grade_codex = hooks::handler(
+        &hooks::grade_command(
+            Path::new(TRELLIS),
+            Client::Codex,
+            hooks::Workspace::Cwd,
+            true,
+        ),
+        hooks::GRADE_STOP_TIMEOUT_SECS,
+    );
     vec![
         FixtureKind {
             dir: "mcp-json",
@@ -65,7 +86,11 @@ fn kinds() -> Vec<FixtureKind> {
         FixtureKind {
             dir: "hooks-json",
             also: &[],
-            edit: Edit::JsonHook { hook: hook.clone() },
+            edit: Edit::JsonHook {
+                kind: hooks::Hook::Events,
+                event: "UserPromptSubmit",
+                hook: hook.clone(),
+            },
         },
         FixtureKind {
             dir: "codex-toml",
@@ -78,7 +103,31 @@ fn kinds() -> Vec<FixtureKind> {
         FixtureKind {
             dir: "codex-toml-hooks",
             also: &[],
-            edit: Edit::TomlHook { hook: hook.clone() },
+            edit: Edit::TomlHook {
+                kind: hooks::Hook::Events,
+                event: "UserPromptSubmit",
+                hook: hook.clone(),
+            },
+        },
+        // #1375: the grade hook's stop handler, over the same inputs, beside a user's own
+        // `Stop` groups.
+        FixtureKind {
+            dir: "grade-hooks-json",
+            also: &["hooks-json"],
+            edit: Edit::JsonHook {
+                kind: hooks::Hook::Grade,
+                event: "Stop",
+                hook: grade,
+            },
+        },
+        FixtureKind {
+            dir: "grade-codex-toml-hooks",
+            also: &["codex-toml-hooks"],
+            edit: Edit::TomlHook {
+                kind: hooks::Hook::Grade,
+                event: "Stop",
+                hook: grade_codex,
+            },
         },
         FixtureKind {
             dir: "agents-md",
@@ -151,7 +200,7 @@ fn with_entry(edit: &Edit, mut value: Value) -> Value {
                 .unwrap()
                 .insert("trellis".into(), toml_ops::server_value(command, args));
         }
-        Edit::JsonHook { hook } => {
+        Edit::JsonHook { kind, event, hook } => {
             let groups = value
                 .as_object_mut()
                 .unwrap()
@@ -159,22 +208,22 @@ fn with_entry(edit: &Edit, mut value: Value) -> Value {
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .unwrap()
-                .entry(hooks::EVENT)
+                .entry(*event)
                 .or_insert_with(|| json!([]));
             let list = groups.as_array_mut().unwrap();
-            match hooks::find(list, hooks::EVENTS_MARKER) {
+            match hooks::find(list, kind.marker()) {
                 Some((group, handler)) => list[group]["hooks"][handler] = hook.clone(),
                 None => list.push(json!({"hooks": [hook]})),
             }
         }
-        Edit::TomlHook { hook } => {
+        Edit::TomlHook { kind, event, hook } => {
             let groups = value["hooks"]
                 .as_object_mut()
                 .unwrap()
-                .entry(hooks::EVENT)
+                .entry(*event)
                 .or_insert_with(|| json!([]));
             let list = groups.as_array_mut().unwrap();
-            match hooks::find(list, hooks::EVENTS_MARKER) {
+            match hooks::find(list, kind.marker()) {
                 Some((group, handler)) => list[group]["hooks"][handler] = hook.clone(),
                 None => list.push(json!({"hooks": [hook]})),
             }

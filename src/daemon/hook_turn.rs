@@ -384,6 +384,8 @@ pub struct Baseline {
     /// The digest of the last result reported this turn.
     pub last_reported: Option<String>,
     last_used: Instant,
+    /// When the turn was last graded, if it was.
+    graded: Option<Instant>,
 }
 
 /// The daemon's turn baselines, by [`TurnKey`].
@@ -423,11 +425,13 @@ impl TurnBaselines {
                 rules_hash,
                 last_reported: None,
                 last_used: now,
+                graded: None,
             },
         );
     }
 
-    /// `key`'s baseline when it was recorded for `turn`, which marks it used at `now`.
+    /// `key`'s baseline when it was recorded for `turn`, which marks it used and graded at
+    /// `now`: only grade asks for a baseline.
     pub fn baseline(
         &mut self,
         key: &TurnKey,
@@ -440,6 +444,7 @@ impl TurnBaselines {
             .get_mut(key)
             .filter(|entry| entry.turn.as_deref() == turn)?;
         entry.last_used = now;
+        entry.graded = Some(now);
         Some(entry.clone())
     }
 
@@ -473,6 +478,24 @@ impl TurnBaselines {
     pub fn expire(&mut self, now: Instant) {
         self.entries
             .retain(|_, entry| now < entry.last_used + BASELINE_IDLE);
+    }
+
+    /// `trellis doctor` (#1375): how many live baselines `checkout` has, and how long before
+    /// `now` the most recently graded of them was graded. Read-only: nothing expires or moves.
+    pub fn status(&self, checkout: &str, now: Instant) -> (usize, Option<Duration>) {
+        let live: Vec<&Baseline> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                key.checkout == checkout && now < entry.last_used + BASELINE_IDLE
+            })
+            .map(|(_, entry)| entry)
+            .collect();
+        let newest = live.iter().filter_map(|entry| entry.graded).max();
+        (
+            live.len(),
+            newest.map(|at| now.saturating_duration_since(at)),
+        )
     }
 
     /// When the next baseline expires, if any is recorded.

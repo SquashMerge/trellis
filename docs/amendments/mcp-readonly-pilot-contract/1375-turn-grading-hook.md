@@ -113,5 +113,6 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   revision ends `baseline_released`; part 3 of #1375 keeps the turn start's rules result
   instead. Subagents in the same checkout are covered by the main agent's `Stop`;
   `SubagentStart`/`SubagentStop` are part 3.
-- **Not here.** `trellis install --hooks` will register the two handlers (part 2); until then
-  the [quickstart](../../quickstart.md#grade-each-turn) documents them by hand.
+- **Install.** `trellis install --hooks grade` registers the two handlers; see
+  [install writes the grade hook](../local-topology/1375-grade-hook-install.md). The
+  [quickstart](../../quickstart.md#grade-each-turn) also documents them by hand.
