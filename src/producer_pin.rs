@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(mode.qualification.result, "passed");
         assert!(delta_qualified(&pin));
         // Another reference pin records none.
-        assert!(!delta_qualified(&pinned_producer_by_id("pyrefly").unwrap()));
+        assert!(!delta_qualified(&pinned_producer_by_id("scip-java").unwrap()));
     }
 
     /// A native driver change ships only with a new harness record (#1419 A4, #1508 A4): a
