@@ -465,7 +465,8 @@ fn project_references_keep_scip_typescript_on_its_batch_command() {
 // --- rust-analyzer's driver (#1419) ---
 
 fn rust_driver() -> Driver {
-    Driver::RustAnalyzer {
+    Driver::Native {
+        kind: NativeDriver::RustAnalyzer,
         path: PathBuf::from("/opt/trellis/trellis-rust-analyzer-driver"),
         sha256: "d".repeat(64),
     }
@@ -478,9 +479,15 @@ fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analy
     let line = |sha: &str, version: &str| {
         json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
     };
-    check_rust_ready(&line(&sha, pinned), &sha, pinned).unwrap();
+    check_native_ready(
+        &line(&sha, pinned),
+        NativeDriver::RustAnalyzer,
+        &sha,
+        pinned,
+    )
+    .unwrap();
     let error = |line: &str| {
-        check_rust_ready(line, &sha, pinned)
+        check_native_ready(line, NativeDriver::RustAnalyzer, &sha, pinned)
             .unwrap_err()
             .to_string()
     };
@@ -654,21 +661,28 @@ fn a_copied_rust_driver_must_have_the_verified_hash() {
     fs::create_dir(&server).unwrap();
     prepare_dirs(
         &server,
-        &Driver::RustAnalyzer {
+        &Driver::Native {
+            kind: NativeDriver::RustAnalyzer,
             path: installed.clone(),
             sha256,
         },
     )
     .unwrap();
     assert_eq!(
-        fs::read(server.join("driver").join(RUST_DRIVER_FILE)).unwrap(),
+        fs::read(
+            server
+                .join("driver")
+                .join(NativeDriver::RustAnalyzer.file())
+        )
+        .unwrap(),
         b"driver bytes"
     );
     let other = scratch.path().join("other");
     fs::create_dir(&other).unwrap();
     let error = prepare_dirs(
         &other,
-        &Driver::RustAnalyzer {
+        &Driver::Native {
+            kind: NativeDriver::RustAnalyzer,
             path: installed,
             sha256: "0".repeat(64),
         },
@@ -695,7 +709,12 @@ fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
         json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
     };
     for target in &pin.target_pins {
-        let accepted = check_rust_ready(&line(&target.version), &sha, &target.version);
+        let accepted = check_native_ready(
+            &line(&target.version),
+            NativeDriver::RustAnalyzer,
+            &sha,
+            &target.version,
+        );
         assert!(accepted.is_ok(), "{}", target.target);
     }
     let other = pin
@@ -705,10 +724,158 @@ fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
         .find(|version| *version != pin.version);
     if let Some(other) = other {
         assert_eq!(
-            check_rust_ready(&line(&other), &sha, &pin.version)
-                .unwrap_err()
-                .to_string(),
+            check_native_ready(
+                &line(&other),
+                NativeDriver::RustAnalyzer,
+                &sha,
+                &pin.version
+            )
+            .unwrap_err()
+            .to_string(),
             "resident: rust-analyzer version mismatch"
         );
+    }
+}
+
+// --- Pyrefly's driver (#1508) ---
+
+fn pyrefly_driver() -> Driver {
+    Driver::Native {
+        kind: NativeDriver::Pyrefly,
+        path: PathBuf::from("/opt/trellis/trellis-pyrefly-driver"),
+        sha256: "e".repeat(64),
+    }
+}
+
+#[test]
+fn pyreflys_ready_line_names_the_verified_driver_and_the_pinned_pyrefly() {
+    let sha = "e".repeat(64);
+    let line = |value: Value| value.to_string();
+    let good = json!({"v": 1, "type": "ready", "driverSha256": sha, "pyrefly": "1.6.0-dev.2"});
+    let ready = check_native_ready(
+        &line(good.clone()),
+        NativeDriver::Pyrefly,
+        &sha,
+        "1.6.0-dev.2",
+    )
+    .unwrap();
+    assert_eq!(ready.engine, "1.6.0-dev.2");
+    let error = |value: Value| {
+        check_native_ready(&line(value), NativeDriver::Pyrefly, &sha, "1.6.0-dev.2")
+            .unwrap_err()
+            .to_string()
+    };
+    let mut other = good.clone();
+    other["pyrefly"] = json!("1.5.2");
+    assert_eq!(error(other), "resident: pyrefly version mismatch");
+    let mut other = good.clone();
+    other["driverSha256"] = json!("0".repeat(64));
+    assert_eq!(error(other), "resident: driver hash mismatch");
+    // rust-analyzer's ready line is not Pyrefly's, and nothing else may ride along.
+    assert_eq!(
+        error(json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": "1.6.0-dev.2"})),
+        "resident: malformed ready line"
+    );
+    let mut extra = good;
+    extra["files"] = json!(3);
+    assert_eq!(error(extra), "resident: malformed ready line");
+}
+
+#[test]
+fn pyreflys_replies_carry_its_version_and_echoed_hashes() {
+    let documents = json!([{"path": "pkg/a.py", "sha256": "a".repeat(64)}]);
+    let reply = json!({"v":1,"id":"u1","type":"done","mode":"delta","pyrefly":"1.6.0-dev.2","reemitted":["pkg/a.py","pkg/b.py"],"emitted":["pkg/a.py"],"documents":documents});
+    assert_eq!(
+        parse_reply(&reply.to_string(), "u1").unwrap(),
+        Reply::Delta {
+            engine: "1.6.0-dev.2".into(),
+            reemitted: BTreeSet::from(["pkg/a.py".to_owned(), "pkg/b.py".to_owned()]),
+            emitted: BTreeSet::from(["pkg/a.py".to_owned()]),
+            documents: Some(vec![("pkg/a.py".into(), "a".repeat(64))]),
+        }
+    );
+    let reload =
+        json!({"v":1,"id":"u1","type":"reload","reason":"config: pyproject.toml (pyproject.toml)"});
+    assert_eq!(
+        parse_reply(&reload.to_string(), "u1").unwrap(),
+        Reply::Reload {
+            reason: "config: pyproject.toml (pyproject.toml)".into()
+        }
+    );
+}
+
+/// Pyrefly's resident command is its driver with the batch command's `check` arguments after
+/// `--`, without the launcher, `check` and `--report-scip <output>`.
+#[test]
+fn pyreflys_check_arguments_are_the_batch_commands_without_its_output() {
+    let batch: Vec<String> = [
+        "/opt/bin/pyrefly",
+        "check",
+        "--config",
+        "pyproject.toml",
+        "--report-scip",
+        "{serverDir}/out/index.scip",
+        "--report-scip-project-name",
+        "app",
+        "--skip-interpreter-query",
+        "--site-package-path",
+        "/venv/lib/python3.12/site-packages",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(
+        pyrefly_check_args(&batch).unwrap(),
+        [
+            "--config",
+            "pyproject.toml",
+            "--report-scip-project-name",
+            "app",
+            "--skip-interpreter-query",
+            "--site-package-path",
+            "/venv/lib/python3.12/site-packages",
+        ]
+    );
+    let mut inline = batch.clone();
+    inline.splice(
+        4..6,
+        ["--report-scip={serverDir}/out/index.scip".to_owned()],
+    );
+    assert_eq!(
+        pyrefly_check_args(&inline).unwrap(),
+        pyrefly_check_args(&batch).unwrap()
+    );
+    let error = |argv: &[String]| pyrefly_check_args(argv).unwrap_err().to_string();
+    assert_eq!(
+        error(&batch[..4]),
+        "invalid_request: the Pyrefly batch command writes no SCIP"
+    );
+    assert_eq!(
+        error(&batch[..5]),
+        "invalid_request: `--report-scip` without its output"
+    );
+    let mut index = batch.clone();
+    index[1] = "index".into();
+    assert_eq!(
+        error(&index),
+        "invalid_request: the Pyrefly batch command is not `pyrefly check`"
+    );
+}
+
+#[test]
+fn pyreflys_driver_entry_and_stub_flag() {
+    let driver = pyrefly_driver();
+    assert!(driver.is_native());
+    assert_eq!(driver.native(), Some(NativeDriver::Pyrefly));
+    assert_eq!(driver.file(), "trellis-pyrefly-driver");
+    assert_eq!(runtime_entry(&driver).name, "trellis-pyrefly-driver");
+    assert_eq!(runtime_entry(&driver).sha256, "e".repeat(64));
+    for producer in ProducerName::ALL {
+        let expected = match producer {
+            ProducerName::RustAnalyzer => Some(NativeDriver::RustAnalyzer),
+            ProducerName::Pyrefly => Some(NativeDriver::Pyrefly),
+            ProducerName::ScipJava | ProducerName::ScipTypescript => None,
+        };
+        assert_eq!(NativeDriver::of(producer), expected, "{producer:?}");
+        assert_eq!(native_row(Target::Real(producer)), expected);
     }
 }

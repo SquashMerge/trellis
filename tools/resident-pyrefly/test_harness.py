@@ -1,0 +1,164 @@
+"""The resident Pyrefly harness fails closed (#1508): delta checks never pass on a missing
+comparison, a document whose admitted evidence changed outside a delta fails while a
+presentation-only change is recorded, the batch row's module roots and names are reproduced, and the edit
+generator gives valid, seeded steps. Run with
+`python3 -m unittest discover -s tools/resident-pyrefly -p 'test_*.py'`."""
+import ast
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+import edits  # noqa: E402
+import python_plan  # noqa: E402
+
+
+def varint(n):
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def field(number, payload):
+    return varint(number << 3 | 2) + varint(len(payload)) + payload
+
+
+def document(path, symbol="s", doc=None):
+    """A Document: its path and one symbol information, with documentation when given."""
+    info = field(1, symbol.encode()) + (field(3, doc.encode()) if doc else b"")
+    return field(1, path.encode()) + field(3, info)
+
+
+class CheckTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def artifact(self, documents):
+        path = self.dir / "out.scip"
+        path.write_bytes(field(1, b"") + b"".join(field(2, d) for d in documents))
+        return path
+
+    def corpus(self):
+        corpus = harness.Corpus.__new__(harness.Corpus)
+        corpus.name = "probe"
+        corpus.record = {"failures": []}
+        return corpus
+
+    def test_a_delta_never_passes_on_a_missing_comparison(self):
+        corpus = self.corpus()
+        cli = {"a.py": document("a.py"), "b.py": document("b.py")}
+        reply = {"artifact": self.artifact([cli["a.py"]]), "emitted": ["a.py", "b.py"], "reemitted": ["a.py", "b.py"]}
+        corpus.check_delta(reply, cli, cli, "step")
+        failures = corpus.record["failures"]
+        self.assertTrue(any("re-emitted without its output" in f for f in failures), failures)
+        self.assertTrue(any("the artifact holds" in f for f in failures), failures)
+
+    def test_inherited_presentation_is_recorded_and_evidence_fails(self):
+        base = {"a.py": document("a.py"), "b.py": document("b.py", doc="old")}
+        reply = {"artifact": self.artifact([base["a.py"]]), "emitted": ["a.py"], "reemitted": ["a.py"]}
+        # b.py's hover text changed in the CLI's output: presentation only (C3 a).
+        corpus = self.corpus()
+        counts = corpus.check_delta(reply, dict(base, **{"b.py": document("b.py", doc="new")}), base, "step")
+        self.assertEqual(corpus.record["failures"], [])
+        self.assertEqual(counts["presentationOnlyInherited"], ["b.py"])
+        self.assertEqual(counts["bytesEqual"], 1)
+        # b.py's symbol changed: the delta is not closed.
+        corpus = self.corpus()
+        corpus.check_delta(reply, dict(base, **{"b.py": document("b.py", symbol="t")}), base, "step")
+        self.assertTrue(any("b.py changed outside the delta" in f for f in corpus.record["failures"]))
+
+    def test_a_reemitted_document_passes_on_evidence_and_fails_otherwise(self):
+        cli = {"a.py": document("a.py", doc="cli")}
+        corpus = self.corpus()
+        reply = {"artifact": self.artifact([document("a.py", doc="driver")]), "emitted": ["a.py"],
+                 "reemitted": ["a.py"]}
+        counts = corpus.check_delta(reply, cli, cli, "step")
+        self.assertEqual((counts["bytesEqual"], counts["evidenceEqual"]), (0, 1))
+        corpus = self.corpus()
+        reply["artifact"] = self.artifact([document("a.py", symbol="other")])
+        corpus.check_delta(reply, cli, cli, "step")
+        self.assertTrue(corpus.record["failures"])
+
+
+class PlanTests(unittest.TestCase):
+    """The batch row's roots and module names, as `settings_tests` pins them for the plan."""
+
+    def names(self, paths, pyproject=None):
+        return python_plan.plan(paths, pyproject)[1]
+
+    def ambiguous(self, names, path):
+        return names.get(path) == python_plan.ambiguous_module_name(path) and "/" in names[path]
+
+    def test_module_names_never_alias_a_module(self):
+        found = self.names(["pkg/foo.bar.py", "pkg/foo/bar.py", "pkg/foo/__init__.py"])
+        self.assertTrue(self.ambiguous(found, "pkg/foo.bar.py"), found)
+        self.assertEqual(len(found), 1)
+        found = self.names(["a/b.c-d.py", "a/b/c-d.py"])
+        self.assertTrue(self.ambiguous(found, "a/b.c-d.py") and self.ambiguous(found, "a/b/c-d.py"))
+        found = self.names(["x-y.py", "x-y.pyi", "z-w.py", "z-w/__init__.py", "q-r/s.py", "2024/report.py"])
+        self.assertEqual((found["x-y.py"], found["x-y.pyi"]), ("x-y", "x-y"))
+        self.assertTrue(self.ambiguous(found, "z-w.py") and self.ambiguous(found, "z-w/__init__.py"))
+        self.assertEqual((found["q-r/s.py"], found["2024/report.py"]), ("q-r.s", "2024.report"))
+        found = self.names(["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py", "src/__init__.py", "src/my-tool/x.py"])
+        self.assertTrue(self.ambiguous(found, "src/pkg/a.py") and self.ambiguous(found, "pkg/a.py"))
+        self.assertNotIn("src/pkg/b.py", found)
+        self.assertEqual((found["src/__init__.py"], found["src/my-tool/x.py"]), ("src", "src.my-tool.x"))
+        found = self.names(["src/keep.py", "src/foo.bar.py", "foo/__init__.py", "foo/bar.py"])
+        self.assertTrue(self.ambiguous(found, "src/foo.bar.py"))
+        self.assertEqual(len(found), 1)
+        src = b'[tool.setuptools]\npackage-dir = { "" = "src" }\n'
+        found = self.names(["src/pkg/a.py", "pkg/a.py", "src/pkg/b.py"], src)
+        self.assertTrue(self.ambiguous(found, "src/pkg/a.py") and self.ambiguous(found, "pkg/a.py"))
+        self.assertNotIn("src/pkg/b.py", found)
+
+    def test_search_paths_are_the_declared_roots_then_src_then_the_checkout(self):
+        pyproject = (b'[tool.uv.workspace]\nmembers = ["plugins/x", "empty"]\n'
+                     b'[tool.setuptools]\npackage-dir = { "" = "src" }\n')
+        search, _ = python_plan.plan(["src/pkg/a.py", "plugins/x/m/b.py", "tools/c.py"], pyproject)
+        self.assertEqual(search, ["plugins/x", "src", "."])
+        layout = b'[project]\nname = "layout"\n'
+        self.assertEqual(python_plan.plan(["src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py"], layout)[0],
+                         ["src", "."])
+        self.assertEqual(python_plan.plan(["src/mod.py"], layout)[0], ["src", "."])
+        self.assertEqual(python_plan.plan(["src/__init__.py", "src/my-tool/x.py"], layout)[0], ["."])
+
+
+class CaptureTests(unittest.TestCase):
+    def test_the_corpus_copy_takes_the_root_inputs_trellis_captures(self):
+        import re
+        source = (Path(__file__).resolve().parents[2] / "src/capture_records.rs").read_text()
+        start = source.index("pub const ROOT_CONFIG_INPUTS")
+        block = source[start:source.index("];", start)]
+        self.assertEqual(harness.ROOT_CONFIGS, tuple(re.findall(r'^\s+"([^"]+)",', block, re.M)))
+        for name in ("pytest.ini", "tox.ini", "pyrefly.toml", ".pyrefly.toml", "mypy.ini"):
+            self.assertIn(name, harness.ROOT_CONFIGS)
+
+
+class EditTests(unittest.TestCase):
+    def test_generated_steps_are_seeded_unique_and_parse(self):
+        root = Path(tempfile.mkdtemp())
+        (root / "m.py").write_text(
+            'LIMIT = 3\n\n\ndef f(a: int, b: int = 1) -> int:\n    """Docs."""\n    return a + b\n\n\n'
+            "def g(x):\n    y = x\n    return y\n")
+        first = edits.generate(root, 6, 7)
+        self.assertEqual(first, edits.generate(root, 6, 7))
+        self.assertEqual(len({s["where"] for s in first}), len(first))
+        source = (root / "m.py").read_text()
+        for step in first:
+            (old, new), = step["replace"]["m.py"]
+            self.assertEqual(source.count(old), 1, step)
+            ast.parse(source.replace(old, new))
+            self.assertEqual(step["expect"], "delta")
+        self.assertTrue({"body", "signature-param", "module-constant-type"} <= {s["kind"] for s in first})
+        json.dumps(first)
+
+
+if __name__ == "__main__":
+    unittest.main()

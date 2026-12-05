@@ -1,0 +1,484 @@
+[
+ {
+  "id": "body",
+  "kind": "body",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "total = x + 1",
+     "total = x + 2"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "signature",
+  "kind": "signature",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "def make(x: int) -> int:",
+     "def make(x: int, y: int = 0) -> int:"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "signature-return",
+  "kind": "signature-return",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "def make(x: int) -> int:",
+     "def make(x: int) -> str:"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "class-base-removed",
+  "kind": "class-shape",
+  "replace": {
+   "pkg/models.py": [
+    [
+     "class Child(Base):",
+     "class Child:"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "method-added",
+  "kind": "class-shape",
+  "replace": {
+   "pkg/models.py": [
+    [
+     "    def stop(self) -> None:\n        pass",
+     "    def stop(self) -> None:\n        pass\n\n    def extra(self) -> int:\n        return 1"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "alias",
+  "kind": "alias",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "Alias = list[int]",
+     "Alias = dict[str, int]"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "dunder-all",
+  "kind": "dunder-all",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "\"infer\", \"helper\"]",
+     "\"infer\"]"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "reexport-removed",
+  "kind": "reexport",
+  "replace": {
+   "pkg/__init__.py": [
+    [
+     "from .models import Base, Child",
+     "from .models import Base"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "method-rename",
+  "kind": "rename",
+  "replace": {
+   "pkg/models.py": [
+    [
+     "    def run(self) -> str:\n        return \"base\"",
+     "    def execute(self) -> str:\n        return \"base\""
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "inferred-return",
+  "kind": "inferred-return",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "    return Thing()",
+     "    return \"inferred\""
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "cycle-body",
+  "kind": "cycle",
+  "replace": {
+   "cyc/a.py": [
+    [
+     "return {\"k\": 1}",
+     "return {\"k\": 2, \"j\": 3}"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "class-attr-annotated",
+  "kind": "class-shape",
+  "replace": {
+   "cyc/objs.py": [
+    [
+     "    items = []",
+     "    items: list[int] = []"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "reexport-retarget-same-type",
+  "kind": "adversarial",
+  "replace": {
+   "adv/hub.py": [
+    [
+     "from adv.base import ROOT_CONST, documented",
+     "from adv.other import ROOT_CONST\nfrom adv.base import documented"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "the writer resolves the re-export through another module's exports, which it does not record"
+ },
+ {
+  "id": "inherited-method-docstring",
+  "kind": "docstring",
+  "replace": {
+   "adv/base.py": [
+    [
+     "\"\"\"Root ping docs.\"\"\"",
+     "\"\"\"Root PING DOCS.\"\"\""
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "use.Leaf.ping and deep.Sub.ping inherit it in hover text: presentation only (C3 a)"
+ },
+ {
+  "id": "class-docstring",
+  "kind": "docstring",
+  "replace": {
+   "adv/base.py": [
+    [
+     "\"\"\"Root docs.\"\"\"",
+     "\"\"\"Changed root docs.\"\"\""
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "alias_cls = Root shows it in hover text: presentation only (C3 a)"
+ },
+ {
+  "id": "function-docstring",
+  "kind": "docstring",
+  "replace": {
+   "adv/base.py": [
+    [
+     "\"\"\"Original function docs.\"\"\"",
+     "\"\"\"Changed docs.\"\"\""
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "docstring-added",
+  "kind": "docstring",
+  "replace": {
+   "adv/base.py": [
+    [
+     "    def pong(self) -> int:\n        return 2",
+     "    def pong(self) -> int:\n        \"\"\"Root pong docs.\"\"\"\n        return 2"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "override-added-same-signature",
+  "kind": "adversarial",
+  "replace": {
+   "adv/base.py": [
+    [
+     "class Mid(Root):\n    pass",
+     "class Mid(Root):\n    def ping(self) -> int:\n        return 1"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "m.ping() and Leaf.ping's implementation move from Root#ping to Mid#ping"
+ },
+ {
+  "id": "field-added-same-type",
+  "kind": "adversarial",
+  "replace": {
+   "adv/base.py": [
+    [
+     "class Mid(Root):\n    pass",
+     "class Mid(Root):\n    size: int = 0"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "line-shift",
+  "kind": "adversarial",
+  "replace": {
+   "adv/base.py": [
+    [
+     "\"\"\"Bases for adversarial probes.\"\"\"\n",
+     "\"\"\"Bases for adversarial probes.\"\"\"\n# shifted\n# shifted\n"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "dataclass-field-inserted",
+  "kind": "adversarial",
+  "replace": {
+   "adv/base.py": [
+    [
+     "    x: int\n    y: int = 0",
+     "    x: int\n    z: int = 0\n    y: int = 0"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "keyword y= resolves through the synthesized __init__"
+ },
+ {
+  "id": "comment-only",
+  "kind": "comment",
+  "replace": {
+   "pkg/core.py": [
+    [
+     "\"\"\"Core module.\"\"\"",
+     "\"\"\"Core module.\"\"\"\n# a comment"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "src-layout-signature",
+  "kind": "src-layout",
+  "replace": {
+   "src/probe_src/core.py": [
+    [
+     "def scale(n: int) -> int:",
+     "def scale(n: int, k: int = 3) -> int:"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "a module rooted at the conventional src (--search-path src)"
+ },
+ {
+  "id": "src-layout-return",
+  "kind": "src-layout",
+  "replace": {
+   "src/probe_src/core.py": [
+    [
+     "def scale(n: int) -> int:",
+     "def scale(n: int) -> str:"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "below-src-unrooted",
+  "kind": "src-layout",
+  "replace": {
+   "src/my-tool/x.py": [
+    [
+     "VALUE = scale(2)",
+     "VALUE = scale(4)"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "a source below src that the src rule does not root: named from the checkout by --module-names"
+ },
+ {
+  "id": "ambiguous-identity",
+  "kind": "ambiguous",
+  "replace": {
+   "amb/foo.bar.py": [
+    [
+     "return \"dotted\"",
+     "return \"changed\""
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "amb/foo.bar.py meets the importable amb/foo/bar.py: its path-bound trellis-ambiguous identity"
+ },
+ {
+  "id": "ambiguous-sibling",
+  "kind": "ambiguous",
+  "replace": {
+   "amb/foo/bar.py": [
+    [
+     "def bar_value() -> int:",
+     "def bar_value() -> str:"
+    ]
+   ]
+  },
+  "expect": "delta",
+  "note": "the importable one keeps the module name; its user re-solves"
+ },
+ {
+  "id": "unimportable-tool",
+  "kind": "module-names",
+  "replace": {
+   "tools/run-me.py": [
+    [
+     "make(1)",
+     "make(2)"
+    ]
+   ]
+  },
+  "expect": "delta"
+ },
+ {
+  "id": "add-file",
+  "kind": "file-set",
+  "add": {
+   "pkg/newmod.py": "def zed() -> int:\n    return 1\n"
+  },
+  "expect": "reload"
+ },
+ {
+  "id": "delete-file",
+  "kind": "file-set",
+  "delete": [
+   "pkg/chain.py"
+  ],
+  "expect": "reload"
+ },
+ {
+  "id": "pytest-config",
+  "kind": "config",
+  "add": {
+   "setup.cfg": "[tool:pytest]\npython_files = *.py\n"
+  },
+  "expect": "reload",
+  "note": "the SCIP writer reads pytest's python_files once, to mark test code"
+ },
+ {
+  "id": "pyproject",
+  "kind": "config",
+  "replace": {
+   "pyproject.toml": [
+    [
+     "version = \"0.1.0\"",
+     "version = \"0.2.0\""
+    ]
+   ]
+  },
+  "expect": "reload"
+ },
+ {
+  "id": "pyrefly-config",
+  "kind": "config",
+  "add": {
+   "pyrefly.toml": "project-includes = [\"**/*.py\"]\n"
+  },
+  "expect": "reload"
+ },
+ {
+  "id": "mypy-ini",
+  "kind": "config",
+  "add": {
+   "mypy.ini": "[mypy]\n"
+  },
+  "expect": "reload"
+ },
+ {
+  "id": "linked-dist-info-version",
+  "kind": "site-packages",
+  "siteLink": {
+   "fakedep-1.0.dist-info/METADATA": "METADATA"
+  },
+  "linkedTarget": {
+   "METADATA": [
+    [
+     "Version: 1.0",
+     "Version: 1.10"
+    ]
+   ]
+  },
+  "replace": {
+   "app/unrelated.py": [
+    [
+     "return os.path.exists(p)",
+     "return not os.path.exists(p)"
+    ]
+   ]
+  },
+  "expect": "reload",
+  "note": "#1521 review: METADATA is a symbolic link whose target's version changes, and only app/unrelated.py is edited; app/installed.py names fakedep's version in its symbols, so the step reloads, or the delta would not be closed"
+ },
+ {
+  "id": "dist-info-version",
+  "kind": "site-packages",
+  "site": {
+   "fakedep-1.0.dist-info/METADATA": [
+    [
+     "Version: 1.0",
+     "Version: 1.10"
+    ]
+   ]
+  },
+  "expect": "reload",
+  "note": "the writer names a dependency's package version from its dist-info"
+ },
+ {
+  "id": "pth-added",
+  "kind": "site-packages",
+  "siteAdd": {
+   "extra.pth": "/nonexistent\n"
+  },
+  "expect": "reload"
+ },
+ {
+  "id": "stub-package-added",
+  "kind": "site-packages",
+  "siteAdd": {
+   "fakedep-stubs/__init__.pyi": "VERSION_TEXT: str\n"
+  },
+  "expect": "reload"
+ }
+]
