@@ -1,0 +1,280 @@
+//! Opt-in grouping of complete, selected rule evidence, never of its public samples.
+use crate::references::Snapshot;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const GROUP_LIMIT: usize = 20;
+
+/// Ownership was assigned by the reference pipeline's indexed interval lookup. It
+/// chooses the smallest enclosing range (non-module, then deepest ancestor chain
+/// on ties); indistinguishable owners are unknown. Do not attribute to ancestors.
+pub(crate) fn group_declarations(
+    payload: &mut Value,
+    snapshot: &Snapshot,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<()> {
+    use crate::references::{
+        RangeIndex,
+        work::{self, Work},
+    };
+    let mut work = Work::new(work::rules_limit(
+        snapshot.documents.len(),
+        work::snapshot_bytes(snapshot, check)?,
+    ));
+    let mut declarations = BTreeMap::new();
+    let mut documents = BTreeMap::new();
+    for doc in &snapshot.documents {
+        check()?;
+        documents.insert(
+            json!(doc.key).to_string(),
+            (
+                doc,
+                RangeIndex::new(doc.declarations.iter().map(|d| &d.range), &mut work, check)?,
+            ),
+        );
+        let newlines: Vec<_> = doc
+            .file
+            .text
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'\n').then_some(i))
+            .collect();
+        for d in &doc.declarations {
+            check()?;
+            // File modules are the explicit file-level bucket, not a named declaration.
+            if d.kind == "module" && d.ancestors.is_empty() {
+                continue;
+            }
+            let names: Vec<_> = d
+                .ancestors
+                .iter()
+                .filter_map(|key| key.name.as_deref())
+                .chain(d.name.as_deref())
+                .collect();
+            declarations.insert(
+                (json!(doc.key).to_string(), d.syntax_id.clone()),
+                json!({
+                    "syntaxId": d.syntax_id, "stableLookupKey": null,
+                    "name": d.name, "qualifiedName": names.join("::"),
+                    "document": doc.key, "range": d.range,
+                    "lines": {
+                        "start": newlines.partition_point(|&p| p < d.range.start) + 1,
+                        "end": newlines.partition_point(|&p| p < d.range.end.saturating_sub(1)) + 1
+                    }
+                }),
+            );
+        }
+    }
+    for field in ["instances", "testOnly"] {
+        for row in payload[field].as_array_mut().into_iter().flatten() {
+            let mut groups: BTreeMap<String, Value> = BTreeMap::new();
+            let mut total = 0usize;
+            for evidence in row["evidence"]
+                .as_array()
+                .context("store_unavailable: evidence")?
+            {
+                check()?;
+                let Some(kind) = evidence["relationKind"].as_str() else {
+                    continue;
+                };
+                let document = &evidence["document"];
+                // Endpoint evidence has no reference-owner field. Attribute its indexed
+                // range with the very same interval lookup, not just its callable caller.
+                // An explicit unknown reference owner stays unknown.
+                let range_owner = if evidence.get("owner").is_none() {
+                    if let Some((doc, ranges)) = documents.get(&document.to_string()) {
+                        let range: crate::native_evidence::Range =
+                            serde_json::from_value(evidence["range"].clone())
+                                .context("store_unavailable: endpoint evidence range")?;
+                        crate::references::owner(
+                            doc,
+                            ranges.enclosing(range.start, range.end, &mut work, check)?,
+                        )
+                        .map(|index| doc.declarations[index].syntax_id.as_str())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let declaration = evidence["owner"]["syntaxId"]
+                    .as_str()
+                    .or(range_owner)
+                    .and_then(|id| declarations.get(&(document.to_string(), id.to_owned())));
+                let mut declaration = declaration.cloned().unwrap_or(Value::Null);
+                if !declaration.is_null() {
+                    declaration["stableLookupKey"] = evidence["owner"]
+                        .get("stableLookupKey")
+                        .or_else(|| {
+                            (evidence["caller"]["syntaxId"] == declaration["syntaxId"])
+                                .then(|| evidence["caller"].get("stableLookupKey"))
+                                .flatten()
+                        })
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                }
+                // Identity includes document and syntax ID/range, never just the name.
+                let key = json!([document, declaration["syntaxId"]]).to_string();
+                let group = groups.entry(key).or_insert_with(|| {
+                    json!({
+                        "attribution": if declaration.is_null() { "file" } else { "declaration" },
+                        "document": document, "declaration": declaration,
+                        "destination": row["destination"], "destinationLayer": row["destinationLayer"],
+                        "referenceCount": 0,
+                        "kindCounts": {"call":0,"type":0,"import":0,"reference":0}
+                    })
+                });
+                group["referenceCount"] = json!(group["referenceCount"].as_u64().unwrap() + 1);
+                group["kindCounts"][kind] = json!(
+                    group["kindCounts"][kind]
+                        .as_u64()
+                        .context("store_unavailable: reference kind")?
+                        + 1
+                );
+                total += 1;
+            }
+            ensure!(
+                row["referenceCount"].as_u64() == Some(total as u64),
+                "store_unavailable: incomplete grouped rule evidence"
+            );
+            let group_count = groups.len();
+            let groups: Vec<_> = groups.into_values().take(GROUP_LIMIT).collect();
+            let shown: u64 = groups
+                .iter()
+                .map(|g| g["referenceCount"].as_u64().unwrap())
+                .sum();
+            row["declarationGroups"] = json!({
+                "groups": groups, "groupLimit": GROUP_LIMIT,
+                "totalGroups": group_count, "omittedGroups": group_count.saturating_sub(GROUP_LIMIT),
+                "referenceCount": total, "omittedReferences": total as u64 - shown
+            });
+        }
+    }
+    payload["groupBy"] = json!("declaration");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_range_ownership_prefers_nested_declaration_without_borrowing_caller_identity() {
+        let source = "def outer():\n    def inner():\n        query()\n";
+        let snapshot = crate::rules::access_tests::snapshot(&[("a.py", source)]);
+        let doc = &snapshot.documents[0];
+        let outer = doc
+            .declarations
+            .iter()
+            .find(|d| d.name.as_deref() == Some("outer"))
+            .unwrap();
+        let start = source.find("query").unwrap();
+        let mut payload = json!({"instances":[{
+            "referenceCount":1,"destination":null,"destinationLayer":null,
+            "evidence":[{
+                "document":doc.key,"relationKind":"call","range":{"start":start,"end":start+7},
+                "caller":{"syntaxId":outer.syntax_id,"stableLookupKey":"outer-key"}
+            }]
+        }],"testOnly":[]});
+        group_declarations(&mut payload, &snapshot, &mut || Ok(())).unwrap();
+        let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
+        assert_eq!(group["declaration"]["name"], "inner");
+        assert_eq!(group["declaration"]["stableLookupKey"], Value::Null);
+        assert_eq!(group["referenceCount"], 1);
+    }
+
+    #[test]
+    fn unknown_ownership_is_counted_once_and_incomplete_evidence_is_an_error() {
+        let snapshot = crate::rules::access_tests::snapshot(&[("a.py", "def a():\n    pass\n")]);
+        let document = json!(snapshot.documents[0].key);
+        let mut payload = json!({"instances":[{"referenceCount":3,
+            "destination":null,"destinationLayer":null,
+            "evidence":[
+                {"document":document,"owner":null,"relationKind":"call"},
+                {"document":document,"owner":{"syntaxId":"unknown"},"relationKind":"type"},
+                {"document":document,"owner":null,"relationKind":"reference"}
+            ]}],"testOnly":[]});
+        let original = payload.clone();
+        group_declarations(&mut payload, &snapshot, &mut || Ok(())).unwrap();
+        let summary = &payload["instances"][0]["declarationGroups"];
+        assert_eq!(summary["totalGroups"], 1);
+        assert_eq!(summary["referenceCount"], 3);
+        assert_eq!(summary["groups"][0]["declaration"], Value::Null);
+        assert_eq!(summary["groups"][0]["attribution"], "file");
+        assert_eq!(
+            summary["groups"][0]["kindCounts"],
+            json!({"call":1,"type":1,"import":0,"reference":1})
+        );
+        let mut incomplete = original;
+        incomplete["instances"][0]["referenceCount"] = json!(4);
+        assert!(group_declarations(&mut incomplete, &snapshot, &mut || Ok(())).is_err());
+    }
+
+    #[test]
+    fn complete_projection_has_exact_explicit_group_omission_totals() {
+        let source: String = (0..23)
+            .map(|i| format!("fn f{i}() {{ crate::db::query(); crate::db::query(); }}\n"))
+            .collect();
+        let snapshot = crate::rules::access_tests::snapshot(&[
+            ("src/lib.rs", "pub mod db; pub mod source;"),
+            ("src/source.rs", &source),
+            ("src/db.rs", "pub fn query() {}"),
+        ]);
+        let config = crate::rules::parse(
+            "version=1\n[layers.src]\norder=2\npaths=['src/source.rs']\n[layers.db]\norder=1\npaths=['src/db.rs']\n"
+        ).unwrap();
+        let refs = crate::rules::project_for_rules(
+            &[&config],
+            &snapshot,
+            &[],
+            None,
+            None,
+            &[],
+            crate::references::COMPLETE_EVIDENCE,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let evaluated =
+            crate::rules::evaluate(&config, &snapshot, &refs, &[], &mut || Ok(())).unwrap();
+        let row = evaluated["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"]["path"] == "src/source.rs")
+            .unwrap()
+            .clone();
+        let mut explained = crate::rules::explain(
+            evaluated.clone(),
+            "$layers",
+            &row["target"],
+            Some(&row["destination"]),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        group_declarations(&mut explained, &snapshot, &mut || Ok(())).unwrap();
+        let summary = &explained["instances"][0]["declarationGroups"];
+        assert_eq!(summary["referenceCount"], 46);
+        assert_eq!(summary["totalGroups"], 23);
+        assert_eq!(summary["omittedGroups"], 3);
+        assert_eq!(summary["omittedReferences"], 6);
+        assert_eq!(summary["groups"].as_array().unwrap().len(), 20);
+        assert!(
+            summary["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|g| { g["referenceCount"] == 2 && g["kindCounts"]["call"] == 2 })
+        );
+        let mut repeat = crate::rules::explain(
+            evaluated,
+            "$layers",
+            &row["target"],
+            Some(&row["destination"]),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        group_declarations(&mut repeat, &snapshot, &mut || Ok(())).unwrap();
+        assert_eq!(repeat, explained);
+    }
+}

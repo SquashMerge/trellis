@@ -348,6 +348,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "destination",
             "limit",
             "offset",
+            "groupBy",
         ],
         required: &["schemaVersion", "rule", "target"],
         validate: explain_args,
@@ -524,6 +525,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
             "`coverageDocuments` must be an object with optional `language` (a language name), \
              `limit` (1 to 50) and `offset`"
         }
+        ("trellis_rules_explain", "groupBy") => "`groupBy` must be \"declaration\" when supplied.",
         (_, "groupBy") => {
             "`groupBy` must be \"file\", \"directory\" or \"package\"; `depth` (1 to 32) \
              goes only with \"directory\""
@@ -760,6 +762,9 @@ fn endpoint_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     page(o, r)
 }
 fn explain_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if o.get("groupBy").is_some_and(|by| by != "declaration") {
+        return Err(r.bad("groupBy"));
+    }
     let rule = string(o.get("rule")).ok_or_else(|| r.bad("rule"))?;
     if rule.is_empty() || rule.len() > 256 {
         return Err(r.bad("rule"));
