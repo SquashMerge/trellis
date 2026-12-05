@@ -41,6 +41,8 @@ pub const DIFF_RESERVE: Duration = Duration::from_secs(1);
 pub const MAX_BASELINES: usize = 32;
 /// A baseline nobody used for this long is dropped.
 pub const BASELINE_IDLE: Duration = Duration::from_secs(60 * 60);
+/// The most distinct results one turn reports; past them every result is a repeat.
+pub const MAX_REPORTED: usize = 16;
 /// The longest report text, in bytes.
 pub const MAX_REPORT_BYTES: usize = 4096;
 /// The most deviation rows one report lists; the rest are "and N more".
@@ -375,14 +377,24 @@ pub struct TurnKey {
 /// One turn's baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Baseline {
+    /// The begin that recorded it: a grade commits its report only while this is still the
+    /// key's latest begin.
+    pub ticket: u64,
     /// The turn ID begin was given, if any; grade must give the same.
     pub turn: Option<String>,
     /// The settled head at the turn's start.
     pub pin: IndexPin,
     /// The rules file's content hash at the turn's start, if it had one.
     pub rules_hash: Option<String>,
-    /// The digest of the last result reported this turn.
-    pub last_reported: Option<String>,
+    /// The digests of the results reported this turn, at most [`MAX_REPORTED`].
+    pub reported: Vec<String>,
+}
+
+/// One key's state: the ticket of its latest begin, and the baseline that begin recorded, if it
+/// has recorded one yet.
+struct Entry {
+    ticket: u64,
+    baseline: Option<Baseline>,
     last_used: Instant,
     /// When the turn was last graded, if it was.
     graded: Option<Instant>,
@@ -391,20 +403,16 @@ pub struct Baseline {
 /// The daemon's turn baselines, by [`TurnKey`].
 #[derive(Default)]
 pub struct TurnBaselines {
-    entries: HashMap<TurnKey, Baseline>,
+    entries: HashMap<TurnKey, Entry>,
+    tickets: u64,
 }
 
 impl TurnBaselines {
-    /// Record `key`'s baseline for `turn` at `now`, replacing the one it had. Past
-    /// [`MAX_BASELINES`] the one used least recently is evicted.
-    pub fn begin(
-        &mut self,
-        key: TurnKey,
-        turn: Option<String>,
-        pin: IndexPin,
-        rules_hash: Option<String>,
-        now: Instant,
-    ) {
+    /// A begin for `key` starts at `now`: the key's baseline is dropped at once, so a begin
+    /// that then fails leaves no baseline (grade is `no_baseline`), never the previous turn's.
+    /// The ticket lets only this begin record the next one. Past [`MAX_BASELINES`] the key used
+    /// least recently is evicted.
+    pub fn start(&mut self, key: TurnKey, now: Instant) -> u64 {
         self.expire(now);
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_BASELINES {
             // The least recently used goes; ties by key, so eviction is deterministic.
@@ -417,17 +425,46 @@ impl TurnBaselines {
                 self.entries.remove(&oldest);
             }
         }
+        self.tickets += 1;
         self.entries.insert(
             key,
-            Baseline {
-                turn,
-                pin,
-                rules_hash,
-                last_reported: None,
+            Entry {
+                ticket: self.tickets,
+                baseline: None,
                 last_used: now,
                 graded: None,
             },
         );
+        self.tickets
+    }
+
+    /// Record `key`'s baseline for `turn` at `now`, for the begin that took `ticket`. False, and
+    /// nothing recorded, when a later begin started meanwhile or the key was dropped.
+    pub fn begin(
+        &mut self,
+        key: &TurnKey,
+        ticket: u64,
+        turn: Option<String>,
+        pin: IndexPin,
+        rules_hash: Option<String>,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.ticket == ticket)
+        else {
+            return false;
+        };
+        entry.baseline = Some(Baseline {
+            ticket,
+            turn,
+            pin,
+            rules_hash,
+            reported: Vec::new(),
+        });
+        entry.last_used = now;
+        true
     }
 
     /// `key`'s baseline when it was recorded for `turn`, which marks it used and graded at
@@ -439,55 +476,59 @@ impl TurnBaselines {
         now: Instant,
     ) -> Option<Baseline> {
         self.expire(now);
-        let entry = self
-            .entries
-            .get_mut(key)
-            .filter(|entry| entry.turn.as_deref() == turn)?;
+        let entry = self.entries.get_mut(key)?;
+        let baseline = entry
+            .baseline
+            .as_ref()
+            .filter(|baseline| baseline.turn.as_deref() == turn)?
+            .clone();
         entry.last_used = now;
         entry.graded = Some(now);
-        Some(entry.clone())
+        Some(baseline)
     }
 
-    /// Record that a result with `digest` was found for `key`'s turn `turn` at `pin`. True when
-    /// the same result was already reported this turn. A baseline replaced meanwhile (the next
-    /// turn began) is left alone.
-    pub fn reported(
-        &mut self,
-        key: &TurnKey,
-        turn: Option<&str>,
-        pin: IndexPin,
-        digest: String,
-        now: Instant,
-    ) -> bool {
+    /// Record that a result with `digest` was found for the turn whose baseline the begin
+    /// `ticket` recorded for `key`. True when it is a repeat: the same result was already
+    /// reported this turn, or this turn already reported [`MAX_REPORTED`] distinct results,
+    /// which bounds what one turn can be continued for. When a later begin started meanwhile,
+    /// the grade is stale: it is not a repeat, and the successor's history is left alone, even
+    /// at the same pin and turn ID.
+    pub fn reported(&mut self, key: &TurnKey, ticket: u64, digest: String, now: Instant) -> bool {
         let Some(entry) = self
             .entries
             .get_mut(key)
-            .filter(|entry| entry.turn.as_deref() == turn && entry.pin == pin)
+            .filter(|entry| entry.ticket == ticket)
         else {
             return false;
         };
+        let Some(baseline) = entry.baseline.as_mut() else {
+            return false;
+        };
         entry.last_used = now;
-        if entry.last_reported.as_deref() == Some(digest.as_str()) {
+        if baseline.reported.contains(&digest) || baseline.reported.len() >= MAX_REPORTED {
             return true;
         }
-        entry.last_reported = Some(digest);
+        baseline.reported.push(digest);
         false
     }
 
-    /// Drop every baseline not used for [`BASELINE_IDLE`] by `now`.
+    /// Drop every key not used for [`BASELINE_IDLE`] by `now`.
     pub fn expire(&mut self, now: Instant) {
         self.entries
             .retain(|_, entry| now < entry.last_used + BASELINE_IDLE);
     }
 
-    /// `trellis doctor` (#1375): how many live baselines `checkout` has, and how long before
-    /// `now` the most recently graded of them was graded. Read-only: nothing expires or moves.
+    /// `trellis doctor` (#1375): how many live baselines `checkout` has recorded, and how long
+    /// before `now` the most recently graded of them was graded. Read-only: nothing expires or
+    /// moves.
     pub fn status(&self, checkout: &str, now: Instant) -> (usize, Option<Duration>) {
-        let live: Vec<&Baseline> = self
+        let live: Vec<&Entry> = self
             .entries
             .iter()
             .filter(|(key, entry)| {
-                key.checkout == checkout && now < entry.last_used + BASELINE_IDLE
+                key.checkout == checkout
+                    && entry.baseline.is_some()
+                    && now < entry.last_used + BASELINE_IDLE
             })
             .map(|(_, entry)| entry)
             .collect();
@@ -498,7 +539,7 @@ impl TurnBaselines {
         )
     }
 
-    /// When the next baseline expires, if any is recorded.
+    /// When the next key expires, if any is kept.
     pub fn next_expiry(&self) -> Option<Instant> {
         self.entries
             .values()

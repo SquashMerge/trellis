@@ -122,14 +122,32 @@ fn key(session: &str) -> TurnKey {
     }
 }
 
+fn begin(
+    baselines: &mut TurnBaselines,
+    session: &str,
+    turn: Option<&str>,
+    at: u64,
+    now: Instant,
+) -> u64 {
+    let ticket = baselines.start(key(session), now);
+    assert!(baselines.begin(
+        &key(session),
+        ticket,
+        turn.map(str::to_owned),
+        pin(at),
+        None,
+        now
+    ));
+    ticket
+}
+
 /// A baseline is found only for its own turn ID; it expires an hour after it was last used;
-/// the 33rd evicts the one used least recently; and a result is a repeat only when its digest
-/// was the last one reported this turn.
+/// and the 33rd key evicts the one used least recently.
 #[test]
-fn baselines_match_turns_expire_evict_and_suppress_repeats() {
+fn baselines_match_turns_expire_and_evict() {
     let start = Instant::now();
     let mut baselines = TurnBaselines::default();
-    baselines.begin(key("s"), Some("p1".into()), pin(3), None, start);
+    begin(&mut baselines, "s", Some("p1"), 3, start);
     assert!(baselines.baseline(&key("s"), Some("p2"), start).is_none());
     assert!(baselines.baseline(&key("s"), None, start).is_none());
     assert!(
@@ -138,20 +156,10 @@ fn baselines_match_turns_expire_evict_and_suppress_repeats() {
             .is_none()
     );
     let found = baselines.baseline(&key("s"), Some("p1"), start).unwrap();
-    assert_eq!((found.pin, found.last_reported), (pin(3), None));
-
-    assert!(!baselines.reported(&key("s"), Some("p1"), pin(3), "d1".into(), start));
-    assert!(baselines.reported(&key("s"), Some("p1"), pin(3), "d1".into(), start));
-    assert!(!baselines.reported(&key("s"), Some("p1"), pin(3), "d2".into(), start));
-    assert!(!baselines.reported(&key("s"), Some("p1"), pin(3), "d1".into(), start));
-    // A begin for the next turn starts afresh.
-    baselines.begin(key("s"), Some("p2".into()), pin(4), None, start);
-    assert!(!baselines.reported(&key("s"), Some("p2"), pin(4), "d1".into(), start));
-    // A late grade of the replaced turn records nothing.
-    assert!(!baselines.reported(&key("s"), Some("p1"), pin(3), "d9".into(), start));
+    assert_eq!((found.pin, found.reported), (pin(3), vec![]));
 
     let later = start + Duration::from_secs(30 * 60);
-    assert!(baselines.baseline(&key("s"), Some("p2"), later).is_some());
+    assert!(baselines.baseline(&key("s"), Some("p1"), later).is_some());
     assert_eq!(baselines.next_expiry(), Some(later + BASELINE_IDLE));
     baselines.expire(later + BASELINE_IDLE - Duration::from_millis(1));
     assert_eq!(baselines.len(), 1);
@@ -160,51 +168,127 @@ fn baselines_match_turns_expire_evict_and_suppress_repeats() {
     assert_eq!(baselines.next_expiry(), None);
 
     for n in 0..MAX_BASELINES {
-        baselines.begin(
-            key(&format!("s{n}")),
+        begin(
+            &mut baselines,
+            &format!("s{n}"),
             None,
-            pin(1),
-            None,
+            1,
             start + Duration::from_secs(n as u64),
         );
     }
     // s0 is used again, so s1 is now the least recently used.
     let at = start + Duration::from_secs(100);
     assert!(baselines.baseline(&key("s0"), None, at).is_some());
-    baselines.begin(key("new"), None, pin(1), None, at);
+    begin(&mut baselines, "new", None, 1, at);
     assert_eq!(baselines.len(), MAX_BASELINES);
     assert!(baselines.baseline(&key("s1"), None, at).is_none());
     assert!(baselines.baseline(&key("s0"), None, at).is_some());
     assert!(baselines.baseline(&key("new"), None, at).is_some());
 }
 
-/// `trellis doctor`'s status (#1375): the checkout's live baselines and its newest grade, read
-/// without expiring anything.
+/// `trellis doctor`'s status (#1375): the checkout's recorded baselines and its newest grade,
+/// read without expiring anything.
 #[test]
 fn status_counts_a_checkouts_live_baselines_and_its_newest_grade() {
     let start = Instant::now();
     let mut baselines = TurnBaselines::default();
-    assert_eq!(baselines.status("root", start), (0, None));
-    baselines.begin(key("a"), Some("p1".into()), pin(3), None, start);
-    baselines.begin(key("b"), Some("p1".into()), pin(3), None, start);
-    let mut elsewhere = key("c");
+    let checkout = key("a").checkout;
+    assert_eq!(baselines.status(&checkout, start), (0, None));
+    begin(&mut baselines, "a", Some("p1"), 3, start);
+    begin(&mut baselines, "b", Some("p1"), 3, start);
+    // A begin still in flight has recorded nothing, and another checkout's doesn't count.
+    let _in_flight = baselines.start(key("c"), start);
+    let mut elsewhere = key("d");
     elsewhere.checkout = "other".into();
-    baselines.begin(elsewhere, None, pin(3), None, start);
-    assert_eq!(baselines.status(&key("a").checkout, start), (2, None));
+    let ticket = baselines.start(elsewhere.clone(), start);
+    assert!(baselines.begin(&elsewhere, ticket, None, pin(3), None, start));
+    assert_eq!(baselines.status(&checkout, start), (2, None));
     let graded = start + Duration::from_secs(5);
     assert!(baselines.baseline(&key("a"), Some("p1"), graded).is_some());
     let now = graded + Duration::from_secs(7);
     assert_eq!(
-        baselines.status(&key("a").checkout, now),
+        baselines.status(&checkout, now),
         (2, Some(Duration::from_secs(7)))
     );
     // Past its idle expiry a baseline no longer counts, though nothing was swept.
     let late = start + BASELINE_IDLE;
+    assert_eq!(baselines.status(&checkout, late), (1, Some(late - graded)));
+    assert_eq!(baselines.len(), 4);
+}
+
+/// A begin drops the key's baseline before it can fail: a begin that never records (it timed
+/// out, or was refused) leaves no baseline, even for turns without IDs, which would otherwise
+/// match the previous turn's. Of two overlapping begins, only the later one records.
+#[test]
+fn a_begin_that_does_not_record_leaves_no_baseline() {
+    let now = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    begin(&mut baselines, "s", None, 3, now);
+    assert!(baselines.baseline(&key("s"), None, now).is_some());
+    // The next turn's begin starts, then fails before it records.
+    let _failed = baselines.start(key("s"), now);
+    assert_eq!(baselines.baseline(&key("s"), None, now), None);
+
+    let earlier = baselines.start(key("s"), now);
+    let later = baselines.start(key("s"), now);
+    assert!(!baselines.begin(&key("s"), earlier, None, pin(4), None, now));
+    assert_eq!(baselines.baseline(&key("s"), None, now), None);
+    assert!(baselines.begin(&key("s"), later, None, pin(5), None, now));
     assert_eq!(
-        baselines.status(&key("a").checkout, late),
-        (1, Some(late - graded))
+        baselines.baseline(&key("s"), None, now).unwrap().pin,
+        pin(5)
     );
-    assert_eq!(baselines.len(), 3);
+}
+
+/// Each distinct result is reported at most once a turn: A, B and A again is a repeat the
+/// second time, and past [`MAX_REPORTED`] distinct results every result is a repeat. A new
+/// turn starts afresh.
+#[test]
+fn a_result_is_reported_at_most_once_a_turn() {
+    let now = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    let first = begin(&mut baselines, "s", Some("p1"), 3, now);
+    let mut reported =
+        |ticket: u64, digest: &str| baselines.reported(&key("s"), ticket, digest.into(), now);
+    assert!(!reported(first, "A"));
+    assert!(reported(first, "A"));
+    assert!(!reported(first, "B"));
+    assert!(reported(first, "A"), "A -> B -> A is a repeat");
+    assert!(reported(first, "B"));
+    for n in 2..MAX_REPORTED {
+        assert!(!reported(first, &format!("d{n}")));
+    }
+    assert!(
+        reported(first, "one too many"),
+        "the cap bounds a turn's continuations"
+    );
+    let second = begin(&mut baselines, "s", Some("p2"), 4, now);
+    assert!(!baselines.reported(&key("s"), second, "A".into(), now));
+    assert!(baselines.reported(&key("s"), second, "A".into(), now));
+}
+
+/// A grade still in flight when the next turn began is stale: it is never a repeat, and it
+/// never adds to the successor's history, even when both turns have no ID and start at the
+/// same pin, so the successor's first report of the same result still reaches the agent.
+#[test]
+fn a_stale_grade_leaves_the_next_turns_history_alone() {
+    let now = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    let old = begin(&mut baselines, "s", None, 3, now);
+    let snapshot = baselines.baseline(&key("s"), None, now).unwrap();
+    assert_eq!(snapshot.ticket, old);
+    let new = begin(&mut baselines, "s", None, 3, now);
+    assert_eq!(
+        baselines.baseline(&key("s"), None, now).unwrap().pin,
+        snapshot.pin
+    );
+    assert!(!baselines.reported(&key("s"), snapshot.ticket, "A".into(), now));
+    assert!(!baselines.reported(&key("s"), snapshot.ticket, "A".into(), now));
+    assert!(
+        !baselines.reported(&key("s"), new, "A".into(), now),
+        "the successor reports A once"
+    );
+    assert!(baselines.reported(&key("s"), new, "A".into(), now));
 }
 
 /// A canned #1373 diff payload with `new`, `fixed` and `unconfirmed` rows.

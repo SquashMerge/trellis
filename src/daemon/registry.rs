@@ -227,6 +227,8 @@ pub struct CheckoutRegistry {
     /// Agent turns' baselines for `trellis hook grade` (#1375): in memory only, with the hook
     /// sessions' bounds, swept by the lifecycle owner at their expiry.
     turn_baselines: crate::daemon::hook_turn::TurnBaselines,
+    #[cfg(feature = "test-support")]
+    test_turn_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl Default for CheckoutRegistry {
@@ -268,6 +270,8 @@ impl CheckoutRegistry {
             event_hubs: HashMap::new(),
             hook_sessions: Default::default(),
             turn_baselines: Default::default(),
+            #[cfg(feature = "test-support")]
+            test_turn_hook: None,
         }
     }
 
