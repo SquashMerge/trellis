@@ -192,18 +192,27 @@ pub enum Source {
     Default,
 }
 
-/// A project file a setting was read from, with its retained content hash.
+/// A project file a setting was read from, with its retained content hash; `null` for an
+/// optional file the setting found absent (#1528).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Origin {
     pub path: String,
-    pub sha256: String,
+    pub sha256: Option<String>,
 }
 
 impl Origin {
     pub fn of(input: &RootInput) -> Self {
         Self {
             path: input.path.clone(),
-            sha256: input.sha256(),
+            sha256: Some(input.sha256()),
+        }
+    }
+
+    /// A checkout file read with `bytes`.
+    fn read(path: &str, bytes: &[u8]) -> Self {
+        Self {
+            path: path.to_owned(),
+            sha256: Some(hex::encode(sha2::Sha256::digest(bytes))),
         }
     }
 }
@@ -1141,8 +1150,8 @@ pub fn pyrefly_module_names(
 
 /// scip-java's `java.buildTool`. The trusted profile passes it as `--build-tool`; the
 /// restricted profile omits the build files, so scip-java reads the Trellis-written
-/// `lsif-java.json` and nothing is passed. A trusted Gradle or Maven run also lists
-/// `java.buildLauncher` and supplies the checkout's wrapper (#1510), and a trusted Gradle run
+/// `lsif-java.json` and nothing is passed. A trusted Gradle or Maven run, which runs in the
+/// checkout itself (#1528), also lists `java.buildLauncher` (#1510), and a trusted Gradle run
 /// lists `java.toolchain`.
 pub fn java(
     rules: &mut Rules,
@@ -1162,8 +1171,7 @@ pub fn java(
     if tool == JavaBuildTool::Gradle {
         settings.push(java_toolchain(inputs)?);
     }
-    settings.push(build_launcher(rules, tool, workspace)?);
-    settings.push(build_inputs(rules, tool, workspace)?);
+    settings.push(build_launcher(tool, workspace)?);
     Ok(settings)
 }
 
@@ -1171,8 +1179,6 @@ pub fn java(
 pub const JAVA_TOOLCHAIN: &str = "java.toolchain";
 /// The setting that names what runs a trusted Gradle or Maven build (#1510).
 pub const JAVA_BUILD_LAUNCHER: &str = "java.buildLauncher";
-/// The setting that counts the build inputs a trusted Gradle or Maven run is supplied (#1510).
-pub const JAVA_BUILD_INPUTS: &str = "java.buildInputs";
 
 /// `java.toolchain`: the feature release `JavaLanguageVersion.of(N)` names in the root
 /// `build.gradle` or `build.gradle.kts`, read as text (Gradle build files are code, and are
@@ -1256,20 +1262,8 @@ pub fn toolchain_releases(text: &str, kotlin: bool) -> BTreeSet<u32> {
     out
 }
 
-/// The largest wrapper or build input file supplied from the checkout.
+/// The largest wrapper file the plan reads from the checkout.
 pub const MAX_WRAPPER_BYTES: u64 = 4 * 1024 * 1024;
-/// The most build files (`build.gradle(.kts)`, `settings.gradle(.kts)`, `gradle.properties`
-/// or `pom.xml`) supplied from the checkout.
-pub const MAX_BUILD_FILES: usize = 512;
-/// The most files supplied from each of `buildSrc/`, `gradle/` and `.mvn/`.
-pub const MAX_BUILD_TREE_FILES: usize = 2048;
-/// The most bytes of build inputs one plan supplies.
-pub const MAX_BUILD_INPUT_BYTES: u64 = 64 * 1024 * 1024;
-/// The most directory entries the searches for build inputs look at, all together.
-pub const MAX_BUILD_WALK_ENTRIES: usize = 500_000;
-/// Directories the search for build files does not enter: VCS and tool state, dependencies and
-/// build output. Other hidden directories are skipped too.
-const SKIPPED_BUILD_DIRS: [&str; 3] = ["node_modules", "build", "target"];
 
 /// The bytes of the checkout's regular file `relative`, or `None` when it (or a directory on
 /// the way) is absent. A symlink is followed only to a regular file inside the checkout; one
@@ -1338,260 +1332,97 @@ fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Every file of the checkout named one of `names`, as relative paths, found without
-/// following a symlinked directory and without entering hidden directories or
-/// `SKIPPED_BUILD_DIRS`. More than `MAX_BUILD_FILES` matches, or more than
-/// `MAX_BUILD_WALK_ENTRIES` entries looked at, refuses.
-fn find_build_files(workspace: &Path, names: &[&str], budget: &mut usize) -> Result<Vec<String>> {
-    let mut found = Vec::new();
-    let mut pending = vec![String::new()];
-    while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(workspace.join(&dir))
-            .map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| unresolved(format!("{}: {error}", display_dir(&dir))))?;
-            charge(budget)?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let relative = if dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{dir}/{name}")
-            };
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                if !name.starts_with('.') && !SKIPPED_BUILD_DIRS.contains(&name.as_str()) {
-                    pending.push(relative);
-                }
-            } else if names.contains(&name.as_str()) {
-                found.push(relative);
-                ensure!(
-                    found.len() <= MAX_BUILD_FILES,
-                    unresolved(format!(
-                        "the checkout has more than {MAX_BUILD_FILES} {} files",
-                        names.join(" or ")
-                    ))
-                );
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-/// Charge one directory entry against the searches' shared budget (#1510).
-fn charge(budget: &mut usize) -> Result<()> {
-    ensure!(
-        *budget > 0,
-        unresolved(format!(
-            "the checkout has more than {MAX_BUILD_WALK_ENTRIES} entries to search for build inputs"
-        ))
-    );
-    *budget -= 1;
-    Ok(())
-}
-
-fn display_dir(dir: &str) -> &str {
-    if dir.is_empty() { "the checkout" } else { dir }
-}
-
-/// Every file under the checkout's directory `root` (`buildSrc`, `gradle` or `.mvn`), as relative paths,
-/// without following a symlinked directory and without entering `skip` below it. An absent
-/// directory has none; more than `MAX_BUILD_TREE_FILES` refuses.
-fn tree_files(
-    workspace: &Path,
-    root: &str,
-    skip: &[&str],
-    budget: &mut usize,
-) -> Result<Vec<String>> {
-    match std::fs::symlink_metadata(workspace.join(root)) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(Vec::new()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(unresolved(format!("{root}: {error}"))),
-    }
-    let mut found = Vec::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(workspace.join(&dir))
-            .map_err(|error| unresolved(format!("{dir}: {error}")))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| unresolved(format!("{dir}: {error}")))?;
-            charge(budget)?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                return Err(unresolved(format!(
-                    "{dir} holds a file name that is not UTF-8"
-                )));
-            };
-            let relative = format!("{dir}/{name}");
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                if !skip.contains(&relative.as_str()) {
-                    pending.push(relative);
-                }
-            } else {
-                found.push(relative);
-                ensure!(
-                    found.len() <= MAX_BUILD_TREE_FILES,
-                    unresolved(format!(
-                        "{root} holds more than {MAX_BUILD_TREE_FILES} files"
-                    ))
-                );
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-/// `java.buildInputs` (#1510): the build's own inputs, which the retained revision does not
-/// hold, supplied into the worktree and listed under `generatedConfig` with their hashes.
-/// Gradle: every `build.gradle(.kts)`, `settings.gradle(.kts)` and `gradle.properties`, the
-/// root `gradle/**` (version catalogs and script plugins), and `buildSrc/**` (but its `build/`
-/// and `.gradle/`). Maven:
-/// every `pom.xml` and `.mvn/**`. A file the retained revision holds at the same path keeps its
-/// retained bytes. Over `MAX_BUILD_FILES`, `MAX_BUILD_TREE_FILES` or `MAX_BUILD_INPUT_BYTES`
-/// refuses.
-fn build_inputs(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
-    build_inputs_within(rules, tool, workspace, MAX_BUILD_WALK_ENTRIES)
-}
-
-/// [`build_inputs`] with `budget` directory entries for every search together.
-pub(crate) fn build_inputs_within(
-    rules: &mut Rules,
-    tool: JavaBuildTool,
-    workspace: &Path,
-    mut budget: usize,
-) -> Result<Setting> {
-    let budget = &mut budget;
-    let paths: Vec<String> = match tool {
-        JavaBuildTool::Gradle => {
-            let mut paths = find_build_files(
-                workspace,
-                &[
-                    "build.gradle",
-                    "build.gradle.kts",
-                    "settings.gradle",
-                    "settings.gradle.kts",
-                    "gradle.properties",
-                ],
-                budget,
-            )?;
-            // Version catalogs, script plugins a build applies with `apply from`, and the
-            // daemon JVM criteria all live under the root `gradle/`.
-            paths.extend(tree_files(workspace, "gradle", &[], budget)?);
-            paths.extend(tree_files(
-                workspace,
-                "buildSrc",
-                &["buildSrc/build", "buildSrc/.gradle"],
-                budget,
-            )?);
-            paths
-        }
-        _ => {
-            let mut paths = find_build_files(workspace, &["pom.xml"], budget)?;
-            paths.extend(tree_files(workspace, ".mvn", &[], budget)?);
-            paths
-        }
+/// Whether the checkout's `script` is executable by this user, as Java's
+/// `Files.isExecutable` (`access(2)` with `X_OK`) decides.
+fn executable(workspace: &Path, script: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(workspace.join(script).as_os_str().as_bytes()) else {
+        return false;
     };
-    let mut supplied: BTreeSet<String> = rules
-        .generated
-        .iter()
-        .filter_map(|file| file.path.strip_prefix("worktree/").map(str::to_owned))
-        .collect();
-    let (mut files, mut bytes_total) = (0_u64, 0_u64);
-    for path in paths {
-        if !supplied.insert(path.clone()) {
-            continue;
-        }
-        let Some(bytes) = checkout_file(workspace, &path)? else {
-            continue;
-        };
-        bytes_total += bytes.len() as u64;
-        ensure!(
-            bytes_total <= MAX_BUILD_INPUT_BYTES,
-            unresolved(format!(
-                "the build inputs are larger than {MAX_BUILD_INPUT_BYTES} bytes"
-            ))
-        );
-        files += 1;
-        rules.generated.push(Generated {
-            path: format!("worktree/{path}"),
-            bytes,
-            default_only: true,
-            executable: false,
-        });
-    }
-    Ok(Setting {
-        name: JAVA_BUILD_INPUTS,
-        value: json!({"files": files, "bytes": bytes_total}),
-        source: Source::Project,
-        from: Vec::new(),
-        detail: match tool {
-            JavaBuildTool::Gradle => "every build.gradle(.kts), settings.gradle(.kts) and gradle.properties, the root gradle/** and buildSrc/**, listed under generatedConfig".into(),
-            _ => "every pom.xml and .mvn/**, listed under generatedConfig".into(),
-        },
-    })
+    // SAFETY: `path` is a NUL-terminated C string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
-/// `java.buildLauncher` (#1510): the checkout's wrapper when it has one, supplied into the
-/// worktree and listed under `generatedConfig`; else `gradle` or `mvn`, which the plan resolves
-/// on the declared PATH. Gradle's wrapper is `gradlew` with `gradle/wrapper/gradle-wrapper.jar`
-/// and `gradle-wrapper.properties`; Maven's is `mvnw` with
-/// `.mvn/wrapper/maven-wrapper.properties` (the rest of `.mvn/` comes with the build inputs).
-fn build_launcher(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+/// `java.buildLauncher` (#1510, #1528): what runs the build, decided exactly as pinned
+/// scip-java 0.14.2 decides it. Upstream runs the checkout's wrapper script when it is a regular
+/// file and executable, and otherwise the build tool on the `PATH`, without looking at the
+/// wrapper's other files:
+///
+/// - `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/GradleBuildTool.kt:82`:
+///   `if (Files.isRegularFile(gradleWrapper) && Files.isExecutable(gradleWrapper))`, else
+///   `"gradle"`;
+/// - `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/MavenBuildTool.kt:25`:
+///   `if (Files.isRegularFile(mvnw) && Files.isExecutable(mvnw)) mvnw.toString()`, else
+///   `"mvn"`.
+///
+/// So the script names the launcher iff it is an executable regular file. Its hash and its
+/// companions' are in `from`: Gradle's `gradle/wrapper/gradle-wrapper.jar` and
+/// `gradle-wrapper.properties`, and Maven's `.mvn/wrapper/maven-wrapper.properties`, which the
+/// script cannot run without, and Maven's optional `.mvn/wrapper/maven-wrapper.jar`, listed with
+/// a `null` hash when absent (the script then downloads it). An executable script missing a
+/// required companion refuses: the build would run an incomplete wrapper. A script that is not
+/// executable is not the wrapper, and the `gradle` or `mvn` on the declared PATH runs the build,
+/// which the plan resolves and lists in `runtimeExecutables`. The run is in the checkout, so
+/// nothing is supplied. A script that is not a regular file, or a symlink leaving the checkout,
+/// refuses as every checkout file read does.
+pub(crate) fn build_launcher(tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
     let name = JAVA_BUILD_LAUNCHER;
-    let (script, required, program): (&str, Vec<String>, &str) = match tool {
+    let (script, required, optional, program): (&str, &[&str], &[&str], &str) = match tool {
         JavaBuildTool::Gradle => (
             "gradlew",
-            vec![
-                "gradle/wrapper/gradle-wrapper.jar".into(),
-                "gradle/wrapper/gradle-wrapper.properties".into(),
+            &[
+                "gradle/wrapper/gradle-wrapper.jar",
+                "gradle/wrapper/gradle-wrapper.properties",
             ],
+            &[],
             "gradle",
         ),
         _ => (
             "mvnw",
-            vec![".mvn/wrapper/maven-wrapper.properties".into()],
+            &[".mvn/wrapper/maven-wrapper.properties"],
+            &[".mvn/wrapper/maven-wrapper.jar"],
             "mvn",
         ),
     };
-    let mut files = Vec::new();
-    for path in std::iter::once(script.to_owned()).chain(required) {
-        match checkout_file(workspace, &path)? {
-            Some(bytes) => files.push((path, bytes)),
-            None => {
-                return Ok(Setting {
-                    name,
-                    value: json!(program),
-                    source: Source::Default,
-                    from: Vec::new(),
-                    detail: format!(
-                        "the checkout has no complete {script} wrapper ({path} is absent), so the {program} on the declared PATH runs the build"
-                    ),
-                });
-            }
+    let on_path = |detail: String| Setting {
+        name,
+        value: json!(program),
+        source: Source::Default,
+        from: Vec::new(),
+        detail,
+    };
+    let Some(bytes) = checkout_file(workspace, script)? else {
+        return Ok(on_path(format!(
+            "the checkout has no {script}, so the {program} on the declared PATH runs the build"
+        )));
+    };
+    if !executable(workspace, script) {
+        return Ok(on_path(format!(
+            "the checkout's {script} is not executable, so scip-java runs the {program} on the declared PATH"
+        )));
+    }
+    let mut from = vec![Origin::read(script, &bytes)];
+    let mut missing = Vec::new();
+    for path in required {
+        match checkout_file(workspace, path)? {
+            Some(bytes) => from.push(Origin::read(path, &bytes)),
+            None => missing.push(*path),
         }
     }
-    let from = files
-        .iter()
-        .map(|(path, bytes)| Origin {
-            path: path.clone(),
-            sha256: hex::encode(sha2::Sha256::digest(bytes)),
-        })
-        .collect();
-    for (path, bytes) in files {
-        rules.generated.push(Generated {
-            executable: path == script,
-            path: format!("worktree/{path}"),
-            bytes,
-            default_only: true,
+    if !missing.is_empty() {
+        return Err(unresolved(format!(
+            "the checkout's {script} is executable, so scip-java runs it, but {} {} absent and the build would run an incomplete wrapper; restore the wrapper, or make {script} not executable to use the {program} on the declared PATH",
+            missing.join(" and "),
+            if missing.len() == 1 { "is" } else { "are" },
+        )));
+    }
+    for path in optional {
+        from.push(match checkout_file(workspace, path)? {
+            Some(bytes) => Origin::read(path, &bytes),
+            None => Origin {
+                path: (*path).to_owned(),
+                sha256: None,
+            },
         });
     }
     Ok(Setting {
@@ -1599,7 +1430,7 @@ fn build_launcher(rules: &mut Rules, tool: JavaBuildTool, workspace: &Path) -> R
         value: json!(script),
         source: Source::Project,
         from,
-        detail: format!("the checkout's {script} wrapper runs the build"),
+        detail: format!("the checkout's executable {script} wrapper runs the build"),
     })
 }
 
@@ -1624,10 +1455,7 @@ fn java_build_tool(
     // scip-java 0.14 also detects Gradle by a root `gradlew`, which the retained revision does
     // not hold, so the checkout's is read (#1510).
     let gradlew = match checkout_file(workspace, "gradlew")? {
-        Some(bytes) => vec![Origin {
-            path: "gradlew".into(),
-            sha256: hex::encode(sha2::Sha256::digest(&bytes)),
-        }],
+        Some(bytes) => vec![Origin::read("gradlew", &bytes)],
         None => Vec::new(),
     };
     let present = |tool: JavaBuildTool| -> Vec<Origin> {

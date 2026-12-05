@@ -440,3 +440,119 @@ fn context_cancellation_is_checked_even_without_inputs() {
     .unwrap_err();
     assert_eq!(error.to_string(), "cancelled");
 }
+
+/// Write every present document and root input of `source` into a fresh checkout.
+fn checkout_of(source: &Retained) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, bytes: &[u8]| {
+        let at = dir.path().join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, bytes).unwrap();
+    };
+    for (path, bytes) in &source.documents {
+        write(path, bytes);
+    }
+    for entry in source.config.iter().chain(&source.dependencies) {
+        if let (Some(path), Some(bytes)) = (entry["path"].as_str(), entry["bytes"].as_str()) {
+            write(path, &hex::decode(bytes).unwrap());
+        }
+    }
+    dir
+}
+
+/// #1528: a run in the checkout binds every retained document and root input by content, and
+/// an input the capture found absent must stay absent. Each kind of change is a difference,
+/// named by its path; build output and other files outside the binding are not.
+#[test]
+fn a_checkout_binding_sees_every_change_to_the_captured_tree() {
+    let source = retained();
+    let cancel = AtomicBool::new(false);
+    let binding = worktree::Binding::capture(&source, &cancel).unwrap();
+    // Two documents and seven distinct root input paths (Cargo.lock absent).
+    assert_eq!(binding.len(), 9);
+    let difference =
+        |dir: &tempfile::TempDir| binding.first_difference(dir.path(), &cancel).unwrap();
+
+    let checkout = checkout_of(&source);
+    assert_eq!(difference(&checkout), None);
+    // The build's own output and untracked files are not the captured tree.
+    fs::create_dir_all(checkout.path().join("build/classes")).unwrap();
+    fs::write(checkout.path().join("build/classes/A.class"), b"\xca\xfe").unwrap();
+    fs::write(checkout.path().join("notes.txt"), b"x").unwrap();
+    assert_eq!(difference(&checkout), None);
+
+    type Change = fn(&std::path::Path);
+    let changes: [(&str, Change, &str); 6] = [
+        (
+            "an edited source",
+            |root| fs::write(root.join("src/a.js"), b"b()\n").unwrap(),
+            "src/a.js",
+        ),
+        (
+            "a same-length edit",
+            |root| fs::write(root.join("src/a.js"), b"c()\n").unwrap(),
+            "src/a.js",
+        ),
+        (
+            "a deleted source",
+            |root| fs::remove_file(root.join("pkg/b.py")).unwrap(),
+            "pkg/b.py",
+        ),
+        (
+            "an edited manifest",
+            |root| fs::write(root.join("pom.xml"), b"<project></project>").unwrap(),
+            "pom.xml",
+        ),
+        (
+            "an absent input created",
+            |root| fs::write(root.join("Cargo.lock"), b"").unwrap(),
+            "Cargo.lock",
+        ),
+        (
+            "a source replaced by a symlink",
+            |root| {
+                fs::rename(root.join("src/a.js"), root.join("src/real.js")).unwrap();
+                std::os::unix::fs::symlink("real.js", root.join("src/a.js")).unwrap();
+            },
+            "src/a.js",
+        ),
+    ];
+    for (what, change, path) in changes {
+        let checkout = checkout_of(&source);
+        change(checkout.path());
+        assert_eq!(difference(&checkout).as_deref(), Some(path), "{what}");
+    }
+
+    // A named pipe where a source belongs is a difference, found without blocking.
+    let checkout = checkout_of(&source);
+    fs::remove_file(checkout.path().join("src/a.js")).unwrap();
+    let fifo = std::ffi::CString::new(checkout.path().join("src/a.js").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(difference(&checkout).as_deref(), Some("src/a.js"));
+}
+
+/// #1528: a source or config input the capture admitted unread holds only its placeholder, so
+/// the binding cannot compare it and leaves it out rather than calling every run stale.
+#[test]
+fn a_checkout_binding_leaves_out_inputs_captured_unread() {
+    let skipped =
+        crate::skipped_source::placeholder("javascript", crate::skipped_source::Skip::Oversized);
+    let skipped: &'static [u8] = Box::leak(skipped.into_bytes().into_boxed_slice());
+    let source = Retained {
+        documents: vec![("src/a.js", b"a()\n"), ("src/huge.js", skipped)],
+        config: vec![present("package.json", crate::skipped_config::PLACEHOLDER)],
+        dependencies: Vec::new(),
+    };
+    let cancel = AtomicBool::new(false);
+    let binding = worktree::Binding::capture(&source, &cancel).unwrap();
+    assert_eq!(binding.len(), 1);
+    let checkout = tempfile::tempdir().unwrap();
+    fs::create_dir_all(checkout.path().join("src")).unwrap();
+    fs::write(checkout.path().join("src/a.js"), b"a()\n").unwrap();
+    fs::write(checkout.path().join("src/huge.js"), vec![b'x'; 4096]).unwrap();
+    fs::write(checkout.path().join("package.json"), vec![b' '; 4096]).unwrap();
+    assert_eq!(
+        binding.first_difference(checkout.path(), &cancel).unwrap(),
+        None
+    );
+}

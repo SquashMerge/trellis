@@ -5,6 +5,10 @@
 //! then every present entry of the retained config component, then every
 //! present entry of the dependency component. The first insert of a path
 //! wins. The row then removes its omissions and adds its generated files.
+//!
+//! A row that runs in the checkout itself (#1528) gets no worktree: its run binds the same
+//! retained revision as a [`Binding`] and checks the checkout against it before and after the
+//! producer runs.
 
 use super::profiles::{BinLink, Rules};
 /// The controlled-profile input digest, at its old path for the tests that name it there.
@@ -243,6 +247,125 @@ pub fn write_bin_links(run_dir: &Path, links: &[BinLink]) -> Result<PathBuf> {
             .with_context(|| format!("link {}", link.name))?;
     }
     Ok(bin)
+}
+
+// --- A run in the checkout (#1528) ---
+
+/// The captured tree a run in the checkout binds to: every retained document, and every
+/// retained config and dependency input, by content. An input the capture found absent must
+/// stay absent. A source or config input the capture admitted unread (#576, #581) holds only
+/// its placeholder, so it is not compared.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Binding {
+    /// Relative path to the length and SHA-256 of its retained bytes; `None` for an input the
+    /// capture found absent.
+    files: BTreeMap<String, Option<(u64, [u8; 32])>>,
+}
+
+/// Whether `bytes` are a placeholder a capture stores for a source it did not read.
+fn skipped_source(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    crate::skipped_source::LANGUAGES
+        .iter()
+        .any(|language| crate::skipped_source::skipped(language, text).is_some())
+}
+
+impl Binding {
+    /// The binding of the retained revision `source`. The first entry of a path wins, as in
+    /// [`materialize`].
+    pub fn capture(source: &dyn RetainedSource, cancel: &AtomicBool) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        let digest = |bytes: &[u8]| Some((bytes.len() as u64, Sha256::digest(bytes).into()));
+        source.each_document(&mut |path, bytes| {
+            check_cancel(cancel)?;
+            if !files.contains_key(path) && !skipped_source(&bytes) {
+                files.insert(path.to_owned(), digest(&bytes));
+            }
+            Ok(())
+        })?;
+        let (config, dependencies) = source.components()?;
+        for entry in config.iter().chain(&dependencies) {
+            check_cancel(cancel)?;
+            let Some(path) = entry["path"].as_str() else {
+                continue;
+            };
+            if files.contains_key(path) {
+                continue;
+            }
+            match (entry["type"].as_str(), entry["bytes"].as_str()) {
+                (Some("absent"), _) => {
+                    files.insert(path.to_owned(), None);
+                }
+                (Some("present"), Some(hex_bytes)) => {
+                    let bytes = hex::decode(hex_bytes).context("retained root input bytes")?;
+                    if bytes != crate::skipped_config::PLACEHOLDER {
+                        files.insert(path.to_owned(), digest(&bytes));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { files })
+    }
+
+    /// How many paths the binding holds.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether the binding holds no path.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The first path, in path order, whose live state in `workspace` differs from the
+    /// binding, or `None` when the checkout still holds the captured tree. A bound file must
+    /// be a regular file (opened without following a symlink and without blocking) with the
+    /// same bytes; at most its retained length plus one byte is read. Any error reading it is
+    /// a difference.
+    pub fn first_difference(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>> {
+        for (path, expected) in &self.files {
+            check_cancel(cancel)?;
+            if !live_matches(&workspace.join(path), *expected) {
+                return Ok(Some(path.clone()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn live_matches(path: &Path, expected: Option<(u64, [u8; 32])>) -> bool {
+    use std::io::Read;
+    let Some((len, sha256)) = expected else {
+        return matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == len)
+    {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    if file.take(len + 1).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    bytes.len() as u64 == len && <[u8; 32]>::from(Sha256::digest(&bytes)) == sha256
 }
 
 // --- A resident server's worktree (#1417) ---

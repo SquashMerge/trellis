@@ -20,6 +20,22 @@ def generate = tasks.register('generateDemoSources') {
 }
 sourceSets.main.java.srcDir(generate)
 
+// The checkout's Git commit as a generated source, read as gradle-git-properties reads it: the
+// build needs the checkout's `.git`, so it runs only in the real checkout (#1528).
+def execs = providers
+def gitInfo = tasks.register('generateGitInfo') {
+    def out = layout.buildDirectory.dir('generated/sources/git')
+    outputs.dir(out)
+    outputs.upToDateWhen { false }
+    doLast {
+        def commit = execs.exec { commandLine 'git', 'rev-parse', 'HEAD' }.standardOutput.asText.get().trim()
+        def file = out.get().file('demo/GitInfo.java').asFile
+        file.parentFile.mkdirs()
+        file.text = 'package demo;\n\npublic final class GitInfo {\n    public static final String COMMIT = "' + commit + '";\n}\n'
+    }
+}
+sourceSets.main.java.srcDir(gitInfo)
+
 dependencies {
     implementation project(':lib')
 }
