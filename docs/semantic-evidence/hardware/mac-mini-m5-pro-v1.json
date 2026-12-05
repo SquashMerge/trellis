@@ -342,8 +342,8 @@
         },
         "rustAnalyzerVersion": "1.99.1 (58cf8f9c 2026-10-13)",
         "qualification": {
-          "harnessVersion": 2,
-          "recordedOn": "2026-12-04",
+          "harnessVersion": 3,
+          "recordedOn": "2026-12-05",
           "corpora": ["targets", "packages", "dispatch", "inheritance", "build-inputs", "scip-rust-analyzer", "partial-calls", "producers-rust", "trellis"],
           "steps": 49,
           "result": "passed"
