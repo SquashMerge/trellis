@@ -3,7 +3,7 @@
 - **Issue:** [#1375](https://github.com/SquashMerge/trellis/issues/1375)
 - **Owner ruling:** the design note's recommendations are approved as "a good starting point; we'll see how it works after we build and test it" (owner, 2026-12-04, on [#1375](https://github.com/SquashMerge/trellis/issues/1375)): a `trellis hook grade` command run from the prompt and stop hooks, a turn baseline in daemon memory keyed by session, agent and checkout and matched by turn ID, silence unless the turn added or fixed a deviation, a bounded wait that never fails the turn, and Claude Code and Codex in v1. This is part 1 of 3: the pin-only baseline.
 - **Date:** 2026-12-04
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-04 approval of the #1375 design note (all 13 recommendations, part 1 of 3), with the review-time refinements (ticketed baselines, a per-turn digest set, one shared cutoff) confirmed in Prime2's source review.
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 An agent that crosses a layer boundary otherwise finds out only if it calls
