@@ -49,6 +49,9 @@ const FOLLOW: usize = 4;
 const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const SITES: usize = 250_000;
+/// Internal, unsampled projection for declaration-grouped rule evidence. Still subject
+/// to the ordinary per-source site and request work budgets; not a caller sample limit.
+pub(crate) const COMPLETE_EVIDENCE: usize = SITES;
 
 pub use crate::architecture_inputs::{
     DocumentInput, DocumentSemantic, SemanticAnchor, SemanticMetadata, SemanticOutcome,
@@ -57,6 +60,8 @@ pub use crate::architecture_inputs::{
 #[derive(Debug)]
 pub struct Projection {
     pub data: Value,
+    /// Only the opt-in explanation replay retains complete evidence.
+    pub(crate) complete_evidence: bool,
     // Rules assign layers across the full snapshot, whatever the source filter selects.
     pub(crate) modules: Vec<Value>,
     /// Exact reference-site coverage per source path and role (test = true):
@@ -590,7 +595,7 @@ pub(crate) fn project_classified(
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Projection> {
     ensure!(
-        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit),
+        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit) || sample_limit == COMPLETE_EVIDENCE,
         "invalid_request: reference sample limit"
     );
     let sources = Sources {
@@ -601,8 +606,14 @@ pub(crate) fn project_classified(
     };
     let request = parallel_check::RequestCheck::new(check);
     let workers = crate::parallel::default_workers().clamp(1, crate::parallel::MAX_WORKERS);
-    let result = resolve(snapshot, sources, MAX_SAMPLE_LIMIT, workers, &request)
-        .and_then(|base| base.select_inner(sources, sample_limit, rules, &mut request.worker()));
+    let result = resolve(
+        snapshot,
+        sources,
+        MAX_SAMPLE_LIMIT.max(sample_limit),
+        workers,
+        &request,
+    )
+    .and_then(|base| base.select_inner(sources, sample_limit, rules, &mut request.worker()));
     request.result(result)
 }
 
@@ -777,7 +788,7 @@ fn resolve_keeping(
 ) -> Result<(ReferenceBase, Option<incremental::KeptSyntax>)> {
     let check = &mut request.worker();
     ensure!(
-        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit),
+        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit) || sample_limit == COMPLETE_EVIDENCE,
         "invalid_request: reference sample limit"
     );
     let globs = path_globs(sources.paths, check)?;
@@ -2387,6 +2398,7 @@ impl ReferenceBase {
             .collect();
         check()?;
         Ok(Projection {
+            complete_evidence: sample_limit == COMPLETE_EVIDENCE,
             data: json!({
                 "referencesVersion":"references:v2","indexGeneration":self.pin.index_generation.to_string(),
                 "indexRevision":self.pin.index_revision,"evidenceTier":if semantic_sites > 0 { "mixed" } else { "syntax" },"semanticComplete":false,
@@ -3058,12 +3070,12 @@ pub(crate) fn walk<'a, C: FnMut() -> Result<()>>(
 fn text<'a>(doc: &'a DocumentInput, node: Node<'_>) -> &'a str {
     &doc.file.text[node.byte_range()]
 }
-struct RangeIndex<'a> {
+pub(crate) struct RangeIndex<'a> {
     ranges: Vec<(usize, &'a crate::native_evidence::Range)>,
     max_ends: Vec<usize>,
 }
 impl<'a> RangeIndex<'a> {
-    fn new(
+    pub(crate) fn new(
         ranges: impl Iterator<Item = &'a crate::native_evidence::Range>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
@@ -3104,7 +3116,7 @@ impl<'a> RangeIndex<'a> {
         Ok(end)
     }
 
-    fn enclosing(
+    pub(crate) fn enclosing(
         &self,
         start: usize,
         end: usize,
@@ -3140,7 +3152,7 @@ fn owner_step(work: &mut Work, check: &mut impl FnMut() -> Result<()>) -> Result
     Ok(())
 }
 
-fn owner(doc: &DocumentInput, mut owners: Vec<usize>) -> Option<usize> {
+pub(crate) fn owner(doc: &DocumentInput, mut owners: Vec<usize>) -> Option<usize> {
     owners.sort_by_key(|&index| {
         let d = &doc.declarations[index];
         (
