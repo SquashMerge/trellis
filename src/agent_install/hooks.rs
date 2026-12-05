@@ -162,7 +162,7 @@ pub const FAIL_ON_NEW: &str = " --fail-on new";
 
 /// The words of `command`'s first simple command as `sh` would split them, up to its first
 /// unquoted operator (`|`, `&`, `;`, `#` at a word's start, a newline), without redirections:
-/// whitespace separates words; single quotes, double quotes and backslashes quote. An unquoted
+/// spaces and tabs (the default IFS) separate words; single quotes, double quotes and backslashes quote. An unquoted
 /// `<` or `>` ends the word before it, as in `sh`; a run of unquoted digits right before it is
 /// the descriptor it redirects, not a word; the operator (`>`, `>>`, `>&`, `>|`, `<`, `<<`,
 /// `<<-`, `<&`, `<>`) and the word after it, its target, are not words either. Nothing is
@@ -255,7 +255,9 @@ pub fn shell_words(command: &str) -> Option<Vec<String>> {
                 }
                 word.target = true;
             }
-            c if c.is_whitespace() => word.end(&mut words),
+            // Only the default IFS separates words (newline ends the command above): a
+            // non-ASCII space such as U+00A0 is part of a word, as in `sh`.
+            ' ' | '\t' => word.end(&mut words),
             other => {
                 word.started = true;
                 word.text.push(other);
