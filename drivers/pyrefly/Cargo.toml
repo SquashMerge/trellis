@@ -1,0 +1,46 @@
+[package]
+name = "trellis-pyrefly-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Trellis's resident Pyrefly SCIP driver (#1508)"
+
+# The driver is its own workspace: building Trellis never compiles Pyrefly. Pyrefly's own crates,
+# under `vendor/`, belong to Pyrefly's workspace, whose lints and settings they inherit.
+[workspace]
+exclude = ["vendor"]
+
+# Pyrefly at the pinned release, 1.6.0-dev.2 (commit 1747027061d8ebf0eb3387e69c26eeb62af9279e),
+# with the three-hunk `pyrefly-driver.patch`. `tools/resident-pyrefly/build.py prepare` fetches
+# that commit into `vendor/pyrefly` and applies the patch. A re-pin moves the commit, and the
+# driver is qualified again by the equality harness.
+[dependencies]
+pyrefly = { path = "vendor/pyrefly/pyrefly" }
+pyrefly_build = { path = "vendor/pyrefly/crates/pyrefly_build" }
+pyrefly_config = { path = "vendor/pyrefly/crates/pyrefly_config" }
+pyrefly_python = { path = "vendor/pyrefly/crates/pyrefly_python" }
+pyrefly_util = { path = "vendor/pyrefly/crates/pyrefly_util" }
+scip = "=0.10.0"
+protobuf = "=3.7.2"
+anyhow = "1"
+clap = "4.6"
+serde_json = "1"
+sha2 = "0.11"
+libc = "0.2"
+# The CLI's allocator on macOS and Linux (pyrefly/bin/main.rs).
+tikv-jemallocator = "0.7.0"
+
+[features]
+# Test builds only: a module whose text holds `TRELLIS_DRIVER_WRITE_FAULT` makes the SCIP writer
+# fail, so `tests/writer_fault.rs` can show a writer error fails the use. Released binaries are
+# built without it.
+fault-injection = []
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+debug = 0
+lto = "thin"
+codegen-units = 16

@@ -39,6 +39,17 @@ pub const ROOT_CONFIG_INPUTS: &[&str] = &[
     "pyrightconfig.json",
     // scip-java's SCIP build tool (#717).
     "lsif-java.json",
+    // What Pyrefly reads once, when a check and its SCIP writer are set up (#1508): its own
+    // configs, mypy's (a project-root marker), and pytest's, from which the writer marks test
+    // code. A resident server is restarted when one changes.
+    "pyrefly.toml",
+    ".pyrefly.toml",
+    "mypy.ini",
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "tox.ini",
 ];
 
 /// Root toolchain selectors: each is a `toolchain:` input.

@@ -219,13 +219,12 @@ impl Daemons {
         for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             // SAFETY: the handler only loads an atomic and calls write(2), which are
             // async-signal-safe.
-            let installed = unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-                libc::sigemptyset(&raw mut action.sa_mask);
-                libc::sigaction(signal, &raw const action, std::ptr::null_mut())
-            };
-            ensure!(installed == 0, "resident-java-driver: signal handler");
+            let previous =
+                unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as usize) };
+            ensure!(
+                previous != libc::SIG_ERR,
+                "resident-java-driver: signal handler"
+            );
         }
         let daemons = self.clone();
         let read_end = fds[0];

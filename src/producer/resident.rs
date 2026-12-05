@@ -52,22 +52,19 @@ const USE_TIMED_OUT: &str = "timed_out";
 const CANCEL_TICK: Duration = Duration::from_millis(100);
 
 /// Whether `target` has a resident row: scip-typescript's driver (#1417), under both trust
-/// profiles; rust-analyzer's (#1419), trusted only, as its batch row is; scip-java's (#1547),
-/// for a trusted Gradle build only (a run of another records why and runs its batch command);
-/// and the test stub, which speaks both protocols.
+/// profiles; rust-analyzer's (#1419), trusted only, as its batch row is; Pyrefly's (#1508),
+/// under the trust profile of its batch row; scip-java's (#1547), for a trusted Gradle build
+/// only (a run of another records why and runs its batch command); and the test stub, which
+/// speaks every protocol.
 pub fn has_resident_row(target: Target) -> bool {
-    matches!(
-        target,
+    match target {
         Target::Stub
-            | Target::Real(
-                super::ProducerName::ScipTypescript
-                    | super::ProducerName::RustAnalyzer
-                    | super::ProducerName::ScipJava
-            )
-    )
+        | Target::Real(super::ProducerName::ScipTypescript | super::ProducerName::ScipJava) => true,
+        Target::Real(producer) => super::detect::NativeDriver::of(producer).is_some(),
+    }
 }
 
-/// Whether `target`'s resident row emits delta batches (#1417, #1419): every resident row
+/// Whether `target`'s resident row emits delta batches (#1417, #1419, #1508): every resident row
 /// does. Their automatic runs get the delta cadence (#1417 A4).
 pub fn has_delta_row(target: Target) -> bool {
     has_resident_row(target)

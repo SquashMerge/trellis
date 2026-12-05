@@ -39,10 +39,11 @@
 //! - `buildData`: file; as in batch mode, the server appends to `$CARGO_TARGET_DIR/stub-runs`
 //!   at start and writes the number of lines there into it.
 //!
-//! With `--resident-rust` it speaks rust-analyzer's variant (#1419): its ready line names
-//! `rustAnalyzer` (`version`, default `1`), its replies carry `rustAnalyzer` and echo the
-//! SHA-256 of every `changed` and `added` document it read from the worktree (`badEcho`: a
-//! wrong one), and it answers an in-band cancel:
+//! With `--resident-native <key>` it speaks a native driver's variant, rust-analyzer's (#1419,
+//! `rustAnalyzer`) or Pyrefly's (#1508, `pyrefly`): its ready line names the engine under that
+//! key (`version`, default `1`), its replies carry it and echo the SHA-256 of every `changed`
+//! and `added` document it read from the worktree (`badEcho`: a wrong one), it may ask for a
+//! new server (`reloadOnce`), and it answers an in-band cancel:
 //! - `hangUntilCancel`: file; it is created and the request waits for its cancel, which is
 //!   answered `cancelled` at the request's revision (`cancelRevision`: `null` for none).
 //!
@@ -93,8 +94,12 @@ fn main() {
             .expect("--driver-sha256")
             .clone();
         let _ = at;
-        let rust = args.iter().any(|arg| arg == "--resident-rust");
-        serve_driver(mode_file.as_deref(), &sha, rust);
+        let native = args
+            .iter()
+            .position(|arg| arg == "--resident-native")
+            .and_then(|at| args.get(at + 1))
+            .cloned();
+        serve_driver(mode_file.as_deref(), &sha, native.as_deref());
     }
     let mode: Value = mode_file
         .map(|path| serde_json::from_slice(&fs::read(path).expect("mode file")).expect("mode"))
@@ -247,9 +252,11 @@ fn driver_mode(mode_file: Option<&str>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The resident driver protocol (#1417; rust-analyzer's variant with `rust`, #1419); returns
-/// only by exiting.
-fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
+/// The resident driver protocol (#1417; a native driver's variant with its engine key, #1419,
+/// #1508); returns only by exiting.
+fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
+    let rust = native.is_some();
+    let engine_key = native.unwrap_or("typescript");
     use std::io::BufRead;
     let mut out = std::io::stdout();
     let mut send = |value: Value| {
@@ -283,7 +290,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
             "v": 1,
             "type": "ready",
             "driverSha256": sha,
-            "rustAnalyzer": mode["version"].as_str().unwrap_or("1"),
+            engine_key: mode["version"].as_str().unwrap_or("1"),
         })),
         _ => send(json!({
             "v": 1,
@@ -300,8 +307,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
         .expect("server directory")
         .to_path_buf();
     let mut lines = std::io::stdin().lock().lines();
-    while let Some(Ok(line)) = lines.next() {
-        let mode = driver_mode(mode_file);
+    let log_line = |mode: &Value, line: &str| {
         if let Some(log) = mode["log"].as_str() {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -310,6 +316,10 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
                 .expect("driver log");
             writeln!(file, "{line}").expect("driver log");
         }
+    };
+    while let Some(Ok(line)) = lines.next() {
+        let mode = driver_mode(mode_file);
+        log_line(&mode, &line);
         let request: Value = serde_json::from_str(&line).expect("request");
         let id = request["id"].clone();
         // A cancel that arrives with nothing in flight is ignored, as the driver does.
@@ -330,6 +340,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
                 let Ok(line) = line else {
                     std::process::exit(0)
                 };
+                log_line(&mode, &line);
                 let cancel: Value = serde_json::from_str(&line).expect("cancel");
                 if cancel["op"] == "cancel" && cancel["id"] == id {
                     let revision = match &mode["cancelRevision"] {
@@ -352,14 +363,14 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, rust: bool) -> ! {
         let output = server.join(request["output"].as_str().expect("output"));
         let typescript = mode["typescript"].as_str().unwrap_or("stub");
         let version = mode["version"].as_str().unwrap_or("1");
-        // rust-analyzer's variant: its engine field, and the hashes of the texts it read.
+        // A native driver's variant: its engine field, and the hashes of the texts it read.
         let engine = |reply: &mut Value| {
             if !rust {
                 return;
             }
             let object = reply.as_object_mut().expect("reply");
             object.remove("typescript");
-            object.insert("rustAnalyzer".to_owned(), json!(version));
+            object.insert(engine_key.to_owned(), json!(version));
             if mode["noEcho"] == true {
                 return;
             }

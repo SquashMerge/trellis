@@ -8,6 +8,7 @@ on:
       - '.github/workflows/release-candidates.yml'
       - 'tools/release/**'
       - 'tools/resident-ra/build.py'
+      - 'tools/resident-pyrefly/build.py'
       - 'tools/release-smoke.py'
       - 'tools/release-linux.Dockerfile'
       - 'src/build_info.rs'
@@ -117,22 +118,25 @@ jobs:
         run: |
           docker build -f tools/release-linux.Dockerfile -t trellis-release-glibc231 .
           docker run --rm -v "$PWD:/work" -e TRELLIS_BUILD_COMMIT -e CARGO_BUILD_JOBS=2 trellis-release-glibc231 python3 tools/release/release.py build --target ${{ matrix.target }}
-      # The resident rust-analyzer driver the pin qualifies for this target, if any (#1419).
-      - name: Fetch the pinned rust-analyzer driver
+      # The resident native drivers the pin qualifies for this target, if any: rust-analyzer's
+      # (#1419) and Pyrefly's (#1508).
+      - name: Fetch the pinned resident drivers
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          pinned="$(python3 tools/resident-ra/build.py pinned --target '${{ matrix.target }}')"
-          if [ -n "$pinned" ]; then
-            tag="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$pinned")"
-            asset="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["asset"])' "$pinned")"
-            sha="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sha256"])' "$pinned")"
-            mkdir -p driver
-            gh release download "$tag" --pattern "$asset" --dir driver
-            echo "DRIVER_ARGS=--driver driver/$asset --driver-sha256 $sha" >> "$GITHUB_ENV"
-          fi
+          args=""
+          for build in tools/resident-ra/build.py tools/resident-pyrefly/build.py; do
+            pinned="$(python3 "$build" pinned --target '${{ matrix.target }}')"
+            if [ -n "$pinned" ]; then
+              field() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$pinned" "$1"; }
+              mkdir -p driver
+              gh release download "$(field tag)" --pattern "$(field asset)" --dir driver
+              args="$args --driver $(field name) driver/$(field asset) $(field sha256)"
+            fi
+          done
+          echo "DRIVER_ARGS=$args" >> "$GITHUB_ENV"
       - name: Package candidate bytes
         shell: bash
         run: |

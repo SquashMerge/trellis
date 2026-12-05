@@ -1,0 +1,146 @@
+name: Pyrefly driver
+# The resident Pyrefly driver (#1508) is its own Cargo workspace, so no Trellis lane ever compiles
+# Pyrefly. A pull request that changes it builds it once, on Linux, and runs its tests, its lints
+# and the equality harness against the pinned `pyrefly` CLI on the probe corpus, `rich` and
+# Trellis's own Python files. A tag `pyrefly-driver-<first 12 hex of
+# tools/resident-pyrefly/build.py source-hash>` builds it for the release targets, runs the same
+# harness on each, and publishes the binaries. A pin then records their hashes (#1508 amendment
+# A4); Trellis releases carry the pinned binary beside `trellis`.
+on:
+  pull_request:
+    paths:
+      - 'drivers/pyrefly/**'
+      - 'tools/resident-pyrefly/**'
+      - 'tools/resident-ra/scip_read.py'
+      - 'tests/fixtures/resident-pyrefly/**'
+      - '.github/workflows/pyrefly-driver.yml'
+  push:
+    tags: ['pyrefly-driver-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pyrefly-driver-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CORPORA: >-
+    --corpus probe=tests/fixtures/resident-pyrefly/probe:tests/fixtures/resident-pyrefly/probe-steps.json
+    --site probe=tests/fixtures/resident-pyrefly/site
+    --corpus rich=corpora/rich --generate rich=16
+    --corpus trellis=. --generate trellis=16
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install the toolchain's lints
+        run: |
+          rustup show active-toolchain
+          rustup component add rustfmt clippy
+      - name: Fetch the pinned pyrefly CLI and the rich corpus
+        run: |
+          python3 tools/resident-pyrefly/build.py cli --target x86_64-unknown-linux-gnu --dest cli
+          python3 tools/resident-pyrefly/build.py rich --dest corpora/rich
+      - name: Build
+        run: python3 tools/resident-pyrefly/build.py build --target-dir target-driver
+      - name: Lint and test
+        env:
+          CARGO_TARGET_DIR: target-driver
+        run: |
+          cargo fmt --manifest-path drivers/pyrefly/Cargo.toml -- --check
+          cargo clippy --locked --release --all-targets --manifest-path drivers/pyrefly/Cargo.toml -- -D warnings
+          cargo test --locked --release --features fault-injection --manifest-path drivers/pyrefly/Cargo.toml
+      - name: Equality harness
+        run: >-
+          python3 -I tools/resident-pyrefly/harness.py --driver target-driver/release/trellis-pyrefly-driver
+          --pyrefly cli/pyrefly --out harness/harness.json --mismatch-dir harness/mismatches
+          --scratch "$RUNNER_TEMP/harness" $CORPORA
+      # The result and the first mismatching artifacts, driver's and CLI's, when there are any.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: harness-pull-request
+          path: harness/
+          if-no-files-found: ignore
+
+  release:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Check the tag names these driver sources
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test "$TAG" = "pyrefly-driver-$(python3 tools/resident-pyrefly/build.py source-hash | cut -c1-12)"
+      - name: Fetch the pinned pyrefly CLI and the rich corpus
+        run: |
+          python3 tools/resident-pyrefly/build.py cli --target ${{ matrix.target }} --dest cli
+          python3 tools/resident-pyrefly/build.py rich --dest corpora/rich
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: python3 tools/resident-pyrefly/build.py build --target ${{ matrix.target }} --target-dir target-driver
+      # Linux binaries link against glibc 2.31, as Trellis's own release does.
+      - name: Build (Linux, glibc 2.31)
+        if: runner.os == 'Linux'
+        run: |
+          docker build -f tools/release-linux.Dockerfile -t trellis-release-glibc231 .
+          docker run --rm -v "$PWD:/work" -e CARGO_BUILD_JOBS=2 trellis-release-glibc231 python3 tools/resident-pyrefly/build.py build --target ${{ matrix.target }} --target-dir target-driver
+      - name: Equality harness
+        run: >-
+          python3 -I tools/resident-pyrefly/harness.py --driver target-driver/${{ matrix.target }}/release/trellis-pyrefly-driver
+          --pyrefly cli/pyrefly --out harness-${{ matrix.target }}.json --mismatch-dir mismatches-${{ matrix.target }}
+          --scratch "$RUNNER_TEMP/harness" $CORPORA
+      - name: Name the binary by target
+        shell: bash
+        run: |
+          mkdir dist
+          cp target-driver/${{ matrix.target }}/release/trellis-pyrefly-driver dist/trellis-pyrefly-driver-${{ matrix.target }}
+          (cd dist && shasum -a 256 trellis-pyrefly-driver-${{ matrix.target }} > trellis-pyrefly-driver-${{ matrix.target }}.sha256)
+          cp harness-${{ matrix.target }}.json dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: driver-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: driver-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the driver release
+        run: |
+          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
+            --notes "Trellis's resident Pyrefly driver (#1508), built from drivers/pyrefly at this tag for Pyrefly 1.6.0-dev.2. Each binary passed the equality harness against the pinned pyrefly CLI; a pin records the hashes it qualifies." \
+            dist/*

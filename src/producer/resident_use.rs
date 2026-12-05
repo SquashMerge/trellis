@@ -4,11 +4,13 @@
 //! server's `worktree.json`, and the decision whether a use asks for a delta or a full emission.
 //!
 //! scip-typescript's driver is `drivers/scip-typescript-resident.cjs`, compiled in.
-//! rust-analyzer's (#1419) is the released `trellis-rust-analyzer-driver` binary beside
-//! `trellis`, pinned per target by the pin's qualified delta mode; without a qualified one the
-//! run keeps its batch command. The test stub speaks both protocols under test-support.
+//! rust-analyzer's (#1419) and Pyrefly's (#1508) are released native binaries beside `trellis`
+//! (`trellis-rust-analyzer-driver`, `trellis-pyrefly-driver`), pinned per target by the pin's
+//! qualified delta mode; without a qualified one the run keeps its batch command. The test stub
+//! speaks every protocol under test-support.
 //! scip-java's (#1547) is Trellis itself, `trellis resident-java-driver` (`java_driver.rs`),
 //! run in the checkout with a warm Gradle build; its pin's delta mode names the driver's hash.
+pub use super::detect::NativeDriver;
 use super::detect::{Declared, Resolution};
 use super::profiles::{self, CommandSpec, Row, Rules, Stub, Target};
 use super::resident::{Handshake, ServerIo};
@@ -47,10 +49,6 @@ const PROTOCOL: u64 = 1;
 /// command (owner ruling, #1417 question 6).
 pub const PROJECT_REFERENCES: &str = "resident: project references unsupported";
 
-/// rust-analyzer's driver binary, beside `trellis` and in a server's `driver/` (#1419).
-pub use super::detect::RUST_DRIVER_FILE;
-/// The name of rust-analyzer's driver entry in a resident batch's `generation.runtime`.
-pub const RUST_DRIVER_RUNTIME: &str = "trellis-rust-analyzer-driver";
 /// How long a server may take to acknowledge an in-band cancel before it is stopped (A2).
 pub const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -59,9 +57,13 @@ pub const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub enum Driver {
     /// The compiled-in scip-typescript driver (#1417).
     TypeScript,
-    /// rust-analyzer's released driver (#1419): the installed binary, and its SHA-256, which the
-    /// pin's delta mode qualifies for this target.
-    RustAnalyzer { path: PathBuf, sha256: String },
+    /// A released native driver, rust-analyzer's (#1419) or Pyrefly's (#1508): the installed
+    /// binary, and its SHA-256, which the pin's delta mode qualifies for this target.
+    Native {
+        kind: NativeDriver,
+        path: PathBuf,
+        sha256: String,
+    },
     /// scip-java's driver (#1547), in the running `trellis`: the build launcher it runs (the
     /// checkout's `gradlew`, or `gradle` from the declared `PATH`) and the Gradle tasks the
     /// workspace excludes from its builds.
@@ -84,7 +86,7 @@ impl Driver {
     pub fn file(&self) -> &'static str {
         match self {
             Self::TypeScript => DRIVER_FILE,
-            Self::RustAnalyzer { .. } => RUST_DRIVER_FILE,
+            Self::Native { kind, .. } => kind.file(),
             Self::Java { .. } => super::java_driver::SUBCOMMAND,
         }
     }
@@ -92,7 +94,7 @@ impl Driver {
     pub fn sha256(&self) -> &str {
         match self {
             Self::TypeScript => DRIVER_SHA256,
-            Self::RustAnalyzer { sha256, .. } => sha256,
+            Self::Native { sha256, .. } => sha256,
             Self::Java { .. } => super::java_driver::DRIVER_SHA256,
         }
     }
@@ -100,7 +102,7 @@ impl Driver {
     pub fn runtime_name(&self) -> &'static str {
         match self {
             Self::TypeScript => DRIVER_RUNTIME,
-            Self::RustAnalyzer { .. } => RUST_DRIVER_RUNTIME,
+            Self::Native { kind, .. } => kind.file(),
             Self::Java { .. } => JAVA_DRIVER_RUNTIME,
         }
     }
@@ -113,40 +115,53 @@ impl Driver {
 
     /// Whether the driver answers an in-band cancel (#1419 A2; #1547).
     pub fn answers_cancel(&self) -> bool {
-        self.is_rust() || self.is_java()
+        self.is_native() || self.is_java()
     }
 
-    /// rust-analyzer's driver: it answers an in-band cancel (A2), is restarted when the
-    /// server's inputs change (Q7), and echoes the hash of every text it analysed.
-    pub fn is_rust(&self) -> bool {
-        matches!(self, Self::RustAnalyzer { .. })
+    /// A native driver: it answers an in-band cancel (#1419 A2), asks for a new server when a
+    /// step changes what it loaded once (`reload`), is restarted when the server's inputs change
+    /// (#1419 Q7), and echoes the hash of every text it analysed.
+    pub fn is_native(&self) -> bool {
+        matches!(self, Self::Native { .. })
     }
-}
 
-/// Whether `target`'s resident row runs rust-analyzer's driver: rust-analyzer, and the test
-/// stub when a test-support daemon has `TRELLIS_TEST_RESIDENT_DRIVER=rust`.
-pub fn rust_row(target: Target) -> bool {
-    match target {
-        Target::Real(producer) => producer == ProducerName::RustAnalyzer,
-        Target::Stub => {
-            cfg!(feature = "test-support")
-                && std::env::var("TRELLIS_TEST_RESIDENT_DRIVER").as_deref() == Ok("rust")
+    /// The native driver's kind.
+    pub fn native(&self) -> Option<NativeDriver> {
+        match self {
+            Self::Native { kind, .. } => Some(*kind),
+            Self::TypeScript | Self::Java { .. } => None,
         }
     }
 }
 
+/// The native driver `target`'s resident row runs: rust-analyzer's or Pyrefly's, and the test
+/// stub's when a test-support daemon has `TRELLIS_TEST_RESIDENT_DRIVER=rust` or `=pyrefly`.
+pub fn native_row(target: Target) -> Option<NativeDriver> {
+    match target {
+        Target::Real(producer) => NativeDriver::of(producer),
+        Target::Stub if cfg!(feature = "test-support") => {
+            match std::env::var("TRELLIS_TEST_RESIDENT_DRIVER").as_deref() {
+                Ok("rust") => Some(NativeDriver::RustAnalyzer),
+                Ok("pyrefly") => Some(NativeDriver::Pyrefly),
+                _ => None,
+            }
+        }
+        Target::Stub => None,
+    }
+}
+
 /// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
-/// rust-analyzer's needs an installed driver whose SHA-256 the pin's delta mode qualifies for
-/// this target (#1419 design §6: without a passing record the resident row is not used).
+/// a native driver must be installed with a SHA-256 the pin's delta mode qualifies for this
+/// target (#1419 design §6, #1508: without a passing record the resident row is not used).
 pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'static str> {
     if row.target == Target::Real(ProducerName::ScipJava) {
         return Err("resident: no driver");
     }
-    if !rust_row(row.target) {
+    let Some(kind) = native_row(row.target) else {
         return Ok(Driver::TypeScript);
-    }
-    let (path, sha256) = super::detect::rust_resident_driver(pin)?;
-    Ok(Driver::RustAnalyzer { path, sha256 })
+    };
+    let (path, sha256) = super::detect::native_resident_driver(kind, pin)?;
+    Ok(Driver::Native { kind, path, sha256 })
 }
 
 /// scip-java's driver (#1547), for a trusted Gradle build whose pin's delta mode qualifies the
@@ -231,8 +246,10 @@ pub fn unserved(row: &Row, settings: &[super::settings::Setting]) -> Option<&'st
 /// The resident command of `row`, with every server path under `server`: the batch row's
 /// environment, the row's heap, and the driver at the relative path `../driver/<file>`, run in
 /// `<server>/worktree`. rust-analyzer's runs under `rustup run <toolchain>` as the batch command
-/// does, with the project's settings file. The driver hash is in argv, so the server key changes
-/// with the driver but not with the server's ID once `server` is a placeholder.
+/// does, with the project's settings file. Pyrefly's takes the batch command's `check`
+/// arguments after `--`, without its `--report-scip <output>` ([`pyrefly_check_args`]). The
+/// driver hash is in argv, so the server key changes with the driver but not with the server's
+/// ID once `server` is a placeholder.
 #[allow(clippy::too_many_arguments)]
 pub fn command(
     row: &Row,
@@ -266,6 +283,16 @@ pub fn command(
             }
             argv
         }
+        Target::Real(ProducerName::Pyrefly) => {
+            let mut argv = vec![
+                driver,
+                "--driver-sha256".to_owned(),
+                sha256,
+                "--".to_owned(),
+            ];
+            argv.extend(pyrefly_check_args(&batch.argv)?);
+            argv
+        }
         Target::Real(ProducerName::ScipTypescript) => {
             let node = resolution
                 .node
@@ -295,8 +322,8 @@ pub fn command(
                 "--driver-sha256".to_owned(),
                 sha256,
             ]);
-            if resident.is_rust() {
-                argv.push("--resident-rust".to_owned());
+            if let Some(kind) = resident.native() {
+                argv.extend(["--resident-native".to_owned(), kind.engine_key().to_owned()]);
             }
             argv
         }
@@ -316,7 +343,6 @@ pub fn command(
                 memory_mib.saturating_mul(1024 * 1024),
             )?
         }
-        Target::Real(_) => bail!("invalid_request: no resident row"),
     };
     let mut env = batch.env;
     if resident.is_java() {
@@ -361,6 +387,37 @@ fn java_argv(
     Ok(argv)
 }
 
+/// The batch command's `pyrefly check` arguments, without the launcher, `check` and
+/// `--report-scip <output>`: what Pyrefly's driver checks with (#1508). The driver writes its own
+/// output, and takes the SCIP project name and version flags out itself.
+pub fn pyrefly_check_args(batch: &[String]) -> Result<Vec<String>> {
+    ensure!(
+        batch.get(1).map(String::as_str) == Some("check"),
+        "invalid_request: the Pyrefly batch command is not `pyrefly check`"
+    );
+    let mut out = Vec::new();
+    let mut args = batch[2..].iter();
+    let mut removed = false;
+    while let Some(arg) = args.next() {
+        if arg == "--report-scip" {
+            ensure!(
+                args.next().is_some(),
+                "invalid_request: `--report-scip` without its output"
+            );
+            removed = true;
+        } else if arg.starts_with("--report-scip=") {
+            removed = true;
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    ensure!(
+        removed,
+        "invalid_request: the Pyrefly batch command writes no SCIP"
+    );
+    Ok(out)
+}
+
 /// The placeholder that stands for a server's directory when its key is computed.
 pub const SERVER_PLACEHOLDER: &str = "{serverDir}";
 
@@ -380,8 +437,8 @@ pub fn prepare_dirs(server: &Path, driver: &Driver) -> Result<()> {
         // scip-java's driver is the running `trellis` (#1547): nothing is written.
         Driver::Java { .. } => return Ok(()),
         Driver::TypeScript => (0o600, DRIVER.to_vec()),
-        Driver::RustAnalyzer { path, sha256 } => {
-            let bytes = fs::read(path).context("resident: read the rust-analyzer driver")?;
+        Driver::Native { path, sha256, .. } => {
+            let bytes = fs::read(path).context("resident: read the native driver")?;
             ensure!(
                 hex::encode(Sha256::digest(&bytes)) == *sha256,
                 "resident: driver hash mismatch"
@@ -498,35 +555,46 @@ pub fn check_ready(line: &str, pinned_version: &str) -> Result<Ready> {
     Ok(ready)
 }
 
-/// rust-analyzer's driver's ready line (#1419).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RustReady {
-    pub v: u64,
-    #[serde(rename = "type")]
-    pub kind: String,
+/// A native driver's ready line (#1419, #1508): `{v, type, driverSha256}` and the engine version
+/// under the driver's key (`rustAnalyzer`, `pyrefly`), and nothing else.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeReady {
     pub driver_sha256: String,
-    pub rust_analyzer: String,
+    pub engine: String,
 }
 
-/// Check rust-analyzer's ready line: the driver the run verified, built for the pinned
-/// rust-analyzer.
-pub fn check_rust_ready(line: &str, sha256: &str, pinned_version: &str) -> Result<RustReady> {
-    let ready: RustReady =
-        serde_json::from_str(line).map_err(|_| anyhow!("resident: malformed ready line"))?;
+/// Check a native driver's ready line: the driver the run verified, built for the pinned
+/// engine.
+pub fn check_native_ready(
+    line: &str,
+    kind: NativeDriver,
+    sha256: &str,
+    pinned_version: &str,
+) -> Result<NativeReady> {
+    let malformed = || anyhow!("resident: malformed ready line");
+    let value: Value = serde_json::from_str(line).map_err(|_| malformed())?;
+    let object = value.as_object().ok_or_else(malformed)?;
+    let key = kind.engine_key();
     ensure!(
-        ready.v == PROTOCOL && ready.kind == "ready",
+        object.len() == 4
+            && object.get("v") == Some(&json!(PROTOCOL))
+            && object.get("type") == Some(&json!("ready")),
         "resident: malformed ready line"
     );
+    let text = |name: &str| object.get(name).and_then(Value::as_str).map(str::to_owned);
+    let (Some(driver_sha256), Some(engine)) = (text("driverSha256"), text(key)) else {
+        return Err(malformed());
+    };
+    ensure!(driver_sha256 == sha256, "resident: driver hash mismatch");
     ensure!(
-        ready.driver_sha256 == sha256,
-        "resident: driver hash mismatch"
+        engine == pinned_version,
+        "resident: {} version mismatch",
+        kind.producer().0
     );
-    ensure!(
-        ready.rust_analyzer == pinned_version,
-        "resident: rust-analyzer version mismatch"
-    );
-    Ok(ready)
+    Ok(NativeReady {
+        driver_sha256,
+        engine,
+    })
 }
 
 /// Check scip-java's ready line (#1547): exactly `{v, type, driverSha256, scipJava}`, the driver
@@ -564,8 +632,8 @@ pub fn handshake(driver: &Driver, pinned_version: String) -> Handshake {
         let line = read_line(&mut *io.output)?;
         match &driver {
             Driver::TypeScript => check_ready(&line, &pinned_version).map(drop),
-            Driver::RustAnalyzer { sha256, .. } => {
-                check_rust_ready(&line, sha256, &pinned_version).map(drop)
+            Driver::Native { kind, sha256, .. } => {
+                check_native_ready(&line, *kind, sha256, &pinned_version).map(drop)
             }
             Driver::Java { .. } => check_java_ready(&line, &pinned_version),
         }
@@ -591,8 +659,8 @@ pub struct Step<'a> {
     pub changed: &'a [String],
     pub added: &'a [String],
     pub deleted: &'a [String],
-    /// Documents of other languages the step changed, added or deleted: rust-analyzer's driver
-    /// asks for a new server when one is a build script's input.
+    /// Documents of other languages the step changed, added or deleted: a native driver asks
+    /// for a new server when one is an input it loaded once (a build script's, a config).
     pub others: &'a [String],
 }
 
@@ -641,9 +709,9 @@ pub fn output_path(id: &str) -> String {
 }
 
 /// How a use ended, as the driver replied. `engine` is the analysis engine's version the
-/// driver loaded: TypeScript's, or rust-analyzer's. `documents` are the echoed hashes of the
-/// texts the driver analysed, by path: rust-analyzer's driver always sends them, scip-typescript's
-/// none.
+/// driver loaded: TypeScript's, rust-analyzer's or Pyrefly's. `documents` are the echoed hashes
+/// of the texts the driver analysed, by path: a native driver always sends them,
+/// scip-typescript's none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
     /// A full emission: asked for, or escalated from a delta for `reason`.
@@ -664,8 +732,9 @@ pub enum Reply {
     StateMismatch,
     /// The use was cancelled in band (A2); the driver is at `revision`, or knows no emission.
     Cancelled { revision: Option<String> },
-    /// rust-analyzer's driver: the step changes an input of a build script or a proc macro, so
-    /// a new server must load the workspace (#1419). The driver applied nothing.
+    /// A native driver: the step changes an input the driver loaded once (rust-analyzer's build
+    /// scripts and proc macros, #1419; Pyrefly's configs and installed packages, #1508), so a
+    /// new server must load it. The driver applied nothing.
     Reload { reason: String },
     /// scip-java's driver: the project's build failed (a compile error, or another build holding
     /// the checkout's Gradle locks: `build_tool_busy`). The server stays warm and holds no
@@ -691,6 +760,7 @@ struct RawReply {
     reason: Option<String>,
     typescript: Option<String>,
     rust_analyzer: Option<String>,
+    pyrefly: Option<String>,
     scip_java: Option<String>,
     reemitted: Option<Vec<String>>,
     emitted: Option<Vec<String>>,
@@ -724,6 +794,7 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
     let engine = raw
         .typescript
         .or(raw.rust_analyzer)
+        .or(raw.pyrefly)
         .or(raw.scip_java)
         .unwrap_or_default();
     let documents = raw.documents.map(|documents| {
@@ -805,7 +876,7 @@ pub fn receive(output: &mut dyn BufRead, id: &str) -> Result<Reply> {
     parse_reply(&line, id)
 }
 
-/// Check rust-analyzer's echoed hashes: the reply has them, they cover every document of the
+/// Check a native driver's echoed hashes: the reply has them, they cover every document of the
 /// artifact (`emitted`), and every text the driver analysed is the captured revision's, as the
 /// worktree manifest records it (#1419 design §3). Anything else fails the lease.
 pub fn check_documents(
@@ -858,7 +929,7 @@ pub struct Ours {
 #[derive(Clone, Debug)]
 pub struct ModeFacts<'a> {
     /// The pin's delta mode is qualified for this driver; the engine version it names, then
-    /// (TypeScript's, or rust-analyzer's).
+    /// (TypeScript's, rust-analyzer's or Pyrefly's).
     pub qualified: Option<&'a str>,
     /// The automatic owner asked for a full reconciliation run.
     pub full_requested: bool,

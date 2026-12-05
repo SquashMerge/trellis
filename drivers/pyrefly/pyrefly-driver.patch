@@ -1,0 +1,42 @@
+diff --git a/pyrefly/lib/lib.rs b/pyrefly/lib/lib.rs
+index 762891d..d5177b3 100644
+--- a/pyrefly/lib/lib.rs
++++ b/pyrefly/lib/lib.rs
+@@ -42,7 +42,7 @@ mod memory_project;
+ pub mod module;
+ pub mod playground;
+ pub mod query;
+-mod report;
++pub mod report;
+ // Re-export the generated Cap'n Proto module at crate root, because the generated
+ // code references types via `crate::pysa_report_capnp::...`.
+ #[allow(clippy::all)]
+diff --git a/pyrefly/lib/report/scip.rs b/pyrefly/lib/report/scip.rs
+index 1ba37dc..3878787 100644
+--- a/pyrefly/lib/report/scip.rs
++++ b/pyrefly/lib/report/scip.rs
+@@ -237,7 +237,10 @@ impl<W: Write + Send> ScipWriter<W> {
+             ..Default::default()
+         }
+         .write_to_bytes()?;
+-        self.documents.lock().push((path, bytes));
++        // An incremental transaction can solve a module more than once; its last document wins.
++        let mut documents = self.documents.lock();
++        documents.retain(|(existing, _)| *existing != path);
++        documents.push((path, bytes));
+         Ok(())
+     }
+ 
+diff --git a/pyrefly/lib/state/state.rs b/pyrefly/lib/state/state.rs
+index 4bb34cc..ef78863 100644
+--- a/pyrefly/lib/state/state.rs
++++ b/pyrefly/lib/state/state.rs
+@@ -2737,7 +2737,7 @@ impl<'a> Transaction<'a> {
+     }
+ 
+     /// Discard eager follow-up steps queued by queries after a completed run.
+-    pub(crate) fn discard_queued_steps(&mut self) {
++    pub fn discard_queued_steps(&mut self) {
+         self.data.todo.clear();
+     }
+ 

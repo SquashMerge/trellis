@@ -29,7 +29,16 @@ fn main() {
     );
     semantic_join_inputs();
     resident_driver();
-    rust_analyzer_driver_source();
+    native_driver_source(
+        "drivers/rust-analyzer",
+        "ide-compute-only.patch",
+        "TRELLIS_RA_DRIVER_SOURCE_SHA256",
+    );
+    native_driver_source(
+        "drivers/pyrefly",
+        "pyrefly-driver.patch",
+        "TRELLIS_PYREFLY_DRIVER_SOURCE_SHA256",
+    );
     java_driver_source();
 }
 
@@ -61,27 +70,26 @@ fn java_driver_source() {
     println!("cargo:rustc-env=TRELLIS_JAVA_DRIVER_SHA256={hex}");
 }
 
-/// The SHA-256 of the resident rust-analyzer driver's sources (#1419), as
-/// `TRELLIS_RA_DRIVER_SOURCE_SHA256`: its manifest, lockfile, `ide` patch and every source file,
-/// each as its path, a NUL, its length and its bytes, in path order. A pin's rust-analyzer delta
-/// mode names it, so a driver change ships only with a new harness record.
-fn rust_analyzer_driver_source() {
+/// The SHA-256 of a released native resident driver's sources, as `env`: its manifest,
+/// lockfile, engine patch and every source file, each as its path, a NUL, its length and its
+/// bytes, in path order. A pin's delta mode for the driver names it, so a driver change ships
+/// only with a new harness record: rust-analyzer's (#1419) and Pyrefly's (#1508).
+fn native_driver_source(root: &str, patch: &str, env: &str) {
     use sha2::{Digest, Sha256};
-    const ROOT: &str = "drivers/rust-analyzer";
     let mut files = vec![
-        format!("{ROOT}/Cargo.toml"),
-        format!("{ROOT}/Cargo.lock"),
-        format!("{ROOT}/ide-compute-only.patch"),
+        format!("{root}/Cargo.toml"),
+        format!("{root}/Cargo.lock"),
+        format!("{root}/{patch}"),
     ];
-    let mut sources: Vec<String> = std::fs::read_dir(format!("{ROOT}/src"))
-        .unwrap_or_else(|error| panic!("read {ROOT}/src: {error}"))
+    let mut sources: Vec<String> = std::fs::read_dir(format!("{root}/src"))
+        .unwrap_or_else(|error| panic!("read {root}/src: {error}"))
         .map(|entry| entry.expect("driver source entry").path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     sources.sort();
     files.extend(sources);
-    println!("cargo:rerun-if-changed={ROOT}/src");
+    println!("cargo:rerun-if-changed={root}/src");
     let mut hash = Sha256::new();
     for file in &files {
         println!("cargo:rerun-if-changed={file}");
@@ -96,7 +104,7 @@ fn rust_analyzer_driver_source() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    println!("cargo:rustc-env=TRELLIS_RA_DRIVER_SOURCE_SHA256={hex}");
+    println!("cargo:rustc-env={env}={hex}");
 }
 
 /// The resident scip-typescript driver Trellis writes into a server's directory (#1417): its
