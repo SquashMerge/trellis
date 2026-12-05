@@ -22,8 +22,10 @@ keeps the result itself.
   retention is unchanged (#1373 ruling, Decision 0006 §1). Without a rules file, or when the
   owner has no such result by then, the baseline keeps the pin only, as in part 1.
 - **The cap.** At most 4 distinct results are borrowed across the daemon. Baselines at the same
-  result share it and count once. A begin that would borrow a fifth keeps the pin only. A
-  borrowed result of this checkout measured MEASURED_SIZE (see the #1375 part 3 pull request).
+  result share it and count once. A begin that would borrow a fifth keeps the pin only.
+  Measured on a copy of the Trellis checkout (2,072 files), keeping one borrowed result after the
+  owner evicted it held 8.4 to 8.6 MiB of heap. The cap keeps that to about 35 MiB there,
+  where the 32-baseline cap alone would allow about 270 MiB, and more on a larger checkout.
 - **Grade.** When the baseline borrowed a result evaluated under the current rules file's hash,
   grade diffs that result with the admitted head's, `rules check` evaluating each as #1373 does,
   and waits for the owner only for the head. Evaluating a core reads no index, so the turn
