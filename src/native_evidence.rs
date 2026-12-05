@@ -1334,6 +1334,90 @@ pub(crate) fn measure_captured_documents(
     Ok(artifact)
 }
 
+/// One proposed document's native facts (#1376 part 2), measured as indexing measures a
+/// captured one.
+pub(crate) struct ProposedDocument {
+    pub(crate) declarations: Vec<Declaration>,
+    pub(crate) calls: Vec<Call>,
+    pub(crate) control_regions: Vec<ControlRegion>,
+    pub(crate) coverage: Coverage,
+}
+
+/// Measure `file`, a document of a proposed change, for a disposable overlay of the pinned
+/// revision (#1376 part 2). The header is the pin's stored identity (its source set and
+/// native revision), never a live capture, so nothing on disk is read. The same extractor,
+/// structure validation and per-document budgets as indexing apply: the #564 evidence
+/// budget keeps the file module with a `partialFiles` reason, and the #1282 parse-work
+/// budget leaves the document unparsed.
+pub(crate) fn extract_proposed(
+    source_set_id: &str,
+    revision_id: &str,
+    file: &SourceFile,
+) -> Result<ProposedDocument> {
+    let root_id = source_set_id
+        .strip_prefix("source-set:v1:")
+        .context("invalid native source set")?;
+    // The extraction context of this producer reads no captured component (see
+    // `native_extraction_context`); the header's component hashes are only well formed.
+    let placeholder = hash(b"trellis.native.proposal");
+    let producer = Producer {
+        id: PRODUCER.into(),
+        version: NATIVE_VERSION.into(),
+        executable_hash: placeholder.clone(),
+        kind: "native".into(),
+        languages: LANGUAGES.map(str::to_owned).into(),
+        position_encoding: "utf8".into(),
+    };
+    let document = Document {
+        key: DocumentKey {
+            source_set_id: source_set_id.to_owned(),
+            language: file.language.clone(),
+            path: file.path.clone(),
+        },
+        revision_id: revision_id.to_owned(),
+        content_hash: file.hash.clone(),
+        byte_length: file.text.len(),
+    };
+    let mut artifact = Artifact {
+        producer,
+        source_set: SourceSet {
+            id: source_set_id.to_owned(),
+            root_id: root_id.to_owned(),
+            languages: LANGUAGES.map(str::to_owned).into(),
+            dependencies: vec![],
+        },
+        revision: Revision {
+            id: revision_id.to_owned(),
+            source_set_id: source_set_id.to_owned(),
+            documents: vec![document.clone()],
+            toolchain_hash: placeholder.clone(),
+            config_hash: placeholder.clone(),
+            dependency_hash: placeholder,
+        },
+        coverage: vec![],
+        provenance: vec![],
+        declarations: vec![],
+        calls: vec![],
+        control_regions: vec![],
+        references: vec![],
+        capability_reports: vec![],
+        search_cards: Vec::new(),
+    };
+    let mut ids = IdentityRegistry::default();
+    extract_known(&mut artifact, file, &document, &mut ids)?;
+    artifact.validate_structure(std::slice::from_ref(file))?;
+    ensure!(
+        artifact.coverage.len() == 1,
+        "proposed native document coverage"
+    );
+    Ok(ProposedDocument {
+        declarations: artifact.declarations,
+        calls: artifact.calls,
+        control_regions: artifact.control_regions,
+        coverage: artifact.coverage.remove(0),
+    })
+}
+
 /// Assemble a full captured revision from one measured document and independently
 /// authenticated immutable prior versions. Rebinding changes ONLY requested-revision
 /// coverage/provenance; stable syntax and occurrence IDs are never inferred anew.

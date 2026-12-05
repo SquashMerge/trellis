@@ -52,19 +52,23 @@ function clientFor(transform = (_, result) => result, promptTransform = result =
   }};
 }
 
-test('all fifteen live tools use discovered inputs, declaration refs and pinned rule identity', async () => {
+test('all fifteen live tools, and the rules diff patch mode, use discovered inputs, declaration refs and pinned rule identity', async () => {
   const client = clientFor();
   const report = await exercise(client, liveTools, '/fixture', 'fixtureMain');
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.deepEqual(new Set(client.calls.map(call => call.name)), new Set([...tools.map(tool => tool.name), promptName]));
   assert.deepEqual(client.calls.at(-1), {name: promptName, args: {}, method: 'prompts/get'});
-  assert.equal(report.calls, tools.length);
+  assert.equal(report.calls, tools.length + 1);
   const source = client.calls.find(call => call.name === 'trellis_read_source').args;
   assert.deepEqual(source, {schemaVersion: 1, workspace: '/fixture', expectedBasis: declarationBasis,
     path: 'src/discovered.rs', expectedContentHash: document.contentHash, startLine: 10, endLine: 14});
   const explain = client.calls.find(call => call.name === 'trellis_rules_explain').args;
   assert.deepEqual(explain, {schemaVersion: 1, workspace: '/fixture', expectedBasis: rulesBasis,
     rule: instance.rule, target: identity, destination, limit: 1});
+  // #1376: the diff's patch mode, one path indexing ignores, so the live smoke builds nothing.
+  const proposal = client.calls.filter(call => call.name === 'trellis_rules_diff').at(-1).args;
+  assert.equal(proposal.base, undefined);
+  assert.match(proposal.patch, /^diff --git a\/\.trellis-smoke\/proposal\.md /);
   const rulesFor = client.calls.find(call => call.name === 'trellis_rules_for').args;
   assert.deepEqual(rulesFor, {schemaVersion: 1, workspace: '/fixture',
     paths: ['src/main.rs', '.trellis-smoke/new.rs']});
@@ -103,7 +107,7 @@ test('live schema mismatches, thrown transport errors and lexical-only search fa
     const failed = report.results.filter(row => row.status === 'fail');
     assert.equal(failed.length, 1, JSON.stringify(report));
     assert.equal(failed[0].reason, {schema: 'output_schema_mismatch', transport: 'transport_error', model: 'missing_search_capability'}[mode]);
-    assert.equal(client.calls.length, tools.length + 1);
+    assert.equal(client.calls.length, tools.length + 2);
     assert.ok(!JSON.stringify(report).includes('SECRET'));
   }
 });
@@ -163,7 +167,7 @@ createInterface({input: process.stdin}).on('line', line => {
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const report = JSON.parse(result.stdout);
     assert.equal(report.ok, true);
-    assert.equal(report.results.length, tools.length + 1);
+    assert.equal(report.results.length, tools.length + 2);
     assert.equal(report.results.at(-1).tool, promptName);
     assert.equal(report.results.at(-1).status, 'pass');
     for (const loads of Object.values(report.loadAverage)) {
@@ -192,7 +196,7 @@ test('known unavailable capabilities fail while watcher degradation and native p
     assert.equal(report.catalogTools, tools.length);
     assert.equal(report.distinctToolsCalled, tools.length);
     assert.equal(report.blockedTools, 0);
-    assert.equal(report.calls, tools.length);
+    assert.equal(report.calls, tools.length + 1);
     if (mode === 'watcher') assert.equal(report.results[0].watcherDegraded, true);
     if (mode === 'search_building') {
       assert.equal(report.results.find(row => row.tool === 'trellis_search_symbols').reason, 'search_coverage_building');

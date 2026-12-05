@@ -212,12 +212,22 @@ pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
     } else if message.starts_with("not_found:") {
         "not_found"
     } else {
-        ["rules_not_found", "bounded_work", "response_too_large"]
-            .into_iter()
-            .find(|code| message.starts_with(code))
-            .unwrap_or_else(|| super::evidence_failure_code(error))
+        [
+            "rules_not_found",
+            "bounded_work",
+            "response_too_large",
+            "patch_conflict",
+        ]
+        .into_iter()
+        .find(|code| message.starts_with(code))
+        .unwrap_or_else(|| super::evidence_failure_code(error))
     };
     let mut envelope = super::tools::failure_for(id, code, error);
+    // #1376 part 2: a patch's refusal or conflict names its line, file section or hunk by
+    // number. The text is the server's; it never echoes the patch.
+    if let Some(detail) = patch_detail(&message) {
+        envelope["error"]["message"] = json!(detail);
+    }
     if let Some(diagnostic) = diagnostic {
         envelope["error"]["diagnostic"] = diagnostic;
     }
@@ -226,6 +236,21 @@ pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
         envelope["error"]["message"] = json!(crate::rules::UNKNOWN_APP);
     }
     envelope
+}
+
+/// The server text of a patch's failure (#1376 part 2): a conflict, a refused line, a bound
+/// or a proposal the first version does not support.
+fn patch_detail(message: &str) -> Option<String> {
+    if let Some(detail) = message.strip_prefix("patch_conflict: ") {
+        return Some(format!(
+            "The patch does not apply at the admitted head: {detail}"
+        ));
+    }
+    let detail = message.strip_prefix("invalid_request: ")?;
+    ["patch", "proposal"]
+        .iter()
+        .any(|prefix| detail.starts_with(prefix))
+        .then(|| format!("Invalid patch: {detail}"))
 }
 
 /// The proposal prompt's own framing: the payload it carries and the workflow over it. The
@@ -2934,12 +2959,14 @@ mod tests {
                 standing: &standing,
                 workspace: None,
                 guards: None,
+                explain: true,
             },
             crate::rules::DiffSide {
                 check: &head,
                 standing: &standing,
                 workspace: None,
                 guards: None,
+                explain: true,
             },
             &mut || Ok(()),
         )

@@ -1042,6 +1042,7 @@ first index, an older-revision request and a rules transition have no base; chan
 does not resurrect A's old base. Failed or stopped attempts do not displace the base. Eviction
 releases a result when no reader or in-flight computation still borrows it.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the older place also serves a rules diff's base.*
+*Amended by [#1376: a rules check of a proposed change](amendments/rules/1376-proposed-diff.md): the owner also keeps one proposal slot, built after the head.*
 
 Dirty is the union of native changes, semantic changes, projected documents whose retained
 endpoint documents changed projection under the projected document's producer, and sources with
