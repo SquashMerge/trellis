@@ -3,7 +3,7 @@
 - **Issue:** [#1547](https://github.com/SquashMerge/trellis/issues/1547)
 - **Owner ruling:** build the resident Java delta producer in 0.3, its deltas held to admitted-evidence equality including relationships and checked by a qualification harness like #1419's and #1508's (owner, 2026-12-05; recorded on [#1547](https://github.com/SquashMerge/trellis/issues/1547))
 - **Date:** 2026-12-05
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-05 #1547 rulings (build the resident Gradle Java delta producer in 0.3 under #1544's C1–C4; option (b), a per-workspace owner-configured exclusion list; Gradle only), as confirmed in Prime2's source review.
 - **Amends:** [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision), and the closed hardware profile shape of [Amendment 2](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-2-2026-10-23-hardware-profile-shape-check)
 
 This extends [#1417: a pin records its qualified delta mode](1417-delta-mode-pin.md) to scip-java.

@@ -3,7 +3,7 @@
 - **Issue:** [#1547](https://github.com/SquashMerge/trellis/issues/1547), following the [#1544](https://github.com/SquashMerge/trellis/issues/1544) spike
 - **Owner ruling:** build the resident Java delta producer in 0.3, Gradle only; for a project whose build changes a compile input on every run, option (b): a per-workspace, owner-configured list of Gradle tasks to exclude from warm builds, and Trellis never invents an exclusion (owner, 2026-12-05; recorded on [#1547](https://github.com/SquashMerge/trellis/issues/1547))
 - **Date:** 2026-12-05
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-05 #1547 rulings (build the resident Gradle Java delta producer in 0.3 under #1544's C1–C4; option (b), a per-workspace owner-configured exclusion list; Gradle only), as confirmed in Prime2's source review.
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660), [T09 — Semantic producer orchestration (#21)](../../local-topology.md#t09--semantic-producer-orchestration-21), [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities)
 
 This extends [#1420: resident producer servers](1420-resident-producer-servers.md) and
