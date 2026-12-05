@@ -173,6 +173,28 @@ class CheckTests(unittest.TestCase):
                 self.assertTrue(any(f.startswith("step: a.rs:") for f in corpus.record["failures"]),
                                 corpus.record["failures"])
 
+    def test_an_unknown_relationship_field_fails_only_when_bytes_differ(self):
+        """#1545 review: the evidence comparison refuses a field it does not know, which fails
+        the corpus (`run` records the error); byte-identical documents are equal in every field,
+        known or not, and pass on their bytes."""
+        def doc(target, extra=b""):
+            relationship = field(1, target) + varint(3 << 3) + varint(1) + extra
+            return field(1, b"a.rs") + field(3, field(1, b"S#") + field(4, relationship))
+
+        def reply(emitted):
+            artifact = self.dir / "delta.scip"
+            artifact.write_bytes(field(2, emitted))
+            return {"artifact": artifact, "emitted": ["a.rs"], "reemitted": ["a.rs"]}
+
+        unknown = varint(6 << 3) + varint(1)
+        for cli, emitted in ((doc(b"A#", unknown), doc(b"A#")), (doc(b"A#"), doc(b"A#", unknown))):
+            with self.assertRaisesRegex(ValueError, r"unknown SCIP field .*Relationship\.6"):
+                self.corpus().check_delta(reply(emitted), {"a.rs": cli}, {"a.rs": cli}, "step")
+        same = doc(b"A#", unknown)
+        corpus = self.corpus()
+        self.assertEqual(corpus.check_delta(reply(same), {"a.rs": same}, {"a.rs": same}, "step"), (1, 0))
+        self.assertEqual(corpus.record["failures"], [])
+
     def test_the_first_difference_names_the_metadata(self):
         left = self.artifact(["a.rs"], "left.scip", "1.99.1 (58cf8f9c 2026-10-13)")
         right = self.artifact(["a.rs"], "right.scip", "1.99.1 (58cf8f9 2026-10-13)")

@@ -16,9 +16,13 @@ This makes the **Harness** rule of
   [Decision 0002](../../semantic-evidence/decisions/0002-publication-rejoin.md) digests, so each
   symbol's relationships too, as the sorted set of (target symbol, `is_reference`,
   `is_implementation`, `is_type_definition`, `is_definition`). A relationship added, removed,
-  retargeted or with a flag changed is a mismatch. A field SCIP 0.10.0 does not define, or one
-  with another wire type, anywhere in either document, relationships included, fails the step.
-  The same holds for a step's revert, and the result records the counts for both.
+  retargeted or with a flag changed is a mismatch. The comparison never skips a field it does
+  not know: when it is reached, a field SCIP 0.10.0 does not define, or one with another wire
+  type, anywhere in either document, relationships included, fails the corpus. Byte-identical
+  documents and indexes pass on their bytes without it: every field, known or not, is then
+  equal, so they admit the same evidence, and admission validates every field when Trellis
+  imports the artifact (Decision 0002). The same holds for a step's revert, and the result
+  records the counts for both.
 - **Harness version 3.** The comparison above is harness version 3. A `deltaMode`
   qualification recorded by an earlier version does not show that a delta's relationships equal
   the CLI's, so the pin's target is qualified again with version 3 before a release ships the
