@@ -841,22 +841,26 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 }
             }
             let settings = layout.project(".claude/settings.local.json");
-            for edit in hook_edits(
-                &hook_list,
-                false,
-                request,
-                &|hook, fail_on_new| match hook {
-                    hooks::Hook::Events => {
-                        hooks::events_command(&request.trellis, hooks::Workspace::Path(checkout))
-                    }
-                    hooks::Hook::Grade => hooks::grade_command(
-                        &request.trellis,
-                        client,
-                        hooks::Workspace::Path(checkout),
-                        fail_on_new,
-                    ),
-                },
-            ) {
+            for edit in
+                hook_edits(
+                    client,
+                    &hook_list,
+                    false,
+                    request,
+                    &|hook, fail_on_new| match hook {
+                        hooks::Hook::Events => hooks::events_command(
+                            &request.trellis,
+                            hooks::Workspace::Path(checkout),
+                        ),
+                        hooks::Hook::Grade => hooks::grade_command(
+                            &request.trellis,
+                            client,
+                            hooks::Workspace::Path(checkout),
+                            fail_on_new,
+                        ),
+                    },
+                )
+            {
                 out.push(want(ItemKind::Hook, settings.clone(), edit));
             }
         }
@@ -868,17 +872,20 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
             ));
             let settings = layout.env.home.join(".claude/settings.json");
             let workspace = || hooks::Workspace::Expression("\"$CLAUDE_PROJECT_DIR\"");
-            for edit in hook_edits(
-                &hook_list,
-                false,
-                request,
-                &|hook, fail_on_new| match hook {
-                    hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
-                    hooks::Hook::Grade => {
-                        hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
-                    }
-                },
-            ) {
+            for edit in
+                hook_edits(
+                    client,
+                    &hook_list,
+                    false,
+                    request,
+                    &|hook, fail_on_new| match hook {
+                        hooks::Hook::Events => hooks::events_command(&request.trellis, workspace()),
+                        hooks::Hook::Grade => {
+                            hooks::grade_command(&request.trellis, client, workspace(), fail_on_new)
+                        }
+                    },
+                )
+            {
                 out.push(want(ItemKind::Hook, settings.clone(), edit));
             }
         }
@@ -919,12 +926,12 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
                 // A layer that declares hooks in config.toml gets the hooks there, since Codex
                 // warns when one layer mixes both formats. Uninstall looks in both.
                 if toml_layer || request.action == Action::Uninstall {
-                    for edit in hook_edits(&hook_list, true, request, &command) {
+                    for edit in hook_edits(client, &hook_list, true, request, &command) {
                         out.push(want(ItemKind::Hook, config.clone(), edit));
                     }
                 }
                 if !toml_layer || request.action == Action::Uninstall {
-                    for edit in hook_edits(&hook_list, false, request, &command) {
+                    for edit in hook_edits(client, &hook_list, false, request, &command) {
                         out.push(want(ItemKind::Hook, hooks_json.clone(), edit));
                     }
                 }
@@ -1026,11 +1033,12 @@ fn wants(client: Client, layout: &Layout, request: &Request, plan: &mut Plan) ->
     out
 }
 
-/// The handlers of `hooks`, each hook's on every one of its events, in TOML or JSON, with the
-/// command `command` gives each hook in a mode (`--fail-on new` or not). When the request leaves
+/// The handlers of `hooks`, each hook's on every one of `client`'s events, in TOML or JSON, with
+/// the command `command` gives each hook in a mode (`--fail-on new` or not). When the request leaves
 /// the grade hook's mode to the file, its edits carry both modes, and the planner picks one from
 /// the file's snapshot (see [`Edit::resolved`]).
 fn hook_edits(
+    client: Client,
     hooks: &[hooks::Hook],
     toml: bool,
     request: &Request,
@@ -1042,7 +1050,7 @@ fn hook_edits(
         let text = command(kind, mode);
         let blocking = (kind == hooks::Hook::Grade && request.fail_on_new.is_none())
             .then(|| command(kind, true));
-        for &event in kind.events() {
+        for &event in kind.events(client) {
             let timeout = kind.timeout_secs(event);
             let hook = hooks::handler(&text, timeout);
             let retained = blocking
@@ -1080,11 +1088,11 @@ fn installed_handler(text: &str, format: Format, kind: hooks::Hook, event: &str)
     }
 }
 
-/// Whether the grade handlers in a hook file's `text` block on new deviations: any of them
-/// whose command's words carry `--fail-on new`. Report mode when there are none, or when a
+/// Whether `client`'s grade handlers in a hook file's `text` block on new deviations: any of
+/// them whose command's words carry `--fail-on new`. Report mode when there are none, or when a
 /// command can't be split.
-fn grade_blocks(text: &str, format: Format) -> bool {
-    hooks::Hook::Grade.events().iter().any(|event| {
+fn grade_blocks(text: &str, format: Format, client: Client) -> bool {
+    hooks::Hook::Grade.events(client).iter().any(|event| {
         installed_handler(text, format, hooks::Hook::Grade, event)
             .and_then(|handler| hooks::fails_on_new(&handler))
             .unwrap_or(false)
@@ -1416,7 +1424,7 @@ fn plan_file(
     let format = wants[0].edit.format();
     // A grade mode left to the file comes from this snapshot, the one apply rechecks, so a mode
     // changed after it stops the run with `config_changed` rather than being undone.
-    let blocking = grade_blocks(&original, format);
+    let blocking = grade_blocks(&original, format, wants[0].client);
     let mut text = original.clone();
     for want in wants.iter() {
         let edit = want.edit.resolved(blocking);
