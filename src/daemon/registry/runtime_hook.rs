@@ -1,0 +1,232 @@
+//! The `hook_turn` daemon operation (#1375): record a turn's baseline, and grade the turn by
+//! #1373's rules diff from that baseline to the settled head. See `crate::daemon::hook_turn`.
+use super::{CheckoutRegistry, CheckoutRuntime, NotSettled, SettleBusy};
+use crate::daemon::hook_turn::{self as turn, Reason, TurnArgs, TurnKey};
+use crate::model::IndexPin;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+impl CheckoutRegistry {
+    fn turn_now(&self) -> Instant {
+        self.clock_override.unwrap_or_else(Instant::now)
+    }
+
+    /// Record `key`'s baseline for `turn`, replacing the one it had.
+    pub fn turn_begin(
+        &mut self,
+        key: TurnKey,
+        turn: Option<String>,
+        pin: IndexPin,
+        rules_hash: Option<String>,
+    ) {
+        let now = self.turn_now();
+        self.turn_baselines.begin(key, turn, pin, rules_hash, now);
+        // A new expiry deadline for the lifecycle owner.
+        self.lifecycle.notify_one();
+    }
+
+    /// `key`'s baseline when it was recorded for `turn`.
+    pub fn turn_baseline(&mut self, key: &TurnKey, turn: Option<&str>) -> Option<turn::Baseline> {
+        let now = self.turn_now();
+        self.turn_baselines.baseline(key, turn, now)
+    }
+
+    /// Record a graded result's digest; true when the same result was reported this turn.
+    pub fn turn_reported(
+        &mut self,
+        key: &TurnKey,
+        turn: Option<&str>,
+        pin: IndexPin,
+        digest: String,
+    ) -> bool {
+        let now = self.turn_now();
+        self.turn_baselines.reported(key, turn, pin, digest, now)
+    }
+
+    /// The turn baselines recorded (#1375).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn turn_baselines_for_tests(&self) -> usize {
+        self.turn_baselines.len()
+    }
+}
+
+impl CheckoutRuntime {
+    /// The rules file's content hash now, if it has a valid one.
+    fn rules_hash(&self) -> Option<String> {
+        let resources = self.resources().ok()?;
+        let root = std::path::Path::new(resources.store.workspace_root());
+        crate::rules::load(root)
+            .ok()
+            .flatten()
+            .map(|config| config.content_hash)
+    }
+
+    /// #1373's rules diff from `base` to the admitted head, waiting for the Architecture owner
+    /// on its signal until [`turn::DIFF_RESERVE`] before `deadline`, as a CLI architecture read
+    /// waits. A failure the hook reports is the inner `Err`; external SQLite contention is the
+    /// outer one, for the caller's bounded retry.
+    fn hook_rules_diff(
+        &self,
+        base: IndexPin,
+        deadline: Instant,
+    ) -> anyhow::Result<Result<Value, (Reason, Option<String>)>> {
+        let args = json!({ "base": base });
+        let mut check = || {
+            anyhow::ensure!(Instant::now() < deadline, "deadline_exceeded");
+            Ok(())
+        };
+        let error = loop {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(turn::DIFF_RESERVE);
+            self.await_architecture_tool("diff", &args, wait, &mut check);
+            let result = self.evidence_response().and_then(|(response, _)| {
+                let payload = self.architecture_tool(&response, "diff", &args, &mut check)?;
+                response.finish(payload)
+            });
+            match result {
+                Ok(payload) => return Ok(Ok(payload)),
+                Err(error) if building(&error) && !wait.is_zero() => {
+                    // As a CLI architecture read: the owner is waited for on its signal at the
+                    // top of the loop, holding no read.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => break error,
+            }
+        };
+        if crate::store::cli_read_retryable_contention(&error) {
+            return Err(error);
+        }
+        let message = error.to_string();
+        let code = message.split(':').next().unwrap_or_default().trim();
+        Ok(Err(if building(&error) {
+            (Reason::Building, None)
+        } else if let Some(diagnostic) = crate::rules::diagnostic(&error) {
+            let at = format!(
+                "{}:{}:{}",
+                diagnostic["path"].as_str().unwrap_or(".trellis/rules.toml"),
+                diagnostic["line"],
+                diagnostic["column"]
+            );
+            (Reason::InvalidRules, Some(at))
+        } else if error.downcast_ref::<crate::store::PinExpired>().is_some()
+            || message.starts_with("revision conflict")
+            || code == "pin_expired"
+        {
+            (Reason::BaselineReleased, None)
+        } else {
+            match Reason::of_error(&message) {
+                Reason::Failed => (Reason::Failed, Some(code.to_owned())),
+                reason => (reason, None),
+            }
+        }))
+    }
+}
+
+/// Whether `error` is the Architecture owner's `building`.
+fn building(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::http::architecture::ArchitectureBuilding>()
+        .is_some()
+}
+
+/// A settle that did not finish: the checkout is catching up, has no head yet, or closed.
+fn not_settled(error: NotSettled) -> Value {
+    match error {
+        NotSettled::Deadline(SettleBusy::Read(read)) | NotSettled::Hang(SettleBusy::Read(read)) => {
+            match Reason::of_error(&read) {
+                Reason::IndexNotReady => turn::not_checked(Reason::IndexNotReady, None),
+                Reason::Timeout => turn::not_checked(Reason::Timeout, None),
+                _ => turn::not_checked(Reason::CatchingUp, None),
+            }
+        }
+        NotSettled::Released(_) => {
+            turn::not_checked(Reason::Failed, Some("checkout_released".into()))
+        }
+        _ => turn::not_checked(Reason::CatchingUp, None),
+    }
+}
+
+/// `hook_turn` on the activated `checkout` whose root key is `key`, by `deadline`. Begin
+/// records the settled head as the turn's baseline; grade diffs the baseline with the settled
+/// head and returns the report, or a typed "not checked" outcome. `registry` is locked only to
+/// read or write a baseline, never while the operation waits. It blocks the calling thread.
+///
+/// An `Err` is an invalid request or external SQLite contention, which the caller retries
+/// within its deadline.
+pub fn hook_turn(
+    registry: &Arc<tokio::sync::Mutex<CheckoutRegistry>>,
+    handle: &tokio::runtime::Handle,
+    checkout: &CheckoutRuntime,
+    key: &str,
+    args: &TurnArgs,
+    deadline: Instant,
+) -> anyhow::Result<Value> {
+    let key = TurnKey {
+        session: args.session.clone(),
+        agent: args.agent.clone().unwrap_or_default(),
+        checkout: key.to_owned(),
+    };
+    let turn_id = args.turn.as_deref();
+    match args.phase {
+        turn::Phase::Begin => {
+            let head = match checkout.settle_until(deadline) {
+                Ok(head) => head,
+                Err(error) => return Ok(not_settled(error)),
+            };
+            let rules_hash = checkout.rules_hash();
+            handle.block_on(async {
+                registry
+                    .lock()
+                    .await
+                    .turn_begin(key, args.turn.clone(), head, rules_hash)
+            });
+            Ok(json!({
+                "outcome": "recorded",
+                "indexGeneration": head.index_generation.to_string(),
+                "indexRevision": head.index_revision,
+            }))
+        }
+        turn::Phase::Grade => {
+            let baseline =
+                handle.block_on(async { registry.lock().await.turn_baseline(&key, turn_id) });
+            let Some(baseline) = baseline else {
+                return Ok(turn::not_checked(Reason::NoBaseline, None));
+            };
+            let head = match checkout.settle_until(deadline) {
+                Ok(head) => head,
+                Err(error) => return Ok(not_settled(error)),
+            };
+            if head.index_generation != baseline.pin.index_generation {
+                return Ok(turn::not_checked(Reason::BaselineReleased, None));
+            }
+            // Nothing was published this turn: the diff of a revision with itself is empty.
+            if head == baseline.pin {
+                return Ok(json!({"outcome": "checked", "report": null}));
+            }
+            let diff = match checkout.hook_rules_diff(baseline.pin, deadline)? {
+                Ok(diff) => diff,
+                Err((Reason::BaselineReleased, _))
+                    if checkout.rules_hash() != baseline.rules_hash =>
+                {
+                    return Ok(turn::not_checked(Reason::RulesChanged, None));
+                }
+                Err((reason, detail)) => return Ok(turn::not_checked(reason, detail)),
+            };
+            let Some(mut report) = turn::summarize(&diff) else {
+                return Ok(json!({"outcome": "checked", "report": null}));
+            };
+            let digest = turn::digest(&diff);
+            let repeat = handle.block_on(async {
+                registry
+                    .lock()
+                    .await
+                    .turn_reported(&key, turn_id, baseline.pin, digest)
+            });
+            report["repeat"] = json!(repeat);
+            Ok(json!({"outcome": "checked", "report": report}))
+        }
+    }
+}
