@@ -905,7 +905,7 @@
                   "$ref": "#/$defs/SearchAvailability"
                 },
                 "toolVersion": {
-                  "const": 44
+                  "const": 45
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -19680,7 +19680,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Compare reviewed architecture rules between two retained revisions under the current rules file: `new` and `fixed` production deviations, `unconfirmed` changes whose source has weaker evidence on the other side, exception and unknown-reference changes, and `unchanged` deviations. `base` is an earlier evidenceBasis (released revisions fail revision_conflict); `expectedBasis` defaults to the head. `limit` (default 20, max 50) counts rows per page: repeat with `offset: page.nextOffset` until it is null; `nextCall` explains a row at its revision. `building` (retryable) means the revision's architecture is still being computed: call again after `error.retryAfterMs`.",
+    "description": "Compare reviewed architecture rules between two retained revisions under the current rules file: `new` and `fixed` production deviations, `unconfirmed` changes whose source has weaker evidence on the other side, exception and unknown-reference changes, and `unchanged` deviations. `base` is an earlier evidenceBasis (released revisions fail revision_conflict); `expectedBasis` defaults to the head. Or check a change before writing it: `patch` (instead of `base`) is `git diff` output up to 16 KiB, and the head is compared with the head plus the patch, evaluated in memory (`patch_conflict`: it does not apply at the head). `limit` (default 20, max 50) counts rows per page: repeat with `offset: page.nextOffset` until it is null; `nextCall` explains a row at its revision. `building` (retryable) means the revision's architecture is still being computed: call again after `error.retryAfterMs`.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -19707,6 +19707,28 @@
         }
       },
       "additionalProperties": false,
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "patch"
+            ]
+          },
+          "required": [
+            "base"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "base"
+            ]
+          },
+          "required": [
+            "patch"
+          ]
+        }
+      ],
       "properties": {
         "base": {
           "$ref": "#/$defs/Basis",
@@ -19728,6 +19750,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "patch": {
+          "maxLength": 16384,
+          "minLength": 1,
+          "type": "string"
+        },
         "paths": {
           "items": {
             "maxLength": 4096,
@@ -19745,8 +19772,7 @@
         }
       },
       "required": [
-        "schemaVersion",
-        "base"
+        "schemaVersion"
       ],
       "type": "object"
     },
@@ -20125,7 +20151,8 @@
                     "bounded_work",
                     "response_too_large",
                     "workspace_selection_failed",
-                    "building"
+                    "building",
+                    "patch_conflict"
                   ]
                 },
                 "currentBasis": {
@@ -20598,6 +20625,62 @@
                   "required": [
                     "base",
                     "head"
+                  ],
+                  "type": "object"
+                },
+                "proposal": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "digest": {
+                      "$ref": "#/$defs/Hash"
+                    },
+                    "files": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "change": {
+                            "enum": [
+                              "added",
+                              "modified",
+                              "deleted"
+                            ]
+                          },
+                          "evaluated": {
+                            "enum": [
+                              "source",
+                              "manifest",
+                              "rules",
+                              "ignored"
+                            ]
+                          },
+                          "language": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/Language"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "path": {
+                            "$ref": "#/$defs/Path"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "language",
+                          "change",
+                          "evaluated"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "digest",
+                    "files"
                   ],
                   "type": "object"
                 },

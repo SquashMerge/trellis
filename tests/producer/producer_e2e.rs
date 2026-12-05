@@ -188,6 +188,148 @@ fn scip_typescript_typescript_restricted_end_to_end_strict() {
     assert!(typescript_mixed(RootTsconfig::Generated, Availability::Required).is_some());
 }
 
+/// The Angular-shaped fixture's sources, as the run's documents name them.
+const ANGULAR_SOURCES: [&str; 6] = [
+    "src/app/app.component.spec.ts",
+    "src/app/app.component.ts",
+    "src/app/hero.service.ts",
+    "src/app/lazy/lazy.module.ts",
+    "src/main.ts",
+    "src/typings.d.ts",
+];
+
+/// #1511: an Angular-shaped checkout. The solution-style root references `tsconfig.app.json`,
+/// which lists only `src/main.ts`, and `tsconfig.spec.json`; both projects include
+/// `src/typings.d.ts`. One real scip-typescript run follows the references, indexes every app
+/// and spec file once, and the run covers the checkout without a warning. With `entry_only`,
+/// the root is instead a config that includes only `src/main.ts` (not `files`, so it is not
+/// widened): the run covers one of the six sources and warns, in the reply and in
+/// `producer status`.
+fn typescript_angular(entry_only: bool, availability: Availability) -> Option<String> {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript-angular");
+    let checkout = support::start_checkout(
+        |root| {
+            real::copy_tree(&fixture, root);
+            if entry_only {
+                std::fs::write(
+                    root.join("tsconfig.json"),
+                    r#"{"include": ["src/main.ts"]}"#,
+                )
+                .unwrap();
+            }
+        },
+        &[],
+    );
+    let plan = availability.resolve(
+        "scip-typescript",
+        real::plan(&checkout, "scip-typescript", "restricted", &[]),
+    )?;
+    let references = plan["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|setting| setting["name"] == "typescript.projectReferences")
+        .unwrap();
+    let generated: Vec<&str> = plan["inputs"]["generatedConfig"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    if entry_only {
+        assert_eq!(references["value"], serde_json::json!([]), "{references}");
+        assert!(generated.is_empty(), "{generated:?}");
+    } else {
+        assert_eq!(
+            references["value"],
+            serde_json::json!(["tsconfig.app.json", "tsconfig.spec.json"]),
+            "{references}"
+        );
+        // The entry-only app project is widened; the spec project is not.
+        assert_eq!(generated, ["worktree/tsconfig.app.json"]);
+    }
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        "scip-typescript",
+        &["--trust", "restricted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "no JSON on stdout; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    let report = &reply["import"]["report"];
+    let typescript = report["languages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["language"] == "typescript")
+        .unwrap_or_else(|| panic!("no typescript report: {report}"));
+    let coverage = &reply["coverage"];
+    assert_eq!(coverage["sources"], ANGULAR_SOURCES.len(), "{coverage}");
+    if entry_only {
+        assert_eq!(coverage["documents"], 1, "{coverage}");
+        let warning = coverage["warning"].as_str().unwrap();
+        assert!(warning.contains("cover 1 of the checkout's 6"), "{warning}");
+        assert!(
+            warning.contains("tsconfig.json, with no project references"),
+            "{warning}"
+        );
+        let mut command = checkout.cli();
+        for (name, value) in real::real_producer_env() {
+            command.env(name, value);
+        }
+        let status: serde_json::Value = serde_json::from_slice(
+            &command
+                .args(["producer", "status", "--workspace"])
+                .arg(&checkout.root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let entry = status["producers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "scip-typescript")
+            .unwrap();
+        assert_eq!(entry["coverage"]["warning"], warning, "{entry}");
+    } else {
+        // Every app and spec file has a document, including the ones only imports reach and
+        // the declaration file both projects include.
+        assert_eq!(typescript["failed"], 0, "{typescript}");
+        assert_eq!(coverage["documents"], ANGULAR_SOURCES.len(), "{coverage}");
+        assert_eq!(coverage["warning"], serde_json::Value::Null, "{coverage}");
+    }
+    let line = format!(
+        "E2E-EVIDENCE producer=scip-typescript fixture=typescript-angular entryOnly={entry_only} documents={} claims={}",
+        coverage["documents"], report["artifacts"][0]["claims"]
+    );
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn scip_typescript_angular_references_restricted_end_to_end() {
+    typescript_angular(false, Availability::SkipIfUnavailable);
+    typescript_angular(true, Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn scip_typescript_angular_references_restricted_end_to_end_strict() {
+    assert!(typescript_angular(false, Availability::Required).is_some());
+    assert!(typescript_angular(true, Availability::Required).is_some());
+}
+
 /// #799: a root `tsconfig.json` that `extends` an npm package runs, whether the package is
 /// supplied from the checkout's `node_modules` or the generated tsconfig replaces the root.
 #[test]

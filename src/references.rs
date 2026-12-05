@@ -67,6 +67,9 @@ pub struct Projection {
     /// role (test = true) and its index in `production` or `tests`, how its calls are
     /// classified. Never serialized.
     pub(crate) calls: Option<BTreeMap<(bool, usize), EdgeCalls>>,
+    /// The crate bindings of every Rust document of the snapshot, whatever the source filter
+    /// selects (#1274).
+    pub(crate) rust_crates: Arc<RustCrates>,
     /// With path selections (#1270): for each edge to a Rust package that one of them
     /// selects, by its role, its index in `production` or `tests` and the selection's index
     /// in `path_selections`, the edge's sites under it. An edge with no matched or unknown
@@ -74,6 +77,69 @@ pub struct Projection {
     pub(crate) paths: BTreeMap<(bool, usize, usize), EdgePaths>,
     /// The path selections `paths` answers, sorted and distinct.
     pub(crate) path_selections: Vec<PathSelection>,
+}
+
+/// Each Rust document's proved crate and what that crate's own manifest binds (#1274): how
+/// the interface extractor proves that a client crate's name is that external package.
+#[derive(Debug, Default)]
+pub(crate) struct RustCrates {
+    packages: external::RustPackages,
+    /// Each Rust document a unique, witnessed module chain reaches from one crate root, by
+    /// key: that root's path, and whether that crate is proved to be of edition 2018 or later.
+    roots: BTreeMap<DocumentKey, (String, bool)>,
+}
+
+impl RustCrates {
+    fn new(catalogs: &Catalogs, docs: &[&DocumentInput]) -> Self {
+        Self {
+            packages: catalogs.packages.clone(),
+            roots: catalogs
+                .rust
+                .crate_roots()
+                .into_iter()
+                .map(|(document, root, modern)| {
+                    (
+                        docs[document].key.clone(),
+                        (docs[root].key.path.clone(), modern),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether `name`, in the crate of `document`, is the external package of that same name:
+    /// a registry or git dependency the crate's own manifest declares under it (#1265). A
+    /// document no proved crate root reaches binds nothing.
+    pub(crate) fn binds(&self, document: &DocumentKey, name: &str) -> bool {
+        let Some((root, _)) = self.roots.get(document) else {
+            return false;
+        };
+        matches!(
+            self.packages.binding(&document.source_set_id, root, name),
+            Some(external::RustBinding::Package(package))
+                if !package.identity.standard_library && package.identity.package == name
+        )
+    }
+
+    /// The crate root `document`'s proved module chain reaches, by path, and whether that
+    /// crate is proved to be of edition 2018 or later; `None` when no proved chain reaches it.
+    pub(crate) fn root(&self, document: &DocumentKey) -> Option<(&str, bool)> {
+        self.roots
+            .get(document)
+            .map(|(root, modern)| (root.as_str(), *modern))
+    }
+
+    /// Each document's crate root and edition proof, for a canonical comparison.
+    fn canonical(&self) -> Value {
+        json!(
+            self.roots
+                .iter()
+                .map(|(key, (root, modern))| {
+                    json!([key.source_set_id, key.language, key.path, root, modern])
+                })
+                .collect::<Vec<_>>()
+        )
+    }
 }
 
 /// How a `within` access rule sees the call sites of one edge (#1266): every call site
@@ -158,6 +224,8 @@ pub struct ReferenceBase {
     javascript_catalog_digest: [u8; 32],
     java_catalog_digest: [u8; 32],
     source_facts: Vec<SourceFacts>,
+    /// Every Rust document's crate bindings (#1274).
+    rust_crates: Arc<RustCrates>,
     /// Language to selected producer.
     producers: BTreeMap<String, String>,
     /// How many projected documents (#620) are in each read status: older basis, catching
@@ -870,6 +938,7 @@ fn resolve_keeping(
     };
     external_packages.validate(&sources)?;
     drop_trees(trees, workers);
+    let rust_crates = Arc::new(RustCrates::new(&catalogs, &docs));
     let base = ReferenceBase {
         pin: snapshot.pin,
         partial_files,
@@ -882,6 +951,7 @@ fn resolve_keeping(
         javascript_catalog_digest,
         java_catalog_digest,
         source_facts,
+        rust_crates,
         producers,
         document_status: docs
             .iter()
@@ -2236,6 +2306,7 @@ impl ReferenceBase {
             modules: self.modules.clone(),
             coverage,
             calls: classified,
+            rust_crates: self.rust_crates.clone(),
             paths: path_matches,
             path_selections: rules.paths.to_vec(),
         })

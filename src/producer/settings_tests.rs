@@ -1548,11 +1548,18 @@ fn unfollowable_project_references_are_typed_refusals() {
             vec![
                 (
                     "tsconfig.json".to_owned(),
-                    root(r#"[{"path": "./tsconfig.app.json"}]"#),
+                    root(r#"[{"path": "./app.json"}]"#),
                 ),
-                ("tsconfig.app.json".to_owned(), "{}".to_owned()),
+                ("app.json".to_owned(), "{}".to_owned()),
             ],
-            "a config not named tsconfig.json",
+            "a config not named tsconfig.json or tsconfig.<name>.json",
+        ),
+        (
+            vec![(
+                "tsconfig.json".to_owned(),
+                root(r#"[{"path": "./tsconfig.app.json"}]"#),
+            )],
+            "capture retained no tsconfig.app.json",
         ),
         (
             vec![("tsconfig.json".to_owned(), root(r#""./a""#))],
@@ -2155,6 +2162,339 @@ fn pyrefly_search_paths_are_the_declared_module_roots() {
         ["."]
     );
     assert_eq!(search_paths(&["pkg/a.py"]), ["."]);
+}
+
+// #1511: Angular-style project references and entry-only projects.
+
+const ANGULAR_ROOT: &str = r#"{
+  // JSONC, as the Angular CLI writes it.
+  "compilerOptions": {"strict": true},
+  "files": [],
+  "references": [{"path": "./tsconfig.app.json"}, {"path": "./tsconfig.spec.json"}],
+}"#;
+const ANGULAR_APP: &str = r#"{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {"outDir": "./out-tsc/app", "types": []},
+  "files": ["src/main.ts"],
+  "include": ["src/**/*.d.ts"],
+}"#;
+const ANGULAR_SPEC: &str = r#"{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*.spec.ts", "src/**/*.d.ts"],
+}"#;
+
+fn generated_json(rules: &Rules, path: &str) -> Option<Value> {
+    rules
+        .generated
+        .iter()
+        .find(|file| file.path == path && !file.default_only)
+        .map(|file| serde_json::from_slice(&file.bytes).unwrap())
+}
+
+#[test]
+fn angular_references_are_followed_and_an_entry_only_project_is_widened() {
+    let files = [
+        ("tsconfig.json", ANGULAR_ROOT),
+        ("tsconfig.app.json", ANGULAR_APP),
+        ("tsconfig.spec.json", ANGULAR_SPEC),
+    ];
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        setting(&plan, "typescript.projectReferences")["value"],
+        json!(["tsconfig.app.json", "tsconfig.spec.json"])
+    );
+    // The app project lists only its entry file, so the worktree gets a copy that also
+    // includes every source under its directory; everything else in it is kept.
+    let app = generated_json(&rules, "worktree/tsconfig.app.json").unwrap();
+    assert_eq!(
+        app,
+        json!({
+            "extends": "./tsconfig.json",
+            "compilerOptions": {"outDir": "./out-tsc/app", "types": []},
+            "files": ["src/main.ts"],
+            "include": ["src/**/*.d.ts", "**/*"],
+        })
+    );
+    // The solution-style root lists no files and the spec project includes by pattern: both
+    // are used as they are.
+    assert!(generated_json(&rules, "worktree/tsconfig.json").is_none());
+    assert!(generated_json(&rules, "worktree/tsconfig.spec.json").is_none());
+    let omitted = plan["inputs"]["omitted"].as_array().unwrap();
+    assert_eq!(omitted.len(), 1, "{omitted:?}");
+    assert_eq!(omitted[0]["path"], "tsconfig.app.json");
+    assert!(
+        omitted[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lists entry files"),
+        "{omitted:?}"
+    );
+    // The copy is part of the plan: editing the app config changes the hash.
+    let mut edited = files;
+    edited[1].1 = r#"{"files": ["src/other.ts"]}"#;
+    let (changed, _) =
+        planned(ProducerName::ScipTypescript, &edited, &Overrides::default()).unwrap();
+    assert_ne!(plan["planSha256"], changed["planSha256"]);
+}
+
+#[test]
+fn an_entry_only_root_is_widened_and_keeps_its_exclude() {
+    let root = r#"{"compilerOptions": {"baseUrl": "./"}, "include": ["web/**/*.d.ts"], "files": ["web/main.ts"], "exclude": ["**/*.e2e.ts"]}"#;
+    let (_, rules) = planned(
+        ProducerName::ScipTypescript,
+        &[("tsconfig.json", root)],
+        &Overrides::default(),
+    )
+    .unwrap();
+    let covered = generated_json(&rules, "worktree/tsconfig.json").unwrap();
+    assert_eq!(covered["include"], json!(["web/**/*.d.ts", "**/*"]));
+    assert_eq!(covered["exclude"], json!(["**/*.e2e.ts"]));
+    assert_eq!(covered["files"], json!(["web/main.ts"]));
+}
+
+#[test]
+fn an_inherited_include_is_rebased_into_the_widened_copy() {
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"files": [], "references": [{"path": "apps/web/tsconfig.app.json"}]}"#,
+        ),
+        (
+            "tsconfig.base.json",
+            r#"{"include": ["typings/**/*.d.ts", "${configDir}/env.d.ts"]}"#,
+        ),
+        (
+            "apps/web/tsconfig.app.json",
+            r#"{"extends": ["./tsconfig.mid", "../../tsconfig.base.json"], "files": ["src/main.ts"]}"#,
+        ),
+        // A later `extends` entry wins: the base's `include`, not this one's.
+        ("apps/web/tsconfig.mid.json", r#"{"include": ["mid/**"]}"#),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    let covered = generated_json(&rules, "worktree/apps/web/tsconfig.app.json").unwrap();
+    assert_eq!(
+        covered["include"],
+        json!(["../../typings/**/*.d.ts", "${configDir}/env.d.ts", "**/*"])
+    );
+    // Nothing to inherit: only the widening pattern.
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json", "files": ["a.ts"]}"#,
+        ),
+        ("tsconfig.base.json", "{}"),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap()["include"],
+        json!(["**/*"])
+    );
+}
+
+#[test]
+fn projects_that_list_no_entry_files_are_not_widened() {
+    for root in [
+        "{}",
+        r#"{"files": []}"#,
+        r#"{"include": ["src"]}"#,
+        r#"{"files": null, "include": ["src"]}"#,
+    ] {
+        let (plan, rules) = planned(
+            ProducerName::ScipTypescript,
+            &[("tsconfig.json", root)],
+            &Overrides::default(),
+        )
+        .unwrap();
+        assert!(
+            rules.generated.iter().all(|file| file.default_only),
+            "{root}: {:?}",
+            rules.generated
+        );
+        assert_eq!(plan["inputs"]["omitted"], json!([]), "{root}");
+    }
+    // A jsconfig.json project is read through the generated tsconfig and is left alone.
+    let (_, rules) = planned(
+        ProducerName::ScipTypescript,
+        &[("jsconfig.json", r#"{"files": ["a.js"]}"#)],
+        &Overrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap(),
+        serde_json::from_slice::<Value>(super::tsconfig::JSCONFIG_PROJECT).unwrap()
+    );
+}
+
+#[test]
+fn a_malformed_entry_project_is_a_typed_refusal() {
+    for (files, expected) in [
+        (
+            vec![("tsconfig.json", r#"{"files": "a.ts"}"#)],
+            "tsconfig.json: files is not an array",
+        ),
+        (
+            vec![("tsconfig.json", r#"{"files": ["a.ts"], "include": "src"}"#)],
+            "tsconfig.json: include is not an array of strings",
+        ),
+        (
+            vec![
+                (
+                    "tsconfig.json",
+                    r#"{"extends": "./tsconfig.a.json", "files": ["a.ts"]}"#,
+                ),
+                ("tsconfig.a.json", r#"{"extends": "./tsconfig.b.json"}"#),
+                ("tsconfig.b.json", r#"{"extends": "./tsconfig.a.json"}"#),
+            ],
+            "extends itself",
+        ),
+    ] {
+        let error = typescript_refusal(&files);
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+/// #1511 review (Prime2's repro): the root lists `root.ts` and references `app`, which extends
+/// the root with `files: []`. Widening the root must not widen `app`: before, `app` inherited
+/// no `include` and listed no files, so its copy sets `include: []` and its program stays
+/// empty, instead of inheriting the root's `**/*`.
+#[test]
+fn widening_does_not_leak_through_extends() {
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"files": ["root.ts"], "references": [{"path": "./app"}]}"#,
+        ),
+        (
+            "app/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "files": []}"#,
+        ),
+    ];
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    let root = generated_json(&rules, "worktree/tsconfig.json").unwrap();
+    assert_eq!(root["include"], json!(["**/*"]));
+    let app = generated_json(&rules, "worktree/app/tsconfig.json").unwrap();
+    assert_eq!(
+        app,
+        json!({"extends": "../tsconfig.json", "files": [], "include": []})
+    );
+    let omitted: Vec<&str> = plan["inputs"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(omitted, ["app/tsconfig.json", "tsconfig.json"]);
+}
+
+/// A descendant of a widened config keeps the `include` it inherited, rebased; one with its own
+/// `include`, or one whose base is not widened, is left alone.
+#[test]
+fn a_descendant_of_a_widened_config_keeps_its_include() {
+    let root = r#"{"files": ["main.ts"], "include": ["typings/**/*.d.ts"], "references": [{"path": "./a"}, {"path": "./b"}, {"path": "./c"}]}"#;
+    let files = [
+        ("tsconfig.json", root),
+        // Inherits the root's include, rebased.
+        (
+            "a/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "files": []}"#,
+        ),
+        // No files or include of its own: it inherits both of the root's, so it keeps the
+        // rebased include.
+        ("b/tsconfig.json", r#"{"extends": "../tsconfig.json"}"#),
+        // Its own include: untouched.
+        (
+            "c/tsconfig.json",
+            r#"{"extends": "../tsconfig.json", "include": ["src"]}"#,
+        ),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/tsconfig.json").unwrap()["include"],
+        json!(["typings/**/*.d.ts", "**/*"])
+    );
+    for path in ["a", "b"] {
+        assert_eq!(
+            generated_json(&rules, &format!("worktree/{path}/tsconfig.json")).unwrap()["include"],
+            json!(["../typings/**/*.d.ts"]),
+            "{path}"
+        );
+    }
+    assert!(generated_json(&rules, "worktree/c/tsconfig.json").is_none());
+
+    // A base with neither files nor include, extended by a project with neither: the
+    // project's include was TypeScript's default, and stays it.
+    let files = [
+        (
+            "tsconfig.json",
+            r#"{"extends": "./tsconfig.base.json", "files": ["main.ts"], "references": [{"path": "./d"}]}"#,
+        ),
+        ("tsconfig.base.json", r#"{"compilerOptions": {}}"#),
+        ("d/tsconfig.json", r#"{"extends": "../tsconfig.base.json"}"#),
+    ];
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    // The base is not a followed project, so it is not widened, and `d` is unchanged.
+    assert!(generated_json(&rules, "worktree/d/tsconfig.json").is_none());
+}
+
+/// #1511 review (Prime2's repro): a root that extends a chain of 17 retained
+/// `tsconfig.levelNN.json` files, which TypeScript 5.9.3 accepts, lists no entry files, so the
+/// plan reads none of the chain and does not refuse it. A project whose chain does not reach a
+/// widened config is not read either, even when another project is widened.
+#[test]
+fn an_unwidened_project_is_not_held_to_the_chain_bound() {
+    let levels = super::tsconfig::MAX_CHAIN_FILES + 1;
+    let mut owned: Vec<(String, String)> = (0..levels)
+        .map(|n| {
+            let text = if n + 1 < levels {
+                format!(r#"{{"extends": "./tsconfig.level{:02}.json"}}"#, n + 1)
+            } else {
+                r#"{"compilerOptions": {"strict": true}}"#.to_owned()
+            };
+            (format!("tsconfig.level{n:02}.json"), text)
+        })
+        .collect();
+    owned.push((
+        "tsconfig.json".to_owned(),
+        r#"{"extends": "./tsconfig.level00.json"}"#.to_owned(),
+    ));
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (plan, rules) =
+        planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert!(rules.generated.iter().all(|file| file.default_only));
+    assert_eq!(plan["inputs"]["omitted"], json!([]));
+
+    // The same root, now referencing an entry-only app: the app is widened, and the root,
+    // whose chain never reaches it, is still not read.
+    owned.last_mut().unwrap().1 =
+        r#"{"extends": "./tsconfig.level00.json", "references": [{"path": "./app"}]}"#.to_owned();
+    owned.push((
+        "app/tsconfig.json".to_owned(),
+        r#"{"files": ["main.ts"]}"#.to_owned(),
+    ));
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (_, rules) = planned(ProducerName::ScipTypescript, &files, &Overrides::default()).unwrap();
+    assert_eq!(
+        generated_json(&rules, "worktree/app/tsconfig.json").unwrap()["include"],
+        json!(["**/*"])
+    );
+    assert!(generated_json(&rules, "worktree/tsconfig.json").is_none());
+    // A chain that does reach a widened config is still bounded: the descendant must be read.
+    let mut reaching = owned.clone();
+    reaching[levels - 1].1 = r#"{"extends": "./app/tsconfig.json"}"#.to_owned();
+    let files: Vec<(&str, &str)> = reaching
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let error = typescript_refusal(&files);
+    assert!(error.contains("reads more than 16 files"), "{error}");
 }
 
 /// #1510 (trellisbot P2): a toolchain in a comment or a string is not the build's. Only code

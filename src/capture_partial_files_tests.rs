@@ -10,7 +10,7 @@ use super::*;
 fn trellis_checkout_has_no_partial_files() {
     let root = fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
     let cancel = CancelFlag::default();
-    let (_, sources, _) = walk(
+    let (_, sources, _, _) = walk(
         &root,
         crate::skipped_config::CONFIG_INPUT_MAX_BYTES,
         &cancel,

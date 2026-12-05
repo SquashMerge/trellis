@@ -54,6 +54,9 @@ pub(crate) struct DiffSide<'a> {
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when `check` is already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
+    /// Whether `trellis_rules_explain` can show this side's instances: false for a proposed
+    /// change (#1376 part 2), which no index holds.
+    pub(crate) explain: bool,
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
@@ -103,6 +106,9 @@ struct SideView<'a> {
     workspace: Option<&'a str>,
     /// What the change guards compare, checkout-wide (#1273).
     guards: Guards,
+    /// This side's pin, at which its hints explain.
+    pin: Value,
+    explain: bool,
 }
 
 /// What a side's guards compare (#1273), from its checkout-wide check: each source file's
@@ -358,6 +364,8 @@ impl<'a> SideView<'a> {
             semantic,
             workspace: side.workspace,
             guards: Guards::of(side.guards.unwrap_or(side.check), check)?,
+            pin: pin_of(side.check),
+            explain: side.explain,
         })
     }
 
@@ -526,13 +534,13 @@ fn next_call(instance: &Value, pin: &Value) -> Value {
 }
 
 /// One change: the identity, both sides, and the evidence pointer of the side that has the
-/// instance (`from`, at `pin`).
+/// instance (`from`). A side explain cannot read (a proposal) points at the base's instance
+/// when there is one, and otherwise the change has no pointer.
 fn change(
     key: &Key,
     base: &SideView<'_>,
     head: &SideView<'_>,
     from: &SideView<'_>,
-    pin: &Value,
     extra: Option<(&str, Vec<&'static str>)>,
 ) -> Result<Value> {
     let entry = &from.entries[key];
@@ -548,15 +556,25 @@ fn change(
         "head": side_value(head, key),
         "reasons": [],
         "sample": sample(instance),
-        "nextCall": next_call(instance, pin),
     });
     if let Some((direction, reasons)) = extra {
         value["direction"] = json!(direction);
         value["reasons"] = json!(reasons);
     }
-    // #1459: across worktrees, the hint explains the row in its own side's worktree.
-    if let Some(workspace) = from.workspace {
-        value["nextCall"]["arguments"]["workspace"] = json!(workspace);
+    let hint = if from.explain {
+        Some((from, instance))
+    } else {
+        base.entries
+            .get(key)
+            .filter(|_| base.explain)
+            .map(|entry| (base, entry.instance))
+    };
+    if let Some((side, instance)) = hint {
+        value["nextCall"] = next_call(instance, &side.pin);
+        // #1459: across worktrees, the hint explains the row in its own side's worktree.
+        if let Some(workspace) = side.workspace {
+            value["nextCall"]["arguments"]["workspace"] = json!(workspace);
+        }
     }
     Ok(value)
 }
@@ -586,18 +604,17 @@ pub(crate) fn diff(
     for key in keys {
         check()?;
         match (base.deviates(key), head.deviates(key)) {
-            (true, true) => unchanged.push(change(key, &base, &head, &head, &head_pin, None)?),
+            (true, true) => unchanged.push(change(key, &base, &head, &head, None)?),
             (true, false) => {
                 let why = reasons(key, &base, &head);
                 if why.is_empty() {
-                    fixed.push(change(key, &base, &head, &base, &base_pin, None)?);
+                    fixed.push(change(key, &base, &head, &base, None)?);
                 } else {
                     unconfirmed.push(change(
                         key,
                         &base,
                         &head,
                         &base,
-                        &base_pin,
                         Some(("disappeared", why)),
                     )?);
                 }
@@ -605,40 +622,19 @@ pub(crate) fn diff(
             (false, true) => {
                 let why = reasons(key, &head, &base);
                 if why.is_empty() {
-                    new.push(change(key, &base, &head, &head, &head_pin, None)?);
+                    new.push(change(key, &base, &head, &head, None)?);
                 } else {
-                    unconfirmed.push(change(
-                        key,
-                        &base,
-                        &head,
-                        &head,
-                        &head_pin,
-                        Some(("appeared", why)),
-                    )?);
+                    unconfirmed.push(change(key, &base, &head, &head, Some(("appeared", why)))?);
                 }
             }
             (false, false) => match (base.excepted(key), head.excepted(key)) {
                 (true, false) => {
                     let why = reasons(key, &base, &head);
-                    exceptions.push(change(
-                        key,
-                        &base,
-                        &head,
-                        &base,
-                        &base_pin,
-                        Some(("unmatched", why)),
-                    )?);
+                    exceptions.push(change(key, &base, &head, &base, Some(("unmatched", why)))?);
                 }
                 (false, true) => {
                     let why = reasons(key, &head, &base);
-                    exceptions.push(change(
-                        key,
-                        &base,
-                        &head,
-                        &head,
-                        &head_pin,
-                        Some(("matched", why)),
-                    )?);
+                    exceptions.push(change(key, &base, &head, &head, Some(("matched", why)))?);
                 }
                 _ => {}
             },
@@ -694,6 +690,23 @@ pub(crate) fn diff(
     }
     Ok(answer)
 }
+
+/// #1376 part 2: a proposal's answer names the live rules file the head was evaluated under,
+/// says what the proposal side is, and reports what the patch did with each path.
+pub(crate) fn proposal_answer(payload: &mut Value, rules_file: Value, proposal: Value) {
+    payload["rulesFile"] = rules_file;
+    if let Some(limitations) = payload["limitations"].as_array_mut() {
+        limitations[0] = json!(PROPOSAL);
+        limitations.push(json!(PROPOSAL_IGNORED));
+    }
+    payload["proposal"] = proposal;
+}
+
+/// The first limitation of a proposal's diff, in place of the one-checkout rules file's.
+const PROPOSAL: &str = "The later side is the head with the patch applied in memory, under the patched .trellis/rules.toml when the patch changes it. Its changed files are measured natively; semantic evidence is the head's, kept only where neither end of a binding changed, so a deviation that rests on it is unconfirmed rather than new or fixed.";
+
+/// What a proposal cannot know without the checkout's ignore files.
+const PROPOSAL_IGNORED: &str = "A new path is evaluated as indexing would admit it, without the checkout's .gitignore and .ignore files: a path Git would ignore is still evaluated.";
 
 /// What every diff says of itself.
 const LIMITATIONS: [&str; 4] = [
