@@ -121,17 +121,52 @@ fn documents(bytes: &[u8]) -> Vec<(String, String)> {
 }
 
 struct Driver {
-    _temp: tempfile::TempDir,
     checkout: PathBuf,
     server: PathBuf,
     gradle_log: PathBuf,
     child: Child,
     input: ChildStdin,
     replies: mpsc::Receiver<String>,
+    /// Dropped after `input`, so the driver has seen end of input and stopped its daemons.
+    _temp: Scratch,
+}
+
+/// The driver's scratch directory, removed only once the driver has exited: at end of input it
+/// stops its daemons, and one it has not enrolled yet is found in the registry this directory
+/// holds. Removed first, a test's daemon could outlive it.
+struct Scratch {
+    dir: tempfile::TempDir,
+    driver: i32,
+}
+
+impl Scratch {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+        while std::time::Instant::now() < deadline {
+            let mut status = 0;
+            // SAFETY: the driver is this test's child; once a test has reaped it, waitpid
+            // fails with ECHILD.
+            if unsafe { libc::waitpid(self.driver, &raw mut status, libc::WNOHANG) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Driver {
     fn start(exclude: &[&str]) -> (Self, Value) {
+        Self::start_with(exclude, &[])
+    }
+
+    /// The driver with `env` added; its stderr goes to `<temp>/driver.stderr`.
+    fn start_with(exclude: &[&str], env: &[(&str, &str)]) -> (Self, Value) {
         let temp = tempfile::tempdir().unwrap();
         let checkout = temp.path().join("checkout");
         let server = temp.path().join("server");
@@ -177,7 +212,8 @@ impl Driver {
             .env("TRELLIS_FAKE_GRADLE_LOG", &gradle_log)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(fs::File::create(temp.path().join("driver.stderr")).unwrap());
+        command.envs(env.iter().copied());
         for task in exclude {
             command.args(["--exclude-task", task]);
         }
@@ -193,8 +229,12 @@ impl Driver {
                 }
             }
         });
+        let driver_pid = child.id() as i32;
         let mut driver = Self {
-            _temp: temp,
+            _temp: Scratch {
+                dir: temp,
+                driver: driver_pid,
+            },
             checkout,
             server,
             gradle_log,
@@ -600,4 +640,71 @@ fn an_excluded_task_must_be_a_task_name() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid excluded task"));
+}
+
+/// A stop right after the driver reaped its build never signals that PID again: the child slot is
+/// cleared in the same critical section as the reap (Prime2 re-review of #1548).
+#[test]
+fn a_stop_after_a_reap_signals_no_child() {
+    let hook = tempfile::tempdir().unwrap();
+    let reaped = hook.path().join("reaped");
+    let reaped_text = reaped.to_str().unwrap().to_owned();
+    let (mut driver, _) =
+        Driver::start_with(&[], &[("TRELLIS_TEST_JAVA_DRIVER_REAPED", &reaped_text)]);
+    driver.send(&json!({
+        "v": 1, "id": "f1", "revision": "r1", "projectRoot": "file:///checkout",
+        "output": "out/f1.scip", "op": "full", "changed": [], "added": [], "deleted": [],
+        "others": [],
+    }));
+    trellis::testing::wait_until("the build was reaped", || reaped.exists());
+    // SAFETY: the driver is this test's child, not yet reaped.
+    unsafe {
+        libc::kill(driver.child.id() as i32, libc::SIGTERM);
+    }
+    assert!(!driver.child.wait().unwrap().success());
+    let stderr = fs::read_to_string(driver._temp.path().join("driver.stderr")).unwrap();
+    assert!(
+        !stderr.contains("stopping the build in flight"),
+        "a reaped child was signalled: {stderr}"
+    );
+}
+
+/// An aggregate over the artifact bound is the typed limit, not a driver error.
+#[test]
+fn an_aggregate_over_the_artifact_bound_is_the_typed_limit() {
+    let (mut driver, _) = Driver::start_with(
+        &[],
+        &[("TRELLIS_TEST_PRODUCER_LIMITS", r#"{"artifactBytes": 16}"#)],
+    );
+    let reply = driver.full("f1", "r1");
+    assert_eq!(
+        reply,
+        json!({"v": 1, "id": "f1", "type": "limitExceeded", "limit": "producer artifact bytes"})
+    );
+    assert!(!driver.server.join("out/f1.scip").exists());
+}
+
+/// A descendant that keeps the build's output open after the build exits does not hold the
+/// request, and the use's readers are gone before the next use writes the same log.
+#[test]
+fn a_lingering_descendant_does_not_outlive_its_use() {
+    let (mut driver, _) = Driver::start(&[]);
+    driver.marker("linger", true);
+    assert_eq!(driver.full("f1", "r1")["mode"], "full");
+    let lingering: i32 = fs::read_to_string(driver.checkout.join(".fake/linger.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    driver.marker("linger", false);
+    driver.write("src/A.java", "class A { int x; }\n");
+    let delta = driver.delta("d2", "r2", "r1", [&["src/A.java"], &[], &[]]);
+    assert_eq!(delta["mode"], "delta", "{delta}");
+    // The second use's log holds its own build's output only.
+    let log = fs::read_to_string(driver.server.join("gradle/build.log")).unwrap();
+    assert_eq!(log.matches("BUILD SUCCESSFUL").count(), 1, "{log}");
+    // SAFETY: the stand-in's own sleeping descendant, named by its PID file.
+    unsafe {
+        libc::kill(lingering, libc::SIGKILL);
+    }
 }

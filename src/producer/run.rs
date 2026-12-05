@@ -1514,6 +1514,19 @@ impl Run<'_> {
             ensure!(driver.is_native(), "resident: unrequested reload reply");
             return Ok(Driven::InputsChanged);
         }
+        if let Reply::LimitExceeded { limit } = &reply {
+            // scip-java's use broke a run bound (#1547): the run ends with that typed limit, with
+            // no batch fallback (the batch command's artifact is the same aggregate), and the
+            // warm server holds no emission.
+            ensure!(in_checkout, "resident: unrequested limit reply");
+            let mut manifest = synced.manifest;
+            manifest.emitted = None;
+            resident_use::write_manifest(&server, &manifest)?;
+            return Ok(Driven::Kept(
+                anyhow::anyhow!("limit_exceeded: {limit}"),
+                None,
+            ));
+        }
         if let Reply::BuildFailed { reason, tail } = &reply {
             // scip-java's build failed (#1547): the server stays warm and holds no emission, so
             // its next use is a full one. The batch command would run the same build.
@@ -2128,10 +2141,13 @@ impl ProducerOwner {
         } else {
             finish.error_code.as_deref().unwrap_or(finish.outcome)
         });
-        let failure = failure::summarize(
-            &active.producer,
-            finish.state != RunState::Done,
-            finish.diagnostics.as_ref(),
+        let failure = failure::with_typed_reason(
+            failure::summarize(
+                &active.producer,
+                finish.state != RunState::Done,
+                finish.diagnostics.as_ref(),
+            ),
+            finish.error_code.as_deref(),
         );
         let written = run.recorder.update(|record| {
             record.state = finish.state;

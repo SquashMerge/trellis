@@ -275,12 +275,19 @@ impl Daemons {
                     return;
                 }
             }
-            // The build in flight is the driver's own child, not yet reaped while it is recorded.
-            let child = CURRENT_CHILD.load(std::sync::atomic::Ordering::SeqCst);
-            if child > 0 {
-                // SAFETY: an unreaped child of this process.
+            // The build in flight: the slot is held from here to the exit, so the child cannot be
+            // reaped in between, and a reaped child has already left the slot.
+            let slot = CHILD.lock();
+            if let Ok(pid) = &slot
+                && **pid > 0
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "resident-java-driver: stopping the build in flight"
+                );
+                // SAFETY: an unreaped child of this process: reaping it takes this lock.
                 unsafe {
-                    libc::kill(child, libc::SIGKILL);
+                    libc::kill(**pid, libc::SIGKILL);
                 }
             }
             daemons.stop();
@@ -322,8 +329,44 @@ impl Daemons {
     }
 }
 
-/// The build or aggregate the driver is running, while it is unreaped (0 for none).
-static CURRENT_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The build or aggregate the driver is running (0 for none). It is set at spawn and cleared in
+/// the same critical section that reaps the child, so whoever holds it may signal a non-zero PID:
+/// that PID is still the driver's unreaped child.
+static CHILD: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
+
+/// Reap `child` if it has exited (`block`: wait for it), clearing [`CHILD`] in the same critical
+/// section. A test-support hook can hold the driver just after a reap.
+fn reap(child: &mut std::process::Child, block: bool) -> std::io::Result<Option<ExitStatus>> {
+    let mut slot = CHILD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let status = if block {
+        Some(child.wait()?)
+    } else {
+        child.try_wait()?
+    };
+    if status.is_some() {
+        *slot = 0;
+        drop(slot);
+        reaped_hook();
+    }
+    Ok(status)
+}
+
+/// Test support: with `TRELLIS_TEST_JAVA_DRIVER_REAPED=<path>`, after a child is reaped the
+/// driver creates `<path>` and waits until `<path>.go` exists, so a stop can be sent there.
+fn reaped_hook() {
+    #[cfg(feature = "test-support")]
+    if let Some(path) = std::env::var_os("TRELLIS_TEST_JAVA_DRIVER_REAPED") {
+        let path = PathBuf::from(path);
+        let go = path.with_extension("go");
+        let _ = fs::write(&path, b"");
+        while !go.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_file(&go);
+    }
+}
 
 /// The write end of the pipe the signal handler reports to.
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -671,6 +714,11 @@ impl Driver {
                 // Whatever the target root holds now is not an emission the driver can stand on.
                 self.state = State::default();
                 let _ = writeln!(std::io::stderr(), "resident-java-driver: {error:#}");
+                // A bound the use broke is the run's typed outcome, as a batch run's would be.
+                if error.to_string() == ARTIFACT_LIMIT {
+                    return json!({"v": PROTOCOL, "id": id, "type": "limitExceeded",
+                                  "limit": "producer artifact bytes"});
+                }
                 json!({"v": PROTOCOL, "id": id, "type": "error", "code": "internal",
                        "message": format!("{error:#}").chars().take(4096).collect::<String>()})
             }
@@ -939,18 +987,28 @@ const DRAIN: Duration = Duration::from_secs(2);
 
 /// The bound on a log file and on an aggregate the driver reads: the producer run limits'
 /// (`exec::Limits`, T09 Bounds).
+fn limits() -> super::exec::Limits {
+    let limits = super::exec::Limits::default();
+    #[cfg(feature = "test-support")]
+    let limits = limits.with_test_overrides();
+    limits
+}
+
 fn log_bytes() -> u64 {
-    super::exec::Limits::default().log_bytes
+    limits().log_bytes
 }
 
 fn artifact_bytes() -> u64 {
-    super::exec::Limits::default().artifact_bytes
+    limits().artifact_bytes
 }
+
+/// The typed error of an aggregate over the artifact bound.
+const ARTIFACT_LIMIT: &str = "limit_exceeded: producer artifact bytes";
 
 /// An aggregate the driver reads must be within the artifact bound.
 pub(crate) fn check_artifact(path: &Path, limit: u64) -> Result<()> {
     let length = fs::metadata(path).context("read the aggregate")?.len();
-    ensure!(length <= limit, "limit_exceeded: producer artifact bytes");
+    ensure!(length <= limit, ARTIFACT_LIMIT);
     Ok(())
 }
 
@@ -1015,45 +1073,65 @@ struct Capture {
     scan: Scan,
 }
 
-/// Read `stream` line by line into `capture`, each line at most [`MAX_OUTPUT_LINE`] bytes.
-fn drain(stream: impl Read, capture: &std::sync::Mutex<Capture>) {
-    let mut reader = BufReader::new(stream);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match (&mut reader)
-            .take(MAX_OUTPUT_LINE as u64)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+/// Read `stream` line by line into `capture`, each line at most [`MAX_OUTPUT_LINE`] bytes (the
+/// rest of a longer line is skipped), until end of input or `stop`: the stream is polled, so a
+/// descendant that keeps it open cannot hold the reader.
+fn drain(
+    mut stream: impl Read + std::os::fd::AsRawFd,
+    capture: &std::sync::Mutex<Capture>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let fd = stream.as_raw_fd();
+    let mut line: Vec<u8> = Vec::new();
+    let mut skipping = false;
+    let mut chunk = [0_u8; 8192];
+    let emit = |line: &mut Vec<u8>| {
+        if let Ok(mut capture) = capture.lock() {
+            let budget = log_bytes().saturating_sub(capture.written);
+            let take = (line.len() as u64).min(budget) as usize;
+            if take > 0 {
+                let _ = capture.file.write_all(&line[..take]);
+            }
+            capture.written = capture.written.saturating_add(line.len() as u64);
+            capture.scan.line(&String::from_utf8_lossy(line));
         }
-        // Skip the rest of an over-long line.
-        if line.last() != Some(&b'\n') && line.len() == MAX_OUTPUT_LINE {
-            let mut rest = Vec::new();
-            loop {
-                rest.clear();
-                match (&mut reader)
-                    .take(MAX_OUTPUT_LINE as u64)
-                    .read_until(b'\n', &mut rest)
-                {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if rest.last() == Some(&b'\n') => break,
-                    Ok(_) => {}
+        line.clear();
+    };
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, owned by this frame.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, 100) };
+        if ready <= 0 {
+            continue;
+        }
+        let read = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                if !skipping {
+                    line.push(b'\n');
+                    emit(&mut line);
+                }
+                skipping = false;
+                line.clear();
+            } else if !skipping {
+                line.push(byte);
+                if line.len() >= MAX_OUTPUT_LINE {
+                    line.push(b'\n');
+                    emit(&mut line);
+                    skipping = true;
                 }
             }
-            line.push(b'\n');
         }
-        let Ok(mut capture) = capture.lock() else {
-            return;
-        };
-        let budget = log_bytes().saturating_sub(capture.written);
-        let take = (line.len() as u64).min(budget) as usize;
-        if take > 0 {
-            let _ = capture.file.write_all(&line[..take]);
-        }
-        capture.written = capture.written.saturating_add(line.len() as u64);
-        capture.scan.line(&String::from_utf8_lossy(&line));
+    }
+    if !line.is_empty() {
+        emit(&mut line);
     }
 }
 
@@ -1073,42 +1151,41 @@ fn run(mut command: Command, log: &Path, id: &str, input: &mut Input) -> Result<
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawn {}", command.get_program().to_string_lossy()))?;
+    if let Ok(mut slot) = CHILD.lock() {
+        *slot = child.id() as i32;
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (done, drained) = mpsc::channel();
-    for stream in [
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let capture = capture.clone();
-        let done = done.clone();
-        std::thread::spawn(move || {
-            drain(stream, &capture);
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let (capture, stop, done) = (capture.clone(), stop.clone(), done.clone());
+        readers.push(std::thread::spawn(move || {
+            drain(stdout, &capture, &stop);
             let _ = done.send(());
-        });
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let (capture, stop, done) = (capture.clone(), stop.clone(), done.clone());
+        readers.push(std::thread::spawn(move || {
+            drain(stderr, &capture, &stop);
+            let _ = done.send(());
+        }));
     }
     drop(done);
-    CURRENT_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
     let ran = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = reap(&mut child, false)? {
             break Ran::Exited(status);
         }
         if input.cancelled(id, Duration::from_millis(50)) {
-            // SAFETY: the child is ours and not yet reaped, so its PID is still its own.
+            // SAFETY: the child is ours and not yet reaped (only this thread reaps it), so its
+            // PID is still its own.
             unsafe {
                 libc::kill(child.id() as i32, libc::SIGINT);
             }
             let deadline = Instant::now() + INTERRUPT_GRACE;
             let mut exited = false;
             while Instant::now() < deadline {
-                if child.try_wait()?.is_some() {
+                if reap(&mut child, false)?.is_some() {
                     exited = true;
                     break;
                 }
@@ -1116,20 +1193,23 @@ fn run(mut command: Command, log: &Path, id: &str, input: &mut Input) -> Result<
             }
             if !exited {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = reap(&mut child, true);
             }
             break Ran::Cancelled;
         }
     };
-    CURRENT_CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
-    // The output still in the pipes, within a bound: a descendant that kept a stream open does
-    // not hold the request.
+    // The output still in the pipes, within a bound; then the readers are stopped and joined, so
+    // nothing of this use outlives it, even when a descendant keeps a stream open.
     let deadline = Instant::now() + DRAIN;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match drained.recv_timeout(left) {
             Ok(()) => {}
             Err(_) => break,
         }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    for reader in readers {
+        let _ = reader.join();
     }
     let scan = capture
         .lock()

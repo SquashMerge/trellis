@@ -7,7 +7,9 @@
 //! - `hang`: sleeps until it is interrupted (a cancel);
 //! - `fail`: prints `Compilation failed` and exits 1; `busy`: prints Gradle's lock timeout and
 //!   exits 1;
-//! - `full-recompile`: prints Gradle's full-recompilation decision for `:compileJava`.
+//! - `full-recompile`: prints Gradle's full-recompilation decision for `:compileJava`;
+//! - `linger`: leaves a descendant (`--sleep-forever`, its PID in `.fake/linger.pid`) holding the
+//!   client's output streams after the client exits.
 //!
 //! `scipPrintDependencies` writes `dependencies.txt`; `scipCompileAll` writes the shard of every
 //! `*.java` file in the checkout (outside hidden directories) whose bytes differ from the
@@ -58,6 +60,15 @@ pub fn gradle(args: &[String]) -> ! {
         );
     }
     let marker = |name: &str| checkout.join(".fake").join(name).exists();
+    // A descendant that keeps the client's output streams open after the client exits.
+    if marker("linger") {
+        let pid = std::process::Command::new(std::env::current_exe().expect("stub"))
+            .arg("--sleep-forever")
+            .spawn()
+            .expect("lingering descendant")
+            .id();
+        fs::write(checkout.join(".fake/linger.pid"), pid.to_string()).expect("pid");
+    }
     if marker("hang") {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));

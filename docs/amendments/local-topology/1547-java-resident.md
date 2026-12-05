@@ -61,7 +61,8 @@ its pin is [#1547: scip-java's qualified delta mode](../0017-conformance-corpus-
      the memory sampler every 500 ms during a build and again by every stop. It signals an
      enrolled PID only while its start time still matches;
    - **stop:** at end of input, and on `SIGTERM`, `SIGHUP` or `SIGINT` (the owner's group stop),
-     the driver kills the build in flight (its own unreaped child), sends its live daemons
+     the driver kills the build in flight (its own child, which it reaps only while holding the
+     same lock, so a reaped PID is never signalled), sends its live daemons
      `SIGTERM`, then `SIGKILL` after 1.5 s, and exits;
    - **memory:** every 500 ms the driver adds its daemons' resident sets to its own group's and
      holds the sum to the approval's memory limit (passed as `--memory-bytes`, so it is in the
@@ -76,12 +77,15 @@ its pin is [#1547: scip-java's qualified delta mode](../0017-conformance-corpus-
 6. **Builds.** A build's and an aggregate's output stream through the driver into
    `gradle/build.log` and `gradle/aggregate.log`, each within T09's per-stream log bound (the rest
    is counted, not written), and are read only as they stream: Gradle's full-recompilation
-   decision, its lock timeout, its `FAILED` lines and the last 20 lines. An aggregate larger than
-   T09's artifact bound fails the use with `limit_exceeded: producer artifact bytes` before any of
-   it is read. Every build passes the driver's init script (scip-java 0.14.2's own, with
-   incremental compilation turned back on and the per-run timestamp argument removed; its
-   Gradle and javac plugin jars are read from the verified launcher), `--no-build-cache
-   --no-configuration-cache --console=plain --info`, and `-x <task>` for each excluded task.
+   decision, its lock timeout, its `FAILED` lines and the last 20 lines. Each use's readers are
+   stopped and joined before the next use, even when a descendant keeps a stream open (they wait
+   at most 2 s after the child exits). An aggregate larger than T09's artifact bound is answered
+   `limitExceeded` before any of it is read: the run ends `limit_exceeded: producer artifact bytes`
+   with no batch fallback, and the server is kept with no emission. Every build passes the
+   driver's init script (scip-java 0.14.2's own, with incremental compilation turned back on and
+   the per-run timestamp argument removed; its Gradle and javac plugin jars are read from the
+   verified launcher), `--no-build-cache --no-configuration-cache --console=plain --info`, and
+   `-x <task>` for each excluded task.
    - **A full** is `clean scipPrintDependencies scipCompileAll` into an emptied target root,
      then `scip-java aggregate` of the whole target root. Fulls run at a server's first use, after
      a reload, when the run asks for one (the #1416 reconciliation) and after a use that left no
@@ -94,11 +98,11 @@ its pin is [#1547: scip-java's qualified delta mode](../0017-conformance-corpus-
 7. **A failed build** (a compile error, or another build holding the checkout's Gradle locks)
    is answered `buildFailed`, with the build's last lines. The run ends `producer_failed` with
    `errorCode` `producer_failed: build_failed` or `producer_failed: build_tool_busy`, its failure
-   summary built from those lines as a batch run's is from its output (so a lock timeout's
-   `reason` is `build_tool_busy`, #1528), with no batch fallback,
-   since the batch command would run the same build. The server is kept, warm, with no emission;
-   it is not the server's failure, so it adds nothing to the server's back-off (the run's own D8
-   back-off applies as to any failed run).
+   summary built from those lines as a batch run's is from its output, and its `reason`
+   `build_tool_busy` whenever the code says so (#1528), even when the lock line has left the
+   tail. There is no batch fallback, since the batch command would run the same build. The
+   server is kept, warm, with no emission; it is not the server's failure, so it adds nothing to
+   the server's back-off (the run's own D8 back-off applies as to any failed run).
 8. **Cancel.** The driver answers an in-band cancel (#1419 A2): it interrupts the build
    (`SIGINT` to the Gradle client, which cancels the build in its daemon, then `SIGKILL` after
    1.2 s) and answers `cancelled` with no revision. The server is kept, with no emission.

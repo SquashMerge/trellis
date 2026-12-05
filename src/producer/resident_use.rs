@@ -740,6 +740,9 @@ pub enum Reply {
     /// the checkout's Gradle locks: `build_tool_busy`). The server stays warm and holds no
     /// emission (#1547).
     BuildFailed { reason: String, tail: Vec<String> },
+    /// scip-java's driver: the use broke a run bound (today the artifact bound: the aggregate it
+    /// would read is larger). The run ends with that typed limit; the server holds no emission.
+    LimitExceeded { limit: &'static str },
 }
 
 #[derive(Deserialize)]
@@ -763,6 +766,7 @@ struct RawReply {
     pyrefly: Option<String>,
     scip_java: Option<String>,
     tail: Option<Vec<String>>,
+    limit: Option<String>,
     reemitted: Option<Vec<String>>,
     emitted: Option<Vec<String>>,
     documents: Option<Vec<EchoedDocument>>,
@@ -826,6 +830,12 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
                 .map(|line| line.chars().take(512).collect())
                 .collect(),
         }),
+        ("limitExceeded", None) => match raw.limit.as_deref() {
+            Some("producer artifact bytes") => Ok(Reply::LimitExceeded {
+                limit: "producer artifact bytes",
+            }),
+            _ => bail!("resident: malformed reply"),
+        },
         ("cancelled", None) => Ok(Reply::Cancelled {
             revision: raw
                 .revision

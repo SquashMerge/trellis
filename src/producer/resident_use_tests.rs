@@ -1089,3 +1089,44 @@ fn a_busy_resident_build_keeps_its_failure_reason() {
     let failure = super::super::failure::summarize("scip-java", true, Some(&failed)).unwrap();
     assert_eq!(failure.reason, None);
 }
+
+#[test]
+fn a_busy_reason_survives_a_tail_that_lost_the_lock_line() {
+    // Prime2's probe (#1548 re-review): the lock line, then 20 ordinary lines.
+    let mut lines = vec![
+        "Timeout waiting to lock journal cache (/g/journal-1). It is currently in use by another Gradle instance.".to_owned(),
+    ];
+    lines.extend((0..20).map(|i| format!("line {i}")));
+    let tail: Vec<String> = lines[lines.len() - 20..].to_vec();
+    let diagnostics = build_failure_diagnostics(&tail);
+    let summary = super::super::failure::summarize("scip-java", true, Some(&diagnostics));
+    assert_eq!(summary.as_ref().unwrap().reason, None);
+    let typed =
+        super::super::failure::with_typed_reason(summary, Some("producer_failed: build_tool_busy"));
+    assert_eq!(typed.unwrap().reason.as_deref(), Some("build_tool_busy"));
+    let failed = super::super::failure::with_typed_reason(
+        super::super::failure::summarize("scip-java", true, Some(&diagnostics)),
+        Some("producer_failed: build_failed"),
+    );
+    assert_eq!(failed.unwrap().reason, None);
+}
+
+#[test]
+fn an_artifact_limit_is_its_own_reply() {
+    let reply = |limit: &str| {
+        parse_reply(
+            &json!({"v": 1, "id": "u", "type": "limitExceeded", "limit": limit}).to_string(),
+            "u",
+        )
+    };
+    assert_eq!(
+        reply("producer artifact bytes").unwrap(),
+        Reply::LimitExceeded {
+            limit: "producer artifact bytes"
+        }
+    );
+    assert_eq!(
+        reply("anything").unwrap_err().to_string(),
+        "resident: malformed reply"
+    );
+}
