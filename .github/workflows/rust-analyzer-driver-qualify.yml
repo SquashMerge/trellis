@@ -9,8 +9,10 @@ name: rust-analyzer driver qualification
 # On the Trellis checkout each `build.rs` input restarts the driver once, so one run took over
 # 5 h on the reference Mac, and a hosted job has 6 h. `harness.py --shard K/N` splits the run
 # over N jobs: each makes every full, final and cancel check, and the order and step checks for
-# every Nth document and step. `merge.py` joins them into one record, which a pin pull request
-# checks in as tools/resident-ra/qualification-<tag>-<target>.json. Dispatch it from the
+# every Nth document and step. `merge.py` joins them into one record, which passes only when
+# every shard passed and all shards, with one document manifest and step plan, checked each
+# document and step exactly once. A pin pull request checks it in as
+# tools/resident-ra/qualification-<tag>-<target>.json. Dispatch it from the
 # default branch; it never runs on a pull request.
 on:
   workflow_dispatch:

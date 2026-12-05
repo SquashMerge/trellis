@@ -54,8 +54,12 @@ emission equals that target's CLI byte for byte.
   producer fixture, and the Trellis checkout at the tag with 24 generated steps. A hosted job
   has 6 h, so `harness.py --shard K/N` splits the run over `shards` jobs (8 by default; dispatch
   again with more if a shard times out). Each shard makes every full, final and cancel check,
-  and the order and step checks for every Nth document and step. `tools/resident-ra/merge.py`
-  joins the shards into one record, and fails unless they cover every document and step. The
+  and the order and step checks for every Nth document and step, and records the fingerprints
+  of the whole document manifest and step plan and the indexes it checked.
+  `tools/resident-ra/merge.py` joins the shards into one record. The record passes only if every
+  shard passed, with equal full emissions at the start and end and a passing cancel probe, and
+  if all shards saw the same manifest and plan and together checked each document and step
+  exactly once. The
   run's `qualification-<tag>-<target>` artifact holds that record and the shards' logs. A pin
   pull request checks the record in and adds the target to `driverSha256`. A target gains a
   `driverSha256` entry only after its own full run passes.
