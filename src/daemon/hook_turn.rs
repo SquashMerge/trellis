@@ -377,6 +377,9 @@ pub struct TurnKey {
 /// One turn's baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Baseline {
+    /// The begin that recorded it: a grade commits its report only while this is still the
+    /// key's latest begin.
+    pub ticket: u64,
     /// The turn ID begin was given, if any; grade must give the same.
     pub turn: Option<String>,
     /// The settled head at the turn's start.
@@ -451,6 +454,7 @@ impl TurnBaselines {
             return false;
         };
         entry.baseline = Some(Baseline {
+            ticket,
             turn,
             pin,
             rules_hash,
@@ -478,26 +482,21 @@ impl TurnBaselines {
         Some(baseline)
     }
 
-    /// Record that a result with `digest` was found for `key`'s turn `turn` at `pin`. True when
-    /// it is a repeat: the same result was already reported this turn, or this turn already
-    /// reported [`MAX_REPORTED`] distinct results, which bounds what one turn can be continued
-    /// for. A baseline replaced meanwhile (the next turn began) is left alone.
-    pub fn reported(
-        &mut self,
-        key: &TurnKey,
-        turn: Option<&str>,
-        pin: IndexPin,
-        digest: String,
-        now: Instant,
-    ) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
+    /// Record that a result with `digest` was found for the turn whose baseline the begin
+    /// `ticket` recorded for `key`. True when it is a repeat: the same result was already
+    /// reported this turn, or this turn already reported [`MAX_REPORTED`] distinct results,
+    /// which bounds what one turn can be continued for. When a later begin started meanwhile,
+    /// the grade is stale: it is not a repeat, and the successor's history is left alone, even
+    /// at the same pin and turn ID.
+    pub fn reported(&mut self, key: &TurnKey, ticket: u64, digest: String, now: Instant) -> bool {
+        let Some(entry) = self
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.ticket == ticket)
+        else {
             return false;
         };
-        let Some(baseline) = entry
-            .baseline
-            .as_mut()
-            .filter(|baseline| baseline.turn.as_deref() == turn && baseline.pin == pin)
-        else {
+        let Some(baseline) = entry.baseline.as_mut() else {
             return false;
         };
         entry.last_used = now;

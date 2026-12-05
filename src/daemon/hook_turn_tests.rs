@@ -122,7 +122,13 @@ fn key(session: &str) -> TurnKey {
     }
 }
 
-fn begin(baselines: &mut TurnBaselines, session: &str, turn: Option<&str>, at: u64, now: Instant) {
+fn begin(
+    baselines: &mut TurnBaselines,
+    session: &str,
+    turn: Option<&str>,
+    at: u64,
+    now: Instant,
+) -> u64 {
     let ticket = baselines.start(key(session), now);
     assert!(baselines.begin(
         &key(session),
@@ -132,6 +138,7 @@ fn begin(baselines: &mut TurnBaselines, session: &str, turn: Option<&str>, at: u
         None,
         now
     ));
+    ticket
 }
 
 /// A baseline is found only for its own turn ID; it expires an hour after it was last used;
@@ -205,32 +212,53 @@ fn a_begin_that_does_not_record_leaves_no_baseline() {
 
 /// Each distinct result is reported at most once a turn: A, B and A again is a repeat the
 /// second time, and past [`MAX_REPORTED`] distinct results every result is a repeat. A new
-/// turn starts afresh, and a late grade of a replaced turn records nothing.
+/// turn starts afresh.
 #[test]
 fn a_result_is_reported_at_most_once_a_turn() {
     let now = Instant::now();
     let mut baselines = TurnBaselines::default();
-    begin(&mut baselines, "s", Some("p1"), 3, now);
-    let mut reported = |turn: &str, at: u64, digest: &str| {
-        baselines.reported(&key("s"), Some(turn), pin(at), digest.into(), now)
-    };
-    assert!(!reported("p1", 3, "A"));
-    assert!(reported("p1", 3, "A"));
-    assert!(!reported("p1", 3, "B"));
-    assert!(reported("p1", 3, "A"), "A -> B -> A is a repeat");
-    assert!(reported("p1", 3, "B"));
+    let first = begin(&mut baselines, "s", Some("p1"), 3, now);
+    let mut reported =
+        |ticket: u64, digest: &str| baselines.reported(&key("s"), ticket, digest.into(), now);
+    assert!(!reported(first, "A"));
+    assert!(reported(first, "A"));
+    assert!(!reported(first, "B"));
+    assert!(reported(first, "A"), "A -> B -> A is a repeat");
+    assert!(reported(first, "B"));
     for n in 2..MAX_REPORTED {
-        assert!(!reported("p1", 3, &format!("d{n}")));
+        assert!(!reported(first, &format!("d{n}")));
     }
     assert!(
-        reported("p1", 3, "one too many"),
+        reported(first, "one too many"),
         "the cap bounds a turn's continuations"
     );
+    let second = begin(&mut baselines, "s", Some("p2"), 4, now);
+    assert!(!baselines.reported(&key("s"), second, "A".into(), now));
+    assert!(baselines.reported(&key("s"), second, "A".into(), now));
+}
 
-    begin(&mut baselines, "s", Some("p2"), 4, now);
-    assert!(!baselines.reported(&key("s"), Some("p2"), pin(4), "A".into(), now));
-    assert!(!baselines.reported(&key("s"), Some("p1"), pin(3), "Z".into(), now));
-    assert!(baselines.reported(&key("s"), Some("p2"), pin(4), "A".into(), now));
+/// A grade still in flight when the next turn began is stale: it is never a repeat, and it
+/// never adds to the successor's history, even when both turns have no ID and start at the
+/// same pin, so the successor's first report of the same result still reaches the agent.
+#[test]
+fn a_stale_grade_leaves_the_next_turns_history_alone() {
+    let now = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    let old = begin(&mut baselines, "s", None, 3, now);
+    let snapshot = baselines.baseline(&key("s"), None, now).unwrap();
+    assert_eq!(snapshot.ticket, old);
+    let new = begin(&mut baselines, "s", None, 3, now);
+    assert_eq!(
+        baselines.baseline(&key("s"), None, now).unwrap().pin,
+        snapshot.pin
+    );
+    assert!(!baselines.reported(&key("s"), snapshot.ticket, "A".into(), now));
+    assert!(!baselines.reported(&key("s"), snapshot.ticket, "A".into(), now));
+    assert!(
+        !baselines.reported(&key("s"), new, "A".into(), now),
+        "the successor reports A once"
+    );
+    assert!(baselines.reported(&key("s"), new, "A".into(), now));
 }
 
 /// A canned #1373 diff payload with `new`, `fixed` and `unconfirmed` rows.

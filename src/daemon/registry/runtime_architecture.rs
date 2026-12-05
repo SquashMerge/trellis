@@ -159,7 +159,8 @@ impl CheckoutRuntime {
     ) -> anyhow::Result<(Vec<u8>, bool)> {
         if options.validate().is_ok() {
             let wait = self.resources()?.scheduler.architecture_browser_wait();
-            self.await_architecture(options.pin, ArchitectureRules::Layers, true, wait, check);
+            let cutoff = Instant::now() + wait;
+            self.await_architecture(options.pin, ArchitectureRules::Layers, true, cutoff, check);
         }
         self.projected_response(check, hooks, max_bytes, |response, check| {
             options.validate()?;
@@ -196,13 +197,14 @@ impl CheckoutRuntime {
 
     /// Wait for the owner before admitting a read. Waiting inside one would hold SQLite's
     /// shared lock against the publication and the other readers. The read that follows
-    /// decides what to answer, so this needs no outcome and reports no failure.
+    /// decides what to answer, so this needs no outcome and reports no failure. The wait ends
+    /// at `cutoff`, which the read's preparation here counts against (#1375).
     fn await_architecture(
         &self,
         pin: Option<IndexPin>,
         rules: ArchitectureRules,
         older: bool,
-        wait: Duration,
+        cutoff: Instant,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) {
         let Ok(resources) = self.resources() else {
@@ -250,6 +252,7 @@ impl CheckoutRuntime {
         if !current {
             resources.scheduler.architecture_request_older(pin, rules);
         }
+        let wait = cutoff.saturating_duration_since(Instant::now());
         resources
             .scheduler
             .architecture_wait(pin, rules, wait, check);
@@ -280,8 +283,8 @@ impl CheckoutRuntime {
     /// Before a CLI architecture read: wait at most `wait` for the owner. An MCP read waits
     /// after its admitted read found the core building (#1252).
     ///
-    /// The whole wait ends `wait` from now: a diff's base and head waits draw from that one
-    /// cutoff, so together they never take longer (#1375).
+    /// The whole wait ends `wait` from now: a diff's base and head waits, and the preparation of
+    /// each, draw from that one cutoff, so together they never take longer (#1375).
     pub fn await_architecture_tool(
         &self,
         kind: &str,
@@ -290,7 +293,6 @@ impl CheckoutRuntime {
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) {
         let cutoff = Instant::now() + wait;
-        let wait = || cutoff.saturating_duration_since(Instant::now());
         if let Ok(parsed) = crate::store::EvidenceResponse::architecture_arguments(kind, arguments)
         {
             // #1373: a diff waits for its base, an older retained revision the owner builds,
@@ -300,7 +302,7 @@ impl CheckoutRuntime {
                     Some(base),
                     ArchitectureRules::Evaluated,
                     true,
-                    wait(),
+                    cutoff,
                     check,
                 );
             }
@@ -312,7 +314,7 @@ impl CheckoutRuntime {
                 ArchitectureRules::Unused
             };
             // A scoped read waits like any other: it does not repeat the owner's build (#798).
-            self.await_architecture(parsed.pin(), rules, false, wait(), check);
+            self.await_architecture(parsed.pin(), rules, false, cutoff, check);
         }
     }
 
@@ -829,7 +831,7 @@ impl CheckoutRuntime {
             Some(query.pin),
             ArchitectureRules::Evaluated,
             true,
-            wait,
+            Instant::now() + wait,
             check,
         );
         self.projected_response(check, hooks, max_bytes, |response, check| {

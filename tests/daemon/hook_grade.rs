@@ -435,6 +435,16 @@ impl InProcess {
 
     /// [`Self::turn`], with or without a turn ID.
     async fn turn_of(&self, phase: Phase, turn: Option<&str>, wait: Duration) -> (Value, Duration) {
+        self.spawn_turn(phase, turn, wait).await.unwrap()
+    }
+
+    /// [`Self::turn_of`], running until the test awaits it.
+    fn spawn_turn(
+        &self,
+        phase: Phase,
+        turn: Option<&str>,
+        wait: Duration,
+    ) -> tokio::task::JoinHandle<(Value, Duration)> {
         let args = TurnArgs {
             phase,
             session: "s".into(),
@@ -457,8 +467,31 @@ impl InProcess {
             .unwrap();
             (outcome, started.elapsed())
         })
-        .await
-        .unwrap()
+    }
+
+    /// Pause `hook_turn` once at `point`: the returned receiver hears it arrive, and the
+    /// sender releases it.
+    async fn pause_at(
+        &self,
+        point: &'static str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let once = std::sync::atomic::AtomicBool::new(false);
+        self.registry
+            .lock()
+            .await
+            .set_turn_hook_for_tests(Arc::new(move |seen| {
+                if seen == point && !once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let _ = reached_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(trellis::testing::HANG_BACKSTOP);
+                }
+            }));
+        (reached, release)
     }
 
     async fn begin(&self, turn: &str) -> IndexPin {
@@ -753,5 +786,70 @@ fn a_result_seen_earlier_in_the_turn_is_not_reported_again() {
     assert_eq!(
         printed(&fixture.hook("Stop", "p1", &["--fail-on", "new"])),
         json!({"systemMessage": "Trellis: 1 new architecture deviation remains this turn."})
+    );
+}
+
+async fn arrived(reached: std::sync::mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || reached.recv_timeout(trellis::testing::HANG_BACKSTOP))
+        .await
+        .unwrap()
+        .expect("hook_turn reached its pause point");
+}
+
+/// A grade still in flight when the next turn began does not add its report to that turn's
+/// history: with no turn IDs and both turns starting at the same pin, the late grade reports
+/// as it would, and the next turn's first grade of the same result still reaches the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_grade_does_not_suppress_the_next_turns_report() {
+    let fixture = InProcess::new(CLEAN).await;
+    let start = fixture.begin_of(None).await;
+    let (reached, release) = fixture.pause_at("grade_looked_up").await;
+    let late = fixture.spawn_turn(Phase::Grade, None, Duration::from_secs(60));
+    arrived(reached).await;
+    // The next turn begins at the same pin, then the agent edits.
+    assert_eq!(fixture.begin_of(None).await, start);
+    let head = fixture.publish(&[("src/low.rs", UPWARD)]).await;
+    fixture.runtime.settled_for_tests(Some(head)).await.unwrap();
+    release.send(()).unwrap();
+    let (outcome, _) = late.await.unwrap();
+    assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
+    assert_eq!(outcome["report"]["repeat"], false, "{outcome}");
+    let (outcome, _) = fixture
+        .turn_of(Phase::Grade, None, Duration::from_secs(60))
+        .await;
+    assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
+    assert_eq!(
+        outcome["report"]["repeat"], false,
+        "the next turn's first report: {outcome}"
+    );
+}
+
+/// A begin held past its deadline before it records leaves no baseline: it answers
+/// `timeout`, and the turn's grade is `no_baseline`, not a grade from a start the client no
+/// longer waited for, nor from the previous turn's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_past_its_deadline_records_nothing() {
+    let fixture = InProcess::new(CLEAN).await;
+    fixture.begin_of(None).await;
+    let (reached, release) = fixture.pause_at("begin_committing").await;
+    let wait = Duration::from_secs(1);
+    let begin = fixture.spawn_turn(Phase::Begin, None, wait);
+    arrived(reached).await;
+    // Hold the begin until its whole bound has passed.
+    tokio::time::sleep(wait).await;
+    release.send(()).unwrap();
+    let (outcome, _) = begin.await.unwrap();
+    assert_eq!(
+        outcome,
+        json!({"outcome": "not_checked", "reason": "timeout"})
+    );
+    let head = fixture.publish(&[("src/low.rs", UPWARD)]).await;
+    fixture.runtime.settled_for_tests(Some(head)).await.unwrap();
+    let (outcome, _) = fixture
+        .turn_of(Phase::Grade, None, Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        outcome,
+        json!({"outcome": "not_checked", "reason": "no_baseline"})
     );
 }

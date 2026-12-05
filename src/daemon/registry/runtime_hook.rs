@@ -22,7 +22,10 @@ impl CheckoutRegistry {
         ticket
     }
 
-    /// Record `key`'s baseline for `turn`, for the begin that took `ticket`.
+    /// Record `key`'s baseline for `turn`, for the begin that took `ticket`, unless `deadline`
+    /// has passed: the client stopped waiting, and the turn may already be under way. Either
+    /// refusal leaves the key without a baseline: `timeout` past the deadline, `no_baseline`
+    /// when a later begin started meanwhile.
     pub fn turn_begin(
         &mut self,
         key: &TurnKey,
@@ -30,10 +33,20 @@ impl CheckoutRegistry {
         turn: Option<String>,
         pin: IndexPin,
         rules_hash: Option<String>,
-    ) -> bool {
+        deadline: Instant,
+    ) -> Result<(), Reason> {
+        if Instant::now() >= deadline {
+            return Err(Reason::Timeout);
+        }
         let now = self.turn_now();
-        self.turn_baselines
+        if self
+            .turn_baselines
             .begin(key, ticket, turn, pin, rules_hash, now)
+        {
+            Ok(())
+        } else {
+            Err(Reason::NoBaseline)
+        }
     }
 
     /// `key`'s baseline when it was recorded for `turn`.
@@ -42,16 +55,19 @@ impl CheckoutRegistry {
         self.turn_baselines.baseline(key, turn, now)
     }
 
-    /// Record a graded result's digest; true when the same result was reported this turn.
-    pub fn turn_reported(
-        &mut self,
-        key: &TurnKey,
-        turn: Option<&str>,
-        pin: IndexPin,
-        digest: String,
-    ) -> bool {
+    /// Record a graded result's digest for the turn the begin `ticket` recorded; true when the
+    /// same result was reported this turn.
+    pub fn turn_reported(&mut self, key: &TurnKey, ticket: u64, digest: String) -> bool {
         let now = self.turn_now();
-        self.turn_baselines.reported(key, turn, pin, digest, now)
+        self.turn_baselines.reported(key, ticket, digest, now)
+    }
+
+    /// Pause `hook_turn` at its named points: `begin_committing`, just before begin records,
+    /// and `grade_looked_up`, just after grade read its baseline.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_turn_hook_for_tests(&mut self, hook: Arc<dyn Fn(&'static str) + Send + Sync>) {
+        self.test_turn_hook = Some(hook);
     }
 
     /// The turn baselines recorded (#1375).
@@ -138,6 +154,21 @@ impl CheckoutRuntime {
     }
 }
 
+/// Run the test hook, if one is set, at `point`.
+fn reached(
+    _registry: &Arc<tokio::sync::Mutex<CheckoutRegistry>>,
+    _handle: &tokio::runtime::Handle,
+    _point: &'static str,
+) {
+    #[cfg(feature = "test-support")]
+    {
+        let hook = _handle.block_on(async { _registry.lock().await.test_turn_hook.clone() });
+        if let Some(hook) = hook {
+            hook(_point);
+        }
+    }
+}
+
 /// Whether `error` is the Architecture owner's `building`.
 fn building(error: &anyhow::Error) -> bool {
     error
@@ -185,22 +216,32 @@ pub fn hook_turn(
     let turn_id = args.turn.as_deref();
     match args.phase {
         turn::Phase::Begin => {
-            // Before anything can fail: a begin that does not record leaves no baseline.
+            // First: a begin that reaches the daemon and then does not record leaves no
+            // baseline.
             let ticket = handle.block_on(async { registry.lock().await.turn_start(key.clone()) });
             let head = match checkout.settle_until(deadline) {
                 Ok(head) => head,
                 Err(error) => return Ok(not_settled(error)),
             };
+            // A settle that ended at the deadline is too late to start the turn from.
+            if Instant::now() >= deadline {
+                return Ok(turn::not_checked(Reason::Timeout, None));
+            }
             let rules_hash = checkout.rules_hash();
+            reached(registry, handle, "begin_committing");
+            // The deadline is checked again under the registry lock, at the commit.
             let recorded = handle.block_on(async {
-                registry
-                    .lock()
-                    .await
-                    .turn_begin(&key, ticket, args.turn.clone(), head, rules_hash)
+                registry.lock().await.turn_begin(
+                    &key,
+                    ticket,
+                    args.turn.clone(),
+                    head,
+                    rules_hash,
+                    deadline,
+                )
             });
-            if !recorded {
-                // A later begin for the same key started meanwhile: it records the turn.
-                return Ok(turn::not_checked(Reason::NoBaseline, None));
+            if let Err(reason) = recorded {
+                return Ok(turn::not_checked(reason, None));
             }
             Ok(json!({
                 "outcome": "recorded",
@@ -214,6 +255,7 @@ pub fn hook_turn(
             let Some(baseline) = baseline else {
                 return Ok(turn::not_checked(Reason::NoBaseline, None));
             };
+            reached(registry, handle, "grade_looked_up");
             let head = match checkout.settle_until(deadline) {
                 Ok(head) => head,
                 Err(error) => return Ok(not_settled(error)),
@@ -242,7 +284,7 @@ pub fn hook_turn(
                 registry
                     .lock()
                     .await
-                    .turn_reported(&key, turn_id, baseline.pin, digest)
+                    .turn_reported(&key, baseline.ticket, digest)
             });
             report["repeat"] = json!(repeat);
             Ok(json!({"outcome": "checked", "report": report}))

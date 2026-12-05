@@ -31,10 +31,13 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
 - **The turn.** A turn starts when the user's prompt is submitted: begin records the settled
   head then, with the turn ID when the input has one. Grade accepts the baseline only for the
   same turn ID (both absent counts as the same), so a prompt hook that failed or timed out
-  gives `no_baseline` rather than grading two turns at once. A begin drops its key's previous
-  baseline before anything can fail, so a begin that does not record (it timed out, or the
-  checkout did not settle) leaves none, even for turns without IDs; of two overlapping begins
-  for one key, only the later records. A continuation a stop hook caused fires no prompt and is
+  gives `no_baseline` rather than grading two turns at once. A begin that reaches the daemon
+  operation drops its key's previous baseline first, so if it then does not record (the
+  checkout did not settle, or its deadline passed) the key has none, even for turns without
+  IDs; of two overlapping begins for one key, only the later records. A begin records only
+  before its deadline, checked when it commits: a baseline is never taken after the client
+  stopped waiting. (A begin whose request never reached the daemon cannot clear anything: with
+  turn IDs, grade still refuses the previous turn's baseline; without them it cannot tell.) A continuation a stop hook caused fires no prompt and is
   graded against the same baseline.
 - **Baselines.** In daemon memory only, beside #1463's hook sessions and with their bounds:
   keyed by client session ID, agent ID (empty for the main agent) and checkout; a baseline
@@ -42,7 +45,9 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   deadline, with no thread of its own; the daemon keeps at most 32, and recording another evicts
   the one used least recently; a daemon restart loses them all. A baseline holds the turn's
   index pin, its rules file's content hash, and the digests of the results reported this turn
-  (at most 16). It never keeps the daemon or a checkout alive and holds no revision: the index's
+  (at most 16). Each begin has a ticket: a grade commits its report to the baseline it read only
+  while that begin is still the key's latest, so a grade still running when the next turn began
+  reports as it would but never adds to the next turn's history. It never keeps the daemon or a checkout alive and holds no revision: the index's
   retention is unchanged (#1373 ruling, Decision 0006 §1).
 - **Settling.** Unlike #1463's poll, both phases activate the checkout as a CLI read does
   (#842). They then wait, on the runtime's state signal and never by polling, until startup
@@ -86,8 +91,11 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   `--fail-on new` and new deviations it lets the turn stop with the user-only `Trellis: N new
   architecture deviations remain this turn.` A result not seen this turn is reported, or
   blocks. After 16 distinct results in one turn, every result is a repeat. So each distinct
-  result reaches the agent at most once a turn, one turn is continued at most 16 times, and the
-  hook never drives Claude Code's continuation cap or an uncapped Codex loop. `--fail-on new` blocks
+  result reaches the agent at most once a turn, and Trellis continues one turn at most 16
+  times. That is Trellis's own bound, not Claude Code's: Claude Code ends a turn after 8
+  consecutive stop-hook continuations by default, a count that tool calls reset, so it may end
+  a turn before Trellis's bound is reached. Codex documents no such cap, so for Codex the 16
+  is the bound. `--fail-on new` blocks
   only on `counts.new > 0`; `unconfirmed`, `fixed`, `exceptions` and every "not checked"
   outcome never block. It blocks through the JSON decision, never exit 2.
 - **Not checked.** Each is a user-only `systemMessage`, never sent to the model and never a
