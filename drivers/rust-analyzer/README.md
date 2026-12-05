@@ -36,6 +36,12 @@ emission equals that target's CLI byte for byte.
   (`driverSourceSha256`, `driverSha256` per target, `rustAnalyzerVersion`, `qualification`;
   amendment A4). A Trellis release then fetches the pinned binary for each target and ships it
   beside `trellis`. Without a qualified driver, automatic runs keep `rust-analyzer scip`.
+  `driverSha256` names only targets whose binary passed this full harness on that target; the
+  release jobs' fixture harness alone does not qualify a target, so an unpinned target keeps
+  `rust-analyzer scip`. The full result is checked in as
+  `tools/resident-ra/qualification-<tag>.json`. On the
+  Trellis checkout each `build.rs` input (about 90 documents) restarts the driver once, so the
+  run takes several hours: give the heavy lease a long timeout.
 
 ## Protocol
 
