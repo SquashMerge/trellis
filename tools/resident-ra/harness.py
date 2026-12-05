@@ -28,12 +28,21 @@ Every `done` reply's echoed document hashes are checked against the worktree.
 usage:
   harness.py --driver BIN --toolchain 1.99.1 --out RESULT.json --scratch DIR
              --corpus NAME=PATH[:STEPS.json] ... [--generate NAME=COUNT] [--timeout SECS]
+             [--shard K/N]
 
 STEPS.json is a list of {"id", "kind", "files": {path: [[start, end, text], ...]}, "add"?:
 {path: text}, "delete"?: [path], "expect"?}: byte offsets into the base text of edited files
 (`edits.py` writes them), files the step creates, and files it removes. `--generate` makes COUNT steps from
 the base index instead. The result also records warm-up, resident set sizes and each step's
 edit-to-emission time, and holds no host paths.
+
+`--shard K/N` splits one qualification over N runs (#1533): each run makes every check of every
+corpus except that the order and steps checks cover only the documents and steps whose index is
+K modulo N. Every shard still checks the full emission at the start and the end, and the cancel.
+A shard records, for each corpus, the SHA-256 of its whole document manifest (the CLI's paths in
+order) and of its whole step plan (every step's id and edit), and the indexes it checked.
+`merge.py` joins the N results into one record only when the fingerprints agree and the checked
+indexes cover every document and step exactly once.
 """
 import argparse
 import datetime
@@ -395,7 +404,12 @@ class Corpus:
         self.record["documents"] = len(order)
         # Order: each document emitted alone, and alone in its artifact.
         alone = escalated = reloaded = 0
-        for path in order:
+        checked = []
+        if self.args.shard:
+            self.record["manifestSha256"] = fingerprint(order)
+            self.record["checkedDocuments"] = checked
+        for at in shard_indexes(len(order), self.args.shard):
+            path = order[at]
             reply = self.request("delta", changed=[path], base="r{0}".format(self.revision))
             if reply.get("reloaded"):
                 reloaded += 1
@@ -411,10 +425,18 @@ class Corpus:
                     self.fail("alone: {0} differs in bytes".format(path))
                 alone += exact
             reply["artifact"].unlink()
+            checked.append(at)
         self.record["checks"]["aloneEqual"] = alone
         self.record["checks"]["aloneEscalated"] = escalated
         self.record["checks"]["aloneReloaded"] = reloaded
-        steps = self.load_steps(base_cli)
+        planned = self.load_steps(base_cli)
+        picked = shard_indexes(len(planned), self.args.shard)
+        steps = [planned[at] for at in picked]
+        checked = []
+        if self.args.shard:
+            self.record["plannedSteps"] = len(planned)
+            self.record["planSha256"] = fingerprint(planned)
+            self.record["checkedSteps"] = checked
         full = self.request("full")
         full["artifact"].unlink()
         base_text = {}
@@ -422,8 +444,9 @@ class Corpus:
             for path in list(step.get("files", {})) + list(step.get("delete", [])):
                 base_text.setdefault(path, (self.worktree / path).read_bytes())
         timings = []
-        for step in steps:
+        for at, step in zip(picked, steps):
             self.run_step(step, base_text, cli_docs, base_cli, timings)
+            checked.append(at)
         final = self.request("full")
         self.record["checks"]["finalFullBytesEqual"] = self.check_full(final["artifact"], base_cli, "final")
         self.record["warmFullSecs"] = round(final["wall"], 2)
@@ -514,6 +537,35 @@ class Corpus:
             (self.worktree / path).unlink()
 
 
+def shard_indexes(length, shard):
+    """The indexes a shard (K, N) covers: those that are K modulo N; all without a shard."""
+    if not shard:
+        return list(range(length))
+    index, count = shard
+    return list(range(index, length, count))
+
+
+def shard_of(items, shard):
+    items = list(items)
+    return [items[at] for at in shard_indexes(len(items), shard)]
+
+
+def fingerprint(value):
+    """The SHA-256 of a JSON value's canonical text: a document manifest or a step plan."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def parse_shard(value):
+    index, _, count = (value or "").partition("/")
+    try:
+        index, count = int(index), int(count)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--shard is K/N")
+    if not 0 <= index < count:
+        raise argparse.ArgumentTypeError("--shard K/N needs 0 <= K < N")
+    return index, count
+
+
 def split(files):
     """A step's Rust documents and its other documents, as Trellis lists them."""
     rust = sorted(path for path in files if path.endswith(".rs"))
@@ -552,6 +604,8 @@ def main():
     parser.add_argument("--generate", action="append")
     parser.add_argument("--timeout", type=float, default=1800.0,
                         help="the bound on every driver reply and CLI run, in seconds")
+    parser.add_argument("--shard", type=parse_shard, help="K/N: cover only the documents and "
+                        "steps whose index is K modulo N (merge.py joins the shards)")
     parser.add_argument("--mismatch-dir", help="where the first mismatching artifacts are kept "
                         "(default: `mismatches` beside --out)")
     args = parser.parse_args()
@@ -586,6 +640,8 @@ def main():
         "result": "passed" if failures == 0 and corpora else "failed",
         "details": corpora,
     }
+    if args.shard:
+        result["shard"] = list(args.shard)
     Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k != "details"}))
     sys.exit(0 if result["result"] == "passed" else 1)
