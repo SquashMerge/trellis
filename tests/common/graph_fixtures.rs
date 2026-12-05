@@ -101,7 +101,7 @@ fn native_components(
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
 ) {
-    const INPUTS: [&str; 28] = [
+    const INPUTS: [&str; 36] = [
         "package.json",
         "tsconfig.json",
         "jsconfig.json",
@@ -128,6 +128,14 @@ fn native_components(
         "setup.cfg",
         "pyrightconfig.json",
         "lsif-java.json",
+        "pyrefly.toml",
+        ".pyrefly.toml",
+        "mypy.ini",
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
         "rust-toolchain",
         "rust-toolchain.toml",
     ];
@@ -137,12 +145,12 @@ fn native_components(
         }
         Err(_) => json!({"path":name,"type":"absent"}),
     };
-    let dependencies = INPUTS[..26]
+    let dependencies = INPUTS[..34]
         .iter()
         .map(|name| entry(name))
         .collect::<Vec<_>>();
     let mut config = dependencies.clone();
-    config.extend(INPUTS[26..].iter().map(|name| entry(name)));
+    config.extend(INPUTS[34..].iter().map(|name| entry(name)));
     config.push(json!({"nativeAdmission":{"maxFileBytes":2 * 1024 * 1024}}));
     // The capture probes ignore files in every directory it walks, in path order.
     let mut probes = BTreeSet::new();
@@ -161,7 +169,7 @@ fn native_components(
             config.push(entry(&probe.to_string_lossy()));
         }
     }
-    let toolchain = json!({"nativeExecutable":executable_hash,"rootRustToolchain":entry(INPUTS[26]),"rootRustToolchainToml":entry(INPUTS[27])});
+    let toolchain = json!({"nativeExecutable":executable_hash,"rootRustToolchain":entry(INPUTS[34]),"rootRustToolchainToml":entry(INPUTS[35])});
     (toolchain, config, dependencies)
 }
 

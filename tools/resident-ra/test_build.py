@@ -31,6 +31,7 @@ class Pinned(unittest.TestCase):
             self.assertRegex(sha, re.compile("^[0-9a-f]{64}$"))
             self.assertEqual(build.pinned(target), {
                 "tag": "ra-driver-" + build.source_hash()[:12],
+                "name": "trellis-rust-analyzer-driver",
                 "asset": "trellis-rust-analyzer-driver-" + target,
                 "sha256": sha,
             })

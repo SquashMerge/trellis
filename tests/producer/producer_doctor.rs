@@ -361,7 +361,9 @@ fn pyrefly_is_missing_or_unverifiable_and_installs_with_curl_and_tar() {
         [
             ("curl", &json!(["install"])),
             ("tar", &json!(["install"])),
-            ("gzip", &json!(["install"]))
+            ("gzip", &json!(["install"])),
+            // Its resident driver (#1508), which only resident deltas need.
+            ("pyrefly resident driver", &json!(["residentDelta"]))
         ]
     );
     // A binary that is not the pinned one.

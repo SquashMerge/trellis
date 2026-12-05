@@ -268,9 +268,17 @@ pub fn rules(row: &Row) -> Rules {
             args: Vec::new(),
         },
         (Target::Real(ProducerName::Pyrefly), TrustProfile::Restricted) => Rules {
-            omit: ["pyproject.toml", "pyrightconfig.json"]
-                .map(|path| Omission {
-                    path: path.into(),
+            // #1508: Pyrefly's own configs and mypy's, now captured, can name an interpreter or
+            // search paths too.
+            omit: [
+                "pyproject.toml",
+                "pyrightconfig.json",
+                "pyrefly.toml",
+                ".pyrefly.toml",
+                "mypy.ini",
+            ]
+            .map(|path| Omission {
+                path: path.into(),
                     reason: "a captured file that can configure the environment and search \
                              paths Pyrefly uses"
                         .into(),
