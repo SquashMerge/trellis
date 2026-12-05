@@ -30,6 +30,35 @@ fn main() {
     semantic_join_inputs();
     resident_driver();
     rust_analyzer_driver_source();
+    java_driver_source();
+}
+
+/// The SHA-256 of the resident scip-java driver (#1547), as `TRELLIS_JAVA_DRIVER_SHA256`: its
+/// module and its Gradle init script, each as its path, a NUL, its length and its bytes, in
+/// this order. It is the driver's identity in a resident server's key, its ready line, a
+/// resident batch's `generation.runtime` and the pin's qualified delta mode, so a driver change
+/// ships only with a new harness record.
+fn java_driver_source() {
+    use sha2::{Digest, Sha256};
+    let files = [
+        "src/producer/java_driver.rs",
+        "src/producer/drivers/scip-java-resident-init.gradle",
+    ];
+    let mut hash = Sha256::new();
+    for file in files {
+        println!("cargo:rerun-if-changed={file}");
+        let bytes = std::fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
+        hash.update(file.as_bytes());
+        hash.update([0]);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    let hex: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("cargo:rustc-env=TRELLIS_JAVA_DRIVER_SHA256={hex}");
 }
 
 /// The SHA-256 of the resident rust-analyzer driver's sources (#1419), as

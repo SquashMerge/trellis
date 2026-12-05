@@ -367,9 +367,13 @@ const targetHashes = (value, path) => {
 const RUST_DELTA_MODE = {
   driverSourceSha256: hex64, driverSha256: targetHashes, rustAnalyzerVersion: nonEmpty, qualification: QUALIFICATION,
 };
-// rust-analyzer's form is told apart by its version key; any other record is scip-typescript's.
+// #1547: scip-java's names its driver (module and init script) and the pinned launcher.
+const JAVA_DELTA_MODE = {driverSha256: hex64, launcherSha256: hex64, qualification: QUALIFICATION};
+// rust-analyzer's form is told apart by its version key, scip-java's by its launcher key; any
+// other record is scip-typescript's.
 const deltaMode = (value, path) =>
-  validateExact(value, plain(value) && own(value, "rustAnalyzerVersion") ? RUST_DELTA_MODE : TYPESCRIPT_DELTA_MODE, path);
+  validateExact(value, plain(value) && own(value, "rustAnalyzerVersion") ? RUST_DELTA_MODE
+    : plain(value) && own(value, "launcherSha256") ? JAVA_DELTA_MODE : TYPESCRIPT_DELTA_MODE, path);
 const HARDWARE_SHAPE = {
   version: 1,
   profileId: nonEmpty,
@@ -742,6 +746,15 @@ function selfTest(documents) {
       driverSha256: {"aarch64-apple-darwin": "b".repeat(64)},
       rustAnalyzerVersion: producer.version,
       qualification: {harnessVersion: 1, recordedOn: "2026-12-03", corpora: ["trellis"], steps: 1, result: "passed"},
+    };
+  }));
+  // #1547: scip-java's qualified delta mode names its driver and the pinned launcher.
+  hardwareTests("scip-java delta mode", variant((p) => {
+    const producer = p.semanticProducers.find((item) => item.name === "scip-java");
+    producer.deltaMode = {
+      driverSha256: "c".repeat(64),
+      launcherSha256: producer.executableHash,
+      qualification: {harnessVersion: 1, recordedOn: "2026-12-05", corpora: ["java-gradle-probe"], steps: 1, result: "passed"},
     };
   }));
   hardwareTests("added scip-go", variant((p) => {

@@ -62,6 +62,19 @@ pub struct RustDeltaMode {
     pub qualification: Qualification,
 }
 
+/// scip-java's qualified delta mode (#1547, amending Decision 0017 item 5): the resident driver
+/// (`java_driver.rs` and its Gradle init script, as build.rs hashes them) and the launcher an
+/// equality-harness result qualified. The launcher is the pin's own (its embedded Gradle and
+/// javac plugins and its aggregator are what the driver runs). A re-pin or a driver change
+/// re-qualifies it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JavaDeltaMode {
+    pub driver_sha256: String,
+    pub launcher_sha256: String,
+    pub qualification: Qualification,
+}
+
 /// The harness result a delta mode records.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -172,6 +185,8 @@ struct Profiles {
     delta_modes: Vec<(String, DeltaMode)>,
     /// rust-analyzer's, when its reference row records one.
     rust_delta_mode: Option<RustDeltaMode>,
+    /// scip-java's, when its reference row records one (#1547).
+    java_delta_mode: Option<JavaDeltaMode>,
     synthetic: PinnedProducer,
 }
 
@@ -288,12 +303,15 @@ fn load_profiles() -> Option<Profiles> {
         .collect();
     let mut delta_modes = Vec::new();
     let mut rust_delta_mode = None;
+    let mut java_delta_mode = None;
     for producer in &hardware.semantic_producers {
         let Some(value) = producer.delta_mode.clone() else {
             continue;
         };
         if producer.name == "rust-analyzer" {
             rust_delta_mode = Some(serde_json::from_value(value).ok()?);
+        } else if producer.name == "scip-java" {
+            java_delta_mode = Some(serde_json::from_value(value).ok()?);
         } else {
             delta_modes.push((producer.name.clone(), serde_json::from_value(value).ok()?));
         }
@@ -313,6 +331,7 @@ fn load_profiles() -> Option<Profiles> {
         install_methods,
         delta_modes,
         rust_delta_mode,
+        java_delta_mode,
         synthetic: PinnedProducer {
             name: generator.name,
             version: generator.version,
@@ -359,6 +378,35 @@ pub fn rust_delta_mode(pin: &PinnedProducer) -> Option<RustDeltaMode> {
     profiles.rust_delta_mode.clone()
 }
 
+/// scip-java's delta mode (#1547), when `pin` is its reference pin and records one.
+pub fn java_delta_mode(pin: &PinnedProducer) -> Option<JavaDeltaMode> {
+    let profiles = profiles().ok()?;
+    if pin.trust_origin != REFERENCE_TRUST_ORIGIN || pin.name != "scip-java" {
+        return None;
+    }
+    profiles.java_delta_mode.clone()
+}
+
+/// The SHA-256 of the resident scip-java driver compiled into this build (build.rs, #1547).
+pub const JAVA_DRIVER_SHA256: &str = env!("TRELLIS_JAVA_DRIVER_SHA256");
+
+/// Whether `pin`'s scip-java delta mode qualifies this build's resident driver (#1547): it names
+/// the compiled-in driver and the pin's own launcher, and passed. Without one, scip-java's
+/// resident row is not used. A test-support build also qualifies it when
+/// `TRELLIS_TEST_JAVA_DRIVER_QUALIFIED` is set, so a daemon's resident Java runs can be tested
+/// against a driver this checkout has not qualified yet.
+pub fn java_delta_qualified(pin: &PinnedProducer) -> bool {
+    #[cfg(feature = "test-support")]
+    if pin.name == "scip-java" && std::env::var_os("TRELLIS_TEST_JAVA_DRIVER_QUALIFIED").is_some() {
+        return true;
+    }
+    java_delta_mode(pin).is_some_and(|mode| {
+        mode.driver_sha256 == JAVA_DRIVER_SHA256
+            && mode.launcher_sha256 == pin.executable_hash
+            && mode.qualification.result == "passed"
+    })
+}
+
 /// Whether `mode` was recorded for `pin`'s rust-analyzer: its version text is the pin's, as some
 /// pinned target reports it (#1498: the text differs between targets of one release). The
 /// driver hash per target ties the record to this target's bytes.
@@ -399,6 +447,9 @@ pub fn delta_qualified(pin: &PinnedProducer) -> bool {
         || (pin.name == "rust-analyzer" && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some())
     {
         return true;
+    }
+    if pin.name == "scip-java" {
+        return java_delta_qualified(pin);
     }
     if pin.name == "rust-analyzer" {
         return rust_delta_mode(pin).is_some_and(|mode| {

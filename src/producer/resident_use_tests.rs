@@ -449,17 +449,209 @@ fn project_references_keep_scip_typescript_on_its_batch_command() {
         from: Vec::new(),
         detail: String::new(),
     };
-    assert!(serves(&row, &[references(json!([]))]));
-    assert!(!serves(&row, &[references(json!(["a/tsconfig.json"]))]));
+    assert_eq!(unserved(&row, &[references(json!([]))]), None);
+    assert_eq!(
+        unserved(&row, &[references(json!(["a/tsconfig.json"]))]),
+        Some(PROJECT_REFERENCES)
+    );
     // #1511: an Angular-style checkout is several programs, so its automatic runs use the
     // batch command, which follows the references and keeps each file's first document.
-    assert!(!serves(
-        &row,
-        &[references(json!([
-            "tsconfig.app.json",
-            "tsconfig.spec.json"
-        ]))]
-    ));
+    assert_eq!(
+        unserved(
+            &row,
+            &[references(json!([
+                "tsconfig.app.json",
+                "tsconfig.spec.json"
+            ]))]
+        ),
+        Some(PROJECT_REFERENCES)
+    );
+}
+
+// --- scip-java's driver (#1547) ---
+
+fn setting(name: &'static str, value: Value) -> crate::producer::settings::Setting {
+    crate::producer::settings::Setting {
+        name,
+        value,
+        source: crate::producer::settings::Source::Default,
+        from: Vec::new(),
+        detail: String::new(),
+    }
+}
+
+#[test]
+fn only_a_trusted_gradle_build_has_a_resident_scip_java_server() {
+    let java = |trust| profiles::row(Target::Real(ProducerName::ScipJava), trust).unwrap();
+    let gradle = [setting("java.buildTool", json!("Gradle"))];
+    assert_eq!(unserved(&java(TrustProfile::Trusted), &gradle), None);
+    assert_eq!(
+        unserved(
+            &java(TrustProfile::Trusted),
+            &[setting("java.buildTool", json!("Maven"))]
+        ),
+        Some(JAVA_NOT_GRADLE)
+    );
+    assert_eq!(
+        unserved(&java(TrustProfile::Restricted), &gradle),
+        Some(JAVA_RESTRICTED)
+    );
+}
+
+#[test]
+fn the_java_driver_runs_the_approved_launcher_with_the_workspace_exclusions() {
+    let pin = crate::producer_pin::pinned_producer_by_id("scip-java").unwrap();
+    let workspace = Path::new("/w");
+    let settings = |launcher: &str, tasks: Value| {
+        [
+            setting("java.buildTool", json!("Gradle")),
+            setting(super::super::settings::JAVA_BUILD_LAUNCHER, json!(launcher)),
+            setting(super::super::settings::JAVA_RESIDENT_EXCLUDE_TASKS, tasks),
+        ]
+    };
+    let qualified = crate::producer_pin::java_delta_qualified(&pin);
+    let driver = java_driver(
+        &pin,
+        &settings("gradlew", json!(["bootBuildInfo"])),
+        workspace,
+    );
+    if !qualified {
+        assert_eq!(driver, Err(crate::producer::detect::NOT_QUALIFIED));
+        return;
+    }
+    assert_eq!(
+        driver,
+        Ok(Driver::Java {
+            build: PathBuf::from("/w/gradlew"),
+            exclude_tasks: vec!["bootBuildInfo".to_owned()],
+        })
+    );
+    assert_eq!(
+        java_driver(&pin, &settings("gradle", json!([])), workspace),
+        Ok(Driver::Java {
+            build: PathBuf::from("gradle"),
+            exclude_tasks: Vec::new(),
+        })
+    );
+    let driver = java_driver(&pin, &settings("gradlew", json!(["a", ":b:c"])), workspace).unwrap();
+    assert_eq!(driver.runtime_name(), JAVA_DRIVER_RUNTIME);
+    assert_eq!(driver.sha256(), crate::producer::java_driver::DRIVER_SHA256);
+    assert!(driver.answers_cancel() && driver.is_java() && !driver.is_rust());
+    let argv = java_argv(
+        Path::new("/l/scip-java"),
+        Path::new("/w/gradlew"),
+        "{serverDir}",
+        &["a".to_owned(), ":b:c".to_owned()],
+        8 << 30,
+    )
+    .unwrap();
+    assert_eq!(argv[1], crate::producer::java_driver::SUBCOMMAND);
+    assert_eq!(
+        argv[2..],
+        [
+            "--driver-sha256",
+            crate::producer::java_driver::DRIVER_SHA256,
+            "--launcher",
+            "/l/scip-java",
+            "--build",
+            "/w/gradlew",
+            "--server",
+            "{serverDir}",
+            "--memory-bytes",
+            "8589934592",
+            "--exclude-task",
+            "a",
+            "--exclude-task",
+            ":b:c",
+        ]
+    );
+}
+
+#[test]
+fn the_java_ready_line_names_the_compiled_driver_and_the_pinned_scip_java() {
+    let sha = crate::producer::java_driver::DRIVER_SHA256;
+    let line = |sha: &str, version: &str| {
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "scipJava": version}).to_string()
+    };
+    assert!(check_java_ready(&line(sha, "0.0.0-SNAPSHOT"), "0.0.0-SNAPSHOT").is_ok());
+    let error = |text: &str| {
+        check_java_ready(text, "0.0.0-SNAPSHOT")
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(&line(&"0".repeat(64), "0.0.0-SNAPSHOT")),
+        "resident: driver hash mismatch"
+    );
+    assert_eq!(
+        error(&line(sha, "0.14.2")),
+        "resident: scip-java version mismatch"
+    );
+    let mut extra: Value = serde_json::from_str(&line(sha, "0.0.0-SNAPSHOT")).unwrap();
+    extra["node"] = json!("v1");
+    assert_eq!(error(&extra.to_string()), "resident: malformed ready line");
+}
+
+#[test]
+fn a_java_build_failure_is_its_own_reply() {
+    let reply = |reason: &str| {
+        parse_reply(
+            &json!({"v": 1, "id": "u", "type": "buildFailed", "reason": reason}).to_string(),
+            "u",
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        reply("build failed"),
+        Reply::BuildFailed {
+            reason: "build_failed".to_owned()
+        }
+    );
+    assert_eq!(
+        reply("build_tool_busy"),
+        Reply::BuildFailed {
+            reason: "build_tool_busy".to_owned()
+        }
+    );
+    let delta = parse_reply(
+        &json!({"v": 1, "id": "u", "type": "done", "mode": "delta", "scipJava": "0.0.0-SNAPSHOT",
+                "reemitted": ["A.java"], "emitted": ["A.java"]})
+        .to_string(),
+        "u",
+    )
+    .unwrap();
+    let Reply::Delta { engine, .. } = delta else {
+        panic!("{delta:?}")
+    };
+    assert_eq!(engine, "0.0.0-SNAPSHOT");
+}
+
+#[test]
+fn java_deltas_drop_generated_sources_under_build_output_only() {
+    let set =
+        |items: &[&str]| -> BTreeSet<String> { items.iter().map(|i| (*i).to_owned()).collect() };
+    let dirs = vec!["build".to_owned(), "target".to_owned(), "out".to_owned()];
+    let requested = set(&["src/A.java", "lib/src/B.java"]);
+    assert_eq!(
+        requested_only(
+            &set(&[
+                "src/A.java",
+                "build/generated/G.java",
+                "lib/build/generated/H.java",
+                "out/I.java",
+            ]),
+            &requested,
+            &dirs
+        )
+        .unwrap(),
+        set(&["src/A.java"])
+    );
+    assert_eq!(
+        requested_only(&set(&["src/Unlisted.java"]), &requested, &dirs)
+            .unwrap_err()
+            .to_string(),
+        "resident: re-emitted document outside the request"
+    );
 }
 
 // --- rust-analyzer's driver (#1419) ---

@@ -2564,3 +2564,37 @@ fn a_groovy_slash_in_code_disables_the_toolchain() {
         Value::Null
     );
 }
+
+/// #1547: a trusted Gradle plan lists the workspace's resident exclusions, from
+/// `[auto.scip-java] residentExcludeTasks`, with the file's hash; none is `[]` by default.
+#[test]
+fn a_gradle_plan_lists_the_resident_exclusions_of_the_workspace() {
+    let build = [("build.gradle", "plugins { id 'java' }\n")];
+    let (settings, _) = java_in(&build, &GRADLE_WRAPPER).unwrap();
+    let excluded = named(&settings, "java.residentExcludeTasks");
+    assert_eq!(excluded.value, serde_json::json!([]));
+    assert_eq!(excluded.source, settings::Source::Default);
+    let toml = b"[auto.scip-java]\nenabled = true\nresident = true\nresidentExcludeTasks = [\"bootBuildInfo\"]\n";
+    let mut checkout = GRADLE_WRAPPER.to_vec();
+    checkout.push((".trellis/producers.toml", &toml[..]));
+    let (settings, _) = java_in(&build, &checkout).unwrap();
+    let excluded = named(&settings, "java.residentExcludeTasks");
+    assert_eq!(excluded.value, serde_json::json!(["bootBuildInfo"]));
+    assert_eq!(excluded.source, settings::Source::Project);
+    assert_eq!(
+        hashes(excluded),
+        [(
+            ".trellis/producers.toml",
+            Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(toml)).as_str())
+        )]
+    );
+    // A list producers.toml refuses never reaches a resident run, so the plan lists none.
+    let bad = b"[auto.scip-java]\nresidentExcludeTasks = [\"--offline\"]\n";
+    let mut checkout = GRADLE_WRAPPER.to_vec();
+    checkout.push((".trellis/producers.toml", &bad[..]));
+    let (settings, _) = java_in(&build, &checkout).unwrap();
+    assert_eq!(
+        named(&settings, "java.residentExcludeTasks").value,
+        serde_json::json!([])
+    );
+}

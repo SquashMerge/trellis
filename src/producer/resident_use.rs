@@ -7,6 +7,8 @@
 //! rust-analyzer's (#1419) is the released `trellis-rust-analyzer-driver` binary beside
 //! `trellis`, pinned per target by the pin's qualified delta mode; without a qualified one the
 //! run keeps its batch command. The test stub speaks both protocols under test-support.
+//! scip-java's (#1547) is Trellis itself, `trellis resident-java-driver` (`java_driver.rs`),
+//! run in the checkout with a warm Gradle build; its pin's delta mode names the driver's hash.
 use super::detect::{Declared, Resolution};
 use super::profiles::{self, CommandSpec, Row, Rules, Stub, Target};
 use super::resident::{Handshake, ServerIo};
@@ -60,13 +62,30 @@ pub enum Driver {
     /// rust-analyzer's released driver (#1419): the installed binary, and its SHA-256, which the
     /// pin's delta mode qualifies for this target.
     RustAnalyzer { path: PathBuf, sha256: String },
+    /// scip-java's driver (#1547), in the running `trellis`: the build launcher it runs (the
+    /// checkout's `gradlew`, or `gradle` from the declared `PATH`) and the Gradle tasks the
+    /// workspace excludes from its builds.
+    Java {
+        build: PathBuf,
+        exclude_tasks: Vec<String>,
+    },
 }
 
+/// The name of scip-java's driver entry in a resident batch's `generation.runtime` (#1547).
+pub const JAVA_DRIVER_RUNTIME: &str = "trellis-scip-java-driver";
+/// The run record's notes when scip-java keeps its batch command (#1547): only a trusted Gradle
+/// build has a resident row.
+pub const JAVA_RESTRICTED: &str = "resident: unsupported (restricted profile)";
+pub const JAVA_NOT_GRADLE: &str = "resident: unsupported (not a Gradle build)";
+
 impl Driver {
+    /// The driver's file under a server's `driver/`; scip-java's is the running `trellis`, so
+    /// it has none.
     pub fn file(&self) -> &'static str {
         match self {
             Self::TypeScript => DRIVER_FILE,
             Self::RustAnalyzer { .. } => RUST_DRIVER_FILE,
+            Self::Java { .. } => super::java_driver::SUBCOMMAND,
         }
     }
 
@@ -74,6 +93,7 @@ impl Driver {
         match self {
             Self::TypeScript => DRIVER_SHA256,
             Self::RustAnalyzer { sha256, .. } => sha256,
+            Self::Java { .. } => super::java_driver::DRIVER_SHA256,
         }
     }
 
@@ -81,7 +101,19 @@ impl Driver {
         match self {
             Self::TypeScript => DRIVER_RUNTIME,
             Self::RustAnalyzer { .. } => RUST_DRIVER_RUNTIME,
+            Self::Java { .. } => JAVA_DRIVER_RUNTIME,
         }
+    }
+
+    /// scip-java's driver: it runs in the checkout (#1528), answers an in-band cancel, and may
+    /// answer that the build failed.
+    pub fn is_java(&self) -> bool {
+        matches!(self, Self::Java { .. })
+    }
+
+    /// Whether the driver answers an in-band cancel (#1419 A2; #1547).
+    pub fn answers_cancel(&self) -> bool {
+        self.is_rust() || self.is_java()
     }
 
     /// rust-analyzer's driver: it answers an in-band cancel (A2), is restarted when the
@@ -107,11 +139,49 @@ pub fn rust_row(target: Target) -> bool {
 /// rust-analyzer's needs an installed driver whose SHA-256 the pin's delta mode qualifies for
 /// this target (#1419 design §6: without a passing record the resident row is not used).
 pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'static str> {
+    if row.target == Target::Real(ProducerName::ScipJava) {
+        return Err("resident: no driver");
+    }
     if !rust_row(row.target) {
         return Ok(Driver::TypeScript);
     }
     let (path, sha256) = super::detect::rust_resident_driver(pin)?;
     Ok(Driver::RustAnalyzer { path, sha256 })
+}
+
+/// scip-java's driver (#1547), for a trusted Gradle build whose pin's delta mode qualifies the
+/// driver compiled into this `trellis` (`resident: not qualified` otherwise): the build launcher
+/// the plan approved (`java.buildLauncher`) and the workspace's excluded tasks
+/// (`java.residentExcludeTasks`).
+pub fn java_driver(
+    pin: &PinnedProducer,
+    settings: &[super::settings::Setting],
+    workspace: &Path,
+) -> std::result::Result<Driver, &'static str> {
+    if !crate::producer_pin::java_delta_qualified(pin) {
+        return Err(super::detect::NOT_QUALIFIED);
+    }
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| setting.value.clone())
+    };
+    let build = match value(super::settings::JAVA_BUILD_LAUNCHER)
+        .as_ref()
+        .and_then(Value::as_str)
+    {
+        Some("gradlew") => workspace.join("gradlew"),
+        Some("gradle") => PathBuf::from("gradle"),
+        _ => return Err(JAVA_NOT_GRADLE),
+    };
+    let exclude_tasks = value(super::settings::JAVA_RESIDENT_EXCLUDE_TASKS)
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+        .unwrap_or_default();
+    Ok(Driver::Java {
+        build,
+        exclude_tasks,
+    })
 }
 
 /// The driver entry a resident batch adds to `generation.runtime`. It makes the resident
@@ -133,15 +203,28 @@ pub fn with_driver(mut runtime: Vec<GenerationRuntime>, driver: &Driver) -> Vec<
     runtime
 }
 
-/// Whether `row`'s resident mode serves this run: a checkout whose scip-typescript project has
-/// references runs the batch command (`typescript.projectReferences` is not `[]`).
-pub fn serves(row: &Row, settings: &[super::settings::Setting]) -> bool {
-    match row.target {
-        Target::Real(ProducerName::ScipTypescript) => settings
+/// Why `row`'s resident mode does not serve this run, if it does not: a checkout whose
+/// scip-typescript project has references runs the batch command
+/// (`typescript.projectReferences` is not `[]`), and scip-java's resident row serves only a
+/// trusted Gradle build (#1547).
+pub fn unserved(row: &Row, settings: &[super::settings::Setting]) -> Option<&'static str> {
+    let value = |name: &str| {
+        settings
             .iter()
-            .find(|setting| setting.name == "typescript.projectReferences")
-            .is_none_or(|setting| setting.value.as_array().is_some_and(Vec::is_empty)),
-        _ => true,
+            .find(|setting| setting.name == name)
+            .map(|setting| &setting.value)
+    };
+    match row.target {
+        Target::Real(ProducerName::ScipTypescript) => value("typescript.projectReferences")
+            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            .then_some(PROJECT_REFERENCES),
+        Target::Real(ProducerName::ScipJava) if row.trust == TrustProfile::Restricted => {
+            Some(JAVA_RESTRICTED)
+        }
+        Target::Real(ProducerName::ScipJava) => (value("java.buildTool").and_then(Value::as_str)
+            != Some("Gradle"))
+        .then_some(JAVA_NOT_GRADLE),
+        _ => None,
     }
 }
 
@@ -217,13 +300,65 @@ pub fn command(
             }
             argv
         }
+        Target::Real(ProducerName::ScipJava) => {
+            let Driver::Java {
+                build,
+                exclude_tasks,
+            } = resident
+            else {
+                bail!("invalid_request: no resident row");
+            };
+            java_argv(
+                &resolution.launcher,
+                build,
+                server,
+                exclude_tasks,
+                memory_mib.saturating_mul(1024 * 1024),
+            )?
+        }
         Target::Real(_) => bail!("invalid_request: no resident row"),
     };
+    let mut env = batch.env;
+    if resident.is_java() {
+        // The server's builds run on a warm Gradle daemon, which batch runs forbid (#1547).
+        env.remove("GRADLE_OPTS");
+    }
     Ok(CommandSpec {
         argv,
-        env: batch.env,
+        env,
         bin_links: Vec::new(),
     })
+}
+
+/// scip-java's resident command: the running `trellis` as `resident-java-driver`, with the
+/// verified launcher, the build launcher, the server directory, the excluded tasks and the
+/// approval's memory bound, which the driver applies to its Gradle daemons and its group together.
+fn java_argv(
+    launcher: &Path,
+    build: &Path,
+    server: &str,
+    exclude_tasks: &[String],
+    memory_bytes: u64,
+) -> Result<Vec<String>> {
+    let trellis = std::env::current_exe().context("resident: the running trellis")?;
+    let mut argv = vec![
+        trellis.to_string_lossy().into_owned(),
+        super::java_driver::SUBCOMMAND.to_owned(),
+        "--driver-sha256".to_owned(),
+        super::java_driver::DRIVER_SHA256.to_owned(),
+        "--launcher".to_owned(),
+        launcher.to_string_lossy().into_owned(),
+        "--build".to_owned(),
+        build.to_string_lossy().into_owned(),
+        "--server".to_owned(),
+        server.to_owned(),
+        "--memory-bytes".to_owned(),
+        memory_bytes.to_string(),
+    ];
+    for task in exclude_tasks {
+        argv.extend(["--exclude-task".to_owned(), task.clone()]);
+    }
+    Ok(argv)
 }
 
 /// The placeholder that stands for a server's directory when its key is computed.
@@ -242,6 +377,8 @@ pub fn prepare_dirs(server: &Path, driver: &Driver) -> Result<()> {
             .with_context(|| format!("create {name}"))?;
     }
     let (mode, bytes) = match driver {
+        // scip-java's driver is the running `trellis` (#1547): nothing is written.
+        Driver::Java { .. } => return Ok(()),
         Driver::TypeScript => (0o600, DRIVER.to_vec()),
         Driver::RustAnalyzer { path, sha256 } => {
             let bytes = fs::read(path).context("resident: read the rust-analyzer driver")?;
@@ -392,6 +529,34 @@ pub fn check_rust_ready(line: &str, sha256: &str, pinned_version: &str) -> Resul
     Ok(ready)
 }
 
+/// Check scip-java's ready line (#1547): exactly `{v, type, driverSha256, scipJava}`, the driver
+/// compiled into this `trellis`, loading the pinned scip-java.
+pub fn check_java_ready(line: &str, pinned_version: &str) -> Result<()> {
+    let malformed = || anyhow!("resident: malformed ready line");
+    let value: Value = serde_json::from_str(line).map_err(|_| malformed())?;
+    let object = value.as_object().ok_or_else(malformed)?;
+    ensure!(
+        object.len() == 4
+            && object.get("v") == Some(&json!(PROTOCOL))
+            && object.get("type") == Some(&json!("ready")),
+        "resident: malformed ready line"
+    );
+    let text = |name: &str| object.get(name).and_then(Value::as_str);
+    let (Some(sha256), Some(engine)) = (text("driverSha256"), text(super::java_driver::ENGINE_KEY))
+    else {
+        return Err(malformed());
+    };
+    ensure!(
+        sha256 == super::java_driver::DRIVER_SHA256,
+        "resident: driver hash mismatch"
+    );
+    ensure!(
+        engine == pinned_version,
+        "resident: scip-java version mismatch"
+    );
+    Ok(())
+}
+
 /// The resident row's ready handshake: one ready line, checked.
 pub fn handshake(driver: &Driver, pinned_version: String) -> Handshake {
     let driver = driver.clone();
@@ -402,6 +567,7 @@ pub fn handshake(driver: &Driver, pinned_version: String) -> Handshake {
             Driver::RustAnalyzer { sha256, .. } => {
                 check_rust_ready(&line, sha256, &pinned_version).map(drop)
             }
+            Driver::Java { .. } => check_java_ready(&line, &pinned_version),
         }
     })
 }
@@ -501,6 +667,10 @@ pub enum Reply {
     /// rust-analyzer's driver: the step changes an input of a build script or a proc macro, so
     /// a new server must load the workspace (#1419). The driver applied nothing.
     Reload { reason: String },
+    /// scip-java's driver: the project's build failed (a compile error, or another build holding
+    /// the checkout's Gradle locks: `build_tool_busy`). The server stays warm and holds no
+    /// emission (#1547).
+    BuildFailed { reason: String },
 }
 
 #[derive(Deserialize)]
@@ -521,6 +691,7 @@ struct RawReply {
     reason: Option<String>,
     typescript: Option<String>,
     rust_analyzer: Option<String>,
+    scip_java: Option<String>,
     reemitted: Option<Vec<String>>,
     emitted: Option<Vec<String>>,
     documents: Option<Vec<EchoedDocument>>,
@@ -550,7 +721,11 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
         raw.id.as_deref() == Some(id),
         "resident: reply to another request"
     );
-    let engine = raw.typescript.or(raw.rust_analyzer).unwrap_or_default();
+    let engine = raw
+        .typescript
+        .or(raw.rust_analyzer)
+        .or(raw.scip_java)
+        .unwrap_or_default();
     let documents = raw.documents.map(|documents| {
         documents
             .into_iter()
@@ -564,6 +739,12 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
                 .reason
                 .map(|reason| reason.chars().take(128).collect())
                 .unwrap_or_default(),
+        }),
+        ("buildFailed", None) => Ok(Reply::BuildFailed {
+            reason: match raw.reason.as_deref() {
+                Some(super::failure::BUILD_TOOL_BUSY) => super::failure::BUILD_TOOL_BUSY.to_owned(),
+                _ => "build_failed".to_owned(),
+            },
         }),
         ("cancelled", None) => Ok(Reply::Cancelled {
             revision: raw
@@ -770,6 +951,29 @@ pub fn check_delta(
         "resident: re-emitted document outside the request"
     );
     Ok(())
+}
+
+/// scip-java's re-emitted documents without the generated sources it aggregated (#1547): a
+/// document the request does not hold is dropped when it is under a build output directory
+/// (`dirs`, #1510 item 7), as batch writing drops it from the artifact; any other one fails the
+/// use.
+pub fn requested_only(
+    reemitted: &BTreeSet<String>,
+    requested: &BTreeSet<String>,
+    dirs: &[String],
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for path in reemitted {
+        if requested.contains(path) {
+            out.insert(path.clone());
+        } else {
+            ensure!(
+                super::batch::under_build_output(path, dirs),
+                "resident: re-emitted document outside the request"
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// The run record's note for a use: `resident: delta`, `resident: full` or
