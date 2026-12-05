@@ -24,6 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+#[path = "architecture_proposal.rs"]
+mod proposal;
+pub(crate) use proposal::{ProposalKey, ProposalRequest};
+
 /// How long a browser read waits before it answers `building`; the page asks again.
 #[cfg(not(feature = "test-support"))]
 const BROWSER_WAIT: Duration = Duration::from_secs(1);
@@ -51,6 +55,9 @@ pub struct ArchitectureBuilding {
     /// The rules file the read needs its core to have evaluated, so the read can wait for
     /// that core after its read has ended (#1252).
     pub(crate) rules: WantedRules,
+    /// #1376 part 2: the digest of the proposal being built over `pin`, when the read waits
+    /// for a proposal's core rather than the revision's own.
+    pub(crate) proposal: Option<String>,
 }
 
 /// An owned [`CoreRules`].
@@ -209,6 +216,8 @@ struct OwnerState {
     /// A hash returning after a different live hash starts a new eligibility episode.
     live_rules: Option<(uuid::Uuid, Option<String>)>,
     eligible: Vec<CoreKey>,
+    /// #1376 part 2: the one proposal slot.
+    proposal: proposal::Slot,
 }
 /// A checkout holds at most this many cores.
 const PUBLISHED_CORES: usize = 2;
@@ -863,6 +872,9 @@ impl DaemonState {
         wait: Duration,
         check: &mut impl FnMut() -> anyhow::Result<()>,
     ) -> Option<ArchitectureBuilding> {
+        if building.proposal.is_some() {
+            return self.architecture_proposal_still_building(building, wait, check);
+        }
         let pin = building.pin;
         let rules = building.rules.core_rules();
         let outcome = self.architecture_outcome(pin, rules, wait, check, false);
@@ -871,6 +883,7 @@ impl DaemonState {
         let state = self.architecture.0.state.lock().unwrap();
         if let Some(head) = state.head.filter(|_| state.passed(pin)) {
             return Some(ArchitectureBuilding {
+                proposal: None,
                 pin: head,
                 progress: state
                     .running
@@ -937,6 +950,7 @@ impl DaemonState {
                     pin,
                     progress,
                     rules: rules.into(),
+                    proposal: None,
                 }
                 .into());
             }
@@ -1093,14 +1107,33 @@ impl DaemonState {
             if defer {
                 state.deferred = Some(head);
             }
+            // #1376 part 2: a proposal is built only once the head's own core is.
+            state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
                 head_key
             } else if let Some(older) = state.older.clone() {
                 older
             } else {
+                let proposal = if defer || building_head || state.shutdown {
+                    None
+                } else {
+                    state.proposal.take_due(head, &head_key.rules_hash)
+                };
+                if proposal.is_some() {
+                    owner.stop.store(false, Ordering::Release);
+                    owner.head_may_have_moved.store(false, Ordering::Release);
+                }
                 drop(state);
                 if defer {
                     owner.hook("architecture_deferred_to_catchup");
+                }
+                if let Some(request) = proposal {
+                    self.architecture_proposal_build(
+                        owner,
+                        (lease, response),
+                        (head, config.as_ref()),
+                        request,
+                    );
                 }
                 return;
             };

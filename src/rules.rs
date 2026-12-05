@@ -22,6 +22,7 @@ mod evaluate;
 mod glob_language;
 mod inheritance;
 mod parse;
+mod patch;
 mod rules_for;
 
 pub(crate) use apps::{
@@ -34,7 +35,9 @@ pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
 pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
-pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
+pub(crate) use diff::{
+    DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff, proposal_answer,
+};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
@@ -45,6 +48,10 @@ pub use evaluate::{evaluate, explain, project_for_rules};
 use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
+pub use patch::{CLI_PATCH_BYTES, MCP_PATCH_BYTES};
+pub(crate) use patch::{
+    FileChange, PROPOSED_BYTES, Patch, parse_patch, patch_argument, proposed_rules,
+};
 pub(crate) use rules_for::{PathFacts, rules_for};
 pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 

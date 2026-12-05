@@ -35,6 +35,8 @@ pub(crate) struct DiffInput<'a> {
     pub(crate) config: &'a crate::rules::Config,
     pub(crate) core: &'a ArchitectureCore,
     pub(crate) workspace: Option<&'a str>,
+    /// Whether explain can show this side's instances: false for a proposal (#1376 part 2).
+    pub(crate) explain: bool,
 }
 
 impl EvidenceResponse {
@@ -64,6 +66,13 @@ impl EvidenceResponse {
         // (#1459) its base is another worktree's head, named by `baseWorkspace`.
         let base = match kind {
             "diff" if arguments.get("baseWorkspace").is_some() => {
+                ensure!(arguments.get("base").is_none(), "invalid_request: base");
+                None
+            }
+            // #1376 part 2: a proposed change's base is the admitted head.
+            "diff"
+                if arguments.get("patch").is_some() || arguments.get("patchBase64").is_some() =>
+            {
                 ensure!(arguments.get("base").is_none(), "invalid_request: base");
                 None
             }
@@ -226,6 +235,7 @@ impl EvidenceResponse {
             config,
             core,
             workspace: None,
+            explain: true,
         };
         Self::rules_diff_of(parsed, side(base), side(head), check)
     }
@@ -279,12 +289,14 @@ impl EvidenceResponse {
                 standing: base.core.semantic_standing(),
                 workspace: base.workspace,
                 guards: wide.first(),
+                explain: base.explain,
             },
             crate::rules::DiffSide {
                 check: &after,
                 standing: head.core.semantic_standing(),
                 workspace: head.workspace,
                 guards: wide.get(1),
+                explain: head.explain,
             },
             check,
         )

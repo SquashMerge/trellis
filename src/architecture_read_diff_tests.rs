@@ -71,6 +71,7 @@ fn diff_under(text: &str, base: &Store, head: &Store, paths: &[&str]) -> serde_j
         config: &config,
         core,
         workspace: None,
+        explain: true,
     };
     EvidenceResponse::rules_diff_of(
         &parsed,

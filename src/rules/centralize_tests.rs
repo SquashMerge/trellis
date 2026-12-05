@@ -831,12 +831,14 @@ fn diff_of(base: &Value, head: &Value) -> Value {
             standing: &standing,
             workspace: None,
             guards: None,
+            explain: true,
         },
         DiffSide {
             check: head,
             standing: &standing,
             workspace: None,
             guards: None,
+            explain: true,
         },
         &mut || Ok(()),
     )
@@ -1215,12 +1217,14 @@ fn a_scoped_diff_guards_with_co_owners_outside_its_scope() {
                 standing: &standing,
                 workspace: None,
                 guards: base.1,
+                explain: true,
             },
             DiffSide {
                 check: head.0,
                 standing: &standing,
                 workspace: None,
                 guards: head.1,
+                explain: true,
             },
             &mut || Ok(()),
         )
