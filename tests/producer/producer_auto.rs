@@ -504,10 +504,11 @@ fn resident_status_follows_config_and_approval() {
     assert_eq!(stopped["serverId"], Value::Null);
     assert_eq!(stopped["consecutiveFailures"], 0);
 
-    // A pinned producer with no resident row (pyrefly has none; scip-typescript has #1417's).
+    // A pinned producer with no resident row (scip-java has none; scip-typescript has #1417's,
+    // rust-analyzer #1419's and pyrefly #1508's).
     support::write_producers_toml(
         &world.checkout.root,
-        "[auto.pyrefly]\nenabled = true\nresident = true\n",
+        "[auto.scip-java]\nenabled = true\nresident = true\n",
     );
     let invalid = wait("invalidConfig");
     assert_eq!(invalid["reason"], "producers.toml resident unsupported");

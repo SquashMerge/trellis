@@ -50,20 +50,27 @@ def archive_name(version, target):
     return "trellis-{}-{}.tar.gz".format(version, target)
 
 
-# The resident rust-analyzer driver (#1419), beside `trellis` when the pin qualifies one for the
-# target. `tools/resident-ra/build.py pinned` names it; the release fetches it by that hash.
-DRIVER = "trellis-rust-analyzer-driver"
+# The resident native drivers, rust-analyzer's (#1419) and Pyrefly's (#1508), each beside
+# `trellis` when the pin qualifies one for the target, in this order. `tools/resident-ra/build.py
+# pinned` and `tools/resident-pyrefly/build.py pinned` name them; the release fetches each by
+# that hash.
+DRIVERS = ("trellis-rust-analyzer-driver", "trellis-pyrefly-driver")
 
 
-def package(binary, license_path, version, target, epoch, output_dir, driver=None, driver_sha256=None):
+def package(binary, license_path, version, target, epoch, output_dir, driver=None):
+    """`driver` lists the pinned drivers to archive: (name, path, SHA-256) each."""
     name = archive_name(version, target)
     if not 0 <= epoch <= 0xffffffff:
         raise ValueError("source date epoch must fit the gzip timestamp")
     members = [(binary, "trellis", 0o755), (license_path, "LICENSE", 0o644)]
-    if driver is not None:
-        if sha256(driver.read_bytes()) != driver_sha256:
-            raise ValueError("the rust-analyzer driver is not the pinned one")
-        members.append((driver, DRIVER, 0o755))
+    drivers = {}
+    for member, path, digest in driver or []:
+        if member not in DRIVERS or member in drivers:
+            raise ValueError("unknown or repeated driver {}".format(member))
+        if sha256(Path(path).read_bytes()) != digest:
+            raise ValueError("the {} is not the pinned one".format(member))
+        drivers[member] = Path(path)
+    members += [(drivers[member], member, 0o755) for member in DRIVERS if member in drivers]
     output_dir.mkdir(parents=True, exist_ok=True)
     archive = output_dir / name
     # Explicit metadata excludes filesystem ownership, times and permissions.
@@ -82,8 +89,10 @@ def archived_files(archive):
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         names = [member.name for member in members]
-        if names not in (["trellis", "LICENSE"], ["trellis", "LICENSE", DRIVER]) or not all(m.isfile() for m in members):
-            raise ValueError("release archive must contain only trellis, LICENSE and the pinned driver as regular files")
+        drivers = names[2:]
+        if (names[:2] != ["trellis", "LICENSE"] or drivers != [d for d in DRIVERS if d in drivers]
+                or not all(m.isfile() for m in members)):
+            raise ValueError("release archive must contain only trellis, LICENSE and the pinned drivers as regular files")
         return {member.name: tar.extractfile(member).read() for member in members}
 
 
@@ -140,8 +149,9 @@ def provenance(archive, source_root, version, target, commit, smoke_report):
         "webAssetsSha256": {path: sha256(data) for path, data in inputs.items() if path.startswith("web/")},
         "smokeReportSha256": sha256(smoke_report.read_bytes()),
     }
-    if DRIVER in files:
-        result["driverSha256"] = sha256(files[DRIVER])
+    drivers = {name: sha256(files[name]) for name in DRIVERS if name in files}
+    if drivers:
+        result["driverSha256"] = drivers
     Path(str(archive) + ".sha256").write_text(digest + "  " + archive.name + "\n")
     Path(str(archive) + ".provenance.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return result
@@ -259,8 +269,8 @@ def main():
     pack.add_argument("--target", choices=TARGETS, required=True)
     pack.add_argument("--source-date-epoch", dest="epoch", type=int, required=True)
     pack.add_argument("--output-dir", type=Path, required=True)
-    pack.add_argument("--driver", type=Path)
-    pack.add_argument("--driver-sha256")
+    pack.add_argument("--driver", nargs=3, action="append", metavar=("NAME", "PATH", "SHA256"),
+                      help="a pinned resident driver to archive beside trellis")
     prov = commands.add_parser("provenance")
     prov.add_argument("--archive", type=Path, required=True)
     prov.add_argument("--source-root", type=Path, required=True)

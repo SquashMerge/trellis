@@ -477,7 +477,7 @@ enum Used {
     /// The run itself failed while it held the server, for this typed error.
     Error(anyhow::Error),
     Cancelled,
-    /// rust-analyzer's inputs changed: the server was stopped, and the run starts another.
+    /// A native driver's inputs changed: the server was stopped, and the run starts another.
     Restart,
 }
 
@@ -488,7 +488,8 @@ enum Driven {
     Cancelled {
         kept: bool,
     },
-    /// rust-analyzer's server loaded inputs this revision changed (#1419 Q7).
+    /// A native driver's server loaded inputs this revision changed, or the driver asked for a
+    /// new server (`reload`; #1419 Q7, #1508).
     InputsChanged,
 }
 
@@ -725,7 +726,8 @@ impl Run<'_> {
             let note = if !resident_use::serves(&row, &prepared.settings) {
                 Some(resident_use::PROJECT_REFERENCES.to_owned())
             } else if let Err(note) = driver {
-                // rust-analyzer without a qualified driver keeps its batch command (#1419).
+                // A producer without a qualified native driver keeps its batch command (#1419,
+                // #1508).
                 Some(note.to_owned())
             } else if let Ok(driver) = driver {
                 match self.use_resident(owner, &driver) {
@@ -1017,8 +1019,9 @@ impl Run<'_> {
         }
     }
 
-    /// The run's resident attempt. rust-analyzer's server is stopped and started again once
-    /// when its inputs (manifests, lockfile, settings) changed since it loaded them (#1419 Q7).
+    /// The run's resident attempt. A native driver's server is stopped and started again once
+    /// when its inputs (manifests, lockfiles, configs, settings) changed since it loaded them, or
+    /// when it asks for that (`reload`; #1419 Q7, #1508).
     fn use_resident(&mut self, owner: &ResidentOwner, driver: &resident_use::Driver) -> Used {
         match self.use_resident_once(owner, driver, false) {
             Used::Restart => match self.use_resident_once(owner, driver, true) {
@@ -1300,9 +1303,9 @@ impl Run<'_> {
                 )
             })?
         };
-        // rust-analyzer loaded the old manifests, lockfile and settings: a new server loads
-        // these (#1419 Q7).
-        if driver.is_rust() && synced.inputs_changed {
+        // A native driver loaded the old manifests, lockfiles, configs and settings: a new
+        // server loads these (#1419 Q7, #1508).
+        if driver.is_native() && synced.inputs_changed {
             return Ok(Driven::InputsChanged);
         }
         // The driver's revision is the worktree's after every completed use.
@@ -1310,9 +1313,9 @@ impl Run<'_> {
             .emitted
             .as_deref()
             .filter(|emitted| *emitted == previous.revision);
-        // rust-analyzer's driver is only used when its pin qualifies it, for the pinned
-        // rust-analyzer (#1419); scip-typescript's names its qualified TypeScript.
-        let qualified = if driver.is_rust() {
+        // A native driver is only used when its pin qualifies it, for the pinned engine (#1419,
+        // #1508); scip-typescript's names its qualified TypeScript.
+        let qualified = if driver.is_native() {
             Some(prepared.pin.version.clone())
         } else {
             crate::producer_pin::delta_qualified(&prepared.pin)
@@ -1358,7 +1361,7 @@ impl Run<'_> {
             Mode::Delta { from, base, engine } => Op::Delta {
                 from: from.clone(),
                 base: base.clone(),
-                typescript: (!driver.is_rust()).then(|| engine.clone()),
+                typescript: (!driver.is_native()).then(|| engine.clone()),
             },
         };
         let step = resident_use::Step {
@@ -1373,12 +1376,12 @@ impl Run<'_> {
         let mut reply = match exchanged {
             Exchanged::Done(reply) => reply,
             Exchanged::Cancelled => return Ok(Driven::Cancelled { kept: false }),
-            // Nothing reached the server. rust-analyzer's is kept only when this use left its
+            // Nothing reached the server. A native driver's is kept only when this use left its
             // worktree as `worktree.json` records it; a sync it never heard of would leave the
             // two apart (#1419 A2).
             Exchanged::NotSent => {
                 return Ok(Driven::Cancelled {
-                    kept: driver.is_rust() && !synced.touched(),
+                    kept: driver.is_native() && !synced.touched(),
                 });
             }
         };
@@ -1403,13 +1406,13 @@ impl Run<'_> {
             };
         }
         if let Reply::Reload { .. } = &reply {
-            ensure!(driver.is_rust(), "resident: unrequested reload reply");
+            ensure!(driver.is_native(), "resident: unrequested reload reply");
             return Ok(Driven::InputsChanged);
         }
         if let Reply::Cancelled { revision: at } = &reply {
             // The server acknowledged the cancel in time (A2): it holds the step's documents,
             // at the run's revision when it says so, or no emission at all.
-            ensure!(driver.is_rust(), "resident: unrequested cancel reply");
+            ensure!(driver.is_native(), "resident: unrequested cancel reply");
             let mut manifest = synced.manifest;
             manifest.emitted = at.clone().filter(|at| *at == revision);
             resident_use::write_manifest(&server, &manifest)?;
@@ -1457,10 +1460,10 @@ impl Run<'_> {
             bytes <= limits.artifact_bytes,
             "limit_exceeded: producer artifact bytes"
         );
-        // rust-analyzer's driver analysed exactly the captured revision's texts, and echoed one
-        // for every document of its artifact (#1419).
+        // A native driver analysed exactly the captured revision's texts, and echoed one for
+        // every document of its artifact (#1419, #1508).
         if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
-            && driver.is_rust()
+            && driver.is_native()
         {
             let emitted =
                 batch::scan_artifact(&fs::read(&artifact).context("resident: read artifact")?)?
@@ -1491,7 +1494,7 @@ impl Run<'_> {
     }
 
     /// One request and its reply on the leased server. A cancel raised meanwhile asks the
-    /// owner to stop the server, which ends the blocked read. rust-analyzer's driver is first
+    /// owner to stop the server, which ends the blocked read. A native driver is first
     /// sent an in-band cancel, and is stopped only when it does not answer within
     /// [`resident_use::CANCEL_GRACE`] (#1419 A2).
     #[allow(clippy::too_many_arguments)]
@@ -1512,7 +1515,7 @@ impl Run<'_> {
         }
         let stopper = lease.stopper();
         let cancel = &self.active.cancel;
-        let in_band = driver.is_rust();
+        let in_band = driver.is_native();
         let io: &mut ServerIo = lease.io();
         resident_use::send(io, &request)?;
         let ServerIo { input, output } = io;
