@@ -88,11 +88,18 @@ dog=""
 bounded() {
   "$@" </dev/null >"$tmp/out" 2>"$tmp/err" &
   child=$!
-  # The watchdog takes its sleep with it when it is stopped.
+  # The watchdog takes its sleep with it when it is stopped. A stop that comes
+  # before it has recorded the sleep's PID is noted, and acted on once it has.
+  # TERM and HUP stop it too: bash hands the TERM or HUP whose trap is running
+  # (cleanup runs inside it) on to a watchdog started there, which it would
+  # otherwise kill without its sleep.
   (
-    trap 'kill "$nap"; exit 0' USR1
+    stop=""
+    trap 'stop=1' USR1 TERM HUP
     sleep "$call_timeout_s" &
     nap=$!
+    trap 'kill "$nap"; exit 0' USR1 TERM HUP
+    [ -z "$stop" ] || { kill "$nap"; exit 0; }
     wait "$nap" && kill "$child"
   ) </dev/null >/dev/null 2>&1 &
   dog=$!

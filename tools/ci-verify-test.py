@@ -25,6 +25,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -40,6 +41,9 @@ REAL_MV = shutil.which("mv")
 REAL_DATE = shutil.which("date")
 REAL_SLEEP = shutil.which("sleep")
 BACKSTOP = 300  # seconds; a hang backstop, never an expected outcome
+# Seconds for a run's killed processes to be gone once it has exited; also a
+# backstop: a process left running (such as a watchdog's timer) never goes.
+LEFTOVER_BACKSTOP = 60
 TOKEN = "fake-token-never-printed"
 
 FAKE_GIT = r"""#!/bin/sh
@@ -159,6 +163,21 @@ sys.stdout.write(out.stdout)
 """
 
 
+def group_alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop_group(group):
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def run_(id_, name, status="completed", conclusion="success", app="github-actions"):
     return {"id": id_, "name": name, "status": status,
             "conclusion": conclusion if status == "completed" else None,
@@ -214,23 +233,43 @@ class CiVerify(unittest.TestCase):
             "CI_VERIFY_CALL_TIMEOUT_S": "3600",
         }
 
-    def run_script(self, responses, env=None, **overrides):
+    def run_script(self, responses, env=None, script=SCRIPT, **overrides):
         (self.dir / "gh-responses.json").write_text(json.dumps(responses))
         (self.dir / "pauses").unlink(missing_ok=True)
-        # A background job of a non-interactive shell, as under ./tools/verify,
-        # starts with SIGINT ignored, and a shell cannot trap a signal ignored
-        # on entry: give the script SIGINT's default, as a terminal would.
-        proc = subprocess.Popen(["sh", str(SCRIPT)], cwd=self.dir, env={**(env or self.env), **overrides},
+        # Each run is its own process group, so the backstop can stop all of it
+        # and nothing it started may outlive it. A background job of a
+        # non-interactive shell, as under ./tools/verify, starts with SIGINT
+        # ignored, and a shell cannot trap a signal ignored on entry: give the
+        # script SIGINT's default, as a terminal would.
+        proc = subprocess.Popen(["sh", str(script)], cwd=self.dir, env={**(env or self.env), **overrides},
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True,
                                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         try:
             out, err = proc.communicate(timeout=BACKSTOP)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            out, err = proc.communicate()
+            stop_group(proc.pid)
+            try:
+                out, err = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                out, err = "", "(its output pipes are still open)"
             self.fail(f"hang: ci-verify.sh still running after the {BACKSTOP} s backstop\n{err}")
+        self.assert_nothing_left(proc.pid)
         self.assertNotIn(TOKEN, out + err)
         return proc.returncode, err
+
+    def assert_nothing_left(self, group):
+        """No process the run started outlives it. A process it killed may take
+        a moment to go, so this waits, up to LEFTOVER_BACKSTOP."""
+        deadline = time.monotonic() + LEFTOVER_BACKSTOP
+        while group_alive(group):
+            if time.monotonic() > deadline:
+                ps = subprocess.run(["ps", "-axo", "pid=,pgid=,ppid=,command="],
+                                    capture_output=True, text=True).stdout.splitlines()
+                left = [line for line in ps if line.split()[1:2] == [str(group)]]
+                stop_group(group)
+                self.fail("processes of the ci-verify.sh run outlived it:\n" + "\n".join(left))
+            time.sleep(0.05)
 
     def pauses(self):
         """The waits between polls, in virtual seconds."""
@@ -499,6 +538,22 @@ class CiVerify(unittest.TestCase):
                                                      f"push origin --delete {REF}"])
                     # The look before the push, then the poll the signal ended.
                     self.assertEqual(len(self.calls("gh")), 2)
+
+    def test_a_watchdog_stopped_before_it_records_its_timer_still_stops_it(self):
+        # Deliver the stop between the watchdog starting its timer and recording
+        # the timer's PID, on every bounded call: a copy of the script that has
+        # the watchdog signal itself at exactly that point. The run must still
+        # answer, and no timer may outlive it (run_script checks the group).
+        launch = '    sleep "$call_timeout_s" &\n'
+        text = SCRIPT.read_text()
+        self.assertEqual(text.count(launch), 1)
+        probe = self.dir / "ci-verify-probe.sh"
+        probe.write_text(text.replace(launch, launch + """    sh -c 'kill -USR1 "$PPID"'\n"""))
+        for runs, expected in ((six(), 0), (six("failure"), 1)):
+            with self.subTest(conclusion=runs[0]["conclusion"]):
+                (self.dir / "gh-calls").unlink(missing_ok=True)
+                code, err = self.run_script([[], runs], script=probe)
+                self.assertEqual(code, expected, err)
 
     def test_without_a_clock_override_the_real_clock_and_defaults_apply(self):
         # Production sets none of CI_VERIFY_*: the clock is `date +%s` and
