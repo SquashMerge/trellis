@@ -452,6 +452,166 @@ fn tables<'t>(
         .collect()
 }
 
+/// One Cargo `path` dependency entry of a proved member (#1271): a reach from the member's
+/// crate root to the dependency's library root. It binds no name and never feeds crate
+/// ownership or the edition proof (#1165).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PathDependency {
+    /// The entry's key as written in its table.
+    pub key: String,
+    /// The entry is in a dev table, so the site has the test role (#1269's declaration-site
+    /// rule); normal and build tables are production.
+    pub test: bool,
+    /// The dependency's library root file, or why it is not known.
+    pub library: std::result::Result<String, &'static str>,
+}
+
+/// Each crate root's Cargo path dependencies, by source set and root file.
+pub(super) type PathDependencies = BTreeMap<(String, String), Vec<PathDependency>>;
+
+/// The library root of the package whose manifest is in `dir`: its `[lib] path`, else
+/// `src/lib.rs`, or why it is not known. A manifest that is not captured, does not parse or
+/// is no package has none, and neither has one with `autolib = false` and no `[lib]`.
+fn library_root(
+    dir: &str,
+    manifest: Option<&ManifestInput>,
+    work: &mut Work,
+) -> Result<std::result::Result<String, &'static str>> {
+    use super::rust::reach::{UNCAPTURED, UNNORMALIZED, normalize};
+    let Some(table) = manifest
+        .map(|manifest| parse(manifest, work))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(Err(UNCAPTURED));
+    };
+    let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
+        return Ok(Err(UNCAPTURED));
+    };
+    Ok(match table.get("lib") {
+        Some(toml::Value::Table(lib)) => match lib.get("path") {
+            None => normalize(dir, "src/lib.rs"),
+            Some(path) => path
+                .as_str()
+                .map_or(Err(UNNORMALIZED), |path| normalize(dir, path)),
+        },
+        Some(_) => Err(UNNORMALIZED),
+        None if package.get("autolib").and_then(toml::Value::as_bool) == Some(false) => {
+            Err(UNCAPTURED)
+        }
+        None => normalize(dir, "src/lib.rs"),
+    })
+}
+
+impl Workspace {
+    /// The Cargo `path` dependencies of each proved member (#1271), at its crate root: its
+    /// library root, else its other root, the first that `indexed` holds, as #1269 places a
+    /// declaration. Every declaring table counts, also under `[target.<cfg>]`. An entry is a
+    /// path dependency when it has a `path`, or inherits one from the root's
+    /// `[workspace.dependencies]` with `workspace = true`. Each dependency directory's
+    /// manifest is read once.
+    pub(super) fn path_dependencies(
+        &self,
+        manifests: &[ManifestInput],
+        indexed: impl Fn(&str, &str) -> bool,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<PathDependencies> {
+        use super::rust::reach::{UNNORMALIZED, normalize};
+        let mut result = PathDependencies::new();
+        // The captured manifests by source set and path, indexed at the first path dependency:
+        // a checkout with none is charged nothing here.
+        let mut by_path: Option<BTreeMap<(&str, &str), &ManifestInput>> = None;
+        let mut libraries: BTreeMap<(String, String), std::result::Result<String, &'static str>> =
+            BTreeMap::new();
+        for member in self.crate_manifests() {
+            let mut roots = member.library.into_iter().chain(
+                member
+                    .roots
+                    .iter()
+                    .copied()
+                    .filter(|root| Some(*root) != member.library),
+            );
+            let Some(root) = roots.find(|root| indexed(member.source_set, root)) else {
+                continue;
+            };
+            let mut dependencies = Vec::new();
+            for (section, entries) in declaration_tables(member.table) {
+                let test =
+                    section.ends_with("dev-dependencies") || section.ends_with("dev_dependencies");
+                for (key, entry) in entries {
+                    let Some(entry) = entry.as_table() else {
+                        continue;
+                    };
+                    // The written path and the directory it is read from.
+                    let path = match entry.get("workspace") {
+                        None => entry.get("path").map(|path| (member.dir, path)),
+                        Some(toml::Value::Boolean(true)) => member
+                            .inherited
+                            .and_then(|inherited| inherited.get(key))
+                            .and_then(toml::Value::as_table)
+                            .filter(|shared| !shared.contains_key("workspace"))
+                            .and_then(|shared| shared.get("path"))
+                            .map(|path| ("", path)),
+                        Some(_) => None,
+                    };
+                    let Some((dir, path)) = path else {
+                        continue;
+                    };
+                    super::owner_step(work, check)?;
+                    let library = match path.as_str().map(|path| normalize(dir, path)) {
+                        None => Err(UNNORMALIZED),
+                        Some(Err(reason)) => Err(reason),
+                        Some(Ok(dir)) => {
+                            let cached = (member.source_set.to_owned(), dir);
+                            if let Some(library) = libraries.get(&cached) {
+                                library.clone()
+                            } else {
+                                if by_path.is_none() {
+                                    let mut index = BTreeMap::new();
+                                    for manifest in manifests {
+                                        super::owner_step(work, check)?;
+                                        index.insert(
+                                            (
+                                                manifest.source_set_id.as_str(),
+                                                manifest.path.as_str(),
+                                            ),
+                                            manifest,
+                                        );
+                                    }
+                                    by_path = Some(index);
+                                }
+                                let path = manifest_path(&cached.1);
+                                let manifest = by_path
+                                    .as_ref()
+                                    .and_then(|index| {
+                                        index.get(&(member.source_set, path.as_str()))
+                                    })
+                                    .copied();
+                                let library = library_root(&cached.1, manifest, work)?;
+                                libraries.insert(cached, library.clone());
+                                library
+                            }
+                        }
+                    };
+                    dependencies.push(PathDependency {
+                        key: key.clone(),
+                        test,
+                        library,
+                    });
+                }
+            }
+            if !dependencies.is_empty() {
+                result.insert(
+                    (member.source_set.to_owned(), root.to_owned()),
+                    dependencies,
+                );
+            }
+        }
+        Ok(result)
+    }
+}
+
 impl Workspace {
     pub(super) fn new(
         manifests: &[ManifestInput],

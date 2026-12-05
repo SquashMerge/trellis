@@ -350,7 +350,11 @@ enum RelationKind {
 impl RelationKind {
     fn from_raw(kind: &'static str) -> Self {
         match kind {
-            "import" => Self::Import,
+            // #1271: a path reach site is an import of the module at its path.
+            "import"
+            | rust::reach::PATH_ATTRIBUTE
+            | rust::reach::INCLUDE
+            | rust::reach::CARGO_PATH => Self::Import,
             "call" => Self::Call,
             "type" => Self::Type,
             _ => Self::Reference,
@@ -465,6 +469,10 @@ pub(crate) struct RawSite {
     spelling: String,
     destination: std::result::Result<Vec<String>, &'static str>,
     namespace: Option<u8>,
+    /// #1271: the range of the `mod` item a `#[path]` site's attribute applies to, found
+    /// once when the site is extracted. The site takes that item's role.
+    #[serde(skip)]
+    attributed: Option<(usize, usize)>,
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
@@ -1212,6 +1220,17 @@ fn build_catalog(
                 &mut work,
                 &mut check,
             )?;
+            // #1271: each crate root's Cargo path dependencies, sites at an indexed root.
+            let indexed = |source_set: &str, path: &str| {
+                document_map.contains_key(&DocumentKey {
+                    source_set_id: source_set.to_owned(),
+                    language: "rust".into(),
+                    path: path.to_owned(),
+                })
+            };
+            let path_dependencies =
+                workspace.path_dependencies(&snapshot.manifests, indexed, &mut work, &mut check)?;
+            let packages = packages.with_path_dependencies(path_dependencies);
             let (prepared, execution) = match rust_source {
                 RustSource::Fresh { .. } => {
                     rust::kept::Prepared::build(docs, trees, &workspace, work, &mut check)?
@@ -1697,6 +1716,16 @@ fn file_references<'a>(
         sites,
     } = prepared;
     let doc = docs[source];
+    // #1271: a crate root's Cargo path dependencies are sites of its own, after its syntax.
+    let mut sites = sites;
+    if doc.key.language == "rust" {
+        sites.extend(cargo_sites(
+            doc,
+            catalogs
+                .packages
+                .path_dependencies(&doc.key.source_set_id, &doc.key.path),
+        ));
+    }
     #[cfg(feature = "test-support")]
     crate::architecture_core::architecture_execution_event(
         crate::architecture_core::ArchitectureExecutionEvent::ReferenceInvocation,
@@ -1843,6 +1872,73 @@ fn file_references<'a>(
             eligibility,
         },
     })
+}
+
+/// The Cargo `path` dependency sites of a crate root (#1271): one structural `import` site
+/// an entry, owned by the file module, with the role of the entry's table. The manifest is
+/// no document, so the site's range is `{0,0}`, it has no lines, and its spelling is the
+/// entry's key as written: not a source position.
+fn cargo_sites(
+    doc: &DocumentInput,
+    dependencies: &[cargo_workspace::PathDependency],
+) -> Vec<PreparedSite> {
+    let Some(index) = doc
+        .declarations
+        .iter()
+        .position(|d| d.kind == "module" && d.ancestors.is_empty())
+    else {
+        return Vec::new();
+    };
+    let module = &doc.declarations[index];
+    let range = crate::native_evidence::Range { start: 0, end: 0 };
+    dependencies
+        .iter()
+        .map(|dependency| PreparedSite {
+            raw: Some(RawSite {
+                start: 0,
+                end: 0,
+                kind: rust::reach::CARGO_PATH,
+                spelling: dependency.key.clone(),
+                destination: dependency.library.clone().map(|path| vec![path]),
+                namespace: None,
+                attributed: None,
+            }),
+            site: Site {
+                owner_syntax_id: Some(module.syntax_id.clone()),
+                role: Some(if dependency.test {
+                    "test"
+                } else {
+                    "production"
+                }),
+                range: range.clone(),
+                lines: None,
+                relation_kind: RelationKind::Import,
+                spelling: dependency.key.clone(),
+                call_id: None,
+                caller: None,
+                caller_reason: Some("syntax_only"),
+                owner: Some(SiteOwner {
+                    syntax_id: module.syntax_id.clone(),
+                    name: None,
+                    stable_lookup_key: None,
+                }),
+                target: None,
+                target_reason: None,
+                mapping: "structural",
+                provenance_id: None,
+                semantic_metadata: SemanticMetadata::default(),
+                gates: Vec::new(),
+                ordinal: 0,
+                owner_index: u32::try_from(index).ok(),
+                anonymous: false,
+                target_declaration: None,
+                // A Cargo path dependency reaches a native module, never an external
+                // package: there is no path below a package root (#1270).
+                item: None,
+            },
+            anchor: None,
+        })
+        .collect()
 }
 
 /// The lookup admission shared by output construction and compact charge replay.
@@ -2694,15 +2790,36 @@ fn prepare_file(
         if !seen.insert((item.start, item.end, item.kind, item.spelling.clone())) {
             continue;
         }
-        let site = context.site(
-            item.start,
-            item.end,
+        // #1271: a `#[path]` site takes the role of the `mod` item its attribute is on.
+        let attributed = item.attributed;
+        let (start, end) = attributed.unwrap_or((item.start, item.end));
+        let mut site = context.site(
+            start,
+            end,
             item.kind,
             item.spelling.clone(),
             None,
             &mut work,
             check,
         )?;
+        if attributed.is_some() {
+            site.range = crate::native_evidence::Range {
+                start: item.start,
+                end: item.end,
+            };
+            site.lines = site
+                .lines
+                .map(|_| lines_of(&context.newlines, item.start, item.end));
+        }
+        // A path reach is structural: no semantic anchor binds it, and it consumes none.
+        if rust::reach::is_reach(item.kind) {
+            sites.push(PreparedSite {
+                raw: Some(item),
+                site,
+                anchor: None,
+            });
+            continue;
+        }
         let mut anchor: Option<usize> = None;
         let mut invocation: Option<usize> = None;
         let mut historical_anchor: Option<usize> = None;
@@ -3067,6 +3184,7 @@ fn raw(
         spelling: text(doc, node).to_owned(),
         destination,
         namespace: None,
+        attributed: None,
     }
 }
 fn extract(

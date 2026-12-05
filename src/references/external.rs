@@ -1152,8 +1152,30 @@ pub struct RustPackages {
     /// Each member's bindings, by extern prelude name: what it binds, or `None` when a
     /// declaration of it is unproved or a path dependency.
     bindings: Vec<BTreeMap<String, Option<RustBinding>>>,
+    /// Each crate root's Cargo path dependencies (#1271): reach sites, not bindings.
+    path_dependencies: super::cargo_workspace::PathDependencies,
 }
 impl RustPackages {
+    /// These bindings with the crate roots' Cargo path dependencies (#1271).
+    pub(super) fn with_path_dependencies(
+        self,
+        path_dependencies: super::cargo_workspace::PathDependencies,
+    ) -> Self {
+        Self {
+            path_dependencies,
+            ..self
+        }
+    }
+    /// The Cargo path dependencies of the crate root `root_path`, in manifest order (#1271).
+    pub(super) fn path_dependencies(
+        &self,
+        source_set_id: &str,
+        root_path: &str,
+    ) -> &[super::cargo_workspace::PathDependency] {
+        self.path_dependencies
+            .get(&(source_set_id.to_owned(), root_path.to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
     /// The bindings of every crate root the workspace model proves (#772): the root package
     /// and each workspace member, each from its own manifest.
     pub(super) fn new(
