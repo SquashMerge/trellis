@@ -139,6 +139,8 @@ impl ChargePlanBuilder {
                 spelling,
                 destination,
                 namespace,
+                // Resolution never reads it: the site's role is already taken.
+                attributed: _,
             }) => PlannedStructural::Resolve(PlannedRaw {
                 start: u32::try_from(start)?,
                 end: u32::try_from(end)?,
@@ -283,6 +285,7 @@ impl SourceChargePlan {
                         }
                     },
                     namespace: raw.namespace,
+                    attributed: None,
                 }),
             },
             semantic: site.semantic.map(|semantic| SemanticCharge {
@@ -333,6 +336,7 @@ mod tests {
             spelling: spelling.into(),
             destination: destination.map(|path| path.into_iter().map(String::from).collect()),
             namespace: start.is_multiple_of(2).then_some(1),
+            attributed: None,
         }
     }
 

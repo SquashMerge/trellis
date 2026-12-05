@@ -1472,6 +1472,49 @@ test("deviations keyboard drives the tree with a roving tabindex", async () => {
   assert.equal(menu, undefined, "collapsed lines are not rendered");
 });
 
+// #1271: a Cargo path dependency's site is structural, at range {0,0} with no lines. The same dependency in
+// `[dependencies]` and `[build-dependencies]` gives one instance two such sites, alike in every field a line key
+// reads: they stay two lines, each with its own key, under any filter, and the keyboard reaches both.
+function cargoRows() {
+  const lib = docId("crates/app/src/lib.rs"), spike = docId("spike/m0/src/lib.rs");
+  const site = () => evidenceItem({document:lib,relationKind:"import",owner:{syntaxId:lib.sid,name:null,stableLookupKey:null},lines:null,
+    range:{start:0,end:0},targetReason:"structural_only",spelling:"m0"});
+  return [{role:"production",instance:{rule:"$layers",status:"deviates",excepted:false,sourceLayer:"Storage",destinationLayer:"UI",target:lib,
+    destination:spike,referenceCount:2,kindCounts:{call:0,type:0,import:2,reference:0},evidence:[site(), site()]}}];
+}
+
+test("deviation model: two alike Cargo sites of one instance are two lines with their own keys", () => {
+  const {model} = deviationsHarness().sandbox.window.TrellisDeviations;
+  const rows = cargoRows(), lines = view => view.files.flatMap(file => file.functions.flatMap(fn => fn.lines));
+  const tree = model.build(rows, deviationView().layers), keys = lines(tree).map(line => line.key);
+  assert.equal(keys.length, 2);
+  assert.notEqual(keys[0], keys[1]);
+  assert.equal(keys[0], model.lineKey(rows[0].instance, rows[0].instance.evidence[0]), "the first keeps the plain key");
+  assert.equal(keys[1], model.lineKey(rows[0].instance, rows[0].instance.evidence[1], 1));
+  deq(lines(model.filter(tree, {edge:"Storage→UI", callsOnly:false})).map(line => line.key), keys, "a filter keeps each line's key");
+});
+
+test("deviations: the keyboard and selection reach each of two alike Cargo lines", async () => {
+  const h = deviationsHarness({rows:cargoRows(), pages:[[0, 1]]});
+  await h.dev.open(h.trigger);
+  await h.expandAll();
+  const lines = () => h.treeRows().filter(row => row.dataset.level === "3");
+  const tree = h.get("architecture-deviations-tree");
+  const press = key => tree.dispatch("keydown", {key,target:h.treeRows().find(row => row.attrs.tabindex === "0")});
+  assert.equal(lines().length, 2);
+  await lines()[1].dispatch("click");
+  deq(lines().map(row => row.attrs["aria-selected"]), ["false", "true"], "selecting the second selects only it");
+  await lines()[0].dispatch("click");
+  deq(lines().map(row => row.attrs["aria-selected"]), ["true", "false"]);
+  deq(lines().map(row => row.attrs.tabindex), ["0", "-1"]);
+  await press("ArrowDown");
+  deq(lines().map(row => row.attrs.tabindex), ["-1", "0"], "ArrowDown moves past the first to the second");
+  await press("Enter");
+  deq(lines().map(row => row.attrs["aria-selected"]), ["false", "true"]);
+  await press("ArrowUp");
+  deq(lines().map(row => row.attrs.tabindex), ["0", "-1"]);
+});
+
 test("deviations snapshot and restore round trip; a missing line selects nothing", async () => {
   const first = deviationsHarness();
   assert.equal(first.dev.snapshot(), null);

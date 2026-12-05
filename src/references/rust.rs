@@ -5,6 +5,7 @@ use super::*;
 
 mod digest;
 pub(super) mod kept;
+pub(super) mod reach;
 
 type RouteKey = (usize, String);
 type Route = BTreeSet<RouteKey>;
@@ -437,6 +438,31 @@ impl Catalog {
             - self.proofs.len()
             + self.statement_macros.capacity()
             - self.statement_macros.len()
+    }
+
+    /// Each document a unique, witnessed module chain reaches from one crate root, with that
+    /// root's document (#1274): the crate whose extern prelude the document's file scope
+    /// reads, as `external_binding` reads it. The flag says whether that crate is proved to be
+    /// of edition 2018 or later.
+    pub(super) fn crate_roots(&self) -> Vec<(usize, usize, bool)> {
+        self.files
+            .iter()
+            .filter_map(|(&document, &scope)| {
+                let module = self.scopes[scope].module;
+                if self.ambiguous.contains(&module) {
+                    return None;
+                }
+                let roots = self.roots.get(&module)?;
+                let (Some(&root), 1) = (roots.first(), roots.len()) else {
+                    return None;
+                };
+                Some((
+                    document,
+                    self.scopes[root].document,
+                    self.uniform.contains(&root),
+                ))
+            })
+            .collect()
     }
 
     fn empty() -> Self {
@@ -4833,7 +4859,18 @@ pub(super) fn extract(
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<RawSite>> {
     let mut result = Vec::new();
+    let mut attributed = reach::Attributed::default();
     walk(tree.root_node(), check, &mut |node, check| {
+        // #1271: a `#[path]` module and an `include!` reach a module by its file path.
+        let reach = match node.kind() {
+            "attribute_item" => reach::path_attribute(doc, node, &mut attributed, work, check)?,
+            "macro_invocation" => reach::include(doc, node),
+            _ => None,
+        };
+        if let Some(site) = reach {
+            ensure!(result.len() < SITES, "bounded_work: reference site count");
+            result.push(site);
+        }
         if opaque(node) {
             return Ok(true);
         }
@@ -4848,6 +4885,7 @@ pub(super) fn extract(
                         spelling: doc.file.text[import.start..import.end].to_owned(),
                         destination: Ok(import.path),
                         namespace: None,
+                        attributed: None,
                     });
                 }
             }

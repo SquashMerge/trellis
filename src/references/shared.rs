@@ -122,6 +122,10 @@ pub(super) fn resolve_charge_site(
             Some(SiteResolution::unknown("reference_owner_ambiguous"))
         }
         StructuralCharge::Resolve(raw) => Some(match read.docs[source].key.language.as_str() {
+            // #1271: a path reach resolves by its file path, not by a name.
+            "rust" if super::rust::reach::is_reach(raw.kind) => rust
+                .resolver(rust_execution)
+                .resolve_reach(source, raw, read.docs, read.document_map, check)?,
             "rust" => {
                 let resolution = rust.resolver(rust_execution).resolve(
                     source,

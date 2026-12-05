@@ -733,7 +733,10 @@ fn main() {}
         ),
         ("server/Cargo.toml", "[package]\nname = \"api\"\n"),
         ("server/src/main.rs", server),
-        ("tool/Cargo.toml", "[package]\nname = \"cli\"\n"),
+        (
+            "tool/Cargo.toml",
+            "[package]\nname = \"cli\"\n[dependencies]\nreqwest = \"0.12\"\n",
+        ),
         ("tool/src/main.rs", client),
     ]);
     let interfaces = published.summary["interfaces"].as_array().unwrap();

@@ -323,6 +323,22 @@ impl CheckoutRuntime {
         scheduler.architecture_still_building(building, wait, check)
     }
 
+    /// #1376 part 2: after a CLI read found its proposal building and ended, wait at most
+    /// `wait` on the owner's signal, holding no read, before the read is admitted again.
+    pub fn await_architecture_proposal(
+        &self,
+        error: &anyhow::Error,
+        wait: Duration,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) {
+        if let Some(building) = error
+            .downcast_ref::<crate::http::architecture::ArchitectureBuilding>()
+            .filter(|building| building.proposal.is_some())
+        {
+            let _ = self.architecture_still_building(building, wait, check);
+        }
+    }
+
     /// One read's core. The owner computes the head's once, and an admitted read does not
     /// wait for it. An older retained pin keeps the page's reads with the owner too, which
     /// builds it after the head; a tool read computes it, which is rare.
@@ -477,6 +493,7 @@ impl CheckoutRuntime {
                     pin,
                     progress: None,
                     rules: crate::http::architecture::CoreRules::Exactly(hash).into(),
+                    proposal: None,
                 }
                 .into()),
             };
@@ -559,6 +576,9 @@ impl CheckoutRuntime {
         if let Some(base) = parsed.base {
             return self.rules_diff_tool(response, &parsed, config.as_ref(), base, pin, check);
         }
+        if kind == "diff" && arguments.get("baseWorkspace").is_none() {
+            return self.rules_proposal_tool(response, &parsed, arguments, config.as_ref(), check);
+        }
         // #1459: a diff whose base is another worktree is `rules_diff_across`.
         anyhow::ensure!(kind != "diff", "invalid_request: base");
         let needs = CoreNeeds {
@@ -630,6 +650,101 @@ impl CheckoutRuntime {
         Ok(payload)
     }
 
+    /// #1376 part 2: the rules diff of a proposed change, a git-format `patch` over the
+    /// admitted head. The head is the base: an `expectedBasis` of any other revision is a
+    /// `revision_conflict`. A patched `.trellis/rules.toml` is applied to the live file and
+    /// parsed here, so its conflict or located error answers at once. The proposal's core is
+    /// the owner's, from its one proposal slot: until it is built the read answers `building`,
+    /// and the retry, or a later page, reads the same outcome. Nothing is written.
+    fn rules_proposal_tool(
+        &self,
+        response: &CheckoutEvidence,
+        parsed: &crate::architecture_core::ArchitectureArguments,
+        arguments: &serde_json::Value,
+        config: Option<&crate::rules::Config>,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        let text = crate::rules::patch_argument(arguments)?;
+        // The CLI's bound; the MCP tool's smaller one is checked with its arguments.
+        let patch = crate::rules::parse_patch(&text, crate::rules::CLI_PATCH_BYTES)?;
+        check()?;
+        let config = config.ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        let head = response.selected_pin(None)?;
+        anyhow::ensure!(
+            parsed.pin.is_none_or(|pin| pin == head),
+            "revision conflict: a proposed change applies to the admitted head only"
+        );
+        crate::architecture_core::check_supported(&patch)?;
+        let proposed = crate::rules::proposed_rules(&patch, config)?;
+        check()?;
+        let head_core = self.architecture_core_for_read(
+            response,
+            head,
+            Some(config),
+            CoreNeeds {
+                rules: true,
+                metrics: false,
+                compute_older_pin: false,
+            },
+            check,
+        )?;
+        let side = |config, core, explain| crate::architecture_read::DiffInput {
+            response,
+            config,
+            core,
+            workspace: None,
+            explain,
+        };
+        // A patch of paths indexing ignores changes no core: its proposal is the head.
+        if proposed.is_none()
+            && let Some(files) = crate::architecture_core::inert(&patch)
+        {
+            let mut payload = crate::store::EvidenceResponse::rules_diff_of(
+                parsed,
+                side(config, &head_core, true),
+                side(config, &head_core, false),
+                check,
+            )?;
+            crate::rules::proposal_answer(
+                &mut payload,
+                crate::rules::descriptor(config),
+                crate::architecture_core::proposal_value(&patch.digest, &files),
+            );
+            crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+            return Ok(payload);
+        }
+        let proposed = proposed.map(Arc::new);
+        let digest = patch.digest.clone();
+        let request = crate::http::architecture::ProposalRequest {
+            key: crate::http::architecture::ProposalKey {
+                pin: head,
+                rules_hash: Some(config.content_hash.clone()),
+                digest: digest.clone(),
+            },
+            patch: Arc::new(patch),
+            rules: proposed.clone(),
+        };
+        let proposal = self.resources()?.scheduler.architecture_proposal(
+            Arc::new(request),
+            Duration::ZERO,
+            check,
+        )?;
+        let later = proposed.as_deref().unwrap_or(config);
+        let mut payload = crate::store::EvidenceResponse::rules_diff_of(
+            parsed,
+            side(config, &head_core, true),
+            side(later, &proposal.core, false),
+            check,
+        )?;
+        crate::rules::proposal_answer(
+            &mut payload,
+            crate::rules::descriptor(config),
+            crate::architecture_core::proposal_value(&digest, &proposal.files),
+        );
+        crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+        Ok(payload)
+    }
+
     /// #1459: the rules diff whose base is another worktree's admitted head. Each side is read
     /// in its own checkout's admitted `response`, under its own worktree's rules file, read once,
     /// and evaluated as `rules check` evaluates its revision; the later side is this checkout's
@@ -684,6 +799,7 @@ impl CheckoutRuntime {
             config,
             core,
             workspace: Some(workspace),
+            explain: true,
         };
         let mut payload = crate::store::EvidenceResponse::rules_diff_of(
             &parsed,

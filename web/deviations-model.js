@@ -27,8 +27,13 @@
     // dynamic import keeps its `import` tag even when it carries a caller (#816).
     const kindOf = evidence => evidence.relationKind;
     const destinationKey = destination => JSON.stringify([destination.sourceSetId, destination.language, destination.path ?? destination.package]);
-    const lineKey = (instance, evidence) => JSON.stringify([instance.target.sourceSetId, instance.target.path, destinationKey(instance.destination),
-      evidence.range.start, evidence.range.end, evidence.relationKind, evidence.callId]);
+    // Two evidence items of one instance can share every field the key reads: two Cargo path dependency entries
+    // of one crate root are structural sites at range {0,0} (#1271). The second and later of them take their
+    // occurrence among those items, counted over the instance's whole evidence list, so each line keeps its own
+    // key under any filter. A unique line's key is unchanged.
+    const lineKey = (instance, evidence, occurrence = 0) => JSON.stringify([instance.target.sourceSetId, instance.target.path,
+      destinationKey(instance.destination), evidence.range.start, evidence.range.end, evidence.relationKind, evidence.callId,
+      ...(occurrence > 0 ? [occurrence] : [])]);
     // A shape and type check only. Any failing row invalidates the whole read.
     const valid = row => {
       const i = row?.instance;
@@ -87,8 +92,10 @@
         // a function fed only by fully listed instances has exact counts (#845).
         const callsExact = i.evidence.filter(evidence => kindOf(evidence) === "call").length === i.kindCounts.call;
         const refsExact = i.evidence.length === i.referenceCount;
+        const seen = new Map();
         for (const evidence of i.evidence) {
-          const kind = kindOf(evidence);
+          const kind = kindOf(evidence), base = lineKey(i, evidence), occurrence = seen.get(base) ?? 0;
+          seen.set(base, occurrence + 1);
           file.listed[kind]++;
           if (callsOnly && kind !== "call") continue;
           const enclosing = evidence.owner && names?.get(evidence.owner.syntaxId), owner = enclosing || evidence.owner;
@@ -97,7 +104,7 @@
           if (!file.functions.has(id)) file.functions.set(id, {key:id, id:JSON.stringify(["fn", key, id]), label:labelOf(owner, i), lines:[], callsExact:true, refsExact:true});
           const fn = file.functions.get(id);
           fn.callsExact &&= callsExact; fn.refsExact &&= refsExact;
-          fn.lines.push({key:lineKey(i, evidence), evidence, instance:i, kind, fn:fn.label, closure:!!enclosing, direction:direction(i.sourceLayer, i.destinationLayer),
+          fn.lines.push({key:occurrence > 0 ? lineKey(i, evidence, occurrence) : base, evidence, instance:i, kind, fn:fn.label, closure:!!enclosing, direction:direction(i.sourceLayer, i.destinationLayer),
             start:evidence.lines?.start ?? 0, symbol:symbolOf(evidence, impls)});
         }
       }

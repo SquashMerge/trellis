@@ -986,6 +986,7 @@ by its full `DocumentKey` and native file-module SID. A projected site is identi
 by document version, exact byte range and relation kind; it is not a fabricated
 `occ:v2` call or semantic relationship. Native links retain their real declaration
 or occurrence IDs and proof; derived structural mapping is labelled as such.
+*Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): a Cargo path dependency's site is structural, at range `{0,0}` with no lines; it is not a source position.*
 
 Supported mapping is deliberately narrow:
 
@@ -1074,6 +1075,7 @@ Supported mapping is deliberately narrow:
   claimed twice, one name bound to two crates, a member manifest that is not valid
   TOML and a path dependency outside the members prove nothing and remain unknown.
   *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
+  *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): each `path` dependency entry is also an `import` site from the member's crate root to the dependency's library root; it binds no name and never feeds crate ownership or the edition proof.*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
@@ -1111,6 +1113,7 @@ Supported mapping is deliberately narrow:
   module. When a proof fails, the call makes its own scope and the scope of the outermost
   statement holding it opaque, as any macro call does. `include!`, every other macro and a
   call under any other path stay opaque, and so does a statement holding one.
+  *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): a `#[path]` module and a proved standard-library `include!` are also `import` sites of the module at their path, or `unknown` with a named reason; the scope stays opaque and the module stays a custom root.*
   Four dependencies' statement macros are read the same way (#1223, owner ruling
   2026-11-19): serde_json `json!`, rusqlite `params!` and `named_params!`, anyhow
   `anyhow!`, `bail!` and `ensure!`, and tracing `trace!`, `debug!`, `info!`, `warn!` and

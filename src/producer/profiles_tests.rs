@@ -87,7 +87,24 @@ fn profile_commands_are_closed_table() {
         ]
     );
     let java = spec(&row(ProducerName::ScipJava, TrustProfile::Trusted));
-    assert_eq!(java.argv, ["/opt/launcher", "index", "--output", &out]);
+    // A trusted run is in the checkout, so scip-java's own files go to the run's tmp (#1528).
+    let targetroot = format!("{RUN}/tmp/scip-targetroot");
+    assert_eq!(
+        java.argv,
+        [
+            "/opt/launcher",
+            "index",
+            "--output",
+            &out,
+            "--targetroot",
+            &targetroot
+        ]
+    );
+    let restricted = spec(&row(ProducerName::ScipJava, TrustProfile::Restricted));
+    assert_eq!(
+        restricted.argv,
+        ["/opt/launcher", "index", "--output", &out]
+    );
     let rust = spec(&row(ProducerName::RustAnalyzer, TrustProfile::Trusted));
     assert_eq!(
         rust.argv,

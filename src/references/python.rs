@@ -1988,6 +1988,7 @@ pub(super) fn extract(
                     spelling: doc.file.text[import.start..import.end].to_owned(),
                     destination: Ok(import.path),
                     namespace: None,
+                    attributed: None,
                 });
             }
             return Ok(true);
