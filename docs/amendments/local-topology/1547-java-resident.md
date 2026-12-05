@@ -56,11 +56,13 @@ its pin is [#1547: scip-java's qualified delta mode](../0017-conformance-corpus-
    stays shared. Gradle starts a daemon in a session of its own (measured on Gradle 9.9.3, with
    or without native integration), so the server's process group does not hold it, and the
    driver owns it instead:
-   - the driver records each daemon a build names (Gradle's `--info` line "receive all logging
-     from the daemon (pid: N)") by PID and start time, and signals a recorded PID only while its
-     start time still matches;
+   - the driver enrolls each daemon by PID and start time as soon as it exists: from the
+     server's own registry, where a starting daemon writes `daemon-<pid>.out.log`, looked at by
+     the memory sampler every 500 ms during a build and again by every stop. It signals an
+     enrolled PID only while its start time still matches;
    - **stop:** at end of input, and on `SIGTERM`, `SIGHUP` or `SIGINT` (the owner's group stop),
-     the driver sends its live daemons `SIGTERM`, then `SIGKILL` after 1.5 s, and exits;
+     the driver kills the build in flight (its own unreaped child), sends its live daemons
+     `SIGTERM`, then `SIGKILL` after 1.5 s, and exits;
    - **memory:** every 500 ms the driver adds its daemons' resident sets to its own group's and
      holds the sum to the approval's memory limit (passed as `--memory-bytes`, so it is in the
      server key). A breach stops the daemons and exits the driver with status 3 and
@@ -71,7 +73,12 @@ its pin is [#1547: scip-java's qualified delta mode](../0017-conformance-corpus-
      driver was killed before it could stop it (a `SIGKILL`, a daemon crash) exits by itself
      after 15 minutes unused. Crash recovery (#1420) never probes it.
    Batch runs keep `-Dorg.gradle.daemon=false`.
-6. **Builds.** Every build passes the driver's init script (scip-java 0.14.2's own, with
+6. **Builds.** A build's and an aggregate's output stream through the driver into
+   `gradle/build.log` and `gradle/aggregate.log`, each within T09's per-stream log bound (the rest
+   is counted, not written), and are read only as they stream: Gradle's full-recompilation
+   decision, its lock timeout, its `FAILED` lines and the last 20 lines. An aggregate larger than
+   T09's artifact bound fails the use with `limit_exceeded: producer artifact bytes` before any of
+   it is read. Every build passes the driver's init script (scip-java 0.14.2's own, with
    incremental compilation turned back on and the per-run timestamp argument removed; its
    Gradle and javac plugin jars are read from the verified launcher), `--no-build-cache
    --no-configuration-cache --console=plain --info`, and `-x <task>` for each excluded task.
@@ -85,8 +92,10 @@ its pin is [#1547: scip-java's qualified delta mode](../0017-conformance-corpus-
    - The target root `<server>/targetroot/` persists for the server's life. Shards whose source
      is no longer a file in the checkout are removed before each aggregate.
 7. **A failed build** (a compile error, or another build holding the checkout's Gradle locks)
-   is answered `buildFailed`. The run ends `producer_failed` with `errorCode`
-   `producer_failed: build_failed` or `producer_failed: build_tool_busy`, with no batch fallback,
+   is answered `buildFailed`, with the build's last lines. The run ends `producer_failed` with
+   `errorCode` `producer_failed: build_failed` or `producer_failed: build_tool_busy`, its failure
+   summary built from those lines as a batch run's is from its output (so a lock timeout's
+   `reason` is `build_tool_busy`, #1528), with no batch fallback,
    since the batch command would run the same build. The server is kept, warm, with no emission;
    it is not the server's failure, so it adds nothing to the server's back-off (the run's own D8
    back-off applies as to any failed run).

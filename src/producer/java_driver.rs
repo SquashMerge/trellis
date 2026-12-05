@@ -111,10 +111,10 @@ pub fn main(config: Config) -> Result<()> {
     let checkout = std::env::current_dir().context("resident-java-driver: working directory")?;
     // A stop of the server (end of input, or the owner's SIGTERM) stops its Gradle daemons too:
     // they detach into sessions of their own, out of the server's group (#1547).
-    let daemons = Daemons::default();
+    let daemons = Daemons::new(config.server.join("gradle/daemon"));
     daemons.watch_signals()?;
     daemons.watch_memory(config.memory_bytes);
-    let mut driver = Driver::prepare(config, checkout, daemons.clone())?;
+    let mut driver = Driver::prepare(config, checkout)?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     send(
@@ -151,35 +151,70 @@ const SAMPLE: Duration = Duration::from_millis(500);
 /// How long a daemon asked to stop gets before it is killed.
 const DAEMON_GRACE: Duration = Duration::from_millis(1500);
 
-/// The Gradle daemons this server's builds ran on, by PID and start time. Gradle starts a daemon
-/// in a session of its own, so the server's group does not hold it: the driver owns it, and
-/// signals it only while the PID still names the process it recorded.
-#[derive(Clone, Default)]
-struct Daemons(std::sync::Arc<std::sync::Mutex<Vec<(i32, u64)>>>);
+/// The Gradle daemons this server's builds run on, by PID and start time. Gradle starts a daemon
+/// in a session of its own, so the server's group does not hold it: the driver owns it. A daemon
+/// is enrolled as soon as it exists, from the server's own registry (`daemon-<pid>.out.log`,
+/// which the daemon writes when it starts), by the memory sampler during a build and again by
+/// every stop; it is signalled only while its PID still names the process enrolled.
+#[derive(Clone)]
+struct Daemons(std::sync::Arc<std::sync::Mutex<DaemonState>>);
+
+struct DaemonState {
+    registry: PathBuf,
+    seen: BTreeSet<String>,
+    enrolled: Vec<(i32, u64)>,
+}
 
 impl Daemons {
-    fn list(&self) -> Vec<(i32, u64)> {
-        self.0.lock().map(|list| list.clone()).unwrap_or_default()
+    fn new(registry: PathBuf) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(DaemonState {
+            registry,
+            seen: BTreeSet::new(),
+            enrolled: Vec::new(),
+        })))
     }
 
-    /// Record the daemon a build's `--info` log names.
-    fn record(&self, log: &str) {
-        let Some(pid) = daemon_pid(log) else {
+    /// Enroll every daemon whose log appeared in the registry since the last look.
+    fn discover(&self) {
+        let Ok(mut state) = self.0.lock() else {
             return;
         };
-        let Some(started) = crate::process_info::start_time(pid) else {
+        let Ok(versions) = fs::read_dir(&state.registry) else {
             return;
         };
-        if let Ok(mut list) = self.0.lock()
-            && !list.contains(&(pid, started))
-        {
-            list.push((pid, started));
+        let mut found = Vec::new();
+        for version in versions.flatten() {
+            let Ok(entries) = fs::read_dir(version.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(pid) = registry_pid(&name) {
+                    found.push((
+                        format!("{}/{name}", version.file_name().to_string_lossy()),
+                        pid,
+                    ));
+                }
+            }
+        }
+        for (key, pid) in found {
+            if state.seen.insert(key)
+                && let Some(started) = crate::process_info::start_time(pid)
+            {
+                state.enrolled.push((pid, started));
+            }
         }
     }
 
-    /// The recorded daemons that are still the processes recorded.
+    /// The enrolled daemons that are still the processes enrolled.
     fn alive(&self) -> Vec<i32> {
-        self.list()
+        self.discover();
+        let enrolled = self
+            .0
+            .lock()
+            .map(|state| state.enrolled.clone())
+            .unwrap_or_default();
+        enrolled
             .into_iter()
             .filter(|(pid, started)| crate::process_info::start_time(*pid) == Some(*started))
             .map(|(pid, _)| pid)
@@ -240,6 +275,14 @@ impl Daemons {
                     return;
                 }
             }
+            // The build in flight is the driver's own child, not yet reaped while it is recorded.
+            let child = CURRENT_CHILD.load(std::sync::atomic::Ordering::SeqCst);
+            if child > 0 {
+                // SAFETY: an unreaped child of this process.
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                }
+            }
             daemons.stop();
             std::process::exit(128 + i32::from(byte));
         });
@@ -279,6 +322,9 @@ impl Daemons {
     }
 }
 
+/// The build or aggregate the driver is running, while it is unreaped (0 for none).
+static CURRENT_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// The write end of the pipe the signal handler reports to.
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
@@ -291,17 +337,13 @@ extern "C" fn on_signal(signal: libc::c_int) {
     }
 }
 
-/// The PID of the daemon an `--info` build log says it ran on.
-pub(crate) fn daemon_pid(log: &str) -> Option<i32> {
-    log.lines().find_map(|line| {
-        line.split("receive all logging from the daemon (pid: ")
-            .nth(1)?
-            .split(')')
-            .next()?
-            .trim()
-            .parse()
-            .ok()
-    })
+/// The PID a Gradle daemon registry's log file names: `daemon-<pid>.out.log`.
+pub(crate) fn registry_pid(name: &str) -> Option<i32> {
+    name.strip_prefix("daemon-")?
+        .strip_suffix(".out.log")?
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
 }
 
 fn send(out: &mut dyn Write, value: &Value) -> Result<()> {
@@ -554,7 +596,6 @@ struct Driver {
     init_script: PathBuf,
     engine: String,
     state: State,
-    daemons: Daemons,
 }
 
 /// What a request ended with, before it becomes a reply line.
@@ -568,11 +609,14 @@ enum Outcome {
     },
     StateMismatch,
     Cancelled,
-    BuildFailed(String),
+    BuildFailed {
+        reason: String,
+        tail: Vec<String>,
+    },
 }
 
 impl Driver {
-    fn prepare(config: Config, checkout: PathBuf, daemons: Daemons) -> Result<Self> {
+    fn prepare(config: Config, checkout: PathBuf) -> Result<Self> {
         let server = &config.server;
         for path in [server.as_path(), checkout.as_path()] {
             let text = path
@@ -606,7 +650,6 @@ impl Driver {
             init_script,
             engine,
             state: State::default(),
-            daemons,
         })
     }
 
@@ -653,8 +696,8 @@ impl Driver {
                                              "revision": self.state.revision}),
             Outcome::Cancelled => json!({"v": PROTOCOL, "id": id, "type": "cancelled",
                                          "revision": null}),
-            Outcome::BuildFailed(reason) => json!({"v": PROTOCOL, "id": id,
-                                                   "type": "buildFailed", "reason": reason}),
+            Outcome::BuildFailed { reason, tail } => json!({"v": PROTOCOL, "id": id,
+                "type": "buildFailed", "reason": reason, "tail": tail}),
         }
     }
 
@@ -677,7 +720,7 @@ impl Driver {
         let build = self.gradle(&["scipCompileAll"], &request.id, input)?;
         match build {
             Build::Cancelled => Ok(Outcome::Cancelled),
-            Build::Failed(reason) => Ok(Outcome::BuildFailed(reason)),
+            Build::Failed { reason, tail } => Ok(Outcome::BuildFailed { reason, tail }),
             Build::Done { full_recompile } => {
                 self.prune()?;
                 let aggregate = self.config.server.join(format!("tmp/{}.scip", request.id));
@@ -741,7 +784,7 @@ impl Driver {
         )?;
         match build {
             Build::Cancelled => return Ok(Outcome::Cancelled),
-            Build::Failed(reason) => return Ok(Outcome::BuildFailed(reason)),
+            Build::Failed { reason, tail } => return Ok(Outcome::BuildFailed { reason, tail }),
             Build::Done { .. } => {}
         }
         let aggregate = self.config.server.join(format!("tmp/{}.scip", request.id));
@@ -805,14 +848,12 @@ impl Driver {
         command
     }
 
-    /// One build on the warm daemon, its output in `gradle/build.log`.
+    /// One build on the warm daemon, its output in `gradle/build.log` (bounded), scanned as it
+    /// streams for Gradle's decisions.
     fn gradle(&self, tasks: &[&str], id: &str, input: &mut Input) -> Result<Build> {
         let log = self.gradle_dir.join("build.log");
         let started = Instant::now();
-        let ran = run(self.gradle_command(tasks), &log, id, input)?;
-        let text = fs::read(&log).unwrap_or_default();
-        let text = String::from_utf8_lossy(&text);
-        self.daemons.record(&text);
+        let (ran, scan) = run(self.gradle_command(tasks), &log, id, input)?;
         let _ = writeln!(
             std::io::stderr(),
             "resident-java-driver: gradle {} in {:.2}s",
@@ -822,21 +863,28 @@ impl Driver {
         match ran {
             Ran::Cancelled => Ok(Build::Cancelled),
             Ran::Exited(status) if !status.success() => {
-                for line in text.lines().filter(|line| line.contains("FAILED")).take(8) {
+                for line in &scan.failed {
                     let _ = writeln!(std::io::stderr(), "resident-java-driver: {line}");
                 }
-                Ok(Build::Failed(build_failure(&text).to_owned()))
+                Ok(Build::Failed {
+                    reason: if scan.busy {
+                        "build_tool_busy"
+                    } else {
+                        "build failed"
+                    }
+                    .to_owned(),
+                    tail: scan.tail.into_iter().collect(),
+                })
             }
             Ran::Exited(_) => {
-                let decision = full_recompilation(&text);
-                if let Some((task, cause)) = &decision {
+                if let Some((task, cause)) = &scan.full_recompile {
                     let _ = writeln!(
                         std::io::stderr(),
                         "resident-java-driver: full recompilation of {task}: {cause}"
                     );
                 }
                 Ok(Build::Done {
-                    full_recompile: decision.map(|(task, _)| task),
+                    full_recompile: scan.full_recompile.map(|(task, _)| task),
                 })
             }
         }
@@ -854,7 +902,7 @@ impl Driver {
             .arg(&self.targetroot);
         let log = self.gradle_dir.join("aggregate.log");
         let started = Instant::now();
-        match run(command, &log, id, input)? {
+        match run(command, &log, id, input)?.0 {
             Ran::Cancelled => Ok(true),
             Ran::Exited(status) => {
                 let _ = writeln!(
@@ -866,6 +914,9 @@ impl Driver {
                     status.success(),
                     "scip-java aggregate failed ({status}); see gradle/aggregate.log"
                 );
+                // The existing artifact bound (#1420 bounds) holds for the aggregate the driver
+                // reads, before anything of it is parsed.
+                check_artifact(output, artifact_bytes())?;
                 Ok(false)
             }
         }
@@ -874,24 +925,180 @@ impl Driver {
 
 enum Build {
     Done { full_recompile: Option<String> },
-    Failed(String),
+    Failed { reason: String, tail: Vec<String> },
     Cancelled,
 }
 
-/// Run `command` with its output in `log`, watching for a cancel of request `id`. A cancel
-/// interrupts the process (Gradle's client then cancels the build in its daemon), and kills it
-/// when it has not exited within [`INTERRUPT_GRACE`].
-fn run(mut command: Command, log: &Path, id: &str, input: &mut Input) -> Result<Ran> {
+/// The most bytes of one line of a child's output the driver reads; the rest of the line is
+/// skipped.
+const MAX_OUTPUT_LINE: usize = 16 * 1024;
+/// How many of a build's last output lines a failure carries (as a run's stderr tail).
+const TAIL_LINES: usize = 20;
+/// How long the output of an exited child may still drain.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// The bound on a log file and on an aggregate the driver reads: the producer run limits'
+/// (`exec::Limits`, T09 Bounds).
+fn log_bytes() -> u64 {
+    super::exec::Limits::default().log_bytes
+}
+
+fn artifact_bytes() -> u64 {
+    super::exec::Limits::default().artifact_bytes
+}
+
+/// An aggregate the driver reads must be within the artifact bound.
+pub(crate) fn check_artifact(path: &Path, limit: u64) -> Result<()> {
+    let length = fs::metadata(path).context("read the aggregate")?.len();
+    ensure!(length <= limit, "limit_exceeded: producer artifact bytes");
+    Ok(())
+}
+
+/// What the driver reads from a build's output as it streams: Gradle's full-recompilation
+/// decision, its lock timeout, its `FAILED` lines and the last lines.
+#[derive(Debug, Default)]
+pub(crate) struct Scan {
+    task: String,
+    pub full_recompile: Option<(String, String)>,
+    pub busy: bool,
+    pub failed: Vec<String>,
+    pub tail: VecDeque<String>,
+}
+
+impl Scan {
+    pub(crate) fn line(&mut self, line: &str) {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix("> Task ") {
+            self.task = header.split_whitespace().next().unwrap_or("").to_owned();
+        }
+        if self.full_recompile.is_none() {
+            if let Some(rest) = line
+                .split("require a full rebuild for incremental task '")
+                .nth(1)
+            {
+                let name = rest.split('\'').next().unwrap_or("").to_owned();
+                self.full_recompile = Some((name, line.chars().take(256).collect()));
+            } else if line.starts_with("Full recompilation is required because") {
+                self.full_recompile = Some((self.task.clone(), line.chars().take(256).collect()));
+            }
+        }
+        if line.contains("Timeout waiting to lock") {
+            self.busy = true;
+        }
+        if line.contains("FAILED") && self.failed.len() < 8 {
+            self.failed.push(line.chars().take(256).collect());
+        }
+        if !line.is_empty() {
+            if self.tail.len() == TAIL_LINES {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(line.chars().take(512).collect());
+        }
+    }
+}
+
+/// The scan of a whole log text, for tests.
+#[cfg(test)]
+pub(crate) fn scan_text(text: &str) -> Scan {
+    let mut scan = Scan::default();
+    for line in text.lines() {
+        scan.line(line);
+    }
+    scan
+}
+
+/// Where both of a child's output streams go: the log file, up to [`log_bytes`] (the rest is
+/// counted, not written), and the scan.
+struct Capture {
+    file: fs::File,
+    written: u64,
+    scan: Scan,
+}
+
+/// Read `stream` line by line into `capture`, each line at most [`MAX_OUTPUT_LINE`] bytes.
+fn drain(stream: impl Read, capture: &std::sync::Mutex<Capture>) {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut reader)
+            .take(MAX_OUTPUT_LINE as u64)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        // Skip the rest of an over-long line.
+        if line.last() != Some(&b'\n') && line.len() == MAX_OUTPUT_LINE {
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                match (&mut reader)
+                    .take(MAX_OUTPUT_LINE as u64)
+                    .read_until(b'\n', &mut rest)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if rest.last() == Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+            }
+            line.push(b'\n');
+        }
+        let Ok(mut capture) = capture.lock() else {
+            return;
+        };
+        let budget = log_bytes().saturating_sub(capture.written);
+        let take = (line.len() as u64).min(budget) as usize;
+        if take > 0 {
+            let _ = capture.file.write_all(&line[..take]);
+        }
+        capture.written = capture.written.saturating_add(line.len() as u64);
+        capture.scan.line(&String::from_utf8_lossy(&line));
+    }
+}
+
+/// Run `command` with its output in `log` (bounded) and scanned, watching for a cancel of
+/// request `id`. A cancel interrupts the process (Gradle's client then cancels the build in its
+/// daemon), and kills it when it has not exited within [`INTERRUPT_GRACE`].
+fn run(mut command: Command, log: &Path, id: &str, input: &mut Input) -> Result<(Ran, Scan)> {
     let file = fs::File::create(log).with_context(|| format!("create {}", log.display()))?;
+    let capture = std::sync::Arc::new(std::sync::Mutex::new(Capture {
+        file,
+        written: 0,
+        scan: Scan::default(),
+    }));
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawn {}", command.get_program().to_string_lossy()))?;
-    loop {
+    let (done, drained) = mpsc::channel();
+    for stream in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let capture = capture.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            drain(stream, &capture);
+            let _ = done.send(());
+        });
+    }
+    drop(done);
+    CURRENT_CHILD.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    let ran = loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(Ran::Exited(status));
+            break Ran::Exited(status);
         }
         if input.cancelled(id, Duration::from_millis(50)) {
             // SAFETY: the child is ours and not yet reaped, so its PID is still its own.
@@ -899,55 +1106,42 @@ fn run(mut command: Command, log: &Path, id: &str, input: &mut Input) -> Result<
                 libc::kill(child.id() as i32, libc::SIGINT);
             }
             let deadline = Instant::now() + INTERRUPT_GRACE;
+            let mut exited = false;
             while Instant::now() < deadline {
                 if child.try_wait()?.is_some() {
-                    return Ok(Ran::Cancelled);
+                    exited = true;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(Ran::Cancelled);
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            break Ran::Cancelled;
+        }
+    };
+    CURRENT_CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
+    // The output still in the pipes, within a bound: a descendant that kept a stream open does
+    // not hold the request.
+    let deadline = Instant::now() + DRAIN;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match drained.recv_timeout(left) {
+            Ok(()) => {}
+            Err(_) => break,
         }
     }
+    let scan = capture
+        .lock()
+        .map(|mut capture| std::mem::take(&mut capture.scan))
+        .unwrap_or_default();
+    Ok((ran, scan))
 }
 
 /// A command for `path`: the build launcher or the scip-java launcher, the only programs the
 /// driver runs (the one spawn site of the driver process, #1547).
 fn program(path: &Path) -> Command {
     Command::new(path)
-}
-
-/// The reason of a failed build: Gradle's lock timeout when another build holds the checkout's
-/// caches (#1528 `build_tool_busy`), else `build failed`.
-pub(crate) fn build_failure(log: &str) -> &'static str {
-    if log.contains("Timeout waiting to lock") {
-        "build_tool_busy"
-    } else {
-        "build failed"
-    }
-}
-
-/// The compile task Gradle fully recompiled, and its stated cause, from an `--info` log:
-/// `Full recompilation is required because …` under that task's `> Task` header, or
-/// `The input changes require a full rebuild for incremental task ':x'.`
-pub(crate) fn full_recompilation(log: &str) -> Option<(String, String)> {
-    let mut task = String::new();
-    for line in log.lines() {
-        let line = line.trim();
-        if let Some(header) = line.strip_prefix("> Task ") {
-            task = header.split_whitespace().next().unwrap_or("").to_owned();
-        } else if let Some(rest) = line
-            .split("require a full rebuild for incremental task '")
-            .nth(1)
-        {
-            let name = rest.split('\'').next().unwrap_or("").to_owned();
-            return Some((name, line.chars().take(256).collect()));
-        } else if line.starts_with("Full recompilation is required because") {
-            return Some((task, line.chars().take(256).collect()));
-        }
-    }
-    None
 }
 
 /// Every shard under `root` (`META-INF/scip`), as the source path it stands for.
@@ -1089,7 +1283,10 @@ pub(crate) fn scan_index(path: &Path) -> Result<Vec<IndexField>> {
             2 => varint(&mut reader, &mut at)?.ok_or_else(|| anyhow!("truncated SCIP field"))?,
             other => bail!("SCIP wire type {other}"),
         };
-        ensure!(at + body_len <= total, "truncated SCIP field");
+        let end = at
+            .checked_add(body_len)
+            .filter(|end| *end <= total)
+            .ok_or_else(|| anyhow!("truncated SCIP field"))?;
         let document = if field == 2 && wire == 2 {
             let mut message = vec![0; usize::try_from(body_len)?];
             reader.read_exact(&mut message)?;
@@ -1099,7 +1296,7 @@ pub(crate) fn scan_index(path: &Path) -> Result<Vec<IndexField>> {
             std::io::copy(&mut (&mut reader).take(body_len), &mut std::io::sink())?;
             None
         };
-        at += body_len;
+        at = end;
         fields.push(IndexField {
             start,
             len: at - start,

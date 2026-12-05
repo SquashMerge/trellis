@@ -596,7 +596,9 @@ fn the_java_ready_line_names_the_compiled_driver_and_the_pinned_scip_java() {
 fn a_java_build_failure_is_its_own_reply() {
     let reply = |reason: &str| {
         parse_reply(
-            &json!({"v": 1, "id": "u", "type": "buildFailed", "reason": reason}).to_string(),
+            &json!({"v": 1, "id": "u", "type": "buildFailed", "reason": reason,
+                    "tail": ["Compilation failed"]})
+            .to_string(),
             "u",
         )
         .unwrap()
@@ -604,13 +606,15 @@ fn a_java_build_failure_is_its_own_reply() {
     assert_eq!(
         reply("build failed"),
         Reply::BuildFailed {
-            reason: "build_failed".to_owned()
+            reason: "build_failed".to_owned(),
+            tail: vec!["Compilation failed".to_owned()],
         }
     );
     assert_eq!(
         reply("build_tool_busy"),
         Reply::BuildFailed {
-            reason: "build_tool_busy".to_owned()
+            reason: "build_tool_busy".to_owned(),
+            tail: vec!["Compilation failed".to_owned()],
         }
     );
     let delta = parse_reply(
@@ -1070,4 +1074,18 @@ fn pyreflys_driver_entry_and_stub_flag() {
         assert_eq!(NativeDriver::of(producer), expected, "{producer:?}");
         assert_eq!(native_row(Target::Real(producer)), expected);
     }
+}
+
+#[test]
+fn a_busy_resident_build_keeps_its_failure_reason() {
+    let busy = build_failure_diagnostics(&[
+        "> Task :compileJava".to_owned(),
+        "Timeout waiting to lock journal cache (/g/journal-1). It is currently in use by another Gradle instance.".to_owned(),
+    ]);
+    let failure = super::super::failure::summarize("scip-java", true, Some(&busy)).unwrap();
+    assert_eq!(failure.reason.as_deref(), Some("build_tool_busy"));
+    assert_eq!(failure.exit, "code 1");
+    let failed = build_failure_diagnostics(&["Compilation failed".to_owned()]);
+    let failure = super::super::failure::summarize("scip-java", true, Some(&failed)).unwrap();
+    assert_eq!(failure.reason, None);
 }

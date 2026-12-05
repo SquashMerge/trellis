@@ -476,6 +476,9 @@ enum Used {
     Fallback(String),
     /// The run itself failed while it held the server, for this typed error.
     Error(anyhow::Error),
+    /// The resident build failed, for this typed error, with what the build printed last
+    /// (#1547; #1528's failure summary).
+    Failed(anyhow::Error, Box<Diagnostics>),
     Cancelled,
     /// A native driver's inputs changed: the server was stopped, and the run starts another.
     Restart,
@@ -494,7 +497,7 @@ enum Driven {
     /// The run fails with this typed error, and the server, whose `worktree.json` now records no
     /// emission, is kept: scip-java's build failed, or the checkout changed while it built
     /// (#1547). Its next use is a full emission on the warm daemon.
-    Kept(anyhow::Error),
+    Kept(anyhow::Error, Option<Box<Diagnostics>>),
 }
 
 /// Where a resident use stages its artifact before it becomes the run's `out/`.
@@ -754,6 +757,9 @@ impl Run<'_> {
                     }
                     Used::Cancelled => return Ok(self.cancel_finish(None)),
                     Used::Error(error) => return Ok(self.finish_from_error(&error, None)),
+                    Used::Failed(error, diagnostics) => {
+                        return Ok(self.finish_from_error(&error, Some(&diagnostics)));
+                    }
                     Used::NotRetained => None,
                     Used::Fallback(note) => Some(note),
                     // `use_resident` restarts at most once and reports what came of it.
@@ -1245,9 +1251,12 @@ impl Run<'_> {
                 lease.discard("stopped: inputs changed");
                 Used::Restart
             }
-            Ok(Driven::Kept(error)) => {
+            Ok(Driven::Kept(error, diagnostics)) => {
                 lease.complete();
-                Used::Error(error)
+                match diagnostics {
+                    Some(diagnostics) => Used::Failed(error, diagnostics),
+                    None => Used::Error(error),
+                }
             }
             Err(error) => {
                 if self.cancelled() {
@@ -1380,7 +1389,7 @@ impl Run<'_> {
                 Err(error)
                     if in_checkout && RUN_ERRORS.contains(&typed_code(&error).0.as_str()) =>
                 {
-                    return Ok(Driven::Kept(error));
+                    return Ok(Driven::Kept(error, None));
                 }
                 Err(error) => return Err(error),
             }
@@ -1401,7 +1410,7 @@ impl Run<'_> {
                 &workspace,
             )
         {
-            return Ok(Driven::Kept(error));
+            return Ok(Driven::Kept(error, None));
         }
         // The driver's revision is the worktree's after every completed use.
         let emitted = previous
@@ -1505,14 +1514,19 @@ impl Run<'_> {
             ensure!(driver.is_native(), "resident: unrequested reload reply");
             return Ok(Driven::InputsChanged);
         }
-        if let Reply::BuildFailed { reason } = &reply {
+        if let Reply::BuildFailed { reason, tail } = &reply {
             // scip-java's build failed (#1547): the server stays warm and holds no emission, so
             // its next use is a full one. The batch command would run the same build.
             ensure!(in_checkout, "resident: unrequested build failure reply");
             let mut manifest = synced.manifest;
             manifest.emitted = None;
             resident_use::write_manifest(&server, &manifest)?;
-            return Ok(Driven::Kept(anyhow::anyhow!("producer_failed: {reason}")));
+            // The build's last lines stand in for a producer's output tail, so the run's failure
+            // summary names `build_tool_busy` as a batch run's does (#1528).
+            return Ok(Driven::Kept(
+                anyhow::anyhow!("producer_failed: {reason}"),
+                Some(Box::new(resident_use::build_failure_diagnostics(tail))),
+            ));
         }
         if let Reply::Cancelled { revision: at } = &reply {
             // The server acknowledged the cancel in time (A2): it holds the step's documents,
@@ -1546,7 +1560,7 @@ impl Run<'_> {
             let mut manifest = synced.manifest;
             manifest.emitted = None;
             resident_use::write_manifest(&server, &manifest)?;
-            return Ok(Driven::Kept(anyhow::anyhow!("{STALE_DURING}")));
+            return Ok(Driven::Kept(anyhow::anyhow!("{STALE_DURING}"), None));
         }
         let delta = match (&reply, &mode) {
             (

@@ -29,12 +29,15 @@ result}}`.
 - **Harness.** `tools/resident-java/harness.py` runs the driver as Trellis does, in a scratch
   clone of each corpus with a scratch `HOME` and Gradle user home, and the scip-java CLI
   (`index --build-tool Gradle`) on a second clone after every step. It checks: the driver's first
-  full emission equals the CLI's, byte for byte; on every step, the previous effective index with
-  the re-emitted documents replaced and deleted ones removed equals the CLI's output for the
-  edited tree under admitted evidence **including every relationship**
-  ([#1545](https://github.com/SquashMerge/trellis/issues/1545)), with byte equality recorded; and
-  documents under build output directories (which batch writing drops) are compared but not
-  required to match. Corpora: `tests/fixtures/producers/java-gradle` with the
+  full emission equals the CLI's, byte for byte; on every step, the index admission would
+  publish equals a fresh CLI run on the edited tree under admitted evidence **including every
+  relationship** ([#1545](https://github.com/SquashMerge/trellis/issues/1545)), over every
+  document, a missing or extra one failing, with byte equality recorded. A delta is composed as
+  admission composes it ([#1416](../contract-v1/1416-delta-batches.md)): its artifact's documents,
+  then every document of the **last full** emission that it neither re-emits nor lost to a
+  deletion since that full; nothing of an earlier delta carries over. Documents under build
+  output directories, which batch writing drops, are compared but not required to match. A run
+  that skips the oracle on any step is never `passed`. Corpora: `tests/fixtures/producers/java-gradle` with the
   `tests/fixtures/resident-java/probe` overlay, and any local Gradle corpus.
 
 The closed shape check of Amendment 2 accepts this form for scip-java: `driverSha256` and

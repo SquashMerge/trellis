@@ -168,26 +168,26 @@ fn a_delta_reemits_what_differs_from_the_base_and_what_changed_since() {
 
 #[test]
 fn gradle_full_recompilations_name_their_task() {
+    let task = |log: &str| scan_text(log).full_recompile.map(|(task, _)| task);
     let log = "> Task :compileJava\nTask ':compileJava' is not up-to-date because:\n  Input property '$1' file /x/build/resources/main/META-INF/build-info.properties has changed.\nThe input changes require a full rebuild for incremental task ':compileJava'.\n";
-    assert_eq!(
-        full_recompilation(log).map(|(task, _)| task).as_deref(),
-        Some(":compileJava")
-    );
+    assert_eq!(task(log).as_deref(), Some(":compileJava"));
     let log = "> Task :lib:compileJava\nFull recompilation is required because no incremental change information is available.\n";
-    assert_eq!(
-        full_recompilation(log).map(|(task, _)| task).as_deref(),
-        Some(":lib:compileJava")
-    );
+    assert_eq!(task(log).as_deref(), Some(":lib:compileJava"));
     let incremental =
         "> Task :compileJava\nIncremental compilation of 2 classes completed in 0.1 secs.\n";
-    assert_eq!(full_recompilation(incremental), None);
-    assert_eq!(
-        build_failure(
-            "Timeout waiting to lock journal cache. It is currently in use by another Gradle instance."
-        ),
-        "build_tool_busy"
+    assert_eq!(task(incremental), None);
+    let busy = scan_text(
+        "Timeout waiting to lock journal cache. It is currently in use by another Gradle instance.",
     );
-    assert_eq!(build_failure("Compilation failed"), "build failed");
+    assert!(busy.busy);
+    let failed = scan_text("> Task :compileJava FAILED\nCompilation failed\n");
+    assert!(!failed.busy);
+    assert_eq!(failed.failed, ["> Task :compileJava FAILED"]);
+    // The tail keeps the last lines only.
+    let long: String = (0..50).map(|i| format!("line {i}\n")).collect();
+    let tail = scan_text(&long).tail;
+    assert_eq!(tail.len(), 20);
+    assert_eq!(tail.back().map(String::as_str), Some("line 49"));
 }
 
 #[test]
@@ -342,8 +342,37 @@ fn a_cancel_names_its_request() {
 }
 
 #[test]
-fn the_daemon_a_build_ran_on_is_read_from_its_log() {
-    let log = "Starting build in new daemon [memory: 512 MiB]\nThe client will now receive all logging from the daemon (pid: 75132). The daemon log file: /x/daemon-75132.out.log\n";
-    assert_eq!(daemon_pid(log), Some(75132));
-    assert_eq!(daemon_pid("BUILD SUCCESSFUL"), None);
+fn daemons_are_enrolled_from_the_servers_registry() {
+    assert_eq!(registry_pid("daemon-75132.out.log"), Some(75132));
+    assert_eq!(registry_pid("daemon-0.out.log"), None);
+    assert_eq!(registry_pid("registry.bin"), None);
+    let dir = tempfile::tempdir().unwrap();
+    let daemons = Daemons::new(dir.path().to_path_buf());
+    assert!(daemons.alive().is_empty());
+    // A daemon's log appears when it starts: it is enrolled at the next look, while it lives.
+    let version = dir.path().join("9.9.3");
+    fs::create_dir_all(&version).unwrap();
+    let pid = std::process::id() as i32;
+    fs::write(version.join(format!("daemon-{pid}.out.log")), b"").unwrap();
+    assert_eq!(daemons.alive(), [pid]);
+}
+
+#[test]
+fn a_malformed_or_oversized_index_is_refused_before_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.scip");
+    // A document field whose length runs past the file, and one past u64.
+    let mut bytes = vec![0x12];
+    bytes.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+    fs::write(&path, &bytes).unwrap();
+    assert!(scan_index(&path).is_err());
+    fs::write(&path, [0x12, 0x7f, 0x0a]).unwrap();
+    assert!(scan_index(&path).is_err());
+    // Over the artifact bound, before anything is parsed.
+    fs::write(&path, vec![0_u8; 64]).unwrap();
+    assert!(check_artifact(&path, 64).is_ok());
+    assert_eq!(
+        check_artifact(&path, 63).unwrap_err().to_string(),
+        "limit_exceeded: producer artifact bytes"
+    );
 }

@@ -440,6 +440,37 @@ fn a_stopped_server_stops_its_daemon() {
     });
 }
 
+/// The daemon a build starts is the driver's while that build still runs: a stop during the
+/// first build, held at the point the daemon exists, stops it (Prime2 review of #1548).
+#[test]
+fn a_daemon_is_owned_while_its_first_build_runs() {
+    let (mut driver, _) = Driver::start(&[]);
+    driver.marker("hang", true);
+    driver.send(&json!({
+        "v": 1, "id": "f1", "revision": "r1", "projectRoot": "file:///checkout",
+        "output": "out/f1.scip", "op": "full", "changed": [], "added": [], "deleted": [],
+        "others": [],
+    }));
+    // The hook: the stand-in client has started its daemon and holds the build.
+    let pid_file = driver.server.join("gradle/daemon/fake-daemon.pid");
+    let mut daemon = 0_i32;
+    trellis::testing::wait_until("the build's daemon started", || {
+        daemon = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        daemon > 0
+    });
+    // SAFETY: the driver is this test's child, not yet reaped.
+    unsafe {
+        libc::kill(driver.child.id() as i32, libc::SIGTERM);
+    }
+    assert!(!driver.child.wait().unwrap().success());
+    trellis::testing::wait_until("the daemon stopped", || {
+        trellis::producer::process_info::start_time(daemon).is_none()
+    });
+}
+
 #[test]
 fn the_daemons_and_the_group_are_held_to_the_memory_bound() {
     let temp = tempfile::tempdir().unwrap();
@@ -473,9 +504,15 @@ fn a_failed_build_keeps_the_driver_without_an_emission() {
     driver.marker("fail", true);
     driver.write("src/A.java", "class A { broken\n");
     let failed = driver.delta("d2", "r2", "r1", [&["src/A.java"], &[], &[]]);
-    assert_eq!(
-        failed,
-        json!({"v": 1, "id": "d2", "type": "buildFailed", "reason": "build failed"})
+    assert_eq!(failed["type"], "buildFailed", "{failed}");
+    assert_eq!(failed["reason"], "build failed");
+    assert!(
+        failed["tail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "Compilation failed; see the compiler error output."),
+        "{failed}"
     );
     // The driver holds no emission now: a delta from any revision asks for a full one.
     driver.marker("fail", false);

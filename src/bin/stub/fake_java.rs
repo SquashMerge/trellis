@@ -16,7 +16,8 @@
 //!
 //! Like Gradle, the first build starts a "daemon" in a session of its own (`--sleep-forever`,
 //! its PID in `<registry base>/fake-daemon.pid`) and every build names it in Gradle's `--info`
-//! line, so the driver's ownership of it can be tested.
+//! line, and writes its `<base>/9.9.3/daemon-<pid>.out.log`, as Gradle's does, so the driver's
+//! ownership of it can be tested.
 //!
 //! `--fake-scip-java --version` prints the pinned version text; `--fake-scip-java aggregate
 //! --output <o> --targetroot <t>` writes a SCIP index of one document per shard, in path order,
@@ -135,6 +136,11 @@ fn daemon(base: &Path) -> u32 {
         });
     }
     let pid = command.spawn().expect("fake daemon").id();
+    // Gradle's daemon writes its log in the registry when it starts; the PID file, which tests
+    // wait for, comes after it.
+    let logs = base.join("9.9.3");
+    fs::create_dir_all(&logs).expect("registry version");
+    fs::write(logs.join(format!("daemon-{pid}.out.log")), b"").expect("daemon log");
     fs::write(&file, pid.to_string()).expect("pid file");
     pid
 }

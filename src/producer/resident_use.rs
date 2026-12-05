@@ -739,7 +739,7 @@ pub enum Reply {
     /// scip-java's driver: the project's build failed (a compile error, or another build holding
     /// the checkout's Gradle locks: `build_tool_busy`). The server stays warm and holds no
     /// emission (#1547).
-    BuildFailed { reason: String },
+    BuildFailed { reason: String, tail: Vec<String> },
 }
 
 #[derive(Deserialize)]
@@ -762,6 +762,7 @@ struct RawReply {
     rust_analyzer: Option<String>,
     pyrefly: Option<String>,
     scip_java: Option<String>,
+    tail: Option<Vec<String>>,
     reemitted: Option<Vec<String>>,
     emitted: Option<Vec<String>>,
     documents: Option<Vec<EchoedDocument>>,
@@ -816,6 +817,14 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
                 Some(super::failure::BUILD_TOOL_BUSY) => super::failure::BUILD_TOOL_BUSY.to_owned(),
                 _ => "build_failed".to_owned(),
             },
+            // The build's last lines, bounded as a run's output tail is.
+            tail: raw
+                .tail
+                .unwrap_or_default()
+                .into_iter()
+                .take(20)
+                .map(|line| line.chars().take(512).collect())
+                .collect(),
         }),
         ("cancelled", None) => Ok(Reply::Cancelled {
             revision: raw
@@ -1022,6 +1031,21 @@ pub fn check_delta(
         "resident: re-emitted document outside the request"
     );
     Ok(())
+}
+
+/// The diagnostics of a resident scip-java build that failed (#1547): its last lines stand in for
+/// a producer's output tail, so the run's failure summary gives the reason a batch run's would,
+/// `build_tool_busy` included (#1528).
+pub fn build_failure_diagnostics(tail: &[String]) -> super::Diagnostics {
+    super::Diagnostics {
+        exit: super::ExitReport {
+            code: Some(1),
+            ..super::ExitReport::default()
+        },
+        memory_enforcement: "sampled".to_owned(),
+        stdout_tail: tail.join("\n"),
+        ..super::Diagnostics::default()
+    }
 }
 
 /// scip-java's re-emitted documents without the generated sources it aggregated (#1547): a

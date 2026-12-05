@@ -70,6 +70,38 @@ class CompareTest(unittest.TestCase):
         self.assertFalse(missing["equal"])
 
 
+class ComposeTest(unittest.TestCase):
+    def test_a_delta_is_composed_against_the_last_full_not_the_previous_delta(self):
+        # Prime2's counterexample (#1548 review): delta 1 re-emits Override with a new inverse
+        # relationship; delta 2 omits it because it did not change since delta 1. Admission
+        # composes delta 2 on the full base, so Override reverts to the base's relationships,
+        # which the clean oracle does not have: the harness must fail.
+        old = document("src/Override.java", [relationship("demo/Old#name().")])
+        new = document("src/Override.java", [relationship("demo/Old#name()."),
+                                             relationship("demo/New#name().")])
+        edited = {i: document("src/Edited.java", [relationship(f"demo/E{i}#name().")])
+                  for i in range(3)}
+        base = {"src/Override.java": old, "src/Edited.java": edited[0]}
+        oracle = {"src/Override.java": new, "src/Edited.java": edited[2]}
+        omitted = harness.compose(base, set(), {"src/Edited.java"},
+                                  {"src/Edited.java": edited[2]})
+        self.assertFalse(harness.compare(omitted, oracle)["equal"])
+        closed = harness.compose(base, set(), {"src/Edited.java", "src/Override.java"},
+                                 {"src/Edited.java": edited[2], "src/Override.java": new})
+        self.assertTrue(harness.compare(closed, oracle)["equal"])
+        # A dependent that returns to its base output is correctly inherited again.
+        reverted = harness.compose(base, set(), {"src/Edited.java"},
+                                   {"src/Edited.java": edited[2]})
+        self.assertTrue(harness.compare(reverted, {"src/Override.java": old,
+                                                   "src/Edited.java": edited[2]})["equal"])
+
+    def test_documents_deleted_since_the_base_are_not_inherited(self):
+        base = {"src/A.java": document("src/A.java"), "src/B.java": document("src/B.java")}
+        composed = harness.compose(base, {"src/B.java"}, set(), {})
+        self.assertEqual(sorted(composed), ["src/A.java"])
+        self.assertFalse(harness.compare(composed, base)["equal"])
+
+
 class CorpusTest(unittest.TestCase):
     def test_an_overlay_is_copied_and_its_build_lines_appended(self):
         with tempfile.TemporaryDirectory() as temp:

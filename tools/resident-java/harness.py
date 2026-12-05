@@ -11,14 +11,16 @@ step. It checks:
 1. full: the driver's first full emission equals the CLI's, byte for byte, for every document
    outside a build output directory (`build/`, `target/`); generated documents there, which
    batch writing drops (#1510 item 7), are compared and recorded, not required;
-2. steps: after each edit, applied identically to both copies and cumulatively, the effective
-   index (the previous one with the reply's re-emitted documents replaced from its artifact,
-   re-emitted documents without output removed, and deleted ones removed; a full reply replaces
-   it) equals the CLI's output for the edited tree under admitted evidence INCLUDING every
-   relationship (#1545), for every document outside a build output directory; byte equality is
-   recorded. The artifact holds exactly the documents the reply says it emitted, and they are a
-   subset of the re-emitted ones. A step with `expect: full` must escalate; any other step that
-   escalates is recorded (`resident: full (escalated: …)`) and still compared;
+2. steps: after each edit, applied identically to both copies and cumulatively, the index
+   admission would publish (#1416) equals a fresh CLI run on the edited tree under admitted
+   evidence INCLUDING every relationship (#1545), over every document outside a build output
+   directory, with a missing or extra one failing. A delta is composed against the LAST FULL
+   emission, exactly as admission composes it: the delta's artifact documents, then every base
+   document that is neither re-emitted nor deleted since the base (`compose`); a full reply is
+   the new base. Byte equality is recorded. The artifact holds exactly the documents the reply
+   says it emitted, a subset of the re-emitted ones. A step with `expect: full` must escalate;
+   any other step that escalates is recorded and still compared. A run that skips the oracle on
+   any step (`--oracle-steps`) is never `passed`;
 3. ownership: the server's Gradle daemon (which Gradle starts in a session of its own) runs
    from the server's own daemon registry, and the driver stops it: after end of input neither the
    daemon nor anything of the driver's group is left.
@@ -297,6 +299,15 @@ def apply(step, trees):
     return lists
 
 
+def compose(base, deleted_since_base, reemitted, artifact):
+    """The documents admission publishes for a delta (#1416): every document of the delta's
+    artifact, and every document of the last full base that the delta neither re-emits nor
+    lost to a deletion since that base. Nothing of an earlier delta survives."""
+    out = {p: b for p, b in base.items() if p not in reemitted and p not in deleted_since_base}
+    out.update(artifact)
+    return out
+
+
 def load_docs(path):
     _, docs, _, _ = scip_read.load(str(path))
     return docs
@@ -379,6 +390,7 @@ def corpus(a, name, spec, steps, work, result):
         if reply.get("type") != "done" or reply.get("mode") != "full":
             raise HarnessError(f"full: {reply}")
         base = revision
+        base_docs, deleted_since_base = dict(docs), set()
         effective = dict(docs)
         full = compare(effective, ref_docs)
         hand_bytes = all(effective.get(p) == ref_docs.get(p)
@@ -407,18 +419,17 @@ def corpus(a, name, spec, steps, work, result):
                 raise HarnessError(f"{label}: {reply}")
             if docs is None:
                 raise HarnessError(f"{label}: no artifact")
+            deleted_since_base |= set(lists["deleted"])
+            deleted_since_base -= set(lists["added"])
             if reply["mode"] == "full":
+                base_docs, deleted_since_base = dict(docs), set()
                 effective = dict(docs)
                 base = revision
             else:
                 reemitted, emitted = set(reply["reemitted"]), set(reply["emitted"])
                 if set(docs) != emitted or not emitted <= reemitted:
                     raise HarnessError(f"{label}: artifact {sorted(docs)} vs emitted {sorted(emitted)}")
-                for path in lists["deleted"]:
-                    effective.pop(path, None)
-                for path in reemitted:
-                    effective.pop(path, None)
-                effective.update(docs)
+                effective = compose(base_docs, deleted_since_base, reemitted, docs)
                 srow["reemitted"] = len(reemitted)
                 srow["reemittedHandWritten"] = len([p for p in reemitted if not generated(p)])
                 srow["touched"] = len(lists["changed"]) + len(lists["added"])
@@ -434,6 +445,8 @@ def corpus(a, name, spec, steps, work, result):
                 if not cmp["equal"]:
                     row["steps"].append(srow)
                     raise HarnessError(f"{label}: differs from the CLI")
+            else:
+                srow["unchecked"] = True
             row["steps"].append(srow)
         group = driver.group()
         row["groupRssMiBAtEnd"] = round(sum(r for _, r, _ in group) / 1024, 1)
@@ -444,6 +457,9 @@ def corpus(a, name, spec, steps, work, result):
             row["deltaSecs"] = {"p50": round(statistics.median(deltas), 2),
                                 "max": max(deltas), "n": len(deltas)}
         row["fullEscalations"] = [s["id"] for s in row["steps"] if s["mode"] == "full"]
+        unchecked = [s["id"] for s in row["steps"] if s.get("unchecked")]
+        if unchecked:
+            raise HarnessError(f"steps without an oracle comparison: {unchecked}")
         row["result"] = "passed"
     finally:
         pgid = driver.proc.pid
