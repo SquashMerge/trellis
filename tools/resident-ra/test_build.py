@@ -36,7 +36,10 @@ class Pinned(unittest.TestCase):
             })
 
     def test_a_target_the_pin_does_not_qualify_names_nothing(self):
-        self.assertIsNone(build.pinned("x86_64-apple-darwin"))
+        # The Linux release binaries passed only the fixture harness, not the full one on the
+        # Trellis checkout (A4), so they are not pinned yet and keep `rust-analyzer scip`.
+        for target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin"):
+            self.assertIsNone(build.pinned(target), target)
 
 
 if __name__ == "__main__":

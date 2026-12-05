@@ -576,11 +576,6 @@ function selfTest(documents) {
           const document = structuredClone(base);
           delete at(document)[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
-        } else if (route.at(-1) === "driverSha256" && route.at(-2) === "deltaMode" && Object.keys(value).length > 1) {
-          // #1419 A4: a pin qualifies any non-empty set of targets, so one of several may go.
-          const document = structuredClone(base);
-          delete at(document)[key];
-          assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
         } else {
           hardwareMutation(base, `${label} missing ${key}`, (document) => { delete at(document)[key]; });
         }
