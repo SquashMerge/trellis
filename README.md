@@ -117,7 +117,7 @@ null reason does not prove vector availability. See the
 - Native tree-sitter JavaScript (`.js`, `.mjs`, `.cjs`), TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`), Java (`.java`) and Python (`.py`) extraction.
 - Optional SCIP import for all five languages through `trellis producer`; without it, calls stay syntax-only and unresolved.
 - Source hashes, provenance, explicit unresolved boundaries, callbacks and control regions.
-- Atomic full-index publication to SQLite; background refresh, progress and cancellation.
+- Atomic publication of each validated index revision to SQLite; a failed or cancelled run leaves the previous one readable. Watcher-driven background refresh, with progress and cancellation.
 - Snapshot-consistent source reads and bounded, cycle-safe static call queries.
 - Loopback-only API with bearer authentication, Host/Origin checks and a cached-source viewer.
 - `trellis api`: the few browser routes the Herdr mod reads, through the daemon socket, so the mod can read another machine's daemon with Herdr's `exec` ([details](docs/daemon-v1.md#trellis-api-browser-routes-through-the-cli-817)).
@@ -132,7 +132,7 @@ then open its cached source. Expand deeper only when needed. Unsupported languag
 remain explicit boundaries; parsing is not type resolution or an observed execution trace.
 Java/Python indexing never runs Gradle, Maven, Python imports, decorators or package commands.
 
-## Planned agent and semantic integration
+## Agent and semantic integration
 
 The accepted direction supports agents running directly in a terminal (including terminal tabs in
 Trellis or optional Herdr panes), and agents connected through ACP, primarily Mimir. Both use the
@@ -140,9 +140,12 @@ same portable MCP tools. The local `trellis mcp` stdio protocol layer is shipped
 ACP sessions and embedded terminals are **not implemented yet**. The authenticated browser
 `serve` daemon remains separate.
 
-Run `trellis mcp --workspace <path>` for the local, read-only stdio daemon client. The original six tools,
-in order, are `trellis_workspace_describe`, `trellis_find_symbols`, `trellis_declaration`,
-`trellis_outgoing_calls`, `trellis_incoming_calls` and `trellis_read_source`. The daemon serves evidence from one selected,
+Run `trellis mcp --workspace <path>` for the local, read-only stdio daemon client. Its catalog has
+fifteen tools, in this order: `trellis_workspace_describe`, `trellis_find_symbols`,
+`trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`,
+`trellis_read_source`, `trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
+`trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
+`trellis_rules_for`. The daemon serves evidence from one selected,
 validated cached snapshot; before a valid head is ready, evidence tools return typed
 `index_not_ready`, while describe can report not-ready status. Declaration takes a `symbolId` with
 no `limit` or `view`; outgoing calls takes a `symbolId` and optional `limit`, with no `view`.
@@ -168,7 +171,24 @@ protocol fixtures with `cargo nextest run --locked --features test-support --tes
 fresh, exact, unambiguous internal direct or constructor bindings expand; every other call is a
 labelled boundary, and frontiers, `partial` and warnings say what was left out. It is static
 evidence, not a runtime trace. An answer over the response cap is reduced to a smaller `maxCalls`
-and says so (`truncationReason:"response_bytes"`). The current SCIP importer sets `dispatch: unknown` on every call binding, so until dispatch evidence lands (#12, #14), `trellis_call_graph` on imported data stops at the root's direct callees.
+and says so (`truncationReason:"response_bytes"`).
+
+On imported SCIP data the graph expands as far as dispatch is proven. The importer classifies
+each call binding as `direct`, `constructor`, `dynamic` or `unknown`, from the measured shape of
+the native call and the native declaration of its exactly bound target:
+
+- `direct`: a plain call to a free function (JavaScript, TypeScript, Rust, Python), a Rust path
+  call to a free function, a Python module-attribute call to a free function, a Rust member or
+  path call to an inherent method, and a Java call to a `static`, `private` or `final` method.
+- `constructor`: a JavaScript or TypeScript `new` of a class, and a Python call of a class.
+- `dynamic`: a Rust trait method, a JavaScript, TypeScript or Python member call to a method,
+  and any other Java method call.
+- `unknown`: everything else, and any binding that no longer resolves to the declaration it
+  was classified against.
+
+`trellis_call_graph` expands through `direct` and `constructor` bindings, to the requested
+`depth`. A `dynamic` or `unknown` binding is a boundary with reason `dispatch`: the graph shows
+the bound declaration as the call's target and does not expand it.
 
 [Reviewed architecture rules](docs/rules.md) adds three read-only MCP tools
 (`trellis_references`, `trellis_rules_check`, `trellis_rules_explain`), the no-argument
@@ -186,8 +206,10 @@ shipped work. The [architecture overview](SPEC.md) lists what is built and what 
 See the [local topology](docs/local-topology.md), [MCP contract](docs/mcp-readonly-pilot-contract.md),
 [semantic evidence contract](docs/semantic-evidence/contract-v1.md),
 [terminal workbench design](docs/terminal-workbench-contract.md),
-[optional LSP assessment](docs/lsp-integration-plan.md), and the proposed
-[semantic search plan](docs/semantic-search-plan.md).
+[optional LSP assessment](docs/lsp-integration-plan.md), and
+[Decision 0018](docs/semantic-evidence/decisions/0018-semantic-symbol-retrieval.md), which governs
+`trellis_search_symbols` (the earlier [semantic search plan](docs/semantic-search-plan.md) is its
+design background).
 
 ## Development
 
