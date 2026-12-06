@@ -1058,12 +1058,11 @@ fn a_checkout_root_with_no_model_does_not_stop_a_nested_proof() {
 /// Module directories are those of the targets the member model admits. `tools` has
 /// `autobins = false` and its library in `code/`, so it has no crate root in `tools/src`,
 /// and the workspace at `tools/src/service` is disjoint from it. Cargo lists just the two
-/// library targets.
+/// library targets. Expected change: both proved, where both were refused.
 #[test]
 fn a_package_holds_no_module_directory_for_a_target_it_does_not_have() {
-    let tools = "[package]\nname = \"tools\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobins = false\n[lib]\npath = \"code/lib.rs\"\n[workspace]\n";
     let service = package("service", "2021", "[workspace]\n");
-    expect(
+    let files = |tools| {
         describe(&[
             ("src/lib.rs", "pub fn top() {}\n"),
             ("tools/Cargo.toml", tools),
@@ -1072,7 +1071,23 @@ fn a_package_holds_no_module_directory_for_a_target_it_does_not_have() {
             ("tools/src/service/Cargo.toml", &service),
             ("tools/src/service/src/lib.rs", "mod a;\nuse a::X;\n"),
             ("tools/src/service/src/a.rs", INNER_A),
-        ]),
+        ])
+    };
+    let tools = "[package]\nname = \"tools\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobins = false\n[lib]\npath = \"code/lib.rs\"\n[workspace]\n";
+    expect(
+        files(tools),
+        &[
+            "root tools/code/lib.rs lib uniform=true externs=[] packages=[]",
+            "root tools/src/service/src/lib.rs lib uniform=true externs=[] packages=[]",
+            "members [service,tools]",
+            "edge tools/code/lib.rs -> tools/code/a.rs [a::X]",
+            "edge tools/src/service/src/lib.rs -> tools/src/service/src/a.rs [a::X]",
+        ],
+    );
+    // The control: with target discovery on, `tools/src/main.rs` is a candidate the model
+    // admits, so `tools/src` holds its modules and both roots are refused.
+    expect(
+        files(&tools.replace("autobins = false\n", "")),
         &[
             "members []",
             "unknown tools/code/lib.rs [a::X] rust_nested_workspace_overlap",
@@ -1082,7 +1097,7 @@ fn a_package_holds_no_module_directory_for_a_target_it_does_not_have() {
 }
 
 /// Containment: a drive-qualified `members` or `exclude` entry is outside the nested proof's
-/// relative path model.
+/// relative path model. Expected change: refused, where it was proved.
 #[test]
 fn a_drive_qualified_members_or_exclude_entry_of_a_nested_root() {
     for workspace in [
@@ -1097,9 +1112,8 @@ fn a_drive_qualified_members_or_exclude_entry_of_a_nested_root() {
                 ("inner/src/lib.rs", "use std::fmt::Debug;\n"),
             ]),
             &[
-                "root inner/src/lib.rs lib uniform=true externs=[] packages=[]",
-                "members [inner]",
-                "edge inner/src/lib.rs -> package std [std::fmt::Debug]",
+                "members []",
+                "unknown inner/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
             ],
         );
     }
@@ -1191,7 +1205,8 @@ fn a_non_string_library_path_leaves_only_its_package_unproved() {
 }
 
 /// #1269: the unproved manifests are in one path order across workspaces, an outer member
-/// after a nested member that sorts before it.
+/// after a nested member that sorts before it. Expected change: path order, where the outer
+/// root's list came first.
 #[test]
 fn unproved_manifests_are_in_path_order_across_workspaces() {
     expect(
@@ -1206,6 +1221,6 @@ fn unproved_manifests_are_in_path_order_across_workspaces() {
         .into_iter()
         .filter(|line| line.starts_with("unproved "))
         .collect(),
-        &["unproved z/Cargo.toml", "unproved a/broken/Cargo.toml"],
+        &["unproved a/broken/Cargo.toml", "unproved z/Cargo.toml"],
     );
 }

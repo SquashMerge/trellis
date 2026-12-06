@@ -334,6 +334,12 @@ fn changes(answer: &Value) -> (u64, u64, u64) {
     (count("new"), count("fixed"), count("unconfirmed"))
 }
 
+/// The one unconfirmed change's direction and reasons.
+fn unconfirmed(answer: &Value) -> (&Value, &Value) {
+    let change = &answer["unconfirmed"][0];
+    (&change["direction"], &change["reasons"])
+}
+
 /// A nested member's declaration that disappears because its own workspace root stopped
 /// being a proved root, with the member's manifest, source and declaration untouched, was
 /// not judged on that side. A standalone check reports nothing for the root.
@@ -362,13 +368,32 @@ fn a_declaration_lost_with_its_nested_root_proof() {
             assert_eq!(rows(&data, "instances", DECLARATIONS), vec![], "{broken}");
             // Standalone: no entry for a nested root that is not proved.
             assert_eq!(data[UNPROVED_MANIFESTS], json!([]), "{broken}");
-            assert_eq!(data.get("nestedWorkspaceRoots"), None, "{broken}");
-            // The root broke.
+            // Expected change: the CLI-only comparison field names the root as a nested
+            // manifest that is no proved root, and `other` as a proved one.
+            let set = &lost.documents[0].key.source_set_id;
+            assert_eq!(
+                data[NESTED_WORKSPACE_ROOTS],
+                json!({"proved":[{"sourceSetId":set,"path":"other/Cargo.toml",
+                    "members":["other/quiet/Cargo.toml"]}],
+                    "unproved":[{"sourceSetId":set,"path":"tools/Cargo.toml"}]}),
+                "{broken}"
+            );
+            // The root broke. Expected change: unconfirmed, not fixed.
             let answer = diff_of(&proved, &lost);
-            assert_eq!(changes(&answer), (0, 1, 0), "{broken}: {answer}");
-            // The root was repaired.
+            assert_eq!(changes(&answer), (0, 0, 1), "{broken}: {answer}");
+            assert_eq!(
+                unconfirmed(&answer),
+                (&json!("disappeared"), &json!(["unknown"])),
+                "{broken}"
+            );
+            // The root was repaired. Expected change: unconfirmed, not new.
             let answer = diff_of(&lost, &proved);
-            assert_eq!(changes(&answer), (1, 0, 0), "{broken}: {answer}");
+            assert_eq!(changes(&answer), (0, 0, 1), "{broken}: {answer}");
+            assert_eq!(
+                unconfirmed(&answer),
+                (&json!("appeared"), &json!(["unknown"])),
+                "{broken}"
+            );
         }
     }
 }
@@ -428,9 +453,10 @@ fn a_root_above_a_declarations_own_root_is_no_prerequisite() {
         let removed = under_another_root("[workspace\n", own, "");
         assert_eq!(changes(&diff_of(&proved, &removed)), (0, 1, 0));
         assert_eq!(changes(&diff_of(&removed, &proved)), (1, 0, 0));
-        // Its own root breaks, with the root above it still proved.
+        // Its own root breaks, with the root above it still proved. Expected change:
+        // unconfirmed both ways.
         let lost = under_another_root(above, "[workspace\n", tables);
-        assert_eq!(changes(&diff_of(&proved, &lost)), (0, 1, 0));
-        assert_eq!(changes(&diff_of(&lost, &proved)), (1, 0, 0));
+        assert_eq!(changes(&diff_of(&proved, &lost)), (0, 0, 1));
+        assert_eq!(changes(&diff_of(&lost, &proved)), (0, 0, 1));
     }
 }

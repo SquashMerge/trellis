@@ -23,7 +23,13 @@ Cargo manifest it needs newly proves nothing. It needs the root manifest and the
 its package's descriptor cites, which the record keeps once a package
 (`declarationManifestsByPackage`); the measurement has `unprovedManifests` from rules check.
 A package whose descriptor cites none is recorded as null: any newly unproved manifest
-counts, as it does for a package the record does not list.
+counts, as it does for a package the record does not list. A declaring member of a proved
+nested Cargo workspace (#1569) also needs its own workspace root, the root whose members
+include the member's manifest in rules check's `nestedWorkspaceRoots`: the record lists it
+among the package's manifests, and a listed manifest in the measurement's
+`nestedWorkspaceRoots.unproved` (retained, but unreadable, unparsable or a `workspace` that
+is no proved root) is lost too. An older record, or a package recorded as null, reads as
+before: no nested file counts that the record does not list.
 
 A pair of `$layers` is its source path and its destination path. A pair of any other rule
 (#1266) is kept apart, in maps keyed by its rule, then its source path, then its
@@ -162,6 +168,13 @@ UNPROVED = "unprovedManifests"
 # package. null, or a package not listed, means no manifest was cited: any newly unproved
 # manifest may be one. Kept only when there is one.
 NEEDS = "declarationManifestsByPackage"
+# #1569: rules check's proved nested Cargo workspace roots with their members, and the
+# retained nested manifests that are no proved root: {"proved": [{path, members}],
+# "unproved": [{path}]}. A declaring member's own root is recorded in NEEDS.
+NESTED = "nestedWorkspaceRoots"
+# The paths of the measurement's nested manifests that are no proved root. Only a
+# measurement has them; the record keeps its shape.
+NESTED_UNPROVED = "nestedUnprovedManifests"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
@@ -439,6 +452,8 @@ def summarize(payload):
                         if is_within(row)}),
         UNLAYERED: unlayered,
         UNPROVED: sorted({entry["path"] for entry in payload.get(UNPROVED, [])}),
+        NESTED_UNPROVED: sorted({entry["path"]
+                                 for entry in payload.get(NESTED, {}).get("unproved", [])}),
         NEEDS: declaration_manifests(payload, (*deviating, *excepted)),
     }, (len(instances) - len(internal), len(internal) - len(first_party))
 
@@ -446,7 +461,13 @@ def summarize(payload):
 def declaration_manifests(payload, rows):
     """{destination JSON: [manifest paths] or None} for the packages of the declaration rows
     among `rows` (#1269): the manifests each package's descriptor cites, once a package, or
-    None when it cites none. The root manifest is implied."""
+    None when it cites none. The root manifest is implied. A cited manifest that is a member
+    of a proved nested workspace root (#1569) brings that root's manifest: the member's
+    actual root, never one that is only above it."""
+    roots_of = {}
+    for root in payload.get(NESTED, {}).get("proved", []):
+        for member in root.get("members", []):
+            roots_of.setdefault(member, set()).add(root["path"])
     cited = {}
     for package in payload.get("externalPackages", []):
         identity = package["identity"]
@@ -465,6 +486,8 @@ def declaration_manifests(payload, rows):
         # Each package's list is sorted once, whatever number of its pairs.
         paths = cited.get(key)
         PREREQUISITE_VISITS[0] += len(paths or ())
+        if paths and roots_of:
+            paths = paths.union(*(roots_of.get(path, ()) for path in paths))
         needs[key] = sorted(paths) if paths else None
     return dict(sorted(needs.items()))
 
@@ -532,15 +555,19 @@ def lost_coverage(record, measured):
     lines = []
     # #1269: the manifests that newly prove nothing.
     newly = set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))
+    # #1569: the retained nested manifests that are no proved root in the measurement. A
+    # recorded manifest among them was proved in the record, so its proof newly fails.
+    nested = set(measured.get(NESTED_UNPROVED, []))
     needs = record.get(NEEDS, {})
 
     lost_by_package = {}
 
     def lost_prerequisites(pair):
         """The newly unproved manifests a gone declaration pair needs: the root manifest,
-        and its package's recorded manifests, or any when none is recorded. Nothing is read
-        when no manifest newly proves nothing, and each package is computed once."""
-        if not newly:
+        and its package's recorded manifests, or any when none is recorded; and (#1569) its
+        recorded manifests that are nested manifests no proved root measures. Nothing is
+        read when no manifest newly proves nothing, and each package is computed once."""
+        if not newly and not nested:
             return set()
         package = pair[2]
         if package not in lost_by_package:
@@ -549,7 +576,7 @@ def lost_coverage(record, measured):
                 lost_by_package[package] = newly
             else:
                 PREREQUISITE_VISITS[0] += len(cited)
-                lost_by_package[package] = newly & {"Cargo.toml", *cited}
+                lost_by_package[package] = (newly & {"Cargo.toml", *cited}) | (nested & set(cited))
         return lost_by_package[package]
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)

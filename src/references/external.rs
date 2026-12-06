@@ -1365,6 +1365,8 @@ pub(crate) struct RustDeclarations {
     /// The captured manifests a package or member needs that prove nothing, by source set and
     /// path: their declarations cannot be judged.
     pub unproved: Vec<(String, String)>,
+    /// The nested workspace roots the comparisons of #1269 read (#1569).
+    pub nested: super::cargo_workspace::NestedRoots,
 }
 
 /// The packages each proved member of the #772 workspace model declares (#1269), in its
@@ -1386,6 +1388,7 @@ pub(crate) fn rust_declarations(
             .collect(),
         owners: Vec::new(),
         unproved: workspace.unproved().to_vec(),
+        nested: workspace.nested_roots().clone(),
     };
     for member in workspace.crate_manifests() {
         super::owner_step(work, check)?;

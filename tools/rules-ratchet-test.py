@@ -354,7 +354,7 @@ class Ratchet(unittest.TestCase):
             "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
             "unknownReferencesBySource": {"src/http.rs": 2}, "unjudgedCallsBySource": {},
             "withinSources": [], "unlayeredPaths": [], "unprovedManifests": [],
-        "declarationManifestsByPackage": {}}, (2, 0)))
+            "nestedUnprovedManifests": [], "declarationManifestsByPackage": {}}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
         # #1393, as src/architecture_core/dependencies.rs was: every instance from a file no
@@ -727,16 +727,23 @@ class Ratchet(unittest.TestCase):
 
     def test_a_declaration_gone_with_its_nested_root_proof(self):
         record, _ = RR.summarize(self.nested(*TREE, self.declaration(source=self.GEN)))
-        # The record keeps its shape: the package's list of the manifests it needs.
+        # The record keeps its shape: the package's list of the manifests it needs, which
+        # (Expected change) names the member's own root, and not `other`'s.
         self.assertEqual(record["declarationManifestsByPackage"],
-                         {self.AXUM_JSON: ["tools/gen/Cargo.toml"]})
+                         {self.AXUM_JSON: ["tools/Cargo.toml", "tools/gen/Cargo.toml"]})
         self.assertNotIn("nestedUnprovedManifests", RR.recorded(record))
         # The root `tools/Cargo.toml` stopped parsing, or is refused: the member's
-        # declaration vanished unjudged.
+        # declaration vanished unjudged. Expected change: lost coverage, not a fix.
         self.assertEqual(
             self.nested_loss(record, proved=("other/Cargo.toml",),
                              unproved=("tools/Cargo.toml",)),
-            ("lower", False))
+            ("fail", True))
+        measured, _ = RR.summarize(self.nested(*TREE, proved=("other/Cargo.toml",),
+                                               unproved=("tools/Cargo.toml",)))
+        self.assertIn(f"  {self.GEN} -> {self.AXUM_JSON} [rule $declarations]: deviating "
+                      "references recorded 0, measured 0; Cargo manifests it needs newly "
+                      "prove nothing: tools/Cargo.toml",
+                      RR.compare(RR.recorded(record), measured)[1])
         # The controls. The declaration was removed with its root still proved.
         self.assertEqual(self.nested_loss(record), ("lower", False))
         # Another workspace's root broke.
@@ -759,10 +766,10 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(
             self.nested_loss(record, proved=both[1:], unproved=both[:1], manifest=app),
             ("lower", False))
-        # Its own root is corrupted.
+        # Its own root is corrupted. Expected change: lost coverage.
         self.assertEqual(
             self.nested_loss(record, proved=both[:1], unproved=both[1:], manifest=app),
-            ("lower", False))
+            ("fail", True))
 
     def test_a_package_citing_no_manifest_takes_no_nested_file_as_a_root(self):
         # #1269's fallback and no more: an unreadable nested file is no evidence of a

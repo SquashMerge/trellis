@@ -133,8 +133,23 @@ pub(super) struct Workspace {
     /// `[workspace]` or a `[package]` that is not a proved package, and a member manifest
     /// that the root's `members` match and that is unreadable, does not parse or is not a
     /// proved package. A proved nested root lists the same of its own package and members
-    /// (#1569); one that is not proved adds nothing.
+    /// (#1569); one that is not proved adds nothing. In source-set and path order.
     unproved: Vec<(String, String)>,
+    /// The nested workspace roots, for the comparisons of #1269 (#1569).
+    nested: NestedRoots,
+}
+
+/// What the comparisons of #1269 need to know of a snapshot's nested workspace roots (#1569),
+/// by source set and manifest path, each list in source-set and path order.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct NestedRoots {
+    /// Each proved nested root's manifest, with the manifests of its proved members, its
+    /// own included when it is a package.
+    pub proved: Vec<(String, String, Vec<String>)>,
+    /// The retained nested manifests that cannot be read, do not parse, or have a
+    /// `workspace` key and are not a proved root. A fact about each file: none is named a
+    /// root.
+    pub unproved: Vec<(String, String)>,
 }
 
 /// The path of the manifest in `dir`.
@@ -288,17 +303,28 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     .skip(1)
 }
 
-/// The directories of the crate root files the package manifest `table` in `dir` can have,
-/// where each crate's modules live: `src`, for `src/main.rs` and the conventional library,
-/// and the directory of a `[lib] path`.
-fn root_dirs(dir: &str, table: &toml::Table) -> Vec<String> {
-    if !table.contains_key("package") {
+/// Whether a manifest path is drive-qualified (`C:/outside`, `C:outside`): outside the
+/// portable relative path model of a nested root's proof (#1569).
+fn drive_qualified(path: &str) -> bool {
+    path.chars().nth(1) == Some(':')
+}
+
+/// The directories where the crates of the package manifest `table` in `dir` have their
+/// modules: those of the library and `src/main.rs` candidates the member model admits for
+/// it, read in the workspace whose root manifest is `root`. A package the model does not
+/// prove owns no crate root, and has none.
+fn root_dirs(dir: &str, table: &toml::Table, root: &toml::Table) -> Vec<String> {
+    let Some(member) = member(dir, table, root) else {
         return Vec::new();
-    }
-    let library = library_path(table)
-        .and_then(|path| join(dir, path))
-        .and_then(|file| ancestors(&file).next().map(str::to_owned));
-    join(dir, "src").into_iter().chain(library).collect()
+    };
+    let mut dirs: Vec<String> = member
+        .library
+        .iter()
+        .chain(&member.binary)
+        .filter_map(|file| ancestors(file).next().map(str::to_owned))
+        .collect();
+    dirs.dedup();
+    dirs
 }
 
 /// The workspace roots that have a crate root directory at one place.
@@ -329,10 +355,13 @@ impl Owners {
 /// 1. **Claims.** No manifest the root claims, its own included, is claimed by another root.
 /// 2. **`package.workspace`.** A claimed manifest with the key names the root's directory,
 ///    and every manifest whose key names that directory is claimed.
-/// 3. **Containment.** No `members` or `exclude` entry leaves the root's directory, and no
-///    claimed package's `[lib] path` leaves that package's own directory or is absolute.
-/// 4. **Module directories.** No crate root directory of a claimed package is the same as,
-///    above or below one of a package another root claims, nor the checkout's own `src`.
+/// 3. **Containment.** No `members` or `exclude` entry leaves the root's directory or is
+///    absolute or drive-qualified, and no claimed package's `[lib] path` leaves that
+///    package's own directory or is absolute or drive-qualified.
+/// 4. **Module directories.** No directory of a library or `src/main.rs` candidate the
+///    member model admits for a claimed package, read in its claimant's workspace, is the
+///    same as, above or below one of a package another root claims, nor the checkout's own
+///    `src`, which is always reserved.
 fn nested_roots<'a>(
     parsed: &'a BTreeMap<&'a str, toml::Table>,
     nested: &[&'a str],
@@ -362,12 +391,23 @@ fn nested_roots<'a>(
         let Some((mut claims, contained)) = workspace_dirs(table, dir, &below) else {
             continue;
         };
+        // 3: a drive-qualified `members` or `exclude` entry leaves the portable relative path
+        // model too. The checkout root's matcher is unchanged.
+        let portable = table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|workspace| {
+                ["members", "exclude"].into_iter().all(|key| {
+                    strings(workspace.get(key))
+                        .is_some_and(|entries| !entries.into_iter().any(drive_qualified))
+                })
+            });
         claims.sort_unstable();
         roots.push(NestedRoot {
             dir,
             table,
             claims,
-            proved: contained,
+            proved: contained && portable,
         });
     }
     if roots.is_empty() {
@@ -396,11 +436,12 @@ fn nested_roots<'a>(
         }
     }
     // 4: the roots with a crate root directory at each place, and below it. The checkout
-    // is root 0, with its conventional `src`; nested root `n` is `n + 1`.
-    let package_dirs = |dirs: &mut dyn Iterator<Item = &'a str>| -> Vec<String> {
-        dirs.filter_map(|dir| Some(root_dirs(dir, parsed.get(dir)?)))
+    // is root 0, with its conventional `src`; nested root `n` is `n + 1`. Each claimed
+    // package's directories are read in its claimant's workspace, whose manifest is `root`.
+    let package_dirs = |root: &toml::Table, dirs: &mut dyn Iterator<Item = &'a str>| {
+        dirs.filter_map(|dir| Some(root_dirs(dir, parsed.get(dir)?, root)))
             .flatten()
-            .collect()
+            .collect::<Vec<String>>()
     };
     let mut at: BTreeMap<String, Owners> = BTreeMap::new();
     let mut under: BTreeMap<String, Owners> = BTreeMap::new();
@@ -411,16 +452,22 @@ fn nested_roots<'a>(
         }
     };
     place(0, "src");
-    let outer_dirs = outer.map_or_else(Vec::new, |claims| {
-        package_dirs(&mut std::iter::once("").chain(claims.iter().copied()))
-    });
+    let outer_dirs = match (outer, parsed.get("")) {
+        (Some(claims), Some(root)) => {
+            package_dirs(root, &mut std::iter::once("").chain(claims.iter().copied()))
+        }
+        _ => Vec::new(),
+    };
     for dir in &outer_dirs {
         super::owner_step(work, check)?;
         place(0, dir);
     }
     let mut directories = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
-        let dirs = package_dirs(&mut std::iter::once(root.dir).chain(root.claims.iter().copied()));
+        let dirs = package_dirs(
+            root.table,
+            &mut std::iter::once(root.dir).chain(root.claims.iter().copied()),
+        );
         for dir in &dirs {
             super::owner_step(work, check)?;
             place(index + 1, dir);
@@ -448,7 +495,7 @@ fn nested_roots<'a>(
                 .filter(|table| table.contains_key("package"))
                 .and_then(library_path)
                 .is_none_or(|path| {
-                    path.chars().nth(1) != Some(':')
+                    !drive_qualified(path)
                         && join(dir, path).is_some_and(|file| file.starts_with(&format!("{dir}/")))
                 })
         });
@@ -1025,6 +1072,7 @@ impl Workspace {
                 .as_ref()
                 .map(|(_, dirs, unread)| dirs.iter().chain(unread).copied().collect());
             let mut refused = BTreeSet::new();
+            let mut proved_roots: BTreeSet<&str> = BTreeSet::new();
             for root in nested_roots(
                 &parsed,
                 &nested,
@@ -1039,6 +1087,8 @@ impl Workspace {
                 }
                 let workspace = workspaces.len();
                 workspaces.push(WorkspaceRoot::new(root.dir, root.table));
+                proved_roots.insert(root.dir);
+                let mut members = Vec::new();
                 let own = root.table.contains_key("package").then_some(root.dir);
                 for dir in own.into_iter().chain(root.claims) {
                     super::owner_step(work, check)?;
@@ -1050,10 +1100,29 @@ impl Workspace {
                             member.uniform_paths = uniform_paths(table, root.table);
                             member.workspace = workspace;
                             tables.push((member, table));
+                            members.push(manifest_path(dir));
                         }
                         None => unprove(dir),
                     }
                 }
+                members.sort_unstable();
+                result.nested.proved.push((
+                    source_set.to_owned(),
+                    manifest_path(root.dir),
+                    members,
+                ));
+            }
+            // The retained nested manifests that are no proved root, for the comparisons:
+            // unreadable, unparsable, or with a `workspace` key.
+            for &dir in unread_nested.iter().chain(nested.iter().filter(|&&dir| {
+                parsed.get(dir).is_none_or(|table| {
+                    table.contains_key("workspace") && !proved_roots.contains(dir)
+                })
+            })) {
+                result
+                    .nested
+                    .unproved
+                    .push((source_set.to_owned(), manifest_path(dir)));
             }
             ensure!(
                 tables.len() <= MAX_MEMBERS,
@@ -1186,7 +1255,12 @@ impl Workspace {
             }
             result.sets.insert(source_set.to_owned(), set);
         }
+        // #1269: one source-set and path order across workspaces.
+        unproved.sort_unstable();
+        unproved.dedup();
         result.unproved = unproved;
+        result.nested.proved.sort_unstable();
+        result.nested.unproved.sort_unstable();
         Ok(result)
     }
 
@@ -1229,6 +1303,11 @@ impl Workspace {
     /// The captured manifests a package or member needs that prove nothing (#1269).
     pub(super) fn unproved(&self) -> &[(String, String)] {
         &self.unproved
+    }
+
+    /// The nested workspace roots the comparisons of #1269 read (#1569).
+    pub(super) fn nested_roots(&self) -> &NestedRoots {
+        &self.nested
     }
 
     /// The package names of every proved member, crate roots or not (#1269).
@@ -1672,6 +1751,81 @@ mod tests {
         ]);
         assert!(ws.crate_root("s", "x/src/lib.rs").is_none());
         assert!(ws.crate_root("s", "y/src/lib.rs").is_some());
+    }
+
+    /// #1569: what the #1269 comparisons read of the nested roots. `proved` names each
+    /// proved nested root with its proved members, its own package included; `unproved` every
+    /// retained nested manifest that is unreadable, unparsable, or has a `workspace` key and
+    /// is no proved root, whatever its role. Members, plain packages and the checkout's root
+    /// are in neither.
+    #[test]
+    fn nested_roots_for_the_comparisons() {
+        let package = |name: &str| format!("[package]\nname = '{name}'\nedition = '2021'\n");
+        let mut manifests: Vec<_> = [
+            ("Cargo.toml", "[workspace]\nmembers = ['m']\n".to_owned()),
+            ("m/Cargo.toml", package("m")),
+            ("plain/Cargo.toml", package("plain")),
+            (
+                "own/Cargo.toml",
+                format!("{}[workspace]\nmembers = ['b', 'x']\n", package("own")),
+            ),
+            ("own/b/Cargo.toml", package("b")),
+            ("own/x/Cargo.toml", "[package".to_owned()),
+            (
+                "virt/Cargo.toml",
+                "[workspace]\nmembers = ['c']\n".to_owned(),
+            ),
+            ("virt/c/Cargo.toml", package("c")),
+            ("bad/Cargo.toml", "[workspace]\nmembers = 1\n".to_owned()),
+            (
+                "gained/Cargo.toml",
+                format!("{}workspace = '..'\n[workspace]\n", package("gained")),
+            ),
+            (
+                "refused/Cargo.toml",
+                "[workspace]\nmembers = ['../m']\n".to_owned(),
+            ),
+            ("broken/Cargo.toml", "[workspace".to_owned()),
+        ]
+        .iter()
+        .map(|(path, text)| manifest(path, text))
+        .collect();
+        manifests.push(ManifestInput {
+            bytes: None,
+            content_hash: None,
+            ..manifest("unread/Cargo.toml", "")
+        });
+        let ws = Workspace::new(&manifests, &mut Work::new(1_000_000), &mut || Ok(())).unwrap();
+        let owned = |path: &str| ("s".to_owned(), path.to_owned());
+        let nested = ws.nested_roots();
+        assert_eq!(
+            nested.proved,
+            [
+                (
+                    "s".to_owned(),
+                    "own/Cargo.toml".to_owned(),
+                    vec!["own/Cargo.toml".to_owned(), "own/b/Cargo.toml".to_owned()]
+                ),
+                (
+                    "s".to_owned(),
+                    "virt/Cargo.toml".to_owned(),
+                    vec!["virt/c/Cargo.toml".to_owned()]
+                ),
+            ]
+        );
+        assert_eq!(
+            nested.unproved,
+            [
+                owned("bad/Cargo.toml"),
+                owned("broken/Cargo.toml"),
+                owned("gained/Cargo.toml"),
+                owned("own/x/Cargo.toml"),
+                owned("refused/Cargo.toml"),
+                owned("unread/Cargo.toml"),
+            ]
+        );
+        // The standalone list is unchanged: the proved root's unparsable member only.
+        assert_eq!(ws.unproved(), [owned("own/x/Cargo.toml")]);
     }
 
     /// #1569: the members of a proved nested root count toward the member bound, and a

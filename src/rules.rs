@@ -34,7 +34,7 @@ use apps::{LayerMatcher, effective_apps, validate_apps};
 pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
-pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
+pub(crate) use dependency_declarations::{NESTED_WORKSPACE_ROOTS, UNPROVED_MANIFESTS};
 pub(crate) use diff::{
     DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff, proposal_answer,
 };
