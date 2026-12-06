@@ -1072,6 +1072,36 @@ class Ratchet(unittest.TestCase):
                          (record["deviatingPairs"], record["deviatingReferences"]))
 
 
+# The languages Trellis indexes, by file extension.
+SOURCE = re.compile(r"\.(rs|py|js|mjs|cjs|ts|tsx|java)\Z")
+
+
+def path_pattern(glob):
+    """A `paths` glob of .trellis/rules.toml as a regular expression: `**` crosses
+    directories, `*` and `?` do not."""
+    parts = re.split(r"(\*\*|\*|\?)", glob)
+    wild = {"**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return re.compile("".join(wild.get(part) or re.escape(part) for part in parts) + r"\Z")
+
+
+class Layers(unittest.TestCase):
+    """What the nightly measurement would find a day late (#1522), read from the files
+    alone: no build, no index. It asks only whether some layer's pattern matches, not
+    which layer wins."""
+
+    def test_every_tracked_source_file_has_a_layer(self):
+        import tomllib
+        rules = tomllib.loads((RR.ROOT / ".trellis/rules.toml").read_text())
+        patterns = [path_pattern(glob) for layer in rules["layers"].values()
+                    for glob in layer["paths"]]
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=RR.ROOT, check=True,
+                                 capture_output=True, text=True).stdout.split("\0")
+        unlayered = [path for path in tracked if SOURCE.search(path)
+                     and not any(pattern.match(path) for pattern in patterns)]
+        self.assertEqual(unlayered, [], "no layer of .trellis/rules.toml covers these "
+                         "files; map each to a layer")
+
+
 class Outcomes(unittest.TestCase):
     """The exit status says whether a comparison was made (spec G1, nightly)."""
     MISSING = ["scip-typescript is missing (no launcher on the declared PATH)"]
