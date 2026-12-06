@@ -39,11 +39,33 @@ emission equals that target's CLI byte for byte.
   `driverSha256` names only targets whose binary passed this full harness on that target; the
   release jobs' fixture harness alone does not qualify a target, so an unpinned target keeps
   `rust-analyzer scip`. The full result is checked in as
-  `tools/resident-ra/qualification-<tag>.json`. A re-emitted document passes on byte equality,
-  or else on admitted-evidence equality, which compares every field Decision 0002 digests, each
-  symbol's relationships included (harness version 3, #1545). On the
+  `tools/resident-ra/qualification-<tag>.json` (macOS, run locally) or
+  `tools/resident-ra/qualification-<tag>-<target>.json` (a Linux target, run in CI). A re-emitted
+  document passes on byte equality, or else on admitted-evidence equality, which compares every
+  field Decision 0002 digests, each symbol's relationships included (harness version 3, #1545).
+  On the
   Trellis checkout each `build.rs` input (about 90 documents) restarts the driver once, so the
   run takes several hours: give the heavy lease a long timeout.
+- **Qualifying a Linux target:** after the release, dispatch
+  `.github/workflows/rust-analyzer-driver-qualify.yml` from the default branch with the release
+  tag and the target:
+  `gh workflow run rust-analyzer-driver-qualify.yml -f tag=ra-driver-<12 hex> -f target=<T>`.
+  It checks that the tag names its driver sources, downloads the published binary and checks it
+  against its `.sha256` and the release's asset digest, and runs the harness on that target's
+  runner under the pinned toolchain and its rust-analyzer. The corpora are the macOS
+  qualification's: the fixtures above, the other `scip-rust-analyzer*` fixtures, the Rust
+  producer fixture, and the Trellis checkout at the tag with 24 generated steps. A hosted job
+  has 6 h, so `harness.py --shard K/N` splits the run over `shards` jobs (8 by default; dispatch
+  again with more if a shard times out). Each shard makes every full, final and cancel check,
+  and the order and step checks for every Nth document and step, and records the fingerprints
+  of the whole document manifest and step plan and the indexes it checked.
+  `tools/resident-ra/merge.py` joins the shards into one record. The record passes only if every
+  shard passed, with equal full emissions at the start and end and a passing cancel probe, and
+  if all shards saw the same manifest and plan and together checked each document and step
+  exactly once. The
+  run's `qualification-<tag>-<target>` artifact holds that record and the shards' logs. A pin
+  pull request checks the record in and adds the target to `driverSha256`. A target gains a
+  `driverSha256` entry only after its own full run passes.
 
 ## Protocol
 
