@@ -304,3 +304,79 @@ fn a_resident_delta_table_gets_the_delta_cadence() {
     .unwrap();
     assert_eq!(no_deltas["pyrefly"].min_interval, Duration::from_secs(120));
 }
+
+// --- residentExcludeTasks (#1547) ---
+
+fn java_known(name: &str) -> bool {
+    matches!(name, "scip-java" | "pyrefly")
+}
+
+fn java_load(text: &str) -> ConfigState {
+    let temp = tempfile::tempdir().unwrap();
+    write(temp.path(), text);
+    auto_config::load(temp.path(), java_known, |_| true, |_| true)
+}
+
+#[test]
+fn a_resident_scip_java_table_takes_excluded_tasks() {
+    let text = "[auto.scip-java]\nenabled = true\nresident = true\nresidentExcludeTasks = [\"bootBuildInfo\", \":app:autoLintGradle\"]\n";
+    assert!(matches!(java_load(text), ConfigState::Valid(_)));
+    assert_eq!(
+        auto_config::resident_exclude_tasks(text, "scip-java"),
+        Some(Ok(vec![
+            "bootBuildInfo".to_owned(),
+            ":app:autoLintGradle".to_owned()
+        ]))
+    );
+    assert_eq!(
+        auto_config::resident_exclude_tasks("[auto.scip-java]\n", "scip-java"),
+        None
+    );
+    assert_eq!(
+        auto_config::resident_exclude_tasks("not toml [", "scip-java"),
+        None
+    );
+}
+
+#[test]
+fn excluded_tasks_are_refused_outside_a_resident_scip_java_table_or_when_invalid() {
+    let state = |text: &str| match java_load(text) {
+        ConfigState::Invalid(reason) => reason,
+        other => panic!("expected invalid, got {other:?}"),
+    };
+    // Not resident, or not scip-java.
+    assert_eq!(
+        state("[auto.scip-java]\nenabled = true\nresidentExcludeTasks = [\"x\"]\n"),
+        auto_config::EXCLUDE_UNSUPPORTED
+    );
+    assert_eq!(
+        state("[auto.pyrefly]\nenabled = true\nresident = true\nresidentExcludeTasks = [\"x\"]\n"),
+        auto_config::EXCLUDE_UNSUPPORTED
+    );
+    let resident = "[auto.scip-java]\nenabled = true\nresident = true\nresidentExcludeTasks = ";
+    for bad in [
+        "\"bootBuildInfo\"",
+        "[1]",
+        "[\"--offline\"]",
+        "[\"a b\"]",
+        "[\"a/b\"]",
+        "[\"\"]",
+        "[\"x\", \"x\"]",
+    ] {
+        assert_eq!(
+            state(&format!("{resident}{bad}\n")),
+            auto_config::EXCLUDE_INVALID,
+            "{bad}"
+        );
+    }
+    let seventeen: Vec<String> = (0..17).map(|i| format!("\"t{i}\"")).collect();
+    assert_eq!(
+        state(&format!("{resident}[{}]\n", seventeen.join(", "))),
+        auto_config::EXCLUDE_INVALID
+    );
+    let sixteen: Vec<String> = (0..16).map(|i| format!("\"t{i}\"")).collect();
+    assert!(matches!(
+        java_load(&format!("{resident}[{}]\n", sixteen.join(", "))),
+        ConfigState::Valid(_)
+    ));
+}

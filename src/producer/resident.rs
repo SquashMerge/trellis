@@ -53,10 +53,13 @@ const CANCEL_TICK: Duration = Duration::from_millis(100);
 
 /// Whether `target` has a resident row: scip-typescript's driver (#1417), under both trust
 /// profiles; rust-analyzer's (#1419), trusted only, as its batch row is; Pyrefly's (#1508),
-/// under the trust profile of its batch row; and the test stub, which speaks every protocol.
+/// under the trust profile of its batch row; scip-java's (#1547), for a trusted Gradle build
+/// only (a run of another records why and runs its batch command); and the test stub, which
+/// speaks every protocol.
 pub fn has_resident_row(target: Target) -> bool {
     match target {
-        Target::Stub | Target::Real(super::ProducerName::ScipTypescript) => true,
+        Target::Stub
+        | Target::Real(super::ProducerName::ScipTypescript | super::ProducerName::ScipJava) => true,
         Target::Real(producer) => super::detect::NativeDriver::of(producer).is_some(),
     }
 }

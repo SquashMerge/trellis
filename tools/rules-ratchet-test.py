@@ -1072,6 +1072,114 @@ class Ratchet(unittest.TestCase):
                          (record["deviatingPairs"], record["deviatingReferences"]))
 
 
+def source_extensions():
+    """The extensions Trellis indexes, from the product's own table: `SOURCE_EXTENSIONS`
+    in src/capture_records.rs."""
+    text = (RR.ROOT / "src/capture_records.rs").read_text()
+    table = re.search(r"const SOURCE_EXTENSIONS: [^=]*= &\[(.*?)\];", text, re.S).group(1)
+    return re.findall(r'\("(\w+)", "\w+"\)', table)
+
+
+def path_pattern(glob):
+    """A `paths` glob of .trellis/rules.toml as a regular expression over a path's UTF-8
+    bytes, as the product matches it: globset with `literal_separator`, under the grammar
+    src/rules/parse.rs admits (`pattern`) and src/rules/glob_language.rs restates. `*` and
+    `?` consume bytes and never a `/`; `**` is a whole component, a leading one matching
+    zero or more directories, a middle one too, a last one everything below."""
+    if (re.search(r"[\0\\\[\]{}!:]", glob)
+            or any(component in ("", ".", "..") for component in glob.split("/"))):
+        raise ValueError(f"not a glob the rules admit: {glob!r}")
+    components = []
+    for component in glob.split("/"):
+        if "**" in component and component != "**":
+            raise ValueError(f"not a glob the rules admit: {glob!r}")
+        if component != "**" or components[-1:] != ["**"]:
+            components.append(component)
+    if components == ["**"]:
+        return re.compile(rb".*\Z", re.S)
+    out = b""
+    for index, component in enumerate(components):
+        if component != "**":
+            if index and components[index - 1] != "**":
+                out += b"/"
+            out += b"".join({"*": b"[^/]*", "?": b"[^/]"}.get(part) or re.escape(part.encode())
+                            for part in re.split(r"([*?])", component))
+        elif index == 0:
+            out += b"(?:.*/)?"
+        elif index + 1 == len(components):
+            out += b"/.*"
+        else:
+            out += b"(?:/|/.*/)"
+    return re.compile(out + rb"\Z", re.S)
+
+
+def extension(path):
+    """A path's extension as Rust's `Path::extension` gives it, which is what the product
+    reads: the file name's text after its last dot, and none for a name with no dot or
+    whose only dot is its first character."""
+    stem, dot, after = path.rsplit("/", 1)[-1].rpartition(".")
+    return after if dot and stem else None
+
+
+def unlayered(paths, globs, extensions):
+    """The source files among `paths` that none of `globs` matches."""
+    patterns = [path_pattern(glob) for glob in globs]
+    return [path for path in paths if extension(path) in extensions
+            and not any(pattern.match(path.encode()) for pattern in patterns)]
+
+
+class Layers(unittest.TestCase):
+    """What the nightly measurement would find a day late (#1522), read from the files
+    alone: no build, no index. It asks only whether some layer's pattern matches, not
+    which layer wins."""
+
+    def test_every_tracked_source_file_has_a_layer(self):
+        import tomllib
+        rules = tomllib.loads((RR.ROOT / ".trellis/rules.toml").read_text())
+        globs = [glob for layer in rules["layers"].values() for glob in layer["paths"]]
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=RR.ROOT, check=True,
+                                 capture_output=True, text=True).stdout.split("\0")
+        self.assertEqual(unlayered(tracked, globs, source_extensions()), [],
+                         "no layer of .trellis/rules.toml covers these files; map each "
+                         "to a layer")
+
+    def test_every_indexed_extension_is_checked(self):
+        extensions = source_extensions()
+        self.assertEqual(sorted(extensions), ["cjs", "cts", "java", "js", "mjs", "mts",
+                                              "py", "rs", "ts", "tsx"])
+        files = [f"new/file.{extension}" for extension in extensions]
+        self.assertEqual(unlayered(files + ["new/file.jsx", "new/rs"], ["src/**"],
+                                   extensions), files)
+        # A dotfile has no extension; a dotfile with a second dot has one.
+        self.assertEqual(unlayered(["new/.rs", "new/.x.rs", "new.rs/a", ".rs", "a.rs"],
+                                   ["src/**"], extensions), ["new/.x.rs", "a.rs"])
+        self.assertEqual(unlayered(files, ["new/**"], extensions), [])
+
+    def test_a_glob_matches_as_globset_matches_it(self):
+        for glob, matches, misses in (
+                # `**/` matches zero directories, in the middle and at the start.
+                ("src/**/file.rs", ["src/file.rs", "src/a/file.rs", "src/a/b/file.rs"],
+                 ["src/afile.rs", "file.rs"]),
+                ("**/file.rs", ["file.rs", "a/b/file.rs"], ["afile.rs"]),
+                ("a/**/**/b", ["a/b", "a/c/b"], ["ab"]),
+                # A last `**` needs its slash; alone it matches every path.
+                ("src/**", ["src/a", "src/a/b.rs"], ["src", "srca/b"]),
+                ("**", ["a", "a/b.rs"], []),
+                # `?` is one byte, so never a two-byte character, and never a slash.
+                ("src/?.rs", ["src/a.rs"], ["src/é.rs", "src/ab.rs", "src//.rs"]),
+                ("src/??.rs", ["src/é.rs", "src/ab.rs"], ["src/a.rs"]),
+                ("tools/*.py", ["tools/a.py", "tools/.py"], ["tools/a/b.py", "tools/a.pyc"]),
+                ("src/a+b.rs", ["src/a+b.rs"], ["src/aab.rs"])):
+            pattern = path_pattern(glob)
+            for path in matches:
+                self.assertTrue(pattern.match(path.encode()), (glob, path))
+            for path in misses:
+                self.assertFalse(pattern.match(path.encode()), (glob, path))
+        for glob in ("src/[ab].rs", "src/{a,b}.rs", "src/a**", "src//a", "!src", "",
+                     "src/a:b.rs", "./src/a.rs", "src/./a.rs", "src/../a.rs", "/src/a.rs"):
+            with self.assertRaises(ValueError, msg=glob):
+                path_pattern(glob)
+
 class Outcomes(unittest.TestCase):
     """The exit status says whether a comparison was made (spec G1, nightly)."""
     MISSING = ["scip-typescript is missing (no launcher on the declared PATH)"]
