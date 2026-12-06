@@ -1204,6 +1204,19 @@ class Ratchet(unittest.TestCase):
                 with self.assertRaisesRegex(RR.Failed, "--update"):
                     RR.read_record(path)
 
+    # #1569: version-8 records written before `declarationRootsByPackage`, copied byte for
+    # byte from main at 3e1aa36b and from #1577 at 5ee1ff02. Each is read from disk as a
+    # record without the field, older ones included, must be.
+    LEGACY = ("record-v8-main.json", "record-v8-1577.json")
+
+    def test_a_legacy_version_8_record_on_disk_reads_as_before(self):
+        # This pins what 29af3d88 gives, which is wrong: the reader rejects the record
+        # because its description's `rule` differs.
+        for name in self.LEGACY:
+            path = RR.ROOT / "tests/fixtures/rules-ratchet" / name
+            with self.assertRaises(RR.Failed, msg=name):
+                RR.read_record(path)
+
     def test_the_checked_in_record_is_well_formed(self):
         record = RR.read_record(RR.RECORD)
         self.assertEqual(RR.compare(record, record)[0], "equal")
