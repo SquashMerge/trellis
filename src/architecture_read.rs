@@ -340,15 +340,15 @@ impl EvidenceResponse {
         // #851: an `app` filter assigns files as an unfiltered check does.
         let assigned = match &parsed.app {
             Some(app) => {
-                let (assignment, whole) = Self::app_assignment_at(config, core, check)?;
+                let (assignment, part) = Self::app_assignment_at(config, core, check)?;
                 let named = assignment.named(app)?;
-                Some((assignment, whole, named))
+                Some((assignment, part, named))
             }
             None => None,
         };
         let app_files = match (&assigned, kind) {
-            (Some((assignment, whole, named)), "references") => {
-                Some(Self::app_files(assignment, whole, named, check)?)
+            (Some((assignment, part, named)), "references") => {
+                Some(Self::app_files(assignment, part, named, check)?)
             }
             _ => None,
         };
@@ -433,19 +433,55 @@ impl EvidenceResponse {
     }
 
     /// #851: each file's app at a core, from the same whole-checkout evaluation an unfiltered
-    /// `trellis_rules_check` runs, and that whole projection. Without a rules file every
+    /// `trellis_rules_check` runs, and that evaluation's modules. Without a rules file every
     /// detected manifest is an app and files go by root.
+    ///
+    /// #1562: the core keeps the outcome, a failure the revision and rules file repeat
+    /// included. The owner computes it before it publishes a core, so a read of a published
+    /// core takes it and never projects the whole checkout inside its own deadline. A core
+    /// built for one read computes it at first use.
     pub(crate) fn app_assignment_at<'c>(
         config: Option<&'c crate::rules::Config>,
-        core: &'c ArchitectureCore,
+        core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<(
         crate::rules::AppAssignment<'c>,
-        crate::references::Projection,
+        Arc<architecture_core::AppPart>,
     )> {
+        let part = match core.app_part(config) {
+            Some(part) => part?,
+            None => match Self::app_part_at(config, core, check) {
+                Ok(part) => {
+                    let part = Arc::new(part);
+                    core.remember_app_part(config, Ok(part.clone()));
+                    part
+                }
+                Err(error) => {
+                    if architecture_core::CoreFailure::repeats(&error) {
+                        core.remember_app_part(
+                            config,
+                            Err(architecture_core::CoreFailure::of(&error)),
+                        );
+                    }
+                    return Err(error);
+                }
+            },
+        };
+        let assignment =
+            crate::rules::AppAssignment::of(config, part.apps.clone(), part.layers.clone());
+        Ok((assignment, part))
+    }
+
+    /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`].
+    fn app_part_at(
+        config: Option<&crate::rules::Config>,
+        core: &ArchitectureCore,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<architecture_core::AppPart> {
+        core.count_app_part();
         let test_features = config.map_or(&[][..], crate::rules::Config::test_features);
         let whole = core.references(&[], test_features, 5, check)?;
-        let assignment = match config {
+        let (apps, layers) = match config {
             Some(config) => {
                 let base = core.rules(config)?;
                 let evaluated = crate::rules::evaluate_prepared(
@@ -456,39 +492,52 @@ impl EvidenceResponse {
                     &[],
                     check,
                 )?;
-                crate::rules::AppAssignment::new(
-                    Some(config),
-                    base.apps().to_vec(),
-                    &evaluated.layers,
-                )
+                let layers = evaluated
+                    .layers
+                    .iter()
+                    .map(|(path, layer)| ((*path).to_owned(), layer.map(str::to_owned)))
+                    .collect();
+                (base.apps().to_vec(), layers)
             }
-            None => crate::rules::AppAssignment::new(
-                None,
+            None => (
                 crate::rules::unruled_apps(core.app_candidates()?),
-                &BTreeMap::new(),
+                BTreeMap::new(),
             ),
         };
-        Ok((assignment, whole))
+        let mut modules = Vec::with_capacity(whole.modules.len());
+        for module in &whole.modules {
+            check()?;
+            let identity = &module["identity"];
+            let path = identity["path"]
+                .as_str()
+                .context("store_unavailable: module path absent")?;
+            let language = identity["language"]
+                .as_str()
+                .context("store_unavailable: module language")?;
+            modules.push((path.to_owned(), language.to_owned()));
+        }
+        Ok(architecture_core::AppPart {
+            apps,
+            layers,
+            modules,
+        })
     }
 
-    /// The module paths of `whole` whose app is one of `named` (#851).
+    /// The module paths of `part` whose app is one of `named` (#851).
     pub(crate) fn app_files(
         assignment: &crate::rules::AppAssignment<'_>,
-        whole: &crate::references::Projection,
+        part: &architecture_core::AppPart,
         named: &BTreeSet<usize>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<BTreeSet<String>> {
         let mut files = BTreeSet::new();
-        for module in &whole.modules {
+        for (path, _) in &part.modules {
             check()?;
-            let path = module["identity"]["path"]
-                .as_str()
-                .context("store_unavailable: module path absent")?;
             if assignment
                 .file(path)
                 .is_some_and(|app| named.contains(&app))
             {
-                files.insert(path.to_owned());
+                files.insert(path.clone());
             }
         }
         Ok(files)
@@ -499,26 +548,19 @@ impl EvidenceResponse {
     /// counts but adds no language (#909).
     pub(crate) fn app_inventory(
         assignment: &crate::rules::AppAssignment<'_>,
-        whole: &crate::references::Projection,
+        part: &architecture_core::AppPart,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<serde_json::Value> {
         let apps = assignment.apps();
         let mut files = vec![(0usize, BTreeSet::new()); apps.len()];
         let mut no_app = 0usize;
-        for module in &whole.modules {
+        for (path, language) in &part.modules {
             check()?;
-            let identity = &module["identity"];
-            let path = identity["path"]
-                .as_str()
-                .context("store_unavailable: module path absent")?;
             match assignment.file(path) {
                 Some(app) => {
                     files[app].0 += 1;
-                    let language = identity["language"]
-                        .as_str()
-                        .context("store_unavailable: module language")?;
                     if assignment.counts_language(path) {
-                        files[app].1.insert(language.to_owned());
+                        files[app].1.insert(language.clone());
                     }
                 }
                 None => no_app += 1,

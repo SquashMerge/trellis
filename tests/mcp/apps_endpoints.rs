@@ -700,3 +700,140 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
     );
     session.finish();
 }
+
+/// #1562: the first `trellis_endpoints` calls after an index, while the owner still computes
+/// the head's core. The build is held at its last step, the whole checkout's app assignment,
+/// which a read used to repeat inside its own deadline once the core was published: on a
+/// large checkout or a loaded host that read ran out of time, so a call during the build
+/// answered `deadline_exceeded` instead of waiting for it.
+///
+/// A call that outlasts the build's hold answers the typed retryable `building` with its
+/// retry hint. A call still waiting when the build finishes answers the endpoints inside the
+/// same deadline. The owner computed the assignment once, before it published the core, and
+/// no later read of that core (endpoints, describe's apps, an `app` filter) computes it again.
+/// Every answer's `catchingUp` is the one `trellis status` reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_endpoints_calls_wait_for_the_owner_and_never_repeat_its_assignment() {
+    let checkout = Checkout::publish(&files(), None, 15621).await;
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .activate(&checkout.identity.root_key)
+        .unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let status = |runtime: &trellis::daemon::registry::CheckoutRuntime| {
+        runtime.cli_status().unwrap()["catchingUp"].clone()
+    };
+    assert_eq!(status(&runtime), false);
+    let (entered, reached) = std::sync::mpsc::channel();
+    let (reading, waiting) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| match point {
+        // The core is computed and not yet published: the assignment is the build's last step.
+        "architecture_apps" => {
+            let _ = entered.send(());
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+        // A read is waiting on the owner's signal. The owner's state is locked here.
+        "architecture_read_waiting" => {
+            let _ = reading.send(());
+        }
+        _ => {}
+    }));
+    // A new rules file needs a new core at this revision, as a fresh index needs its first.
+    fs::create_dir(checkout.identity.root.join(".trellis")).unwrap();
+    fs::write(checkout.identity.root.join(".trellis/rules.toml"), RULES).unwrap();
+    scheduler.architecture_hint();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let (client, reader, thread) = socket_session(
+        &checkout.identity,
+        &checkout.registry,
+        checkout.session,
+        Some(std::time::Duration::from_secs(3)),
+    );
+    let mut session = Session {
+        client,
+        reader,
+        thread: Some(thread),
+        structured: Vec::new(),
+        next: 0,
+    };
+    let builds = scheduler.architecture_builds_for_tests();
+
+    // The build outlasts this call's wait: `building`, with the retry hint.
+    let building = session.ask(
+        "trellis_endpoints",
+        json!({"schemaVersion":1}),
+        Some("building"),
+    );
+    assert_eq!(building["error"]["retryable"], true, "{building}");
+    assert_eq!(building["error"]["retryAfterMs"], 250, "{building}");
+    assert!(building["error"]["currentBasis"].is_object(), "{building}");
+    assert_eq!(building["catchingUp"], status(&runtime), "{building}");
+    waiting
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+
+    // The build finishes while this call waits: it answers, inside the same deadline.
+    session.next += 1;
+    writeln!(
+        session.client,
+        "{}",
+        modern(
+            json!(session.next),
+            "tools/call",
+            json!({"name":"trellis_endpoints","arguments":{"schemaVersion":1}})
+        )
+    )
+    .unwrap();
+    waiting
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    drop(release);
+    let reply = next_reply(&mut session.reader);
+    tool(&reply, None, true);
+    let answered = reply["result"]["structuredContent"].clone();
+    session
+        .structured
+        .push(json!({"name":"trellis_endpoints","structuredContent":answered}));
+    assert_eq!(answered["data"]["extracted"], true, "{answered}");
+    assert_eq!(answered["data"]["page"]["total"], 4, "{answered}");
+    assert_eq!(answered["catchingUp"], status(&runtime), "{answered}");
+    assert_eq!(answered["catchingUp"], false, "{answered}");
+
+    // Reads of the published core take the owner's assignment.
+    let described = session.ask(
+        "trellis_workspace_describe",
+        json!({"schemaVersion":1}),
+        None,
+    );
+    assert_eq!(described["data"]["apps"]["state"], "ready", "{described}");
+    assert_eq!(described["catchingUp"], status(&runtime), "{described}");
+    let scoped = session.ask(
+        "trellis_endpoints",
+        json!({"schemaVersion":1,"app":"web"}),
+        None,
+    );
+    assert!(scoped["data"]["page"]["total"].as_u64().unwrap() > 0);
+    session.ask(
+        "trellis_find_symbols",
+        json!({"schemaVersion":1,"query":"load","app":"web"}),
+        None,
+    );
+    assert_eq!(scheduler.architecture_builds_for_tests(), builds);
+    let pin = scheduler
+        .architecture_build_paths_for_tests()
+        .last()
+        .unwrap()
+        .0;
+    let core = scheduler.architecture_core_for_tests(pin).unwrap();
+    assert_eq!(core.app_parts_computed(), 1);
+    session.finish();
+}
