@@ -317,6 +317,16 @@ fn accept(
 /// Discard only paths inside a subtree capture always excludes. A disappeared
 /// endpoint, symlink ancestor or running executable is uncertain
 /// and must retain its full inventory intent. A mixed rename is never discarded.
+///
+/// One disappeared endpoint is certain (#1567): a path below a directory that
+/// capture excludes by name alone (`.git`, `node_modules`, `.venv`,
+/// `.trellis`), when that directory is still there and is a real directory
+/// reached without a symlink. Capture never descends into it, whatever it
+/// holds, so nothing that came or went below it can have been a source.
+/// `git status` creates and removes `.git/index.lock` this way. The excluded
+/// directory's own disappearance stays uncertain, and so does a disappeared
+/// path under `target`, `dist` or `build`, whose exclusion depends on shape
+/// and which can hold the running executable.
 fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> bool {
     if event.paths.is_empty() || matches!(event.kind, EventKind::Any | EventKind::Other) {
         return false;
@@ -336,10 +346,10 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
         if executable == absolute {
             return false;
         }
-        let Ok(canonical) = fs::canonicalize(&absolute) else {
-            return false;
-        };
-        if canonical_executable == canonical {
+        // A path that no longer resolves is not the running executable: that
+        // one resolved above.
+        let resolved = fs::canonicalize(&absolute).ok();
+        if resolved.as_ref() == Some(&canonical_executable) {
             return false;
         }
         let Ok(relative) = absolute.strip_prefix(root) else {
@@ -348,20 +358,26 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
         let mut current = root.to_path_buf();
         let mut parts = Vec::new();
         let mut excluded = false;
+        // Inside an existing real directory that capture excludes by name.
+        let mut below_named = false;
         for component in relative.components() {
             let Component::Normal(part) = component else {
                 return false;
             };
             current.push(part);
             let Ok(meta) = fs::symlink_metadata(&current) else {
-                return false;
+                // Disappeared: certain only below such a directory (#1567).
+                return below_named;
             };
             if meta.file_type().is_symlink() {
                 return false;
             }
             parts.push(part.to_string_lossy().into_owned());
             match part.to_str() {
-                Some(".git" | "node_modules" | ".venv" | ".trellis") => excluded = true,
+                Some(".git" | "node_modules" | ".venv" | ".trellis") => {
+                    excluded = true;
+                    below_named |= meta.file_type().is_dir();
+                }
                 Some("target" | "dist" | "build") => {
                     // Capture admits Java output subtrees below src/main,
                     // src/test and src/testFixtures/java. Any uncertain shape
@@ -378,7 +394,7 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
                 _ => {}
             }
         }
-        excluded
+        excluded && (resolved.is_some() || below_named)
     })
 }
 
@@ -1135,6 +1151,78 @@ mod ingress_tests {
             root.path(),
             Some(&executable)
         ));
+    }
+
+    /// #1567: `git status` creates and removes `.git/index.lock`. A path that
+    /// has disappeared below a directory capture excludes by name is certain
+    /// noise; every other disappeared path keeps the conservative rule.
+    #[test]
+    fn a_disappeared_path_is_certain_only_below_a_directory_excluded_by_name() {
+        use notify::event::{CreateKind, RemoveKind, RenameMode};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("work");
+        let executable = temp.path().join("trellis");
+        fs::write(&executable, "binary").unwrap();
+        for dir in [
+            ".git/objects",
+            "nested/.git",
+            "node_modules",
+            ".venv",
+            ".trellis",
+            "target",
+            "src",
+            "worktree",
+            "elsewhere/.git",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // A linked worktree's or submodule's `.git` is a file, not a directory.
+        fs::write(root.join("worktree/.git"), "gitdir: ../.git/worktrees/w\n").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/.git"), root.join("src/.git")).unwrap();
+        let excluded = |kind: EventKind, paths: &[&str]| {
+            let event = paths.iter().fold(Event::new(kind), |event, path| {
+                event.add_path(root.join(path))
+            });
+            certainly_excluded(&event, &root, Some(&executable))
+        };
+        let created = EventKind::Create(CreateKind::File);
+        let removed = EventKind::Remove(RemoveKind::Any);
+        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        for gone in [
+            ".git/index.lock",
+            ".git/objects/tmp_obj_1/pack",
+            "nested/.git/index.lock",
+            "node_modules/pkg/index.js",
+            ".venv/lib/site.py",
+            ".trellis/rules.toml.tmp",
+        ] {
+            assert!(excluded(created, &[gone]), "create of {gone}");
+            assert!(excluded(removed, &[gone]), "remove of {gone}");
+        }
+        // Git writes `index.lock`, then renames it over `index`.
+        fs::write(root.join(".git/index"), "index").unwrap();
+        assert!(excluded(renamed, &[".git/index.lock", ".git/index"]));
+        for uncertain in [
+            // The conservative rule everywhere else.
+            "src/gone.js",
+            "gone/old.js",
+            "target/debug/gone.o",
+            // The excluded directory itself went, or never was one.
+            "missing/.git",
+            "missing/.git/index.lock",
+            "worktree/.git/index.lock",
+            // Reached through a symlink.
+            "link/.git/index.lock",
+            "src/.git/index.lock",
+        ] {
+            assert!(!excluded(removed, &[uncertain]), "remove of {uncertain}");
+        }
+        // A rename with one end outside the excluded directory is still mixed.
+        assert!(!excluded(renamed, &[".git/index.lock", "src/gone.js"]));
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        assert!(!excluded(removed, &[".git"]));
+        assert!(!excluded(removed, &[".git/index.lock"]));
     }
 }
 
