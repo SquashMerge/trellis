@@ -307,9 +307,9 @@ pub(crate) struct ArchitectureCore {
 #[derive(Default)]
 struct KeptAppPart {
     outcome: std::sync::OnceLock<std::result::Result<Arc<AppPart>, CoreFailure>>,
-    /// How often the assignment was computed from this core.
+    /// How often the whole checkout was projected from this core, by any reader.
     #[cfg(feature = "test-support")]
-    computed: std::sync::atomic::AtomicUsize,
+    whole_projections: std::sync::atomic::AtomicUsize,
 }
 
 /// Each file's app from the whole checkout's evaluation (#851), kept with the core (#1562).
@@ -341,13 +341,6 @@ impl ArchitectureCore {
             let _ = self.app_part.outcome.set(part);
         }
     }
-    /// One computation of the whole checkout's app assignment from this core, for tests.
-    pub(crate) fn count_app_part(&self) {
-        #[cfg(feature = "test-support")]
-        self.app_part
-            .computed
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
     fn keeps_app_part(&self, config: Option<&Config>) -> bool {
         self.rules_hash() == config.map(|config| config.content_hash.as_str())
     }
@@ -375,6 +368,12 @@ impl ArchitectureCore {
         sample_limit: usize,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
+        #[cfg(feature = "test-support")]
+        if paths.is_empty() {
+            self.app_part
+                .whole_projections
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         self.references.select_classified(
             paths,
             None,
@@ -1433,12 +1432,12 @@ mod engine {
         pub fn pin(&self) -> IndexPin {
             self.0.pin
         }
-        /// How often the whole checkout's app assignment was computed from this core
-        /// (#1562): once, by the owner, however many reads take it.
-        pub fn app_parts_computed(&self) -> usize {
+        /// How often the whole checkout was projected from this core (#1562), by the owner
+        /// or by any read: the cost a read that only assigns apps must not repeat.
+        pub fn whole_projections(&self) -> usize {
             self.0
                 .app_part
-                .computed
+                .whole_projections
                 .load(std::sync::atomic::Ordering::Acquire)
         }
         pub fn sharing(&self, other: &Self) -> BTreeMap<DocumentKey, super::ArchitectureSharing> {

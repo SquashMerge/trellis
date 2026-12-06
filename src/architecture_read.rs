@@ -23,6 +23,17 @@ type EvaluateRules<'a> = dyn FnMut(
     ) -> Result<serde_json::Value>
     + 'a;
 
+/// Whether a failed app assignment is kept with its core (#1562): one the revision and rules
+/// file repeat, with the owner's precedence for its own outcome. A stopped build, a read past
+/// its deadline or contention is never kept, even over a cause that would repeat.
+fn keeps_app_failure(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    !message.starts_with("cancelled")
+        && !message.starts_with("deadline_exceeded")
+        && !crate::store::cli_read_retryable_contention(error)
+        && architecture_core::CoreFailure::repeats(error)
+}
+
 /// What every `trellis_endpoints` answer says of its rows (#851).
 const ENDPOINTS_LIMITATION: &str = "Endpoints are structural matches of registered routes and client call sites by method and path template, not proof of what runs: a route with no call site, or a call with no route, does not prove it unused or missing.";
 /// The note of a checkout whose interfaces were not extracted (#851).
@@ -367,21 +378,21 @@ impl EvidenceResponse {
         // an unfiltered `trellis_rules_check` does, whatever sources the read selects.
         let path_apps = match (parsed.apps, config) {
             (false, _) => None,
+            // #1562: the kept assignment, or its kept failure, as the `app` filter takes it.
             (true, Some(config)) => {
-                let base = core.rules(config)?;
-                let whole = core.references(&[], config.test_features(), 5, check)?;
-                let evaluated = crate::rules::evaluate_prepared(
-                    config,
-                    base,
-                    &whole,
-                    core.rules_interfaces(config)?,
-                    &[],
-                    check,
-                )?;
+                let part = match &assigned {
+                    Some((_, part, _)) => part.clone(),
+                    None => Self::app_assignment_at(Some(config), core, check)?.1,
+                };
+                let layers = part
+                    .layers
+                    .iter()
+                    .map(|(path, layer)| (path.as_str(), layer.as_deref()))
+                    .collect();
                 Some(crate::rules::path_apps(
                     Some(config),
-                    base.apps(),
-                    &evaluated.layers,
+                    &part.apps,
+                    &layers,
                     &references,
                     check,
                 )?)
@@ -457,7 +468,7 @@ impl EvidenceResponse {
                     part
                 }
                 Err(error) => {
-                    if architecture_core::CoreFailure::repeats(&error) {
+                    if keeps_app_failure(&error) {
                         core.remember_app_part(
                             config,
                             Err(architecture_core::CoreFailure::of(&error)),
@@ -478,7 +489,6 @@ impl EvidenceResponse {
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<architecture_core::AppPart> {
-        core.count_app_part();
         let test_features = config.map_or(&[][..], crate::rules::Config::test_features);
         let whole = core.references(&[], test_features, 5, check)?;
         let (apps, layers) = match config {

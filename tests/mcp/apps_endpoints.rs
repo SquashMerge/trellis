@@ -710,7 +710,8 @@ async fn endpoints_after_the_rules_file_is_removed_answer_the_unruled_core() {
 /// A call that outlasts the build's hold answers the typed retryable `building` with its
 /// retry hint. A call still waiting when the build finishes answers the endpoints inside the
 /// same deadline. The owner computed the assignment once, before it published the core, and
-/// no later read of that core (endpoints, describe's apps, an `app` filter) computes it again.
+/// no later read of that core (endpoints, describe's apps, an `app` filter, package groups)
+/// projects the whole checkout again.
 /// Every answer's `catchingUp` is the one `trellis status` reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_endpoints_calls_wait_for_the_owner_and_never_repeat_its_assignment() {
@@ -827,13 +828,23 @@ async fn the_first_endpoints_calls_wait_for_the_owner_and_never_repeat_its_assig
         json!({"schemaVersion":1,"query":"load","app":"web"}),
         None,
     );
+    // Package groups, with a prefix and with an `app` filter, use the same assignment.
+    for arguments in [
+        json!({"schemaVersion":1,"groupBy":"package","prefix":"web"}),
+        json!({"schemaVersion":1,"groupBy":"package","app":"web"}),
+    ] {
+        let grouped = session.ask("trellis_references", arguments, None);
+        assert!(grouped["data"]["groups"].is_array(), "{grouped}");
+    }
     assert_eq!(scheduler.architecture_builds_for_tests(), builds);
     let pin = scheduler
         .architecture_build_paths_for_tests()
         .last()
         .unwrap()
         .0;
+    // The whole checkout was projected once from this core, by the owner. None of the reads
+    // above projected it again, by the assignment or by any other path.
     let core = scheduler.architecture_core_for_tests(pin).unwrap();
-    assert_eq!(core.app_parts_computed(), 1);
+    assert_eq!(core.whole_projections(), 1);
     session.finish();
 }
