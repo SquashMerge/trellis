@@ -4,6 +4,7 @@ These reports record earlier extraction and view-selection work. They are histor
 not a claim that every prototype is part of the current daemon or that provider trials may resume.
 
 - [Extraction results](EXTRACTION-RESULTS.md)
+- [Historical sections of `SPEC.md`](spec-history.md): the first daemon slice, the leader maintenance sketch and the illustrative schema
 - Extraction reports and screenshots: [extraction/](extraction/)
 - View-selection reports and methodology: [selection/](selection/)
 
