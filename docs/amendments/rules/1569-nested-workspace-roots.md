@@ -4,7 +4,7 @@
 - **Owner ruling:** a nested workspace root is proved from its own manifest ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), item 1); a nested package with no `[workspace]` table is left out ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), item 3)
 - **Date:** 2026-12-06
 - **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 1 to 6 this text follows; not built. It stands alone: it turns on nothing of the [cross-workspace dependency amendment](1569-cross-workspace-dependencies.md)
-- **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Which crates bind packages](1265-cargo-member-packages.md#which-crates-bind-packages), [Inheritance](1265-cargo-member-packages.md#inheritance), [The members checked](1269-dependency-declarations.md#members-checked), [The sites](1271-path-reach-sites.md#the-sites)
+- **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Which crates bind packages](1265-cargo-member-packages.md#which-crates-bind-packages), [Inheritance](1265-cargo-member-packages.md#inheritance), [The members checked](1269-dependency-declarations.md#members-checked), [Rules diff](1269-dependency-declarations.md#rules-diff), [Ratchet](1269-dependency-declarations.md#ratchet), [The sites](1271-path-reach-sites.md#the-sites)
 
 The #772 member rule proves crate roots only for the checkout's root package and the
 members its root manifest names. A nested package that is its own Cargo workspace is
@@ -17,7 +17,8 @@ between two workspaces.
 that the captured root `[workspace] members` literal paths and simple globs match" and
 "inherits a root `[workspace.dependencies]` `path`"; in #1265, "nested packages outside
 the members" and "the root manifest's `[workspace.dependencies]` entry"; in #1269, "Only
-the #772 members are checked"; in #1271, the root an inherited `path` is read from.
+the #772 members are checked", and the prerequisite manifests of a declaration pair in
+the rules diff and the ratchet; in #1271, the root an inherited `path` is read from.
 **Preserved:** everything else of #772, #1190, #1265, #1269 and #1271, including that a
 path dependency outside the declaring member's own workspace binds no name.
 
@@ -34,34 +35,55 @@ manifest with no `[workspace]` table is never a root.
 
 A root **claims** its own package, when it has `[package]`, and each retained manifest
 below it whose directory, relative to the root's directory, matches its `[workspace]
-members` and no `exclude` entry. Only the root's own table is read for this.
+members` and no `exclude` entry. Only the root's own table is read for this. Membership
+follows the patterns over the retained paths: a matched manifest that cannot be read or
+does not parse is claimed, and gives no member.
+
+For the test below a root also **reserves its own manifest**, with or without `[package]`.
+That is for collisions only: a virtual manifest does not become a package.
+
+A checkout root manifest that is missing, cannot be read, does not parse or has an
+unreadable `[workspace]` gives no checkout model and claims nothing, as before. It does
+not stop a nested root from being proved. The checkout's conventional `src` roots and the
+report of that manifest are unchanged.
 
 ## A nested root is proved only when it is disjoint
 
 A nested root is proved when it is disjoint from every other root: the checkout's root and
 every other nested root, whether or not that one is itself proved. So two nested roots
-that overlap prove nothing, neither of them. The test reads manifests only, in one sorted
-pass over the roots. A nested root `N` is disjoint when all of these hold:
+that overlap prove nothing, neither of them, and a nested root that overlaps the
+checkout's root is refused while every proof of the checkout's root stays. The test reads
+manifests only, in one sorted pass over the roots. A nested root `N` is disjoint when all
+of these hold:
 
-1. **Claims.** No manifest `N` claims, its own included, is claimed by another root.
+1. **Claims.** No manifest `N` claims or reserves is claimed or reserved by another root.
 2. **`package.workspace`.** Every manifest `N` claims that has the key names `N`'s
    directory with it, and every retained manifest whose key names `N`'s directory is one
    `N` claims.
-3. **Containment.** No `members` or `exclude` entry of `N` leaves `N`'s directory. For
-   every package `N` claims, the library root, read as a normalized checkout-relative
-   path, is inside that package's own directory; a `[lib] path` that leaves it through
-   `..`, or that is absolute, fails. The binary root is always the package's own
-   `src/main.rs`. No link is followed beyond what capture already resolved.
-4. **Module directories.** A crate's modules live in the directory of its root file. For
-   every library root and `src/main.rs` root of a package `N` claims, that directory is
-   not the same as, above or below the root-file directory of any such target of a package
-   another root claims, nor the checkout's own `src`.
+3. **Containment.** No `members` or `exclude` entry of `N` leaves `N`'s directory: an
+   entry that leaves it through `..`, that is absolute or that is drive-qualified
+   (`C:/outside`) fails. For every package `N` claims, the library root, read as a
+   normalized checkout-relative path, is inside that package's own directory; a
+   `[lib] path` that leaves it through `..`, or that is absolute or drive-qualified,
+   fails. The binary root is always the package's own `src/main.rs`. No link is followed
+   beyond what capture already resolved. How the checkout root's own `members` and
+   `exclude` are matched is unchanged.
+4. **Module directories.** A crate's modules live in the directory of its root file. The
+   targets compared are the library and `src/main.rs` candidates the existing member
+   model admits for a package, read in its own claimant's workspace: a package with no
+   `src/main.rs` candidate, or whose library is elsewhere, does not hold `src` for it.
+   For every such target of a package `N` claims, the root file's directory is not the
+   same as, above or below the root-file directory of any such target of a package
+   another root claims, nor the checkout's own `src`, which is always reserved.
 
 A nested root that fails the test is not proved, and nothing about it is added: no member,
 no crate root, no binding, no site, no declaration. Every result is then what it is
 without this amendment, with one visible difference. A reference site that has no crate
 root, in a file under the directory of a nested root that failed, is unknown with
 `rust_nested_workspace_overlap` where it was unknown with `rust_module_ownership_unproved`.
+Only that reason changes. It changes in a file with no owner under a deeper nested root
+that is proved, too; a site whose crate that deeper root proves resolves as it would
+alone.
 
 Overlapping layouts are a limit of this rule, not something it decides. Lifting it needs
 the rules catalogued in the [design note](../../design/1569-nested-workspace-apps.md#appendix-what-lifting-the-disjointness-limit-would-need).
@@ -105,8 +127,40 @@ crate roots by convention.
   `declare_only_in` name means every proved member of that package name, in any
   workspace. For a proved nested root, `unprovedManifests` lists what it lists for the
   checkout's root: a manifest the root's `members` match and `exclude` does not name that
-  cannot be read, does not parse or is not a proved package. A nested root that is not
-  proved adds nothing to the list.
+  cannot be read, does not parse or is not a proved package, in the list's one source-set
+  and path order. A nested root that is not proved adds nothing to the list.
+- **#1269 comparisons.** A check of one snapshot cannot tell that an unreadable manifest
+  used to be a workspace root, so it reports nothing for it, as above. A comparison can,
+  because the side that has the declaration names the root. A declaration pair's
+  prerequisite manifests are its member's manifest and **its own workspace root's
+  manifest**, for a direct declaration as for an inherited one. When that root is still
+  retained on the lacking side and is not a proved root there (it cannot be read, does not
+  parse, has an unreadable `[workspace]`, has gained `package.workspace` or is refused), the
+  declaration could not be judged on that side:
+  - the rules diff reports the change `unconfirmed` with the reason `unknown`, when the
+    root breaks and when it is repaired;
+  - the ratchet reports a recorded declaration pair that is gone as lost coverage when the
+    root was proved in the record and is not in the measurement.
+
+  A declaration that goes while its member's manifest and its root are still proved is
+  `fixed`, as before. A root that is no longer retained, or that parses and has no
+  `workspace` key, is not a lost prerequisite: its members are no longer members, as when
+  a `members` entry is removed today. Everything else of #1269's rules holds: manifests
+  compare by path, the checkout's root manifest is always a prerequisite, and a package
+  whose descriptor cites no manifest, or that an older record does not list, takes any
+  such root as one of its own. To carry this, with a declaration policy the CLI's check
+  payload has `nestedWorkspaceRoots:{proved:[{sourceSetId,path}],unproved:[{sourceSetId,path}]}`,
+  each in source-set and path order, left out when both are empty. `proved` lists the
+  manifests of the proved nested roots. `unproved` lists the retained nested `Cargo.toml`
+  files that cannot be read, do not parse, or have a `workspace` key and are not a proved
+  root; it is a fact about each file and names no file as a root. A pair's roots are the
+  `proved` entries at or above a manifest its package's descriptor cites, which includes
+  its own, so the set can be larger than needed but never smaller. Like
+  `unprovedManifests`, MCP leaves the field out; the limitation, the counts and
+  `unprovedManifests` do not read it. The ratchet's record keeps its shape: a pair's roots
+  are recorded with the manifests its package needs, and the `unproved` paths with the
+  unproved manifests, so a root that was not proved when the record was written is no new
+  loss and an older record reads as before.
 - **Rust HTTP client calls** in a nested member can be resource-rule sites
   ([#1274](../architecture-view/1274-rust-http-clients.md)).
 
@@ -156,7 +210,8 @@ Roots, claims and members come from the admitted snapshot's retained manifests o
 manifest is parsed once, as it is today, within the existing manifest and reference work
 bounds. The new members, their #1271 sites and their resolution count toward the existing
 bounds, the member bound and the snapshot-wide site limit included, so a checkout close
-to a bound can end in the existing typed `bounded_work` failure. Nothing runs `cargo metadata`. There is no wire change: the `references:v2` and
+to a bound can end in the existing typed `bounded_work` failure. With no checkout model
+the nested manifests are still read, within the same bounds. Nothing runs `cargo metadata`. There is no wire change: the `references:v2` and
 `rules:v2` shapes, the MCP tools and `toolVersion` are unchanged, and an unknown reason is
-a value of an existing field. Whether a nested workspace is an app is
+a value of an existing field. The one addition is the CLI-only comparison field above. Whether a nested workspace is an app is
 [a separate rule](1569-nested-workspace-apps.md).

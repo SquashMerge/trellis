@@ -148,6 +148,7 @@ by its rule, target and destination, as any instance with a destination
 ([MCP amendment](../mcp-readonly-pilot-contract/1266-access-rule-destinations.md)). No MCP
 schema or description changes.
 
+<a id="rules-diff"></a>
 **Rules diff.** A declaration instance is a pair, identified by its rule, its crate root's
 `{language,path}` and its portable package destination ([#1373](1373-rules-diff.md#identity)).
 The instance follows from the captured manifests and the crate root's proof, never from the
@@ -174,10 +175,13 @@ pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. I
   side lists an unproved manifest, so a clean change costs nothing more, and it is decided
   once a package and direction, whatever number of its pairs change.
 
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a declaration's own nested workspace root is a prerequisite too, direct or inherited; one that is retained and no longer a proved root on the lacking side makes the change unconfirmed. (Proposed.)*
+
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
 first ruling, which made every declaration change definite.
 
+<a id="ratchet"></a>
 **Ratchet.** `tools/rules-ratchet.py` counts declaration instances, a `$declarations` one
 included. It counts them in `deviatingReferencesByRule` under their rule, the crate root's path
 and the package as destination JSON, with 0 references, and the record's schema is
@@ -199,5 +203,7 @@ record does not list. The record keeps `unprovedManifests` and
 as before. Any other gone
 declaration pair is a notice. A pair with a package destination is never a `within` pair,
 even when its two layers are one.
+
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a recorded declaration pair that is gone is lost coverage also when its own nested workspace root was proved in the record and is retained but not proved in the measurement. (Proposed.)*
 
 **Not covered.** `package.json` declarations are deferred to a later follow-up.
