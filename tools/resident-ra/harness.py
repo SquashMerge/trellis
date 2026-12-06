@@ -15,7 +15,9 @@ Trellis would (under `rustup run <toolchain>`, in a private copy of the corpus) 
    CLI's, and a step marked `expect: reload` (a build-script or proc-macro input) makes the
    driver ask for a restart, after which a new driver's full emission equals the CLI's. Each
    step is reverted, and the revert must equal the base again. A document passes on byte
-   equality, or else on admitted-evidence equality (#1417 A5), which the result records;
+   equality, or else on admitted-evidence equality (#1417 A5: `scip_read.evidence`, every field
+   Decision 0002 digests, each symbol's relationships included, #1545), which the result
+   records for the step and for its revert;
 4. cancel (A2): a full emission cancelled in band is answered `cancelled`, for that request,
    within 2 s. A request that completed first proves nothing and is retried; a timeout, any
    other reply, or no demonstrated cancel fails.
@@ -54,7 +56,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scip_read  # noqa: E402
 import edits as edit_gen  # noqa: E402
 
-HARNESS_VERSION = 2
+# 3: admitted-evidence equality compares relationships and refuses unknown SCIP fields (#1545).
+HARNESS_VERSION = 3
 IGNORE = shutil.ignore_patterns(".git", "target", ".trellis", "node_modules")
 # A2: a cancelled use must be acknowledged within this.
 CANCEL_GRACE = 2.0
@@ -475,7 +478,8 @@ class Corpus:
         if back.get("reloaded") or back["mode"] == "full":
             self.check_full(back["artifact"], base_cli, "revert {0}".format(sid))
         else:
-            self.check_delta(back, cli_docs, cli_docs, "revert {0}".format(sid))
+            row["revertBytesEqual"], row["revertEvidenceEqual"] = self.check_delta(
+                back, cli_docs, cli_docs, "revert {0}".format(sid))
         back["artifact"].unlink()
         cli.unlink()
         self.record["steps"].append(row)

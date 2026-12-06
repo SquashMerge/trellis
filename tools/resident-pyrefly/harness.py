@@ -13,8 +13,10 @@ same tree with the same arguments:
    emitted; every re-emitted document the CLI emits is among them and equals the CLI's output
    for the edited tree; every other document's CLI output is unchanged from the base in its
    admitted evidence (the delta is closed). A document passes on byte equality, or else on
-   admitted-evidence equality, which the result records (owner ruling C3 (a), 2026-12-03: the
-   bar is admitted evidence; a docstring inherited in hover text is presentation). A step
+   admitted-evidence equality (`scip_read.evidence`: every field Decision 0002 digests, each
+   symbol's relationships included, #1545), which the result records for the step and for its
+   revert (owner ruling C3 (a), 2026-12-03: the bar is admitted evidence; a docstring inherited
+   in hover text is presentation). A step
    marked `expect: reload` must make the driver ask for a new server, after which a new
    driver's full emission equals the CLI's; `expect: escalate` must give a full emission equal
    to the CLI's. Each step is reverted, and the revert must equal the base again;
@@ -63,7 +65,9 @@ import scip_read  # noqa: E402
 import edits as edit_gen  # noqa: E402
 import python_plan  # noqa: E402
 
-HARNESS_VERSION = 1
+# 2: each delta revert's byte and admitted-evidence counts are recorded, as #1545's version 3
+# of the rust-analyzer harness records them; the comparison has compared relationships since 1.
+HARNESS_VERSION = 2
 CANCEL_GRACE = 2.0
 CANCEL_ATTEMPTS = 3
 SKIP_DIRS = {".git", "target", ".trellis", "node_modules", "__pycache__", ".venv", "venv", "vendor"}
@@ -534,7 +538,8 @@ class Corpus:
         if back.get("reloaded") or back["mode"] == "full":
             self.check_full(back["artifact"], base_cli, "revert {0}".format(sid))
         else:
-            self.check_delta(back, cli_docs, cli_docs, "revert {0}".format(sid))
+            counts = self.check_delta(back, cli_docs, cli_docs, "revert {0}".format(sid))
+            row["revertBytesEqual"], row["revertEvidenceEqual"] = counts["bytesEqual"], counts["evidenceEqual"]
         back["artifact"].unlink()
         cli.unlink()
         if links:

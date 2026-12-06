@@ -715,7 +715,9 @@ mod tests {
         assert_eq!(mode.qualification.result, "passed");
         assert!(delta_qualified(&pin));
         // Another reference pin records none.
-        assert!(!delta_qualified(&pinned_producer_by_id("pyrefly").unwrap()));
+        assert!(!delta_qualified(
+            &pinned_producer_by_id("scip-java").unwrap()
+        ));
     }
 
     /// A driver change ships only with a new harness record (#1547): scip-java's delta mode names
