@@ -3,7 +3,7 @@
 - **Issue:** [#1575](https://github.com/SquashMerge/trellis/issues/1575)
 - **Owner ruling:** on a target where the scip-typescript delta driver is not qualified, keep the resident full-emission mode on, rather than falling back to the batch command; only delta mode is gated by qualification (owner, 2026-12-06; recorded on [#1575](https://github.com/SquashMerge/trellis/issues/1575))
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-06 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-06 ruling on #1575 (keep scip-typescript's resident full-emission mode on unqualified targets; only delta mode is gated by qualification).
 - **Amends:** [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision), and [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities)
 
 This supersedes the **Unqualified target** rule of
