@@ -3,13 +3,18 @@
 - **Issue:** [#1558](https://github.com/SquashMerge/trellis/issues/1558)
 - **Owner ruling:** gate it: delta mode for a resident producer runs only on platforms where that driver was qualified (owner, 2026-12-05; recorded on [#1558](https://github.com/SquashMerge/trellis/issues/1558))
 - **Date:** 2026-12-05
-- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-05 ruling on #1558 (gate delta mode to qualified platforms), as confirmed in Prime's source review.
+- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-05 ruling on #1558 (gate delta mode to qualified platforms), as confirmed in Prime's source review. The scip-java supersession below was ratified by the supervisor on 2026-12-06 under the same delegation and the owner's 2026-12-05 platform-gating ruling.
 - **Amends:** [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision), the closed hardware profile shape of [Amendment 2](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-2-2026-10-23-hardware-profile-shape-check), and [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities)
 
 This changes the record of [#1417: a pin records its qualified delta mode](1417-delta-mode-pin.md)
 and supersedes its single `driverSha256`. It brings scip-typescript's record to the per-target
 form of [#1419: rust-analyzer's qualified delta mode](1419-rust-delta-mode-pin.md) and
 [#1508: Pyrefly's qualified delta mode](1508-pyrefly-delta-mode-pin.md).
+
+This also supersedes the single `driverSha256` of
+[#1547: scip-java's qualified delta mode](1547-java-delta-mode-pin.md): scip-java's record names
+its driver per target, with `launcherSha256` unchanged; the closed shape check accepts
+`driverSha256` as a non-empty object from target triples to 64 lowercase hex for scip-java.
 
 An unqualified delta path can produce wrong evidence with no visible failure, while its fallback, a
 batch run, is only slower. The equality harness qualifies a driver on the target it ran on, so a
