@@ -188,9 +188,17 @@ fn resident_runs(availability: Availability) -> Option<String> {
         "a.ts",
         "export function first() { const s = AbortSignal.timeout(7); return { s, retries: 1 }; }\n",
     );
+    // On a target the pin's delta mode does not name, the run keeps its batch command (#1558).
+    let qualified = trellis::producer_pin::pinned_producer_by_id(PRODUCER)
+        .is_some_and(|pin| trellis::producer_pin::delta_qualified(&pin));
+    let (first, expected) = if qualified {
+        ("resident: full (first use)", "resident: delta")
+    } else {
+        ("resident: not qualified", "resident: not qualified")
+    };
     let records = ended(&checkout, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
-    assert_eq!(records[0]["resident"], "resident: full (first use)");
+    assert_eq!(records[0]["resident"], first, "{}", records[0]);
 
     edit(
         &checkout,
@@ -199,13 +207,6 @@ fn resident_runs(availability: Availability) -> Option<String> {
     );
     let records = ended(&checkout, 2);
     assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
-    let qualified = trellis::producer_pin::pinned_producer_by_id(PRODUCER)
-        .is_some_and(|pin| trellis::producer_pin::delta_qualified(&pin));
-    let expected = if qualified {
-        "resident: delta"
-    } else {
-        "resident: full (not qualified)"
-    };
     assert_eq!(records[1]["resident"], expected, "{}", records[1]);
     let line = format!("E2E-EVIDENCE producer=scip-typescript resident runs={expected}");
     println!("{line}");

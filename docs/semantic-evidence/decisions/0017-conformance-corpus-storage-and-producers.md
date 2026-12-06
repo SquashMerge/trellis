@@ -13,6 +13,8 @@
 
    *Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md).*
 
+   *Amended by [#1558: a compiled-in driver's delta mode is qualified per target](../../amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md).*
+
    *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md).*
 
    *Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md).*
@@ -84,6 +86,8 @@ Decision 2 made the [reference hardware profile](../hardware/mac-mini-m5-pro-v1.
 A re-pin edits only the profile. The policy and cohort files are ratified Stage 1 text and stay value-frozen.
 
 *Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md): the closed shape accepts an optional `deltaMode`.*
+
+*Amended by [#1558: a compiled-in driver's delta mode is qualified per target](../../amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md): scip-typescript's `deltaMode` names its driver hash per target.*
 
 *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md): rust-analyzer's `deltaMode` names a driver hash per target.*
 
