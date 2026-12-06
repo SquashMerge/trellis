@@ -334,6 +334,11 @@ impl EvidenceResponse {
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
+        // A core deliberately retains bounded witnesses, not complete evidence. Replay
+        // the same admitted indexed snapshot for this opt-in read, before any sampling.
+        if kind == "explain" && arguments["groupBy"] == "declaration" {
+            return self.architecture_response_scoped(kind, arguments, parsed, config, check);
+        }
         if kind == "endpoints" {
             return Self::endpoints_at(parsed, config, core, check);
         }
@@ -685,7 +690,11 @@ impl EvidenceResponse {
                 .filter(|_| kind == "references")
                 .map(|(_, _, files)| files),
             &self.test_features(config),
-            parsed.sample_limit,
+            if kind == "explain" && arguments["groupBy"] == "declaration" {
+                crate::references::COMPLETE_EVIDENCE
+            } else {
+                parsed.sample_limit
+            },
             check,
         )?;
         let apps = if kind == "prompt" {
@@ -745,6 +754,9 @@ impl EvidenceResponse {
             &mut evaluate,
             check,
         )?;
+        if kind == "explain" && arguments["groupBy"] == "declaration" {
+            crate::rules::group_declarations(&mut payload, &snapshot, check)?;
+        }
         if let Some(apps) = apps {
             payload["apps"] = serde_json::Value::Array(apps);
         }
