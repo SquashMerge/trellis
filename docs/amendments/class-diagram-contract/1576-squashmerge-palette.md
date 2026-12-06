@@ -26,12 +26,14 @@ own:
 | Canvas | ink | `#0B0C10` |
 | Class card fill | raised | `#1D1E2A` |
 | Relationship ledger and chooser background | surface | `#14151D` |
-| Class names, annotations and plain member text | white | `#F7F7FB` |
-| Secondary text outside the cards | muted | `#B8BAC8` |
+| Class names and plain member text | white | `#F7F7FB` |
+| Annotations such as «java» and secondary text, inside and outside the cards | muted | `#B8BAC8` |
 | Card borders and member dividers | control | `#777A8E` |
-| Member links, hover and keyboard focus | lavender | `#ABA5FF` |
-| Focus class outline (2px stroke) | purple | `#7770DC` |
+| Member links at rest; the card's hover and keyboard focus strokes | lavender | `#ABA5FF` |
+| Focus class outline | purple | `#7770DC` |
 | Notices | gold | `#FFC20A` |
+
+A hovered or focused member link in the drawing turns white and underlined.
 
 The diagram draws no relationship lines today. A ledger under the cards says that the
 declarations are shown without relationships.

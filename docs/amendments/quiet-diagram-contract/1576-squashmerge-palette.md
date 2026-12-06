@@ -26,12 +26,12 @@ none of their own:
 | Canvas | ink | `#0B0C10` |
 | Sequence actor boxes and control-frame headers; class card fill | raised | `#1D1E2A` |
 | Sequence note fill | surface | `#14151D` |
-| Primary text | white | `#F7F7FB` |
-| Control-frame labels and secondary text | muted | `#B8BAC8` |
+| Actor, note and message labels; class names and plain member text | white | `#F7F7FB` |
+| Control-frame labels, class annotations and secondary text | muted | `#B8BAC8` |
 | Sequence message arrows; class card borders and dividers | control | `#777A8E` |
 | Sequence lifelines and the borders of actors, notes and control frames | line | `#343644` |
-| Links, hover and keyboard focus | lavender | `#ABA5FF` |
-| Selection (a selected note is a purple fill with ink text; the focus class has a 2px purple stroke) | purple | `#7770DC` |
+| Member links at rest, a hovered or selected message label, hover and focus strokes, the keyboard focus outline | lavender | `#ABA5FF` |
+| A selected note (purple fill, ink text); the focus class outline | purple | `#7770DC` |
 | Warning count and notices | gold | `#FFC20A` |
 
 This supersedes only the words "charcoal/flameorange" in the rule that links here.
