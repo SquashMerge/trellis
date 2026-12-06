@@ -19,7 +19,7 @@ use super::state::{
 use super::worktree;
 use super::{
     Diagnostics, GroupStatus, NOT_CANCELLABLE, NOT_FOUND, PLAN_CHANGED, PRODUCER_BUSY,
-    ProcessIdentity, ProducerName, ROOT_CHANGED, TrustProfile,
+    ProcessIdentity, ROOT_CHANGED, TrustProfile,
 };
 use crate::{
     semantic_batch::{
@@ -732,7 +732,7 @@ impl Run<'_> {
             && self.active.origin == RunOrigin::Auto
             && resident::has_resident_row(row.target)
         {
-            let driver = if row.target == profiles::Target::Real(ProducerName::ScipJava) {
+            let driver = if resident_use::java_row(row.target) {
                 resident_use::java_driver(
                     &prepared.pin,
                     &prepared.settings,

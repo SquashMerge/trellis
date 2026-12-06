@@ -496,13 +496,19 @@ pub fn native_driver_qualified(pin: &PinnedProducer, driver_sha256: &str) -> boo
 /// pin's engine; the run checks the installed driver's hash against it. The test-support build
 /// qualifies the synthetic stand-in, so delta runs can be tested without a real delta producer,
 /// and rust-analyzer or Pyrefly when a test names its driver binary in `TRELLIS_TEST_RA_DRIVER`
-/// or `TRELLIS_TEST_PYREFLY_DRIVER` (the environment reads, test-support only).
+/// or `TRELLIS_TEST_PYREFLY_DRIVER`; with `TRELLIS_TEST_RESIDENT_DRIVER=unqualified` it
+/// qualifies nothing, so a daemon's runs on an unqualified target can be tested (#1575). The
+/// environment reads are test-support only.
 pub fn delta_qualified(pin: &PinnedProducer) -> bool {
     delta_qualified_on(pin, BUILD_TARGET)
 }
 
 /// [`delta_qualified`] for a build of `target`.
 pub fn delta_qualified_on(pin: &PinnedProducer, target: &str) -> bool {
+    #[cfg(feature = "test-support")]
+    if std::env::var("TRELLIS_TEST_RESIDENT_DRIVER").as_deref() == Ok("unqualified") {
+        return false;
+    }
     #[cfg(feature = "test-support")]
     if pin.trust_origin == SYNTHETIC_TRUST_ORIGIN
         || (pin.name == "rust-analyzer" && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some())

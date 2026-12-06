@@ -150,6 +150,18 @@ pub fn native_row(target: Target) -> Option<NativeDriver> {
     }
 }
 
+/// Whether `target`'s resident row is scip-java's (#1547). The test stub's is too when a
+/// test-support daemon has `TRELLIS_TEST_RESIDENT_DRIVER=java`: its pin records no scip-java
+/// delta mode, so it stands for a build that does not qualify the Java driver (#1558).
+pub fn java_row(target: Target) -> bool {
+    match target {
+        Target::Real(ProducerName::ScipJava) => true,
+        #[cfg(feature = "test-support")]
+        Target::Stub => std::env::var("TRELLIS_TEST_RESIDENT_DRIVER").as_deref() == Ok("java"),
+        _ => false,
+    }
+}
+
 /// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
 /// a native driver must be installed with a SHA-256 the pin's delta mode qualifies for this
 /// target (#1419 design §6, #1508: without a passing record the resident row is not used).
