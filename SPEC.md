@@ -261,8 +261,12 @@ short:
   With `resident = true`, an approved automatic run may keep a producer process and emit
   [delta batches](docs/amendments/contract-v1/1416-delta-batches.md) after an edit, with
   periodic full runs to reconcile. `scip-typescript`, `rust-analyzer` and `pyrefly` have a
-  resident mode; it is used only where the producer's pin records a qualified delta mode for
-  the build's target.
+  resident mode, used only while the producer's pin records a qualified delta mode. For
+  `scip-typescript` that is the driver compiled into the build
+  ([amendment #1417](docs/amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md));
+  for `rust-analyzer` and `pyrefly` it is the released driver for the build's target
+  (amendments [#1419](docs/amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md)
+  and [#1508](docs/amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md)).
 - **Only on request:** installs. `trellis producer install <producer>` and
   `trellis model install` run when asked. Nothing is downloaded when Trellis starts, indexes
   or serves a request.
