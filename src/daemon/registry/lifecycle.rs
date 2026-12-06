@@ -263,6 +263,8 @@ impl CheckoutRegistry {
         self.update_exit_deadline(expired_at.unwrap_or(now));
         // Hook sessions not polled for an hour end here, at their deadline (#1463).
         self.hook_sessions.expire(now);
+        // So do turn baselines not used for an hour (#1375).
+        self.turn_baselines.expire(now);
         let due: Vec<_> = self
             .entries
             .iter()
@@ -355,7 +357,11 @@ impl CheckoutRegistry {
         self.entries
             .values()
             .flat_map(|entry| [entry.release_at, entry.browser_until])
-            .chain([self.idle_exit_at, self.hook_sessions.next_expiry()])
+            .chain([
+                self.idle_exit_at,
+                self.hook_sessions.next_expiry(),
+                self.turn_baselines.next_expiry(),
+            ])
             .flatten()
             .filter(|at| *at > now)
             .min()

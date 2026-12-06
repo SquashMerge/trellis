@@ -2,6 +2,7 @@
 #[cfg(feature = "test-support")]
 pub mod causal_witness;
 pub mod client;
+pub mod hook_turn;
 pub mod protocol;
 pub mod registry;
 pub mod search;

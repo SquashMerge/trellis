@@ -31,6 +31,8 @@ pub(super) enum Operation {
     ProducerRun,
     ProducerCancel,
     SettledForTests,
+    /// `trellis hook grade` (#1375): one agent turn's begin or grade.
+    HookTurn,
     /// Any other string. It is refused as `unknown daemon operation` only
     /// after the request's workspace has been checked, like a known read.
     Unknown,
@@ -94,6 +96,8 @@ pub(super) enum ReadBudget {
     Fixed(Duration),
     /// From the request's scope, so it stays code: `metrics_read_budget`.
     MetricsWork,
+    /// #1375: the hook's own bound, `waitMs`, less the time its reply needs.
+    HookWait,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +146,7 @@ impl Operation {
             "producer_run" => Self::ProducerRun,
             "producer_cancel" => Self::ProducerCancel,
             "settled_for_tests" => Self::SettledForTests,
+            "hook_turn" => Self::HookTurn,
             _ => Self::Unknown,
         }
     }
@@ -259,6 +264,20 @@ impl Operation {
                     reply: Chunked,
                 },
             ),
+            // #1375: a hook turn activates its checkout as a CLI read does and settles it, but
+            // never waits for a first head: within the hook's one bound, no head is
+            // `index_not_ready`.
+            Self::HookTurn => Route::Read(
+                Checkout,
+                ReadPolicy {
+                    budget: HookWait,
+                    read_scope: true,
+                    marker: Publish,
+                    awaits_first_head: false,
+                    replayable: true,
+                    reply: Chunked,
+                },
+            ),
             // Only activation contention shares this; the wait has its own bound.
             Self::SettledForTests => Route::Read(
                 Checkout,
@@ -305,6 +324,7 @@ mod operation_policy_tests {
         "producer_run",
         "producer_cancel",
         "settled_for_tests",
+        "hook_turn",
     ];
 
     /// The policy as the string comparisons spelled it before the table
@@ -340,6 +360,7 @@ mod operation_policy_tests {
                 | "producer_run"
                 | "producer_cancel"
                 | "settled_for_tests"
+                | "hook_turn"
         ) {
             ReadKind::Checkout
         } else {
@@ -351,6 +372,8 @@ mod operation_policy_tests {
             ReadBudget::Fixed(Duration::from_secs(30))
         } else if operation == "settled_for_tests" {
             ReadBudget::Fixed(trellis::testing::HANG_BACKSTOP)
+        } else if operation == "hook_turn" {
+            ReadBudget::HookWait
         } else {
             ReadBudget::Fixed(Duration::from_secs(5))
         };
@@ -366,6 +389,7 @@ mod operation_policy_tests {
                 | "references"
                 | "producer_plan"
                 | "producer_status"
+                | "hook_turn"
         );
         let marker = if matches!(
             operation,
