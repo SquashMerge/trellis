@@ -1,11 +1,16 @@
 # Rust daemon v1
 
-> Current language update: native Java and Python navigation/static sequences are now available.
-> See [support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
+> Current language update: native navigation and static sequences are available for JavaScript,
+> TypeScript, Rust, Java and Python. See [Rust support](rust-support.md) and
+> [Java and Python support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
 
-This is a runnable foundation, not the complete Trellis product. It implements explicit
-full JavaScript indexing, SQLite snapshots, a loopback API and an inspection client.
-No provider, ACP agent, shell, semantic indexer or source package script runs implicitly.
+This is a runnable foundation, not the complete Trellis product. It implements native
+JavaScript, TypeScript, Rust, Java and Python indexing, kept current by the daemon's watcher,
+SQLite snapshots, a loopback API, a stdio MCP server and an inspection client.
+Native indexing runs no provider, ACP agent, shell or source package script. A semantic
+producer runs only on an explicit `trellis producer run`, or as an
+[automatic re-run](local-topology.md#automatic-producer-re-runs-660) that the checkout has
+opted in to and approved.
 
 ## Run a syntax-only workspace
 

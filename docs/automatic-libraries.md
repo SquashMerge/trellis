@@ -8,9 +8,10 @@ This is not support for every language or Windows yet.
 
 ## Current interface (revision 7)
 
-The charcoal/orange workbench has Sequence, Classes and Libraries tabs. Select a call to inspect
+The workbench has no Libraries tab (removed in #450). Select a call to inspect
 its target and evidence, then choose **Open call site** to read the cached workspace source.
-Library definitions open a separate source-dock tab. Selecting either source does not expand
+**Open in library**, on an external call or reference, opens the library's definitions in the
+source dock's **Library** tab. Selecting either source does not expand
 third-party behavior. Compact diagram labels retain full evidence in the inspector and Show all.
 See [the workbench contract](design-refresh-contract.md) and
 [validation](design-refresh-validation.json).
