@@ -265,24 +265,31 @@ nested file appears in results: `<root>:<name>`.
    is never a root (answer 3).
 2. **Claims.** A root claims its own package, when it has `[package]`, and each retained
    manifest below it whose directory, relative to the root's, matches its `members` and no
-   `exclude`. Only the root's own table is read for this.
+   `exclude`. Only the root's own table is read for this. A matched manifest that cannot
+   be read or parsed is claimed and gives no member. A root also reserves its own manifest
+   for the test below, even when it is virtual; that does not make it a package. A
+   checkout root manifest that is missing or gives no model claims nothing and does not
+   stop a nested root from being proved.
 3. **A nested root is proved only when it is disjoint from every other root**: the
    checkout's root and every other nested root, proved or not, so two nested roots that
-   overlap are both unproved. The test reads manifests only, in one sorted pass. A nested
-   root `N` is disjoint when:
+   overlap are both unproved, and one that overlaps the checkout's root is refused while
+   the checkout root's proofs stay. The test reads manifests only, in one sorted pass. A
+   nested root `N` is disjoint when:
 
    | Condition | What it rules out |
    | --- | --- |
-   | **Claims.** No manifest `N` claims, its own included, is claimed by another root. | A package with two roots, in either direction, and an outer root that lists the nested root's own package. |
+   | **Claims.** No manifest `N` claims or reserves is claimed or reserved by another root. | A package with two roots, in either direction, an outer root that lists the nested root's own package, and a root that lists another root's virtual manifest. |
    | **`package.workspace`.** Every manifest `N` claims that has the key names `N`'s directory, and every retained manifest whose key names `N`'s directory is one `N` claims. | A member that says it belongs elsewhere, and a package elsewhere that says it belongs to `N`. |
-   | **Containment.** No `members` or `exclude` entry of `N` leaves `N`'s directory. For every package `N` claims, the library root, as a normalized checkout-relative path, is inside that package's own directory; a `[lib] path` that leaves it through `..`, or that is absolute, fails. The binary root is always the package's own `src/main.rs`. | A nested package whose library is a file somewhere else in the checkout: another package's `build.rs`, or a file no manifest names. |
-   | **Module directories.** For every library root and `src/main.rs` root of a package `N` claims, the root file's directory is not the same as, above or below the root-file directory of any such target of a package another root claims, nor the checkout's own `src`. | One file as the target root of two crates, a module that becomes a crate root, and an ordinary module two crates reach. A crate's modules live in its root file's directory, so directories that do not nest cannot share one. |
+   | **Containment.** No `members` or `exclude` entry of `N` leaves `N`'s directory: through `..`, absolute or drive-qualified (`C:/outside`). For every package `N` claims, the library root, as a normalized checkout-relative path, is inside that package's own directory; a `[lib] path` that leaves it through `..`, or that is absolute or drive-qualified, fails. The binary root is always the package's own `src/main.rs`. The checkout root's own matching is unchanged. | A nested package whose library is a file somewhere else in the checkout: another package's `build.rs`, or a file no manifest names. |
+   | **Module directories.** For every library and `src/main.rs` candidate the existing member model admits for a package `N` claims, read in its own workspace, the root file's directory is not the same as, above or below the root-file directory of any such target of a package another root claims, nor the checkout's own `src`, which is always reserved. A package with `autobins = false` and a library elsewhere does not hold its `src`. | One file as the target root of two crates, a module that becomes a crate root, and an ordinary module two crates reach. A crate's modules live in its root file's directory, so directories that do not nest cannot share one. |
 
    A nested root that fails is not proved and adds nothing. Results are then what main
    gives, except that a site with no crate root in a file under that root's directory is
    unknown with `rust_nested_workspace_overlap`, where main says
    `rust_module_ownership_unproved`. The site was unknown either way; the reason
-   makes the refusal visible. Overlapping layouts are a documented limit; the appendix
+   makes the refusal visible. Only that reason changes: it changes in a file with no owner
+   under a deeper proved root too, and a site whose crate that deeper root proves is
+   unaffected. Overlapping layouts are a documented limit; the appendix
    lists what lifting it would need.
 
 4. **Each proved nested root has the #772 and #1265 model for its members**, read from its own
@@ -314,6 +321,16 @@ nested file appears in results: `<root>:<name>`.
      `declare_only_in` name means every proved member of that name, in any workspace.
      For a proved nested root `unprovedManifests` lists what it lists for the checkout's
      root; a nested root that is not proved adds nothing to it.
+   - **#1269 comparisons.** A single check cannot tell that an unreadable manifest used
+     to be a workspace root, so it reports nothing. A comparison can: a declaration needs
+     its member's manifest and its own workspace root's manifest, direct or inherited.
+     When that root is still retained on the lacking side and is not a proved root there
+     (unreadable, unparsable, an unreadable `[workspace]`, a gained `package.workspace`, or
+     refused), the rules diff says `unconfirmed: unknown`, on repair too, and the ratchet
+     says lost coverage when the proof newly fails. A declaration removed with both still
+     proved is a normal fix. The two sides exchange this through a CLI-only field of the
+     check payload, `nestedWorkspaceRoots`, which MCP leaves out as it leaves out
+     `unprovedManifests`; the ratchet's record keeps its shape.
    - **External packages.** A nested member binds its own manifest's packages; an inherited
      registry entry carries both `ManifestEvidence` rows, the second naming its own root.
 
@@ -768,6 +785,9 @@ It turns on nothing of slice 2.
   directory (`source(entry, root_dir)`), and the inherited `ManifestEvidence` row names the
   member's own root manifest. `rust_declarations` lists the new members and the new
   unproved manifests.
+- `src/rules/dependency_declarations.rs`, `src/rules/diff.rs`, `tools/rules-ratchet.py`:
+  the CLI-only `nestedWorkspaceRoots` field, and a declaration's own nested root as a
+  prerequisite of its pair in the rules diff and the ratchet.
 
 Tests (unit tests beside the existing ones in `cargo_workspace.rs` and `external.rs`,
 projection tests in `src/references/classification_tests.rs`, one rules test in
@@ -835,6 +855,20 @@ projection tests in `src/references/classification_tests.rs`, one rules test in
   declares the package is a `$declarations` deviation; a `declare_only_in` that names it
   allows it; two members of one name in two workspaces are both allowed; an unparsable
   manifest a proved nested root lists is in `unprovedManifests`.
+- **#1269 lost coverage.** A virtual nested root with a member that declares a denied
+  package, directly and inherited: when only the root's TOML is corrupted, or the root is
+  refused, the rules diff says `unconfirmed: unknown` in both directions and the ratchet
+  says lost coverage. Removing the dependency with the root and the member still proved
+  is `fixed`. `unprovedManifests` is in source-set and path order across workspaces.
+- **Readings pinned.** A root that lists another root's virtual manifest (two nested
+  roots: both refused; the checkout's root: the nested one refused, the checkout's proofs
+  kept). A malformed checkout manifest, and one with an unreadable `[workspace]`: the
+  nested root is still proved. A `tools` crate with `autobins = false` and
+  `[lib] path = "code/lib.rs"` beside a workspace at `tools/src/service`: both proved. A
+  drive-qualified `members` or `exclude` entry: refused, and the same entry in the
+  checkout's root matches as on main. A refused root above a proved one: an unowned file
+  under the proved root has the new reason and the proved crate resolves. A non-string
+  `[lib] path`: that package is listed unproved and its siblings are proved.
 - **This repository.** The three directories' unknown references by reason, before and
   after, in the PR; the Pyrefly driver keeps its five `rust_path_uncaptured` sites and the
   unknown paths through them. Then the ratchet record is rewritten from Linux.
