@@ -173,6 +173,9 @@ and says so (`truncationReason:"response_bytes"`). The current SCIP importer set
 [Reviewed architecture rules](docs/rules.md) adds three read-only MCP tools
 (`trellis_references`, `trellis_rules_check`, `trellis_rules_explain`), the no-argument
 `trellis_propose_rules` proposal prompt, and CLI JSON references/rules checks.
+
+Rules check and explain support opt-in [compact evidence output](docs/rules-compact-output.md):
+use MCP `"compact": true` or CLI `--format compact`; full JSON remains the default.
 Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.

@@ -343,7 +343,11 @@ mod tests {
             let defs = &tool["outputSchema"]["$defs"];
             let holders: Vec<&Value> = match tool["name"].as_str().unwrap() {
                 "trellis_references" => vec![&defs["Site"]],
-                _ => vec![&defs["RuleEvidence"]],
+                _ => defs["RuleEvidence"]["anyOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .collect(),
             };
             for holder in holders {
                 for field in ["owner", "target"] {

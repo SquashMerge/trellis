@@ -836,6 +836,9 @@ impl SelectedRead<'_> {
             Operation::RulesCheck => {
                 cli_architecture_read(checkout, None, "check", args, request_deadline)
             }
+            Operation::RulesExplain => {
+                cli_architecture_read(checkout, None, "explain", args, request_deadline)
+            }
             Operation::RulesDiff => {
                 let base = base.map(|base| (base, identity));
                 cli_architecture_read(checkout, base, "diff", args, request_deadline)
