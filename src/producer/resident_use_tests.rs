@@ -297,6 +297,24 @@ fn facts<'a>(ours: &'a Ours, base: Option<&'a SelectedBase>) -> ModeFacts<'a> {
     }
 }
 
+/// #1558: the compiled-in driver runs where the pin's delta mode names the build's target.
+#[test]
+fn the_compiled_driver_serves_a_target_its_pin_qualifies() {
+    assert_eq!(
+        compiled_driver(&pin(), "aarch64-apple-darwin"),
+        Ok(Driver::TypeScript)
+    );
+}
+
+/// #1558: elsewhere the run keeps its batch command, with the note a native driver's gives.
+#[test]
+fn an_unqualified_target_keeps_the_batch_command() {
+    assert_eq!(
+        compiled_driver(&pin(), "unrecorded-test-target"),
+        Err(super::super::detect::NOT_QUALIFIED)
+    );
+}
+
 #[test]
 fn every_condition_holds_so_the_use_asks_for_a_delta_on_the_base() {
     let ours = ours();

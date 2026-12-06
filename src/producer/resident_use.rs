@@ -120,13 +120,29 @@ pub fn native_row(target: Target) -> Option<NativeDriver> {
 
 /// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
 /// a native driver must be installed with a SHA-256 the pin's delta mode qualifies for this
-/// target (#1419 design §6, #1508: without a passing record the resident row is not used).
+/// target (#1419 design §6, #1508: without a passing record the resident row is not used), and
+/// the compiled-in driver must be the one the pin's delta mode qualifies for this target
+/// (#1558).
 pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'static str> {
     let Some(kind) = native_row(row.target) else {
-        return Ok(Driver::TypeScript);
+        return compiled_driver(pin, crate::producer_pin::BUILD_TARGET);
     };
     let (path, sha256) = super::detect::native_resident_driver(kind, pin)?;
     Ok(Driver::Native { kind, path, sha256 })
+}
+
+/// The compiled-in driver in a build for `target`, when `pin`'s delta mode qualifies it there.
+/// Otherwise the run keeps its batch command with the note a native driver's gives (#1558): an
+/// unqualified delta can yield wrong evidence silently, and a batch run is only slower.
+fn compiled_driver(
+    pin: &PinnedProducer,
+    target: &str,
+) -> std::result::Result<Driver, &'static str> {
+    if crate::producer_pin::delta_qualified_on(pin, target) {
+        Ok(Driver::TypeScript)
+    } else {
+        Err(super::detect::NOT_QUALIFIED)
+    }
 }
 
 /// The driver entry a resident batch adds to `generation.runtime`. It makes the resident

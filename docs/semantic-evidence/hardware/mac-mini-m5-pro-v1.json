@@ -267,7 +267,9 @@
       "runtime": "Node 24.11.1",
       "positionEncoding": "utf16",
       "deltaMode": {
-        "driverSha256": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
+        "driverSha256": {
+          "aarch64-apple-darwin": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3"
+        },
         "typescriptVersion": "5.9.3",
         "qualification": {
           "harnessVersion": 3,
