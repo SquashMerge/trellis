@@ -33,8 +33,8 @@ own:
 | Focus class outline (2px stroke) | purple | `#7770DC` |
 | Notices | gold | `#FFC20A` |
 
-The diagram draws no relationship lines today: related classes are listed in the
-relationship ledger under the cards.
+The diagram draws no relationship lines today. A ledger under the cards says that the
+declarations are shown without relationships.
 
 The contract's rule that syntax candidates are distinguished by dashed edges and labels,
 not by hue, stands for any relationship that is drawn.
