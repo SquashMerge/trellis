@@ -1,0 +1,300 @@
+[
+ {
+  "id": "body-A",
+  "kind": "body",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/A.java",
+    "old": "return Generated.one();",
+    "new": "return Generated.one() + 1;"
+   }
+  ]
+ },
+ {
+  "id": "body-Outer-lambda",
+  "kind": "body",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Outer.java",
+    "old": "Function<Integer, Integer> f = x -> x + value;",
+    "new": "int extra = 3;\n        Function<Integer, Integer> f = x -> x + value + extra;"
+   }
+  ]
+ },
+ {
+  "id": "private-sig-Generic",
+  "kind": "private-signature",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Generic.java",
+    "old": "    public T max() {",
+    "new": "    private boolean better(T t, T best) {\n        return best == null || t.compareTo(best) > 0;\n    }\n\n    public T max() {"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Generic.java",
+    "old": "if (best == null || t.compareTo(best) > 0) best = t;",
+    "new": "if (better(t, best)) best = t;"
+   }
+  ]
+ },
+ {
+  "id": "sig-A-return",
+  "kind": "signature",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/A.java",
+    "old": "public int value()",
+    "new": "public long value()"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/A.java",
+    "old": "return Generated.one() + 1;",
+    "new": "return Generated.one() + 1L;"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/B.java",
+    "old": "public int twice(A a)",
+    "new": "public long twice(A a)"
+   }
+  ]
+ },
+ {
+  "id": "sig-overload-insert",
+  "kind": "signature",
+  "note": "a new overload before the others shifts the disambiguators of f in Overloads' dependents",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Overloads.java",
+    "old": "    /** Takes an int. */",
+    "new": "    public int f(double d) {\n        return (int) d;\n    }\n\n    /** Takes an int. */"
+   }
+  ]
+ },
+ {
+  "id": "const-K",
+  "kind": "constant",
+  "note": "javac inlines K into UsesConsts",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Consts.java",
+    "old": "K = 3;",
+    "new": "K = 4;"
+   }
+  ]
+ },
+ {
+  "id": "override-added-Square",
+  "kind": "signature",
+  "note": "Square overrides Shape.name(): Shape's document gains an inverse relationship though Shape is not recompiled",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Square.java",
+    "old": "    @Override\n    public double area() {",
+    "new": "    @Override\n    public String name() {\n        return \"square\";\n    }\n\n    @Override\n    public double area() {"
+   }
+  ]
+ },
+ {
+  "id": "override-added-cross-module",
+  "kind": "signature",
+  "note": "demo.Impl overrides lib's Base.extra(): Base (another Gradle project) gains an inverse relationship",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Impl.java",
+    "old": "        return 7;\n    }",
+    "new": "        return 7;\n    }\n\n    @Override\n    public int extra() {\n        return 1;\n    }"
+   }
+  ]
+ },
+ {
+  "id": "lib-sig-Helper",
+  "kind": "signature",
+  "note": "upstream project ABI change",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "lib/src/main/java/demo/lib/Helper.java",
+    "old": "public static int two() {\n        return 2;",
+    "new": "public static int two(int k) {\n        return 2 * k;"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/B.java",
+    "old": "Helper.two()",
+    "new": "Helper.two(1)"
+   }
+  ]
+ },
+ {
+  "id": "lib-body-Base",
+  "kind": "body",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "lib/src/main/java/demo/lib/Base.java",
+    "old": "return 0;",
+    "new": "return -1;"
+   }
+  ]
+ },
+ {
+  "id": "lombok-field",
+  "kind": "signature",
+  "note": "Lombok generates a getter for a new field; UsesLombok calls it",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/LombokBean.java",
+    "old": "    private String label;",
+    "new": "    private String label;\n    private boolean flag;"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/UsesLombok.java",
+    "old": "return b.getCount()",
+    "new": "return (b.isFlag() ? 1 : 0) + b.getCount()"
+   }
+  ]
+ },
+ {
+  "id": "lombok-body-only",
+  "kind": "body",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/UsesLombok.java",
+    "old": "b.setCount(3);",
+    "new": "b.setCount(4);"
+   }
+  ]
+ },
+ {
+  "id": "add-file",
+  "kind": "file-set",
+  "ops": [
+   {
+    "op": "add",
+    "path": "src/main/java/demo/Triangle.java",
+    "text": "package demo;\n\npublic class Triangle implements Shape {\n    @Override\n    public double area() {\n        return 0.5;\n    }\n\n    @Override\n    public String name() {\n        return \"triangle\";\n    }\n}\n"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/B.java",
+    "old": "    public long twice(A a) {",
+    "new": "    public double tri() {\n        return new Triangle().area();\n    }\n\n    public long twice(A a) {"
+   }
+  ]
+ },
+ {
+  "id": "delete-file",
+  "kind": "file-set",
+  "ops": [
+   {
+    "op": "delete",
+    "path": "src/main/java/demo/UsesRec.java"
+   }
+  ]
+ },
+ {
+  "id": "rename-method-Generic",
+  "kind": "signature",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Generic.java",
+    "old": "public T max() {",
+    "new": "public T largest() {"
+   },
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/UsesGeneric.java",
+    "old": "g.max()",
+    "new": "g.largest()"
+   }
+  ]
+ },
+ {
+  "id": "javadoc-only",
+  "kind": "doc",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Overloads.java",
+    "old": "/** Takes an int. */",
+    "new": "/** Takes an int, and returns it. */"
+   }
+  ]
+ },
+ {
+  "id": "test-body",
+  "kind": "body",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/test/java/demo/ATest.java",
+    "old": "new UsesConsts().k() == 6",
+    "new": "new UsesConsts().k() == 8"
+   }
+  ]
+ },
+ {
+  "id": "enum-constant-added",
+  "kind": "signature",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Color.java",
+    "old": "    GREEN(2);",
+    "new": "    GREEN(2),\n    BLUE(3);"
+   }
+  ]
+ },
+ {
+  "id": "override-removed-Square",
+  "kind": "signature",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Square.java",
+    "old": "    @Override\n    public String name() {\n        return \"square\";\n    }\n\n",
+    "new": ""
+   }
+  ]
+ },
+ {
+  "id": "comment-tail",
+  "kind": "comment",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/main/java/demo/Color.java",
+    "old": "        return code;\n    }\n}\n",
+    "new": "        return code;\n    }\n}\n// a trailing comment: no occurrence moves, but the document changed since the base\n"
+   }
+  ],
+  "note": "a document whose text changed must be re-emitted even when its output did not"
+ },
+ {
+  "id": "revert-test-body",
+  "kind": "revert",
+  "ops": [
+   {
+    "op": "replace",
+    "path": "src/test/java/demo/ATest.java",
+    "old": "new UsesConsts().k() == 8",
+    "new": "new UsesConsts().k() == 6"
+   }
+  ]
+ }
+]

@@ -253,7 +253,18 @@
       "artifactDigest": "sha256:6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
       "executableHash": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
       "runtime": "scip-java 0.14.2 (org.scip-code:scip-java), upstream's release launcher, one file for every target; it reports its version as 0.0.0-SNAPSHOT (an upstream packaging defect), which is the pinned version text; runs on the JDK Trellis resolves and passes as JAVA_HOME",
-      "positionEncoding": "utf16"
+      "positionEncoding": "utf16",
+      "deltaMode": {
+        "driverSha256": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea",
+        "launcherSha256": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
+        "qualification": {
+          "harnessVersion": 1,
+          "recordedOn": "2026-12-05",
+          "corpora": ["java-gradle-probe"],
+          "steps": 21,
+          "result": "passed"
+        }
+      }
     },
     {
       "name": "scip-typescript",
@@ -305,7 +316,21 @@
         }
       ],
       "runtime": "native executable; no runtime",
-      "positionEncoding": "unicodeScalar"
+      "positionEncoding": "unicodeScalar",
+      "deltaMode": {
+        "driverSourceSha256": "38b3539e54abf22b13a63b0f5fd384c8bda57b5c412201887db54413381ddb12",
+        "driverSha256": {
+          "aarch64-apple-darwin": "186448c41bf8257f000801b8f3e51e38eb4ec0d887d3ea0edfe09f90f47ff55c"
+        },
+        "pyreflyVersion": "1.6.0-dev.2",
+        "qualification": {
+          "harnessVersion": 2,
+          "recordedOn": "2026-12-05",
+          "corpora": ["probe", "rich", "trellis"],
+          "steps": 70,
+          "result": "passed"
+        }
+      }
     },
     {
       "name": "rust-analyzer",
@@ -342,8 +367,8 @@
         },
         "rustAnalyzerVersion": "1.99.1 (58cf8f9c 2026-10-13)",
         "qualification": {
-          "harnessVersion": 2,
-          "recordedOn": "2026-12-04",
+          "harnessVersion": 3,
+          "recordedOn": "2026-12-05",
           "corpora": ["targets", "packages", "dispatch", "inheritance", "build-inputs", "scip-rust-analyzer", "partial-calls", "producers-rust", "trellis"],
           "steps": 49,
           "result": "passed"

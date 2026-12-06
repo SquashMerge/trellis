@@ -1,5 +1,12 @@
 # Proposed agent integration — containers
 
+> **Historical proposal (marked 2026-12-05, #1555).** This diagram belongs to the September
+> 2026 [agent integration plan](../agent-integration-plan.md), which is kept as history. The
+> stdio MCP server, the per-user daemon and per-checkout indexes were built, under the
+> [local topology](../local-topology.md); the registry, Mimir bridge, Herdr adapter, artifact
+> store, terminal and ACP parts were not. For the processes as built, see
+> [`SPEC.md` §4](../../SPEC.md#4-processes-and-connection-modes).
+
 Not implemented. The per-checkout index and stdio MCP parts follow the owner-accepted
 [local topology](../local-topology.md), whose mechanics Stage 1 ratifies; the registry, Mimir, Herdr,
 terminal and artifact parts remain proposals with their own later slices. The stdio MCP server, per-checkout indexes, watcher leadership, file watcher, registry,
@@ -48,4 +55,4 @@ Herdr metadata/snapshot APIs do not establish support for raw per-pane terminal 
 a supported attach transport before adding that route. ACP protocol stdout is not terminal output.
 See the [terminal contract](../terminal-workbench-contract.md).
 
-[Plan and boundaries](../agent-integration-plan.md).
+[Historical plan and boundaries](../agent-integration-plan.md).

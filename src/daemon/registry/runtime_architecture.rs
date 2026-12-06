@@ -419,10 +419,10 @@ impl CheckoutRuntime {
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<std::collections::BTreeSet<String>> {
         let (config, core) = self.app_core(response, false, check)?;
-        let (assignment, whole) =
+        let (assignment, part) =
             crate::store::EvidenceResponse::app_assignment_at(config.as_ref(), &core, check)?;
         let named = assignment.named(app)?;
-        crate::store::EvidenceResponse::app_files(&assignment, &whole, &named, check)
+        crate::store::EvidenceResponse::app_files(&assignment, &part, &named, check)
     }
 
     /// #851: `trellis_workspace_describe`'s `apps`, from the head's core if the owner has
@@ -438,12 +438,12 @@ impl CheckoutRuntime {
         let answer = self
             .app_core(response, true, check)
             .and_then(|(config, core)| {
-                let (assignment, whole) = crate::store::EvidenceResponse::app_assignment_at(
+                let (assignment, part) = crate::store::EvidenceResponse::app_assignment_at(
                     config.as_ref(),
                     &core,
                     check,
                 )?;
-                crate::store::EvidenceResponse::app_inventory(&assignment, &whole, check)
+                crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
             });
         match answer {
             Ok(apps) => Ok(apps),

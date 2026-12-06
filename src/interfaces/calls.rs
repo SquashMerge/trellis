@@ -6,11 +6,18 @@ use super::{
     ANY, CallRole, ClientCall, ClientPrefix, Confidence, LineIndex, Match, Route, Seg, charge,
     test_file, test_span,
 };
-use crate::native_evidence::{Call, Range};
+use crate::native_evidence::{Call, Declaration, DeclarationRole, Range};
 use crate::references::{DocumentInput, callers::Callers, work::Work};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook (#1532): how many calls on this thread had their role read from the
+    /// document's declarations.
+    static ROLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The receivers of `<owner>.request(path, options)`.
 const OWNERS: [&str; 2] = ["api", "owner"];
@@ -96,6 +103,87 @@ enum Form {
     },
 }
 
+/// Declaration-only analysis, shared by all invocations in one document.
+struct LocalWrapper<'t> {
+    parameters: Vec<Node<'t>>,
+    path: Node<'t>,
+    form: Form,
+    method: Option<&'static str>,
+    forwarded: Vec<usize>,
+}
+
+#[derive(Default)]
+struct LocalIndex<'t> {
+    uses: BTreeMap<String, Vec<Node<'t>>>,
+    arrows: BTreeSet<String>,
+    wrappers: BTreeMap<usize, Option<LocalWrapper<'t>>>,
+    /// Each transport root name's uses outside direct calls, read once (#1532).
+    roots: BTreeMap<String, Exception<'t>>,
+    /// Each wrapper name's uses outside direct calls, read once (#1532).
+    names: BTreeMap<String, Exception<'t>>,
+}
+
+/// A name's uses that are not direct calls of it, read once per document from its uses.
+#[derive(Clone, Copy)]
+enum Exception<'t> {
+    None,
+    One(Node<'t>),
+    /// Two or more, or one the check never admits.
+    Rejected,
+}
+
+/// The uses of `name` that `direct` does not accept: at most one, which `admit` accepts.
+/// Each name is read once per document, so every wrapper's check after it is O(1) (#1532).
+fn exception<'t>(
+    memo: &mut BTreeMap<String, Exception<'t>>,
+    uses: &BTreeMap<String, Vec<Node<'t>>>,
+    name: &str,
+    direct: impl Fn(Node<'t>) -> bool,
+    admit: impl Fn(Node<'t>) -> bool,
+    budget: &mut Budget<'_>,
+) -> Result<Exception<'t>> {
+    if let Some(&found) = memo.get(name) {
+        return Ok(found);
+    }
+    let mut found = Exception::None;
+    for &part in uses.get(name).into_iter().flatten() {
+        budget.step(1)?;
+        if direct(part) {
+            continue;
+        }
+        match found {
+            Exception::None if admit(part) => found = Exception::One(part),
+            _ => {
+                found = Exception::Rejected;
+                break;
+            }
+        }
+    }
+    budget.step(name.len())?;
+    memo.insert(name.to_owned(), found);
+    Ok(found)
+}
+
+/// Whether the use is the callee of a call.
+fn called(part: Node<'_>) -> bool {
+    part.parent().is_some_and(|parent| {
+        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(part)
+    })
+}
+
+/// The `const` declarator, with a value, that the use names.
+fn const_declarator(part: Node<'_>) -> Option<Node<'_>> {
+    part.parent().filter(|parent| {
+        parent.kind() == "variable_declarator"
+            && parent.child_by_field_name("name") == Some(part)
+            && parent.child_by_field_name("value").is_some()
+            && parent
+                .parent()
+                .and_then(|p| p.child(0))
+                .is_some_and(|keyword| keyword.kind() == "const")
+    })
+}
+
 /// What a client's path reads as.
 enum Path {
     Unreadable,
@@ -141,6 +229,8 @@ pub(super) fn extract(
             }
         }
         let axios = axios_anywhere;
+        // Local wrappers are same-document only, so their direct request must
+        // itself be a candidate before any call-site propagation is possible.
         if !doc
             .calls
             .iter()
@@ -219,18 +309,54 @@ impl<'w> Document<'w, '_> {
     fn collect(&self, found: &mut Vec<ClientCall>, budget: &mut Budget<'_>) -> Result<()> {
         let lines = LineIndex::new(&self.doc.file.text);
         let callers = Callers::new(self.doc, budget.check)?;
-        let mut sites: Vec<(&Call, Node<'w>, Form, CallRole)> = Vec::new();
+        let mut index = LocalIndex::default();
+        let mut stack = vec![self.root];
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if matches!(
+                part.kind(),
+                "identifier" | "shorthand_property_identifier_pattern"
+            ) {
+                let text = self.text(part);
+                budget.step(text.len())?;
+                match index.uses.get_mut(text) {
+                    Some(uses) => uses.push(part),
+                    None => {
+                        index.uses.insert(text.to_owned(), vec![part]);
+                    }
+                }
+            }
+            if part.kind() == "variable_declarator"
+                && part
+                    .child_by_field_name("value")
+                    .map(unwrap)
+                    .is_some_and(|n| n.kind() == "arrow_function")
+                && let Some(name) = part
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+            {
+                budget.step(self.text(name).len())?;
+                index.arrows.insert(self.text(name).to_owned());
+            }
+            stack.extend(super::js::children(part));
+        }
+        let tests: Vec<&Declaration> = if self.test_doc {
+            Vec::new()
+        } else {
+            budget.step(self.doc.declarations.len())?;
+            self.doc
+                .declarations
+                .iter()
+                .filter(|d| d.role == DeclarationRole::Test)
+                .collect()
+        };
+        let mut sites = Vec::new();
         for call in &self.doc.calls {
             budget.step(1)?;
-            if !candidate(self.doc, call, self.wrappers, self.axios) {
-                continue;
-            }
-            let role = if self.test_doc || test_span(self.doc, &call.range) {
-                CallRole::Test
-            } else {
-                CallRole::Production
-            };
-            if role != CallRole::Production && !self.keep_tests {
+            // The callee first (#1532): only a candidate or a call of an indexed local
+            // arrow can be a client call, so only those pay for a role.
+            let is_candidate = candidate(self.doc, call, self.wrappers, self.axios);
+            if !is_candidate && index.arrows.is_empty() {
                 continue;
             }
             let Some(node) = self.call_node(&call.range).filter(|node| !node.has_error()) else {
@@ -239,17 +365,32 @@ impl<'w> Document<'w, '_> {
             let Some(function) = node.child_by_field_name("function") else {
                 continue;
             };
-            if let Some(form) = self.form(function, budget)? {
+            if !is_candidate
+                && !(function.kind() == "identifier" && index.arrows.contains(self.text(function)))
+            {
+                continue;
+            }
+            let role = self.role(&tests, &call.range, budget)?;
+            if role != CallRole::Production && !self.keep_tests {
+                continue;
+            }
+            let form = if is_candidate {
+                self.form(function, budget)?
+            } else {
+                None
+            };
+            if let Some(form) = form {
                 if !matches!(form, Form::Wrapper(_)) && self.inside_wrapper(&call.range) {
                     continue;
                 }
-                sites.push((call, node, form, role));
+                let read = self.read(&form, &arguments(node), budget)?;
+                sites.push((call, read, role));
+            } else if let Some(read) = self.local_wrapper(node, function, &mut index, budget)? {
+                sites.push((call, read, role));
             }
         }
         sites.sort_by_key(|(call, ..)| (call.range.start, call.range.end));
-        for (call, node, form, role) in sites {
-            let arguments = arguments(node);
-            let (path, method) = self.read(&form, &arguments, budget)?;
+        for (call, (path, method), role) in sites {
             let (template, segments, prefix) = match path {
                 Path::Foreign => continue,
                 Path::Unreadable => (None, None, ClientPrefix::Written),
@@ -276,6 +417,376 @@ impl<'w> Document<'w, '_> {
             });
         }
         Ok(())
+    }
+
+    /// The call's role: test code by its file, or by the innermost declaration containing
+    /// it. Only a span inside some test declaration needs that scan, and it is charged.
+    fn role(
+        &self,
+        tests: &[&Declaration],
+        span: &Range,
+        budget: &mut Budget<'_>,
+    ) -> Result<CallRole> {
+        if self.test_doc {
+            return Ok(CallRole::Test);
+        }
+        #[cfg(test)]
+        ROLE_SCANS.set(ROLE_SCANS.get() + 1);
+        budget.step(1 + tests.len())?;
+        if !tests
+            .iter()
+            .any(|d| d.range.start <= span.start && span.end <= d.range.end)
+        {
+            return Ok(CallRole::Production);
+        }
+        budget.step(self.doc.declarations.len())?;
+        Ok(if test_span(self.doc, span) {
+            CallRole::Test
+        } else {
+            CallRole::Production
+        })
+    }
+
+    /// Exactly one local `const` arrow wrapper level. The callee must resolve to its
+    /// source declaration; no name-based wrapper inference or recursive expansion.
+    fn local_wrapper(
+        &self,
+        site: Node<'w>,
+        callee: Node<'w>,
+        index: &mut LocalIndex<'w>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<(Path, Option<&'static str>)>> {
+        if callee.kind() != "identifier" || !index.arrows.contains(self.text(callee)) {
+            return Ok(None);
+        }
+        let Value::Function {
+            doc,
+            node,
+            declaration: Some(declaration),
+        } = self.world.eval(self.at, callee, budget)?
+        else {
+            return Ok(None);
+        };
+        if doc != self.at
+            || node.kind() != "arrow_function"
+            || node.has_error()
+            || declaration.kind() != "variable_declarator"
+            || declaration.child_by_field_name("value").map(unwrap) != Some(node)
+            || declaration.end_byte() > site.start_byte()
+            || !declaration
+                .parent()
+                .and_then(|parent| parent.child(0))
+                .is_some_and(|keyword| keyword.kind() == "const")
+        {
+            return Ok(None);
+        }
+        let Some(name) = declaration.child_by_field_name("name") else {
+            return Ok(None);
+        };
+        if name.kind() != "identifier" || self.text(name) != self.text(callee) {
+            return Ok(None);
+        }
+        let key = declaration.start_byte();
+        if !index.wrappers.contains_key(&key) {
+            let analysis = self.analyse_wrapper(node, declaration, name, index, budget)?;
+            index.wrappers.insert(key, analysis);
+        }
+        let Some(analysis) = index.wrappers.get(&key).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        self.read_local(site, analysis, budget)
+    }
+
+    fn analyse_wrapper(
+        &self,
+        node: Node<'w>,
+        declaration: Node<'w>,
+        name: Node<'w>,
+        index: &mut LocalIndex<'w>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<LocalWrapper<'w>>> {
+        let Some(parameters) = node.child_by_field_name("parameters") else {
+            return Ok(None);
+        };
+        let parameters = super::js::children(parameters);
+        if parameters.iter().any(|p| p.kind() != "identifier") {
+            return Ok(None);
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return Ok(None);
+        };
+        let (request, returned) = if body.kind() == "statement_block" {
+            let statements = super::js::children(body);
+            let Some(last) = statements.last().filter(|n| n.kind() == "return_statement") else {
+                return Ok(None);
+            };
+            let Some(request) = super::js::children(*last).first().copied() else {
+                return Ok(None);
+            };
+            (request, Some(*last))
+        } else {
+            (body, None)
+        };
+        // Other returns, nested callables and writes make the bindings or the
+        // returned request ambiguous. Check expression bodies too: a substitution
+        // could rewrite a parameter used later in the same template.
+        let mut stack = vec![body];
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            if (part.kind() == "return_statement" && Some(part) != returned)
+                || super::js::function_like(part)
+                || matches!(
+                    part.kind(),
+                    "assignment_expression"
+                        | "augmented_assignment_expression"
+                        | "update_expression"
+                        | "for_in_statement"
+                        | "variable_declaration"
+                        | "lexical_declaration"
+                        | "catch_clause"
+                        | "with_statement"
+                )
+                || (part.kind() == "call_expression"
+                    && part
+                        .child_by_field_name("function")
+                        .is_some_and(|f| self.text(unwrap(f)) == "eval"))
+            {
+                return Ok(None);
+            }
+            stack.extend(super::js::children(part));
+        }
+        if request.kind() != "call_expression" || request.has_error() {
+            return Ok(None);
+        }
+        let Some(function) = request.child_by_field_name("function") else {
+            return Ok(None);
+        };
+        let Some(form) = self.form(function, budget)? else {
+            return Ok(None);
+        };
+        // Deliberately do not call local_wrapper here: a wrapper of a wrapper is
+        // outside the supported boundary. Axios config propagation is also not read.
+        if !matches!(form, Form::Wrapper(_) | Form::Fetch) {
+            return Ok(None);
+        }
+        // Global fetch roots must be unbound. A named wrapper transport may
+        // instead have one same-document const binding, with every other use
+        // a direct call. Reject aliases, writes and unrelated same-name bindings.
+        // The uses are read once per root name; each wrapper then checks only that
+        // binding against its own declaration and root (#1532).
+        let function = unwrap(function);
+        let root = match function.kind() {
+            "identifier" => function,
+            "member_expression" => match function.child_by_field_name("object") {
+                Some(object) if object.kind() == "identifier" => object,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let uses = exception(
+            &mut index.roots,
+            &index.uses,
+            self.text(root),
+            |part| match part.parent() {
+                Some(parent)
+                    if parent.kind() == "member_expression"
+                        && parent.child_by_field_name("object") == Some(part) =>
+                {
+                    called(parent)
+                }
+                _ => called(part),
+            },
+            |part| const_declarator(part).is_some(),
+            budget,
+        )?;
+        match uses {
+            Exception::None => {}
+            Exception::One(binding) if matches!(form, Form::Wrapper(_)) => {
+                let Some(binding) = const_declarator(binding) else {
+                    return Ok(None);
+                };
+                if binding.end_byte() > declaration.start_byte()
+                    || !binding
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .is_some_and(|scope| {
+                            scope.start_byte() <= root.start_byte()
+                                && root.end_byte() <= scope.end_byte()
+                        })
+                {
+                    return Ok(None);
+                }
+            }
+            Exception::One(_) | Exception::Rejected => return Ok(None),
+        }
+        // Only this binding and direct calls of its name may occur in the document.
+        let uses = exception(
+            &mut index.names,
+            &index.uses,
+            self.text(name),
+            called,
+            |_| true,
+            budget,
+        )?;
+        match uses {
+            Exception::None => {}
+            Exception::One(only) if only == name => {}
+            Exception::One(_) | Exception::Rejected => return Ok(None),
+        }
+        let requested = arguments(request);
+        let Some(&path) = requested.first() else {
+            return Ok(None);
+        };
+        let (_, mut method) = self.read(&form, &requested, budget)?;
+        let mut forwarded = Vec::new();
+        // Spreads can shift the options position. Supplied forwarded parameters
+        // outside the path may also select a method in the transport implementation.
+        // Preserve the refined path, but never turn that uncertainty into a GET edge.
+        let mut stack: Vec<_> = requested.iter().skip(1).copied().collect();
+        if requested.iter().any(|arg| arg.kind() == "spread_element") {
+            method = None;
+        }
+        while let Some(part) = stack.pop() {
+            budget.step(1)?;
+            let parameter = if part.kind() == "shorthand_property_identifier" {
+                parameters
+                    .iter()
+                    .position(|p| self.text(*p) == self.text(part))
+            } else if part.kind() == "identifier"
+                && let Value::Param(binding) = self.world.eval(self.at, part, budget)?
+            {
+                parameters
+                    .iter()
+                    .position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
+            } else {
+                None
+            };
+            if let Some(at) = parameter {
+                forwarded.push(at);
+            }
+            stack.extend(super::js::children(part));
+        }
+        Ok(Some(LocalWrapper {
+            parameters,
+            path,
+            form,
+            method,
+            forwarded,
+        }))
+    }
+
+    fn read_local(
+        &self,
+        site: Node<'w>,
+        analysis: &LocalWrapper<'w>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<(Path, Option<&'static str>)>> {
+        let actual = arguments(site);
+        if actual.iter().any(|arg| arg.kind() == "spread_element") {
+            return Ok(None);
+        }
+        let Some(text) = self.bound_path(analysis.path, &analysis.parameters, &actual, budget)?
+        else {
+            return Ok(None);
+        };
+        let mut method = analysis.method;
+        for &at in &analysis.forwarded {
+            budget.step(1)?;
+            if actual.get(at).is_some() {
+                method = None;
+            }
+        }
+        // A configured prefix cannot turn a foreign or unknown argument into a path.
+        let path = match rooted(&text, ClientPrefix::Joined) {
+            Path::Read(text, prefix) => match &analysis.form {
+                Form::Wrapper(wrapper) => match &wrapper.prefix {
+                    Some(added) => Path::Read(join(added, &text), prefix),
+                    None => Path::Read(text, prefix),
+                },
+                _ => Path::Read(text, prefix),
+            },
+            path => path,
+        };
+        Ok(Some((path, method)))
+    }
+
+    /// Only literal strings and exact parameter bindings contribute concrete text.
+    /// Each invocation carries its own argument vector; unknowns stay substitutions.
+    fn bound_path(
+        &self,
+        node: Node<'w>,
+        parameters: &[Node<'w>],
+        actual: &[Node<'w>],
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<String>> {
+        budget.step(1)?;
+        let node = unwrap(node);
+        Ok(match node.kind() {
+            "string" => self.bound_literal(node, budget)?,
+            "identifier" => self.bound_argument(node, parameters, actual, budget)?,
+            "template_string" => {
+                let mut text = String::new();
+                for child in super::js::children(node) {
+                    match child.kind() {
+                        "string_fragment" => {
+                            budget.step(self.text(child).len())?;
+                            text.push_str(self.text(child));
+                        }
+                        "template_substitution" => {
+                            let inner = super::js::children(child);
+                            let part = match inner.first() {
+                                Some(inner) => {
+                                    self.bound_argument(unwrap(*inner), parameters, actual, budget)?
+                                }
+                                None => None,
+                            };
+                            let part = part.as_deref().unwrap_or("{}");
+                            budget.step(part.len())?;
+                            text.push_str(part);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Some(text)
+            }
+            _ => None,
+        })
+    }
+
+    fn bound_argument(
+        &self,
+        node: Node<'w>,
+        parameters: &[Node<'w>],
+        actual: &[Node<'w>],
+        budget: &mut Budget<'_>,
+    ) -> Result<Option<String>> {
+        budget.step(1)?;
+        if node.kind() != "identifier" {
+            return self.bound_literal(node, budget);
+        }
+        let Value::Param(binding) = self.world.eval(self.at, node, budget)? else {
+            return Ok(None);
+        };
+        let Some(at) = parameters
+            .iter()
+            .position(|p| binding.id.doc == self.at && binding.id.at == p.start_byte())
+        else {
+            return Ok(None);
+        };
+        if let Some(arg) = actual.get(at)
+            && let Some(text) = self.bound_literal(*arg, budget)?
+        {
+            return Ok(Some(text));
+        }
+        budget.step(2)?;
+        Ok(Some("{}".into()))
+    }
+
+    /// Charge source bytes before decoding/copying each literal occurrence. Repeated
+    /// substitutions must pay repeatedly, even when they use the same argument.
+    fn bound_literal(&self, node: Node<'w>, budget: &mut Budget<'_>) -> Result<Option<String>> {
+        budget.step(node.end_byte() - node.start_byte())?;
+        Ok(self.world.string(self.at, node))
     }
 
     /// Whether the span lies inside a named callable that is itself a wrapper: its own
@@ -822,8 +1333,12 @@ mod tests {
     }
 
     fn run(files: &[(&str, &str)]) -> Extraction {
+        run_snapshot(&snapshot(files))
+    }
+
+    fn run_snapshot(shot: &Snapshot) -> Extraction {
         extract_all(
-            &snapshot(files),
+            shot,
             &[],
             &Default::default(),
             &mut Work::new(usize::MAX),
@@ -869,6 +1384,593 @@ fn router() -> Router {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn local_wrapper_test_span_preserves_role() {
+        let client = "const get = (p) => fetch(p); function example() { get(\"/health\"); }";
+        let mut shot = snapshot(&[("web/app.js", client)]);
+        let doc = &mut shot.documents[0];
+        let site = doc
+            .calls
+            .iter()
+            .find(|c| callee_text(doc, c) == "get")
+            .unwrap()
+            .range
+            .clone();
+        let mut marked = 0;
+        for declaration in &mut doc.declarations {
+            if declaration.range.start <= site.start && site.end <= declaration.range.end {
+                declaration.role = crate::native_evidence::DeclarationRole::Test;
+                marked += 1;
+            }
+        }
+        assert!(marked > 0);
+        let ordinary = extract_all(
+            &shot,
+            &[],
+            &Default::default(),
+            &mut Work::new(usize::MAX),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            !ordinary
+                .calls
+                .iter()
+                .any(|c| c.prefix == ClientPrefix::Joined)
+        );
+        let (kept, _) = crate::interfaces::extract_keeping(
+            &shot,
+            &[],
+            &Default::default(),
+            &crate::interfaces::rust_crates_for_tests(&shot),
+            &mut Work::new(usize::MAX),
+            None,
+            None,
+            true,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            kept.test_calls
+                .iter()
+                .any(|c| c.prefix == ClientPrefix::Joined && c.role == CallRole::Test)
+        );
+        assert!(!kept.calls.iter().any(|c| c.prefix == ClientPrefix::Joined));
+    }
+
+    #[test]
+    fn local_wrapper_many_sites_share_document_analysis() {
+        let mut client = String::from("const get = (p) => fetch(`/a/${p}`);\n");
+        for i in 0..400 {
+            client.push_str(&format!("get(\"{i}\");\n"));
+        }
+        client.push_str(&"function pad() { return 1 + 2 + 3; }\n".repeat(900));
+        let shot = snapshot(&[("web/app.js", &client)]);
+        let limit = crate::references::work::rules_limit(shot.documents.len(), client.len());
+        let mut work = Work::new(limit);
+        let found =
+            extract_all(&shot, &[], &Default::default(), &mut work, &mut || Ok(())).unwrap();
+        assert_eq!(
+            found
+                .calls
+                .iter()
+                .filter(|c| c.prefix == ClientPrefix::Joined)
+                .count(),
+            400
+        );
+        assert!(work.used < limit / 10);
+    }
+
+    /// #1532: each wrapper's transport root is checked against one per-name verdict, not
+    /// every use of the root again.
+    #[test]
+    fn local_wrapper_roots_are_analysed_once_per_name() {
+        let wrappers = 2_000;
+        let mut client = String::new();
+        for i in 0..wrappers {
+            client.push_str(&format!(
+                "const w{i} = (p) => fetch(`/a/${{p}}`); w{i}(\"i\");\n"
+            ));
+        }
+        let shot = snapshot(&[("web/app.js", &client)]);
+        let limit = crate::references::work::rules_limit(shot.documents.len(), client.len());
+        let mut work = Work::new(limit);
+        let found =
+            extract_all(&shot, &[], &Default::default(), &mut work, &mut || Ok(())).unwrap();
+        let joined: Vec<_> = found
+            .calls
+            .iter()
+            .filter(|c| c.prefix == ClientPrefix::Joined)
+            .collect();
+        assert_eq!(joined.len(), wrappers);
+        assert!(
+            joined
+                .iter()
+                .all(|c| c.path_template.as_deref() == Some("/a/i")
+                    && c.method.as_deref() == Some("GET"))
+        );
+        eprintln!("work used {} of limit {limit}", work.used);
+        assert!(work.used < limit / 10, "{} of {limit}", work.used);
+    }
+
+    /// #1532: only a candidate or a call of a local arrow reads its role; the other calls
+    /// of a document with client calls read none.
+    #[test]
+    fn only_client_callees_read_a_role() {
+        let mut client =
+            String::from("const get = (p) => fetch(`/a/${p}`);\nget(\"i\");\nfetch('/health');\n");
+        for i in 0..20_000 {
+            client.push_str(&format!("function f{i}() {{ g(); }}\n"));
+        }
+        let shot = snapshot(&[("web/app.js", &client)]);
+        assert!(shot.documents[0].calls.len() > 20_000);
+        ROLE_SCANS.set(0);
+        let found = run_snapshot(&shot);
+        assert_eq!(
+            found
+                .calls
+                .iter()
+                .filter(|c| c.prefix == ClientPrefix::Joined)
+                .count(),
+            1
+        );
+        // The wrapper's own `fetch`, its local call and the direct `fetch`.
+        assert_eq!(ROLE_SCANS.get(), 3);
+    }
+
+    /// #1532: the declaration scan that finds a test-code call's role is charged.
+    #[test]
+    fn a_role_scan_inside_a_test_declaration_is_charged() {
+        let client = format!(
+            "function example() {{ fetch('/health'); }}\n{}",
+            "function pad() { return 1; }\n".repeat(500)
+        );
+        let used = |mark: bool| {
+            let mut shot = snapshot(&[("web/app.js", &client)]);
+            let doc = &mut shot.documents[0];
+            let site = doc.calls[0].range.clone();
+            for declaration in &mut doc.declarations {
+                if mark && declaration.name.as_deref() == Some("example") {
+                    declaration.role = crate::native_evidence::DeclarationRole::Test;
+                }
+            }
+            let declarations = doc.declarations.len();
+            let mut work = Work::new(usize::MAX);
+            let (kept, _) = crate::interfaces::extract_keeping(
+                &shot,
+                &[],
+                &Default::default(),
+                &crate::interfaces::rust_crates_for_tests(&shot),
+                &mut work,
+                None,
+                None,
+                true,
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let role = kept
+                .calls
+                .iter()
+                .chain(&kept.test_calls)
+                .find(|c| c.range == site)
+                .unwrap()
+                .role;
+            (work.used, declarations, role)
+        };
+        let (plain, _, role) = used(false);
+        assert_eq!(role, CallRole::Production);
+        let (marked, declarations, role) = used(true);
+        assert_eq!(role, CallRole::Test);
+        assert!(declarations > 500);
+        assert!(
+            marked >= plain + declarations,
+            "{marked} < {plain} + {declarations}"
+        );
+    }
+
+    #[test]
+    fn local_wrapper_repeated_literals_charge_expanded_bytes() {
+        let client = format!(
+            "const call = (p) => fetch(`/{} `); call(\"{}\");",
+            "${p}".repeat(200),
+            "a".repeat(10_000)
+        );
+        let shot = snapshot(&[("web/app.js", &client)]);
+        let mut spent = Work::new(usize::MAX);
+        let found =
+            extract_all(&shot, &[], &Default::default(), &mut spent, &mut || Ok(())).unwrap();
+        let expanded = 200 * 10_000;
+        assert!(found.calls.iter().any(|call| {
+            call.path_template
+                .as_ref()
+                .is_some_and(|path| path.len() >= expanded)
+        }));
+        assert!(spent.used >= expanded, "copied bytes must be charged");
+        let error = extract_all(
+            &shot,
+            &[],
+            &Default::default(),
+            &mut Work::new(expanded / 2),
+            &mut || Ok(()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), crate::interfaces::BUDGET);
+    }
+
+    #[test]
+    fn local_wrapper_prefix_does_not_manufacture_rooted_paths() {
+        let client = r#"
+const call = (p) => apiFetch(p);
+call(dynamic);
+call("items");
+call("https://elsewhere.example/x");
+call("/health");
+"#;
+        let server = r#"
+async fn h() {}
+fn router() -> Router { Router::new().route("/api/{*rest}", get(h)) }
+"#;
+        let found = extract_all(
+            &snapshot(&[("src/http.rs", server), ("web/app.js", client)]),
+            &[crate::rules::InterfaceWrapper {
+                callee: "apiFetch".into(),
+                method: crate::rules::WrapperMethod::Options(1),
+                prefix: Some("/api".into()),
+                root: ".".into(),
+                app: None,
+            }],
+            &Default::default(),
+            &mut Work::new(usize::MAX),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        // The body remains unreadable; only the rooted positive control adds a row.
+        assert_eq!(found.calls.len(), 2);
+        assert_eq!(found.calls[0].path_template, None);
+        assert!(found.matched[0].is_none());
+        assert_eq!(found.calls[1].path_template.as_deref(), Some("/api/health"));
+        assert!(found.matched[1].is_some());
+    }
+
+    #[test]
+    fn herdr_mod_checkout_sequence_uses_the_literal_suffix() {
+        let client = include_str!("../../herdr-mod/src/client.js");
+        let found = run(&[
+            (
+                "src/http.rs",
+                r#"async fn h() {}
+fn router() -> Router {
+    Router::new().route("/api/checkouts/{root}/sequence", get(h).post(h))
+}"#,
+            ),
+            ("herdr-mod/src/client.js", client),
+        ]);
+        // A unique const transport selector is allowed for named wrappers.
+        assert!(client.contains("const request = viaExec ? viaCli : viaFetch;"));
+        let (call, matched) = found
+            .calls
+            .iter()
+            .zip(&found.matched)
+            .find(|(call, _)| {
+                client[call.range.start..call.range.end]
+                    .starts_with("checkout(rootKey, \"sequence\",")
+            })
+            .expect("source-proven checkout call site");
+        assert_eq!(
+            call.path_template.as_deref(),
+            Some("/api/checkouts/{}/sequence")
+        );
+        // Supplied body leaves the method unreadable; neither verb may match.
+        assert_eq!(call.method, None);
+        assert!(matched.is_none());
+        // Retain the pre-existing direct body evidence; rejecting propagation
+        // must not make the test pass merely because extraction found nothing.
+        assert!(found.calls.iter().any(|call| {
+            client[call.range.start..call.range.end].starts_with("request(`/api/checkouts/")
+                && call.path_template.as_deref() == Some("/api/checkouts/{}/{}")
+                && call.prefix != ClientPrefix::Joined
+        }));
+    }
+
+    #[test]
+    fn checkout_wrapper_literals_are_bound_per_call_and_by_position() {
+        let client = r#"
+function client() {
+  const checkout = (rootKey, suffix, body) => {
+    if (!validRootKey(rootKey)) throw new Error("invalid checkout");
+    return request(`/api/checkouts/${rootKey}/${suffix}`, body);
+  };
+  checkout("alpha", "status");
+  checkout("beta", "jobs/current");
+  checkout(rootKey, "sequence", { seed });
+  checkout("gamma", suffix);
+  checkout("delta");
+  request("/health");
+}
+"#;
+        let server = format!(
+            "{SERVER}\nfn sequence_router() -> Router {{ Router::new().route(\"/api/checkouts/{{root}}/sequence\", get(h)) }}"
+        );
+        let found = run(&[("src/http.rs", &server), ("web/client.js", client)]);
+        let paths: Vec<_> = found
+            .calls
+            .iter()
+            .map(|call| call.path_template.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Some("/api/checkouts/{}/{}"), // Existing body evidence is retained.
+                Some("/api/checkouts/alpha/status"),
+                Some("/api/checkouts/beta/jobs/current"),
+                Some("/api/checkouts/{}/sequence"),
+                Some("/api/checkouts/gamma/{}"),
+                Some("/api/checkouts/delta/{}"),
+                Some("/health"),
+            ]
+        );
+        let reached: Vec<_> = found
+            .matched
+            .iter()
+            .map(|matched| {
+                matched.map(|m| (found.routes[m.route].path_template.as_str(), m.confidence))
+            })
+            .collect();
+        assert_eq!(
+            reached,
+            [
+                None,
+                Some(("/api/checkouts/{root}/status", Confidence::WrapperInferred)),
+                Some((
+                    "/api/checkouts/{root}/jobs/current",
+                    Confidence::WrapperInferred
+                )),
+                None, // Supplied forwarded body leaves the method unreadable.
+                None,
+                None,
+                Some(("/health", Confidence::Exact)),
+            ]
+        );
+        let inferred = &found.calls[3];
+        assert_eq!(
+            &client[inferred.range.start..inferred.range.end],
+            "checkout(rootKey, \"sequence\", { seed })"
+        );
+        assert!(inferred.call_id.is_some());
+        assert!(inferred.caller.is_some());
+        // The body uses suffix first, despite it being argument 1.
+        assert_eq!(
+            outcomes(
+                r#"
+const checkout = (suffix, rootKey) => request(`/api/checkouts/${rootKey}/${suffix}`);
+checkout("status", "omega");
+"#
+            ),
+            [
+                "GET /api/checkouts/{}/{} -> unresolved",
+                "GET /api/checkouts/omega/status -> /api/checkouts/{root}/status WrapperInferred",
+            ]
+        );
+    }
+
+    #[test]
+    fn checkout_wrapper_resolution_is_one_level_and_fails_conservatively() {
+        assert_eq!(
+            outcomes(
+                r#"
+const checkout = (rootKey, suffix) => request(`/api/checkouts/${rootKey}/${suffix}`);
+const outer = (rootKey, suffix) => checkout(rootKey, suffix);
+outer("fabricated", "status");
+unrelated("fabricated", "status");
+"#
+            ),
+            [
+                "GET /api/checkouts/{}/{} -> unresolved",
+                "GET /api/checkouts/{}/{} -> unresolved",
+            ]
+        );
+        for (index, client) in [
+            // No source-proven request.
+            r#"const checkout = (r, s) => other(`/api/checkouts/${r}/${s}`);
+checkout("fake", "status");"#,
+            // Positional evidence is invalid after a spread.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+checkout(...args, "status");"#,
+            // A parameter is rewritten before the request.
+            r#"const checkout = (r, s) => { s = dynamic; return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            // Loop targets and hoisted var declarations can also rewrite parameters.
+            r#"const checkout = (r, s) => { for (s of values) {} return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { if (flag) { var s = dynamic; } return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => request(`/api/checkouts/${s = dynamic}/${s}`);
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { eval("s = dynamic"); return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            // A different return may be taken.
+            r#"const checkout = (r, s) => { if (flag) return other(); return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            // The same spelling is not sufficient: a nearer parameter shadows it.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+function go(checkout) { checkout("fake", "status"); }"#,
+            // Mutable wrapper identity.
+            r#"let checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+checkout = other;
+checkout("fake", "status");"#,
+            // Aliases are intentionally unsupported.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+const alias = checkout;
+alias("fake", "status");"#,
+            // A destructured binding is also ambiguous, not just an identifier.
+            r#"const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);
+function go({ checkout }) { checkout("fake", "status"); }"#,
+            r#"const checkout = (r, s = "status") => request(`/api/checkouts/${r}/${s}`);
+checkout("fake", "status");"#,
+            r#"const checkout = (r, ...s) => request(`/api/checkouts/${r}/${s}`);
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { (() => other())(); return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { function nested() {} return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { try {} catch (s) {} return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"const checkout = (r, s) => { { let s = dynamic; } return request(`/api/checkouts/${r}/${s}`); };
+checkout("fake", "status");"#,
+            r#"checkout("fake", "status");
+const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let found = run(&[("src/http.rs", SERVER), ("web/client.js", client)]);
+            assert!(found.matched.iter().all(Option::is_none), "{client}");
+            // The first fixture has no recognized transport; all others retain
+            // exactly the pre-existing body row, never an extra propagated row.
+            assert_eq!(found.calls.len(), usize::from(index != 0), "{client}");
+            assert!(
+                found
+                    .calls
+                    .iter()
+                    .all(|call| call.prefix != ClientPrefix::Joined),
+                "{client}"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_local_wrapper_does_not_propagate_across_documents() {
+        let found = run(&[
+            ("src/http.rs", SERVER),
+            (
+                "web/wrapper.js",
+                r#"export const checkout = (r, s) => request(`/api/checkouts/${r}/${s}`);"#,
+            ),
+            (
+                "web/client.js",
+                r#"import { checkout } from "./wrapper.js"; checkout("fake", "status");"#,
+            ),
+        ]);
+        assert!(found.matched.iter().all(Option::is_none));
+        assert_eq!(found.calls.len(), 1);
+        assert!(
+            found
+                .calls
+                .iter()
+                .all(|call| call.prefix != ClientPrefix::Joined)
+        );
+    }
+
+    #[test]
+    fn local_wrapper_requires_unbound_transport_identity() {
+        let server = r#"async fn h() {}
+fn router() -> Router { Router::new().route("/health", get(h)) }
+"#;
+        for client in [
+            r#"function register(fetch) { const call = (p) => fetch(p); call("/health"); }"#,
+            r#"import fetch from "other"; const call = (p) => fetch(p); call("/health");"#,
+            r#"const fetch = custom; const call = (p) => fetch(p); call("/health");"#,
+            r#"function register(request) { const call = (p) => request(p); call("/health"); }"#,
+            r#"function register(window) { const call = (p) => window.fetch(p); call("/health"); }"#,
+            r#"function register(api) { const call = (p) => api.request(p); call("/health"); }"#,
+            r#"const alias = fetch; const call = (p) => fetch(p); call("/health");"#,
+            r#"let request = custom; const call = (p) => request(p); call("/health");"#,
+            r#"const request = custom; const alias = request; const call = (p) => request(p); call("/health");"#,
+            r#"const request = custom; request = other; const call = (p) => request(p); call("/health");"#,
+            r#"const call = (p) => request(p); const request = custom; call("/health");"#,
+            r#"{ const request = custom; } const call = (p) => request(p); call("/health");"#,
+            r#"function register(request) { const call = (p) => request(p); call("/health"); } const request = custom;"#,
+        ] {
+            let found = run(&[("src/http.rs", server), ("web/client.js", client)]);
+            assert!(found.matched.iter().all(Option::is_none), "{client}");
+            assert!(
+                found
+                    .calls
+                    .iter()
+                    .all(|call| call.prefix != ClientPrefix::Joined),
+                "{client}"
+            );
+            // Only the pre-existing unresolved inner request row remains.
+            assert_eq!(found.calls.len(), 1, "{client}");
+        }
+        for (setup, transport) in [
+            ("", "fetch"),
+            ("", "window.fetch"),
+            ("", "request"),
+            ("const request = viaExec ? viaCli : viaFetch;", "request"),
+        ] {
+            let client = format!("{setup} const call = (p) => {transport}(p); call(\"/health\");");
+            let found = run(&[("src/http.rs", server), ("web/client.js", &client)]);
+            assert_eq!(
+                found
+                    .calls
+                    .iter()
+                    .zip(&found.matched)
+                    .filter(|(call, matched)| {
+                        call.prefix == ClientPrefix::Joined && matched.is_some()
+                    })
+                    .count(),
+                1,
+                "{transport}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_wrapper_uncertain_methods_do_not_match_either_verb() {
+        let server = r#"async fn h() {}
+fn router() -> Router { Router::new().route("/health", get(h).post(h)) }
+"#;
+        for client in [
+            r#"const call = (p) => request(p, ...args); call("/health");"#,
+            r#"const call = (p, options) => fetch(p, options);
+call("/health", { method: "POST" });"#,
+            r#"const call = (p) => fetch(p, dynamicOptions); call("/health");"#,
+            r#"const call = (p, body) => request(p, body);
+call("/health", payload);"#,
+            r#"const call = (p, body) => request(p, { body });
+call("/health", payload);"#,
+        ] {
+            let found = run(&[("src/http.rs", server), ("web/client.js", client)]);
+            let propagated: Vec<_> = found
+                .calls
+                .iter()
+                .zip(&found.matched)
+                .filter(|(call, _)| call.prefix == ClientPrefix::Joined)
+                .collect();
+            assert_eq!(propagated.len(), 1, "{client}");
+            let (call, matched) = propagated[0];
+            assert_eq!(call.path_template.as_deref(), Some("/health"));
+            assert_eq!(call.method, None, "{client}");
+            assert!(matched.is_none(), "{client}");
+            assert!(found.matched.iter().all(Option::is_none), "{client}");
+        }
+        // Omitting a forwarded argument preserves the established GET convention.
+        let found = run(&[
+            ("src/http.rs", server),
+            (
+                "web/client.js",
+                r#"const call = (p, body) => request(p, body); call("/health");"#,
+            ),
+        ]);
+        let call = found.calls.last().unwrap();
+        assert_eq!(call.method.as_deref(), Some("GET"));
+        assert!(found.matched.last().unwrap().is_some());
+    }
+
+    #[test]
+    fn checkout_wrapper_does_not_expand_nested_path_expressions() {
+        let mut path = "`/api/checkouts/${r}/${s}`".to_owned();
+        for _ in 0..2 {
+            path = format!("`${{{path}}}`");
+        }
+        let client =
+            format!("const checkout = (r, s) => request({path});\ncheckout(\"fake\", \"status\");");
+        let found = run(&[("src/http.rs", SERVER), ("web/client.js", &client)]);
+        assert!(found.matched.iter().all(Option::is_none));
     }
 
     #[test]

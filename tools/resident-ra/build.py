@@ -111,7 +111,7 @@ def pinned(target):
     mode = entry.get("deltaMode")
     if not mode or target not in mode["driverSha256"]:
         return None
-    return {"tag": "ra-driver-" + mode["driverSourceSha256"][:12],
+    return {"tag": "ra-driver-" + mode["driverSourceSha256"][:12], "name": BINARY,
             "asset": "{0}-{1}".format(BINARY, target), "sha256": mode["driverSha256"][target]}
 
 
