@@ -994,8 +994,12 @@ builds on the catch-up's publication. It builds the skipped head itself as soon 
 it, so reads still answer at the catch-up head (#934), or when a catch-up unit ends without
 publishing it. Each of these wakes the owner by signal, not a timer. Reads never compute the head: any number of them wait for
 the same build, and each rechecks the pin and rules hash, so a new revision or an edited rules
-file is never served from an older result. A daemon restart or an idle checkout's retirement
-drops the result, and the next activation builds it again.
+file is never served from an older result. The build's last step is each file's app from the
+whole checkout's evaluation, the one assignment of describe's `apps`, an `app` filter and
+`trellis_endpoints`; the owner keeps it with the result, a repeating failure included, so a read
+never repeats the whole checkout's projection and evaluation inside its own deadline (#1562). A
+daemon restart or an idle checkout's retirement drops the result, and the next activation builds
+it again.
 
 A build reads every document's Architecture input fingerprints, and the native rows of every
 document the owner does not keep (below), in one admitted read transaction. It parses the admitted documents and builds fresh catalogs, then reads semantic

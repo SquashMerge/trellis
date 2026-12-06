@@ -450,6 +450,19 @@ impl<'a> AppAssignment<'a> {
         }
     }
 
+    /// The assignment from layers an evaluation already assigned (#1562).
+    pub(crate) fn of(
+        config: Option<&'a Config>,
+        apps: Vec<crate::apps::App>,
+        layers: BTreeMap<String, Option<String>>,
+    ) -> Self {
+        Self {
+            config,
+            apps,
+            layers,
+        }
+    }
+
     /// The assignment of exactly `paths`, each matched to its layer as evaluation matches it.
     pub(crate) fn for_paths(
         config: &'a Config,
