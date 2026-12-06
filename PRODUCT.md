@@ -10,9 +10,10 @@ rows, source links, and deliberate per-branch expansion. Distinguish callers fro
 do not label an outgoing-only implementation as bidirectional. Question-focused selection
 is a separate mode, not a substitute for deterministic navigation.
 
-The approved visual direction is the user-provided `~/Downloads/Trellis UI.html` reference:
-a diagram-first charcoal/flame-orange application shell, compact explorer, large canvas,
-and selected-call inspector. See DESIGN.md. Use local fonts, readable spacing, secondary
+The approved visual direction is a diagram-first application shell: compact explorer, large
+canvas and selected-call inspector. [DESIGN.md](DESIGN.md) holds its frame and the brand
+tokens; the [workbench design packet](docs/design/workbench/README.md) is the mockup for the
+web app's redesign. Use local fonts, readable spacing, secondary
 path metadata, explicit loading/error/stale states, and collapsed detailed evidence.
 Source and annotations are untrusted text. No external runtime fonts, scripts, telemetry,
 or automatic inference. Token persistence is explicit opt-in on a trusted browser profile;
