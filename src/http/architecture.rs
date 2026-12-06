@@ -1760,7 +1760,7 @@ impl DaemonState {
         *self.architecture.0.mismatch.lock().unwrap() = Some(pointer);
     }
 
-    /// Capture the requesting thread's RAII override before the owner starts its work.
+    /// Capture the requesting thread's work and site RAII overrides before the owner starts.
     #[cfg(feature = "test-support")]
     pub fn capture_architecture_work_limit_for_tests(&self) {
         *self.architecture.0.work_limit.lock().unwrap() =

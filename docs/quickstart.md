@@ -149,12 +149,13 @@ The log says the status is unavailable rather than guessing it.
 
 The top bar switches between **Diagrams** and **Files**.
 
-**Diagrams** has four tabs:
+**Diagrams** has five tabs:
 
 - **Architecture** draws your layers and the references between them, with arrows that break your rules in red. It needs a [rules file](#6-architecture-rules). Without one, it tells you so.
 - **Treemap** shows folders and files sized by lines. Color shows a complexity metric that you choose, or production versus test.
 - **Sequence** shows what a method does, step by step: calls, branches and returns. Pick a method from **Most complex methods** or from the file tree. These are static possible paths, not a runtime trace. **Show all steps** restores admitted detail and incidental calls; **Show calls** returns to the calls-first view.
-- **Classes** finds a class and shows its declared fields and methods.
+- **Classes** finds a class and shows its declared fields and methods. The tab appears only when the checkout has production code in a language the class catalog reads.
+- **Deviations** lists every production reference that breaks your layer rules, as a tree of files, functions and lines. It uses the same [rules file](#6-architecture-rules) as Architecture.
 
 **Files** is a file tree with a read-only source view. It shows the indexed version of a file, and uncommitted changes against `HEAD` when you have them.
 
@@ -164,7 +165,7 @@ The **Inspector** panel on the right shows the evidence for whatever you've sele
 
 `trellis mcp` is a read-only MCP server that talks over stdin and stdout. It needs no token, and it starts the daemon if it isn't running, so you don't need `serve` for it.
 
-**The quick way.** `trellis install --agents claude,codex` (or `cursor`, `copilot`, `opencode`) registers the server, adds a short Trellis usage block to the agent's instruction file and, with `--hooks`, the events hook below. It previews every change and asks first; `trellis uninstall` removes it again and `trellis doctor` checks it. See [Set up coding agents](agent-install.md) for what it writes for each client. The sections below do the same by hand.
+**The quick way.** `trellis install --agents claude,codex` (or `cursor`, `copilot`, `opencode`) registers the server, adds a short Trellis usage block to the agent's instruction file and, with `--hooks`, the events and grade hooks below. It previews every change and asks first; `trellis uninstall` removes it again and `trellis doctor` checks it. See [Set up coding agents](agent-install.md) for what it writes for each client. The sections below do the same by hand.
 
 **Claude Code.** Put this in `.mcp.json` at the root of your repository. Replace
 both example paths with the absolute binary and checkout paths on your machine:
@@ -205,7 +206,7 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 
 Clients with MCP Events get Trellis's events pushed: evidence that became fresh, rules deviations that changed, and producers that need your attention. For a client without them, a prompt hook can add the same events to the agent's next prompt. `trellis events pending --session <id>` prints the events that session hasn't seen yet as short sentences, one per line, and then marks them delivered. With nothing new it prints nothing. Its first run for a session only registers it, so events from before then aren't reported. Sessions are kept in memory for an hour after their last poll. The command never starts the daemon and never starts a producer.
 
-**Claude Code.** `trellis install --agents claude --hooks` adds this hook for you. By hand, add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. `--hook-input` reads `session_id` from the hook's JSON input on stdin, and `|| true` makes sure a missing daemon never blocks your prompt:
+**Claude Code.** `trellis install --agents claude --hooks events` adds this hook for you. By hand, add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. `--hook-input` reads `session_id` from the hook's JSON input on stdin, and `|| true` makes sure a missing daemon never blocks your prompt:
 
 ```json
 {
@@ -417,6 +418,90 @@ trellis rules check > rules-report.json
 ```
 
 Use `--path 'src/**'` to check only some source files.
+
+### Grade each turn
+
+A hook can check every agent turn against the rules, so an agent hears about a deviation in the turn that added it, before it says it's done. `trellis hook grade` runs from two hooks. When you submit a prompt it records where the turn started, and prints nothing. When the agent stops, it compares the checkout then with the turn's start and reports only what the turn changed: each new deviation with its file pair, layers, rule and the reference, and each fixed one. When the turn changed no deviation, it prints nothing.
+
+- **New deviations** go to the agent, once per distinct result in a turn, so it can fix them. Add `--fail-on new` to block the stop until it does; the hook still lets the turn end once the same result has been reported.
+- **Only fixed deviations**, and anything that kept the turn from being checked (no daemon, the index still catching up, the rules still being computed, an invalid rules file), are shown to you only, as one line. The hook never fails a turn and never starts the daemon.
+- **What counts** is the working tree, committed or not. The hook can't tell who made an edit, so an edit you make in your editor during the turn counts toward it. A turn longer than about 15 minutes, past the time Trellis keeps the turn's starting revision, ends "turn start no longer retained" for now.
+
+The hook reads the checkout from the hook input's `cwd`, so it follows an agent into a worktree; `--workspace` is used only when the input has none. Its stop hook waits at most `--wait-secs` (30 by default, at most 120) for the result.
+
+**Install them.** `trellis install --agents claude,codex --hooks grade` adds both hooks for Claude Code and Codex (a bare `--hooks` adds the events hook too), and `--fail-on new` makes them blocking. It previews the change and asks first; `trellis uninstall` removes them and `trellis doctor` checks them. See [Set up coding agents](agent-install.md#hooks).
+
+**Claude Code by hand.** Add both hooks to `.claude/settings.json` in your repository. Keep the `# trellis:grade` marker at the end of each command: it is how `trellis install`, `uninstall` and `doctor` find them.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The agent then sees, after a turn that crossed a layer boundary:
+
+```text
+Trellis: this turn added 1 architecture deviation (rules at index revision 1012, turn start 1007).
+- new: `src/domain/order.rs` (layer `domain`) -> `src/ui/view.rs` (layer `ui`), rule `$layers`, at `src/domain/order.rs:12` `crate::ui::view::render`
+Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trellis_rules_explain explains a row.
+```
+
+**Codex by hand.** Add the same two hooks to `.codex/hooks.json` with `--client codex`, and trust them in Codex's `/hooks`. Codex has no way to give a stop hook's report to the agent without continuing the turn, so a new deviation always continues the turn with the report as its prompt, once per distinct result:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Keep each hook's `timeout` above the hook's own bound: 2 seconds for the prompt hook, and `--wait-secs` for the stop hook, plus some margin. `trellis install` writes 10 and 45 seconds.
 
 Agents can use `trellis_rules_check` and `trellis_rules_explain`, and the `trellis_propose_rules` MCP prompt drafts apps and layers for you to review. See the [rules reference](rules.md) for exceptions and external package rules.
 

@@ -297,22 +297,48 @@ fn facts<'a>(ours: &'a Ours, base: Option<&'a SelectedBase>) -> ModeFacts<'a> {
     }
 }
 
-/// #1558: the compiled-in driver runs where the pin's delta mode names the build's target.
-#[test]
-fn the_compiled_driver_serves_a_target_its_pin_qualifies() {
-    assert_eq!(
-        compiled_driver(&pin(), "aarch64-apple-darwin"),
-        Ok(Driver::TypeScript)
-    );
+fn typescript_row() -> Row {
+    profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Restricted,
+    )
+    .unwrap()
 }
 
-/// #1558: elsewhere the run keeps its batch command, with the note a native driver's gives.
+/// #1558: where the pin's delta mode names the build's target, a use asks for a delta.
 #[test]
-fn an_unqualified_target_keeps_the_batch_command() {
-    assert_eq!(
-        compiled_driver(&pin(), "unrecorded-test-target"),
-        Err(super::super::detect::NOT_QUALIFIED)
-    );
+fn a_qualified_target_runs_scip_typescript_deltas() {
+    assert_eq!(driver(&typescript_row(), &pin()), Ok(Driver::TypeScript));
+    let engine = delta_engine_on(&pin(), "aarch64-apple-darwin");
+    assert_eq!(engine.as_deref(), Some("5.9.3"));
+    let ours = ours();
+    let base = base(&ours);
+    let mode = decide(&ModeFacts {
+        qualified: engine.as_deref(),
+        ..facts(&ours, Some(&base))
+    });
+    assert!(matches!(mode, Mode::Delta { .. }), "{mode:?}");
+}
+
+/// #1575: elsewhere the resident driver still runs, in full only, and the run says so.
+#[test]
+fn an_unqualified_target_runs_scip_typescript_full_emissions() {
+    assert_eq!(driver(&typescript_row(), &pin()), Ok(Driver::TypeScript));
+    let engine = delta_engine_on(&pin(), "unrecorded-test-target");
+    assert_eq!(engine, None);
+    let ours = ours();
+    let base = base(&ours);
+    let asked = decide(&ModeFacts {
+        qualified: engine.as_deref(),
+        ..facts(&ours, Some(&base))
+    });
+    assert_eq!(asked, Mode::Full("not qualified"));
+    let reply = Reply::Full {
+        reason: None,
+        engine: "5.9.3".into(),
+        documents: None,
+    };
+    assert_eq!(note(&reply, &asked), "resident: full (not qualified)");
 }
 
 #[test]

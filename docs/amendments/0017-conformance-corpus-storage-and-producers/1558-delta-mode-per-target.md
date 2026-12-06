@@ -36,6 +36,8 @@ hash is the same; a target is listed only once the harness has passed there.
   This replaces `resident: full (not qualified)` for scip-typescript in
   [#1417: what a resident server's directory holds](../local-topology/1417-resident-server-files.md):
   such a build starts no resident server for it.
+
+  *Superseded for scip-typescript by [#1575](1575-typescript-full-on-unqualified-targets.md): its resident driver stays on and emits in full only.*
 - **One lookup.** Every producer's record is read the same way: the driver hash for the build's
   target, when `result` is `passed`. A later producer with a compiled-in driver records its
   `driverSha256` per target too.

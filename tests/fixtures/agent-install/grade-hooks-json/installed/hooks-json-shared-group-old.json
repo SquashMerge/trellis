@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo hello"
+          },
+          {
+            "type": "command",
+            "command": "/old/trellis events pending --session \"$(jq -r .session_id)\" 2>/dev/null || true # trellis:events",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/trellis/bin/trellis hook grade --client claude --workspace /work/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}

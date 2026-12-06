@@ -53,5 +53,7 @@ Class owner: web/classes.js web/classes.css tests/classes-ui.test.cjs ONLY.
 Root owns app.js shell.js index.html docs/deploy and browse-ui/shell-ui tests. Root will shorten surrounding
 copy and add any requested toolbar IDs. Coordinate quickly. No global changes outside ownership.
 No external assets/dependencies. Keep charcoal/flameorange/localfont theme, 13px+ primarylabels, contained
-mobile scrolling. Public tests are synthetic; private screenshots/validation stay outside the public repository.
+mobile scrolling.
+*Amended by [#1576: quiet diagrams keep the SquashMerge palette](amendments/quiet-diagram-contract/1576-squashmerge-palette.md): the SquashMerge brand palette replaces charcoal/flame-orange.*
+Public tests are synthetic; private screenshots/validation stay outside the public repository.
 Run owned Node tests, report all changes/tests/freeze. Use synthetic methods/classes for public browser tests.

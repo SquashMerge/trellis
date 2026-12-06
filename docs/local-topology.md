@@ -68,11 +68,15 @@ The shared workspace identity is that UUID, or `path-<root-key>` without Git. A 
 
 *Amended by [#1558: a compiled-in driver's delta mode is qualified per target](amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md): on an unqualified target scip-typescript keeps its batch command.*
 
+*Amended by [#1575: scip-typescript's resident driver emits in full on an unqualified target](amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md): it does not keep the batch command there.*
+
 *Amended by [#1547: scip-java's resident row keeps a warm Gradle build in the checkout](amendments/local-topology/1547-java-resident.md): a resident scip-java server's directory also holds its target root and its Gradle files.*
 
 *Amended by [#1419: a resident server takes and keeps the build data](amendments/local-topology/1419-resident-build-data.md).*
 
 *Amended by [#1378: what `trellis install` writes](amendments/local-topology/1378-agent-install.md): client files only, after preview and confirmation, never Trellis state.*
+
+*Amended by [#1375: install writes the grade hook](amendments/local-topology/1375-grade-hook-install.md): `--hooks events,grade` and `--fail-on`.*
 
 An index publication changes generation only on creation/rebuild, advances revision on successful publication, and exposes one coherent validated graph/source snapshot. A failure leaves the prior committed snapshot intact, but cannot make an incompatible or invalid snapshot servable. The fact cache cannot be authoritative: a missing, corrupt, conflicting or unavailable entry falls back to extraction or reports extraction failure, never substitutes fabricated evidence. #10 chooses its tables and indexes to meet [#22](semantic-evidence/contract-v1.md) and its query budgets; no generic record-envelope table or future artifact placeholder is reserved here.
 
@@ -218,6 +222,8 @@ Every request records the `(device,inode)` of its submitted root. Its root ident
 ## T05 — Watch, capture, reassembly and publication
 
 The native source walker uses the established `ignore`-crate exclusions: no symlink traversal, hidden and common build/vendor directory exclusions, and supported `js,mjs,cjs,rs,java,py` extensions, subject to #22 source-set admission. In-root `.gitignore`/`.ignore` matter; ambient ancestor/global ignore rules and Git `info/exclude` must not silently influence a captured root. Record captured source bytes/hash and relevant admission, ignore, project config/manifest, toolchain and dependency inputs needed for an honest #22 basis. A source-set descriptor change requires reopening to capture a new admission. A native extractor must refuse or recapture if an undeclared external input would affect output; a path-neutral cached fact cannot carry path IDs or masquerade as a new revision.
+
+*Amended by [#1565: the walker's extensions include TypeScript](amendments/local-topology/1565-walker-typescript-extensions.md).*
 
 The checkout worker watches creates, edits, removals and renames (both ends), debounces/coalesces events, and performs periodic full stat reconciliation. Overflow, watch failure, wake, bulk change and relevant config/ignore change require full reconciliation. If watching cannot work, expose degraded status and continue periodic full scans. Every full scan must re-enumerate sources and visited ignore rules and check even previously absent or unchanged-stat tracked config/manifest inputs; silently missed events must eventually be detectable. Watcher events are hints, not proof of a complete filesystem snapshot. Stat comparisons can avoid hashing unchanged sources, but racy timestamps, uncertain precision or clock behavior require conservative hashing. A preserved-mtime edit should be noticed by ctime where the platform supplies it. Unreadable or unstable required inputs cause failure, not a falsely complete publish.
 

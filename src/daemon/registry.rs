@@ -42,6 +42,8 @@ mod runtime_architecture;
 pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
 mod runtime_events;
+mod runtime_hook;
+pub use runtime_hook::hook_turn;
 mod runtime_mcp;
 mod runtime_search;
 mod selection;
@@ -222,6 +224,11 @@ pub struct CheckoutRegistry {
     /// Client sessions polled through `trellis events pending` (#1463): interest in the
     /// checkouts' hubs, in memory only, swept by the lifecycle owner at their expiry.
     hook_sessions: crate::mcp::event_prompt::HookSessions,
+    /// Agent turns' baselines for `trellis hook grade` (#1375): in memory only, with the hook
+    /// sessions' bounds, swept by the lifecycle owner at their expiry.
+    turn_baselines: crate::daemon::hook_turn::TurnBaselines,
+    #[cfg(feature = "test-support")]
+    test_turn_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl Default for CheckoutRegistry {
@@ -262,6 +269,9 @@ impl CheckoutRegistry {
             compress_kept_documents: false,
             event_hubs: HashMap::new(),
             hook_sessions: Default::default(),
+            turn_baselines: Default::default(),
+            #[cfg(feature = "test-support")]
+            test_turn_hook: None,
         }
     }
 
