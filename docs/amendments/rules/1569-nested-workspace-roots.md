@@ -146,21 +146,26 @@ crate roots by convention.
   `fixed`, as before. A root that is no longer retained, or that parses and has no
   `workspace` key, is not a lost prerequisite: its members are no longer members, as when
   a `members` entry is removed today. Everything else of #1269's rules holds: manifests
-  compare by path, the checkout's root manifest is always a prerequisite, and a package
-  whose descriptor cites no manifest, or that an older record does not list, takes any
-  such root as one of its own. To carry this, with a declaration policy the CLI's check
-  payload has `nestedWorkspaceRoots:{proved:[{sourceSetId,path}],unproved:[{sourceSetId,path}]}`,
-  each in source-set and path order, left out when both are empty. `proved` lists the
-  manifests of the proved nested roots. `unproved` lists the retained nested `Cargo.toml`
-  files that cannot be read, do not parse, or have a `workspace` key and are not a proved
-  root; it is a fact about each file and names no file as a root. A pair's roots are the
-  `proved` entries at or above a manifest its package's descriptor cites, which includes
-  its own, so the set can be larger than needed but never smaller. Like
-  `unprovedManifests`, MCP leaves the field out; the limitation, the counts and
-  `unprovedManifests` do not read it. The ratchet's record keeps its shape: a pair's roots
-  are recorded with the manifests its package needs, and the `unproved` paths with the
-  unproved manifests, so a root that was not proved when the record was written is no new
-  loss and an older record reads as before.
+  compare by path, and the checkout's root manifest is always a prerequisite. A package
+  whose descriptor cites no manifest, or that an older record does not list, keeps the
+  existing fallback and no more: a manifest in `unprovedManifests` counts, and a nested
+  file that is not a proved root does not, because nothing says it was a prerequisite.
+
+  To carry this, with a declaration policy the CLI's check payload has
+  `nestedWorkspaceRoots:{proved:[{sourceSetId,path,members:[path]}],unproved:[{sourceSetId,path}]}`,
+  each list in source-set and path order, left out when both are empty. `proved` lists the
+  manifest of each proved nested root with the manifests of its proved members, as the
+  workspace model has them, its own included when it is a package. `unproved` lists the
+  retained nested `Cargo.toml` files that cannot be read, do not parse, or have a
+  `workspace` key and are not a proved root; it is a fact about each file and names no
+  file as a root. A pair's roots are the `proved` entries that have, among their
+  `members`, a manifest its package's descriptor cites: the member's actual root, never a
+  root that is only above it in the tree. As in #1269 the roots of every member that
+  declares the package are taken together. They are tested against the lacking side's
+  `unproved`. Like `unprovedManifests`, MCP leaves the field out; the limitation, the
+  counts and `unprovedManifests` do not read it. The ratchet's record keeps its shape: a
+  pair's roots are recorded with the manifests its package needs, so an older record
+  reads as before.
 - **Rust HTTP client calls** in a nested member can be resource-rule sites
   ([#1274](../architecture-view/1274-rust-http-clients.md)).
 

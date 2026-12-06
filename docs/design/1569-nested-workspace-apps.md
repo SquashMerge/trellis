@@ -327,10 +327,16 @@ nested file appears in results: `<root>:<name>`.
      When that root is still retained on the lacking side and is not a proved root there
      (unreadable, unparsable, an unreadable `[workspace]`, a gained `package.workspace`, or
      refused), the rules diff says `unconfirmed: unknown`, on repair too, and the ratchet
-     says lost coverage when the proof newly fails. A declaration removed with both still
-     proved is a normal fix. The two sides exchange this through a CLI-only field of the
-     check payload, `nestedWorkspaceRoots`, which MCP leaves out as it leaves out
-     `unprovedManifests`; the ratchet's record keeps its shape.
+     says lost coverage when the proof newly fails. The root is the one the member
+     belongs to in the workspace model, never a root that is only above it in the tree: a
+     declaration removed with its member and that root still proved is a normal fix,
+     whatever another root does. A root that is gone, or whose `workspace` key was
+     removed, is a membership change, as removing a `members` entry is today. A package
+     with no cited manifest keeps #1269's existing fallback and no more. The two sides
+     exchange this through a CLI-only field of the check payload, `nestedWorkspaceRoots`
+     (the proved roots with their members, and the retained nested manifests that are no
+     proved root), which MCP leaves out as it leaves out `unprovedManifests`; the
+     ratchet's record keeps its shape.
    - **External packages.** A nested member binds its own manifest's packages; an inherited
      registry entry carries both `ManifestEvidence` rows, the second naming its own root.
 
@@ -859,7 +865,10 @@ projection tests in `src/references/classification_tests.rs`, one rules test in
   package, directly and inherited: when only the root's TOML is corrupted, or the root is
   refused, the rules diff says `unconfirmed: unknown` in both directions and the ratchet
   says lost coverage. Removing the dependency with the root and the member still proved
-  is `fixed`. `unprovedManifests` is in source-set and path order across workspaces.
+  is `fixed`, also when a disjoint root above the member's own (`tools/Cargo.toml` above
+  `tools/service/Cargo.toml`) is corrupted in the same change, when the root is deleted
+  and when its `workspace` key is removed. `unprovedManifests` is in source-set and path
+  order across workspaces.
 - **Readings pinned.** A root that lists another root's virtual manifest (two nested
   roots: both refused; the checkout's root: the nested one refused, the checkout's proofs
   kept). A malformed checkout manifest, and one with an unreadable `[workspace]`: the

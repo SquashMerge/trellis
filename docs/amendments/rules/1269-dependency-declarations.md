@@ -175,7 +175,7 @@ pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. I
   side lists an unproved manifest, so a clean change costs nothing more, and it is decided
   once a package and direction, whatever number of its pairs change.
 
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a declaration's own nested workspace root is a prerequisite too, direct or inherited; one that is retained and no longer a proved root on the lacking side makes the change unconfirmed. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a declaration's own nested workspace root, the one its member belongs to, is a prerequisite too, direct or inherited; when it is retained on the lacking side, cannot be read or parsed or still has a `workspace` key, and is not a proved root there, the change is unconfirmed. A root that is gone, or whose `workspace` key was removed, is a membership change. (Proposed.)*
 
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
@@ -204,6 +204,6 @@ as before. Any other gone
 declaration pair is a notice. A pair with a package destination is never a `within` pair,
 even when its two layers are one.
 
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a recorded declaration pair that is gone is lost coverage also when its own nested workspace root was proved in the record and is retained but not proved in the measurement. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a recorded declaration pair that is gone is lost coverage also when its member's own nested workspace root was proved in the record and, in the measurement, is retained, cannot be read or parsed or still has a `workspace` key, and is not proved. (Proposed.)*
 
 **Not covered.** `package.json` declarations are deferred to a later follow-up.
