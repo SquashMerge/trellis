@@ -352,7 +352,6 @@ const pin = (hashField) => ({
 const HARDWARE = "hardware/mac-mini-m5-pro-v1.json";
 const TARGET = /^[a-z0-9_]+(-[a-z0-9_]+)+$/;
 const QUALIFICATION = {harnessVersion: count, recordedOn: date, corpora: list(nonEmpty), steps: count, result: text(/^passed$/)};
-const TYPESCRIPT_DELTA_MODE = {driverSha256: hex64, typescriptVersion: nonEmpty, qualification: QUALIFICATION};
 // A non-empty object from target triples to driver hashes.
 const targetHashes = (value, path) => {
   if (!plain(value)) fail(path, "expected plain object");
@@ -364,13 +363,17 @@ const targetHashes = (value, path) => {
     hex64(value[target], `${path}.${target}`);
   }
 };
+// #1558: scip-typescript's names its compiled-in driver per target it is qualified on, as the
+// native drivers' do.
+const TYPESCRIPT_DELTA_MODE = {driverSha256: targetHashes, typescriptVersion: nonEmpty, qualification: QUALIFICATION};
 // A released native driver's form (#1419 A4, #1508 A4), with its engine version under its own key.
 const nativeDeltaMode = (versionKey) => ({
   driverSourceSha256: hex64, driverSha256: targetHashes, [versionKey]: nonEmpty, qualification: QUALIFICATION,
 });
 const NATIVE_DELTA_MODES = ["rustAnalyzerVersion", "pyreflyVersion"];
-// #1547: scip-java's names its driver (module and init script) and the pinned launcher.
-const JAVA_DELTA_MODE = {driverSha256: hex64, launcherSha256: hex64, qualification: QUALIFICATION};
+// #1547: scip-java's names its driver (module and init script), per target it is qualified on
+// (#1558), and the pinned launcher.
+const JAVA_DELTA_MODE = {driverSha256: targetHashes, launcherSha256: hex64, qualification: QUALIFICATION};
 // A native driver's form is told apart by its version key, scip-java's by its launcher key; any
 // other record is scip-typescript's.
 const deltaMode = (value, path) => {
@@ -394,9 +397,9 @@ const HARDWARE_SHAPE = {
     // Decision 0017 Amendment 6: a producer whose binary differs per target, and (#1498) the
     // version text that target's binary reports.
     targetPins: optional(list({target: text(TARGET), executableHash: hex64, version: nonEmpty}, "target")),
-    // #1417 A3: a pin's qualified delta mode, the equality-harness result for one driver;
-    // #1419 A4, #1508 A4: rust-analyzer's and Pyrefly's name their driver sources and a released
-    // driver per target.
+    // #1417 A3: a pin's qualified delta mode, the equality-harness result for one driver, named
+    // per target it is qualified on (#1558); #1419 A4, #1508 A4: rust-analyzer's and Pyrefly's
+    // name their driver sources and a released driver per target.
     deltaMode: optional(deltaMode),
   }, "name"),
   // Decision 0017: each corpus PR that pins a toolchain adds its toolchains[] entry.
@@ -767,7 +770,7 @@ function selfTest(documents) {
   hardwareTests("scip-java delta mode", variant((p) => {
     const producer = p.semanticProducers.find((item) => item.name === "scip-java");
     producer.deltaMode = {
-      driverSha256: "c".repeat(64),
+      driverSha256: {"aarch64-apple-darwin": "c".repeat(64)},
       launcherSha256: producer.executableHash,
       qualification: {harnessVersion: 1, recordedOn: "2026-12-05", corpora: ["java-gradle-probe"], steps: 1, result: "passed"},
     };

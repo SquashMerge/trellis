@@ -13,6 +13,9 @@ what Trellis adds to it and the launcher it was qualified with.
 scip-java's `semanticProducers[]` entry may record a `deltaMode`:
 `{driverSha256, launcherSha256, qualification: {harnessVersion, recordedOn, corpora, steps,
 result}}`.
+
+*Superseded in part by [#1558](1558-delta-mode-per-target.md): `driverSha256` is recorded per target.*
+
 - `driverSha256` is the resident driver as build.rs hashes it: `src/producer/java_driver.rs` and
   its Gradle init script `src/producer/drivers/scip-java-resident-init.gradle`, each as its path,
   a NUL, its length and its bytes.

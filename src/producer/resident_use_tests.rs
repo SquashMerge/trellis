@@ -297,6 +297,24 @@ fn facts<'a>(ours: &'a Ours, base: Option<&'a SelectedBase>) -> ModeFacts<'a> {
     }
 }
 
+/// #1558: the compiled-in driver runs where the pin's delta mode names the build's target.
+#[test]
+fn the_compiled_driver_serves_a_target_its_pin_qualifies() {
+    assert_eq!(
+        compiled_driver(&pin(), "aarch64-apple-darwin"),
+        Ok(Driver::TypeScript)
+    );
+}
+
+/// #1558: elsewhere the run keeps its batch command, with the note a native driver's gives.
+#[test]
+fn an_unqualified_target_keeps_the_batch_command() {
+    assert_eq!(
+        compiled_driver(&pin(), "unrecorded-test-target"),
+        Err(super::super::detect::NOT_QUALIFIED)
+    );
+}
+
 #[test]
 fn every_condition_holds_so_the_use_asks_for_a_delta_on_the_base() {
     let ours = ours();
@@ -495,6 +513,36 @@ fn only_a_trusted_gradle_build_has_a_resident_scip_java_server() {
     assert_eq!(
         unserved(&java(TrustProfile::Restricted), &gradle),
         Some(JAVA_RESTRICTED)
+    );
+}
+
+/// #1558: scip-java's driver runs where the pin's delta mode names the build's target, and
+/// elsewhere the run keeps its batch command, with the note a native driver's gives.
+fn java_driver_for(target: &str) -> std::result::Result<Driver, &'static str> {
+    let pin = crate::producer_pin::pinned_producer_by_id("scip-java").unwrap();
+    let settings = [
+        setting("java.buildTool", json!("Gradle")),
+        setting(super::super::settings::JAVA_BUILD_LAUNCHER, json!("gradle")),
+    ];
+    java_driver_on(&pin, &settings, Path::new("/w"), target)
+}
+
+#[test]
+fn the_java_driver_serves_a_target_its_pin_qualifies() {
+    assert_eq!(
+        java_driver_for("aarch64-apple-darwin"),
+        Ok(Driver::Java {
+            build: PathBuf::from("gradle"),
+            exclude_tasks: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn an_unqualified_target_keeps_the_java_batch_command() {
+    assert_eq!(
+        java_driver_for("unrecorded-test-target"),
+        Err(crate::producer::detect::NOT_QUALIFIED)
     );
 }
 

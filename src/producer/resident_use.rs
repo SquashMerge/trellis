@@ -152,20 +152,37 @@ pub fn native_row(target: Target) -> Option<NativeDriver> {
 
 /// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
 /// a native driver must be installed with a SHA-256 the pin's delta mode qualifies for this
-/// target (#1419 design §6, #1508: without a passing record the resident row is not used).
+/// target (#1419 design §6, #1508: without a passing record the resident row is not used), and
+/// the compiled-in driver must be the one the pin's delta mode qualifies for this target
+/// (#1558).
 pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'static str> {
     if row.target == Target::Real(ProducerName::ScipJava) {
         return Err("resident: no driver");
     }
     let Some(kind) = native_row(row.target) else {
-        return Ok(Driver::TypeScript);
+        return compiled_driver(pin, crate::producer_pin::BUILD_TARGET);
     };
     let (path, sha256) = super::detect::native_resident_driver(kind, pin)?;
     Ok(Driver::Native { kind, path, sha256 })
 }
 
+/// The compiled-in driver in a build for `target`, when `pin`'s delta mode qualifies it there.
+/// Otherwise the run keeps its batch command with the note a native driver's gives (#1558): an
+/// unqualified delta can yield wrong evidence silently, and a batch run is only slower.
+fn compiled_driver(
+    pin: &PinnedProducer,
+    target: &str,
+) -> std::result::Result<Driver, &'static str> {
+    if crate::producer_pin::delta_qualified_on(pin, target) {
+        Ok(Driver::TypeScript)
+    } else {
+        Err(super::detect::NOT_QUALIFIED)
+    }
+}
+
 /// scip-java's driver (#1547), for a trusted Gradle build whose pin's delta mode qualifies the
-/// driver compiled into this `trellis` (`resident: not qualified` otherwise): the build launcher
+/// driver compiled into this `trellis` for this build's target (`resident: not qualified`
+/// otherwise, and the run keeps its batch command, #1558): the build launcher
 /// the plan approved (`java.buildLauncher`) and the workspace's excluded tasks
 /// (`java.residentExcludeTasks`).
 pub fn java_driver(
@@ -173,7 +190,17 @@ pub fn java_driver(
     settings: &[super::settings::Setting],
     workspace: &Path,
 ) -> std::result::Result<Driver, &'static str> {
-    if !crate::producer_pin::java_delta_qualified(pin) {
+    java_driver_on(pin, settings, workspace, crate::producer_pin::BUILD_TARGET)
+}
+
+/// [`java_driver`] in a build for `target`.
+fn java_driver_on(
+    pin: &PinnedProducer,
+    settings: &[super::settings::Setting],
+    workspace: &Path,
+    target: &str,
+) -> std::result::Result<Driver, &'static str> {
+    if !crate::producer_pin::java_delta_qualified_on(pin, target) {
         return Err(super::detect::NOT_QUALIFIED);
     }
     let value = |name: &str| {
