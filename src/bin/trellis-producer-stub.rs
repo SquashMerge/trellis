@@ -48,7 +48,12 @@
 //!   answered `cancelled` at the request's revision (`cancelRevision`: `null` for none).
 //!
 //! `--sleep-forever` is the descendant mode used by `tree`.
+//!
+//! `--fake-gradle` and `--fake-scip-java` stand in for the build launcher and the scip-java
+//! launcher a resident scip-java server runs (#1547; `stub/fake_java.rs`).
 
+#[path = "stub/fake_java.rs"]
+mod fake_java;
 #[path = "../process_info.rs"]
 #[allow(dead_code)]
 mod process_info;
@@ -65,6 +70,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--sleep-forever") {
         sleep_forever();
+    }
+    match args.get(1).map(String::as_str) {
+        Some("--fake-gradle") => fake_java::gradle(&args[2..]),
+        Some("--fake-scip-java") => fake_java::scip_java(&args[2..]),
+        _ => {}
     }
     // As `node`, the first argument after a V8 heap flag is the script.
     let first = 1 + usize::from(

@@ -84,6 +84,19 @@ fn native_delta_mode(mut value: serde_json::Value, version_key: &str) -> Option<
     serde_json::from_value(value).ok()
 }
 
+/// scip-java's qualified delta mode (#1547, amending Decision 0017 item 5): the resident driver
+/// (`java_driver.rs` and its Gradle init script, as build.rs hashes them) and the launcher an
+/// equality-harness result qualified. The launcher is the pin's own (its embedded Gradle and
+/// javac plugins and its aggregator are what the driver runs). A re-pin or a driver change
+/// re-qualifies it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JavaDeltaMode {
+    pub driver_sha256: String,
+    pub launcher_sha256: String,
+    pub qualification: Qualification,
+}
+
 /// The harness result a delta mode records.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -196,6 +209,8 @@ struct Profiles {
     delta_modes: Vec<(String, DeltaMode)>,
     /// `(producer name, deltaMode)` of the native drivers' reference rows that record one.
     native_delta_modes: Vec<(String, NativeDeltaMode)>,
+    /// scip-java's, when its reference row records one (#1547).
+    java_delta_mode: Option<JavaDeltaMode>,
     synthetic: PinnedProducer,
 }
 
@@ -312,11 +327,14 @@ fn load_profiles() -> Option<Profiles> {
         .collect();
     let mut delta_modes = Vec::new();
     let mut native_delta_modes = Vec::new();
+    let mut java_delta_mode = None;
     for producer in &hardware.semantic_producers {
         let Some(value) = producer.delta_mode.clone() else {
             continue;
         };
-        if let Some((name, key, _)) = NATIVE_DRIVERS
+        if producer.name == "scip-java" {
+            java_delta_mode = Some(serde_json::from_value(value).ok()?);
+        } else if let Some((name, key, _)) = NATIVE_DRIVERS
             .iter()
             .find(|(name, ..)| *name == producer.name)
         {
@@ -340,6 +358,7 @@ fn load_profiles() -> Option<Profiles> {
         install_methods,
         delta_modes,
         native_delta_modes,
+        java_delta_mode,
         synthetic: PinnedProducer {
             name: generator.name,
             version: generator.version,
@@ -391,6 +410,35 @@ pub fn native_delta_mode_of(pin: &PinnedProducer) -> Option<NativeDeltaMode> {
         .map(|(_, mode)| mode.clone())
 }
 
+/// scip-java's delta mode (#1547), when `pin` is its reference pin and records one.
+pub fn java_delta_mode(pin: &PinnedProducer) -> Option<JavaDeltaMode> {
+    let profiles = profiles().ok()?;
+    if pin.trust_origin != REFERENCE_TRUST_ORIGIN || pin.name != "scip-java" {
+        return None;
+    }
+    profiles.java_delta_mode.clone()
+}
+
+/// The SHA-256 of the resident scip-java driver compiled into this build (build.rs, #1547).
+pub const JAVA_DRIVER_SHA256: &str = env!("TRELLIS_JAVA_DRIVER_SHA256");
+
+/// Whether `pin`'s scip-java delta mode qualifies this build's resident driver (#1547): it names
+/// the compiled-in driver and the pin's own launcher, and passed. Without one, scip-java's
+/// resident row is not used. A test-support build also qualifies it when
+/// `TRELLIS_TEST_JAVA_DRIVER_QUALIFIED` is set, so a daemon's resident Java runs can be tested
+/// against a driver this checkout has not qualified yet.
+pub fn java_delta_qualified(pin: &PinnedProducer) -> bool {
+    #[cfg(feature = "test-support")]
+    if pin.name == "scip-java" && std::env::var_os("TRELLIS_TEST_JAVA_DRIVER_QUALIFIED").is_some() {
+        return true;
+    }
+    java_delta_mode(pin).is_some_and(|mode| {
+        mode.driver_sha256 == JAVA_DRIVER_SHA256
+            && mode.launcher_sha256 == pin.executable_hash
+            && mode.qualification.result == "passed"
+    })
+}
+
 /// Whether `mode` was recorded for `pin`'s engine: its version text is the pin's, as some
 /// pinned target reports it (#1498: the text differs between targets of one release). The
 /// driver hash per target ties the record to this target's bytes.
@@ -432,6 +480,9 @@ pub fn delta_qualified(pin: &PinnedProducer) -> bool {
         || (pin.name == "pyrefly" && std::env::var_os("TRELLIS_TEST_PYREFLY_DRIVER").is_some())
     {
         return true;
+    }
+    if pin.name == "scip-java" {
+        return java_delta_qualified(pin);
     }
     if NATIVE_DRIVERS.iter().any(|(name, ..)| *name == pin.name) {
         return native_delta_mode_of(pin).is_some_and(|mode| {
@@ -663,10 +714,34 @@ mod tests {
         );
         assert_eq!(mode.qualification.result, "passed");
         assert!(delta_qualified(&pin));
-        // Another reference pin records none.
-        assert!(!delta_qualified(
-            &pinned_producer_by_id("scip-java").unwrap()
-        ));
+        // The scip-typescript form names only its own record: scip-java's, in its own form, is
+        // not one, and a reference pin with no record is not qualified.
+        assert_eq!(
+            delta_mode(&pinned_producer_by_id("scip-java").unwrap()),
+            None
+        );
+        let unrecorded = PinnedProducer {
+            name: "scip-unrecorded".to_owned(),
+            ..pin
+        };
+        assert_eq!(delta_mode(&unrecorded), None);
+        assert!(!delta_qualified(&unrecorded));
+    }
+
+    /// A driver change ships only with a new harness record (#1547): scip-java's delta mode names
+    /// the driver compiled into this build and the pin's own launcher, with a passed
+    /// qualification.
+    #[test]
+    fn the_scip_java_delta_mode_names_the_compiled_driver() {
+        let pin = pinned_producer_by_id("scip-java").unwrap();
+        let mode = java_delta_mode(&pin).expect("scip-java records a delta mode");
+        assert_eq!(
+            mode.driver_sha256, JAVA_DRIVER_SHA256,
+            "the resident Java driver changed: re-run tools/resident-java/harness.py and record its result"
+        );
+        assert_eq!(mode.launcher_sha256, pin.executable_hash);
+        assert_eq!(mode.qualification.result, "passed");
+        assert!(java_delta_qualified(&pin));
     }
 
     /// A native driver change ships only with a new harness record (#1419 A4, #1508 A4): a
