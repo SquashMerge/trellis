@@ -323,7 +323,9 @@ fn accept(
 /// `.trellis`), when that directory is still there and is a real directory
 /// reached without a symlink. Capture never descends into it, whatever it
 /// holds, so nothing that came or went below it can have been a source.
-/// `git status` creates and removes `.git/index.lock` this way. The excluded
+/// `git status` creates and removes `.git/index.lock` this way. A rename that
+/// names only one end is never certain on a disappeared path: its other end
+/// is unknown and may be a source (FSEvents reports unpaired renames). The excluded
 /// directory's own disappearance stays uncertain, and so does a disappeared
 /// path under `target`, `dist` or `build`, whose exclusion depends on shape
 /// and which can hold the running executable.
@@ -337,6 +339,9 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
     let Ok(canonical_executable) = fs::canonicalize(executable) else {
         return false;
     };
+    // A rename's other end is known only when the event names both.
+    let ends_known =
+        !matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) || event.paths.len() == 2;
     event.paths.iter().all(|path| {
         let absolute = if path.is_absolute() {
             path.clone()
@@ -367,7 +372,7 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
             current.push(part);
             let Ok(meta) = fs::symlink_metadata(&current) else {
                 // Disappeared: certain only below such a directory (#1567).
-                return below_named;
+                return below_named && ends_known;
             };
             if meta.file_type().is_symlink() {
                 return false;
@@ -394,7 +399,7 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
                 _ => {}
             }
         }
-        excluded && (resolved.is_some() || below_named)
+        excluded && (resolved.is_some() || (below_named && ends_known))
     })
 }
 
@@ -1217,6 +1222,22 @@ mod ingress_tests {
             "src/.git/index.lock",
         ] {
             assert!(!excluded(removed, &[uncertain]), "remove of {uncertain}");
+        }
+        // A rename naming one end only: the other end is unknown and may be a
+        // source, as when `.git/transient` is renamed to `changed.js` and
+        // FSEvents reports the old path alone.
+        for one_ended in [
+            RenameMode::Any,
+            RenameMode::From,
+            RenameMode::To,
+            RenameMode::Both,
+        ] {
+            let kind = EventKind::Modify(ModifyKind::Name(one_ended));
+            assert!(!excluded(kind, &[".git/transient"]), "{one_ended:?}");
+            assert!(
+                !excluded(kind, &["node_modules/pkg/gone.js"]),
+                "{one_ended:?}"
+            );
         }
         // A rename with one end outside the excluded directory is still mixed.
         assert!(!excluded(renamed, &[".git/index.lock", "src/gone.js"]));

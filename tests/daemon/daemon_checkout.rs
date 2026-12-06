@@ -2359,7 +2359,7 @@ async fn idle_detached(
 async fn a_transient_file_under_git_does_not_make_reads_catch_up() {
     use notify::{
         Event, EventKind,
-        event::{CreateKind, RemoveKind},
+        event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
     };
     let base = tempfile::tempdir().unwrap();
     let checkout = base.path().canonicalize().unwrap().join("work");
@@ -2382,6 +2382,14 @@ async fn a_transient_file_under_git_does_not_make_reads_catch_up() {
                 assert_eq!(held.cli_symbols("a", 10).unwrap()["catchingUp"], false);
             }));
         }
+        // A rename that names only its vanished end may have a source at the other.
+        let unpaired = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+            .add_path(checkout.join(".git/transient"));
+        assert!(
+            held.hold_worker_with_watch_hint_for_tests(Ok(unpaired), || {
+                assert!(held.catching_up(), "an unpaired rename out of .git");
+            })
+        );
         let gone =
             Event::new(EventKind::Remove(RemoveKind::Any)).add_path(checkout.join("gone/old.js"));
         assert!(held.hold_worker_with_watch_hint_for_tests(Ok(gone), || {
@@ -2438,6 +2446,13 @@ async fn a_branch_switch_is_still_picked_up_with_git_noise_filtered() {
         symbols["data"]["items"].as_array().unwrap().len()
     };
     assert_eq!((found("onFirst"), found("onSecond")), (0, 1));
+    // No periodic inventory: only the watcher's own events can find the switch.
+    assert!(
+        runtime
+            .browser_scheduler()
+            .unwrap()
+            .delay_timed_work_for_tests()
+    );
     git(&["checkout", "--quiet", "first"]);
     tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
         while (found("onFirst"), found("onSecond")) != (1, 0) {
