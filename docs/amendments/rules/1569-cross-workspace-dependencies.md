@@ -34,10 +34,15 @@ member's own manifest declares it.
   Local names shadow the crate, and only `pub` items are visible through it.
 
 **An unproved target binds nothing.** When the entry's directory has no retained manifest,
-its manifest does not parse or is no package, no root or two roots claim it, or its
+its manifest does not parse or is no package, no proved root claims it, or its
 library root is not owned alone, the name is bound but unproved. A path through it is
 unknown. It is never read as an external package (#1265: a path dependency is an in-repo
 crate), and one name bound to two identities is still `rust_dependency_conflict`.
+
+**An existing name is never taken away.** When the name an entry would bind across
+workspaces is already bound in that crate to another target, the entry binds nothing and
+every binding the crate has without it stays as it is. Cargo fails such a crate with
+`E0464`; the crate's other paths keep resolving as before.
 
 **No declared dependency, no resolution.** Nothing else binds a name across a workspace
 boundary.

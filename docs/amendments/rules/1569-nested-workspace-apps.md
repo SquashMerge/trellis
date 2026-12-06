@@ -15,12 +15,11 @@ shadowing (#794); `cross_app` and `may_use`; interface extraction.
 
 ## Detection
 
-**Eligibility is the proof's.** A nested `Cargo.toml` is a *nested app candidate* when
-[the proof amendment](1569-nested-workspace-roots.md) accepts it as a workspace root and
-no other root claims its manifest. A nested root that a root above lists still gives its
-own members their model; it is a member of the workspace above and no app of its own.
-Detection reads this from the same model the resolver uses, so the two never disagree
-about `members`, `exclude` or a malformed pattern.
+**Eligibility is the proof's.** A nested `Cargo.toml` is a *nested app candidate* exactly
+when [the proof amendment](1569-nested-workspace-roots.md) proves it as a nested root. A
+nested root that is not disjoint is no app, and its files stay ordinary files of the scope
+around it. Detection reads this from the same model the resolver uses, so the two never
+disagree about `members`, `exclude` or a malformed pattern.
 
 A candidate that is not absorbed (below) detects one app of kind `cargo`, the *nested
 app*, for its whole workspace:
