@@ -418,6 +418,88 @@ trellis rules check > rules-report.json
 
 Use `--path 'src/**'` to check only some source files.
 
+### Grade each turn
+
+A hook can check every agent turn against the rules, so an agent hears about a deviation in the turn that added it, before it says it's done. `trellis hook grade` runs from two hooks. When you submit a prompt it records where the turn started, and prints nothing. When the agent stops, it compares the checkout then with the turn's start and reports only what the turn changed: each new deviation with its file pair, layers, rule and the reference, and each fixed one. When the turn changed no deviation, it prints nothing.
+
+- **New deviations** go to the agent, once per distinct result in a turn, so it can fix them. Add `--fail-on new` to block the stop until it does; the hook still lets the turn end once the same result has been reported.
+- **Only fixed deviations**, and anything that kept the turn from being checked (no daemon, the index still catching up, the rules still being computed, an invalid rules file), are shown to you only, as one line. The hook never fails a turn and never starts the daemon.
+- **What counts** is the working tree, committed or not. The hook can't tell who made an edit, so an edit you make in your editor during the turn counts toward it. A turn longer than about 15 minutes, past the time Trellis keeps the turn's starting revision, ends "turn start no longer retained" for now.
+
+The hook reads the checkout from the hook input's `cwd`, so it follows an agent into a worktree; `--workspace` is used only when the input has none. Its stop hook waits at most `--wait-secs` (30 by default, at most 120) for the result.
+
+**Claude Code.** Add both hooks to `.claude/settings.json` in your repository:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The agent then sees, after a turn that crossed a layer boundary:
+
+```text
+Trellis: this turn added 1 architecture deviation (rules at index revision 1012, turn start 1007).
+- new: `src/domain/order.rs` (layer `domain`) -> `src/ui/view.rs` (layer `ui`), rule `$layers`, at `src/domain/order.rs:12` `crate::ui::view::render`
+Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trellis_rules_explain explains a row.
+```
+
+**Codex.** Add the same two hooks to `.codex/hooks.json` with `--client codex`. Codex has no way to give a stop hook's report to the agent without continuing the turn, so a new deviation always continues the turn with the report as its prompt, once per distinct result:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Keep each hook's `timeout` above the hook's own bound: 2 seconds for the prompt hook, and `--wait-secs` for the stop hook, plus some margin. `trellis install` doesn't add these hooks yet.
+
 Agents can use `trellis_rules_check` and `trellis_rules_explain`, and the `trellis_propose_rules` MCP prompt drafts apps and layers for you to review. See the [rules reference](rules.md) for exceptions and external package rules.
 
 ## 7. Read the results
