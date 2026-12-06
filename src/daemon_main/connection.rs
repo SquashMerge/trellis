@@ -396,8 +396,9 @@ fn events_pending_result(
 
 /// `trellis doctor` (#1378, amendment A2): whether the checkout's events hook fires. The
 /// payload is closed: `{workspace}`, resolved read-only as `events_pending` resolves it. The
-/// reply is `{hookSessions, newestPollAgeSec}` from the in-memory hook sessions: nothing is
-/// registered, expired or evicted, and no checkout is activated or attached.
+/// reply is `{hookSessions, newestPollAgeSec}` from the in-memory hook sessions and, for the
+/// grade hook (#1375), `{turnBaselines, newestGradeAgeSec}` from the turn baselines: nothing
+/// is registered, expired or evicted, and no checkout is activated or attached.
 fn events_hook_status_result(
     request: &protocol::Request,
     registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,
@@ -412,11 +413,18 @@ fn events_hook_status_result(
         .context("invalid_request: events_hook_status takes only workspace")?;
     let identity = registry::event_checkout(std::path::Path::new(workspace))
         .map_err(|error| anyhow::anyhow!("workspace_selection_failed: {}", error.reason()))?;
-    let (sessions, newest) =
-        runtime.block_on(async { registry.lock().await.hook_status(&identity) });
+    let ((sessions, newest), (baselines, graded)) = runtime.block_on(async {
+        let registry = registry.lock().await;
+        (
+            registry.hook_status(&identity),
+            registry.turn_status(&identity),
+        )
+    });
     Ok(serde_json::json!({
         "hookSessions": sessions,
         "newestPollAgeSec": newest,
+        "turnBaselines": baselines,
+        "newestGradeAgeSec": graded,
     }))
 }
 

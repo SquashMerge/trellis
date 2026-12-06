@@ -396,6 +396,8 @@ struct Entry {
     ticket: u64,
     baseline: Option<Baseline>,
     last_used: Instant,
+    /// When a grade last found the turn's baseline, if one did, whatever its outcome.
+    graded: Option<Instant>,
 }
 
 /// The daemon's turn baselines, by [`TurnKey`].
@@ -430,6 +432,7 @@ impl TurnBaselines {
                 ticket: self.tickets,
                 baseline: None,
                 last_used: now,
+                graded: None,
             },
         );
         self.tickets
@@ -464,7 +467,8 @@ impl TurnBaselines {
         true
     }
 
-    /// `key`'s baseline when it was recorded for `turn`, which marks it used at `now`.
+    /// `key`'s baseline when it was recorded for `turn`, which marks it used and graded at
+    /// `now`: only grade asks for a baseline.
     pub fn baseline(
         &mut self,
         key: &TurnKey,
@@ -479,6 +483,7 @@ impl TurnBaselines {
             .filter(|baseline| baseline.turn.as_deref() == turn)?
             .clone();
         entry.last_used = now;
+        entry.graded = Some(now);
         Some(baseline)
     }
 
@@ -511,6 +516,27 @@ impl TurnBaselines {
     pub fn expire(&mut self, now: Instant) {
         self.entries
             .retain(|_, entry| now < entry.last_used + BASELINE_IDLE);
+    }
+
+    /// `trellis doctor` (#1375): how many live baselines `checkout` has recorded, and how long
+    /// before `now` the most recently graded of them was graded. Read-only: nothing expires or
+    /// moves.
+    pub fn status(&self, checkout: &str, now: Instant) -> (usize, Option<Duration>) {
+        let live: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                key.checkout == checkout
+                    && entry.baseline.is_some()
+                    && now < entry.last_used + BASELINE_IDLE
+            })
+            .map(|(_, entry)| entry)
+            .collect();
+        let newest = live.iter().filter_map(|entry| entry.graded).max();
+        (
+            live.len(),
+            newest.map(|at| now.saturating_duration_since(at)),
+        )
     }
 
     /// When the next key expires, if any is kept.

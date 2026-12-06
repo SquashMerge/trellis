@@ -103,6 +103,21 @@ impl Fixture {
         self.index()
     }
 
+    /// `trellis doctor`'s `gradeHook` for the checkout (part 2): the daemon's turn baselines.
+    /// Doctor only reads; its client paths all point into the fixture's HOME.
+    fn doctor_grade(&self) -> Value {
+        let output = isolated_command(&self.home)
+            .args(["doctor", "--json", "--workspace"])
+            .arg(&self.root)
+            .env("CODEX_HOME", self.home.join(".codex"))
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .output()
+            .unwrap();
+        crate::child::assert_cli_success(&output, "doctor");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["gradeHook"].clone()
+    }
+
     /// Run the hook for `event` in turn `turn`, from the checkout's `src` directory.
     fn hook(&self, event: &str, turn: &str, flags: &[&str]) -> Output {
         hook(
@@ -228,7 +243,15 @@ fn the_hook_reports_exactly_the_deviation_a_turn_added() {
 #[test]
 fn a_turn_that_changes_no_architecture_prints_nothing() {
     let fixture = Fixture::new(UPWARD);
+    assert_eq!(fixture.doctor_grade()["state"], "never_recorded");
     silent(&fixture.hook("UserPromptSubmit", "p1", &[]));
+    // Doctor's daemon status (part 2): the turn is recorded, not yet graded.
+    let status = fixture.doctor_grade();
+    assert_eq!(
+        (&status["state"], &status["turnBaselines"]),
+        (&json!("recorded"), &json!(1)),
+        "{status}"
+    );
     fixture.edit(
         "src/low.rs",
         "// A comment.\npub fn run() { let _unused = 1; crate::high::target(); }\n",
@@ -239,6 +262,9 @@ fn a_turn_that_changes_no_architecture_prints_nothing() {
         checked,
         json!({"outcome": "checked", "report": null, "output": null})
     );
+    let status = fixture.doctor_grade();
+    assert_eq!(status["state"], "graded", "{status}");
+    assert!(status["newestGradeAgeSec"].is_u64(), "{status}");
 }
 
 /// Test 5: a turn that only removes a deviation tells the user, not the agent.

@@ -193,10 +193,15 @@ fn install_rerun_and_uninstall_converge_and_restore_the_files() {
         json!({"type": "stdio", "command": trellis, "args": ["mcp", "--workspace", world.checkout]})
     );
     assert!(world.read("AGENTS.md").starts_with(agents));
+    let settings = world.read(".claude/settings.local.json");
     assert!(
-        world
-            .read(".claude/settings.local.json")
-            .contains("events pending --hook-input")
+        settings.contains("events pending --hook-input"),
+        "{settings}"
+    );
+    // A bare --hooks installs every hook: the grade hook too (#1375).
+    assert!(
+        settings.contains("hook grade --client claude") && settings.contains("\"Stop\""),
+        "{settings}"
     );
 
     // A rerun changes nothing: no prompt, no write, same mtimes.
@@ -223,6 +228,10 @@ fn install_rerun_and_uninstall_converge_and_restore_the_files() {
     assert_eq!(doctor["clean"], true, "{doctor:#}");
     assert_eq!(
         doctor["eventsHook"]["state"], "daemon_not_running",
+        "{doctor:#}"
+    );
+    assert_eq!(
+        doctor["gradeHook"]["state"], "daemon_not_running",
         "{doctor:#}"
     );
 
@@ -439,4 +448,108 @@ fn default_uninstall_finds_opencode_in_every_config() {
         files.iter().any(|path| path.ends_with("AGENTS.md")),
         "{files:?}"
     );
+}
+
+/// #1375: `--hooks` names the hooks to install, and `--fail-on` needs the grade hook. A rerun
+/// without `--fail-on` keeps the installed mode, and doctor sees it as current.
+#[test]
+fn hooks_name_which_hooks_and_fail_on_needs_the_grade_hook() {
+    let world = World::new();
+    let output = world.run(&[
+        "install", "--agents", "claude", "--hooks", "events", "--yes",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let settings = world.read(".claude/settings.local.json");
+    assert!(
+        settings.contains("# trellis:events") && !settings.contains("# trellis:grade"),
+        "{settings}"
+    );
+
+    let before = world.tree();
+    let output = world.run(&["install", "--agents", "claude", "--fail-on", "new", "--yes"]);
+    assert!(!output.status.success(), "--fail-on needs --hooks");
+    let output = world.run(&[
+        "install",
+        "--agents",
+        "claude",
+        "--hooks",
+        "events",
+        "--fail-on",
+        "new",
+        "--yes",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("invalid_request: --fail-on applies to the grade hook"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(world.tree(), before, "a refused install writes nothing");
+
+    let output = world.run(&[
+        "install",
+        "--agents",
+        "claude",
+        "--hooks",
+        "grade",
+        "--fail-on",
+        "new",
+        "--yes",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let settings: Value = serde_json::from_str(&world.read(".claude/settings.local.json")).unwrap();
+    let stop = settings["hooks"]["Stop"][0]["hooks"][0].clone();
+    assert!(
+        stop["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook grade --client claude --workspace "),
+        "{stop}"
+    );
+    assert!(
+        stop["command"]
+            .as_str()
+            .unwrap()
+            .contains(" --fail-on new "),
+        "{stop}"
+    );
+    assert_eq!(stop["timeout"], 45);
+    assert_eq!(
+        settings["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "the events hook stays: {settings:#}"
+    );
+
+    let rerun = world.json(&[
+        "install",
+        "--agents",
+        "claude",
+        "--hooks",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(rerun["nothingToChange"], true, "{rerun:#}");
+    let doctor = world.json(&["doctor", "--json"]);
+    assert_eq!(doctor["clean"], true, "{doctor:#}");
+    let items = doctor["scopes"][0]["clients"][0]["items"]
+        .as_array()
+        .unwrap();
+    let grade: Vec<&Value> = items
+        .iter()
+        .filter(|item| item["hook"] == "grade")
+        .collect();
+    assert_eq!(grade.len(), 2, "{doctor:#}");
+    assert!(
+        grade
+            .iter()
+            .all(|item| item["state"] == "current" && item["failOn"] == "new"),
+        "{doctor:#}"
+    );
+
+    let output = world.run(&["uninstall", "--agents", "claude", "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!world.checkout.join(".claude/settings.local.json").exists());
 }
