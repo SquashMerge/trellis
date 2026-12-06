@@ -78,6 +78,8 @@ lazy, reused within a request, cancellable and charged to the existing bounded
 work budget. Exhaustion fails atomically with `bounded_work`, never a guessed
 winner or ambiguity. Unassigned files remain visible and unknown, not
 automatically placed.
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): no layer assigns a file outside its rules file's scope; a nested app with no rules file is one implicit layer named by its root. (Proposed.)*
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): a nested app's `<root>/.trellis/rules.toml` assigns the files of its scope, with paths relative to its root and layers reported as `<root>:<name>`. (Proposed.)*
 
 For an observed production structural reference pair:
 
@@ -174,6 +176,7 @@ app is one of:
   `package.name`. Its root is the manifest's directory. Its entries are its binary target
   names. A package with several binaries is one app, and a library-only member is not an
   app. A nested Cargo package that is not a workspace member is not detected.
+  *Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): a nested workspace root detects one app for its whole workspace, with or without a binary, unless the file above absorbs it. (Proposed.)*
 - **A `package.json`,** anywhere in the snapshot outside `node_modules/`. Its name is
   `name`, or the manifest's checkout-relative directory (`.` at the checkout root) when
   `name` is absent or not a nonblank string. Its root is the manifest's directory.
@@ -249,6 +252,8 @@ paths = ["src/model.rs"]
 | None | Not allowed. Either key is a located `invalid_rules` `reference` (unknown app). All layers share one order space, as today. |
 | Exactly one | Optional. A name given must be that app's (otherwise `reference`). An omitted `app` means that app. |
 | Two or more | **Every ordered layer names its app,** including hidden tooling, test-harness and fixture layers. A missing `app` is a located `invalid_rules` `schema` error at the layer's table header. A shared layer may list `apps` or omit it to mean every app. An unknown name is a `reference` error. |
+
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): the table counts the apps of the rules file's own scope, so nested apps do not make a root file's layers name their app. (Proposed.)*
 
 A layer's `app` is authoritative for its files in verdicts and views. Trellis does not check
 that the layer's paths lie under the app's roots. Detection supplies the valid names, the
@@ -459,6 +464,8 @@ the total bound. A manifest that is absent from the snapshot is not an app and i
 | Gradle build file without the `application` plugin, `mainClass` or `mainClassName` | no app |
 | Gradle build file with the `application` plugin, `mainClass` or `mainClassName` | app (`gradle`) |
 
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): a nested `Cargo.toml` that the reference proof proves as a nested workspace root is an app (`cargo`); no other manifest under it detects one. (Proposed.)*
+
 An unread manifest detects no app. A manifest that a hidden layer selects (see
 [Amendment (#783)](#amendment-783-apps-and-per-app-layers)) is neither an app nor unread.
 
@@ -655,6 +662,7 @@ authored split of one manifest has interfaces between its apps.
 
 **Edits.** Rules edits (exception preview and apply, file assignment) keep `[apps]` tables
 byte for byte, like other authored text.
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): `[apps]` tables in a nested rules file replace the detected nested app, with roots relative to its root. (Proposed.)*
 
 **Proposal prompt (D7 superseded).** The MCP prompt is renamed `trellis_propose_rules`
 (formerly `trellis_propose_layers`) and covers the whole rules file. It lists the effective
@@ -707,6 +715,7 @@ entries. An `app` that names no app, or a name that several apps share, is a loc
 `reference` or `ambiguity` error when the apps are resolved, like a layer's `app`. Wrappers only shape interface evidence. They
 never change a rule verdict, a count or an app. The reading rules are in
 [architecture-view.md](architecture-view.md#apps-and-http-interfaces-data-and-extraction-784-788).
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): wrappers of a nested rules file shape the client calls of its scope. (Proposed.)*
 
 ### Amendment (#988): test features
 
@@ -748,6 +757,7 @@ references read uses the key from the checkout's current rules file; a missing o
 file names no feature for it. Declaration roles, `callerRole`, find, search, metrics and the
 treemap do not change, and nothing is re-indexed when the key changes. A rules file without the key behaves exactly
 as before.
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): the key applies to the files of its rules file's scope, not to the whole checkout. (Proposed.)*
 
 ### Amendment (#1131): import specifier mappings and declared cross-app use
 
@@ -833,6 +843,7 @@ because its two layers share none: the bucket rule of the
 [implementation notes (#784)](#implementation-notes-784) is unchanged, so it is counted under
 `noApp`. The Architecture view still draws no layer edge for a pair between apps, judged or
 not; its verdict is in the check, explain and the counts.
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): `may_use` names an app of its own file or any app by its reported name, and each listed layer is one of that app's layers. (Proposed.)*
 
 ## External package policy
 
@@ -866,6 +877,7 @@ two different layers selecting one external identity are a located ambiguity.
 These arrays share existing configuration collection/work bounds.
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `[[access_rules]]` select packages, npm scopes or layers and say which sources may use them; `npm_scope` and `layer` are not accepted in `deny` or `external`.*
 *Amended by [#1270: module and item paths in access rules](amendments/rules/1270-path-selectors.md): a Rust package selector of `[[access_rules]]` may name a `path` inside the package; `path` is not accepted in `deny` or `external`.*
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): a deny list, a layer's `external` and a package selector judge the sources of their own rules file's scope; a rule that protects a layer judges every source. (Proposed.)*
 
 `[external_policy]` accepts only optional `deny`. An absent or empty list means no
 external bans. Every positively observed matching external edge emits a reserved
@@ -915,6 +927,7 @@ combine with OR. Languages are `java`, `rust`, `python`, `javascript`, `typescri
 match the measured nullable name; null never receives an invented name.
 *Amended by [#1266: access rules](amendments/rules/1266-access-rules.md): `access_rules` is a twelfth top-level key, whose IDs share one set with `[[rules]]`.*
 *Amended by [#1273: `[[centralize]]` and endpoint destinations](amendments/rules/1273-centralize.md): `centralize` is a thirteenth top-level key, whose IDs share the one set, and an access rule may select an endpoint.*
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): a nested rules file takes the same keys; each applies to its file's scope, and names are local to the file. (Proposed.)*
 
 `extends` and `implements` **selectors** match direct header syntax spelling where
 the grammar distinguishes it, not resolved ancestry. An unavailable or unsupported
@@ -1076,6 +1089,8 @@ Supported mapping is deliberately narrow:
   TOML and a path dependency outside the members prove nothing and remain unknown.
   *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
   *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): each `path` dependency entry is also an `import` site from the member's crate root to the dependency's library root; it binds no name and never feeds crate ownership or the edition proof.*
+  *Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](amendments/rules/1569-nested-workspace-roots.md): a retained nested `Cargo.toml` with a `[workspace]` table is a workspace root with this same member model when it is disjoint from every other root; one that overlaps is not proved and changes nothing. (Proposed.)*
+  *Amended by [#1569: a declared path dependency binds across Cargo workspaces](amendments/rules/1569-cross-workspace-dependencies.md): a `path` dependency also binds a proved package of another workspace; with no declared dependency nothing resolves across. (Proposed.)*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
@@ -1384,6 +1399,7 @@ must not override Decision 0011.
 An exception names an existing `rule`, an exact `target` and a nonblank `reason`.
 For `$layers`, both `target` and required `destination` are **exactly**
 `{language,path}` and identify a native file-module pair:
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): an exception's paths are relative to its rules file's root; one for a pair that leaves the rule-owning file's root is written in the root file. (Proposed.)*
 
 ```toml
 [[exceptions]]
@@ -1471,6 +1487,7 @@ the digest and outcome at an unchanged code pin. Code evidence never falls back
 to live source. Missing config permits a proposal from scratch; check/explain fail
 `rules_not_found`, whose MCP message names the `trellis_propose_rules` prompt (#769).
 Malformed config fails all three atomically with a located error.
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): each nested app's `<root>/.trellis/rules.toml` is read the same way, and the descriptor's `contentHash` covers every file read. (Proposed.)*
 
 `trellis_rules_explain` filters the same evaluated instances by exact rule/target
 and, for `$layers` or `$external`, the actual native/external destination identity; it does not interpret a rule a second way.
