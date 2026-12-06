@@ -369,6 +369,70 @@ paths = ["spike/**"]
 }
 
 #[test]
+fn rust_absolute_use_access_sites_read_the_extern_prelude() {
+    let local = "mod std {}";
+    let external = "extern crate std;";
+    let bind = "s::net::TcpListener::bind(p)";
+    for (edition, root, import, site, selector, matches) in [
+        ("2021", "", "use ::std::fs;", "fs::read(p)", "fs", true),
+        ("2021", "", "use ::std as s;", bind, "net", true),
+        ("2021", local, "use ::std::fs;", "fs::read(p)", "fs", true),
+        ("2021", local, "use std::fs;", "fs::read(p)", "fs", false),
+        ("2021", local, "use ::std as s;", bind, "net", true),
+        ("2021", local, "use std as s;", bind, "net", false),
+        ("2021", local, "use ::std::{fs};", "fs::read(p)", "fs", true),
+        ("2021", local, "use ::std::{self as s};", bind, "net", true),
+        ("2021", "", "use std::fs;", "fs::read(p)", "fs", true),
+        ("2021", "", "use std as s;", bind, "net", true),
+        ("2015", local, "use ::std::fs;", "fs::read(p)", "fs", false),
+        ("2015", local, "use ::std as s;", bind, "net", false),
+        (
+            "2015",
+            external,
+            "use ::std::fs;",
+            "fs::read(p)",
+            "fs",
+            true,
+        ),
+        ("2015", external, "use ::std as s;", bind, "net", true),
+        ("2021", local, "", "::std::fs::read(p)", "fs", true),
+        ("2015", local, "", "::std::fs::read(p)", "fs", false),
+        ("2015", external, "", "::std::fs::read(p)", "fs", true),
+    ] {
+        let manifest = format!(
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n"
+        );
+        let source = format!("{root}\n{import}\nfn f(p: &str) {{ {site}; }}\n");
+        let rules = format!(
+            r#"version = 1
+[layers.core]
+order = 1
+paths = ["src/lib.rs"]
+[[access_rules]]
+id = "io"
+select = [{{ language = "rust", package = "std", stdlib = true, path = ["{selector}"] }}]
+forbid_from = ["core"]
+"#
+        );
+        let (_state, _root, store, pin) = fixture(&[
+            ("Cargo.toml", &manifest),
+            ("src/lib.rs", &source),
+            (".trellis/rules.toml", &rules),
+        ]);
+        let check = read(&store, "check", json!({"expectedBasis":pin}));
+        let found = check["instances"].as_array().unwrap().iter().any(|row| {
+            row["rule"] == "io"
+                && row["status"] == "deviates"
+                && row["evidence"].as_array().unwrap().iter().any(|evidence| {
+                    evidence["lines"]["start"] == 3
+                        && evidence["spelling"] == site.split('(').next().unwrap()
+                })
+        });
+        assert_eq!(found, matches, "{edition}: {source}\n{check}");
+    }
+}
+
+#[test]
 fn core_does_no_io_through_module_paths_of_std_and_tokio() {
     // #1270: the issue's example, end to end through a published index. Each of `core`,
     // `ports` and `model` uses its forbidden paths in one of the resolver's forms; the adapter
