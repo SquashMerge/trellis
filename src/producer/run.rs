@@ -19,7 +19,7 @@ use super::state::{
 use super::worktree;
 use super::{
     Diagnostics, GroupStatus, NOT_CANCELLABLE, NOT_FOUND, PLAN_CHANGED, PRODUCER_BUSY,
-    ProcessIdentity, ProducerName, ROOT_CHANGED, TrustProfile,
+    ProcessIdentity, ROOT_CHANGED, TrustProfile,
 };
 use crate::{
     semantic_batch::{
@@ -732,7 +732,7 @@ impl Run<'_> {
             && self.active.origin == RunOrigin::Auto
             && resident::has_resident_row(row.target)
         {
-            let driver = if row.target == profiles::Target::Real(ProducerName::ScipJava) {
+            let driver = if resident_use::java_row(row.target) {
                 resident_use::java_driver(
                     &prepared.pin,
                     &prepared.settings,
@@ -1418,13 +1418,12 @@ impl Run<'_> {
             .as_deref()
             .filter(|emitted| *emitted == previous.revision);
         // A native driver is only used when its pin qualifies it, for the pinned engine (#1419,
-        // #1508), as is scip-java's (#1547); scip-typescript's names its qualified TypeScript.
+        // #1508), as is scip-java's (#1547); scip-typescript's names its qualified TypeScript,
+        // and without one for this target its driver emits in full only (#1575).
         let qualified = if driver.is_native() || in_checkout {
             Some(prepared.pin.version.clone())
         } else {
-            crate::producer_pin::delta_qualified(&prepared.pin)
-                .then(|| qualified_typescript(&prepared.pin))
-                .flatten()
+            resident_use::delta_engine_on(&prepared.pin, crate::producer_pin::BUILD_TARGET)
         };
         let base = selected_base(store, row.target.name())?;
         let mut table = profiles::run_generation(&row, &prepared.resolution);
@@ -2265,15 +2264,6 @@ fn resident_generation(
             .retain(|component| *component != Component::Runtime);
     }
     table
-}
-
-/// The TypeScript version a qualified pin's delta mode names. The test-support stand-in's is
-/// the stub's.
-fn qualified_typescript(pin: &crate::scip_admission::PinnedProducer) -> Option<String> {
-    if let Some(mode) = crate::producer_pin::delta_mode(pin) {
-        return Some(mode.typescript_version);
-    }
-    cfg!(feature = "test-support").then(|| STUB_TYPESCRIPT.to_owned())
 }
 
 /// The TypeScript version the test stub's driver reports.

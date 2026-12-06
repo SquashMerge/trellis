@@ -68,6 +68,8 @@ The shared workspace identity is that UUID, or `path-<root-key>` without Git. A 
 
 *Amended by [#1558: a compiled-in driver's delta mode is qualified per target](amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md): on an unqualified target scip-typescript keeps its batch command.*
 
+*Amended by [#1575: scip-typescript's resident driver emits in full on an unqualified target](amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md): it does not keep the batch command there.*
+
 *Amended by [#1547: scip-java's resident row keeps a warm Gradle build in the checkout](amendments/local-topology/1547-java-resident.md): a resident scip-java server's directory also holds its target root and its Gradle files.*
 
 *Amended by [#1419: a resident server takes and keeps the build data](amendments/local-topology/1419-resident-build-data.md).*
