@@ -78,6 +78,8 @@ lazy, reused within a request, cancellable and charged to the existing bounded
 work budget. Exhaustion fails atomically with `bounded_work`, never a guessed
 winner or ambiguity. Unassigned files remain visible and unknown, not
 automatically placed.
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): no layer of the root rules file assigns a file under a nested app's root; those files are in the nested app's own implicit layer. (Proposed.)*
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): a nested app's `<root>/.trellis/rules.toml` declares its layers, with paths relative to its root, reported as `<root>:<name>`. (Proposed.)*
 
 For an observed production structural reference pair:
 
@@ -174,6 +176,7 @@ app is one of:
   `package.name`. Its root is the manifest's directory. Its entries are its binary target
   names. A package with several binaries is one app, and a library-only member is not an
   app. A nested Cargo package that is not a workspace member is not detected.
+  *Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): a nested workspace root detects one app for its whole workspace, with or without a binary. (Proposed.)*
 - **A `package.json`,** anywhere in the snapshot outside `node_modules/`. Its name is
   `name`, or the manifest's checkout-relative directory (`.` at the checkout root) when
   `name` is absent or not a nonblank string. Its root is the manifest's directory.
@@ -249,6 +252,8 @@ paths = ["src/model.rs"]
 | None | Not allowed. Either key is a located `invalid_rules` `reference` (unknown app). All layers share one order space, as today. |
 | Exactly one | Optional. A name given must be that app's (otherwise `reference`). An omitted `app` means that app. |
 | Two or more | **Every ordered layer names its app,** including hidden tooling, test-harness and fixture layers. A missing `app` is a located `invalid_rules` `schema` error at the layer's table header. A shared layer may list `apps` or omit it to mean every app. An unknown name is a `reference` error. |
+
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): the table counts the apps that are not nested apps, and the root rules file cannot name a nested app. (Proposed.)*
 
 A layer's `app` is authoritative for its files in verdicts and views. Trellis does not check
 that the layer's paths lie under the app's roots. Detection supplies the valid names, the
@@ -458,6 +463,8 @@ the total bound. A manifest that is absent from the snapshot is not an app and i
 | Gradle build file that is not UTF-8, over the size bound, or has an unterminated string or comment or unbalanced brackets | unread |
 | Gradle build file without the `application` plugin, `mainClass` or `mainClassName` | no app |
 | Gradle build file with the `application` plugin, `mainClass` or `mainClassName` | app (`gradle`) |
+
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): a nested `Cargo.toml` with a `[workspace]` table, not a member of a workspace above it, is an app (`cargo`); its members are no apps. (Proposed.)*
 
 An unread manifest detects no app. A manifest that a hidden layer selects (see
 [Amendment (#783)](#amendment-783-apps-and-per-app-layers)) is neither an app nor unread.
@@ -1076,6 +1083,7 @@ Supported mapping is deliberately narrow:
   TOML and a path dependency outside the members prove nothing and remain unknown.
   *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
   *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): each `path` dependency entry is also an `import` site from the member's crate root to the dependency's library root; it binds no name and never feeds crate ownership or the edition proof.*
+  *Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](amendments/rules/1569-nested-workspace-roots.md): every retained nested `Cargo.toml` with a `[workspace]` table is a workspace root with this same member model; no name binds across workspaces. (Proposed.)*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
@@ -1471,6 +1479,7 @@ the digest and outcome at an unchanged code pin. Code evidence never falls back
 to live source. Missing config permits a proposal from scratch; check/explain fail
 `rules_not_found`, whose MCP message names the `trellis_propose_rules` prompt (#769).
 Malformed config fails all three atomically with a located error.
+*Amended by [#1569: a nested app's own rules file](amendments/rules/1569-nested-rules-files.md): each nested app's `<root>/.trellis/rules.toml` is read the same way, and the descriptor's `contentHash` covers every file read. (Proposed.)*
 
 `trellis_rules_explain` filters the same evaluated instances by exact rule/target
 and, for `$layers` or `$external`, the actual native/external destination identity; it does not interpret a rule a second way.
