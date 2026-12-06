@@ -311,7 +311,7 @@ substantially derived from it, to third parties as a commercial hosted service o
 product is outside the free grant and needs a commercial license. Each version converts to the
 Apache License 2.0 three years after it is first publicly distributed under BSL-1.1, and those
 restrictions then end.
-For commercial licensing, contact jcarreira@gmail.com. The [LICENSE](LICENSE) text governs; this
+For commercial licensing, contact jason@squashmerge.ai. The [LICENSE](LICENSE) text governs; this
 summary does not.
 
 Versions published before the switch remain available under the MIT License. Third-party material
