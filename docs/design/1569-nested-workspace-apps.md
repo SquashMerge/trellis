@@ -561,8 +561,8 @@ This is not a proof withdrawn. References and client calls that were unknown bec
 evidence, and the rules then judge more. The table is for one question, slice by slice:
 **can a row whose source is outside a proved nested root change?** Rows whose source is
 inside one are new or change in every slice, under every rule that judges references,
-declarations or client calls; in slice 1 their destination is a nested file, a package,
-or, through a new #1271 site, an outer file.
+declarations or client calls. Existing destination rules are unchanged; in particular, a
+new #1271 site may reach a file outside the nested root.
 
 "Slice 3 and later" is for a nested root that becomes its own app. A nested workspace the
 root file absorbs stays in the root scope: for it the slice 1 and 2 columns hold for good,

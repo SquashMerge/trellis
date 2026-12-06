@@ -137,9 +137,9 @@ are governed by the root rules file as before, and the rules see the new evidenc
 
 - **Rows whose source is in a proved nested root** are new or change, under every rule
   that judges references, declarations or client calls: `$layers`, `$external`,
-  `$declarations`, `$non_production`, access rules of every selector, and `within`. Their
-  destination is a file under the nested root, a package, or, through a new #1271 site, a
-  file outside it.
+  `$declarations`, `$non_production`, access rules of every selector, and `within`.
+  Existing destination rules are unchanged; in particular, a new #1271 site may reach a
+  file outside the nested root.
 - **Rows whose source is outside** change through the two rules that read the whole
   checkout. `[[centralize]]` ([#1273](1273-centralize.md)): a Rust HTTP client call in a
   newly proved member is a resource-rule site (#1274), so it can be a second owner of an
