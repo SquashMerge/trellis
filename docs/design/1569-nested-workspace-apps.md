@@ -275,13 +275,13 @@ nested file appears in results: `<root>:<name>`.
    | --- | --- |
    | **Claims.** No manifest `N` claims, its own included, is claimed by another root. | A package with two roots, in either direction, and an outer root that lists the nested root's own package. |
    | **`package.workspace`.** Every manifest `N` claims that has the key names `N`'s directory, and every retained manifest whose key names `N`'s directory is one `N` claims. | A member that says it belongs elsewhere, and a package elsewhere that says it belongs to `N`. |
+   | **Containment.** No `members` or `exclude` entry of `N` leaves `N`'s directory. For every package `N` claims, the library root, as a normalized checkout-relative path, is inside that package's own directory; a `[lib] path` that leaves it through `..`, or that is absolute, fails. The binary root is always the package's own `src/main.rs`. | A nested package whose library is a file somewhere else in the checkout: another package's `build.rs`, or a file no manifest names. |
    | **Module directories.** For every library root and `src/main.rs` root of a package `N` claims, the root file's directory is not the same as, above or below the root-file directory of any such target of a package another root claims, nor the checkout's own `src`. | One file as the target root of two crates, a module that becomes a crate root, and an ordinary module two crates reach. A crate's modules live in its root file's directory, so directories that do not nest cannot share one. |
-   | **Member bound.** Adding `N`'s members, in manifest-path order, stays within the member bound of 4,096. | A checkout that passes today failing `bounded_work` because nested members were added. |
 
    A nested root that fails is not proved and adds nothing. Results are then what main
    gives, except that a site with no crate root in a file under that root's directory is
-   unknown with `rust_nested_workspace_overlap`, or `rust_nested_workspace_bound`, where
-   main says `rust_module_ownership_unproved`. The site was unknown either way; the reason
+   unknown with `rust_nested_workspace_overlap`, where main says
+   `rust_module_ownership_unproved`. The site was unknown either way; the reason
    makes the refusal visible. Overlapping layouts are a documented limit; the appendix
    lists what lifting it would need.
 
@@ -464,8 +464,8 @@ Proof and resolution:
    needs no module reach. It also refuses some layouts that do not overlap, such as a
    workspace under the root package's `src/`.
 4. **A refused nested root is visible as an unknown reason on its sites**, not as an error:
-   `rust_nested_workspace_overlap` or `rust_nested_workspace_bound`. The checkout still
-   indexes and checks.
+   `rust_nested_workspace_overlap`. The checkout still indexes and checks. New members
+   count toward the existing bounds; there is no separate admission rule for them.
 5. **The set-wide guarantees are pinned as they are, not strengthened: one proved crate
    target per root file, one root per module.** Making a non-member's claim block module
    ownership would change the root workspace's behaviour, which nobody asked for.
@@ -519,12 +519,26 @@ Rules files:
 
 ### Proofs withdrawn by this change
 
-**None.** The checkout root's model is built first and is not revised. A proved nested
-root adds members no other root claims and crate roots in directories no other root's
-crates use, so it adds no second claimant, no second target for a root file, no second
-root for a module, and no binding to a crate main proves. A nested root that would is
-refused. Every layout raised in the design review, run again with Cargo 1.98.1 offline,
-falls on the refused side and keeps main's results:
+**None.** The invariant slice 1 guarantees is: **a proved nested root gives crate
+ownership only to files under its own directory, and to none that a crate of another root
+owns.** So no reference resolved on main becomes unknown, and no file outside a proved
+nested root gains or loses a crate root, a module owner, a binding, a package or an
+edition proof. The checkout root's model is built first and is not revised.
+
+What could carry ownership out of a nested root, checked one by one:
+
+| Path in a manifest or source | Gives ownership? | Outside the root? |
+| --- | --- | --- |
+| `[lib] path` | Yes: the library root and the modules below its directory. | No. Containment refuses the root when the path leaves the package. |
+| `src/main.rs` binary root | Yes. | No. It is always in the package's own directory. |
+| `mod` items | Yes, within the root file's directory. | No. That directory is inside the package, and the package inside the root. |
+| `build.rs`, `[[bin]]`, `[[example]]`, `[[test]]`, `[[bench]]` paths | No. They are not crate roots (#1265). They feed the set-wide guards (`shared`, `discovered`, `absolute`), once per retained manifest whether or not its workspace is proved. | Not applicable. |
+| `#[path = "..."]` | No. It makes no module-ownership edge; it is a #1271 reach site. | The site may name an outside file. That file's owner and edition proof do not change; the #1165 limit on a file aliased this way is the documented one. |
+| `include!` | No. A #1271 reach site only. | As `#[path]`. |
+| A `path` dependency | No. A #1271 site, and in slice 1 a name only within one workspace. | The site may reach the outer package. An outer `workspace = true` path into a nested package keeps its outer base and its site, as on main. |
+
+Every layout raised in the design review, run with Cargo 1.98.1 offline, either is refused
+and keeps main's results, or is disjoint and only adds proofs under the nested root:
 
 | Layout from the review | Condition it fails | Result |
 | --- | --- | --- |
@@ -533,6 +547,7 @@ falls on the refused side and keeps main's results:
 | `dep-a` and `inner/dep-b` both with `[lib] name = "clash"`, the member claimed by both roots | Claims | Refused. `clash` binds `dep-a`, as on main. |
 | A member of the nested root with `package.workspace` naming another directory, or a package elsewhere naming the nested root | `package.workspace` | Refused. An outer member with such a key, not involving a nested root, is proved as on main. |
 | The outer package and a nested package name one library file (`../src/shared.rs`) | Module directories (the same) | Refused. The file is the outer package's crate root, as on main. |
+| `inner` with `[lib] path = "../legacy/build.rs"`, `legacy` an unclaimed package with that build script; or `[lib] path = "../extras/lib.rs"`, a file no manifest names | Containment | Refused. Neither file gains an owner, as on main. |
 | `src/inner/Cargo.toml` with `[lib] path = "mod.rs"`, and the outer crate has `mod inner;` | Module directories (below) | Refused. `mod.rs` resolves in the outer crate, as on main. |
 | The same with `[lib] path = "nested.rs"` and both crates reaching `leaf.rs` | Module directories (below) | Refused. `leaf.rs` resolves in the outer crate, as on main. |
 | A manifest with both `[workspace]` and `package.workspace` | Not a nested root | A plain package, as on main. |
@@ -540,9 +555,62 @@ falls on the refused side and keeps main's results:
 | The inner root lists nothing, or excludes the member the outer root lists | None: disjoint | The inner root is proved for its own package; the member is the outer root's, as on main. |
 | A retained non-member names a nested root's file as a target | None: no root claims the non-member | The nested root is proved; the file is a crate root with no package bindings, by the pinned set-wide rule. Nothing on main is involved. |
 
-What does change outside proofs: a refused root's sites carry the new reason; new members
-give new #1271 sites (the Pyrefly driver's five `rust_path_uncaptured` rows) and new #1269
-rows; and unknown references fall where a root is proved.
+### Rule verdicts that new evidence can change
+
+This is not a proof withdrawn. References and client calls that were unknown become
+evidence, and a rule that reads the whole checkout can then judge a source outside the
+nested root differently. Until slice 3 a nested root's files are still governed by the
+root file, so in slices 1 and 2 this happens. Every rule kind of `docs/rules.md`, for the
+question "can a newly proved reference in a nested root change a row whose source is
+outside it?":
+
+| Rule kind | Slice 1 | Why |
+| --- | --- | --- |
+| `$layers`: order, `peers`, `shared_outbound`, `cross_app`, `may_use` | No | One row per source and destination. New rows have a nested source, and in slice 1 a nested destination or a package. |
+| `$external`: deny list, a layer's `external` | No | Judged per source edge. Nested sources get new rows. |
+| `$declarations`, `deny` with `declarations = true` (#1269) | No | New rows whose source is a nested member's manifest. |
+| `declare_only_in` (#1269) | **Yes, validation** | A name that names only a nested member was a `reference` error and is now valid, whatever source filter the check has. Rows of outside members do not change. |
+| Access rules selecting a layer, a package, an npm scope, a path (#1270) or an endpoint (#1273) | No | One row per observed edge or client call. New rows have a nested source. |
+| `within = "forbid_calls"` and calls not judged (#1475) | No | Per source file. |
+| `$non_production` (#1268) | No | Per reference. |
+| `$unassigned` (#1267) | No | It counts files, not references. |
+| `[roles]` and `[[rules]]` | No | They use producer bindings, not native references, and no producer runs on a nested workspace. |
+| **`[[centralize]]` (#1273)** | **Yes** | Owners are counted over the checkout. A Rust client call in a newly proved member is a site (#1274) and can be a second owner, so an outside owner's row goes from conforms to deviates, even in a check filtered to that file. |
+| `[[exceptions]]` | No | An exact pair. |
+| The ratchet | Totals only | Its comparison is checkout-wide: unknown references fall, `unprovedManifests` can gain a nested member's manifest. No pair of an outside source changes. |
+| `interfaces[]`, `trellis_endpoints` | No | Interface evidence does not depend on crate proof. |
+
+**Later slices.** From slice 3 a nested app's files leave the root file's scope, so a
+root-file `[[centralize]]` no longer counts their calls and a root-file `declare_only_in`
+no longer names their members: both effects end, and such a name is a `reference` error
+again. What stays across scopes by design is layer protection (an access rule with a
+`{layer}` selector, and `$non_production`), which needs a reference into the layer and so
+needs slice 2. A nested workspace the root file absorbs stays in the root scope, and its
+evidence counts in root rules for good: the root file chose to govern it.
+
+**Order.** The interim is real evidence under the rules as they are today, and it ends at
+slice 3. The plan keeps the order and pins the centralize flip as expected. The
+alternative is to land the scope boundary with the proof, in one PR; see "Needs owner
+ruling".
+
+**This repository, measured.** The nightly check of run 47654784504 has 9,548 instances
+(4,291 production, 5,257 test-only), and every one is a `$layers` row. The root rules
+file has no `[[centralize]]`, no `[external_policy]`, no access rule, no role and no
+`declare_only_in`, so neither affected rule kind exists here. No Rust source under the
+nested roots makes an HTTP client call. No row with a source outside the nested roots has
+a Rust destination inside one. The rows that will change all have nested sources: 7
+production rows (6 under `drivers/`, 1 under `tools/metrics-oracle/`) and 25 test-only
+rows (6, 1, 1 under `tools/synthetic-cohorts/test/composition/` and 17 under
+`tests/fixtures/`) that are unknown with `rust_module_ownership_unproved`. Their new
+destinations are in the same directory, which the root file puts in the same layer
+(`tooling`, or `fixture-inputs`), or are packages. So no existing row can change verdict,
+and no new deviation can arise. The exact new counts need the implementation. The slice 1
+PR must run the check before and after and report it; it is blocked if any row whose
+source is outside the eight nested roots differs in any field, or if `deviates` (2) or
+`excepted` (5) changes.
+
+Also new, outside proofs: a refused root's sites carry the new reason, and new members
+give new #1271 sites (the Pyrefly driver's five `rust_path_uncaptured` rows).
 
 **This repository.** All eight nested roots are disjoint, so the ratchet benefit is
 unchanged. The root `Cargo.toml` has no `[workspace]` table and claims only its own
@@ -555,7 +623,15 @@ unproved.
 
 ### Needs owner ruling
 
-1. **Rules with no root file.** Ruling 3 lets a nested app carry its own rules file, and
+1. **Interim verdict changes in slices 1 and 2.** Between the proof (slice 1) and the
+   scope boundary (slice 3), a root-file `[[centralize]]` counts a nested workspace's Rust
+   client calls and a root-file `declare_only_in` may name its members; from slice 3
+   neither does. **Recommendation: accept the interim and release slices 1 to 3
+   together.** Each step is correct for the rules in force, this repository has neither
+   rule kind, and no released version then shows the interim. The alternative is one PR
+   for slices 1 and 3, which removes the interim on main too and makes the first PR
+   about twice as large.
+2. **Rules with no root file.** Ruling 3 lets a nested app carry its own rules file, and
    this draft still requires the root file: without it, check and explain fail
    `rules_not_found`, so a nested file alone governs nothing. **Recommendation: keep the
    root file required for now.** One entry point decides whether a checkout has rules, and
@@ -705,14 +781,25 @@ projection tests in `src/references/classification_tests.rs`, one rules test in
   and 2015, and a `[[bin]]`); the outer root lists the nested root's own package; the
   `clash` alias; `package.workspace` in both directions; one library file two packages
   name; a module that is a nested crate root; an ordinary module two crates reach; and two
-  nested roots that claim one package, where neither is proved. Each asserts that every
+  nested roots that claim one package, where neither is proved; and the two containment
+  cases, `[lib] path = "../legacy/build.rs"` and `[lib] path = "../extras/lib.rs"`,
+  where `legacy/helper.rs` and `extras/` stay unowned. Each asserts that every
   resolved reference, external package, #1271 site, edition proof and #1269 row equals
   main's, and that the refused root's own sites carry `rust_nested_workspace_overlap`.
 - **Not roots.** A manifest with both `[workspace]` and `package.workspace` that the outer
   root lists, and an outer member below a nested manifest that does not parse: both proved
   as on main.
-- **Member bound.** A nested root whose members would pass the bound is refused with
-  `rust_nested_workspace_bound`, and the read does not fail.
+- **The invariant.** In a fixture with a proved nested root beside a root package, no file
+  outside the nested root's directory has a crate root, module owner, binding, package or
+  edition proof that differs from main. A nested member with `#[path = "../../src/x.rs"]`
+  and an `include!` of an outer file gives two #1271 sites and leaves the outer file's
+  owner and edition proof as on main.
+- **Rule verdicts (expected changes).** An outer `src/client.rs` and a proved nested
+  `inner/src/lib.rs` each call one endpoint through `reqwest`, under a root
+  `[[centralize]]` rule with file owners: on main the outer row conforms; after the change
+  it deviates with two owners, also in a check filtered to `src/client.rs`. A
+  `declare_only_in` that names only a nested member is a `reference` error on main and
+  valid after. The same two fixtures with a refused nested root are identical to main.
 - **Set-wide guarantees.** A library and a binary of one nested package that name one
   file: no crate root. A retained non-member that names a proved nested root's file (the
   negative control): the file is still a crate root and its `mod` paths resolve, and it
@@ -733,8 +820,9 @@ projection tests in `src/references/classification_tests.rs`, one rules test in
   member carries two `ManifestEvidence` rows: the member's manifest and the nested root's
   `workspace.dependencies`.
 - **#1271 across, names not.** A nested package with a `path` dependency on the outer
-  package: the structural site reaches the outer library root, and `use outer::X` is still
-  unknown. A build-table path entry gives a site.
+  package, direct and inherited: the structural site reaches the outer library root, and
+  `use outer::X` is still unknown. An outer `workspace = true` path into the nested
+  package keeps the site main gives, read from the outer root's directory. A build-table path entry gives a site.
 - **#1269.** With `deny ... declarations = true` in the root file, a nested member that
   declares the package is a `$declarations` deviation; a `declare_only_in` that names it
   allows it; two members of one name in two workspaces are both allowed; an unparsable

@@ -47,19 +47,21 @@ pass over the roots. A nested root `N` is disjoint when all of these hold:
 2. **`package.workspace`.** Every manifest `N` claims that has the key names `N`'s
    directory with it, and every retained manifest whose key names `N`'s directory is one
    `N` claims.
-3. **Module directories.** A crate's modules live in the directory of its root file. For
+3. **Containment.** No `members` or `exclude` entry of `N` leaves `N`'s directory. For
+   every package `N` claims, the library root, read as a normalized checkout-relative
+   path, is inside that package's own directory; a `[lib] path` that leaves it through
+   `..`, or that is absolute, fails. The binary root is always the package's own
+   `src/main.rs`. No link is followed beyond what capture already resolved.
+4. **Module directories.** A crate's modules live in the directory of its root file. For
    every library root and `src/main.rs` root of a package `N` claims, that directory is
    not the same as, above or below the root-file directory of any such target of a package
    another root claims, nor the checkout's own `src`.
-4. **The member bound.** Adding `N`'s members, in manifest-path order, keeps the source
-   set within the member bound.
 
 A nested root that fails the test is not proved, and nothing about it is added: no member,
 no crate root, no binding, no site, no declaration. Every result is then what it is
 without this amendment, with one visible difference. A reference site that has no crate
 root, in a file under the directory of a nested root that failed, is unknown with
-`rust_nested_workspace_overlap` (conditions 1 to 3) or `rust_nested_workspace_bound`
-(condition 4) where it was unknown with `rust_module_ownership_unproved`.
+`rust_nested_workspace_overlap` where it was unknown with `rust_module_ownership_unproved`.
 
 Overlapping layouts are a limit of this rule, not something it decides. Lifting it needs
 the rules catalogued in the [design note](../../design/1569-nested-workspace-apps.md#appendix-what-lifting-the-disjointness-limit-would-need).
@@ -108,19 +110,52 @@ crate roots by convention.
 - **Rust HTTP client calls** in a nested member can be resource-rule sites
   ([#1274](../architecture-view/1274-rust-http-clients.md)).
 
-## Proofs withdrawn by this change
+## What this change can and cannot alter
 
-None. The checkout root's model is built first and unchanged. A proved nested root adds
-members whose manifests no other root claims and crate roots whose module directories no
-other root's crates share, so it adds no second claimant, no second target for a root
-file, no second root for a module and no binding to a crate the root workspace proves. A
-nested root that would do any of these is not proved.
+**The invariant.** A proved nested root gives crate ownership only to files under its own
+directory, and to none that a crate of another root owns. So:
+
+- no reference that is resolved without this amendment becomes unknown;
+- no file outside a proved nested root gains or loses a crate root, a module owner, a
+  binding, a package or an edition proof.
+
+Containment gives the first half: every root file is inside its package, every package is
+inside `N`, and `mod` reach never leaves a root file's directory. `build.rs` and the
+`[[bin]]`, `[[example]]`, `[[test]]` and `[[bench]]` paths are not crate roots (#1265), so
+they give no ownership wherever they point; like every retained manifest's targets they
+feed the set-wide guards once, whether or not their workspace is proved. A `#[path]`
+attribute and an `include!` give #1271 reach sites that may name a file outside `N`, and
+never module ownership; the #1165 limit on a file aliased that way is unchanged.
+
+**Proofs withdrawn: none.** The checkout root's model is built first and is not revised,
+and a nested root that would add a second claimant, a second target for a root file or a
+second root for a module is not proved.
+
+**New evidence can change a rule verdict.** References and client calls that were unknown
+are evidence once their crate is proved, and a rule that reads the whole checkout can
+judge a source outside the nested root differently. With a nested root's files still
+governed by the root rules file, that is exactly:
+
+- **`[[centralize]]`** ([#1273](1273-centralize.md)): a Rust HTTP client call in a newly
+  proved member is a resource-rule site (#1274), so it can be a second owner of an
+  endpoint, and the row of an owner outside the nested root goes from conforms to
+  deviates.
+- **`declare_only_in`** (#1269): a name that names only a nested member was a `reference`
+  error and is valid.
+
+Every other rule judges one source at a time, so a newly proved reference adds or changes
+only rows whose source is in the nested root: `$layers`, `$external`, `$declarations`,
+`$non_production`, access rules of every selector, and `within`. The
+[apps amendment](1569-nested-workspace-apps.md) later takes a nested app's files out of
+the root file's scope, and with them both effects above.
 
 ## Bounds and evidence
 
 Roots, claims and members come from the admitted snapshot's retained manifests only. Each
 manifest is parsed once, as it is today, within the existing manifest and reference work
-bounds. Nothing runs `cargo metadata`. There is no wire change: the `references:v2` and
+bounds. The new members, their #1271 sites and their resolution count toward the existing
+bounds, the member bound and the snapshot-wide site limit included, so a checkout close
+to a bound can end in the existing typed `bounded_work` failure. Nothing runs `cargo metadata`. There is no wire change: the `references:v2` and
 `rules:v2` shapes, the MCP tools and `toolVersion` are unchanged, and an unknown reason is
 a value of an existing field. Whether a nested workspace is an app is
 [a separate rule](1569-nested-workspace-apps.md).
