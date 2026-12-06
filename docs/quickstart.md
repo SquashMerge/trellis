@@ -425,13 +425,16 @@ A hook can check every agent turn against the rules, so an agent hears about a d
 
 - **New deviations** go to the agent, once per distinct result in a turn, so it can fix them. Add `--fail-on new` to block the stop until it does; the hook still lets the turn end once the same result has been reported.
 - **Only fixed deviations**, and anything that kept the turn from being checked (no daemon, the index still catching up, the rules still being computed, an invalid rules file), are shown to you only, as one line. The hook never fails a turn and never starts the daemon.
-- **What counts** is the working tree, committed or not. The hook can't tell who made an edit, so an edit you make in your editor during the turn counts toward it. A turn longer than about 15 minutes, past the time Trellis keeps the turn's starting revision, ends "turn start no longer retained" for now.
+- **What counts** is the working tree, committed or not. The hook can't tell who made an edit, so an edit you make in your editor during the turn counts toward it.
+- **Long turns.** When a turn starts, the daemon keeps the turn's starting rules result in memory, so a turn of any length is graded, up to the hour a turn baseline lasts unused. It keeps at most four such results at once; a turn past that keeps only its starting revision, which Trellis keeps for about 15 minutes after the turn's first edit, and a longer turn then ends "turn start no longer retained".
 
 The hook reads the checkout from the hook input's `cwd`, so it follows an agent into a worktree; `--workspace` is used only when the input has none. Its stop hook waits at most `--wait-secs` (30 by default, at most 120) for the result.
 
 **Install them.** `trellis install --agents claude,codex --hooks grade` adds both hooks for Claude Code and Codex (a bare `--hooks` adds the events hook too), and `--fail-on new` makes them blocking. It previews the change and asks first; `trellis uninstall` removes them and `trellis doctor` checks them. See [Set up coding agents](agent-install.md#hooks).
 
-**Claude Code by hand.** Add both hooks to `.claude/settings.json` in your repository. Keep the `# trellis:grade` marker at the end of each command: it is how `trellis install`, `uninstall` and `doctor` find them.
+**Subagents (Claude Code).** The same command also runs from Claude Code's `SubagentStart` and `SubagentStop` hooks, which `trellis install` adds too. Each subagent's turn runs from its start to its stop, keyed by its `agent_id`, and its report goes to the subagent, which can fix what it added. Subagents working in the same checkout can't be told apart: each one's report covers every edit made in that checkout while it ran, and the main agent's `Stop` covers them all again. Claude Code says a subagent starts in the main conversation's working directory, and doesn't say that a subagent with `isolation: worktree` reports its worktree to hooks, so such a subagent may be graded in the main checkout rather than its own worktree, or get "no turn baseline".
+
+**Claude Code by hand.** Add the hooks to `.claude/settings.json` in your repository. Keep the `# trellis:grade` marker at the end of each command: it is how `trellis install`, `uninstall` and `doctor` find them.
 
 ```json
 {
@@ -448,6 +451,28 @@ The hook reads the checkout from the hook input's `cwd`, so it follows an agent 
       }
     ],
     "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
       {
         "hooks": [
           {
@@ -501,7 +526,7 @@ Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trell
 }
 ```
 
-Keep each hook's `timeout` above the hook's own bound: 2 seconds for the prompt hook, and `--wait-secs` for the stop hook, plus some margin. `trellis install` writes 10 and 45 seconds.
+Keep each hook's `timeout` above the hook's own bound: 2 seconds for the prompt and subagent-start hooks, and `--wait-secs` for the stop hooks, plus some margin. `trellis install` writes 10 and 45 seconds.
 
 Agents can use `trellis_rules_check` and `trellis_rules_explain`, and the `trellis_propose_rules` MCP prompt drafts apps and layers for you to review. See the [rules reference](rules.md) for exceptions and external package rules.
 

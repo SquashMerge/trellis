@@ -1,5 +1,5 @@
-//! `trellis hook grade` (#1375): run by a client's prompt and stop hooks, it grades each agent
-//! turn against the rules. The prompt hook records the turn's baseline in the daemon and prints
+//! `trellis hook grade` (#1375): run by a client's prompt and stop hooks, and by Claude Code's
+//! subagent start and stop hooks, it grades each agent turn against the rules. The prompt hook records the turn's baseline in the daemon and prints
 //! nothing; the stop hook diffs the settled head with it and prints the client's hook JSON, or
 //! nothing when the turn changed no deviation. It never starts the daemon, one deadline covers
 //! its connect, request and reply, and it exits 0 whatever happens: a turn is never failed
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use trellis::daemon::{
     client,
-    hook_turn::{self as turn, BEGIN_BOUND, Client, FailOn, HookInput, Phase, Reason, TurnArgs},
+    hook_turn::{self as turn, Client, FailOn, HookInput, Phase, Reason, TurnArgs},
 };
 use trellis::store::topology::WorkspaceIdentity;
 
@@ -79,7 +79,7 @@ fn exchange(root: String, args: &TurnArgs, deadline: Instant) -> Value {
 }
 
 /// The outcome of this hook run, and the hook event it answers.
-fn outcome(args: &HookGradeArgs, wait: Duration) -> (Option<Phase>, String, Value) {
+fn outcome(args: &HookGradeArgs, client: Client, wait: Duration) -> (Option<Phase>, String, Value) {
     let started = Instant::now();
     let Some(input) = turn::read_input(std::io::stdin().lock()) else {
         return (
@@ -88,7 +88,6 @@ fn outcome(args: &HookGradeArgs, wait: Duration) -> (Option<Phase>, String, Valu
             turn::not_checked(Reason::InvalidInput, None),
         );
     };
-    let phase = Phase::of_event(&input.event);
     let invalid = |phase| {
         (
             phase,
@@ -96,27 +95,17 @@ fn outcome(args: &HookGradeArgs, wait: Duration) -> (Option<Phase>, String, Valu
             turn::not_checked(Reason::InvalidInput, None),
         )
     };
-    let Some(phase) = phase else {
+    let Some(turn_args) = turn::turn_args(&input, client, wait) else {
         return invalid(None);
     };
+    let phase = turn_args.phase;
     let Some(root) = checkout(&input, args.workspace.as_deref()) else {
         return invalid(Some(phase));
-    };
-    let wait = match phase {
-        Phase::Begin => BEGIN_BOUND,
-        Phase::Grade => wait,
-    };
-    let turn_args = TurnArgs {
-        phase,
-        session: input.session.clone(),
-        turn: input.turn.clone(),
-        agent: input.agent.clone(),
-        wait,
     };
     (
         Some(phase),
         input.event.clone(),
-        exchange(root, &turn_args, started + wait),
+        exchange(root, &turn_args, started + turn_args.wait),
     )
 }
 
@@ -130,7 +119,7 @@ pub(crate) fn hook_grade(args: &HookGradeArgs) {
         "new" => FailOn::New,
         _ => FailOn::None,
     };
-    let (phase, event, mut outcome) = outcome(args, Duration::from_secs(args.wait_secs));
+    let (phase, event, mut outcome) = outcome(args, client, Duration::from_secs(args.wait_secs));
     // Begin prints nothing, whatever happened: grade then reports `no_baseline`.
     let output = (phase != Some(Phase::Begin))
         .then(|| turn::envelope(&outcome, client, fail_on, &event, args.wait_secs))
