@@ -3,7 +3,7 @@
 - **Issue:** [#1576](https://github.com/SquashMerge/trellis/issues/1576)
 - **Owner ruling:** update the diagram contracts to the palette in use, the SquashMerge colours (owner ruling 2026-12-06, recorded on [#1576](https://github.com/SquashMerge/trellis/issues/1576))
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-06 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-06 palette ruling (update the docs to the palette in use, the SquashMerge colours), recorded on [#1576](https://github.com/SquashMerge/trellis/issues/1576).
 - **Amends:** [Quieter diagram defaults](../../quiet-diagram-contract.md#quieter-diagram-defaults)
 
 The rule "Keep charcoal/flameorange/localfont theme, 13px+ primarylabels, contained mobile
