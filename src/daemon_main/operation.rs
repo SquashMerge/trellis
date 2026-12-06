@@ -22,6 +22,7 @@ pub(super) enum Operation {
     SemanticImport,
     Metrics,
     RulesCheck,
+    RulesExplain,
     RulesDiff,
     RulesFor,
     References,
@@ -133,6 +134,7 @@ impl Operation {
             "semantic_import" => Self::SemanticImport,
             "metrics" => Self::Metrics,
             "rules_check" => Self::RulesCheck,
+            "rules_explain" => Self::RulesExplain,
             "rules_diff" => Self::RulesDiff,
             "rules_for" => Self::RulesFor,
             "references" => Self::References,
@@ -208,17 +210,19 @@ impl Operation {
             ),
             // A rules check or references read can wait for the revision's
             // architecture core (#556).
-            Self::RulesCheck | Self::RulesDiff | Self::References => Route::Read(
-                Checkout,
-                ReadPolicy {
-                    budget: Fixed(CLI_ARCHITECTURE_WAIT),
-                    read_scope: true,
-                    marker: Publish,
-                    awaits_first_head: true,
-                    replayable: true,
-                    reply: Chunked,
-                },
-            ),
+            Self::RulesCheck | Self::RulesExplain | Self::RulesDiff | Self::References => {
+                Route::Read(
+                    Checkout,
+                    ReadPolicy {
+                        budget: Fixed(CLI_ARCHITECTURE_WAIT),
+                        read_scope: true,
+                        marker: Publish,
+                        awaits_first_head: true,
+                        replayable: true,
+                        reply: Chunked,
+                    },
+                )
+            }
             // A plan reads the head's native basis, so it waits for a head as the reads do,
             // including an index recreated after an upgrade (#1324).
             Self::ProducerPlan => Route::Read(
@@ -296,6 +300,7 @@ mod operation_policy_tests {
         "semantic_import",
         "metrics",
         "rules_check",
+        "rules_explain",
         "rules_diff",
         "rules_for",
         "references",
@@ -331,6 +336,7 @@ mod operation_policy_tests {
                 | "semantic_import"
                 | "metrics"
                 | "rules_check"
+                | "rules_explain"
                 | "rules_diff"
                 | "rules_for"
                 | "references"
@@ -347,7 +353,10 @@ mod operation_policy_tests {
         };
         let budget = if operation == "metrics" {
             ReadBudget::MetricsWork
-        } else if matches!(operation, "rules_check" | "rules_diff" | "references") {
+        } else if matches!(
+            operation,
+            "rules_check" | "rules_explain" | "rules_diff" | "references"
+        ) {
             ReadBudget::Fixed(Duration::from_secs(30))
         } else if operation == "settled_for_tests" {
             ReadBudget::Fixed(trellis::testing::HANG_BACKSTOP)
@@ -361,6 +370,7 @@ mod operation_policy_tests {
                 | "query"
                 | "metrics"
                 | "rules_check"
+                | "rules_explain"
                 | "rules_diff"
                 | "rules_for"
                 | "references"
@@ -383,6 +393,7 @@ mod operation_policy_tests {
                 | "query"
                 | "metrics"
                 | "rules_check"
+                | "rules_explain"
                 | "rules_diff"
                 | "rules_for"
                 | "references"

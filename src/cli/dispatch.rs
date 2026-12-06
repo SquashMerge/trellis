@@ -93,6 +93,30 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
             true,
         ),
         Command::Rules(RulesArgs {
+            command: RulesCommand::Explain(args),
+        }) => call(
+            "rules_explain",
+            &args.workspace,
+            {
+                let mut arguments = architecture_cli_arguments(args.pin.as_deref(), &[], None)?;
+                arguments.as_object_mut().unwrap().remove("paths");
+                arguments["rule"] = serde_json::json!(args.rule);
+                arguments["target"] = serde_json::from_str(&args.target)
+                    .context("invalid_argument: --target must be JSON")?;
+                if let Some(destination) = &args.destination {
+                    arguments["destination"] = serde_json::from_str(destination)
+                        .context("invalid_argument: --destination must be JSON")?;
+                }
+                arguments["limit"] = serde_json::json!(args.limit);
+                let mut validation = arguments.clone();
+                validation["schemaVersion"] = serde_json::json!(1);
+                trellis::mcp::tools::validate("trellis_rules_explain", Some(&validation))
+                    .map_err(|_| anyhow::anyhow!("invalid_argument: rules explain arguments"))?;
+                arguments
+            },
+            true,
+        ),
+        Command::Rules(RulesArgs {
             command: RulesCommand::Check(args),
         }) => call(
             "rules_check",
@@ -404,6 +428,8 @@ fn read_patch(source: &str) -> Result<String> {
 /// Prints the daemon's reply for `command` and turns a reported failure into
 /// the command's error.
 pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) -> Result<()> {
+    let projected = rules_cli_output(command, value);
+    let value = projected.as_ref();
     match command {
         Command::Metrics(args) if !args.json => print_metrics_text(value),
         _ => print_json(value)?,
@@ -439,6 +465,27 @@ pub(crate) fn report_cli_result(command: &Command, value: &serde_json::Value) ->
         Command::References(_) => report_architecture_error(value),
         _ => Ok(()),
     }
+}
+
+fn rules_cli_output<'a>(
+    command: &Command,
+    value: &'a serde_json::Value,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    let compact = matches!(command, Command::Rules(RulesArgs { command: RulesCommand::Check(args) }) if args.format == "compact")
+        || matches!(command, Command::Rules(RulesArgs { command: RulesCommand::Explain(args) }) if args.format == "compact");
+    if compact {
+        std::borrow::Cow::Owned(compact_rules_result(value))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+fn compact_rules_result(value: &serde_json::Value) -> serde_json::Value {
+    let mut value = value.clone();
+    if let Some(payload) = value.get_mut("payload") {
+        trellis::rules::output::compact_evidence(payload);
+    }
+    value
 }
 
 fn print_metrics_text(value: &serde_json::Value) {
@@ -547,4 +594,75 @@ fn cli_pin(pin: &str) -> Result<serde_json::Value> {
     }))
     .context("invalid_argument: pin")?;
     Ok(serde_json::to_value(pin)?)
+}
+
+#[cfg(test)]
+mod compact_rules_tests {
+    use super::*;
+    use clap::Parser;
+    use serde_json::json;
+
+    #[test]
+    fn compact_rules_cli_formats_and_explain_dispatch() {
+        for operation in ["check", "explain"] {
+            for format in [None, Some("json"), Some("compact")] {
+                let mut argv = vec!["trellis", "rules", operation];
+                if operation == "explain" {
+                    argv.extend(["--rule", "layers", "--target",
+                        r#"{"sourceSetId":"s","language":"rust","path":"src/a.rs","sid":"sid:v1:00000000000000000000000000000001"}"#]);
+                }
+                if let Some(format) = format {
+                    argv.extend(["--format", format]);
+                }
+                let cli = crate::Cli::try_parse_from(argv).unwrap();
+                let call = cli_call(&cli.command).unwrap();
+                assert_eq!(call.operation, format!("rules_{operation}"));
+                let full = json!({"payload":{"instances":[{"evidence":[
+                    {"kind":"call","spelling":"f()","revisionId":"r"}]}]}});
+                let projected = rules_cli_output(&cli.command, &full);
+                let expected = if format == Some("compact") {
+                    compact_rules_result(&full)
+                } else {
+                    full.clone()
+                };
+                assert_eq!(projected.as_ref(), &expected);
+                assert!(
+                    call.payload.get("compact").is_none(),
+                    "presentation stays local"
+                );
+                if operation == "explain" {
+                    assert_eq!(call.payload["rule"], "layers");
+                    assert_eq!(call.payload["limit"], 5);
+                    assert_eq!(call.payload["target"]["path"], "src/a.rs");
+                }
+            }
+        }
+        let value = json!({"payload":{"counts":{"deviates":1},"instances":[
+            {"evidence":[{"kind":"call","spelling":"f()","revisionId":"r","provenanceId":"p"},
+                {"kind":"declaration","range":{"start":1,"end":2},"revisionId":"r"}],
+             "constraints":[{"evidence":[{"kind":"call","provenanceId":"p"}]}]}]}});
+        let compact = compact_rules_result(&value);
+        let mut expected = value.clone();
+        trellis::rules::output::compact_evidence(&mut expected["payload"]);
+        assert_eq!(compact, expected);
+        assert!(
+            value["payload"]["instances"][0]["evidence"][0]
+                .get("revisionId")
+                .is_some()
+        );
+        assert!(
+            compact["payload"]["instances"][0]["evidence"][0]
+                .get("revisionId")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn compact_rules_cli_explain_rejects_invalid_identity() {
+        let cli = crate::Cli::try_parse_from([
+            "trellis", "rules", "explain", "--rule", "layers", "--target", "{}",
+        ])
+        .unwrap();
+        assert!(cli_call(&cli.command).is_err());
+    }
 }

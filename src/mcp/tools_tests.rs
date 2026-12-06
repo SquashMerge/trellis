@@ -821,8 +821,8 @@ fn call_tools_bound_the_explicit_semantic_producer() {
         }
     }
 }
-/// #528, #715: `compact` is an optional boolean on the call tools and on find and
-/// search (query and lookup-key find alike); other tools reject it.
+/// `compact` is an optional boolean on call, symbol and rules check/explain tools
+/// (query and lookup-key find alike); unsupported tools still reject it.
 #[test]
 fn compact_is_a_closed_boolean_on_the_call_and_symbol_tools() {
     let lookup = json!({"schemaVersion":1,"lookupKey":"src/a.rs::a"});
@@ -833,6 +833,8 @@ fn compact_is_a_closed_boolean_on_the_call_and_symbol_tools() {
         ("trellis_find_symbols", good("trellis_find_symbols")),
         ("trellis_find_symbols", lookup),
         ("trellis_search_symbols", good("trellis_search_symbols")),
+        ("trellis_rules_check", good("trellis_rules_check")),
+        ("trellis_rules_explain", good("trellis_rules_explain")),
     ] {
         let mut valid = base;
         for compact in [json!(true), json!(false)] {
