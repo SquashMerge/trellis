@@ -39,7 +39,9 @@ emission equals that target's CLI byte for byte.
   `driverSha256` names only targets whose binary passed this full harness on that target; the
   release jobs' fixture harness alone does not qualify a target, so an unpinned target keeps
   `rust-analyzer scip`. The full result is checked in as
-  `tools/resident-ra/qualification-<tag>.json`. On the
+  `tools/resident-ra/qualification-<tag>.json`. A re-emitted document passes on byte equality,
+  or else on admitted-evidence equality, which compares every field Decision 0002 digests, each
+  symbol's relationships included (harness version 3, #1545). On the
   Trellis checkout each `build.rs` input (about 90 documents) restarts the driver once, so the
   run takes several hours: give the heavy lease a long timeout.
 

@@ -1226,6 +1226,23 @@ impl DaemonState {
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
         let built =
             self.architecture_verified((pin, config.as_ref()), built, &mut check, &mut record);
+        // #1562: the whole checkout's app assignment is part of what the owner publishes. A
+        // read that assigns apps (endpoints, describe, an `app` filter) then takes it from
+        // the core, and never projects and evaluates the whole checkout inside its own
+        // deadline. A failure the revision repeats is kept with the core, as a read got it.
+        // Any other failure but a stopped build leaves the core as it was, and a read
+        // computes the assignment as before.
+        let built = built.and_then(|core| {
+            owner.hook("architecture_apps");
+            match crate::store::EvidenceResponse::app_assignment_at(
+                config.as_ref(),
+                &core,
+                &mut check,
+            ) {
+                Err(error) if cancelled(&error) => Err(error),
+                _ => Ok(core),
+            }
+        });
         owner.hook("architecture_build_finished");
         // Hooks can order a publication or retirement here too. Nothing checked before
         // the hook proves this operation is still current afterwards.

@@ -1,0 +1,1 @@
+VERSION_TEXT = "1.0"

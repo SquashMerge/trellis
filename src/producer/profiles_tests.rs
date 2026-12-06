@@ -331,6 +331,13 @@ fn python_restricted_runs_no_interpreter_and_reads_no_environment() {
     let rules = profiles::rules(&row);
     assert_eq!(rules.omit[0].path, "pyproject.toml");
     assert_eq!(rules.omit[1].path, "pyrightconfig.json");
+    // #1508: the other configs that can name an interpreter or search paths, now captured.
+    let omitted: Vec<&str> = rules.omit.iter().map(|omission| &*omission.path).collect();
+    assert_eq!(
+        omitted[2..],
+        ["pyrefly.toml", ".pyrefly.toml", "mypy.ini"],
+        "pytest's configs are supplied in both profiles"
+    );
     assert_eq!(rules.generated.len(), 1);
     assert_eq!(rules.generated[0].path, "worktree/pyproject.toml");
     assert_eq!(rules.generated[0].bytes, profiles::PYREFLY_PROJECT_CONFIG);

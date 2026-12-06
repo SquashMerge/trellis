@@ -49,6 +49,9 @@ struct Cli {
 enum Command {
     #[command(hide = true)]
     GitRead(GitReadArgs),
+    /// The resident scip-java driver a resident server runs (#1547); not for direct use.
+    #[command(hide = true, name = "resident-java-driver")]
+    ResidentJavaDriver(ResidentJavaDriverArgs),
     /// Export fixture snapshots through the real native extractor (test-support build only).
     #[cfg(feature = "test-support")]
     NativeCapture(NativeCaptureArgs),
@@ -343,6 +346,21 @@ struct ReferencesArgs {
     paths: Vec<String>,
     #[arg(long, default_value_t = 5)]
     limit: usize,
+}
+#[derive(Args)]
+struct ResidentJavaDriverArgs {
+    #[arg(long)]
+    driver_sha256: String,
+    #[arg(long)]
+    launcher: PathBuf,
+    #[arg(long)]
+    build: PathBuf,
+    #[arg(long)]
+    server: PathBuf,
+    #[arg(long = "exclude-task")]
+    exclude_tasks: Vec<String>,
+    #[arg(long)]
+    memory_bytes: u64,
 }
 #[derive(Args)]
 struct GitReadArgs {
@@ -646,6 +664,16 @@ async fn main() -> Result<()> {
         trellis::git_status::write_child_response(&args.root, &args.mode, args.path.as_deref())?;
         return Ok(());
     }
+    if let Command::ResidentJavaDriver(args) = command {
+        return trellis::producer::java_driver::main(trellis::producer::java_driver::Config {
+            driver_sha256: args.driver_sha256,
+            launcher: args.launcher,
+            build: args.build,
+            server: args.server,
+            exclude_tasks: args.exclude_tasks,
+            memory_bytes: args.memory_bytes,
+        });
+    }
     if matches!(&command, Command::Index(_) | Command::Serve(_)) {
         trellis::capture::pin_running_executable()?;
     }
@@ -696,7 +724,10 @@ async fn main() -> Result<()> {
                 &args.mode,
             )?)?;
         }
-        Command::Daemon(_) | Command::Serve(_) | Command::GitRead(_) => unreachable!(),
+        Command::Daemon(_)
+        | Command::Serve(_)
+        | Command::GitRead(_)
+        | Command::ResidentJavaDriver(_) => unreachable!(),
         #[cfg(feature = "test-support")]
         command @ Command::TestSettled(_) => dispatch_cli(&command)?,
         Command::Mcp(args) => {

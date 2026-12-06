@@ -22,6 +22,7 @@ pub mod exec;
 pub mod failure;
 pub mod import;
 pub mod install;
+pub mod java_driver;
 pub mod pickup;
 pub mod pickup_watch;
 pub mod plan;

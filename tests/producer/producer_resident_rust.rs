@@ -19,6 +19,18 @@ use crate::support::{self, state_dir};
 /// A daemon whose stub speaks rust-analyzer's driver protocol, with `hooks` armed and `extra`
 /// in its environment. The stub binary itself stands in for the installed driver binary.
 fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
+    native_world("rust", "TRELLIS_TEST_RA_DRIVER", hooks, extra)
+}
+
+/// A daemon whose stub speaks the native driver protocol `kind` names
+/// (`TRELLIS_TEST_RESIDENT_DRIVER`), with the stub binary as the driver `variable` names, unless
+/// `extra` names another.
+pub(crate) fn native_world(
+    kind: &str,
+    variable: &str,
+    hooks: &[&'static str],
+    extra: &[(&str, &str)],
+) -> World {
     let hooks: Vec<(&str, &str)> = hooks
         .iter()
         .map(|hook| match *hook {
@@ -32,20 +44,17 @@ fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
     let mut env = vec![
         (trellis::testing::NATIVE_WATCHER_ENV, "on"),
         (name.as_str(), value.as_str()),
-        ("TRELLIS_TEST_RESIDENT_DRIVER", "rust"),
+        ("TRELLIS_TEST_RESIDENT_DRIVER", kind),
     ];
-    if !extra
-        .iter()
-        .any(|(name, _)| *name == "TRELLIS_TEST_RA_DRIVER")
-    {
-        env.push(("TRELLIS_TEST_RA_DRIVER", driver.as_str()));
+    if !extra.iter().any(|(name, _)| *name == variable) {
+        env.push((variable, driver.as_str()));
     }
     env.extend_from_slice(extra);
     World::with_env(&hooks, &env)
 }
 
 /// A delta artifact for the published head that re-emits `paths`.
-fn delta_artifact_of(world: &World, paths: &[&str]) -> std::path::PathBuf {
+pub(crate) fn delta_artifact_of(world: &World, paths: &[&str]) -> std::path::PathBuf {
     use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
     let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
     let docs: Vec<DocSpec> = paths
@@ -66,14 +75,14 @@ fn delta_artifact_of(world: &World, paths: &[&str]) -> std::path::PathBuf {
     file
 }
 
-fn opted_in(world: &World) {
+pub(crate) fn opted_in(world: &World) {
     approve(world, &[PRESLOT, USE, USED]);
     mode(world, None, json!({}));
     support::enable_auto(&world.checkout.root, STUB, "resident = true");
 }
 
 /// A first use that emits a full artifact, ended.
-fn first_full_use(world: &World) -> Value {
+pub(crate) fn first_full_use(world: &World) -> Value {
     edit(world, "javascript/u00000.js", "function first() { g(); }\n");
     world.wait_hook(USE);
     let full = world.artifact(|_| {});

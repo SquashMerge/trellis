@@ -15,7 +15,13 @@
 
    *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md).*
 
+   *Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md).*
+
+   *Amended by [#1545: the delta harness compares relationships](../../amendments/0017-conformance-corpus-storage-and-producers/1545-harness-relationships.md).*
+
    *Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md).*
+
+   *Amended by [#1547: scip-java's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1547-java-delta-mode-pin.md).*
 
    *Amended by [#1528: trusted scip-java runs in the real checkout](../../amendments/local-topology/1528-trusted-java-in-checkout.md).*
 
@@ -80,6 +86,10 @@ A re-pin edits only the profile. The policy and cohort files are ratified Stage 
 *Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md): the closed shape accepts an optional `deltaMode`.*
 
 *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md): rust-analyzer's `deltaMode` names a driver hash per target.*
+
+*Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md): Pyrefly's `deltaMode` names a driver hash per target.*
+
+*Amended by [#1547: scip-java's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1547-java-delta-mode-pin.md): scip-java's `deltaMode` names its driver and the pinned launcher.*
 
 ## Amendment 3 (2026-10-23): production native captures
 
