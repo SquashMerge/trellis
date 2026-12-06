@@ -1,19 +1,17 @@
 # Design: nested Cargo workspaces as separate apps (#1569)
 
-**Status: proposed design, for owner review.** No product code is in this change. The
-proposed contract text is in three amendment files, each marked *proposed*:
+**Status: proposed design, revised to the owner's answers of 2026-12-06.** No product code
+is in this change. The proposed contract text is in three amendment files, each marked
+*proposed*:
 
-- [nested workspace roots are proved](../amendments/rules/1569-nested-workspace-roots.md)
-  (ruling 1);
-- [a nested workspace is an app](../amendments/rules/1569-nested-workspace-apps.md)
-  (ruling 2);
-- [a nested app's own rules file](../amendments/rules/1569-nested-rules-files.md)
-  (ruling 3).
+- [nested workspace roots are proved, and a declared dependency binds across workspaces](../amendments/rules/1569-nested-workspace-roots.md);
+- [a nested workspace is an app](../amendments/rules/1569-nested-workspace-apps.md);
+- [a nested app's own rules file](../amendments/rules/1569-nested-rules-files.md).
 
 ## The owner's rulings (2026-12-06)
 
-Recorded on [#1569](https://github.com/SquashMerge/trellis/issues/1569). They bind this
-design.
+**The four rulings**, recorded in
+[this comment on #1569](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068):
 
 1. A nested workspace root is proved from its own manifest.
 2. Treat a nested workspace as a separate app, the way Trellis already treats the
@@ -26,6 +24,28 @@ design.
 3. A nested app may carry its own `.trellis/rules.toml`, which gives it its own layers
    (several, if it declares them); without one it is its own single layer.
 4. Trellis's own nested apps should get rules files.
+
+**The answers to this note's six open questions**, recorded in
+[this comment on #1569](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392).
+They refine the rulings above; answer 1 replaces the reading of ruling 2 that the first
+draft of this note took.
+
+1. Cross-boundary code references: code references CAN resolve across the boundary when the
+   outer workspace, or any sibling workspace, declares a dependency on the other. The
+   earlier "API calls only" ruling was not meant to forbid that. It meant: when no
+   dependency is declared (as in Trellis itself), there are no direct code references to
+   resolve, and Trellis must still find API interactions (e.g. HTTP) between the apps. So:
+   declared dependency → resolve the references (and judge them under the rules as a
+   reference between two apps); no declared dependency → no code resolution across, API
+   interactions still found.
+2. One app per nested workspace, unless its own rules.toml defines multiple apps; then
+   those.
+3. A nested package with no `[workspace]` table: left out of this change.
+4. The root rules file may absorb a nested workspace (hidden layer or authored app), as
+   recommended.
+5. A nested rules file may contain whatever a rules.toml can contain: layers, apps,
+   policies, exceptions, everything. Not layers only.
+6. Naming `<root>:<name>` and `<root>` for the implicit layer: accepted.
 
 ## The problem
 
@@ -85,20 +105,25 @@ Two ratified amendments extend it:
 `docs/semantic-evidence/decisions/` do not state the member rule. The module comment at the
 top of `src/references/cargo_workspace.rs` repeats it.
 
-The sentences an amendment must change:
+The sentences the amendments change:
 
 | Where | Sentence | Change |
 | --- | --- | --- |
 | `rules.md`, "What a reference means" | "the members are the retained nested `Cargo.toml` directories that the captured root `[workspace] members` literal paths and simple globs match and `exclude` does not, plus the root package" | Holds for each workspace root, not only the checkout's. |
-| same | "inherits a root `[workspace.dependencies]` `path` with `workspace = true`" | The root is the member's own workspace root. |
-| same | "a path dependency outside the members prove nothing and remain unknown" | Unchanged, and now also says: a path dependency into another workspace binds no name. |
+| same | "inherits a root `[workspace.dependencies]` `path` with `workspace = true`" | The root is the declaring member's own workspace root. |
+| same | "names another member's library root when a `[dependencies]` or `[dev-dependencies]` entry ... has a `path` ... that is that member's directory" | Also a proved package of another workspace. |
+| same | "a path dependency outside the members prove nothing and remain unknown" | Only a path dependency on a directory with no proved package. |
 | #1265, "Which crates bind packages" | "implicit path-dependency members and nested packages outside the members" stay unknown | A nested workspace root and its members are proved. Other nested packages still are not. |
-| #1265, "Inheritance" | "takes the root manifest's `[workspace.dependencies]` entry" | The member's own workspace root's entry. |
+| #1265, "Inheritance" | "takes the root manifest's `[workspace.dependencies]` entry" | The declaring member's own workspace root's entry. |
 | `rules.md`, "Amendment (#783)" | "A nested Cargo package that is not a workspace member is not detected." | A nested workspace root is detected as an app. |
 | `rules.md`, "Implementation notes (#784)", outcome table | "Nested `Cargo.toml` that is not a workspace member: no app; never parsed for identity" | A nested workspace root is an app; other nested non-members are unchanged. |
-| `rules.md`, "Amendment (#783)", the detected-apps table | "Two or more: every ordered layer names its app" | Counts the apps the root rules file governs, not nested apps. |
-| `rules.md`, "Start with reviewed layers" | "Path assignment uses the most specific matching patterns" | The root file's layer paths stop at a nested app's root. |
+| `rules.md`, "Amendment (#783)", the detected-apps table | "Two or more: every ordered layer names its app" | Counts the apps of the rules file's own scope. |
+| `rules.md`, "Start with reviewed layers" | "Path assignment uses the most specific matching patterns" | A file's layer paths stop at a nested app's root. |
 | `rules.md`, "One code snapshot, separately identified configuration" | "The one current-file exception is root `.trellis/rules.toml`" | Also each nested app's own file. |
+| `rules.md`, "Roles and constraints" | "The closed top-level keys are ..." | The same keys in a nested file, each scoped to its root. |
+| `rules.md`, "Amendment (#988)" | "The key applies to the whole checkout, not to one app" | It applies to the declaring file's scope. |
+| `rules.md`, "Amendment (#1131)" | `may_use` lists "layer names of that app" | Another file's apps and layers are named by their reported names. |
+| #1267, "Scope" | "Layer assignment is checkout-wide" | Each file assigns the files of its own scope. |
 
 ### How apps exist today
 
@@ -199,65 +224,168 @@ resource-rule site only when its crate is proved
 
 ## The proposed model
 
-**Proof (ruling 1).**
+Terms used below. The **root file** is the checkout's `.trellis/rules.toml`. A **nested
+app** is a nested Cargo workspace that the file above it has not absorbed. A **nested file**
+is `<root>/.trellis/rules.toml` at a nested app's root. A file's **scope** is the set of
+indexed files it governs. A **reported name** is how a layer, authored app or rule ID of a
+nested file appears in results and in another file: `<root>:<name>`.
 
-1. A *workspace root* is the checkout's root `Cargo.toml`, as today, or a retained nested
-   `Cargo.toml` that has a `[workspace]` table. A manifest with that table is a workspace
-   root to Cargo wherever it sits, so the manifest alone proves it. No rules file is
-   consulted.
-2. Each workspace root gets the #772 and #1265 model unchanged, with its own directory as
-   the base: its package when it has `[package]`, its `members` and `exclude` matched
-   against the retained manifests below it, and its `[workspace.dependencies]` and
-   `[workspace.package]` for what its members inherit. A manifest belongs to the nearest
-   workspace root above it that claims it. A nested root is never a member of another
-   workspace.
-3. What proves nothing is unchanged and still decided across the whole source set: one
-   root file that two retained packages name, a target directory another package discovers
-   in, an absolute target path, a duplicate package name within one workspace.
+### Proof and resolution (ruling 1, answers 1 and 3)
 
-**Boundary (ruling 2).**
+1. **Workspace roots.** A workspace root is the checkout's root `Cargo.toml`, as today, or
+   a retained nested `Cargo.toml` that has a `[workspace]` table. Cargo treats a manifest
+   with that table as a workspace root wherever it sits, so the manifest alone proves it.
+   No rules file is consulted. A nested package with no `[workspace]` table is not a root
+   (answer 3).
+2. **Each root has the #772 and #1265 model**, with its own directory as the base: its
+   package when it has `[package]`, its `members` and `exclude` matched against the
+   retained manifests below it, and its `[workspace.dependencies]` and `[workspace.package]`
+   for what its members inherit. A manifest is a member of the nearest root above it that
+   claims it. A nested root is a member of no other workspace. What proves nothing is
+   unchanged and still decided over the whole source set: a root file two packages name, a
+   target directory another package discovers in, an absolute target path.
+3. **A declared dependency binds across workspaces.** A `path` dependency binds its name
+   to the target's library root when the target directory holds a proved package of *any*
+   workspace of the source set, not only the declaring member's own. Cargo accepts such a
+   dependency in both directions between an outer package and a nested workspace (checked
+   with `cargo metadata`, Cargo 1.98.1). The rule is #772's member binding with the "same
+   workspace" condition removed, and nothing else changes:
 
-4. No name binds across a workspace boundary. A `path` dependency whose directory belongs
-   to another workspace binds nothing, as "a path dependency outside the members" does
-   today, so paths through it stay unknown. Cargo itself has no other way to name a crate
-   of another workspace. The #1271 structural site for the declared dependency is unchanged
-   (see open question 1).
-5. A nested workspace root is a detected app of kind `cargo`: one app for the whole nested
-   workspace, with the root manifest's directory as its root and `package.name` as its name
-   (the directory path for a virtual root). It joins the inventory like any detected app, so
-   `trellis_workspace_describe`, the per-app counts, the app filter and the Architecture
-   view list it with no further change.
-6. HTTP interactions across the boundary are found as they are between any two apps: the
-   extraction does not change, and `interfaces::project` already groups by the app whose
-   root contains each end. A nested app in the inventory is enough. A reference in another
-   language that does resolve across the boundary (a relative JavaScript import, say) is
-   `unknown` with `cross_app` under `$layers`, as between any two apps.
-7. The two existing ways to say "this is not an app" keep working and are how the root
-   file absorbs a nested workspace: a hidden layer that selects its manifest (#783), or an
-   authored app whose root is at or above it (#794). An absorbed nested workspace is plain
-   files of the root file's layers. Its proof (1 to 3) does not depend on this.
+   | Question | Answer |
+   | --- | --- |
+   | What is proved | Two manifests: the entry in the declaring package's own manifest, and the target directory's own manifest, which its own workspace's model must prove (a root package or a member, with a library root it owns alone). |
+   | Which tables | `[dependencies]` and `[dev-dependencies]`, also under `[target.*]`, as #1265. Build tables bind nothing in lib and bin sources. |
+   | The bound name | The entry's key when it has `package = "..."`, otherwise the target's crate name (`[lib] name`, else its package name with `-` as `_`), from the target's manifest. |
+   | The package check | The entry's `package`, or its key, must be the target manifest's `package.name`. |
+   | `workspace = true` | Inherits from the **declaring** member's own workspace root's `[workspace.dependencies]`, with that entry's `path` and `package`. The target's workspace tables are never read for the binding. |
+   | Features, `optional`, target `cfg` | Not read on either side, as today: they do not prove activation and do not stop the binding. |
+   | Editions | Each side's own. Paths in the declaring crate are read under its edition proof, and paths inside the target under the target's. |
+   | Visibility | Only `pub` items are visible through the name, as for a member. |
+   | The #1271 structural site | Unchanged. It was already reported for a dependency outside the members. |
 
-**Rules (ruling 3).**
+4. **A dependency whose target is not proved binds nothing.** That covers a target
+   directory with no retained manifest (the Pyrefly driver's `vendor/` crates), a manifest
+   that does not parse, a nested package with no `[workspace]` table that no root claims,
+   a package whose library root is not owned alone, and a workspace whose own proof fails.
+   The name is then bound but unproved, so a path through it is unknown, as "a path
+   dependency outside the members" is today. It is never read as an external package, and
+   one name bound to two identities is still `rust_dependency_conflict`.
+5. **No declared dependency, no code resolution across.** Nothing else binds a name across
+   a workspace boundary. Cargo offers no other way to name a crate of another workspace.
 
-8. A nested app's root is a boundary for layer assignment. The root file's layer `paths`
-   never assign a file under it, and the root file cannot name a nested app in `app`,
-   `apps` or `may_use`. Nested apps do not count toward the root file's "two or more apps,
-   so every ordered layer names its app" rule, so a single-app checkout's rules file stays
-   valid when a nested workspace appears.
-9. Without its own rules file, a nested app is one ordered layer that holds every file
-   under its root. With `<root>/.trellis/rules.toml`, that file declares the app's layers:
-   `version` and `[layers.<name>]` only, with `paths` relative to the nested root, in an
-   order space of its own. A file under the root that none of them selects is unassigned,
-   as in any rules file.
-10. Nested layers are reported beside the root file's as `<root>:<name>` (the single
-    implicit layer is `<root>`), in the same `sourceLayer`, `destinationLayer` and layer
-    inventory fields. The root file's checkout-wide policy that does not go through a layer
-    (`[layer_policy]`, `[external_policy]`, `test_features`, path-glob sources, exceptions by
-    file pair) applies to nested files as to any file.
+Resolution stays blind to apps and rules: 1 to 5 hold whether or not the nested workspace
+is an app.
+
+### Apps and the boundary (ruling 2, answers 2 and 4)
+
+6. **A nested workspace root detects one app** of kind `cargo` for its whole workspace,
+   with its directory as root and `package.name` as name (the directory for a virtual
+   root), with or without a binary. Inside it, no other manifest detects an app: its
+   members do not, and a `package.json` under it does not. It is split only by `[apps]`
+   tables in its own rules file (answer 2).
+7. **The file above may absorb it** (answer 4): a hidden layer of that file selects its
+   manifest (#783), or an authored app of that file has a root at or above it (#794). An
+   absorbed nested workspace is plain files of that file's scope, and its own rules file is
+   not read. Proof and resolution do not depend on this.
+8. **Scopes.** Every indexed file is governed by exactly one rules file: that of the
+   innermost nested app whose root contains it, else the root file. A nested app with no
+   file of its own is one implicit ordered layer, `<root>`, and nothing else.
+9. **A reference between two apps** is judged as between any two apps today. Under
+   `$layers` it is `unknown` with `cross_app`, unless the source's app declares `may_use`
+   of the destination's app, when it conforms or deviates (#1131). An access rule that
+   protects the destination layer judges it. This holds for a reference resolved through a
+   declared dependency (3) and for one another language resolves.
+10. **API interactions** need no extraction change. A nested app is in the inventory, so
+    `interfaces::project` pairs it with other apps and `trellis_endpoints` takes it as
+    `app`.
+
+### A nested rules file (ruling 3, answers 5 and 6)
+
+11. **A nested file is a complete rules file for its scope.** It takes every key the root
+    file takes. Every path and glob in it is relative to its root and cannot leave it.
+    Every name in it is local. What it declares assigns, selects and judges the files of
+    its scope. Nothing is inherited from the root file: a nested scope has its own
+    `[layer_policy]` and `[external_policy]`, or the defaults.
+12. **Two things cross scopes, and only these.** A rule that protects a layer (an access
+    rule with a `{layer}` selector, and `$non_production`) judges every source in the
+    checkout that reaches that layer. And `may_use` names another file's apps and layers
+    by their reported names.
+
+Section by section, for a rules file `F` with root `R` (the root file has `R = .`):
+
+| Key | In `F` |
+| --- | --- |
+| `version` | Required, `1`. |
+| `[layers.<name>]` `paths` | Relative to `R`. They assign files of `F`'s scope only: never a file of a nested app below `R`, whatever they match. Most-specific matching and ambiguity are decided among `F`'s layers. Reported as `<R>:<name>`. |
+| layer `order`, `shared`, `display`, `production` | As today, among `F`'s layers. |
+| layer `app`, `apps` | Name the apps of `F`'s scope. The #783 table of zero, one, or two or more apps counts those apps only. A shared layer that omits `apps` serves every app of the scope. |
+| layer `external` | Assigns an external package to a layer of `F` for edges whose source is in `F`'s scope. |
+| `[layer_policy]` | `peers` and `shared_outbound` apply between `F`'s layers. `unassigned = "forbid"` makes each unassigned production file of `F`'s scope a `$unassigned` instance. |
+| `[external_policy] deny` | Judges external edges whose source is in `F`'s scope. With `declarations = true`, judges the Cargo declarations of the packages whose manifest is in the scope. |
+| `[apps.<name>]` `roots` | Relative to `R`; `.` is `R`. An authored app shadows the scope's detected app at or under its roots (#794), and absorbs a deeper nested workspace there (7). Reported as `<R>:<name>`. |
+| `[apps.<name>]` `may_use` | Declares what an app of `F`'s scope may use. The app key and each layer are looked up among `F`'s own names first, then among every reported name in the checkout. A root-file name is reported bare, so a nested file names the root app as `trellis` and a root layer as `shared`; the root file names a nested layer as `drivers/pyrefly:stream`. |
+| `[roles.<name>]`, `[[rules]]` | Roles select declarations in files of `F`'s scope; `select.paths` are relative to `R`. A rule's instances are those declarations. IDs are reported as `<R>:<id>`. |
+| `[[access_rules]]` selecting `{layer}` | The layer is one of `F`'s. Every observed edge into it is an instance, from any scope (12). A source in another scope is in none of `F`'s layers; `allow_only_from` and `forbid_from` globs are relative to `R`, so the root file's can match a nested source and a nested file's cannot match outside `R`. |
+| `[[access_rules]]` selecting a package, npm scope or endpoint | Judges edges and client calls whose source is in `F`'s scope. |
+| access `within`, `declare_only_in` | The layer's own files; the Cargo declarations of the packages whose manifest is in the scope. |
+| `production = false`, `$non_production` | The layer is one of `F`'s. No production source anywhere in the checkout may reach it (12). A source in a `production = false` layer of any file is exempt. |
+| `[[centralize]]` | Counts the owners among client calls in `F`'s scope. An endpoint with one owner in each of two scopes is not a deviation of either. |
+| `[[exceptions]]` | Paths relative to `R`. The target must be a file of `F`'s scope. A rule ID is one of `F`'s, or `$layers`. |
+| `[interfaces] wrappers` | Shape client calls in files of `F`'s scope; `root` is relative to `R` and `app` is an app of the scope. |
+| `test_features` | The Cargo features that gate test code for reference sites in files of `F`'s scope. A nested workspace has its own features, so this is per file by nature. |
+| `[[specifiers]]` | Map import specifiers for importing files of `F`'s scope; `dir` and `exact` targets are relative to `R`. |
+
+**Precedence.** A source file's layer, policy, roles, wrappers, features and exceptions
+come from the one file that governs it, so two files never set the same thing for it. The
+only rules of another file that can judge a pair are that file's layer-protecting rules
+(12). They add their own instances beside the source file's `$layers` instance, as
+`$layers` and `$external` can both report one edge today; neither overrides the other.
+When the file above absorbs a nested workspace, that file wins: the nested file is not
+read, and the check says so in `limitations`.
+
+**The earlier recommendation that root policy reaches nested files does not survive.**
+With full nested files, two files could set `[layer_policy]`, a deny list or a test feature
+for the same source, and each key would need its own merge rule. One governing file per
+source needs none. The replacement is 11 and 12.
+
+### Decided by the builder, for owner review
+
+The answers leave these choices. Each is the simplest one that is correct; the amendments
+are written to them.
+
+1. **The verdict of a resolved cross-app reference is today's two-app rule**: `cross_app`
+   (unknown, never failing) unless `may_use` is declared; access rules judge it. A declared
+   Cargo dependency is not itself read as permission.
+2. **A dependency on an unproved target binds nothing and is never an external package**,
+   whatever makes the proof fail. Its uses are unknown references.
+3. **The declaring side's workspace supplies inheritance and renames; features are not
+   read.** This is #772 and #1265 unchanged.
+4. **Inside a nested workspace only authored `[apps]` make more apps.** Members with
+   binaries and other manifests under it detect none. This reads answer 2 literally and
+   differs from the root workspace, where each member with a binary is an app.
+5. **No inheritance between rules files** (11), with the two crossings of 12.
+6. **Layer protection crosses scopes; package, endpoint and centralize rules do not.** A
+   file owns its layers, so it can protect them from any source. It does not own a package
+   or another scope's client calls.
+7. **Cross-file names exist only in `may_use`.** Access-rule source lists take globs, not
+   another file's layer names.
+8. **Rule IDs and authored app names of a nested file are reported as `<root>:<name>`**,
+   like its layers (answer 6 names layers only). Reserved `$` rules keep their names.
+9. **An exception lives in the source's file and its paths cannot leave that file's
+   root.** So a deviating `may_use` pair from a nested app into a file outside its root
+   takes no exception; the fix is the `may_use` list or the code.
+10. **Known limit, inherited from #794 and #1131:** `may_use` needs an authored app, and
+    authoring the root app at `.` absorbs every nested workspace (7). A root app at `.`
+    that must declare `may_use` of a nested workspace therefore authors that workspace as
+    an app in the root file too. Lifting it means letting an `[apps]` table annotate a
+    detected app without `roots`, which is a change to #1131 and not proposed here.
+11. **A references read is lenient per file**, as it is for the root file today: a missing
+    or invalid nested file names no test feature and maps no specifier for its scope, and
+    an invalid root file absorbs nothing.
 
 ### What the output looks like
 
-For this repository after all four slices, `trellis rules check` and `trellis_rules_check`:
+For this repository after every slice, `trellis rules check` and `trellis_rules_check`:
 
 ```text
 apps: [
@@ -271,237 +399,259 @@ apps: [
 ```
 
 An instance inside a nested app has `sourceLayer: "drivers/pyrefly:stream"` and
-`destinationLayer: "drivers/pyrefly:driver"` and is counted under that app. Its verdict
-comes from the nested app's own order. `trellis_rules_explain` filters the same instances,
-so it shows the same names. `trellis_rules_for` on `drivers/pyrefly/src/stream.rs` answers
-with `layer: {name:"drivers/pyrefly:stream", order, app:"trellis-pyrefly-driver", ...}` and a
-`references` table over that app's layers only; every root-file layer is `cross_app`.
+`destinationLayer: "drivers/pyrefly:driver"`, and is counted under that app. An authored
+rule of the nested file is `rule: "drivers/pyrefly:no-direct-io"`. `trellis_rules_explain`
+filters the same instances by those names. `trellis_rules_for` on
+`drivers/pyrefly/src/stream.rs` answers with that layer, a `references` table over that
+scope's layers (every other file's layers are `cross_app` or `may_use`), and the scope's
+own policy.
 
-### MCP schemas, `toolVersion` and the catalog budget
+### Schema impact
 
-- Slices 1 and 2 change no schema: the app entries, layer names and reasons are existing
-  fields with new values. `toolVersion` does not move.
-- Slice 3 needs one schema change. A located error in a nested file must name that file,
-  but `RuleDiagnostic.path` is `{"const":".trellis/rules.toml"}`. It becomes a bounded
-  string. `ConfigDescriptor` keeps its shape and its `path`; its `contentHash` covers the
-  root file and every nested file read, so `rulesHash` still identifies the rules a result
-  was computed under. The catalog text changes, so `toolVersion` rises by one, with an
-  amendment to the MCP contract written by the builder from the measured catalog.
-- Bytes: the `tools/list` frame must stay under `CATALOG_BYTES` minus the 8,192-byte
-  `HEADROOM` (`src/mcp/catalog.rs`). Replacing a 31-byte `const` with a `$ref` to an
-  existing definition, in each schema that carries `RuleDiagnostic`, should not grow the
-  catalog. No new field is proposed: which nested files were read is visible from the app
-  inventory and the hash. The builder measures before and after and reports both.
+Slices 1 to 3 change no shape. Slice 4 makes every change below in one `toolVersion` step,
+45 to 46, with one amendment to `docs/mcp-readonly-pilot-contract.md` (under
+`docs/amendments/mcp-readonly-pilot-contract/`) that amends the #1376 `rules for` shape and
+the `RuleDiagnostic` definition and records the measured frames.
+
+| Surface | Change |
+| --- | --- |
+| `RuleDiagnostic.path` in the output schemas of `trellis_rules_check`, `trellis_rules_explain` (`src/mcp/architecture.rs`), `trellis_rules_for` and `trellis_rules_diff` | From `{"const":".trellis/rules.toml"}` to the existing `Path` definition: a located error names the file it is in. **Shape change.** |
+| `trellis_rules_for` output | Each `Governance` gains `scope`: null for a path the root file governs, else `{root, rulesFile, layerPolicy, denied}` with the nested root, the nested file's path (null with the implicit layer) and that scope's policy. The top-level `rulesFile`, `layerPolicy` and `denied` stay the root file's. `rulesForVersion` becomes `rules-for:v2`. **Shape change.** |
+| `ConfigDescriptor` (`rules`, `rulesFile`) everywhere | Shape and `path` unchanged. `contentHash` covers the root file and every nested file read, so `rulesHash` changes when a nested file does. Value change. |
+| `sourceLayer`, `destinationLayer`, `layers[].name`, `Governance.layer.name`, `references[].layers` | Nested layers as `<root>:<name>`. These are unconstrained strings. Value change. |
+| `rule` in instances, diff rows and `nextCall` | Nested rule IDs as `<root>:<id>`. The `rule` input of `trellis_rules_explain` is at most 256 bytes, so a nested rule whose reported ID is longer is a located `too_large` error in its file. Value change. |
+| `apps[]` in check, the Architecture summary and `trellis_workspace_describe`; the `app` argument; `modules[].app`; `layers[].app` | One more entry per nested app; nested authored apps as `<root>:<name>`. Value change. |
+| `trellis_references` `groupBy:"package"` | A nested app's group is its manifest path; a nested authored app's is `[apps.<root>:<name>]`. Site roles and specifier resolution follow each scope's file. Value change. |
+| `trellis_endpoints` | No change beyond the `app` values. |
+| `limitations` | New lines: a nested file not read because its workspace is absorbed. |
+| CLI `trellis rules check`, `rules for`, `rules diff` (also `--base-workspace` and `patch`) | The same payloads. A diff reads each side's nested files with that side's root file; a `patch` that edits a nested file is applied to it in memory as it is to the root file. |
+| Tool descriptions | One sentence each on check, explain, `rules for` and diff: results may come from nested rules files. |
+
+**Catalog bytes.** The budget is `CATALOG_BYTES` minus the 8,192-byte `HEADROOM`
+(`src/mcp/catalog.rs`): 253,952 bytes. The last recorded modern `tools/list` frame is
+241,023 bytes, at `toolVersion` 45
+([#1376 part 2](../amendments/mcp-readonly-pilot-contract/1376-proposed-diff.md)), which
+leaves 12,929. Estimated change, not measured:
+
+- `RuleDiagnostic.path`: 31 bytes become a 23-byte `$ref`, in four definitions: −32;
+- `Governance.scope`, with `layerPolicy` moved into a shared definition: about +260;
+- four description sentences of about 120 bytes: about +480.
+
+About +700 bytes, so roughly 12,200 remain. The builder measures both frames before and
+after and records them in the MCP amendment.
 
 ### Effect on the ratchet for this repository
 
-- **Slice 1** is the one that moves the count. The 576 unknown references of the three
+- **Slice 1 is the one that lowers the count.** The 576 unknown references of the three
   nested workspaces are judged: paths into `std` and declared registry packages become
   external packages and leave the population, and `mod` paths resolve inside each crate.
   The files are still in the hidden `tooling` layer, so first-party pairs are same-layer
-  and conform. What stays unknown is what stays unknown in any proved crate
-  (`rust_export_name_set_unknown`, macros), plus every path through the Pyrefly driver's
-  five `path` dependencies on `vendor/`, which is not in the repository. The record
-  (`docs/refactoring/0.2.x/rules-ratchet.json`) is rewritten from a Linux measurement at
-  that slice's merge, and the measured number replaces the estimate of 330 to 350.
-- **Slices 2 and 3** change nothing here while the root file's `tooling` layer still
-  selects the three manifests (rule 7).
-- **Slice 4** moves the three directories from `tooling` to their own apps and files.
-  `unlayeredFiles` must stay 0, so each nested file needs a layer. The pairs inside a
-  driver now have a direction, so a deviation is possible where there was none; the slice
-  reviews the layers against the measured pairs before it records them.
+  and conform. The record (`docs/refactoring/0.2.x/rules-ratchet.json`) is rewritten from a
+  Linux measurement at that slice's merge; the estimate from #1560 is 330 to 350 in total.
+- **What stays unknown after it:** what stays unknown in any proved crate
+  (`rust_export_name_set_unknown`, macros), and every path through the Pyrefly driver's
+  five `path` dependencies (`pyrefly`, `pyrefly_build`, `pyrefly_config`, `pyrefly_python`,
+  `pyrefly_util`). Their target `vendor/` is fetched at build time and is not in the
+  repository, so there is no manifest to prove (4), and their five #1271 sites are
+  `rust_path_uncaptured`. Slice 2 does not change this.
+- **Slices 2 to 5** change nothing here while the root file's `tooling` layer still
+  selects the three manifests (7).
+- **Slice 6** moves the three directories from `tooling` to their own apps and files.
+  `unlayeredFiles` must stay 0, so each nested file needs a layer. Pairs inside a driver
+  now have a direction, so the slice reviews the layers against the measured pairs before
+  it records them.
 - The four `tests/fixtures/**` manifests and `tools/synthetic-cohorts/test/composition/Cargo.toml`
-  that have `[workspace]` tables are in hidden layers. They are proved by slice 1 and stay
-  absorbed, never apps.
+  that have `[workspace]` tables are in hidden layers. Slice 1 proves them and they stay
+  absorbed.
 
 ## Alternatives considered
 
-- **Proof only, no app** (the issue's first proposal). Smallest, and it fixes the count,
-  but rulings 2 to 4 ask for more: the nested code would stay inside the outer app's layers.
-- **Author the split in the root file** with the existing `[apps.<name>] roots = [...]` and
-  `app = "..."` layers (#794). It needs no new rules mechanism and stays available (rule 7),
-  but it is not what ruling 3 asks: the nested app carries nothing, and without authored
-  text it is not separated at all.
-- **Evaluate each nested app as its own checkout** and merge the payloads. The isolation is
-  stricter, but one result then has several rules descriptors, the counts and paging need a
-  merge rule, and every reader of the payload changes. The single evaluation over one
-  effective layer set gives the same verdicts with no wire change.
-- **Resolve a path dependency across the boundary as in-repo modules**, as members of one
-  workspace resolve today. It contradicts ruling 2's wording; it is open question 1.
+- **Proof only, no app** (the issue's first proposal). It fixes the count, but the nested
+  code stays inside the outer app's layers, against rulings 2 to 4.
+- **Layers only in a nested file, with root policy reaching in** (this note's first
+  draft). Answer 5 asks for the whole grammar, and inheritance then needs a merge rule per
+  key.
+- **Treat a declared cross-workspace dependency as an external package.** It would amend
+  #1265's "path dependencies are in-repo crates, never external packages" and hide
+  first-party code from the layer rules. Answer 1 asks for resolution.
+- **Read a declared dependency as permission** (conforms without `may_use`). It makes a
+  manifest edit a rules edit. Decision 1 keeps today's rule.
+- **Detect apps inside a nested workspace as in a checkout** (members with binaries, a
+  `package.json`). Answer 2 says one app unless its rules file defines more.
 
 ## Staged implementation plan
 
-Each slice is one PR, mergeable alone, in this order.
+Six PRs, each mergeable alone, in this order. Slices 1 and 2 touch only the resolver;
+3 to 5 only apps and rules.
 
 ### Slice 1: the resolver proves nested workspace roots
 
-Amendment: [nested workspace roots](../amendments/rules/1569-nested-workspace-roots.md).
+Amendment: [nested workspace roots](../amendments/rules/1569-nested-workspace-roots.md),
+"Workspace roots" and "Each root has the #772 model".
 
 - `src/references/cargo_workspace.rs`: `Workspace::new` finds every workspace root of a
   source set and builds the member model per root, with the root's directory as the base
   for `member_dirs`, `edition`, the `target` closure and `inherited`. `claims`, `discovered`
-  and `absolute` stay per source set. `CrateManifest.inherited` is the member's own root's
-  table.
+  and `absolute` stay per source set. Bindings stay within one workspace in this slice.
 - `src/references/external.rs`: `Captured::member` gives the inherited `ManifestEvidence`
   row the member's own workspace root manifest path.
-- No change to `src/references/rust.rs`, the apps, the rules or any payload shape.
 
-Acceptance and tests (unit tests beside the existing ones in `cargo_workspace.rs`, and
-projection tests in `src/references/classification_tests.rs`):
+Tests (beside the existing ones in `cargo_workspace.rs`, and projection tests in
+`src/references/classification_tests.rs`):
 
 - A nested manifest with `[package]` and `[workspace]` proves its `src/main.rs` and
   `src/lib.rs`; a `use std::...` in it is an external package, `mod a; use a::X;` resolves
   to the nested file, and no site there has `rust_module_ownership_unproved`.
-- A nested virtual root (`[workspace] members = ["crates/*"]`, no `[package]`) proves its
-  members; a member-to-member path dependency resolves; `edition.workspace = true` and a
-  `workspace = true` dependency read the nested root's tables, not the checkout's.
+- A nested virtual root proves its members; a member-to-member path dependency resolves;
+  `edition.workspace = true` and a `workspace = true` dependency read the nested root's
+  tables, not the checkout's.
 - A nested manifest with no `[workspace]` table that no root claims is unproved, as before.
-- A nested root that an enclosing root's `members` also match, and a nested root with
-  `package.workspace`, prove nothing for that manifest; the enclosing workspace is
-  unaffected.
-- A path dependency from the outer package into the nested workspace, and one from the
-  nested package out, each bind no name (the path is unknown), and each still has its #1271
-  structural site.
+- A nested root that a root above also claims, and one with `package.workspace`, prove
+  nothing for that manifest; the workspace above is unaffected.
 - Two workspaces that each have a package of one name are both proved.
 - A malformed nested root manifest proves nothing and fails nothing.
-- The ratchet record is rewritten from the Linux measurement, with the before and after
-  figures in the PR.
+- The ratchet record is rewritten from the Linux measurement, with the figures in the PR.
 
-### Slice 2: a nested workspace is an app
+### Slice 2: a declared dependency binds across workspaces
+
+Amendment: the same file, "A declared dependency binds across workspaces".
+
+- `src/references/cargo_workspace.rs`: the `target` closure looks the dependency's
+  directory up among the proved packages of every workspace of the source set, and
+  `Workspace::externs` returns the other workspace's library root.
+
+Tests:
+
+- The outer package depends on a nested workspace's package by `path`: `use nested::X`
+  resolves to the nested library's item. The same from the nested package to the outer
+  one, and between two sibling nested workspaces.
+- `package = "..."` binds the key; `workspace = true` reads the declaring side's root.
+- A `pub(crate)` item is not visible through the name.
+- A dependency on a directory with no manifest, on a nested package with no `[workspace]`
+  table, and on a package whose library root two manifests name: each binds nothing, the
+  path is unknown, no external package is reported, and the #1271 site is as before.
+- With no declared dependency, a path that spells the other crate's name is unknown.
+
+### Slice 3: a nested workspace is an app
 
 Amendment: [nested workspace apps](../amendments/rules/1569-nested-workspace-apps.md).
 
 - `src/apps.rs`: `candidates` parses a nested `Cargo.toml` that is not a root member and
-  gives a workspace root `Outcome::App`; the members of a nested workspace are
-  `Outcome::NotApp`. `App` gains a private mark for a nested app.
-- `src/rules/apps.rs`: `AppScope::layer` and `validate_layer_apps` count only the root
-  file's apps for the "exactly one" and "two or more" rows, and refuse a nested app's name
-  in `app`, `apps` and `may_use`; `LayerMatcher::select` (through its callers) gives a file
-  under a nested app's root the app's implicit layer and never a root-file layer.
-- `src/rules/evaluate.rs`, `src/rules/rules_for.rs`: the implicit layer in the layer
-  inventory and in `rules for`, which finds a path's nested app from the retained
+  gives a workspace root `Outcome::App`; every other manifest under it is `NotApp`.
+- `src/rules/apps.rs`, `evaluate.rs`, `rules_for.rs`: scopes. A file under a nested app's
+  root gets the implicit layer `<root>` and never a root-file layer; the #783 table counts
+  the root scope's apps. `rules for` finds a path's nested app from the retained
   `Cargo.toml` manifests of the path's ancestor directories, by keyed lookups.
-- No schema change.
+- No shape change.
 
-Acceptance and tests (`src/apps.rs` tests, `src/rules/app_scope_tests.rs`,
-`src/architecture_read_apps_tests.rs`, one MCP test):
+Tests (`src/apps.rs`, `src/rules/app_scope_tests.rs`, `src/architecture_read_apps_tests.rs`,
+one MCP test):
 
-- A checkout with a root Cargo app and a nested workspace lists two apps; the nested
-  app's files are in the layer `<root>`, counted under that app; a rules file with no `app`
-  key stays valid.
-- A root-file pattern that matches into the nested root assigns nothing there, and
-  `unassignedFileCount` does not count the nested files.
-- A hidden layer that selects the nested manifest, and an authored app at its root, each
-  leave no nested app; the files are assigned by the root file as before.
-- A root-file layer with `app = "<nested app>"` is a located `reference` error.
-- An axum route in the nested app and a `reqwest` call to it in the outer app appear as
-  one `interfaces[]` pair (client outer, server nested) and in `trellis_endpoints` with the
-  `app` filter; with slice 1, the call is a resource-rule site.
-- A nested workspace inside a nested workspace is two apps, and a file belongs to the
-  inner one.
+- A root Cargo app and a nested workspace are two apps; the nested files are in layer
+  `<root>`, counted under that app; a root file with no `app` key stays valid.
+- A root-file pattern that matches into the nested root assigns nothing there, and the
+  nested files are not unassigned.
+- A hidden layer that selects the nested manifest, and an authored app at or above its
+  root, each leave no nested app.
+- A `package.json` and a member with a binary inside the nested workspace detect no app.
+- A resolved reference from the outer app into the nested one (slice 2's fixture) is
+  `unknown` with `cross_app` and does not fail the check.
+- An axum route in the nested app and a `reqwest` call to it from the outer app are one
+  `interfaces[]` pair and appear in `trellis_endpoints` under the `app` filter.
+- A nested workspace inside a nested workspace is two apps; a file belongs to the inner.
 
-### Slice 3: a nested app's own rules file
+### Slice 4: nested rules files, layers and apps
 
-Amendment: [nested rules files](../amendments/rules/1569-nested-rules-files.md), and an
-MCP contract amendment for the diagnostic path and `toolVersion`, written with the measured
-catalog.
+Amendment: [nested rules files](../amendments/rules/1569-nested-rules-files.md), and the
+MCP contract amendment of "Schema impact".
 
-- `src/rules/parse.rs`: after the root file and the inventory, read
-  `<root>/.trellis/rules.toml` for each nested app through the same bounded `SourceDir`
-  read; parse the nested subset; qualify layer names and prefix patterns; fold the bytes
-  into `content_hash`. `RuleError.path` carries the file the error is in.
-- `src/rules/apps.rs`, `evaluate.rs`, `rules_for.rs`: declared nested layers replace the
-  implicit layer; a nested file that selects nothing leaves a file unassigned.
-- `src/rules_edit.rs`: an edit whose target is under a nested app's root is refused with a
-  typed error; nested files are edited by hand for now.
-- `src/mcp/`: `RuleDiagnostic.path` becomes a bounded string; `toolVersion` rises by one.
+- `src/rules/parse.rs`: after the root file and the inventory, read each nested app's file
+  through the same bounded `SourceDir` read; parse it with the root file's parser; rewrite
+  its paths under its root and its names to reported names; fold its bytes into
+  `content_hash`; `RuleError.path` is the file the error is in.
+- `src/rules/apps.rs`, `evaluate.rs`, `rules_for.rs`: nested `[layers]`, `[layer_policy]`,
+  `[apps]` with `may_use` across files, and `$layers` `[[exceptions]]`.
+- A key this slice does not yet evaluate (`external_policy`, a layer's `external`, `roles`,
+  `rules`, `access_rules`, `centralize`, `interfaces`, `test_features`, `specifiers`) is a
+  located `invalid_rules` error in the nested file that names slice 5. It is never ignored.
+- `src/rules_edit.rs`: an edit whose target is in a nested scope is refused, typed.
+- `src/mcp/`: the two shape changes; `toolVersion` 46.
 
-Acceptance and tests (`src/rules/` unit tests, one CLI and one MCP test):
+Tests (`src/rules/` unit tests, one CLI and one MCP test):
 
-- Two nested layers with orders 1 and 2: a downward pair conforms, an upward pair
-  deviates and fails the check, both named `<root>:<name>` and counted under the nested app.
-- A nested pattern is relative to the nested root; a pattern with `..` or a leading `/` is
-  a located error whose `path` is the nested file.
-- A key other than `version` and `layers`, and `app` or `apps` on a nested layer, are
-  located `schema` errors in the nested file.
-- A nested file under an absorbed workspace (rule 7) is not read, and the check says so
-  in `limitations`.
-- Editing only a nested file changes `rulesHash`, and a kept Architecture core of the old
-  hash is not reused.
-- More than the bound of nested files, or bytes over the configuration bound, is a located
-  `too_large`.
-- The `tools/list` frame stays under the budget; the PR reports the bytes before and after.
+- Two nested layers: a downward pair conforms and an upward pair deviates and fails the
+  check, named `<root>:<name>` and counted under the nested app.
+- A nested pattern is relative to the nested root; a pattern with `..` or a leading `/`
+  is a located error whose `path` is the nested file.
+- With a nested file, a file under its root that no nested layer selects is unassigned;
+  the nested `unassigned = "forbid"` makes it a `$unassigned` instance, and the root
+  file's does not.
+- A nested `[apps]` table splits the nested workspace into two apps with their own layers.
+- `may_use`, both ways: a nested app declares the root app's layer and the resolved pair
+  conforms, and a pair into an unlisted layer deviates; a root-file authored app declares
+  `"<root>:<name>"`.
+- A nested `$layers` exception excepts a nested pair; one whose target is outside the
+  scope is a located error.
+- A nested file under an absorbed workspace is not read, and `limitations` says so.
+- Editing only a nested file changes `rulesHash`; a core kept for the old hash is not
+  reused.
+- More than 64 nested files, or bytes over the configuration bound, is `too_large`.
+- `trellis_rules_for` on a nested path carries `scope`; the frame test passes and the PR
+  reports both frames before and after.
 
-### Slice 4: Trellis's own nested apps (ruling 4)
+### Slice 5: the rest of the grammar in a nested file
+
+Same amendment. One PR, or two if review asks: policies and access rules; then roles,
+rules, centralize, wrappers, test features and specifiers.
+
+- `[external_policy]` and a layer's `external`; `[[access_rules]]` with layer protection
+  across scopes; `production = false` and `$non_production`; `declare_only_in`.
+- `[roles]` and `[[rules]]`; `[[centralize]]`; `[interfaces] wrappers`; `test_features`
+  and `[[specifiers]]`, which reach the references projection per scope.
+
+Tests, one per row of the section table that this slice turns on, each with a root-file
+counterpart that must not reach the nested scope:
+
+- a nested deny list makes a nested source's edge a `$external` deviation, and the root
+  file's deny list does not;
+- a root-file access rule protecting a root layer judges a nested source that reaches it
+  through a declared dependency, and a nested rule protects a nested layer from an outer
+  source;
+- a `production = false` nested layer makes an outer production reference into it a
+  `$non_production` deviation;
+- a nested package selector judges only nested sources;
+- a nested `[[rules]]` instance is reported as `<root>:<id>` and excepted by a nested
+  exception;
+- a nested `[[centralize]]` counts only nested owners;
+- a nested `test_features` name turns a gated nested site into a test site and leaves an
+  outer site with the same gate as production;
+- a nested wrapper and a nested specifier apply to nested files only.
+
+### Slice 6: Trellis's own nested apps (ruling 4)
 
 - `.trellis/rules.toml`: remove `drivers/**` and `tools/metrics-oracle/**` from `tooling`.
 - Add `drivers/rust-analyzer/.trellis/rules.toml`, `drivers/pyrefly/.trellis/rules.toml` and
   `tools/metrics-oracle/.trellis/rules.toml`, each with layers by import direction, drafted
-  from the measured pairs and reviewed. `tools/metrics-oracle` is one Rust file and one
-  script, so its file declares one layer.
+  from the measured pairs and reviewed. The Pyrefly driver's file names `fault-injection`
+  in `test_features` if its gated code needs it.
 - Rewrite the ratchet record from a Linux measurement; `unlayeredFiles` stays 0.
 
 Acceptance: `trellis rules check` on this repository lists the three apps with their own
 layers, has no unassigned file and no new unexcepted deviation, and `trellis_endpoints`
-still answers. Checked by the existing `rules` and `ratchet` lanes; no new test.
+still answers. The existing `rules` and `ratchet` lanes check it; no new test.
 
 ## Out of scope
 
-- A nested package with no `[workspace]` table that no workspace claims (open question 3).
+- A nested package with no `[workspace]` table (answer 3).
 - Implicit path-dependency members, custom target roots and `build.rs` crate roots: all as
   #1265 leaves them.
 - Semantic evidence for nested workspaces. The rust-analyzer producer runs on the root
   workspace only, so a nested app's references are native-only.
 - Nested rules files for apps of other kinds (a nested `package.json` or `pyproject.toml`
-  app). They keep today's behaviour: layers in the root file, named by `app`.
-- Keys other than `version` and `layers` in a nested file: exceptions, declaration rules,
-  access rules, external selectors and policy, wrappers, `test_features`, `[[specifiers]]`
-  and `[apps]`.
-- Rules edits, the proposal prompt and the browser for nested files.
-- Any defense against a hostile nested rules file beyond the existing bounded, symlink-safe
-  configuration read. The file is same-user checkout configuration, like the root file
-  (T00).
-
-## Open questions for the owner
-
-Only what the four rulings do not answer. Each has a recommendation, and the amendments are
-written to the recommendations.
-
-1. **A Cargo `path` dependency between the outer package and a nested workspace.** Cargo
-   accepts it in both directions (checked with `cargo metadata` on Cargo 1.98.1), so the
-   issue's "they cannot be Cargo dependencies of each other" holds for this repository only.
-   Ruling 2 says not to resolve code references across the boundary but does not name a
-   declared dependency. The choices: (a) bind no name, and keep the #1271 structural site as
-   the record of the declared dependency, `unknown` with `cross_app`; (b) bind the name to an
-   external package, as a registry crate is, which amends #1265's "path dependencies are
-   in-repo crates, never external packages"; (c) resolve into the other app's modules with
-   `cross_app`, as two members of one workspace that are both apps do today.
-   **Recommendation: (a).** It adds no mechanism, it is ruling 2 read literally, and the
-   dependency stays visible and can be judged with `may_use` later. Its cost is that every
-   use of such a crate is an unknown reference.
-2. **One app per nested workspace, or one per binary package in it; and is a library-only
-   nested workspace an app?** In the root workspace each member with a binary is an app and
-   a library-only member is none. **Recommendation: one app per nested workspace, with or
-   without a binary.** The ruling's unit is the workspace, the rules file sits at its root,
-   and a nested library with no app would fall back into the outer app.
-3. **A nested package with no `[workspace]` table.** When no manifest above it has a
-   `[workspace]` table, Cargo treats it as its own workspace root too. Ten fixture
-   manifests in this repository are like that. Ruling 1 says "nested workspace root".
-   **Recommendation: not in this change.** The proof depends on the absence of a table in
-   every manifest above, which is a different proof from "its own manifest", and nothing
-   measured needs it. File it separately if wanted.
-4. **May the root file absorb a nested workspace?** Rule 7 keeps the hidden-layer rule
-   (#783) and authored-app shadowing (#794), so a root file can keep a nested workspace as
-   plain files of its own layers. Without that, every fixture crate with a `[workspace]`
-   table becomes an app. **Recommendation: yes, keep both.** The consequence for ruling 4 is
-   that slice 4 must take the three directories out of the hidden `tooling` layer.
-5. **What a nested rules file may hold, and whether the root file's checkout-wide policy
-   reaches into a nested app.** **Recommendation: layers only, and yes.** Ruling 3 names
-   layers. `[external_policy]`, `[layer_policy]` and access rules by package or path glob
-   keep applying to nested files because they do not go through a layer. One consequence: an
-   external package that the root file assigns to an ordered layer is `cross_app` from a
-   nested source. A nested `external` selector can follow if that matters in practice.
-6. **How nested layers are named in results.** **Recommendation: `<root>:<name>`, and
-   `<root>` for the implicit layer**, for example `drivers/pyrefly:stream`. The root is
-   unique where an app name need not be, and it needs no new field. A root-file layer with
-   exactly that name is a located error.
+  app outside any nested Cargo workspace). They keep today's behaviour: layers in the root
+  file, named by `app`.
+- Rules edits, the proposal prompt and the browser's editing for nested files.
+- Annotating a detected app with `may_use` without authoring it (decision 10).
+- Any defense against a hostile nested rules file beyond the existing bounded,
+  symlink-safe configuration read. It is same-user checkout configuration, like the root
+  file (T00).

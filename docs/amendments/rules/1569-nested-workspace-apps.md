@@ -1,9 +1,9 @@
 # Amendment (#1569): a nested Cargo workspace is an app
 
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
-- **Owner ruling:** treat a nested workspace as a separate app, the way Trellis already treats the TypeScript code versus the Rust code in one checkout: inside it references resolve normally, and across the boundary code references are not resolved, only API interactions such as HTTP calls are looked for, as between apps today; without a rules file of its own it is its own single layer (owner ruling 2026-12-06, items 2 and 3; recorded on [#1569](https://github.com/SquashMerge/trellis/issues/1569))
+- **Owner ruling:** treat a nested workspace as a separate app, the way Trellis already treats the TypeScript code versus the Rust code in one checkout, and still find API interactions such as HTTP calls between the apps; without a rules file of its own it is its own single layer ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), items 2 and 3); one app per nested workspace, unless its own rules file defines several; the root rules file may absorb a nested workspace by a hidden layer or an authored app; the implicit layer is named `<root>` ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 2, 4 and 6)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose open questions 1, 2, 4 and 6 this text answers as recommended; not built
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decision 4 this text follows; not built
 - **Amends:** [Amendment (#783): apps and per-app layers](../../rules.md#amendment-783-apps-and-per-app-layers), [Implementation notes (#784)](../../rules.md#implementation-notes-784), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers)
 
 This changes "A nested Cargo package that is not a workspace member is not detected" and
@@ -22,54 +22,52 @@ kind `cargo`, the *nested app*, for the whole nested workspace:
 | `entries` | the binary target names of its package and of its members |
 | `source` | `manifest` |
 
-It is an app with or without a binary target. Its members detect no app of their own. A
-nested workspace inside another is its own nested app, and a file belongs to the innermost.
-A nested `Cargo.toml` that is neither a member of the root workspace nor a workspace root
-detects no app, as before. A nested root manifest that is not valid TOML is unread. The
-new outcome-table rows:
+It is an app with or without a binary target. No other manifest under its root detects an
+app: not its members, and not a `package.json`, `pyproject.toml`, `pom.xml` or Gradle
+build file. A nested workspace is split into several apps only by `[apps]` tables in
+[its own rules file](1569-nested-rules-files.md). A nested workspace inside another is its
+own nested app. A nested `Cargo.toml` that is neither a member of the root workspace nor
+a workspace root detects no app, as before. A nested root manifest that is not valid TOML
+is unread. The new outcome-table rows:
 
 | Manifest | Outcome |
 | --- | --- |
 | Nested `Cargo.toml` with a `[workspace]` table, not a member of a workspace above it | app (`cargo`), a nested app |
-| `Cargo.toml` that a nested workspace root's `members` match | no app; it belongs to the nested app |
+| Any manifest under a nested app's root, outside a deeper nested app | no app; it belongs to the nested app |
 | Any other nested `Cargo.toml` that is not a workspace member | no app |
 
-**Absorbing a nested workspace.** The two existing rules that remove a detected app apply
-to a nested app unchanged, and they are how a root rules file keeps a nested workspace as
-plain files of its own layers:
+**Absorbing a nested workspace.** The rules file that governs the directory above a nested
+workspace root may keep it as plain files of its own scope, by either existing rule:
 
-- a manifest that a `display = "hidden"` layer selects detects no app (#783), which keeps
-  fixture crates with a `[workspace]` table from becoming apps;
-- an authored app whose root is at or above the nested root shadows it (#794).
+- a `display = "hidden"` layer of that file selects the nested root manifest (#783),
+  which keeps fixture crates with a `[workspace]` table from becoming apps;
+- an authored app of that file has a root at or above the nested root (#794).
 
-Proof of the nested workspace's crate roots does not depend on either.
+An absorbed nested workspace is no app, and a rules file at its root is not read. Each
+nested root manifest is judged on its own. Proof of its crate roots and resolution of its
+references do not depend on any of this.
 
-**The boundary.** A nested app's root bounds layer assignment:
+**Scopes.** Every indexed file is governed by exactly one rules file: the file of the
+innermost nested app whose root contains it, or the root file. That set of files is the
+rules file's *scope*.
 
-- No layer of the root rules file assigns a file under a nested app's root, whatever its
-  `paths` match. This narrows "Path assignment uses the most specific matching patterns"
-  to the files outside every nested app.
-- Every indexed file under the root, outside any deeper nested app, is in the nested app's
-  one implicit layer: ordered, visible, `production` unset, named by the root's
-  checkout-relative path (`drivers/pyrefly`). So those files are assigned: they are not in
-  `unassigned`, and `[layer_policy] unassigned = "forbid"` does not reach them.
-  [A rules file of the nested app's own](1569-nested-rules-files.md) replaces the implicit
-  layer.
-- The root rules file cannot name a nested app. Its name in a layer's `app` or `apps`, or
-  in `may_use`, is a located `invalid_rules` `reference` error that says the app has its
-  own layers. A root-file layer named exactly as a nested layer is a located `ambiguity`
-  error.
-- The table of zero, one, or two or more apps in #783 counts the apps that are not nested
-  apps. A checkout with one such app and any number of nested apps keeps the "exactly one"
-  row: `app` stays optional and an omitted `app` means that app. A root-file shared layer
-  that omits `apps` serves every app, nested apps included.
+- No layer of a rules file assigns a file outside its scope, whatever its `paths` match.
+  This narrows "Path assignment uses the most specific matching patterns" to the files of
+  the scope.
+- A nested app with no rules file of its own has one implicit layer: ordered, visible,
+  named by the root's checkout-relative path (`drivers/pyrefly`), holding every file of
+  its scope. Those files are assigned. No other policy applies inside it.
+- The table of zero, one, or two or more apps in #783 counts the apps of the rules file's
+  own scope. A root file with one app of its own and any number of nested apps keeps the
+  "exactly one" row: `app` stays optional and an omitted `app` means that app. A layer's
+  `app` and `apps` name apps of the scope only.
 
-**References across the boundary.** Trellis resolves no Rust path across a workspace
-boundary ([proof amendment](1569-nested-workspace-roots.md)). Any reference that does
-resolve between a nested app and another app, such as a relative import in another
-language or a #1271 path-dependency site, is a pair between layers that share no app:
-`unknown` with reason `cross_app` under `$layers`, counted under `noApp`, as #783 ruling 4
-says of any two apps. Access rules judge it as they judge any pair.
+**References between a nested app and another app.** A reference resolves across the
+boundary only through a declared dependency
+([proof amendment](1569-nested-workspace-roots.md)) or by another language's own rules.
+Such a pair is a pair between layers that share no app: `unknown` with reason `cross_app`
+under `$layers`, counted under `noApp`, as #783 ruling 4 says of any two apps, unless the
+source's app declares `may_use` (#1131). Access rules judge it as they judge any pair.
 
 **API interactions.** Interface extraction does not change. A nested app is an app of the
 effective inventory, so a matched call between it and another app is an `interfaces[]`
