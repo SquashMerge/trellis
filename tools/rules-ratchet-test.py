@@ -771,6 +771,23 @@ class Ratchet(unittest.TestCase):
             self.nested_loss(record, proved=both[:1], unproved=both[1:], manifest=app),
             ("fail", True))
 
+    def test_a_checkout_member_manifest_is_no_nested_root(self):
+        # The review of ef46cc3f: a record that cites `crates/app/Cargo.toml`, an ordinary
+        # member of the checkout's root and never a nested root. The member is removed from
+        # the workspace and its retained manifest is left unparsable: rules check lists it
+        # in `nestedWorkspaceRoots.unproved` only, and the diff has no nested prerequisite
+        # for it. This pins what ef46cc3f gives, which is wrong: it fails and refuses the
+        # update where the ratchet before #1569 gives lower.
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
+        self.assertEqual(record["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["crates/app/Cargo.toml"]})
+        measured = self.declared(*TREE)
+        measured["nestedWorkspaceRoots"] = {"proved": [], "unproved": [
+            {"sourceSetId": "source-set:v1:0", "path": "crates/app/Cargo.toml"}]}
+        measured, _ = RR.summarize(measured)
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "fail")
+        self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], True)
+
     def test_a_package_citing_no_manifest_takes_no_nested_file_as_a_root(self):
         # #1269's fallback and no more: an unreadable nested file is no evidence of a
         # prerequisite, for a package with no cited manifest or an older record.
