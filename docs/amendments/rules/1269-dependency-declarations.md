@@ -77,6 +77,9 @@ These declare nothing, as #1265 proves nothing from them:
 - an entry with non-string fields, or with neither `version` nor `git`;
 - a missing workspace entry, or a `workspace` value other than `true`.
 
+<a id="members-checked"></a>
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): the members checked are the proved members of every workspace root, and a `declare_only_in` name is every proved member of that name. (Proposed.)*
+
 A root `[workspace.dependencies]` entry alone is not a declaration: only a member's
 `workspace = true` entry declares it. Only the #772 members are checked, the root package
 when it has `[package]` and the matched members that `exclude` does not name. An excluded

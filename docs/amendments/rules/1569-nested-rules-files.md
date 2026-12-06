@@ -3,27 +3,38 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** a nested app may carry its own `.trellis/rules.toml`, which gives it its own layers; without one it is its own single layer; Trellis's own nested apps should get rules files ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), items 3 and 4); a nested rules file may contain whatever a rules file can contain, including apps, which then replace the one app per nested workspace; its layers are reported as `<root>:<name>` ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 2, 5 and 6)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 5 to 11 this text follows; not built
-- **Amends:** [One code snapshot, separately identified configuration](../../rules.md#one-code-snapshot-separately-identified-configuration), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Roles and constraints](../../rules.md#roles-and-constraints), [External package policy](../../rules.md#external-package-policy), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Amendment (#794): authored apps](../../rules.md#amendment-794-authored-apps), [Amendment (#855): interface wrappers](../../rules.md#amendment-855-interface-wrappers), [Amendment (#988): test features](../../rules.md#amendment-988-test-features), [Amendment (#1131): import specifier mappings and declared cross-app use](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use)
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose one question for the owner (rules with no root file) it answers as recommended; not built
+- **Amends:** [One code snapshot, separately identified configuration](../../rules.md#one-code-snapshot-separately-identified-configuration), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Roles and constraints](../../rules.md#roles-and-constraints), [External package policy](../../rules.md#external-package-policy), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Amendment (#794): authored apps](../../rules.md#amendment-794-authored-apps), [Amendment (#855): interface wrappers](../../rules.md#amendment-855-interface-wrappers), [Amendment (#988): test features](../../rules.md#amendment-988-test-features), [Amendment (#1131): import specifier mappings and declared cross-app use](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use), [Exceptions (#1266)](1266-access-rules.md#exceptions), [Scope (#1267)](1267-unassigned-forbid.md#scope), [Exceptions (#1268)](1268-non-production-layers.md#exceptions)
 
 A [nested app](1569-nested-workspace-apps.md) with no rules file is one implicit layer.
 This amendment lets it carry a complete rules file, `<root>/.trellis/rules.toml`, where
-`<root>` is the nested app's root. It changes "The one current-file exception is root
-`.trellis/rules.toml`", and it says how every key of the rules grammar reads in a file
-that is not at the checkout root. It also governs how the keys that
-[#1266](1266-access-rules.md), [#1267](1267-unassigned-forbid.md),
-[#1268](1268-non-production-layers.md), [#1269](1269-dependency-declarations.md) and
-[#1273](1273-centralize.md) add read in such a file; their own rules are unchanged.
+`<root>` is the nested app's root, and says how every key of the rules grammar reads in a
+file that is not at the checkout root.
+
+**Changed:** "The one current-file exception is root `.trellis/rules.toml`"; in #794, that
+a detected app survives outside the authored roots (not in a nested file); in #988, "The
+key applies to the whole checkout"; in #1131, which apps `may_use` may name; in
+[#1267](1267-unassigned-forbid.md), "Layer assignment is checkout-wide"; in
+[#1266](1266-access-rules.md) and [#1268](1268-non-production-layers.md), which file holds
+an exception. **Preserved:** the grammar, shapes, bounds and errors of every key; every
+verdict rule; that every instance which takes an exception still takes one. The keys of
+[#1269](1269-dependency-declarations.md) and [#1273](1273-centralize.md) keep their rules
+and are scoped by the table below.
 
 ## Which files are read
 
 The root file is read first, as before, and it alone decides whether there are rules:
-without it, check and explain still fail `rules_not_found`. Then, for each nested app that
-is not absorbed, `<root>/.trellis/rules.toml` is read once, live, through the same bounded
-read. A nested file can absorb a deeper nested workspace, so the files are read from the
-outside in. A missing file leaves the implicit layer. A file at the root of an absorbed
-nested workspace is not read, and the check says so in `limitations`. No other
-`.trellis/rules.toml` below the checkout root is read.
+without it, check and explain still fail `rules_not_found`, and a nested file governs
+nothing. Then, for each nested app that is not absorbed, `<root>/.trellis/rules.toml` is
+read once, live, through the same bounded read. A nested file can absorb a deeper nested
+workspace, so the files are read from the outside in. A missing file leaves the implicit
+layer. A file at the root of an absorbed nested workspace is not read, and the check says
+so in `limitations`. No other `.trellis/rules.toml` below the checkout root is read.
+
+**One capture per read.** The root file, the nested files and the scope map they give
+against the pinned snapshot's manifests are captured once. That one bundle, with its one
+`contentHash`, serves the reference projection, rules preparation, the Architecture
+owner's core and app assignment, `rules for` and each side of a diff.
 
 ## One rule for every key
 
@@ -46,8 +57,9 @@ are in no nested app below `R`. The root file has `R = .`.
 5. **Nothing is inherited.** No key of the root file applies in a nested scope. A nested
    scope has its own `[layer_policy]`, deny list, test features and so on, or the
    defaults.
-6. **Two things cross scopes:** a rule that protects one of `F`'s layers judges every
-   source in the checkout, and `may_use` names apps and layers of other files.
+6. **Three things cross scopes:** a rule that protects one of `F`'s layers judges every
+   source in the checkout; `may_use` names apps of other files and their layers; and the
+   root file holds the exceptions for pairs that leave a file's root.
 
 | Key | In a file `F` with root `R` |
 | --- | --- |
@@ -58,15 +70,15 @@ are in no nested app below `R`. The root file has `R = .`.
 | layer `external` | Assigns the package to that layer for edges whose source is in `F`'s scope. |
 | `[layer_policy]` | `peers` and `shared_outbound` apply between `F`'s layers. `unassigned = "forbid"` makes each unassigned production file of `F`'s scope a `$unassigned` instance. `unassignedFileCount` stays the checkout's total. |
 | `[external_policy] deny` | Judges external edges whose source is in `F`'s scope. With `declarations = true`, it judges the Cargo declarations of the packages whose manifest is in the scope. |
-| `[apps.<name>]` `roots` | `.` is `R`. In a nested file, an authored app shadows the nested app when a root is `.`, and otherwise stands beside it (#794); it absorbs a deeper nested workspace at or under its roots. This is how a nested workspace becomes several apps. |
-| `[apps.<name>]` `may_use` | Declares what an app of `F`'s scope may use. The app key and each layer are looked up among `F`'s own names first, then among every reported name of the checkout; a name that matches several apps is `ambiguity`, and one that matches nothing is `reference`. |
+| `[apps.<name>]` `roots` | `.` is `R`. In the root file, #794 is unchanged. In a nested file, the authored apps **replace** the detected nested app, whether one table or several: they are the scope's apps, and a file of the scope outside every authored root is in no app. An authored root absorbs a deeper nested workspace at or under it. |
+| `[apps.<name>]` `may_use` | Declares what an app of `F`'s scope may use. The key names one app: an app of `F` by its local name, or any app of the checkout by its reported name. A key that matches both, or several apps, is `ambiguity`; one that matches none is `reference`. Each listed layer is then looked up among **that app's** layers, by the name its own file gives it; a name that is no layer of that app is `reference` (#1131). |
 | `[roles.<name>]`, `[[rules]]` | A role selects declarations in files of `F`'s scope. A rule's instances are those declarations, and its constraints count only targets a role of `F` selects. |
-| `[[access_rules]]` with a `{layer}` selector | The layer is one of `F`'s. Each observed edge into it, from a source in any scope, is an instance. A source of another scope is in none of `F`'s layers, so only a glob of `allow_only_from` or `forbid_from` can list it; the globs are relative to `R`. |
+| `[[access_rules]]` with a `{layer}` selector | The layer is one of `F`'s. Each observed edge into it, from a source in any scope, is an instance. A source of another scope is in none of `F`'s layers, so only a glob of `allow_only_from` or `forbid_from` can list it. The globs are relative to `R`: the root file's can list a nested source, and a nested file's cannot list a source outside `R`, so under a nested `allow_only_from` every outside source deviates and a nested `forbid_from` cannot name one. Test sites, same-layer sources and unproved destinations are handled as #1266 says. |
 | `[[access_rules]]` with a package, npm scope or endpoint selector | Judges edges and client calls whose source is in `F`'s scope. |
-| `within`, `declare_only_in` | The calls between the files of `F`'s layer; the Cargo declarations of the packages whose manifest is in the scope. |
+| `within`, `declare_only_in` | The calls between the files of `F`'s layer; the Cargo declarations of the packages whose manifest is in the scope, the names being proved members whose manifest is in the scope. |
 | `production = false` and `$non_production` | The layer is one of `F`'s. Each production reference into it from any scope is a `$non_production` instance, unless its source is in a `production = false` layer of any file. |
-| `[[centralize]]` | Owners are counted among the client calls in `F`'s scope. An endpoint with one owner in each of two scopes is not a deviation of either. |
-| `[[exceptions]]` | The target is a file of `F`'s scope, and the rule is one of `F`'s or `$layers`. A destination is a path under `R`, so a pair from a nested app into a file outside its root takes no exception. |
+| `[[centralize]]` | Owners are counted among the client calls in `F`'s scope. An endpoint with one owner in each of two scopes is not a deviation of either. A resource rule in any file read opens interface extraction, also in a checkout with one app. |
+| `[[exceptions]]` | See [Exceptions](#exceptions). |
 | `[interfaces] wrappers` | Shape the client calls in files of `F`'s scope. `app` names an app of the scope. |
 | `test_features` | Gates reference sites in files of `F`'s scope. This replaces "The key applies to the whole checkout": scopes come from manifests and authored text, not from references, so nothing is circular. |
 | `[[specifiers]]` | Map the specifiers of importing files in `F`'s scope. |
@@ -76,32 +88,57 @@ are in no nested app below `R`. The root file has `R = .`.
 A reference whose source and destination are governed by different files is between two
 apps. Under `$layers` it is `unknown` with `cross_app`, unless the source's app declares
 `may_use` of the destination's app in the source's own file; then it conforms when the
-destination's layer is listed and deviates when it is not (#1131). In `may_use`, a nested
-file names a root-file app or layer by its bare name, and any file names a nested file's
-as `<root>:<name>`:
+destination's layer is listed and deviates when it is not (#1131). The layers are the
+destination app's, so this means the root app's `shared` even when the nested file has a
+`shared` of its own:
 
 ```toml
 # drivers/pyrefly/.trellis/rules.toml
-[apps.trellis-pyrefly-driver]
+[apps.driver]
 roots = ["."]
 may_use = { trellis = ["shared"] }
 ```
 
+## Reported names
+
+A nested file's layers, authored apps and rule IDs are reported as `<R>:<name>`.
+Internally each declaration is identified by its file and its local name. Two declarations
+of one kind with the same reported name, such as a root-file layer literally named
+`drivers/pyrefly:stream` beside that nested layer, are a located `ambiguity` error at the
+declaration read later, outside in.
+
+## Exceptions
+
+An exception names a rule and an exact file pair, as before, and every instance that
+takes an exception today still takes one. Which file holds it:
+
+| Instance | Both ends under the rule-owning file's root | An end outside it |
+| --- | --- | --- |
+| `$layers`, also when `may_use` judges it | the source's file | the root file |
+| an access rule with a `{layer}` selector, or `$non_production` | the file that declares the rule or the layer | the root file |
+| any other authored rule | the file that declares the rule | cannot arise: such a rule judges its own scope |
+
+In a nested file, an exception's paths are relative to `R` and its rule is one of that
+file's, `$layers` or `$non_production`. In the root file, paths are checkout-relative, so
+they can name any file, and the rule may also be a nested file's by its reported ID. An
+exception whose pair belongs in another file by this table is a located `reference` error.
+
 ## Precedence
 
-The files of a scope take their layer, policy, roles, wrappers, test features, specifier
-mappings and exceptions from the one file that governs them, so two files never set the
-same thing for one file. A pair can be judged by a second file only through that file's
-layer-protecting rules (6). Those add their own instances beside the source file's
-`$layers` instance, as `$layers` and `$external` may both report one edge; neither
-overrides the other, and an exception in one file excepts only that file's instances. When
-the file above absorbs a nested workspace, that file governs its files.
+The files of a scope take their layer, policy, roles, wrappers, test features and
+specifier mappings from the one file that governs them, so two files never set the same
+thing for one file. A pair can be judged by a second file only through that file's
+layer-protecting rules. Those add their own instances beside the source file's `$layers`
+instance, as `$layers` and `$external` may both report one edge; neither overrides the
+other, and an exception excepts only the instances of the rule it names. When the file
+above absorbs a nested workspace, that file governs its files.
 
 ## Identity
 
 The descriptor stays
 `{path:".trellis/rules.toml",source:"checkout-config",contentHash}`. Its `contentHash`
-covers the root file's bytes and, in root order, each nested file read with its root, so
+covers the root file's bytes and, in root order, each nested file read with its root
+and each nested app left with its implicit layer, so
 an edit to a nested file changes the hash and every `rulesHash` that carries it. As for
 the root file, the code pin does not identify these bytes.
 
@@ -135,7 +172,13 @@ then-current catalog, which must stay inside the existing budget.
 
 ## Not in this amendment
 
-Rules edits write the root file only; an edit whose target is in a nested scope is refused
-with a typed error. The proposal prompt and the browser do not draft or edit nested files.
-An `[apps]` table cannot annotate a detected app without authoring it (#1131 unchanged),
-so a root app authored at `.` to declare `may_use` absorbs every nested workspace.
+- **Proposals.** A `patch` that touches a nested app's rules file is refused with
+  `invalid_request: proposal_unsupported`, alone or mixed with source hunks, until a later
+  change applies it in memory as the root file's hunks are applied. It is never ignored.
+- Rules edits write the root file only; an edit whose target is in a nested scope is
+  refused with a typed error. The proposal prompt and the browser do not draft or edit
+  nested files.
+- An `[apps]` table cannot annotate a detected app without authoring it (#1131 unchanged),
+  and an app authored at `.` absorbs every nested workspace below it. So a file whose app
+  must declare `may_use` of a workspace below it authors that app at a root that does not
+  cover the workspace, or authors the workspace's apps itself.

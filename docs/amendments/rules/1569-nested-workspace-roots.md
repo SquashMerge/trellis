@@ -1,118 +1,114 @@
-# Amendment (#1569): nested Cargo workspace roots are proved, and a declared dependency binds across workspaces
+# Amendment (#1569): a nested Cargo workspace root is proved from its own manifest
 
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569), [#1560](https://github.com/SquashMerge/trellis/issues/1560)
-- **Owner ruling:** a nested workspace root is proved from its own manifest ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), item 1); code references resolve across the boundary when one workspace declares a dependency on the other, and are judged as a reference between two apps; with no declared dependency nothing resolves across; a nested package with no `[workspace]` table is left out ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 1 and 3)
+- **Owner ruling:** a nested workspace root is proved from its own manifest ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), item 1); a nested package with no `[workspace]` table is left out ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), item 3)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 1 to 3 this text follows; not built
-- **Amends:** [What a reference means](../../rules.md#what-a-reference-means)
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 1 to 6 this text follows; not built. It stands alone: it turns on nothing of the [cross-workspace dependency amendment](1569-cross-workspace-dependencies.md)
+- **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Which crates bind packages](1265-cargo-member-packages.md#which-crates-bind-packages), [Inheritance](1265-cargo-member-packages.md#inheritance), [The members checked](1269-dependency-declarations.md#members-checked), [The sites](1271-path-reach-sites.md#the-sites)
 
 The #772 member rule proves crate roots only for the checkout's root package and the
 members its root manifest names. A nested package that is its own Cargo workspace is
-neither, so every reference in it was unknown with `rust_module_ownership_unproved`, the
-paths into `std` and its declared packages included. This amendment extends the rule to
-every workspace root, and lets a declared `path` dependency bind a crate of another
-workspace. It changes three sentences of the #772 text: "the members are the retained
-nested `Cargo.toml` directories that the captured root `[workspace] members` literal paths
-and simple globs match", "names another member's library root" and "a path dependency
-outside the members prove nothing". It supersedes one bullet of
-[#1265](1265-cargo-member-packages.md): "nested packages outside the members" stay unknown
-only when no workspace proves them.
+neither, so every reference the Rust name resolver read in it was unknown with
+`rust_module_ownership_unproved`, the paths into `std` and its declared packages
+included. This amendment extends the member rule to every workspace root. It binds no name
+between two workspaces.
+
+**Changed:** in #772's text, "the members are the retained nested `Cargo.toml` directories
+that the captured root `[workspace] members` literal paths and simple globs match" and
+"inherits a root `[workspace.dependencies]` `path`"; in #1265, "nested packages outside
+the members" and "the root manifest's `[workspace.dependencies]` entry"; in #1269, "Only
+the #772 members are checked"; in #1271, the root an inherited `path` is read from.
+**Preserved:** everything else of #772, #1190, #1265, #1269 and #1271, including that a
+path dependency outside the declaring member's own workspace binds no name.
 
 ## Workspace roots
 
 A workspace root is:
 
-- the checkout's root `Cargo.toml`, as before, with or without a `[workspace]` table;
-- each retained nested `Cargo.toml` that has a `[workspace]` table. Cargo treats a
-  manifest with that table as a workspace root wherever it is, so the manifest alone proves
-  it. No rules file and no other manifest is consulted.
+- the checkout's root `Cargo.toml`, when the checkout has one, with or without a
+  `[workspace]` table, as before;
+- each retained nested `Cargo.toml` that parses and has a `[workspace]` table. Cargo
+  treats a manifest with that table as a workspace root wherever it is, so the manifest
+  alone proves it. No rules file is consulted, and a checkout with no top-level manifest
+  can have nested roots.
 
 A nested manifest with no `[workspace]` table is not a root, whatever the manifests above
-it say. It is proved only as a member, as before.
+it say.
+
+## Claims and ownership
+
+A root **claims** its own package, when it has `[package]`, and each retained manifest
+below it whose directory, relative to the root's directory, matches its `[workspace]
+members` and no `exclude` entry. Only the root's own table is read for this.
+
+A package is a member of a root only when that root is the one root that claims it.
+Directory distance never decides.
+
+| Case | Result |
+| --- | --- |
+| Exactly one root claims the package | It is that root's member and inherits from that root. A root between them that does not claim it, or that excludes it, changes nothing. |
+| Two or more roots claim it | No root proves it. Cargo accepts such a checkout from each root and can give the package's files a different inherited edition from each. Every other package of those roots is unaffected. |
+| A root's `members` match a nested root's own manifest | That is a package two roots claim: the nested root's own package is unproved, and its other members are unaffected. |
+| No root claims it | Unproved, as before. |
+| The package has a `package.workspace` key | The key must name, from the package's directory, the directory of its one claimant; otherwise the package is unproved. The key still withholds the edition proof, as before. |
+| A retained manifest cannot be read, is not valid TOML, has a `[workspace]`, `members` or `exclude` that cannot be read, or has both `[workspace]` and `package.workspace` | It proves nothing and fails nothing. It could be a root that claims anything below it, so no package in a directory below it is proved by any root. For the checkout's root manifest this is the existing rule. It withdraws one earlier proof: a member below a nested manifest that does not parse. |
 
 ## Each root has the #772 model
 
-Everything #772 and #1265 say of "the root manifest" holds for each workspace root, read
-from that root's directory:
+Everything #772, #1190 and #1265 say of "the root manifest" and its members holds for each
+workspace root and the members it owns: library and binary roots, crate names, bindings
+between members of that root, renames and the packages each crate root binds. Two
+workspaces may each have a package of one name; the duplicate-name rule applies within one
+workspace.
 
-- its own package, when it has `[package]`, is a member;
-- its `[workspace] members` and `exclude` are matched against the directories of the
-  retained manifests below it, relative to its directory;
-- a member inherits `workspace = true` dependencies from its own root's
-  `[workspace.dependencies]`, and `edition.workspace = true` from its own root's
-  `[workspace.package]`. The inherited `ManifestEvidence` row names that root's manifest;
-- library and binary roots, crate names, renames and the packages each crate root binds
-  are as #772, #1190 and #1265 give them. Two workspaces may each have a package of one
-  name; the duplicate-name rule applies within one workspace.
+**Inheritance is from the member's own root.** `workspace = true` takes the entry of that
+root's `[workspace.dependencies]`, and `edition.workspace = true` that root's
+`[workspace.package]`. An inherited `path` is read from that root's directory, wherever
+it is read: for a binding between members, for a #1271 site, and for the #1265 package and
+conflict rules. The inherited `ManifestEvidence` row names that root's manifest.
 
-A retained manifest is a member of the nearest workspace root above it whose patterns
-match it. A workspace root is a member of no other workspace. These prove nothing for the
-nested manifest, and leave the workspace above it as it was:
+## What is decided over the whole source set
 
-- a nested root that the `members` of a root above it also match (Cargo refuses two roots
-  in one workspace);
-- a nested root whose package has a `package.workspace` key.
+These guarantees are the existing ones. They now span every workspace of the source set,
+and none is strengthened:
 
-These are decided over every retained package manifest of the source set, as before,
-whichever workspace it is in: a root file that two packages name, a file in a directory
-another package discovers targets in, and a target named by an absolute path. A nested
-root manifest that is unreadable or not valid TOML proves nothing and fails nothing.
+- A file is a crate root only when exactly one proved member, of any workspace, names it
+  as its library root or its `src/main.rs` root.
+- A file that two retained package manifests name as a target root, members or not, binds
+  no package beyond the `std`, `core` and `alloc` labels, gives no #1271 site and no
+  #1269 declaration, and has no edition proof (#1265, #1165). When one proved member names
+  it, it is still that member's crate root for module ownership, as before.
+- A file in a directory another retained package discovers targets in, and any retained
+  package manifest that names a target by an absolute path, withhold the edition proof
+  only, as before.
+
 Implicit path-dependency members, custom target roots and `build.rs` are as #1265 leaves
 them.
 
-## A declared dependency binds across workspaces
+## Other consumers of the member set
 
-In a proved member, an otherwise unbound first path segment names the library root of a
-proved package of **any** workspace of the source set, when a dependency entry of the
-member's own manifest declares it. This is #772's binding between members with the
-condition that both are in one workspace removed.
+- **#1271 structural sites.** Each newly proved member gives one structural `import` site
+  per `path` entry, in every declaring table, as any member does. Its destination is read
+  from the target directory's own captured manifest, so a site may reach a crate of
+  another workspace. That is a reach site only: it binds no name.
+- **Names across workspaces.** A `path` dependency whose target is not a member of the
+  declaring member's own workspace binds no name, as "a path dependency outside the
+  members" binds none. The name is bound but unproved and a path through it is unknown.
+- **#1269 declarations.** The members the declaration policy checks are the proved members
+  of every workspace root, so a nested member's declarations are judged by an existing
+  `deny` entry with `declarations = true` and by `declare_only_in`. A `declare_only_in`
+  name means every proved member of that package name, in any workspace; a name that is
+  no proved member is still a `reference` error. `unprovedManifests` also lists a nested
+  root manifest that proves nothing and each manifest a nested root claims that proves
+  nothing, a twice-claimed one included.
+- **Rust HTTP client calls** in a nested member can be resource-rule sites
+  ([#1274](../architecture-view/1274-rust-http-clients.md)).
 
-- **The entry.** An entry of `[dependencies]` or `[dev-dependencies]`, also under
-  `[target.*]`, in the declaring package's own manifest, that has a `path`, or that
-  inherits one with `workspace = true` from the **declaring** member's own workspace
-  root's `[workspace.dependencies]`. The target's workspace tables are never read for the
-  binding. Build tables bind nothing in lib and bin sources (#1265).
-- **The target.** The entry's directory holds a retained manifest that its own workspace's
-  model proves as a package, a root package or a member, with a library root it owns alone.
-  The entry's `package`, or its key when it has none, is that manifest's `package.name`.
-- **The name.** A renamed entry (`package = "..."`) binds its key. Any other binds the
-  target's crate name: its `[lib] name`, else its package name with `-` as `_`.
-- **Not read.** Features, `optional` and target `cfg` on either side: they do not prove
-  activation and do not stop the binding, as before.
-- **Editions and visibility.** Each crate's paths are read under its own edition proof.
-  Local names shadow the crate, and only `pub` items are visible through it.
+## Bounds and evidence
 
-**An unproved target binds nothing.** When the entry's directory has no retained manifest,
-its manifest does not parse or is no package, it is a nested package no workspace proves,
-its library root is not owned alone, or its workspace's proof fails, the name is bound but
-unproved. A path through it is unknown, as a path through "a path dependency outside the
-members" was. It is never read as an external package (#1265: a path dependency is an
-in-repo crate), and one name bound to two identities is still `rust_dependency_conflict`.
-
-**No declared dependency, no resolution.** Nothing else binds a name across a workspace
-boundary.
-
-**The #1271 site.** Each such entry is still one structural `import` site from the
-declaring crate root to the dependency's library root
-([#1271](1271-path-reach-sites.md)), whether or not the name is bound.
-
-**The verdict.** A reference resolved this way is an ordinary reference between two files.
-When the two are in different apps, the rules judge it as any reference between two apps
-([#783 ruling 4](../../rules.md#amendment-783-apps-and-per-app-layers), #1131): `unknown`
-with `cross_app` under `$layers`, unless the source's app declares `may_use` of the
-destination's app, and judged by any access rule that protects the destination's layer.
-The declaration in `Cargo.toml` is not itself a permission.
-
-## Bounds, evidence and consequences
-
-Roots, members and targets come from the admitted snapshot's retained manifests only. Each
+Roots, claims and members come from the admitted snapshot's retained manifests only. Each
 manifest is parsed once, within the existing manifest and reference work bounds, and the
 member bound applies to the source set. Nothing runs `cargo metadata`. There is no wire
 change: the `references:v2` and `rules:v2` shapes, the MCP tools and `toolVersion` are
-unchanged.
-
-A nested workspace's `std` and registry paths become external packages and leave the
-first-party population. Its Rust HTTP client calls can be resource-rule sites
-([#1274](../architecture-view/1274-rust-http-clients.md)). A fixture crate with a
-`[workspace]` table is proved too; whether it is an app is
+unchanged. Whether a nested workspace is an app is
 [a separate rule](1569-nested-workspace-apps.md).
