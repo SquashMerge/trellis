@@ -112,6 +112,8 @@ struct Import {
     start: usize,
     end: usize,
     path: Vec<String>,
+    /// A leading `::`: read through the extern prelude, not local bindings.
+    global: bool,
     alias: Option<String>,
     star: bool,
     public: bool,
@@ -1394,7 +1396,7 @@ impl RustResolver<'_> {
                         return self.proves_package(
                             at,
                             &import.path,
-                            false,
+                            import.global,
                             Some((import.start, import.end)),
                             "async_trait",
                             docs,
@@ -2051,7 +2053,9 @@ impl RustResolver<'_> {
         let stars: Vec<Import> = self.scopes[scope].imports.stars().cloned().collect();
         self.charge(named.len() + stars.len(), check)?;
         for import in &named {
-            let mut resolved = if import.uncertain {
+            // Absolute imports cannot supply local candidates, even when their extern
+            // prelude target is unproved (including under the edition-2015 guard).
+            let mut resolved = if import.uncertain || import.global {
                 Names {
                     unknown_set: true,
                     ..Names::default()
@@ -2695,7 +2699,7 @@ impl RustResolver<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
         self.step(check)?;
-        if import.uncertain || depth > FOLLOW {
+        if import.uncertain || import.global || depth > FOLLOW {
             return Ok(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2773,6 +2777,18 @@ impl RustResolver<'_> {
     ) -> Result<bool> {
         if !context.waive_external || import.uncertain {
             return Ok(false);
+        }
+        if import.global {
+            return Ok(matches!(
+                self.global_package(
+                    scope,
+                    &import.path[0],
+                    context.packages,
+                    context.docs,
+                    check,
+                )?,
+                Some(external::RustBinding::Package(_))
+            ));
         }
         Ok(self
             .external_target(
@@ -3270,7 +3286,7 @@ impl RustResolver<'_> {
         let import = self.find_import_at(scope, site, check)?;
         // A leading `::` (#1270) names a crate of the extern prelude, never a local name.
         let (path, global) = match &import {
-            Some(import) => (Some(import.path.clone()), false),
+            Some(import) => (Some(import.path.clone()), import.global),
             None => match site.spelling.trim_start().strip_prefix("::") {
                 Some(rest) => (parts(rest), true),
                 None => (parts(&site.spelling), false),
@@ -3643,8 +3659,12 @@ impl RustResolver<'_> {
             return Ok(found);
         }
         let excluding = Some((import.start, import.end));
-        let found =
-            self.external_path(at, &import.path, excluding, edges, packages, docs, check)?;
+        let found = if import.global {
+            self.global_package(at, &import.path[0], packages, docs, check)?
+                .map(|binding| ExternalPath::of(binding, &import.path))
+        } else {
+            self.external_path(at, &import.path, excluding, edges, packages, docs, check)?
+        };
         if self.memos() {
             self.execution.import_targets.insert(key, found.clone());
         }
@@ -4740,30 +4760,35 @@ fn imports(
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Vec<Import>, bool)> {
-    let mut pending = vec![(root, Vec::<String>::new(), 0usize)];
+    let mut pending = vec![(root, Vec::<String>::new(), false, 0usize)];
     let mut result = Vec::new();
     let mut cut = false;
-    while let Some((node, prefix, depth)) = pending.pop() {
+    while let Some((node, prefix, global, depth)) = pending.pop() {
         owner_step(work, check)?;
         // Each nesting level clones the prefix, so a deep list is bounded here too.
         if depth > DEPTH {
             cut = true;
             continue;
         }
-        // The prefix and `value`'s segments, canonical (#1223 review). A segment of any other
-        // form (a leading `::` included) is `None`: the import is not read and the scope is
-        // cut, never read under a path with the segment dropped.
-        let combine = |value: &str| -> Option<Vec<String>> {
+        // Keep an absolute root through nested use lists; all other segments remain
+        // canonical (#1223 review), with unsupported forms cutting the scope.
+        let combine = |value: &str| -> Option<(Vec<String>, bool)> {
             let mut combined = prefix.clone();
+            let value = value.trim();
+            let (value, global) = match value.strip_prefix("::") {
+                Some(rest) if prefix.is_empty() && !global => (rest, true),
+                Some(_) => return None,
+                None => (value, global),
+            };
             if value.trim().is_empty() {
-                return Some(combined);
+                return (!global || !combined.is_empty()).then_some((combined, global));
             }
             let tail = parts(value)?;
             if tail == ["self"] && !combined.is_empty() {
-                return Some(combined);
+                return Some((combined, global));
             }
             combined.extend(tail);
-            Some(combined)
+            Some((combined, global))
         };
         match node.kind() {
             "scoped_use_list" => {
@@ -4771,19 +4796,19 @@ fn imports(
                     .child_by_field_name("path")
                     .map(|n| text(doc, n))
                     .unwrap_or("");
-                let Some(path) = combine(path) else {
+                let Some((path, global)) = combine(path) else {
                     cut = true;
                     continue;
                 };
                 if let Some(list) = node.child_by_field_name("list") {
-                    pending.push((list, path, depth + 1));
+                    pending.push((list, path, global, depth + 1));
                 }
             }
             "use_list" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     owner_step(work, check)?;
-                    pending.push((child, prefix.clone(), depth + 1));
+                    pending.push((child, prefix.clone(), global, depth + 1));
                 }
             }
             _ => {
@@ -4813,7 +4838,7 @@ fn imports(
                     Some(alias) => identifier(&alias),
                     None => Some(String::new()),
                 };
-                let (Some(path), Some(alias)) = (combine(path), alias) else {
+                let (Some((path, global)), Some(alias)) = (combine(path), alias) else {
                     cut = true;
                     continue;
                 };
@@ -4822,6 +4847,7 @@ fn imports(
                     start: node.start_byte(),
                     end: node.end_byte(),
                     path,
+                    global,
                     alias,
                     star,
                     public,
@@ -5151,6 +5177,7 @@ mod cache_tests {
             start: 30,
             end: 40,
             path: path.iter().map(|s| (*s).to_owned()).collect(),
+            global: false,
             alias: None,
             star: true,
             public: true,

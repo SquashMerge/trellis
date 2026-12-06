@@ -3416,6 +3416,38 @@ fn references_rust_wildcard_imported_local_std_module_precedes_standard_library(
 }
 
 #[test]
+fn references_rust_absolute_imports_never_fall_back_to_local_modules() {
+    for (edition, import, local) in [
+        (EDITION_2021, "use std::fs;", true),
+        (EDITION_2021, "use ::std::fs;", false),
+        (PACKAGE, "use ::std::fs;", false),
+        (EDITION_2021, "use std as s;", true),
+        (EDITION_2021, "use ::std as s;", false),
+        (PACKAGE, "use ::std as s;", false),
+    ] {
+        let site = if import.contains(" as ") {
+            "s::fs::read()"
+        } else {
+            "fs::read()"
+        };
+        let source = format!("mod std; {import} fn f() {{ {site}; }}");
+        let input = with_cargo_manifest(
+            snapshot(&[
+                ("src/lib.rs", &source),
+                ("src/std.rs", "pub mod fs { pub fn read() {} }"),
+            ]),
+            edition,
+        );
+        let data = project_rust_source(&input, 20);
+        assert_eq!(
+            has_edge(&data, "src/lib.rs", "src/std.rs"),
+            local,
+            "{edition}: {source}\n{data}"
+        );
+    }
+}
+
+#[test]
 fn references_rust_extern_crate_alias_blocks_standard_library_spelling_fallback() {
     let input = snapshot(&[("src/lib.rs", "extern crate serde as std; use std::Item;")]);
     let data = project_rust_source(&input, 20);

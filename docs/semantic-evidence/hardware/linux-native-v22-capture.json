@@ -1,0 +1,15 @@
+{
+  "semanticProducers": [
+    {
+      "name": "trellis-native-v22-test-support",
+      "status": "recorded",
+      "version": "native-v22",
+      "installedAtCapture": true,
+      "capturedOn": "2026-12-06",
+      "installMethod": "cargo build --locked --features test-support --bin trellis; pinned rust-toolchain.toml (1.99.1), Cargo.lock and build/extractor_inputs.rs; Linux authoring capture, not a hardware performance measurement",
+      "artifactDigest": "sha256:2cf18ece95e37cdf7f3925a4cf0d764011dca800ea34d52fdf755a1220cab169",
+      "executableHash": "2cf18ece95e37cdf7f3925a4cf0d764011dca800ea34d52fdf755a1220cab169",
+      "runtime": "trellis.native.syntax@native-v22 test-support capture build; leading-:: Rust imports retain their absolute root and resolve through the extern prelude; no JavaScript or TypeScript syntax changes; nativeExtractor hash includes the test-support capture adapter; UTF-8; extractionInputs []."
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-# TypeScript conformance corpus — native-v21 DRAFT
+# TypeScript conformance corpus — native-v22 DRAFT
 
 Seven TypeScript sources for #683 cover interfaces, type aliases, enums, generics,
 abstract classes, parameter properties, decorators, overloads, namespaces and
@@ -28,14 +28,25 @@ used to meet a floor.
   candidates and no calls or controls, and its coverage intent requests only
   `definition`, like the call-free JavaScript `public.js` barrel.
 
-The raw capture comes from Trellis's `trellis.native.syntax@native-v21` extractor
+The raw capture comes from Trellis's `trellis.native.syntax@native-v22` extractor
 through the #95 `native-capture` command, with UTF-8 byte coordinates. Native
 identifier-site candidates carry no inferred semantic role or target. `.tsx`
 uses the tree-sitter-typescript `tsx` grammar; other paths use `typescript`.
 Native measurement does no type checking, so `tsconfig.json` (`allowJs:false`,
 `include` of `src/**/*.ts` and `src/**/*.tsx`) and the dependency-free
 `package.json` describe the future semantic project, not native inputs.
-`captures/native.json` has SHA-256
+native-v22 preserves leading `::` on Rust imports and resolves them through the
+existing extern-prelude lookup and edition guard. Stored Rust reference results
+change; TypeScript syntax does not. The current capture descriptor and Linux
+authoring provenance are pinned in
+`docs/semantic-evidence/hardware/linux-native-v22-capture.json`; this is not a
+hardware performance measurement. Regenerate the bundle with
+`node tools/semantic-contract/cli.mjs generate --fixture typescript` after a
+fresh `native-capture`. Occurrence IDs include the producer version.
+
+## Historical captures
+
+The previous native-v21 `captures/native.json` had SHA-256
 `43a1c1b1085d24640d6985c779bd351e00de32149ae36cde4e8cae9bc9bf76ae`. The compiled
 native extractor hash is
 `5a8d954bc7b36b89df5387d98a870fbaa7d9db6d5ae13ff45ae48da1caabf836`, pinned as

@@ -1,4 +1,4 @@
-# JavaScript conformance corpus — native-v21 DRAFT
+# JavaScript conformance corpus — native-v22 DRAFT
 
 An independently authored event-processing workbench for #28: ten ES modules
 cover parsing, normalization, stages, editing, history and runtime extensions.
@@ -18,7 +18,7 @@ family, dropped record or artificial tagged-template gap is used to meet a floor
 - 10 production capability reports; every family is available with no gaps.
 - Two independent command runs are byte-identical. Semantic counts remain zero.
 
-The raw capture comes from Trellis's actual `trellis.native.syntax@native-v21`
+The raw capture comes from Trellis's actual `trellis.native.syntax@native-v22`
 extractor through the #95 `native-capture` command. It uses UTF-8 byte coordinates,
 not the old helper's UTF-16 offsets. Native identifier-site candidates carry no
 inferred semantic role or target. Narrow explicit renamed imports have measured
@@ -31,7 +31,18 @@ barrel. Zero calls is not unsupported. Annotations contain native coverage only;
 scenario arrays, semantic artifacts, dispositions, callable negatives and rooted
 answers are empty. `generated/manifest.json` selects the content-addressed bundle.
 
-## Current native-v21 recapture
+## Current native-v22 recapture
+
+native-v22 preserves leading `::` on Rust imports and resolves them through the
+existing extern-prelude lookup and edition guard. Stored Rust reference results
+change; JavaScript syntax does not. The current capture descriptor and Linux
+authoring provenance are pinned in
+`docs/semantic-evidence/hardware/linux-native-v22-capture.json`; this is not a
+hardware performance measurement. Regenerate the bundle with
+`node tools/semantic-contract/cli.mjs generate --fixture javascript` after a
+fresh `native-capture`. Occurrence IDs include the producer version.
+
+### Previous native-v21 capture
 
 native-v21 (#1493) admits the `self` leaf of a Rust use list (`use a::b::{self, C}`) as a
 reference candidate. No JavaScript or TypeScript construct changed. The production
@@ -202,7 +213,7 @@ No executable, parser archive or fixture-local replacement extractor is vendored
 The obsolete TypeScript capture script and script-plus-parser archive pins are
 removed. F7's Python/tarfile reproducibility dependency no longer exists.
 
-## Reproduce the current native-v21 capture
+## Reproduce the current native-v22 capture
 
 The commands below reproduce the current capture, not the historical native-v10
 or native-v11 hashes above. From the repository root, use an owned target directory and the

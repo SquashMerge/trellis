@@ -109,6 +109,7 @@ impl Encoder {
                 start,
                 end,
                 path,
+                global,
                 alias,
                 star,
                 public,
@@ -118,6 +119,7 @@ impl Encoder {
             self.position(document, *start);
             self.position(document, *end);
             self.strings(path);
+            self.flag(*global);
             self.flag(alias.is_some());
             if let Some(alias) = alias {
                 self.text(alias);
@@ -502,6 +504,7 @@ mod tests {
         };
         let mut imports = Imports::default();
         imports.push(Import {
+            global: false,
             start: 5,
             end: 9,
             path: vec!["crate".into(), "f".into()],
@@ -642,6 +645,7 @@ mod tests {
             |c| c.scopes[0].imports.all[0].start = 9,
             |c| c.scopes[0].imports.all[0].end = 5,
             |c| c.scopes[0].imports.all[0].path.push("x".into()),
+            |c| c.scopes[0].imports.all[0].global = true,
             |c| c.scopes[0].imports.all[0].alias = None,
             |c| c.scopes[0].imports.all[0].star = true,
             |c| c.scopes[0].imports.all[0].public = false,

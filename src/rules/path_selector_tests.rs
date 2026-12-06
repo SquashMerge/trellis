@@ -119,6 +119,24 @@ fn an_import_and_a_use_through_it_deviate() {
 }
 
 #[test]
+fn an_absolute_import_and_a_use_through_it_deviate() {
+    let text = "use ::std::fs;\npub fn f(p: &str) {\n    fs::read(p);\n}\n";
+    assert_eq!(
+        deviation(text),
+        vec![(1, "::std::fs".into()), (3, "fs::read".into())]
+    );
+}
+
+#[test]
+fn an_absolute_crate_alias_reaches_its_paths() {
+    let text = "use ::std as s;\npub fn f() {\n    s::net::TcpListener::bind(\"x\");\n}\n";
+    assert_eq!(
+        deviation(text),
+        vec![(3, "s::net::TcpListener::bind".into())]
+    );
+}
+
+#[test]
 fn a_use_list_leaf_deviates_alone() {
     // `io` is std's too, but no selected path names it.
     let text = "use std::{io, fs};\npub fn f() -> io::Result<Vec<u8>> {\n    fs::read(\"x\")\n}\n";
