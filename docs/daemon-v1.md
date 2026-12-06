@@ -1,7 +1,8 @@
 # Rust daemon v1
 
-> Current language update: native Java and Python navigation/static sequences are now available.
-> See [support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
+> Current language update: native navigation and static sequences are available for JavaScript,
+> TypeScript, Rust, Java and Python. See [Rust support](rust-support.md) and
+> [Java and Python support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
 
 This is a runnable foundation, not the complete Trellis product. It implements native
 JavaScript, TypeScript, Rust, Java and Python indexing, kept current by the daemon's watcher,

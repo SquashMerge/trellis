@@ -8,14 +8,14 @@ open source-linked static sequence diagrams. These are possible paths, not runti
 
 ## Start here
 
-Requires stable Rust/Cargo and a native C toolchain (tree-sitter and bundled SQLite).
+Requires Rust/Cargo and a native C toolchain (tree-sitter and bundled SQLite). The Rust
+toolchain is pinned in `rust-toolchain.toml` (1.99.1); rustup installs it on first use.
 The authenticated daemon currently requires Unix private-file permissions.
 Official macOS ARM64 releases include Metal acceleration; Linux releases are CPU-only.
 Ordinary Cargo builds keep CPU-only defaults. For a Metal-enabled macOS source install,
 use `cargo install --path . --locked --features metal`. See [Release builds](docs/releases.md).
 
 ```sh
-cargo test --locked --all-targets
 cargo run --locked -- index
 mkdir -m 700 -p "$HOME/.trellis-private"
 cargo run --locked -- serve --token-file "$HOME/.trellis-private/token"
@@ -29,8 +29,8 @@ The daemon indexes the checkout and refreshes it when files change.
 Ctrl-C stops `serve`; the daemon keeps running until you [stop it](docs/quickstart.md#2-start-trellis-and-connect-the-web-app).
 
 Without SCIP, calls are visible as unresolved syntax; Trellis does not guess their targets.
-For the existing feature-factory snapshot with semantic resolution, see
-[the daemon guide](docs/daemon-v1.md#use-the-existing-semantic-snapshot).
+To resolve them, run a pinned semantic producer with `trellis producer`; see
+[the quickstart](docs/quickstart.md#5-add-semantic-evidence).
 
 Current storage uses fixed per-user cache/data locations **outside the repository**; `--state-dir`
 is removed. A disposable index follows the checkout path. The Git workspace UUID remains shared
@@ -122,7 +122,7 @@ null reason does not prove vector availability. See the
 - Loopback-only API with bearer authentication, Host/Origin checks and a cached-source viewer.
 - `trellis api`: the few browser routes the Herdr mod reads, through the daemon socket, so the mod can read another machine's daemon with Herdr's `exec` ([details](docs/daemon-v1.md#trellis-api-browser-routes-through-the-cli-817)).
 - Inline file → method browsing and source-linked static sequence diagrams for all five supported languages.
-- Java/Python class diagrams with scoped candidate links, right-click related-class expansion, and source/method navigation.
+- Class diagrams for Java, Python, JavaScript, TypeScript and Rust, with scoped candidate links, right-click related-class expansion, and source/method navigation.
 - Reversible fluent Rust chain grouping, with every measured call retained.
 - Automatic local Rust/Cargo library declaration catalog and explicit source viewing. Candidate type lanes are terminal; compiler receiver/dispatch resolution is still unavailable.
 - Compact outgoing call rows with deliberate one-level branch expansion.
@@ -147,8 +147,9 @@ fifteen tools, in this order: `trellis_workspace_describe`, `trellis_find_symbol
 `trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
 `trellis_rules_for`. The daemon serves evidence from one selected,
 validated cached snapshot; before a valid head is ready, evidence tools return typed
-`index_not_ready`, while describe can report not-ready status. Declaration takes a `symbolId` with
-no `limit` or `view`; outgoing calls takes a `symbolId` and optional `limit`, with no `view`.
+`index_not_ready`, while describe can report not-ready status. Declaration, outgoing calls,
+incoming calls and the call graph name their symbol by `symbolId` or by `lookupKey`. Declaration
+has no `limit` or `view`; outgoing calls has an optional `limit` and no `view`.
 Outgoing and incoming calls show each call's published semantic binding (resolution, target,
 ambiguous candidates and freshness) from the sole published producer whose profile covers
 each call's language, or from an explicit optional `semanticProducerId`. A language that none
@@ -160,13 +161,17 @@ Symbols, declaration data and calls include inclusive 1-based `lines` beside byt
 source is selectable; `NativeCandidate` has no `lines`. Use the returned `evidenceBasis` and
 referenced document `contentHash` to pin a bounded `trellis_read_source` by path and lines.
 Each tool's `content[0].text` is a deterministic summary of at most 512 UTF-8 bytes; the full,
-schema-valid result is in `structuredContent`. MCP does not execute repository code or trigger
-on-demand indexing, enroll grants, expose an HTTP listener or accept authenticated MCP intake.
+schema-valid result is in `structuredContent`. MCP does not execute repository code, enroll
+grants, expose an HTTP listener or accept authenticated MCP intake, and no tool requests an index
+run. Indexing is the daemon's: a `trellis_workspace_describe` call, or an evidence call on a
+checkout that already has an index, activates the checkout, and its worker then indexes it and
+keeps it current. An evidence call on a checkout with no index yet returns `index_not_ready`
+without activating it.
 See the [MCP contract](docs/mcp-readonly-pilot-contract.md) for limits and schemas. Run the native
 protocol fixtures with `cargo nextest run --locked --features test-support --test mcp -E 'test(/^mcp_protocol::/)'`.
 
 `trellis_call_graph` (#40) answers a rooted, revision-pinned outgoing call graph from one
-`symbolId`: a pinned breadth-first traversal bounded by `depth` (0-5), `maxNodes` (1-150) and
+`symbolId` or `lookupKey`: a pinned breadth-first traversal bounded by `depth` (0-5), `maxNodes` (1-150) and
 `maxCalls` (0-500), optionally using one selected semantic producer (`semanticProducerId`). Only
 fresh, exact, unambiguous internal direct or constructor bindings expand; every other call is a
 labelled boundary, and frontiers, `partial` and warnings say what was left out. It is static
@@ -190,9 +195,11 @@ the native call and the native declaration of its exactly bound target:
 `depth`. A `dynamic` or `unknown` binding is a boundary with reason `dispatch`: the graph shows
 the bound declaration as the call's target and does not expand it.
 
-[Reviewed architecture rules](docs/rules.md) adds three read-only MCP tools
-(`trellis_references`, `trellis_rules_check`, `trellis_rules_explain`), the no-argument
-`trellis_propose_rules` proposal prompt, and CLI JSON references/rules checks.
+[Reviewed architecture rules](docs/rules.md) adds the read-only MCP tools
+`trellis_references`, `trellis_rules_check`, `trellis_rules_explain`, `trellis_rules_diff` and
+`trellis_rules_for`, the no-argument `trellis_propose_rules` proposal prompt, and CLI JSON
+references/rules checks. `trellis_endpoints` and `trellis_show` complete the catalog listed
+above; the [MCP contract](docs/mcp-readonly-pilot-contract.md) describes each tool.
 Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.
@@ -214,16 +221,17 @@ design background).
 ## Development
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-node --test tests/shell-ui.test.cjs
+./tools/verify --lane lint          # cargo fmt and clippy, with and without test-support
+tools/test-selected <selector>...   # the tests of the files you changed (see below)
+./tools/verify                      # the full gate; CI runs each lane as its own job
 cargo run --locked -- --help
 ```
 
+`./tools/verify` runs the Rust tests with `cargo nextest`, which it requires
+(`cargo install cargo-nextest --locked`).
+
 The browser client is embedded in the executable. Rebuild after editing `web/`.
 Tests are offline and use temporary workspaces; no provider credentials or inference is used.
-The existing selection-experiment budget is closed and is not changed by this implementation.
 
 ### Running selected tests
 
@@ -311,10 +319,15 @@ issue-writing guidance.
 
 ## Repository layout
 
-- `src/`, `web/`: daemon and browser.
-- `tests/mcp/`: pinned MCP conformance-test dependencies.
+- `src/`, `web/`: daemon, CLI, MCP server and the embedded browser client.
+- `skills/`: the MCP skills the server ships.
+- `drivers/`: resident semantic producer drivers.
+- `herdr-mod/`: the Herdr mod that shows Trellis in a pane.
+- `tests/`: Rust and Node tests; `tests/mcp/` also holds the pinned MCP conformance-test dependencies.
 - `tests/fixtures/`: synthetic fixtures and retained feature-factory evidence.
+- `tools/`: `verify`, `test-selected`, release and check scripts.
 - `tools/extraction/`, `tools/selection/`: standalone offline research harnesses.
+- `docs/`: guides, contracts, decisions and [amendments](docs/amendments/README.md); `docs/design/` holds the design packets.
 - `docs/research/`: historical reports and screenshots, separate from runtime implementation.
 
 See [research evidence](docs/research/README.md) before running historical tooling. Provider trials
