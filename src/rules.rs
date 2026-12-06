@@ -978,6 +978,9 @@ mod non_production_tests;
 mod path_reach_tests;
 
 #[cfg(test)]
+mod nested_workspace_tests;
+
+#[cfg(test)]
 mod unassigned_tests;
 
 #[cfg(test)]

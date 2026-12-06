@@ -3255,4 +3255,7 @@ mod parallel_tests;
 mod classification_tests;
 
 #[cfg(test)]
+mod nested_workspace_tests;
+
+#[cfg(test)]
 mod read_pins_tests;
