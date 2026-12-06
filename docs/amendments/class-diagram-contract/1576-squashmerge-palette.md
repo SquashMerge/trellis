@@ -1,0 +1,39 @@
+# Amendment (#1576): class diagrams keep the SquashMerge palette
+
+- **Issue:** [#1576](https://github.com/SquashMerge/trellis/issues/1576)
+- **Owner ruling:** update the diagram contracts to the palette in use, the SquashMerge colours (owner ruling 2026-12-06, recorded on [#1576](https://github.com/SquashMerge/trellis/issues/1576))
+- **Date:** 2026-12-06
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [Class diagram slice](../../class-diagram-contract.md#class-diagram-slice)
+
+The frontend rule "Maintain charcoal/flame-orange, local fonts, 13px labels, no invented
+cardinalities" now reads:
+
+> Maintain the SquashMerge brand palette, local fonts, 13px labels, no invented
+> cardinalities.
+
+Only the palette changes. Local fonts, 13px labels and the ban on invented cardinalities
+stand as written.
+
+The palette is the one in [DESIGN.md § Visual tokens](../../../DESIGN.md#visual-tokens),
+defined once as the `--sm-*` custom properties in `web/style.css`. DESIGN.md holds the
+values; a later change to a value there needs no new amendment here. The app has one
+theme, dark. The class diagram takes its colours from those tokens and adds none of its
+own:
+
+| Diagram role | Token | Value today |
+|---|---|---|
+| Canvas | ink | `#0B0C10` |
+| Class card fill | raised | `#1D1E2A` |
+| Alternate fill | surface | `#14151D` |
+| Class names and primary text | white | `#F7F7FB` |
+| Secondary text | muted | `#B8BAC8` |
+| Card borders and relationship lines | control | `#777A8E` |
+| Member links, hover and keyboard focus | lavender | `#ABA5FF` |
+| Focus class outline (2px stroke) | purple | `#7770DC` |
+| Notices | gold | `#FFC20A` |
+
+Syntax candidates stay distinguished by dashed edges and labels, as the contract already
+requires, not by hue.
+
+This supersedes only the words "charcoal/flame-orange" in the rule that links here.
