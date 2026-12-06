@@ -86,6 +86,27 @@ class CheckTests(unittest.TestCase):
         corpus.check_delta(reply, cli, cli, "step")
         self.assertTrue(corpus.record["failures"])
 
+    def test_a_delta_that_differs_only_in_a_relationship_fails(self):
+        """#1545: a re-emitted document whose relationships differ from the CLI's is not equal,
+        and one whose relationships differ only in order passes on admitted evidence."""
+        def doc(*relationships):
+            info = field(1, b"S#") + b"".join(field(4, field(1, t) + varint(3 << 3) + varint(1))
+                                              for t in relationships)
+            return field(1, b"a.py") + field(3, info)
+
+        cli = {"a.py": doc(b"A#", b"B#")}
+        for emitted, passes in ((doc(b"B#", b"A#"), True), (doc(b"A#"), False), (doc(b"A#", b"C#"), False)):
+            corpus = self.corpus()
+            reply = {"artifact": self.artifact([emitted]), "emitted": ["a.py"], "reemitted": ["a.py"]}
+            counts = corpus.check_delta(reply, cli, cli, "step")
+            if passes:
+                self.assertEqual((counts["bytesEqual"], counts["evidenceEqual"], corpus.record["failures"]),
+                                 (0, 1, []))
+            else:
+                self.assertEqual((counts["bytesEqual"], counts["evidenceEqual"]), (0, 0))
+                self.assertTrue(any(f.startswith("step: a.py:") for f in corpus.record["failures"]),
+                                corpus.record["failures"])
+
 
 class PlanTests(unittest.TestCase):
     """The batch row's roots and module names, as `settings_tests` pins them for the plan."""

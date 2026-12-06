@@ -691,6 +691,20 @@ mod tests {
         );
     }
 
+    /// The negative control, whichever real producers are qualified: scip-typescript's record
+    /// form rejects another producer's record.
+    #[test]
+    fn the_scip_typescript_form_rejects_a_native_record() {
+        let record = serde_json::json!({
+            "driverSourceSha256": "a".repeat(64),
+            "driverSha256": {"aarch64-apple-darwin": "b".repeat(64)},
+            "pyreflyVersion": "1.6.0-dev.2",
+            "qualification": {"harnessVersion": 1, "recordedOn": "2026-12-03",
+                "corpora": ["probe"], "steps": 3, "result": "passed"},
+        });
+        assert!(serde_json::from_value::<DeltaMode>(record).is_err());
+    }
+
     /// The harness qualified scip-typescript's delta mode on Apple Silicon macOS (#1558): a
     /// build for that target may submit deltas.
     #[test]
