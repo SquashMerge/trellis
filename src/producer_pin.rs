@@ -714,10 +714,18 @@ mod tests {
         );
         assert_eq!(mode.qualification.result, "passed");
         assert!(delta_qualified(&pin));
-        // Another reference pin records none.
-        assert!(!delta_qualified(
-            &pinned_producer_by_id("scip-java").unwrap()
-        ));
+        // The scip-typescript form names only its own record: scip-java's, in its own form, is
+        // not one, and a reference pin with no record is not qualified.
+        assert_eq!(
+            delta_mode(&pinned_producer_by_id("scip-java").unwrap()),
+            None
+        );
+        let unrecorded = PinnedProducer {
+            name: "scip-unrecorded".to_owned(),
+            ..pin
+        };
+        assert_eq!(delta_mode(&unrecorded), None);
+        assert!(!delta_qualified(&unrecorded));
     }
 
     /// A driver change ships only with a new harness record (#1547): scip-java's delta mode names
