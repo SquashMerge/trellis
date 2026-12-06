@@ -1206,6 +1206,7 @@ impl RustPackages {
                         key,
                         value,
                         member.dir,
+                        member.root,
                         member.inherited,
                     );
                     bound.entry(name).or_default().add(key, declared);
@@ -1309,7 +1310,7 @@ impl<'m> Captured<'m> {
         Ok(Self(captured))
     }
 
-    /// The member's own manifest and its source set's root manifest, when captured.
+    /// The member's own manifest and its own workspace root's manifest, when captured.
     fn member(
         &self,
         member: &super::cargo_workspace::CrateManifest<'_>,
@@ -1322,7 +1323,15 @@ impl<'m> Captured<'m> {
         let Some(&manifest) = self.0.get(&(member.source_set, path.as_str())) else {
             return Ok(None);
         };
-        let root = self.0.get(&(member.source_set, "Cargo.toml")).copied();
+        let root_path = if member.root.is_empty() {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{}/Cargo.toml", member.root)
+        };
+        let root = self
+            .0
+            .get(&(member.source_set, root_path.as_str()))
+            .copied();
         for input in std::iter::once(manifest).chain(root) {
             ensure!(
                 input.bytes.is_some() == input.content_hash.is_some(),
@@ -1396,6 +1405,7 @@ pub(crate) fn rust_declarations(
                     key,
                     value,
                     member.dir,
+                    member.root,
                     member.inherited,
                 ) {
                     declarations.push((package, test));
@@ -1424,9 +1434,12 @@ pub(crate) fn rust_declarations(
     Ok(result)
 }
 
-/// What one dependency entry of a member declares. `workspace = true` takes the root's
-/// `[workspace.dependencies]` entry of the same key, its `package` included; a member-side
-/// `package` beside it is ignored, as Cargo ignores it.
+/// What one dependency entry of a member declares. `workspace = true` takes the
+/// `[workspace.dependencies]` entry of the same key from the member's own workspace root,
+/// whose manifest is `root` and whose directory is `root_dir` (#1569), its `package`
+/// included; a member-side `package` beside it is ignored, as Cargo ignores it. An inherited
+/// `path` is read from `root_dir`.
+#[allow(clippy::too_many_arguments)] // One entry's captured inputs stay explicit.
 fn declared(
     manifest: &ManifestInput,
     root: Option<&ManifestInput>,
@@ -1434,6 +1447,7 @@ fn declared(
     key: &str,
     value: &toml::Value,
     dir: &str,
+    root_dir: &str,
     inherited: Option<&toml::Table>,
 ) -> Declared {
     let evidence =
@@ -1463,7 +1477,7 @@ fn declared(
         if entry.get("workspace").is_some() {
             return Declared::Unproved;
         }
-        let source = source(entry, "");
+        let source = source(entry, root_dir);
         let version = match source {
             Source::Package(_, version) => version,
             _ => None,

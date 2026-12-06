@@ -191,9 +191,30 @@ fn trellis_layout_detects_daemon_herdr_mod_and_web_apps() {
             ("trellis-web", "manifest", Some("web/package.json"))
         ]
     );
-    // The stubs carry no references, so the inventory has no rule instances to count.
-    assert_eq!(data["counts"]["comparable"], 0);
-    assert_eq!(data["noApp"]["counts"], data["counts"]);
+    // The stubs carry no references. The only instances are the Cargo `path` dependency sites
+    // (#1271) of the nested workspaces' members, proved since #1569: each is unknown, because
+    // no stub is a library root.
+    let sources: Vec<&str> = data["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            assert_eq!(row["status"], "unknown", "{row}");
+            row["target"]["path"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            "drivers/pyrefly/src/main.rs",
+            "tests/fixtures/resident-ra/build-inputs/app/src/main.rs",
+            "tests/fixtures/scip-rust-analyzer-packages/workspace/crates/beta/src/main.rs",
+        ]
+    );
+    assert_eq!(data["counts"]["conforms"], 0);
+    assert_eq!(data["counts"]["deviates"], 0);
+    // Their sources are in hidden layers of the `trellis` app, so none is outside the apps.
+    assert_eq!(data["noApp"]["counts"]["comparable"], 0);
 }
 
 #[test]

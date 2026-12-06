@@ -3,7 +3,8 @@
 //! change a row whose source is outside the nested root: `[[centralize]]` (#1273) and
 //! `declare_only_in` (#1269).
 //!
-//! The fixtures were added with the results the base commit gives, before the change.
+//! The fixtures were added with the results the base commit gives, before the change; each
+//! expectation it changed is marked "Expected change".
 use super::access_tests::{check, check_paths, rows};
 use super::*;
 use crate::architecture_inputs::ManifestInput;
@@ -106,20 +107,24 @@ fn owner(source: &str, status: &str, count: u64) -> (String, String, String, Val
 }
 
 /// `[[centralize]]` counts the owners of an endpoint over the whole checkout. A Rust client
-/// call in a nested workspace is no rule site while its crate is unproved (#1274), so the
-/// outer caller is the endpoint's one owner.
+/// call is a rule site only when its crate is proved (#1274), so a call in a proved nested
+/// workspace is a second owner of the outer caller's endpoint.
 #[test]
 fn a_nested_client_call_and_the_outer_owner_of_its_endpoint() {
     let filter = ["src/client.rs".to_owned()];
     // Expected change (#1569): with the nested root proved, its call is a second owner.
+    // The outer row deviates, also in a check filtered to the outer file.
     let shot = two_callers(PROVED);
     assert_eq!(
         owners(&check(CENTRALIZE, &shot)),
-        [owner("src/client.rs", "conforms", 1)]
+        [
+            owner("inner/src/lib.rs", "deviates", 2),
+            owner("src/client.rs", "deviates", 2)
+        ]
     );
     assert_eq!(
         owners(&check_paths(CENTRALIZE, &shot, &filter)),
-        [owner("src/client.rs", "conforms", 1)]
+        [owner("src/client.rs", "deviates", 2)]
     );
     // A refused nested root: as on the base commit.
     let shot = two_callers(REFUSED);
@@ -194,15 +199,19 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A `declare_only_in` name is checked against the proved members. A name that names only a
-/// nested workspace's package is a `reference` error while that workspace is unproved.
+/// A `declare_only_in` name is checked against the proved members of every workspace. A name
+/// that names only a nested workspace's package is a `reference` error only while that
+/// workspace is not proved.
 #[test]
 fn declare_only_in_naming_only_a_nested_member() {
     // Expected change (#1569): with the nested root proved, the name is valid, the nested
     // member's declaration conforms and the outer member's deviates.
     assert_eq!(
         outcome(ONLY_IN, &two_declarers(PROVED), "axum-only-in-gen"),
-        Err("reference".to_owned())
+        Ok(pairs(&[
+            ("crates/app/src/lib.rs", "deviates"),
+            ("tools/gen/src/lib.rs", "conforms"),
+        ]))
     );
     // A refused nested root: as on the base commit.
     assert_eq!(
@@ -211,15 +220,18 @@ fn declare_only_in_naming_only_a_nested_member() {
     );
 }
 
-/// The declaration policy judges the members of every proved workspace. Under a root `deny`
-/// entry with `declarations = true`, only the outer member's declaration is an instance
-/// while the nested workspace is unproved.
+/// The declaration policy judges the members of every proved workspace: under a root `deny`
+/// entry with `declarations = true`, a proved nested member's declaration is an instance
+/// too.
 #[test]
 fn the_declaration_policy_and_a_nested_member() {
     // Expected change (#1569): with the nested root proved, its declaration deviates too.
     assert_eq!(
         outcome(DENY, &two_declarers(PROVED), DECLARATIONS),
-        Ok(pairs(&[("crates/app/src/lib.rs", "deviates")]))
+        Ok(pairs(&[
+            ("crates/app/src/lib.rs", "deviates"),
+            ("tools/gen/src/lib.rs", "deviates"),
+        ]))
     );
     // A refused nested root: as on the base commit.
     assert_eq!(
@@ -257,8 +269,15 @@ fn one_package_name_in_two_workspaces_and_an_unproved_nested_member() {
         Ok(pairs(&[
             ("crates/app/src/lib.rs", "conforms"),
             ("crates/other/src/lib.rs", "deviates"),
+            ("tools/app/src/lib.rs", "conforms"),
         ]))
     );
     let data = check(&text, &snapshot);
-    assert_eq!(data[UNPROVED_MANIFESTS], json!([]));
+    let unproved: Vec<_> = data[UNPROVED_MANIFESTS]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|manifest| manifest["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(unproved, ["tools/broken/Cargo.toml"]);
 }

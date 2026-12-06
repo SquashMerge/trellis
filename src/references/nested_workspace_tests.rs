@@ -221,14 +221,17 @@ fn a_nested_root_with_a_package_beside_the_checkout_package() {
             ("loose/src/lib.rs", "use std::fmt::Debug;\n"),
         ]),
         &[
+            "root inner/src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+            "root inner/src/main.rs bin uniform=true externs=[inner=inner/src/lib.rs] packages=[serde=serde]",
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
-            "members [outer]",
+            "members [inner,outer]",
+            "declares inner/src/lib.rs serde from [inner/Cargo.toml#dependencies]",
+            "edge inner/src/lib.rs -> inner/src/a.rs [a::X]",
+            "edge inner/src/lib.rs -> package serde [serde::Serialize]",
+            "edge inner/src/lib.rs -> package std [std::fmt::Debug]",
+            "edge inner/src/main.rs -> inner/src/lib.rs [inner::run]",
             "edge src/lib.rs -> src/m.rs [m::Y]",
             "edge src/m.rs -> src/lib.rs [crate::top]",
-            "unknown inner/src/lib.rs [a::X] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [serde::Serialize] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
-            "unknown inner/src/main.rs [inner::run] rust_module_ownership_unproved",
             "unknown loose/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
         ],
     );
@@ -253,13 +256,16 @@ fn a_nested_root_in_a_checkout_with_no_top_level_manifest() {
             ("inner/src/main.rs", INNER_MAIN),
         ]),
         &[
-            "members []",
+            "root inner/src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+            "root inner/src/main.rs bin uniform=true externs=[inner=inner/src/lib.rs] packages=[serde=serde]",
+            "members [inner]",
+            "declares inner/src/lib.rs serde from [inner/Cargo.toml#dependencies]",
+            "edge inner/src/lib.rs -> inner/src/a.rs [a::X]",
+            "edge inner/src/lib.rs -> package serde [serde::Serialize]",
+            "edge inner/src/lib.rs -> package std [std::fmt::Debug]",
+            "edge inner/src/main.rs -> inner/src/lib.rs [inner::run]",
             "edge src/lib.rs -> src/m.rs [m::Y]",
             "edge src/m.rs -> src/lib.rs [crate::top]",
-            "unknown inner/src/lib.rs [a::X] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [serde::Serialize] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
-            "unknown inner/src/main.rs [inner::run] rust_module_ownership_unproved",
         ],
     );
 }
@@ -296,11 +302,19 @@ fn a_nested_virtual_root_and_what_its_members_inherit() {
             ("ws/util/src/lib.rs", "pub struct U;\n"),
         ]),
         &[
-            "members []",
-            "unknown ws/crates/app/src/lib.rs [core_lib::C] rust_module_ownership_unproved",
-            "unknown ws/crates/app/src/lib.rs [parse::parse] rust_module_ownership_unproved",
-            "unknown ws/crates/app/src/lib.rs [serde::Serialize] rust_module_ownership_unproved",
-            "unknown ws/crates/app/src/lib.rs [util::U] rust_module_ownership_unproved",
+            "root ws/crates/app/src/lib.rs lib uniform=true externs=[core_lib=ws/crates/core/src/lib.rs,serde=?,util=ws/util/src/lib.rs] packages=[serde=serde]",
+            "root ws/crates/core/src/lib.rs lib uniform=true externs=[] packages=[]",
+            "root ws/util/src/lib.rs lib uniform=true externs=[] packages=[]",
+            "site ws/crates/app/src/lib.rs core-lib -> ws/crates/core/src/lib.rs",
+            "site ws/crates/app/src/lib.rs util -> ws/util/src/lib.rs",
+            "site ws/crates/app/src/lib.rs util (test) -> ws/util/src/lib.rs",
+            "members [app,core-lib,util]",
+            "declares ws/crates/app/src/lib.rs serde from [ws/Cargo.toml#workspace.dependencies,ws/crates/app/Cargo.toml#dependencies]",
+            "edge ws/crates/app/src/lib.rs -> package serde [serde::Serialize]",
+            "edge ws/crates/app/src/lib.rs -> ws/crates/app/src/parse.rs [parse::parse]",
+            "edge ws/crates/app/src/lib.rs -> ws/crates/core/src/lib.rs [core-lib | core_lib::C]",
+            "edge ws/crates/app/src/lib.rs -> ws/util/src/lib.rs [util | util::U]",
+            "edge ws/crates/app/src/lib.rs -> ws/util/src/lib.rs [util] (test)",
             "unknown ws/crates/skip/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
         ],
     );
@@ -331,9 +345,10 @@ fn an_inner_root_that_does_not_claim_the_outer_roots_member() {
             ]),
             &[
                 "root inner/member/src/lib.rs lib uniform=true externs=[] packages=[]",
-                "members [member]",
+                "root inner/src/lib.rs lib uniform=true externs=[] packages=[]",
+                "members [inner,member]",
                 "edge inner/member/src/lib.rs -> inner/member/src/b.rs [b::b]",
-                "unknown inner/src/lib.rs [a::X] rust_module_ownership_unproved",
+                "edge inner/src/lib.rs -> inner/src/a.rs [a::X]",
             ],
         );
     }
@@ -374,11 +389,13 @@ fn the_set_wide_guarantees_hold_for_a_nested_root() {
             ("other/Cargo.toml", &other),
         ]),
         &[
+            "root named/src/lib.rs lib uniform=false externs=[outer=?] packages=[]",
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
-            "members [outer]",
-            "unknown named/src/lib.rs [a::X] rust_module_ownership_unproved",
-            "unknown named/src/lib.rs [serde::Serialize] rust_module_ownership_unproved",
-            "unknown named/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "members [named,outer,twice]",
+            "declares named/src/main.rs serde from [named/Cargo.toml#dependencies]",
+            "edge named/src/lib.rs -> named/src/a.rs [a::X]",
+            "edge named/src/lib.rs -> package std [std::fmt::Debug]",
+            "unknown named/src/lib.rs [serde::Serialize] rust_export_name_set_unknown",
             "unknown twice/src/main.rs [a::X] rust_module_ownership_unproved",
         ],
     );
@@ -409,11 +426,15 @@ fn path_sites_reach_across_workspaces_and_names_do_not() {
             ("inner/src/lib.rs", "use outer::top;\npub fn run() {}\n"),
         ]),
         &[
+            "root inner/src/lib.rs lib uniform=true externs=[outer=?] packages=[]",
             "root src/lib.rs lib uniform=true externs=[inner=?] packages=[]",
+            "site inner/src/lib.rs outer -> src/lib.rs",
+            "site inner/src/lib.rs outer-build -> src/lib.rs",
             "site src/lib.rs inner -> inner/src/lib.rs",
-            "members [outer]",
+            "members [inner,outer]",
+            "edge inner/src/lib.rs -> src/lib.rs [outer | outer-build]",
             "edge src/lib.rs -> inner/src/lib.rs [inner]",
-            "unknown inner/src/lib.rs [outer::top] rust_module_ownership_unproved",
+            "unknown inner/src/lib.rs [outer::top] rust_export_name_set_unknown",
             "unknown src/lib.rs [inner::run] rust_export_name_set_unknown",
         ],
     );
@@ -444,14 +465,15 @@ fn a_nested_root_owns_nothing_outside_its_directory() {
             ("inner/src/a.rs", INNER_A),
         ]),
         &[
+            "root inner/src/lib.rs lib uniform=true externs=[] packages=[]",
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
-            "members [outer]",
+            "members [inner,outer]",
+            "edge inner/src/lib.rs -> inner/src/a.rs [a::X]",
             "edge inner/src/lib.rs -> src/x.rs [#[path = \"../../src/x.rs\"]]",
             "edge inner/src/lib.rs -> src/y.rs [include!(\"../../src/y.rs\")]",
             "edge src/lib.rs -> src/parse.rs [parse::parse]",
             "edge src/x.rs -> src/lib.rs [crate::top]",
             "edge src/y.rs -> src/lib.rs [crate::top]",
-            "unknown inner/src/lib.rs [a::X] rust_module_ownership_unproved",
         ],
     );
 }
@@ -474,9 +496,13 @@ fn a_proved_nested_root_lists_its_unproved_manifests() {
             ("ws/nameless/src/lib.rs", "use std::fmt::Debug;\n"),
         ]),
         &[
-            "members []",
+            "root ws/good/src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+            "members [good]",
+            "declares ws/good/src/lib.rs serde from [ws/good/Cargo.toml#dependencies]",
+            "unproved ws/broken/Cargo.toml",
+            "unproved ws/nameless/Cargo.toml",
+            "edge ws/good/src/lib.rs -> package serde [serde::Serialize]",
             "unknown ws/broken/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
-            "unknown ws/good/src/lib.rs [serde::Serialize] rust_module_ownership_unproved",
             "unknown ws/nameless/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
         ],
     );
@@ -518,10 +544,10 @@ fn refused_when_both_roots_claim_a_member() {
             "root inner/member/src/lib.rs lib uniform=false externs=[] packages=[]",
             "members [member]",
             "unknown inner/member/src/lib.rs [b::b] rust_export_name_set_unknown",
-            "unknown inner/member/src/main.rs [member::b::b] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [a::X] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [serde::Serialize] rust_module_ownership_unproved",
-            "unknown inner/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown inner/member/src/main.rs [member::b::b] rust_nested_workspace_overlap",
+            "unknown inner/src/lib.rs [a::X] rust_nested_workspace_overlap",
+            "unknown inner/src/lib.rs [serde::Serialize] rust_nested_workspace_overlap",
+            "unknown inner/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
 }
@@ -553,7 +579,7 @@ fn refused_when_the_outer_root_lists_the_nested_roots_own_package() {
             "edge inner/src/lib.rs -> inner/src/a.rs [a::X]",
             "edge inner/src/lib.rs -> package serde [serde::Serialize]",
             "edge inner/src/lib.rs -> package std [std::fmt::Debug]",
-            "unknown inner/sub/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown inner/sub/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
 }
@@ -595,7 +621,7 @@ fn refused_when_a_twice_claimed_member_would_bind_one_name_twice() {
             "members [dep-a,member]",
             "edge inner/member/src/lib.rs -> dep-a/src/lib.rs [clash::A | dep-a]",
             "edge inner/member/src/lib.rs -> inner/dep-b/src/lib.rs [dep-b]",
-            "unknown inner/dep-b/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown inner/dep-b/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
             "unknown inner/member/src/lib.rs [dep_b::B] rust_export_name_set_unknown",
         ],
     );
@@ -624,9 +650,9 @@ fn two_nested_roots_that_claim_one_package_are_both_refused() {
         ]),
         &[
             "members []",
-            "unknown first/own/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
-            "unknown first/second/mine/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
-            "unknown first/second/shared/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown first/own/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+            "unknown first/second/mine/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+            "unknown first/second/shared/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
 }
@@ -652,7 +678,7 @@ fn refused_when_package_workspace_contradicts_the_nested_root() {
         &[
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
             "members [outer]",
-            "unknown ws/member/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown ws/member/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
     // A package elsewhere names the nested root, which does not claim it.
@@ -670,7 +696,7 @@ fn refused_when_package_workspace_contradicts_the_nested_root() {
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
             "members [outer]",
             "unknown stray/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
-            "unknown ws/member/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown ws/member/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
 }
@@ -694,9 +720,10 @@ fn a_member_whose_package_workspace_names_its_nested_root_is_proved() {
             ("ws/member/src/a.rs", INNER_A),
         ]),
         &[
-            "members []",
-            "unknown ws/member/src/lib.rs [a::X] rust_module_ownership_unproved",
-            "unknown ws/member/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "root ws/member/src/lib.rs lib uniform=false externs=[] packages=[]",
+            "members [member]",
+            "edge ws/member/src/lib.rs -> package std [std::fmt::Debug]",
+            "edge ws/member/src/lib.rs -> ws/member/src/a.rs [a::X]",
         ],
     );
 }
@@ -736,7 +763,7 @@ fn refused_when_a_library_root_leaves_its_package() {
                 "root src/lib.rs lib uniform=true externs=[] packages=[]",
                 "members [outer]",
                 "unknown extras/lib.rs [part::P] rust_module_ownership_unproved",
-                "unknown inner/src/main.rs [std::fmt::Debug] rust_module_ownership_unproved",
+                "unknown inner/src/main.rs [std::fmt::Debug] rust_nested_workspace_overlap",
                 "unknown legacy/build.rs [crate::helper::marker] rust_module_ownership_unproved",
             ],
         );
@@ -749,7 +776,7 @@ fn refused_when_a_library_root_leaves_its_package() {
             "root src/lib.rs lib uniform=false externs=[] packages=[]",
             "members [outer]",
             "unknown extras/lib.rs [part::P] rust_module_ownership_unproved",
-            "unknown inner/src/main.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown inner/src/main.rs [std::fmt::Debug] rust_nested_workspace_overlap",
             "unknown legacy/build.rs [crate::helper::marker] rust_module_ownership_unproved",
         ],
     );
@@ -777,7 +804,7 @@ fn refused_when_a_members_or_exclude_entry_leaves_the_nested_root() {
             &[
                 "root src/lib.rs lib uniform=true externs=[] packages=[]",
                 "members [outer]",
-                "unknown inner/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+                "unknown inner/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
                 "unknown side/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
             ],
         );
@@ -814,7 +841,7 @@ fn refused_when_two_packages_name_one_library_file() {
             "edge host/inner/src/lib.rs -> host/inner/src/a.rs [a::X]",
             "edge host/inner/src/lib.rs -> package std [std::fmt::Debug]",
             "unknown host/inner/src/lib.rs [serde::Serialize] rust_export_name_set_unknown",
-            "unknown host/inner/src/main.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown host/inner/src/main.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
 }
@@ -875,7 +902,7 @@ fn refused_when_module_directories_nest_across_roots() {
             "root a/b/src/lib.rs lib uniform=true externs=[] packages=[]",
             "members [b]",
             "edge a/b/src/lib.rs -> a/b/src/c.rs [c::C]",
-            "unknown a/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown a/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
     // Below: the outer member's library is `host/lib.rs`, and the nested root is `host/tool`.
@@ -895,7 +922,7 @@ fn refused_when_module_directories_nest_across_roots() {
             "root host/lib.rs lib uniform=true externs=[] packages=[]",
             "members [host]",
             "edge host/lib.rs -> host/c.rs [c::C]",
-            "unknown host/tool/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+            "unknown host/tool/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
         ],
     );
 }
