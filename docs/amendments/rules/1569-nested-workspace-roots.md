@@ -132,22 +132,23 @@ and a nested root that would add a second claimant, a second target for a root f
 second root for a module is not proved.
 
 **New evidence can change a rule verdict.** References and client calls that were unknown
-are evidence once their crate is proved, and a rule that reads the whole checkout can
-judge a source outside the nested root differently. With a nested root's files still
-governed by the root rules file, that is exactly:
+are evidence once their crate is proved. Under this amendment alone, a nested root's files
+are governed by the root rules file as before, and the rules see the new evidence:
 
-- **`[[centralize]]`** ([#1273](1273-centralize.md)): a Rust HTTP client call in a newly
-  proved member is a resource-rule site (#1274), so it can be a second owner of an
-  endpoint, and the row of an owner outside the nested root goes from conforms to
-  deviates.
-- **`declare_only_in`** (#1269): a name that names only a nested member was a `reference`
-  error and is valid.
+- **Rows whose source is in a proved nested root** are new or change, under every rule
+  that judges references, declarations or client calls: `$layers`, `$external`,
+  `$declarations`, `$non_production`, access rules of every selector, and `within`. Their
+  destination is a file under the nested root, a package, or, through a new #1271 site, a
+  file outside it.
+- **Rows whose source is outside** change through the two rules that read the whole
+  checkout. `[[centralize]]` ([#1273](1273-centralize.md)): a Rust HTTP client call in a
+  newly proved member is a resource-rule site (#1274), so it can be a second owner of an
+  endpoint, and an outside owner's row goes from conforms to deviates.
+  `declare_only_in` (#1269): a name that names only a nested member was a `reference`
+  error and is valid. No other row with an outside source changes under this amendment.
 
-Every other rule judges one source at a time, so a newly proved reference adds or changes
-only rows whose source is in the nested root: `$layers`, `$external`, `$declarations`,
-`$non_production`, access rules of every selector, and `within`. The
-[apps amendment](1569-nested-workspace-apps.md) later takes a nested app's files out of
-the root file's scope, and with them both effects above.
+This amendment says nothing of what the later ones change; see the
+[design note](../../design/1569-nested-workspace-apps.md#rule-verdicts-that-new-evidence-can-change).
 
 ## Bounds and evidence
 

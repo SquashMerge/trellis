@@ -558,56 +558,63 @@ and keeps main's results, or is disjoint and only adds proofs under the nested r
 ### Rule verdicts that new evidence can change
 
 This is not a proof withdrawn. References and client calls that were unknown become
-evidence, and a rule that reads the whole checkout can then judge a source outside the
-nested root differently. Until slice 3 a nested root's files are still governed by the
-root file, so in slices 1 and 2 this happens. Every rule kind of `docs/rules.md`, for the
-question "can a newly proved reference in a nested root change a row whose source is
-outside it?":
+evidence, and the rules then judge more. The table is for one question, slice by slice:
+**can a row whose source is outside a proved nested root change?** Rows whose source is
+inside one are new or change in every slice, under every rule that judges references,
+declarations or client calls; in slice 1 their destination is a nested file, a package,
+or, through a new #1271 site, an outer file.
 
-| Rule kind | Slice 1 | Why |
-| --- | --- | --- |
-| `$layers`: order, `peers`, `shared_outbound`, `cross_app`, `may_use` | No | One row per source and destination. New rows have a nested source, and in slice 1 a nested destination or a package. |
-| `$external`: deny list, a layer's `external` | No | Judged per source edge. Nested sources get new rows. |
-| `$declarations`, `deny` with `declarations = true` (#1269) | No | New rows whose source is a nested member's manifest. |
-| `declare_only_in` (#1269) | **Yes, validation** | A name that names only a nested member was a `reference` error and is now valid, whatever source filter the check has. Rows of outside members do not change. |
-| Access rules selecting a layer, a package, an npm scope, a path (#1270) or an endpoint (#1273) | No | One row per observed edge or client call. New rows have a nested source. |
-| `within = "forbid_calls"` and calls not judged (#1475) | No | Per source file. |
-| `$non_production` (#1268) | No | Per reference. |
-| `$unassigned` (#1267) | No | It counts files, not references. |
-| `[roles]` and `[[rules]]` | No | They use producer bindings, not native references, and no producer runs on a nested workspace. |
-| **`[[centralize]]` (#1273)** | **Yes** | Owners are counted over the checkout. A Rust client call in a newly proved member is a site (#1274) and can be a second owner, so an outside owner's row goes from conforms to deviates, even in a check filtered to that file. |
-| `[[exceptions]]` | No | An exact pair. |
-| The ratchet | Totals only | Its comparison is checkout-wide: unknown references fall, `unprovedManifests` can gain a nested member's manifest. No pair of an outside source changes. |
-| `interfaces[]`, `trellis_endpoints` | No | Interface evidence does not depend on crate proof. |
+"Slice 3 and later" is for a nested root that becomes its own app. A nested workspace the
+root file absorbs stays in the root scope: for it the slice 1 and 2 columns hold for good,
+because the root file chose to govern it.
 
-**Later slices.** From slice 3 a nested app's files leave the root file's scope, so a
-root-file `[[centralize]]` no longer counts their calls and a root-file `declare_only_in`
-no longer names their members: both effects end, and such a name is a `reference` error
-again. What stays across scopes by design is layer protection (an access rule with a
-`{layer}` selector, and `$non_production`), which needs a reference into the layer and so
-needs slice 2. A nested workspace the root file absorbs stays in the root scope, and its
-evidence counts in root rules for good: the root file chose to govern it.
+| Rule kind | Slice 1 (proof) | Slice 2 (declared dependency) | Slice 3 and later (own app and scope) |
+| --- | --- | --- | --- |
+| `$layers`: order, `peers`, `shared_outbound` | No. A #1271 import from an outer file into a nested package is a row on main already and does not change. | **Yes.** An outer call through a declared dependency resolves into the nested library, so the outer file's row gains the site, or is new. | **Yes.** The nested files leave the root file's layers for the app's own, so every outside row into them, the #1271 ones included, is between two apps: `cross_app` unless `may_use`. |
+| `$external`: deny list, a layer's `external` | No | No | No for outside sources. The root file stops judging the nested sources. |
+| `$declarations`, `deny` with `declarations = true` (#1269) | No | No | No for outside members. The root policy stops checking the nested members. |
+| `declare_only_in` (#1269) | **Yes, validation.** A name that names only a nested member was a `reference` error and is valid. | As slice 1 | **Ends.** The name is a `reference` error in the root file again. |
+| Access rule selecting a layer | No. It already judges #1271 imports, as on main. | **Yes.** A resolved outer reference into a protected layer that holds nested files is a new instance. | **Stays, by design:** layer protection crosses scopes. The layer may now be the nested app's own. |
+| Access rule selecting a package, npm scope, path (#1270) or endpoint (#1273) | No | No | No for outside sources. Root rules stop judging nested sources. |
+| `within = "forbid_calls"`, calls not judged (#1475) | No | **Yes**, when the root file puts the outer and the nested file in one layer. | **Ends.** The nested files are in no root-file layer. |
+| `$non_production` (#1268) | No. It already judges #1271 imports. | **Yes**, for a resolved production reference into a `production = false` layer that holds nested files. | **Stays, by design.** |
+| `$unassigned` (#1267) | No | No | **Yes.** The nested app's files are assigned to its own layer, so the root file's count loses them. |
+| `[roles]` and `[[rules]]` | No. They use producer bindings, and no producer runs on a nested workspace. | No | No |
+| `[[centralize]]` (#1273) | **Yes.** A Rust client call in a newly proved member is a site (#1274) and can be a second owner, so an outside owner's row goes from conforms to deviates, even in a filtered check. | As slice 1 | **Ends.** Owners are counted in the root scope only. |
+| `[[exceptions]]` | No | An exact-pair exception also covers the pair's new sites. | A pair that crosses scopes is excepted from the root file. |
+| The ratchet | Totals: unknown references fall, `unprovedManifests` can grow | Totals | Totals; the record is rewritten |
+| `interfaces[]`, `trellis_endpoints` | No | No | **Yes.** The nested app is an app, so calls between it and other apps are interface pairs. |
 
-**Order.** The interim is real evidence under the rules as they are today, and it ends at
-slice 3. The plan keeps the order and pins the centralize flip as expected. The
-alternative is to land the scope boundary with the proof, in one PR; see "Needs owner
-ruling".
+**Slice 2's column is the owner's answer 1 at work:** a declared dependency resolves, and
+the resolved reference is judged. **Slice 3's "ends" need code:** assigning the implicit
+layer does not by itself make the centralize and declaration evaluators scope-aware, so
+both exclusions are in the slice 3 contract and tests.
+
+**Order.** The plan keeps the order and pins each "Yes" above as an expected result in its
+slice. The alternative for the two slice 1 effects is to land the scope boundary with the
+proof; see "Needs owner ruling".
 
 **This repository, measured.** The nightly check of run 47654784504 has 9,548 instances
 (4,291 production, 5,257 test-only), and every one is a `$layers` row. The root rules
 file has no `[[centralize]]`, no `[external_policy]`, no access rule, no role and no
 `declare_only_in`, so neither affected rule kind exists here. No Rust source under the
 nested roots makes an HTTP client call. No row with a source outside the nested roots has
-a Rust destination inside one. The rows that will change all have nested sources: 7
-production rows (6 under `drivers/`, 1 under `tools/metrics-oracle/`) and 25 test-only
-rows (6, 1, 1 under `tools/synthetic-cohorts/test/composition/` and 17 under
-`tests/fixtures/`) that are unknown with `rust_module_ownership_unproved`. Their new
-destinations are in the same directory, which the root file puts in the same layer
-(`tooling`, or `fixture-inputs`), or are packages. So no existing row can change verdict,
-and no new deviation can arise. The exact new counts need the implementation. The slice 1
-PR must run the check before and after and report it; it is blocked if any row whose
-source is outside the eight nested roots differs in any field, or if `deviates` (2) or
-`excepted` (5) changes.
+a Rust destination inside one. The rows that will change in slice 1 have their source
+under one of the eight nested roots and are unknown with `rust_module_ownership_unproved`:
+**7 production rows** (`drivers/pyrefly/` 3, `drivers/rust-analyzer/` 3,
+`tools/metrics-oracle/` 1) and **13 test-only rows** (`drivers/pyrefly/` 4,
+`drivers/rust-analyzer/` 2, `tests/fixtures/resident-ra/build-inputs/` 3, the
+`scip-rust-analyzer-dispatch` and `scip-rust-analyzer-packages` fixture workspaces 1 each,
+`tools/metrics-oracle/` 1, `tools/synthetic-cohorts/test/composition/` 1). The query, over
+`instances` and `testOnly` of `rules-check.json`: rows whose `target.path` starts with one
+of the eight directories that hold a nested manifest with a `[workspace]` table, and
+whose `unresolved` contains `rust_module_ownership_unproved`. Their new destinations are
+in the same directory, which the root file puts in the same layer (`tooling`, or
+`fixture-inputs`), or are packages. So no existing row can change verdict in slice 1, and
+no new deviation can arise. The artifact is a baseline, not a prediction of every changed
+row. The slice 1 PR must run the check before and after and report it; it is blocked if
+any row whose source is outside the eight nested roots differs in any field, or if
+`deviates` (2) or `excepted` (5) changes.
 
 Also new, outside proofs: a refused root's sites carry the new reason, and new members
 give new #1271 sites (the Pyrefly driver's five `rust_path_uncaptured` rows).
@@ -623,14 +630,15 @@ unproved.
 
 ### Needs owner ruling
 
-1. **Interim verdict changes in slices 1 and 2.** Between the proof (slice 1) and the
-   scope boundary (slice 3), a root-file `[[centralize]]` counts a nested workspace's Rust
-   client calls and a root-file `declare_only_in` may name its members; from slice 3
-   neither does. **Recommendation: accept the interim and release slices 1 to 3
-   together.** Each step is correct for the rules in force, this repository has neither
-   rule kind, and no released version then shows the interim. The alternative is one PR
-   for slices 1 and 3, which removes the interim on main too and makes the first PR
-   about twice as large.
+1. **The two slice 1 effects on outside rows.** From slice 1, a root-file `[[centralize]]`
+   counts a nested workspace's Rust client calls and a root-file `declare_only_in` may
+   name its members. For a nested workspace that becomes its own app, both end at slice 3.
+   For one the root file absorbs, both stay: the root file governs it. **Recommendation:
+   accept, and release slices 1 to 3 together.** Each step is correct for the rules in
+   force and this repository has neither rule kind. Releasing together hides the interim
+   only for workspaces that become apps. The alternative is one PR for slices 1 and 3,
+   which removes that interim on main too and makes the first PR about twice as large.
+   (Slice 2's effects on outside rows are answer 1 itself and need no new ruling.)
 2. **Rules with no root file.** Ruling 3 lets a nested app carry its own rules file, and
    this draft still requires the root file: without it, check and explain fail
    `rules_not_found`, so a nested file alone governs nothing. **Recommendation: keep the
@@ -852,6 +860,12 @@ Tests:
   name: each binds nothing, the path is unknown, no external package is reported, and the
   #1271 site is as in slice 1.
 - With no declared dependency, a path that spells the other crate's name is unknown.
+- **Outside rows (expected changes).** The outer `src/main.rs` calls `service::work()`
+  through `service = { path = "inner" }`. Before, its `$layers` row into the nested
+  library has the #1271 import only; after, it also has the call. With an access rule
+  protecting a layer that holds the nested file, with that layer `production = false`,
+  and with `within = "forbid_calls"` on a layer that holds both files, the call is a new
+  instance of each, and an exact-pair exception covers it.
 - **Alias collision.** The outer crate depends on its own member `dep-a` and on a nested
   workspace's `dep-b`, both with `[lib] name = "clash"`: `clash` still binds `dep-a`, as
   in slice 1, and the entry for `dep-b` binds nothing.
@@ -884,6 +898,14 @@ one MCP test):
   `unknown` with `cross_app` and does not fail the check.
 - An axum route in the nested app and a `reqwest` call to it from the outer app are one
   `interfaces[]` pair and appear in `trellis_endpoints` under the `app` filter.
+- **Root rules stop at the scope.** With a root `[[centralize]]` rule, a client call in a
+  nested app is not an owner and the outer row conforms; with the nested workspace absorbed
+  by a hidden layer it is an owner and the row deviates. A root `declare_only_in` that
+  names a nested app's member is a `reference` error, and is valid when the workspace is
+  absorbed. A root `$unassigned` count does not include the nested app's files.
+- An outer file's #1271 import into the nested app, which is a row on main, is now a row
+  between two apps; a root access rule that protects the outer file's layer still judges
+  a nested #1271 import into it.
 - `rules for` on a nested path answers without a whole-checkout projection (the existing
   counter of whole projections stays 0).
 

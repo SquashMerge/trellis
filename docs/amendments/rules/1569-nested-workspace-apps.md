@@ -72,6 +72,15 @@ its ancestor directories.
 - A nested app with no rules file of its own has one implicit layer: ordered, visible,
   named by the root's checkout-relative path (`drivers/pyrefly`), holding every file of
   its scope. Those files are assigned. No other policy applies inside it.
+- A rules file's checkout-wide rules read its own scope. For the root file and a nested
+  app that is not absorbed: a `[[centralize]]` rule counts no client call of the nested
+  app as an owner; the #1269 declaration policy checks none of its members, and a
+  `declare_only_in` name that names only such a member is a `reference` error;
+  `$unassigned` counts none of its files. For a nested workspace the root file absorbs,
+  none of this changes: its files, calls and members are the root scope's.
+- Layer protection is the exception, as before any scope existed: an access rule with a
+  `{layer}` selector and `$non_production` judge every reference into the layer, a #1271
+  structural import included, whatever scope its source is in.
 - The table of zero, one, or two or more apps in #783 counts the apps of the rules file's
   own scope. A root file with one app of its own and any number of nested apps keeps the
   "exactly one" row. A layer's `app` and `apps` name apps of the scope only.
