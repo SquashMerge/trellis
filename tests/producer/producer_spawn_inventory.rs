@@ -41,6 +41,7 @@ fn is_test_file(path: &Path) -> bool {
         || name.ends_with("_tests.rs")
         || relative == "testing.rs"
         || relative == "bin/trellis-producer-stub.rs"
+        || relative.starts_with("bin/stub/")
 }
 
 fn is_word_char(c: char) -> bool {
@@ -412,6 +413,10 @@ fn spawn_sites_are_closed_inventory() {
         (("src/producer/exec.rs", "&spec.argv[0]"), 1),
         // The pinned install command, run only by the explicit `producer install` (#880).
         (("src/producer/install.rs", "program"), 1),
+        // The resident scip-java driver process (#1547, owner ruling: build the resident Java
+        // producer in 0.3): the build launcher and the verified scip-java launcher, run only
+        // inside a resident server, never by the daemon.
+        (("src/producer/java_driver.rs", "path"), 1),
         (("src/store/topology.rs", "executable"), 1),
     ]);
     let mut actual: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -725,6 +730,22 @@ fn resident_servers_start_only_through_their_owner() {
         "resident.rs consults a watcher"
     );
     assert_eq!(whole_words(resident, "start_run"), 0);
+}
+
+/// The resident scip-java driver (#1547) runs only as the hidden `resident-java-driver`
+/// subcommand, which only a resident server's command names: nothing else in the daemon reaches
+/// its entry point.
+#[test]
+fn the_java_driver_runs_only_as_its_subcommand() {
+    let files = production(|_| true, false);
+    let reaching: Vec<String> = files
+        .iter()
+        .filter(|(file, text)| {
+            file != "src/producer/java_driver.rs" && text.contains("java_driver::main")
+        })
+        .map(|(file, _)| file.clone())
+        .collect();
+    assert_eq!(reaching, ["src/main.rs"]);
 }
 
 /// The body of the first `fn name(` item in `text`, braces included.
