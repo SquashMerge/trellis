@@ -176,7 +176,9 @@ NESTED = "nestedWorkspaceRoots"
 # roots whose members include a manifest NEEDS records for it: {destination JSON: [root
 # manifest paths]}, only for a package that has one, and kept only when there is one. Only
 # these are tested against the measurement's NESTED_UNPROVED; a record without the field
-# reads as before.
+# reads as before. DESCRIPTION is unchanged by this field, byte for byte, so a version-8
+# record written before it still reads: a gone declaration pair is also lost coverage when a
+# root this field records for its package is in the measurement's NESTED_UNPROVED.
 ROOTS = "declarationRootsByPackage"
 # The paths of the measurement's nested manifests that are no proved root. Only a
 # measurement has them.
@@ -220,9 +222,7 @@ DESCRIPTION = {
             "references, #1269) that is gone while a Cargo manifest it needs, the root "
             "manifest or one declarationManifestsByPackage records for its package (any, "
             "when the package has null or no entry), is in the unprovedManifests of rules "
-            "check and not in this record's is lost coverage too, and so is one gone while "
-            "a nested Cargo workspace root declarationRootsByPackage records for its "
-            "package is in the nestedWorkspaceRoots unproved list of rules check (#1569). "
+            "check and not in this record's is lost coverage too. "
             "Any other rise in unknown references is a notice, and so is any other change "
             "in an excepted pair, a new one included. unknownReferences is the sum of "
             "referenceCount over the population's instances with status unknown that "

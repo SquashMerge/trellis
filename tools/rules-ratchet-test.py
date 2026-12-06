@@ -1210,12 +1210,26 @@ class Ratchet(unittest.TestCase):
     LEGACY = ("record-v8-main.json", "record-v8-1577.json")
 
     def test_a_legacy_version_8_record_on_disk_reads_as_before(self):
-        # This pins what 29af3d88 gives, which is wrong: the reader rejects the record
-        # because its description's `rule` differs.
+        # Expected change: each reads, where 29af3d88 rejected both, and compares as it
+        # does on main.
         for name in self.LEGACY:
             path = RR.ROOT / "tests/fixtures/rules-ratchet" / name
-            with self.assertRaises(RR.Failed, msg=name):
-                RR.read_record(path)
+            record = RR.read_record(path)
+            self.assertEqual(record, json.loads(path.read_text()), name)
+            self.assertNotIn("declarationRootsByPackage", record, name)
+            self.assertEqual(RR.compare(record, record)[0], "equal", name)
+            # A measurement with a nested manifest that is no proved root, and no other
+            # change, is no lost coverage for a record without the field.
+            measured = dict(record, nestedUnprovedManifests=["tools/Cargo.toml"])
+            self.assertEqual(RR.compare(record, measured)[0], "equal", name)
+            self.assertEqual(RR.update_refusal(record, measured, False)[0], False, name)
+        # The record this script writes keeps the same description, so it reads too.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, RR.read_record(
+                RR.ROOT / "tests/fixtures/rules-ratchet" / self.LEGACY[0]))
+            self.assertEqual(json.loads(path.read_text()), json.loads(
+                (RR.ROOT / "tests/fixtures/rules-ratchet" / self.LEGACY[0]).read_text()))
 
     def test_the_checked_in_record_is_well_formed(self):
         record = RR.read_record(RR.RECORD)
