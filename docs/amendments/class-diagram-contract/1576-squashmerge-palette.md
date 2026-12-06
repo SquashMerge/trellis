@@ -25,15 +25,18 @@ own:
 |---|---|---|
 | Canvas | ink | `#0B0C10` |
 | Class card fill | raised | `#1D1E2A` |
-| Alternate fill | surface | `#14151D` |
-| Class names and primary text | white | `#F7F7FB` |
-| Secondary text | muted | `#B8BAC8` |
-| Card borders and relationship lines | control | `#777A8E` |
+| Relationship ledger and chooser background | surface | `#14151D` |
+| Class names, annotations and plain member text | white | `#F7F7FB` |
+| Secondary text outside the cards | muted | `#B8BAC8` |
+| Card borders and member dividers | control | `#777A8E` |
 | Member links, hover and keyboard focus | lavender | `#ABA5FF` |
 | Focus class outline (2px stroke) | purple | `#7770DC` |
 | Notices | gold | `#FFC20A` |
 
-Syntax candidates stay distinguished by dashed edges and labels, as the contract already
-requires, not by hue.
+The diagram draws no relationship lines today: related classes are listed in the
+relationship ledger under the cards.
+
+The contract's rule that syntax candidates are distinguished by dashed edges and labels,
+not by hue, stands for any relationship that is drawn.
 
 This supersedes only the words "charcoal/flame-orange" in the rule that links here.

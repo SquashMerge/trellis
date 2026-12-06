@@ -24,14 +24,14 @@ none of their own:
 | Diagram role | Token | Value today |
 |---|---|---|
 | Canvas | ink | `#0B0C10` |
-| Node, actor and note fill | raised | `#1D1E2A` |
-| Alternate fill | surface | `#14151D` |
+| Sequence actor boxes and control-frame headers; class card fill | raised | `#1D1E2A` |
+| Sequence note fill | surface | `#14151D` |
 | Primary text | white | `#F7F7FB` |
-| Secondary text | muted | `#B8BAC8` |
-| Lifelines, arrows, class card borders | control | `#777A8E` |
-| Sequence box borders | line | `#343644` |
+| Control-frame labels and secondary text | muted | `#B8BAC8` |
+| Sequence message arrows; class card borders and dividers | control | `#777A8E` |
+| Sequence lifelines and the borders of actors, notes and control frames | line | `#343644` |
 | Links, hover and keyboard focus | lavender | `#ABA5FF` |
-| Selection (fill with ink text, or a 2px stroke) | purple | `#7770DC` |
-| Caution notices | gold | `#FFC20A` |
+| Selection (a selected note is a purple fill with ink text; the focus class has a 2px purple stroke) | purple | `#7770DC` |
+| Warning count and notices | gold | `#FFC20A` |
 
 This supersedes only the words "charcoal/flameorange" in the rule that links here.
