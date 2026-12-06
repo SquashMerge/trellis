@@ -191,9 +191,11 @@ the native call and the native declaration of its exactly bound target:
 - `unknown`: everything else, and any binding that no longer resolves to the declaration it
   was classified against.
 
-`trellis_call_graph` expands through `direct` and `constructor` bindings, to the requested
-`depth`. A `dynamic` or `unknown` binding is a boundary with reason `dispatch`: the graph shows
-the bound declaration as the call's target and does not expand it.
+`trellis_call_graph` expands through eligible `direct` and `constructor` bindings, to the
+requested `depth`. A stale, ambiguous, unresolved or external call keeps its own boundary reason,
+whatever its dispatch. Any other call whose binding is `dynamic` or `unknown` is a `dispatch`
+boundary: it is never expanded, and the graph shows its exact declared target only when that
+declaration can be located and admitted within `maxNodes`.
 
 [Reviewed architecture rules](docs/rules.md) adds the read-only MCP tools
 `trellis_references`, `trellis_rules_check`, `trellis_rules_explain`, `trellis_rules_diff` and

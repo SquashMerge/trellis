@@ -3,7 +3,7 @@
 - **Issue:** [#1565](https://github.com/SquashMerge/trellis/issues/1565)
 - **Owner ruling:** TypeScript is its own language, and `.ts/.tsx/.mts/.cts` are TypeScript ([Decision 0020](../../semantic-evidence/decisions/0020-typescript-language.md) item 1, owner-ratified 2026-11-07 on [#683](https://github.com/SquashMerge/trellis/issues/683))
 - **Date:** 2026-11-07
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-06 under the owner's amendment-ratification delegation (2026-11-08); it states existing behaviour under the owner's Decision 0020 ruling (all ten live `SOURCE_EXTENSIONS`; no admission or exclusion change), as confirmed in [Prime's source review](https://github.com/SquashMerge/trellis/pull/1573#issuecomment-7457205079).
 - **Amends:** [T05 — Watch, capture, reassembly and publication](../../local-topology.md#t05--watch-capture-reassembly-and-publication)
 
 T05's first paragraph lists the native source walker's supported extensions as
