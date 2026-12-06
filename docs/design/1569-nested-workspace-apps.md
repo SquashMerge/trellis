@@ -74,7 +74,8 @@ packages ([#1560](https://github.com/SquashMerge/trellis/issues/1560)).
   directories feed `discovered`, and an absolute target path sets `absolute`.
 - Those three set-wide facts do not guard every proof. `Workspace::crate_root` and
   `Workspace::externs` read `set.roots`, which holds each file that exactly one **proved
-  member** names as a crate root. `shared` is read by `Workspace::uniform_paths` (the
+  crate target** names: one member's library or its binary. A library and a binary of one
+  member that name one file give no root. `shared` is read by `Workspace::uniform_paths` (the
   edition proof) and `Workspace::crate_manifests` (which packages a root binds, its #1271
   sites and its #1269 declarations); `discovered` and `absolute` by the edition proof only.
   So a file that a retained non-member also names is still a crate root for module
@@ -257,26 +258,26 @@ nested file appears in results: `<root>:<name>`.
 ### Proof (ruling 1, answer 3): slice 1
 
 1. **Workspace roots.** A workspace root is the checkout's root `Cargo.toml`, when there is
-   one, or a retained nested `Cargo.toml` that parses and has a `[workspace]` table. Cargo
-   treats a manifest with that table as a workspace root wherever it sits, so the manifest
-   alone proves it. A checkout with no top-level manifest can have nested roots. A nested
-   package with no `[workspace]` table is not a root (answer 3).
+   one, or a retained nested `Cargo.toml` that parses, has a `[workspace]` table and has no
+   `package.workspace` key. Cargo treats a manifest with that table as a workspace root
+   wherever it sits, so the manifest alone proves it. A checkout with no top-level manifest
+   can have nested roots. A nested package with no `[workspace]` table is not a root
+   (answer 3).
 2. **Claims.** A root claims its own package, when it has `[package]`, and each retained
    manifest below it whose directory, relative to the root's, matches its `members` and no
    `exclude`. Only the root's own table is read for this.
-3. **Ownership is a proof, never a pick.** A package is a member of a root only when that
-   root is the **one** root that claims it. Directory distance decides nothing.
+3. **A package is a member of every root that claims it, and slice 1 takes no member away
+   from the root workspace.** Directory distance decides nothing.
 
    | Case | Result | Cargo, offline (1.98.1) |
    | --- | --- | --- |
    | One root claims the package | Member of that root; it inherits from that root. | |
    | An outer root claims it, and a root between them does not, or excludes it | Member of the outer root, as today. | With `exclude`, Cargo agrees from both directories. Without it, Cargo builds from the outer root and refuses from the member's directory. |
-   | Two roots claim it | Proved by neither. The other packages of both roots are unaffected. | `cargo metadata` succeeds from each root and gives the **same file** edition 2018 from one and 2024 from the other. |
-   | An outer root's `members` match a nested root's own manifest | The nested root's package is claimed twice, so it is unproved. Its other members are unaffected. | "multiple workspace roots found in the same workspace" |
+   | Two roots claim it, a nested root's own package that an outer root lists included | Member of each. What its own manifest says (crate roots, names, literal edition, its own dependencies) is proved as today. What it **inherits** is proved only when every claimant supplies the same value. | `cargo metadata` succeeds from each root and gives the **same file** edition 2018 from one and 2024 from the other. For a nested root's own package the outer root fails with "multiple workspace roots found in the same workspace" and the inner one reads its own table. |
    | No root claims it | Unproved, as today. | |
-   | The package has `package.workspace` | It must name its one claimant's directory, or the package is unproved. Its edition is not proved, as today. | Cargo uses the named root. |
-   | A manifest has both `[workspace]` and `package.workspace` | Unreadable (next row). | "failed to parse manifest" |
-   | A retained manifest cannot be read or parsed, or its `[workspace]`, `members` or `exclude` cannot be read | It proves nothing, and it could be a root that claims anything below it, so no package in a directory below it is proved by any root. For the checkout's root manifest this is today's rule. | Cargo builds from the outer root and fails from below. |
+   | The package has `package.workspace` | As today: the edition proof is withheld, nothing else changes. | Cargo fails when the key does not name a root that lists the package. Main proves such a member today, so this is left alone. |
+   | A manifest has both `[workspace]` and `package.workspace` | Not a root: a plain package, as today. | "cannot configure both `package.workspace` and `[workspace]`" |
+   | A retained manifest cannot be read or parsed, or a nested root's `[workspace]`, `members` or `exclude` cannot be read | It proves nothing and claims nothing. What a readable root proves below it is unchanged. | Cargo still builds from the outer root. |
 
 4. **Each root has the #772 and #1265 model for its members**, read from its own
    directory: library and binary roots, crate names, member-to-member bindings, renames,
@@ -286,8 +287,11 @@ nested file appears in results: `<root>:<name>`.
 5. **The set-wide guarantees are the ones that exist today, applied across every
    workspace** (see "How the Rust resolver decides ownership"). They are pinned, not
    strengthened:
-   - a file is a crate root only when exactly one proved member, of any workspace, names
-     it as its library or `src/main.rs` root;
+   - the checkout's `src/lib.rs` and `src/main.rs` stay crate roots by convention;
+   - a file is a crate root only when exactly one proved crate target, of any workspace,
+     names it: a library and a binary of one package that name one file give no root, as
+     today;
+   - a module is resolved only when exactly one crate root reaches it, as today;
    - a file that two retained package manifests name as a target root, member or not,
      binds no packages beyond `std`, `core` and `alloc`, gives no #1271 site and no #1269
      row, and has no edition proof. It is still a crate root for module ownership;
@@ -302,8 +306,9 @@ nested file appears in results: `<root>:<name>`.
    - **#1269.** The declaration policy's members are the proved members of every
      workspace, so a nested member gives `$declarations` rows under the existing policy. A
      `declare_only_in` name means every proved member of that name, in any workspace.
-     `unprovedManifests` also lists a nested root manifest that cannot be read and a
-     manifest a nested root claims that proves nothing, the twice-claimed included.
+     `unprovedManifests` follows one observable rule for every root: a manifest some
+     readable root's `members` match that cannot be read, parsed or proved is listed; an
+     unreadable manifest no root claims is not, as today.
    - **External packages.** A nested member binds its own manifest's packages; an inherited
      registry entry carries both `ManifestEvidence` rows, the second naming its own root.
 
@@ -327,7 +332,7 @@ nested file appears in results: `<root>:<name>`.
 
 8. **An unproved target binds nothing**, whatever makes its proof fail: no retained
    manifest (the Pyrefly driver's `vendor/` crates), a manifest that does not parse, a
-   nested package no root claims, a twice-claimed package, a library root not owned alone.
+   nested package no root claims, a library root not owned alone.
    The path is unknown and is never read as an external package. With no declared
    dependency, nothing resolves across.
 
@@ -337,8 +342,9 @@ is an app.
 ### Apps and the boundary (ruling 2, answers 2 and 4): slice 3
 
 9. **One eligibility rule.** A nested workspace root is a nested app candidate exactly
-   when the proof model accepts it as a root: its table is readable, no root above claims
-   its manifest, it has no `package.workspace`, and no unreadable manifest lies above it.
+   when the proof model accepts it as a root (1) and no other root claims its manifest. A
+   root that an outer root lists still gives its own members their model; it is a member
+   of the outer workspace and no app of its own.
    App detection reads this from the same model as the resolver, not from `Members` in
    `src/apps.rs`, which reads `exclude` and malformed patterns differently. (Detection of
    the root workspace's member apps keeps its #784 rules.)
@@ -375,7 +381,8 @@ is an app.
     checkout that reaches that layer. And `may_use` may name an app of another file.
 17. **`may_use` resolves the app first, then its layers.** The key names one app: an app
     of the declaring file by its local name, or any app of the checkout by its reported
-    name. A key that matches both, or several apps, is a located `ambiguity` error; it is
+    name. A key that matches two or more distinct apps is a located `ambiguity` error (a
+    root-file app matches by both names and is one app); it is
     never resolved by preference. Each listed layer is then looked up **among that app's
     layers**, by the name its own file gives it. So `may_use = { trellis = ["shared"] }` in
     a nested file means the root app's `shared`, whether or not the nested file has a
@@ -440,16 +447,17 @@ its reason; the amendments are written to them.
 
 Proof and resolution:
 
-1. **A package two roots claim is proved by neither.** Cargo itself gives the file two
-   editions, so any pick would let an unproved fact into the projection.
+1. **A package two roots claim is a member of each, and what it inherits is proved only
+   when the roots agree.** Its own manifest reads the same from every root, so nothing
+   there is withdrawn; a disagreeing inherited value has two readings in Cargo.
 2. **An outer root's single claim stands when a root in between does not claim the
    package.** It is today's ratified behaviour, and no second reading exists to contradict.
-3. **Nothing below an unreadable manifest is proved.** It could be a root that claims what
-   is below it. This withdraws one proof that exists today: a root member below a nested
-   manifest that does not parse.
-4. **`package.workspace` must name the one claimant.** Otherwise Cargo and the proof would
-   disagree about the root.
-5. **The set-wide guarantees are pinned as they are, not strengthened.** Making a
+3. **An unreadable manifest proves nothing, claims nothing and blocks nothing.** Cargo
+   still builds the outer workspace past it, so today's proofs below it stand.
+4. **`package.workspace` stays as it is: it withholds the edition proof only.** Main proves
+   such a member today; a manifest with both that key and `[workspace]` is no root.
+5. **The set-wide guarantees are pinned as they are, not strengthened: one proved crate
+   target per root file, one root per module.** Making a
    non-member's claim block module ownership would change the root workspace's behaviour,
    which nobody asked for.
 6. **A `declare_only_in` name means every proved member of that name.** Two workspaces may
@@ -500,9 +508,39 @@ Rules files:
     an app authored at `.` absorbs every workspace below it. Lifting it means letting an
     `[apps]` table annotate a detected app without `roots`, a change to #1131.
 
+### Proofs withdrawn by this change
+
+Slice 1 is meant to add proofs. The first draft of this revision also withdrew four that
+exist on main; the design review found them, and all four are removed from the design: an
+outer member another root also claims stays a member; a `package.workspace` that names
+another directory keeps today's proof; a manifest that does not parse blocks nothing below
+it; and a manifest with both `[workspace]` and `package.workspace` is a plain package.
+
+Three withdrawals remain. In each, Cargo gives the same file a second reading that main's
+proof contradicts, so each is a correction. Every row was run with Cargo 1.98.1 offline.
+
+| Case | Proved on main | What Cargo does | Withdrawn |
+| --- | --- | --- | --- |
+| 1. A package two roots claim inherits a value the roots disagree on | The outer root's edition or `[workspace.dependencies]` entry | `cargo metadata` gives the member edition 2018 at the outer root and 2024 at the inner one. For a nested root's own package the outer root fails ("multiple workspace roots found in the same workspace") and the package reads its own table. | The edition proof, or that dependency's binding, package evidence and #1269 instance; the manifest is then in `unprovedManifests`. The package stays a member. Nothing is withdrawn when the roots agree. |
+| 2. A newly proved nested package names as its target root a file that a proved package of another workspace also names (`[lib] path = "../src/shared.rs"`) | The outer package's crate root, for module ownership and member names. Package evidence, #1271 sites and the edition proof are already withheld. | Both manifests are accepted and the file is the root of two crates. `pub use dep::X;` in it compiles for the outer package and is `E0432` for the nested one. | The crate root; the paths read in that crate become `rust_module_ownership_unproved`. Main already does this for two proved targets of one workspace. |
+| 3. A file a proved crate reaches as an ordinary module is also a newly proved nested package's crate root (`src/inner/mod.rs` with `src/inner/Cargo.toml`) | The module's names, resolved in the outer crate | Both manifests are accepted. `crate::top()` in the file compiles in the outer crate and is `E0425` in the nested one. | Name resolution in that module and the modules only it reaches. Main already does this for a module two crate roots reach. |
+
+**Effect on this repository: none.** The root `Cargo.toml` has no `[workspace]` table, so
+it claims only its own package and nothing is claimed twice. The eight nested manifests
+with a `[workspace]` table and the ten without name no target outside their own directory,
+and no file the root crate reaches as a module is under a nested workspace root. Of the
+ten, the six that the two fixture workspaces list become proved; the other four stay
+unproved.
+
 ### Needs owner ruling
 
-1. **Rules with no root file.** Ruling 3 lets a nested app carry its own rules file, and
+1. **Accept the three corrections above.** **Recommendation: accept.** Each withdraws a
+   reading Cargo contradicts, in a layout this repository does not have. The alternative
+   for case 2 is that the nested target yields: the outer package keeps its root and the
+   nested crate stays unproved. That keeps every proof on main, at the price of reporting
+   one of two readings as the only one. For cases 1 and 3 the only alternative is to keep
+   the outer reading as well.
+2. **Rules with no root file.** Ruling 3 lets a nested app carry its own rules file, and
    this draft still requires the root file: without it, check and explain fail
    `rules_not_found`, so a nested file alone governs nothing. **Recommendation: keep the
    root file required for now.** One entry point decides whether a checkout has rules, and
@@ -621,8 +659,9 @@ Amendment: [nested workspace roots](../amendments/rules/1569-nested-workspace-ro
 It turns on nothing of slice 2.
 
 - `src/references/cargo_workspace.rs`: `Workspace::new` finds every workspace root of a
-  source set, with or without a top-level manifest, computes each root's claims, and proves
-  a member only for its one claimant. `edition`, the `target` closure and
+  source set, with or without a top-level manifest, computes each root's claims, and makes
+  a package a member of each root that claims it; an inherited value of a twice-claimed
+  package is proved only when its claimants agree. `edition`, the `target` closure and
   `path_dependencies` read inherited values from the member's own root and join an
   inherited `path` to that root's directory. `set.roots`, `shared`, `discovered` and
   `absolute` stay set-wide. The `target` closure still binds within one workspace.
@@ -642,23 +681,37 @@ projection tests in `src/references/classification_tests.rs`, one rules test in
   dependency resolves. A nested manifest with no `[workspace]` table that no root claims is
   unproved.
 - **Overlapping claims.** The outer root lists `inner/member` and the inner root lists
-  `member`, each with its own `[workspace.package] edition`: the member is unproved, and
-  another member of each root is still proved. An outer root whose `members` match a nested
-  root's own manifest: the nested package is unproved and its other member is proved.
+  `member`. With a literal edition and its own dependencies, everything proved on main is
+  still proved. With `edition.workspace = true` and two different root editions, the
+  member keeps its crate root and its names, and loses only the edition proof (correction
+  1). With the same edition in both roots, it keeps the edition proof. The same three for
+  a nested root's own package that the outer root lists.
 - **A root in between.** The inner root lists nothing, and then excludes the member: in
   both the member is the outer root's and inherits the outer edition.
 - **Inherited edition.** A member with `edition.workspace = true` under a nested root with
   edition 2018 in a checkout whose root says 2015: its `use` paths are read as 2018.
-- **`package.workspace`.** Naming the claimant keeps the member proved with no edition
-  proof; naming another directory leaves it unproved.
-- **Unreadable.** A nested root that does not parse, one whose `members` is not an array
-  of strings, and one with both `[workspace]` and `package.workspace`: each proves nothing,
-  fails nothing, and a package below it that the outer root lists is unproved.
-- **Set-wide guarantees.** Two proved members of two workspaces that name one file: no
-  crate root. A retained non-member that names a newly proved nested root's file (the
-  negative control): the file is still a crate root and its `mod` paths resolve, and it
-  binds no package but `std`, has no #1271 site and no edition proof. A target directory
-  another workspace's package discovers in: no edition proof.
+- **`package.workspace`.** An outer member whose key names another directory is proved as
+  on main, without the edition proof.
+- **Unreadable.** A nested manifest that does not parse, with a package below it that the
+  outer root lists: the package is proved as on main. A nested root whose `members` is
+  not an array of strings proves nothing and fails nothing. A manifest with both
+  `[workspace]` and `package.workspace` that the outer root lists is the outer root's
+  member, as on main.
+- **Set-wide guarantees.** A library and a binary of one package that name one file: no
+  crate root, as on main. A retained non-member that names a newly proved nested root's
+  file (the negative control): the file is still a crate root and its `mod` paths resolve,
+  and it binds no package but `std`, has no #1271 site and no edition proof. A target
+  directory another workspace's package discovers in: no edition proof. The checkout's
+  `src/lib.rs` is a crate root with no manifest at all.
+- **The three corrections**, each asserted as main's result and the new one: correction 2
+  (the shared file is no crate root, and each package's other files are unaffected) and
+  correction 3 (the shared module is unresolved, and the rest of both crates resolves).
+- **No proof withdrawn.** The fixtures above that have a root workspace are added in a
+  first commit, with the results main gives, and pass on the base commit. The second
+  commit is the change. Its diff to those expectations may only add proofs or make one of
+  the three listed corrections; the PR lists each changed expectation. On this repository,
+  the measured unknown references do not rise in any reason, for any file outside the
+  three nested directories, and fall inside them.
 - **Inherited path base.** A nested root's `[workspace.dependencies]` entry
   `util = { path = "util" }`, with a captured `util/` crate at the checkout root as well as
   under the nested root: the member's binding, its #1271 site and its conflict check all
@@ -671,8 +724,9 @@ projection tests in `src/references/classification_tests.rs`, one rules test in
   unknown. A build-table path entry gives a site.
 - **#1269.** With `deny ... declarations = true` in the root file, a nested member that
   declares the package is a `$declarations` deviation; a `declare_only_in` that names it
-  allows it; two members of one name in two workspaces are both allowed; a nested root
-  manifest that does not parse is in `unprovedManifests`.
+  allows it; two members of one name in two workspaces are both allowed; an unparsable
+  manifest a nested root lists is in `unprovedManifests`, and one that no root lists is
+  not.
 - **This repository.** The three directories' unknown references by reason, before and
   after, in the PR; the Pyrefly driver keeps its five `rust_path_uncaptured` sites and the
   unknown paths through them. Then the ratchet record is rewritten from Linux.
@@ -694,7 +748,7 @@ Tests:
   joins the path to that root's directory.
 - A `pub(crate)` item is not visible through the name.
 - A dependency on a directory with no manifest, on a nested package with no `[workspace]`
-  table, on a twice-claimed package, and on a package whose library root two manifests
+  table, and on a package whose library root two manifests
   name: each binds nothing, the path is unknown, no external package is reported, and the
   #1271 site is as in slice 1.
 - With no declared dependency, a path that spells the other crate's name is unknown.
@@ -717,8 +771,8 @@ one MCP test):
 - A root Cargo app and a nested workspace are two apps; the nested files are in layer
   `<root>`, counted under that app; a root file with no `app` key stays valid.
 - A root-file pattern that matches into the nested root assigns nothing there.
-- Eligibility follows the proof: a nested root an outer root claims, and one below an
-  unreadable manifest, detect no app.
+- Eligibility follows the proof: a nested root an outer root claims detects no app, and
+  its members are still proved.
 - A hidden layer that selects the nested manifest, and an authored app at or above its
   root, each leave no nested app. With a workspace inside it: the authored root absorbs
   both, and the hidden layer leaves the inner one a nested app of the root scope.
@@ -771,7 +825,8 @@ Tests (`src/rules/` unit tests, one CLI and one MCP test):
   that does not cover the nested workspace declares `may_use` of the nested app and one of
   its layers. With the root app authored at `.` instead, the nested workspace is absorbed,
   its file is not read, and its app name in `may_use` is a `reference` error. A key that
-  matches a local app and another file's app is `ambiguity`.
+  matches a local app and another file's app is `ambiguity`; a root-file app named by a
+  root-file key, which matches as local and as reported, is not.
 - **Collisions.** A root-file layer named `<root>:<name>` like a nested layer is a located
   `ambiguity` error.
 - **Exceptions.** A nested `$layers` exception excepts a nested pair. A deviating

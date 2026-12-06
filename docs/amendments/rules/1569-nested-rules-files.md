@@ -3,7 +3,7 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** a nested app may carry its own `.trellis/rules.toml`, which gives it its own layers; without one it is its own single layer; Trellis's own nested apps should get rules files ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), items 3 and 4); a nested rules file may contain whatever a rules file can contain, including apps, which then replace the one app per nested workspace; its layers are reported as `<root>:<name>` ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 2, 5 and 6)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose one question for the owner (rules with no root file) it answers as recommended; not built
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose owner question 2 (rules with no root file) it answers as recommended; not built
 - **Amends:** [One code snapshot, separately identified configuration](../../rules.md#one-code-snapshot-separately-identified-configuration), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Roles and constraints](../../rules.md#roles-and-constraints), [External package policy](../../rules.md#external-package-policy), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Amendment (#794): authored apps](../../rules.md#amendment-794-authored-apps), [Amendment (#855): interface wrappers](../../rules.md#amendment-855-interface-wrappers), [Amendment (#988): test features](../../rules.md#amendment-988-test-features), [Amendment (#1131): import specifier mappings and declared cross-app use](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use), [Exceptions (#1266)](1266-access-rules.md#exceptions), [Scope (#1267)](1267-unassigned-forbid.md#scope), [Exceptions (#1268)](1268-non-production-layers.md#exceptions)
 
 A [nested app](1569-nested-workspace-apps.md) with no rules file is one implicit layer.
@@ -71,7 +71,7 @@ are in no nested app below `R`. The root file has `R = .`.
 | `[layer_policy]` | `peers` and `shared_outbound` apply between `F`'s layers. `unassigned = "forbid"` makes each unassigned production file of `F`'s scope a `$unassigned` instance. `unassignedFileCount` stays the checkout's total. |
 | `[external_policy] deny` | Judges external edges whose source is in `F`'s scope. With `declarations = true`, it judges the Cargo declarations of the packages whose manifest is in the scope. |
 | `[apps.<name>]` `roots` | `.` is `R`. In the root file, #794 is unchanged. In a nested file, the authored apps **replace** the detected nested app, whether one table or several: they are the scope's apps, and a file of the scope outside every authored root is in no app. An authored root absorbs a deeper nested workspace at or under it. |
-| `[apps.<name>]` `may_use` | Declares what an app of `F`'s scope may use. The key names one app: an app of `F` by its local name, or any app of the checkout by its reported name. A key that matches both, or several apps, is `ambiguity`; one that matches none is `reference`. Each listed layer is then looked up among **that app's** layers, by the name its own file gives it; a name that is no layer of that app is `reference` (#1131). |
+| `[apps.<name>]` `may_use` | Declares what an app of `F`'s scope may use. The key names one app: an app of `F` by its local name, or any app of the checkout by its reported name. A key that matches two or more distinct apps is `ambiguity`; a root-file app, whose local and reported names are the same, is one app. A key that matches none is `reference`. Each listed layer is then looked up among **that app's** layers, by the name its own file gives it; a name that is no layer of that app is `reference` (#1131). |
 | `[roles.<name>]`, `[[rules]]` | A role selects declarations in files of `F`'s scope. A rule's instances are those declarations, and its constraints count only targets a role of `F` selects. |
 | `[[access_rules]]` with a `{layer}` selector | The layer is one of `F`'s. Each observed edge into it, from a source in any scope, is an instance. A source of another scope is in none of `F`'s layers, so only a glob of `allow_only_from` or `forbid_from` can list it. The globs are relative to `R`: the root file's can list a nested source, and a nested file's cannot list a source outside `R`, so under a nested `allow_only_from` every outside source deviates and a nested `forbid_from` cannot name one. Test sites, same-layer sources and unproved destinations are handled as #1266 says. |
 | `[[access_rules]]` with a package, npm scope or endpoint selector | Judges edges and client calls whose source is in `F`'s scope. |
@@ -109,8 +109,10 @@ declaration read later, outside in.
 
 ## Exceptions
 
-An exception names a rule and an exact file pair, as before, and every instance that
-takes an exception today still takes one. Which file holds it:
+A pair exception names a rule and an exact file pair, as before, and every instance that
+takes an exception today still takes one. An exception for a `[[rules]]` instance names
+one declaration and no destination, as before, and is written in the file that declares
+the rule. Which file holds a pair exception:
 
 | Instance | Both ends under the rule-owning file's root | An end outside it |
 | --- | --- | --- |

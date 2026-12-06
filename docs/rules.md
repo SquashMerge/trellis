@@ -464,7 +464,7 @@ the total bound. A manifest that is absent from the snapshot is not an app and i
 | Gradle build file without the `application` plugin, `mainClass` or `mainClassName` | no app |
 | Gradle build file with the `application` plugin, `mainClass` or `mainClassName` | app (`gradle`) |
 
-*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): a nested `Cargo.toml` that the reference proof accepts as a workspace root is an app (`cargo`); no other manifest under it detects one. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace is an app](amendments/rules/1569-nested-workspace-apps.md): a nested `Cargo.toml` that the reference proof accepts as a workspace root, and that no other root claims, is an app (`cargo`); no other manifest under it detects one. (Proposed.)*
 
 An unread manifest detects no app. A manifest that a hidden layer selects (see
 [Amendment (#783)](#amendment-783-apps-and-per-app-layers)) is neither an app nor unread.
@@ -1089,7 +1089,7 @@ Supported mapping is deliberately narrow:
   TOML and a path dependency outside the members prove nothing and remain unknown.
   *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
   *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): each `path` dependency entry is also an `import` site from the member's crate root to the dependency's library root; it binds no name and never feeds crate ownership or the edition proof.*
-  *Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](amendments/rules/1569-nested-workspace-roots.md): every retained nested `Cargo.toml` with a `[workspace]` table that no root above claims is a workspace root with this same member model; a manifest two roots claim is proved by neither. (Proposed.)*
+  *Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](amendments/rules/1569-nested-workspace-roots.md): every retained nested `Cargo.toml` with a `[workspace]` table is a workspace root with this same member model; a package two roots claim inherits only what they agree on. (Proposed.)*
   *Amended by [#1569: a declared path dependency binds across Cargo workspaces](amendments/rules/1569-cross-workspace-dependencies.md): a `path` dependency also binds a proved package of another workspace; with no declared dependency nothing resolves across. (Proposed.)*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
