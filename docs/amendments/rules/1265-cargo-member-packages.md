@@ -12,7 +12,7 @@ async-trait proof's "root manifest dependency". External package labels no longe
 only from the root manifest.
 
 <a id="which-crates-bind-packages"></a>
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): each nested workspace root's proved members bind their own manifests' packages the same way. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): each nested workspace root's proved members bind their own manifests' packages the same way.*
 
 **Which crates bind packages.** Every crate root the #772 workspace model proves binds
 the packages that its own package's captured `Cargo.toml` declares. That covers the root
@@ -56,7 +56,7 @@ external packages. Anything else is unproved and stays unknown: non-string field
 version and no git.
 
 <a id="inheritance"></a>
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): an inherited entry is read from the member's own workspace root, and its `path` is joined to that root's directory. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): an inherited entry is read from the member's own workspace root, and its `path` is joined to that root's directory.*
 
 **Inheritance.** `key = { workspace = true, ... }` takes the root manifest's
 `[workspace.dependencies]` entry of the same key, with that entry's `package`, `version`,

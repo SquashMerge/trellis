@@ -78,7 +78,7 @@ These declare nothing, as #1265 proves nothing from them:
 - a missing workspace entry, or a `workspace` value other than `true`.
 
 <a id="members-checked"></a>
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): the members checked are the proved members of every workspace root, and a `declare_only_in` name is every proved member of that name. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): the members checked are the proved members of every workspace root, and a `declare_only_in` name is every proved member of that name.*
 
 A root `[workspace.dependencies]` entry alone is not a declaration: only a member's
 `workspace = true` entry declares it. Only the #772 members are checked, the root package
@@ -175,7 +175,7 @@ pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. I
   side lists an unproved manifest, so a clean change costs nothing more, and it is decided
   once a package and direction, whatever number of its pairs change.
 
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a declaration's own nested workspace root, the one its member belongs to, is a prerequisite too, direct or inherited; when it is retained on the lacking side, cannot be read or parsed or still has a `workspace` key, and is not a proved root there, the change is unconfirmed. A root that is gone, or whose `workspace` key was removed, is a membership change. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a declaration's own nested workspace root, the one its member belongs to, is a prerequisite too, direct or inherited; when it is retained on the lacking side, cannot be read or parsed or still has a `workspace` key, and is not a proved root there, the change is unconfirmed. A root that is gone, or whose `workspace` key was removed, is a membership change.*
 
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
@@ -204,6 +204,6 @@ as before. Any other gone
 declaration pair is a notice. A pair with a package destination is never a `within` pair,
 even when its two layers are one.
 
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a recorded declaration pair that is gone is lost coverage also when its member's own nested workspace root was proved in the record and, in the measurement, is retained, cannot be read or parsed or still has a `workspace` key, and is not proved. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a recorded declaration pair that is gone is lost coverage also when its member's own nested workspace root was proved in the record and, in the measurement, is retained, cannot be read or parsed or still has a `workspace` key, and is not proved.*
 
 **Not covered.** `package.json` declarations are deferred to a later follow-up.

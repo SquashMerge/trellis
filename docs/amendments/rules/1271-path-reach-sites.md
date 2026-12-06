@@ -22,7 +22,7 @@ like any other site.
 
 ## The sites
 
-*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): the proved members of a nested workspace root give sites too, and a site may reach a file of another workspace. (Proposed.)*
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): the proved members of a nested workspace root give sites too, and a site may reach a file of another workspace.*
 
 **`#[path = "x.rs"] mod x;`** The site is the attribute: its range and spelling are the
 attribute's. It has the role of the whole `mod` item, so a `#[cfg(test)]` written before or
