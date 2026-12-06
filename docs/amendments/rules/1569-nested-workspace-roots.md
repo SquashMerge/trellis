@@ -3,7 +3,7 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569), [#1560](https://github.com/SquashMerge/trellis/issues/1560)
 - **Owner ruling:** a nested workspace root is proved from its own manifest ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), item 1); a nested package with no `[workspace]` table is left out ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), item 3)
 - **Date:** 2026-12-06
-- **Ratification:** Ratified by the supervisor on 2026-12-06 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1569 rulings of 2026-12-06 (a nested root is proved from its own manifest; nested packages with no `[workspace]` table are left out) and the owner's acceptance on 2026-12-06 of the interim effects on `[[centralize]]`, `declare_only_in` and `deny` declaration rows until slice 3, with slices 1–3 landing as separate pull requests and no release cut until all three are in. Text reviewed at c222dbe4. Built in slice 1 (#1582). It stands alone: it turns on nothing of the [cross-workspace dependency amendment](1569-cross-workspace-dependencies.md)
+- **Ratification:** Ratified by the supervisor on 2026-12-06 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1569 rulings of 2026-12-06 (a nested root is proved from its own manifest; nested packages with no `[workspace]` table are left out) and the owner's acceptance on 2026-12-06 of the interim effects on `[[centralize]]`, `declare_only_in` and `deny` declaration rows until slice 3, with slices 1–3 landing as separate pull requests and no release cut until all three are in. Text reviewed at c222dbe4. Built in slice 1 (#1582). It stands alone: it turns on nothing of the [cross-workspace dependency amendment](1569-cross-workspace-dependencies.md). Amended before merge on 2026-12-06: the ratchet record gains the optional `declarationRootsByPackage` field (#1582 review)
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means), [Which crates bind packages](1265-cargo-member-packages.md#which-crates-bind-packages), [Inheritance](1265-cargo-member-packages.md#inheritance), [The members checked](1269-dependency-declarations.md#members-checked), [Rules diff](1269-dependency-declarations.md#rules-diff), [Ratchet](1269-dependency-declarations.md#ratchet), [The sites](1271-path-reach-sites.md#the-sites)
 
 The #772 member rule proves crate roots only for the checkout's root package and the
@@ -163,9 +163,11 @@ crate roots by convention.
   root that is only above it in the tree. As in #1269 the roots of every member that
   declares the package are taken together. They are tested against the lacking side's
   `unproved`. Like `unprovedManifests`, MCP leaves the field out; the limitation, the
-  counts and `unprovedManifests` do not read it. The ratchet's record keeps its shape: a
-  pair's roots are recorded with the manifests its package needs, so an older record
-  reads as before.
+  counts and `unprovedManifests` do not read it. The ratchet's record adds one optional
+  field, `declarationRootsByPackage` (`{package: [root manifest paths]}`), written only
+  when not empty: each package's actual nested workspace roots, apart from the manifests
+  it needs. Only those are tested against the measurement's nested `unproved`. A record
+  without the field, older ones included, reads as before.
 - **Rust HTTP client calls** in a nested member can be resource-rule sites
   ([#1274](../architecture-view/1274-rust-http-clients.md)).
 

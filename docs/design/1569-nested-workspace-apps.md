@@ -335,8 +335,10 @@ nested file appears in results: `<root>:<name>`.
      with no cited manifest keeps #1269's existing fallback and no more. The two sides
      exchange this through a CLI-only field of the check payload, `nestedWorkspaceRoots`
      (the proved roots with their members, and the retained nested manifests that are no
-     proved root), which MCP leaves out as it leaves out `unprovedManifests`; the
-     ratchet's record keeps its shape.
+     proved root), which MCP leaves out as it leaves out `unprovedManifests`. The
+     ratchet's record adds the optional `declarationRootsByPackage`, each package's
+     actual nested roots apart from the manifests it needs, and tests only those against
+     the measurement's nested `unproved`; a record without it reads as before.
    - **External packages.** A nested member binds its own manifest's packages; an inherited
      registry entry carries both `ManifestEvidence` rows, the second naming its own root.
 
