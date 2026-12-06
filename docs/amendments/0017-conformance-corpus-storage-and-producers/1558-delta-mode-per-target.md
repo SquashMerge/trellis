@@ -3,7 +3,7 @@
 - **Issue:** [#1558](https://github.com/SquashMerge/trellis/issues/1558)
 - **Owner ruling:** gate it: delta mode for a resident producer runs only on platforms where that driver was qualified (owner, 2026-12-05; recorded on [#1558](https://github.com/SquashMerge/trellis/issues/1558))
 - **Date:** 2026-12-05
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-05 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-05 ruling on #1558 (gate delta mode to qualified platforms), as confirmed in Prime's source review.
 - **Amends:** [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision), the closed hardware profile shape of [Amendment 2](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#amendment-2-2026-10-23-hardware-profile-shape-check), and [T02 — Locations and store responsibilities](../../local-topology.md#t02--locations-and-store-responsibilities)
 
 This changes the record of [#1417: a pin records its qualified delta mode](1417-delta-mode-pin.md)
