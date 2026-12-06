@@ -37,12 +37,13 @@ struct HardwareProducer {
 }
 
 /// A pin's qualified delta mode (#1417 A3, amending Decision 0017 item 5): the resident driver
-/// and the TypeScript version an equality-harness result qualified. Changing either, or the
-/// pin, re-qualifies it.
+/// and the TypeScript version an equality-harness result qualified, for each target it was
+/// qualified on (#1558). Changing either, the pin or the target re-qualifies it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeltaMode {
-    pub driver_sha256: String,
+    /// Target triple to the SHA-256 of the compiled-in driver qualified on it.
+    pub driver_sha256: std::collections::BTreeMap<String, String>,
     pub typescript_version: String,
     pub qualification: Qualification,
 }
@@ -84,6 +85,21 @@ fn native_delta_mode(mut value: serde_json::Value, version_key: &str) -> Option<
     serde_json::from_value(value).ok()
 }
 
+/// scip-java's qualified delta mode (#1547, amending Decision 0017 item 5): the resident driver
+/// (`java_driver.rs` and its Gradle init script, as build.rs hashes them) and the launcher an
+/// equality-harness result qualified. The launcher is the pin's own (its embedded Gradle and
+/// javac plugins and its aggregator are what the driver runs), for each target it was qualified
+/// on (#1558). A re-pin, a driver change or another target
+/// re-qualifies it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JavaDeltaMode {
+    /// Target triple to the SHA-256 of the compiled-in driver qualified on it.
+    pub driver_sha256: std::collections::BTreeMap<String, String>,
+    pub launcher_sha256: String,
+    pub qualification: Qualification,
+}
+
 /// The harness result a delta mode records.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -95,6 +111,23 @@ pub struct Qualification {
     pub result: String,
 }
 
+/// The driver a delta mode qualifies on `target` (#1558): the hash its `driverSha256` records
+/// for the target, when its harness result passed. Every producer's record keys its driver by
+/// target, so a target nobody ran the harness on has no qualified delta mode, whatever the
+/// driver; the producer keeps its batch command there.
+pub fn qualified_driver<'a>(
+    driver_sha256: &'a std::collections::BTreeMap<String, String>,
+    qualification: &Qualification,
+    target: &str,
+) -> Option<&'a str> {
+    (qualification.result == "passed")
+        .then(|| driver_sha256.get(target))
+        .flatten()
+        .map(String::as_str)
+}
+
+/// The target this build was compiled for (build.rs).
+pub const BUILD_TARGET: &str = env!("TRELLIS_BUILD_TARGET");
 /// The SHA-256 of the resident scip-typescript driver compiled into this build (build.rs).
 pub const SCIP_TYPESCRIPT_DRIVER_SHA256: &str = env!("TRELLIS_TS_DRIVER_SHA256");
 /// The SHA-256 of the rust-analyzer driver's sources in this checkout (build.rs, #1419).
@@ -196,6 +229,8 @@ struct Profiles {
     delta_modes: Vec<(String, DeltaMode)>,
     /// `(producer name, deltaMode)` of the native drivers' reference rows that record one.
     native_delta_modes: Vec<(String, NativeDeltaMode)>,
+    /// scip-java's, when its reference row records one (#1547).
+    java_delta_mode: Option<JavaDeltaMode>,
     synthetic: PinnedProducer,
 }
 
@@ -312,11 +347,14 @@ fn load_profiles() -> Option<Profiles> {
         .collect();
     let mut delta_modes = Vec::new();
     let mut native_delta_modes = Vec::new();
+    let mut java_delta_mode = None;
     for producer in &hardware.semantic_producers {
         let Some(value) = producer.delta_mode.clone() else {
             continue;
         };
-        if let Some((name, key, _)) = NATIVE_DRIVERS
+        if producer.name == "scip-java" {
+            java_delta_mode = Some(serde_json::from_value(value).ok()?);
+        } else if let Some((name, key, _)) = NATIVE_DRIVERS
             .iter()
             .find(|(name, ..)| *name == producer.name)
         {
@@ -340,6 +378,7 @@ fn load_profiles() -> Option<Profiles> {
         install_methods,
         delta_modes,
         native_delta_modes,
+        java_delta_mode,
         synthetic: PinnedProducer {
             name: generator.name,
             version: generator.version,
@@ -391,6 +430,41 @@ pub fn native_delta_mode_of(pin: &PinnedProducer) -> Option<NativeDeltaMode> {
         .map(|(_, mode)| mode.clone())
 }
 
+/// scip-java's delta mode (#1547), when `pin` is its reference pin and records one.
+pub fn java_delta_mode(pin: &PinnedProducer) -> Option<JavaDeltaMode> {
+    let profiles = profiles().ok()?;
+    if pin.trust_origin != REFERENCE_TRUST_ORIGIN || pin.name != "scip-java" {
+        return None;
+    }
+    profiles.java_delta_mode.clone()
+}
+
+/// The SHA-256 of the resident scip-java driver compiled into this build (build.rs, #1547).
+pub const JAVA_DRIVER_SHA256: &str = env!("TRELLIS_JAVA_DRIVER_SHA256");
+
+/// Whether `pin`'s scip-java delta mode qualifies this build's resident driver (#1547): it names
+/// the compiled-in driver for this build's target (#1558) and the pin's own launcher, and
+/// passed. Without one, scip-java's
+/// resident row is not used. A test-support build also qualifies it when
+/// `TRELLIS_TEST_JAVA_DRIVER_QUALIFIED` is set, so a daemon's resident Java runs can be tested
+/// against a driver this checkout has not qualified yet.
+pub fn java_delta_qualified(pin: &PinnedProducer) -> bool {
+    java_delta_qualified_on(pin, BUILD_TARGET)
+}
+
+/// [`java_delta_qualified`] for a build of `target`.
+pub fn java_delta_qualified_on(pin: &PinnedProducer, target: &str) -> bool {
+    #[cfg(feature = "test-support")]
+    if pin.name == "scip-java" && std::env::var_os("TRELLIS_TEST_JAVA_DRIVER_QUALIFIED").is_some() {
+        return true;
+    }
+    java_delta_mode(pin).is_some_and(|mode| {
+        mode.launcher_sha256 == pin.executable_hash
+            && qualified_driver(&mode.driver_sha256, &mode.qualification, target)
+                == Some(JAVA_DRIVER_SHA256)
+    })
+}
+
 /// Whether `mode` was recorded for `pin`'s engine: its version text is the pin's, as some
 /// pinned target reports it (#1498: the text differs between targets of one release). The
 /// driver hash per target ties the record to this target's bytes.
@@ -408,24 +482,27 @@ fn names_pin_version(mode: &NativeDeltaMode, pin: &PinnedProducer) -> bool {
 pub fn native_driver_qualified(pin: &PinnedProducer, driver_sha256: &str) -> bool {
     native_delta_mode_of(pin).is_some_and(|mode| {
         names_pin_version(&mode, pin)
-            && mode.qualification.result == "passed"
-            && mode
-                .driver_sha256
-                .get(env!("TRELLIS_BUILD_TARGET"))
-                .is_some_and(|sha| sha == driver_sha256)
+            && qualified_driver(&mode.driver_sha256, &mode.qualification, BUILD_TARGET)
+                == Some(driver_sha256)
     })
 }
 
 /// Whether `pin` declares a qualified delta mode (#1416), so a Trellis run of it may submit a
 /// delta batch. A pin qualifies only with a recorded equality-harness result for it, which the
 /// pin's `deltaMode` record carries (#1417 A3), and only for the driver compiled into this
-/// build: a driver change ships with a new harness record. A native driver's (rust-analyzer's,
+/// build, on a target the record names (#1558): a driver change ships with a new harness
+/// record, and another target is qualified by its own run. A native driver's (rust-analyzer's,
 /// #1419 A4; Pyrefly's, #1508 A4) names a released driver for this build's target, for the
 /// pin's engine; the run checks the installed driver's hash against it. The test-support build
 /// qualifies the synthetic stand-in, so delta runs can be tested without a real delta producer,
 /// and rust-analyzer or Pyrefly when a test names its driver binary in `TRELLIS_TEST_RA_DRIVER`
 /// or `TRELLIS_TEST_PYREFLY_DRIVER` (the environment reads, test-support only).
 pub fn delta_qualified(pin: &PinnedProducer) -> bool {
+    delta_qualified_on(pin, BUILD_TARGET)
+}
+
+/// [`delta_qualified`] for a build of `target`.
+pub fn delta_qualified_on(pin: &PinnedProducer, target: &str) -> bool {
     #[cfg(feature = "test-support")]
     if pin.trust_origin == SYNTHETIC_TRUST_ORIGIN
         || (pin.name == "rust-analyzer" && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some())
@@ -433,17 +510,18 @@ pub fn delta_qualified(pin: &PinnedProducer) -> bool {
     {
         return true;
     }
+    if pin.name == "scip-java" {
+        return java_delta_qualified_on(pin, target);
+    }
     if NATIVE_DRIVERS.iter().any(|(name, ..)| *name == pin.name) {
         return native_delta_mode_of(pin).is_some_and(|mode| {
             names_pin_version(&mode, pin)
-                && mode.qualification.result == "passed"
-                && mode
-                    .driver_sha256
-                    .contains_key(env!("TRELLIS_BUILD_TARGET"))
+                && qualified_driver(&mode.driver_sha256, &mode.qualification, target).is_some()
         });
     }
     delta_mode(pin).is_some_and(|mode| {
-        mode.driver_sha256 == SCIP_TYPESCRIPT_DRIVER_SHA256 && mode.qualification.result == "passed"
+        qualified_driver(&mode.driver_sha256, &mode.qualification, target)
+            == Some(SCIP_TYPESCRIPT_DRIVER_SHA256)
     })
 }
 
@@ -652,21 +730,123 @@ mod tests {
         assert_eq!(producer_languages("scip-unknown"), None);
     }
     /// A driver change ships only with a new harness record (#1417 A3): the scip-typescript pin's
-    /// delta mode names the driver compiled into this build, with a passed qualification.
+    /// delta mode names the driver compiled into this build for every target it qualifies
+    /// (#1558), with a passed qualification.
     #[test]
     fn the_scip_typescript_delta_mode_names_the_compiled_driver() {
         let pin = pinned_producer_by_id("scip-typescript").unwrap();
         let mode = delta_mode(&pin).expect("scip-typescript records a delta mode");
-        assert_eq!(
-            mode.driver_sha256, SCIP_TYPESCRIPT_DRIVER_SHA256,
-            "the resident driver changed: re-run tools/resident-ts/harness.mjs and record its result"
-        );
+        assert!(!mode.driver_sha256.is_empty());
+        for (target, sha) in &mode.driver_sha256 {
+            assert_eq!(
+                sha, SCIP_TYPESCRIPT_DRIVER_SHA256,
+                "the resident driver changed: re-run tools/resident-ts/harness.mjs on {target} and record its result"
+            );
+        }
         assert_eq!(mode.qualification.result, "passed");
-        assert!(delta_qualified(&pin));
-        // Another reference pin records none.
-        assert!(!delta_qualified(
-            &pinned_producer_by_id("scip-java").unwrap()
-        ));
+        assert_eq!(
+            delta_qualified(&pin),
+            mode.driver_sha256.contains_key(BUILD_TARGET)
+        );
+        // A reference pin with no record is not qualified, whichever real producers are.
+        let unrecorded = PinnedProducer {
+            name: "scip-unrecorded".to_owned(),
+            ..pin
+        };
+        assert_eq!(delta_mode(&unrecorded), None);
+        assert!(!delta_qualified(&unrecorded));
+    }
+
+    /// The negative control, whichever real producers are qualified: scip-typescript's record
+    /// form rejects another producer's record.
+    #[test]
+    fn the_scip_typescript_form_rejects_a_native_record() {
+        let record = serde_json::json!({
+            "driverSourceSha256": "a".repeat(64),
+            "driverSha256": {"aarch64-apple-darwin": "b".repeat(64)},
+            "pyreflyVersion": "1.6.0-dev.2",
+            "qualification": {"harnessVersion": 1, "recordedOn": "2026-12-03",
+                "corpora": ["probe"], "steps": 3, "result": "passed"},
+        });
+        assert!(serde_json::from_value::<DeltaMode>(record).is_err());
+    }
+
+    /// The harness qualified scip-typescript's delta mode on Apple Silicon macOS (#1558): a
+    /// build for that target may submit deltas.
+    #[test]
+    fn scip_typescript_deltas_are_qualified_on_a_recorded_target() {
+        let pin = pinned_producer_by_id("scip-typescript").unwrap();
+        assert!(delta_qualified_on(&pin, "aarch64-apple-darwin"));
+    }
+
+    /// A build for a target the record does not name has no qualified delta mode (#1558).
+    #[test]
+    fn scip_typescript_deltas_are_not_qualified_on_an_unrecorded_target() {
+        let pin = pinned_producer_by_id("scip-typescript").unwrap();
+        assert!(!delta_qualified_on(&pin, "unrecorded-test-target"));
+    }
+
+    /// One lookup serves every driver's record: the hash for the target, only when the harness
+    /// passed.
+    #[test]
+    fn a_delta_mode_qualifies_a_driver_per_target() {
+        let targets =
+            std::collections::BTreeMap::from([("aarch64-apple-darwin".to_owned(), "b".repeat(64))]);
+        let qualification = |result: &str| Qualification {
+            harness_version: 1,
+            recorded_on: "2026-12-05".into(),
+            corpora: vec!["probe".into()],
+            steps: 1,
+            result: result.into(),
+        };
+        let hash = "b".repeat(64);
+        assert_eq!(
+            qualified_driver(&targets, &qualification("passed"), "aarch64-apple-darwin"),
+            Some(hash.as_str())
+        );
+        assert_eq!(
+            qualified_driver(
+                &targets,
+                &qualification("passed"),
+                "x86_64-unknown-linux-gnu"
+            ),
+            None
+        );
+        assert_eq!(
+            qualified_driver(&targets, &qualification("failed"), "aarch64-apple-darwin"),
+            None
+        );
+    }
+
+    /// A driver change ships only with a new harness record (#1547): scip-java's delta mode names
+    /// the driver compiled into this build for every target it qualifies (#1558) and the pin's
+    /// own launcher, with a passed qualification.
+    #[test]
+    fn the_scip_java_delta_mode_names_the_compiled_driver() {
+        let pin = pinned_producer_by_id("scip-java").unwrap();
+        let mode = java_delta_mode(&pin).expect("scip-java records a delta mode");
+        assert!(!mode.driver_sha256.is_empty());
+        for (target, sha) in &mode.driver_sha256 {
+            assert_eq!(
+                sha, JAVA_DRIVER_SHA256,
+                "the resident Java driver changed: re-run tools/resident-java/harness.py on {target} and record its result"
+            );
+        }
+        assert_eq!(mode.launcher_sha256, pin.executable_hash);
+        assert_eq!(mode.qualification.result, "passed");
+        assert_eq!(
+            java_delta_qualified(&pin),
+            mode.driver_sha256.contains_key(BUILD_TARGET)
+        );
+    }
+
+    /// The harness qualified scip-java's delta mode on Apple Silicon macOS (#1558): a build for
+    /// that target may submit deltas, and a build for a target the record does not name may not.
+    #[test]
+    fn scip_java_deltas_are_qualified_on_a_recorded_target_only() {
+        let pin = pinned_producer_by_id("scip-java").unwrap();
+        assert!(delta_qualified_on(&pin, "aarch64-apple-darwin"));
+        assert!(!delta_qualified_on(&pin, "unrecorded-test-target"));
     }
 
     /// A native driver change ships only with a new harness record (#1419 A4, #1508 A4): a

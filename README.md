@@ -177,13 +177,15 @@ Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.
 
-The daemon already watches and refreshes native evidence. Snapshot text search, versioned diagram
-artifacts, the unified terminal workbench and a browser project picker remain separate work.
-Extend SCIP import beyond JavaScript through tested language adapters, initially Java; producing
-semantic artifacts remains explicitly authorized work.
+The daemon watches and refreshes native evidence. Semantic evidence for all five languages comes
+from pinned producers run through `trellis producer`; a checkout can opt in to approved automatic
+re-runs (see the [quickstart](docs/quickstart.md#5-add-semantic-evidence)). Literal text search
+over source, versioned diagram artifacts, embedded terminals and ACP sessions are sketches, not
+shipped work. The [architecture overview](SPEC.md) lists what is built and what is not.
 
-See the [local topology](docs/local-topology.md), [integration plan](docs/agent-integration-plan.md), [MCP contract](docs/mcp-readonly-pilot-contract.md),
-[terminal workbench](docs/terminal-workbench-contract.md), [SCIP roadmap](docs/scip-multilanguage-plan.md),
+See the [local topology](docs/local-topology.md), [MCP contract](docs/mcp-readonly-pilot-contract.md),
+[semantic evidence contract](docs/semantic-evidence/contract-v1.md),
+[terminal workbench design](docs/terminal-workbench-contract.md),
 [optional LSP assessment](docs/lsp-integration-plan.md), and the proposed
 [semantic search plan](docs/semantic-search-plan.md).
 
@@ -322,16 +324,16 @@ Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed
 
 - [Quickstart](docs/quickstart.md)
 - [Known limitations](docs/known-limitations.md)
-- [Architecture and accepted direction](SPEC.md)
-- [MCP-first direct/ACP agent integration plan](docs/agent-integration-plan.md)
+- [Architecture overview: what is built and what is still a sketch](SPEC.md)
 - [Per-checkout index, stdio MCP and native refresh topology](docs/local-topology.md)
 - [Read-only stdio MCP contract](docs/mcp-readonly-pilot-contract.md)
 - [Superseded: grant-based pilot implementation slices](docs/mcp-pilot-implementation-plan.md)
 - [Superseded: grant-pilot slice 0 storage and cancellation findings](docs/mcp-pilot-slice0-findings.md)
-- [Unified terminal and ACP workbench design](docs/terminal-workbench-contract.md)
-- [Multi-language SCIP semantic import roadmap](docs/scip-multilanguage-plan.md)
+- [Semantic evidence contract v1](docs/semantic-evidence/contract-v1.md) and its [decisions](docs/semantic-evidence/decisions/README.md)
+- [Unified terminal and ACP workbench design (not implemented)](docs/terminal-workbench-contract.md)
+- [Historical: September 2026 agent integration proposal](docs/agent-integration-plan.md)
 - [Optional LSP bridge: Java-first assessment](docs/lsp-integration-plan.md)
-- [Agent integration architecture diagrams](docs/architecture/agent-integration-context.md)
+- [Historical: proposed agent integration diagrams](docs/architecture/agent-integration-context.md)
 - [Daemon usage, data contract, security and limitations](docs/daemon-v1.md)
 - [Opt-in OTLP span export (telemetry)](docs/telemetry.md)
 - [First-pass validation record](docs/daemon-validation.md)
@@ -344,9 +346,5 @@ Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed
 - [Extraction spike](docs/research/EXTRACTION-RESULTS.md)
 - [Jev/Opus exploratory comparison](docs/research/selection/HARD-RESULTS.md)
 
-The [semantic-index program](https://github.com/SquashMerge/trellis/issues/8) now serves eligible
-cached snapshots through the daemon and stdio MCP ([#17](https://github.com/SquashMerge/trellis/issues/17));
-its watcher refreshes native evidence without running repository code. Next: multi-language SCIP
-import and separately gated snapshot search, diagram artifacts and embedded terminal/ACP integration.
-Continue static sequence coverage and library adapters beyond Rust/Cargo. Terminal UI,
-React/Tauri and database diagrams remain outside the current implementation.
+An embedded terminal UI, ACP sessions, a React/Tauri shell and database diagrams remain outside
+the current implementation; [`SPEC.md` §0](SPEC.md#0-current-state-and-precedence) keeps the list.

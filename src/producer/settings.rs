@@ -1172,7 +1172,55 @@ pub fn java(
         settings.push(java_toolchain(inputs)?);
     }
     settings.push(build_launcher(tool, workspace)?);
+    if tool == JavaBuildTool::Gradle {
+        settings.push(resident_exclude_tasks(workspace)?);
+    }
     Ok(settings)
+}
+
+/// The setting that lists the Gradle tasks a resident scip-java server excludes from its
+/// builds (#1547, owner ruling (b)).
+pub const JAVA_RESIDENT_EXCLUDE_TASKS: &str = "java.residentExcludeTasks";
+
+/// `java.residentExcludeTasks` (#1547): the workspace owner's `residentExcludeTasks` in the
+/// `[auto.scip-java]` table of `.trellis/producers.toml`, which a resident server passes to every
+/// build as `-x <task>`. It is a setting so that it is in `planSha256` and the settings digest: a
+/// delta's base was built under the same list. Trellis never invents an exclusion, and the batch
+/// command ignores the list. A file or table without the key, or a list `producers.toml`'s own
+/// check refuses (a resident run then never starts), gives `[]`.
+fn resident_exclude_tasks(workspace: &Path) -> Result<Setting> {
+    let name = JAVA_RESIDENT_EXCLUDE_TASKS;
+    let default = |detail: &str| Setting {
+        name,
+        value: json!([]),
+        source: Source::Default,
+        from: Vec::new(),
+        detail: detail.to_owned(),
+    };
+    let path = super::auto_config::PATH;
+    let Some(bytes) = checkout_file(workspace, path)? else {
+        return Ok(default(
+            "no .trellis/producers.toml, so a resident build excludes no task",
+        ));
+    };
+    let listed = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| super::auto_config::resident_exclude_tasks(text, "scip-java"));
+    match listed {
+        Some(Ok(tasks)) => Ok(Setting {
+            name,
+            value: json!(tasks),
+            source: Source::Project,
+            from: vec![Origin::read(path, &bytes)],
+            detail: "the workspace's [auto.scip-java] residentExcludeTasks, passed to each resident build as -x".into(),
+        }),
+        Some(Err(_)) => Ok(default(
+            "producers.toml's residentExcludeTasks is invalid, so no resident run starts",
+        )),
+        None => Ok(default(
+            "producers.toml names no residentExcludeTasks for scip-java, so a resident build excludes no task",
+        )),
+    }
 }
 
 /// The setting that names a trusted Gradle run's JDK feature release (#1510).

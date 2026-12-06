@@ -69,7 +69,7 @@ execute a SCIP producer.
    show unavailable status; no automatic download, build or unbounded restart loop.
 
 Existing `Internal` call traversal must not automatically follow an LSP declaration target. The
-[SCIP plan](scip-multilanguage-plan.md) describes the same binding-versus-dispatch gate. New overlays
+[semantic evidence contract](semantic-evidence/contract-v1.md#dispatch) sets the same binding-versus-dispatch gate. New overlays
 must preserve current measured IDs and propagate provenance/warnings into views and evidence packets.
 
 ## Small Java pilot, after explicit tooling approval

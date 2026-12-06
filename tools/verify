@@ -253,6 +253,7 @@ checks() {
   python3 -m unittest discover -s tools/release -p 'test_*.py'
   python3 -m unittest discover -s tools/resident-ra -p 'test_*.py'
   python3 -m unittest discover -s tools/resident-pyrefly -p 'test_*.py'
+  python3 -m unittest discover -s tools/resident-java -p 'test_*.py'
   node --test tests/factory-config.test.cjs
   node docs/semantic-evidence/check-policy.mjs --self-test
   node --check src/producer/drivers/scip-typescript-resident.cjs

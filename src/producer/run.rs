@@ -19,7 +19,7 @@ use super::state::{
 use super::worktree;
 use super::{
     Diagnostics, GroupStatus, NOT_CANCELLABLE, NOT_FOUND, PLAN_CHANGED, PRODUCER_BUSY,
-    ProcessIdentity, ROOT_CHANGED, TrustProfile,
+    ProcessIdentity, ProducerName, ROOT_CHANGED, TrustProfile,
 };
 use crate::{
     semantic_batch::{
@@ -476,6 +476,9 @@ enum Used {
     Fallback(String),
     /// The run itself failed while it held the server, for this typed error.
     Error(anyhow::Error),
+    /// The resident build failed, for this typed error, with what the build printed last
+    /// (#1547; #1528's failure summary).
+    Failed(anyhow::Error, Box<Diagnostics>),
     Cancelled,
     /// A native driver's inputs changed: the server was stopped, and the run starts another.
     Restart,
@@ -491,6 +494,10 @@ enum Driven {
     /// A native driver's server loaded inputs this revision changed, or the driver asked for a
     /// new server (`reload`; #1419 Q7, #1508).
     InputsChanged,
+    /// The run fails with this typed error, and the server, whose `worktree.json` now records no
+    /// emission, is kept: scip-java's build failed, or the checkout changed while it built
+    /// (#1547). Its next use is a full emission on the warm daemon.
+    Kept(anyhow::Error, Option<Box<Diagnostics>>),
 }
 
 /// Where a resident use stages its artifact before it becomes the run's `out/`.
@@ -593,6 +600,9 @@ impl Run<'_> {
             }
             "limit_exceeded" => Finish::failed("limit_exceeded", line),
             "stale_basis" => Finish::failed("stale_basis", line),
+            // A resident scip-java build that failed (#1547): `build_failed` or
+            // `build_tool_busy`.
+            "producer_failed" => Finish::failed("producer_failed", line),
             ROOT_CHANGED => Finish::failed("root_changed", line),
             // The typed operation codes of the checkout's own state and queue.
             "capture_unavailable"
@@ -722,9 +732,17 @@ impl Run<'_> {
             && self.active.origin == RunOrigin::Auto
             && resident::has_resident_row(row.target)
         {
-            let driver = resident_use::driver(&row, &prepared.pin);
-            let note = if !resident_use::serves(&row, &prepared.settings) {
-                Some(resident_use::PROJECT_REFERENCES.to_owned())
+            let driver = if row.target == profiles::Target::Real(ProducerName::ScipJava) {
+                resident_use::java_driver(
+                    &prepared.pin,
+                    &prepared.settings,
+                    Path::new(store.workspace_root()),
+                )
+            } else {
+                resident_use::driver(&row, &prepared.pin)
+            };
+            let note = if let Some(note) = resident_use::unserved(&row, &prepared.settings) {
+                Some(note.to_owned())
             } else if let Err(note) = driver {
                 // A producer without a qualified native driver keeps its batch command (#1419,
                 // #1508).
@@ -739,6 +757,9 @@ impl Run<'_> {
                     }
                     Used::Cancelled => return Ok(self.cancel_finish(None)),
                     Used::Error(error) => return Ok(self.finish_from_error(&error, None)),
+                    Used::Failed(error, diagnostics) => {
+                        return Ok(self.finish_from_error(&error, Some(&diagnostics)));
+                    }
                     Used::NotRetained => None,
                     Used::Fallback(note) => Some(note),
                     // `use_resident` restarts at most once and reports what came of it.
@@ -1079,6 +1100,7 @@ impl Run<'_> {
             let cancel = self.active.cancel.clone();
             let driver = driver.clone();
             let build_data = plan::build_data_key(prepared);
+            let workspace = PathBuf::from(self.ctx.store.workspace_root());
             Box::new(move |dir: &Path| -> Result<ProducerSpec> {
                 resident_use::prepare_dirs(dir, &driver)?;
                 // A moved head or a busy store here is the run's own typed error, not a
@@ -1095,6 +1117,25 @@ impl Run<'_> {
                             reader.header()?.revision.id == revision,
                             "stale_basis: head revision changed"
                         );
+                        // scip-java's server runs in the checkout (#1547, #1528): the checkout
+                        // must hold the captured tree, and nothing is written.
+                        if driver.is_java() {
+                            let binding = worktree::Binding::capture(reader, &cancel)?;
+                            if let Some(path) = binding.first_difference(&workspace, &cancel)? {
+                                let _ = writeln_stderr(&format!(
+                                    "resident server start: {STALE_BEFORE} ({path})"
+                                ));
+                                anyhow::bail!("{STALE_BEFORE}");
+                            }
+                            return worktree::sync_checkout(
+                                reader,
+                                None,
+                                row.target.languages(),
+                                &revision,
+                                &workspace,
+                                &cancel,
+                            );
+                        }
                         worktree::sync_server(
                             reader,
                             &rules,
@@ -1149,7 +1190,11 @@ impl Run<'_> {
                 )?;
                 Ok(ProducerSpec {
                     argv: command.argv.iter().map(OsString::from).collect(),
-                    cwd: dir.join("worktree"),
+                    cwd: if driver.is_java() {
+                        workspace.clone()
+                    } else {
+                        dir.join("worktree")
+                    },
                     env: command.env,
                     artifact: dir.join("out"),
                     log_dir: Some(dir.join("logs")),
@@ -1205,6 +1250,13 @@ impl Run<'_> {
             Ok(Driven::InputsChanged) => {
                 lease.discard("stopped: inputs changed");
                 Used::Restart
+            }
+            Ok(Driven::Kept(error, diagnostics)) => {
+                lease.complete();
+                match diagnostics {
+                    Some(diagnostics) => Used::Failed(error, diagnostics),
+                    None => Used::Error(error),
+                }
             }
             Err(error) => {
                 if self.cancelled() {
@@ -1281,17 +1333,45 @@ impl Run<'_> {
         if test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC") {
             anyhow::bail!("stale_basis: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_SYNC");
         }
-        let synced = if previous.revision == revision {
+        // scip-java's server runs in the checkout (#1547): each use binds the captured tree, as
+        // a trusted scip-java run does (#1528), and reads the build output directories its
+        // re-emitted documents may name.
+        let in_checkout = driver.is_java();
+        let workspace = PathBuf::from(store.workspace_root());
+        let mut binding = None;
+        let mut output_dirs = Vec::new();
+        let synced = if previous.revision == revision && !in_checkout {
             worktree::Synced {
                 manifest: previous.clone(),
                 ..worktree::Synced::default()
             }
         } else {
-            store.with_native_reader(store.index_baseline()?, |reader| {
+            let synced = store.with_native_reader(store.index_baseline()?, |reader| {
                 ensure!(
                     reader.header()?.revision.id == revision,
                     "stale_basis: head revision changed"
                 );
+                if in_checkout {
+                    let bound = worktree::Binding::capture(reader, &self.active.cancel)?;
+                    if let Some(path) = bound.first_difference(&workspace, &self.active.cancel)? {
+                        let _ = writeln_stderr(&format!(
+                            "producer run {}: {STALE_BEFORE} ({path})",
+                            self.active.run_id
+                        ));
+                        anyhow::bail!("{STALE_BEFORE}");
+                    }
+                    binding = Some(bound);
+                    output_dirs =
+                        batch::build_output_dirs(&worktree::RetainedInputs::read(reader)?);
+                    return worktree::sync_checkout(
+                        reader,
+                        Some(&previous),
+                        languages,
+                        &revision,
+                        &workspace,
+                        &self.active.cancel,
+                    );
+                }
                 worktree::sync_server(
                     reader,
                     &prepared.rules,
@@ -1301,12 +1381,36 @@ impl Run<'_> {
                     &revision,
                     &self.active.cancel,
                 )
-            })?
+            });
+            match synced {
+                Ok(synced) => synced,
+                // Nothing reached scip-java's server, which the checkout's own state never
+                // touches: it stays as `worktree.json` records it, warm (#1547).
+                Err(error)
+                    if in_checkout && RUN_ERRORS.contains(&typed_code(&error).0.as_str()) =>
+                {
+                    return Ok(Driven::Kept(error, None));
+                }
+                Err(error) => return Err(error),
+            }
         };
         // A native driver loaded the old manifests, lockfiles, configs and settings: a new
-        // server loads these (#1419 Q7, #1508).
-        if driver.is_native() && synced.inputs_changed {
+        // server loads these (#1419 Q7, #1508). scip-java's Gradle daemon was started for the
+        // old build logic, and its package table read the old dependencies: a new server runs a
+        // full build (#1547).
+        if (driver.is_native() || in_checkout) && synced.inputs_changed {
             return Ok(Driven::InputsChanged);
+        }
+        // The build launcher the plan approved must still be the one that runs (#1528).
+        if in_checkout
+            && let Err(error) = plan::recheck_launcher(
+                &prepared.settings,
+                &prepared.resolution,
+                &prepared.declared,
+                &workspace,
+            )
+        {
+            return Ok(Driven::Kept(error, None));
         }
         // The driver's revision is the worktree's after every completed use.
         let emitted = previous
@@ -1314,8 +1418,8 @@ impl Run<'_> {
             .as_deref()
             .filter(|emitted| *emitted == previous.revision);
         // A native driver is only used when its pin qualifies it, for the pinned engine (#1419,
-        // #1508); scip-typescript's names its qualified TypeScript.
-        let qualified = if driver.is_native() {
+        // #1508), as is scip-java's (#1547); scip-typescript's names its qualified TypeScript.
+        let qualified = if driver.is_native() || in_checkout {
             Some(prepared.pin.version.clone())
         } else {
             crate::producer_pin::delta_qualified(&prepared.pin)
@@ -1361,7 +1465,7 @@ impl Run<'_> {
             Mode::Delta { from, base, engine } => Op::Delta {
                 from: from.clone(),
                 base: base.clone(),
-                typescript: (!driver.is_native()).then(|| engine.clone()),
+                typescript: (!driver.is_native() && !in_checkout).then(|| engine.clone()),
             },
         };
         let step = resident_use::Step {
@@ -1379,9 +1483,10 @@ impl Run<'_> {
             // Nothing reached the server. A native driver's is kept only when this use left its
             // worktree as `worktree.json` records it; a sync it never heard of would leave the
             // two apart (#1419 A2).
+            // scip-java's server, in the checkout, was never touched by a sync (#1547).
             Exchanged::NotSent => {
                 return Ok(Driven::Cancelled {
-                    kept: driver.is_native() && !synced.touched(),
+                    kept: (driver.is_native() && !synced.touched()) || in_checkout,
                 });
             }
         };
@@ -1409,10 +1514,40 @@ impl Run<'_> {
             ensure!(driver.is_native(), "resident: unrequested reload reply");
             return Ok(Driven::InputsChanged);
         }
+        if let Reply::LimitExceeded { limit } = &reply {
+            // scip-java's use broke a run bound (#1547): the run ends with that typed limit, with
+            // no batch fallback (the batch command's artifact is the same aggregate), and the
+            // warm server holds no emission.
+            ensure!(in_checkout, "resident: unrequested limit reply");
+            let mut manifest = synced.manifest;
+            manifest.emitted = None;
+            resident_use::write_manifest(&server, &manifest)?;
+            return Ok(Driven::Kept(
+                anyhow::anyhow!("limit_exceeded: {limit}"),
+                None,
+            ));
+        }
+        if let Reply::BuildFailed { reason, tail } = &reply {
+            // scip-java's build failed (#1547): the server stays warm and holds no emission, so
+            // its next use is a full one. The batch command would run the same build.
+            ensure!(in_checkout, "resident: unrequested build failure reply");
+            let mut manifest = synced.manifest;
+            manifest.emitted = None;
+            resident_use::write_manifest(&server, &manifest)?;
+            // The build's last lines stand in for a producer's output tail, so the run's failure
+            // summary names `build_tool_busy` as a batch run's does (#1528).
+            return Ok(Driven::Kept(
+                anyhow::anyhow!("producer_failed: {reason}"),
+                Some(Box::new(resident_use::build_failure_diagnostics(tail))),
+            ));
+        }
         if let Reply::Cancelled { revision: at } = &reply {
             // The server acknowledged the cancel in time (A2): it holds the step's documents,
             // at the run's revision when it says so, or no emission at all.
-            ensure!(driver.is_native(), "resident: unrequested cancel reply");
+            ensure!(
+                driver.answers_cancel(),
+                "resident: unrequested cancel reply"
+            );
             let mut manifest = synced.manifest;
             manifest.emitted = at.clone().filter(|at| *at == revision);
             resident_use::write_manifest(&server, &manifest)?;
@@ -1421,6 +1556,24 @@ impl Run<'_> {
                 fs::remove_file(&leftover).context("resident: remove a cancelled output")?;
             }
             return Ok(Driven::Cancelled { kept: true });
+        }
+        // The checkout must still hold the captured tree after the build read it (#1528): the
+        // emission is then dropped, and the warm server holds none (#1547).
+        if let Some(binding) = &binding
+            && let Some(path) = binding.first_difference(&workspace, &self.active.cancel)?
+        {
+            let _ = writeln_stderr(&format!(
+                "producer run {}: {STALE_DURING} ({path})",
+                self.active.run_id
+            ));
+            let leftover = server.join(resident_use::output_path(&use_id));
+            if fs::symlink_metadata(&leftover).is_ok() {
+                fs::remove_file(&leftover).context("resident: remove a stale output")?;
+            }
+            let mut manifest = synced.manifest;
+            manifest.emitted = None;
+            resident_use::write_manifest(&server, &manifest)?;
+            return Ok(Driven::Kept(anyhow::anyhow!("{STALE_DURING}"), None));
         }
         let delta = match (&reply, &mode) {
             (
@@ -1440,10 +1593,18 @@ impl Run<'_> {
                     .filter(|(_, (language, _))| languages.contains(&language.as_str()))
                     .map(|(path, _)| path.clone())
                     .collect();
-                resident_use::check_delta(reemitted, &requested, engine, qualified)?;
+                // scip-java re-emits the generated sources it aggregated; batch writing drops
+                // those under build output directories, as for every scip-java batch (#1510
+                // item 7), so they are not part of the delta's re-emitted documents (#1547).
+                let reemitted = if in_checkout {
+                    resident_use::requested_only(reemitted, &requested, &output_dirs)?
+                } else {
+                    reemitted.clone()
+                };
+                resident_use::check_delta(&reemitted, &requested, engine, qualified)?;
                 Some(batch::DeltaSpec {
                     base: base.clone(),
-                    reemitted: reemitted.clone(),
+                    reemitted,
                 })
             }
             (Reply::Delta { .. }, Mode::Full(_)) => anyhow::bail!("resident: unrequested delta"),
@@ -1515,7 +1676,7 @@ impl Run<'_> {
         }
         let stopper = lease.stopper();
         let cancel = &self.active.cancel;
-        let in_band = driver.is_native();
+        let in_band = driver.answers_cancel();
         let io: &mut ServerIo = lease.io();
         resident_use::send(io, &request)?;
         let ServerIo { input, output } = io;
@@ -1980,10 +2141,13 @@ impl ProducerOwner {
         } else {
             finish.error_code.as_deref().unwrap_or(finish.outcome)
         });
-        let failure = failure::summarize(
-            &active.producer,
-            finish.state != RunState::Done,
-            finish.diagnostics.as_ref(),
+        let failure = failure::with_typed_reason(
+            failure::summarize(
+                &active.producer,
+                finish.state != RunState::Done,
+                finish.diagnostics.as_ref(),
+            ),
+            finish.error_code.as_deref(),
         );
         let written = run.recorder.update(|record| {
             record.state = finish.state;
