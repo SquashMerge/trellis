@@ -138,6 +138,7 @@ All source is text, no innerHTML/eval; immutable DTOs. Distinguish syntax candid
 Maintain charcoal/flame-orange, local fonts, 13px labels, no invented cardinalities. Contained scroll on
 mobile/large graphs. Bounded deterministic layout and stable node identities during expansion. Loading,
 empty, unindexed,error,partial and unsupported-language states; stale responses ignored. No root app/shell edits.
+*Amended by [#1576: class diagrams keep the SquashMerge palette](amendments/class-diagram-contract/1576-squashmerge-palette.md): the SquashMerge brand palette replaces charcoal/flame-orange.*
 
 Root owns src/lib.rs wiring, frontend app.js/shell.js/index.html/style.css integration, docs, gates/deployment.
 Root adds Classes tab, file/method context actions via exported controller/context support; no existing
