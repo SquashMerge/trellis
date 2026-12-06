@@ -128,9 +128,10 @@ feature and maps no specifier for its scope, and an invalid root file absorbs no
 - Layer names, rule IDs and app names carry reported names in the fields they already
   have. No other shape changes.
 
-The catalog text changes, so `toolVersion` rises by one. The implementing change amends
-the MCP contract with these two shapes and the measured `tools/list` frames, which must
-stay inside the existing budget.
+These two shape changes change the catalog text, so the implementing change takes the next
+free `toolVersion` at the time it lands; no number is fixed here. It amends the MCP
+contract with the two shapes and the `tools/list` frames it measures against the
+then-current catalog, which must stay inside the existing budget.
 
 ## Not in this amendment
 

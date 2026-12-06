@@ -409,7 +409,9 @@ own policy.
 ### Schema impact
 
 Slices 1 to 3 change no shape. Slice 4 makes every change below in one `toolVersion` step,
-45 to 46, with one amendment to `docs/mcp-readonly-pilot-contract.md` (under
+to the next free `toolVersion` at the time it lands (other open changes hold claims on the
+next numbers, so none is fixed here). The two shape changes below are the reason for the
+step. It comes with one amendment to `docs/mcp-readonly-pilot-contract.md` (under
 `docs/amendments/mcp-readonly-pilot-contract/`) that amends the #1376 `rules for` shape and
 the `RuleDiagnostic` definition and records the measured frames.
 
@@ -427,18 +429,18 @@ the `RuleDiagnostic` definition and records the measured frames.
 | CLI `trellis rules check`, `rules for`, `rules diff` (also `--base-workspace` and `patch`) | The same payloads. A diff reads each side's nested files with that side's root file; a `patch` that edits a nested file is applied to it in memory as it is to the root file. |
 | Tool descriptions | One sentence each on check, explain, `rules for` and diff: results may come from nested rules files. |
 
-**Catalog bytes.** The budget is `CATALOG_BYTES` minus the 8,192-byte `HEADROOM`
-(`src/mcp/catalog.rs`): 253,952 bytes. The last recorded modern `tools/list` frame is
-241,023 bytes, at `toolVersion` 45
-([#1376 part 2](../amendments/mcp-readonly-pilot-contract/1376-proposed-diff.md)), which
-leaves 12,929. Estimated change, not measured:
+**Catalog bytes: an estimate, to be measured by the slice 4 builder.** The budget is
+`CATALOG_BYTES` minus the 8,192-byte `HEADROOM` (`src/mcp/catalog.rs`): 253,952 bytes. The
+modern `tools/list` frame was last measured at 245,823 bytes, which leaves about 8 KB, and
+open changes will move it before slice 4 lands. Estimated change, not measured:
 
 - `RuleDiagnostic.path`: 31 bytes become a 23-byte `$ref`, in four definitions: −32;
 - `Governance.scope`, with `layerPolicy` moved into a shared definition: about +260;
 - four description sentences of about 120 bytes: about +480.
 
-About +700 bytes, so roughly 12,200 remain. The builder measures both frames before and
-after and records them in the MCP amendment.
+That is about +700 bytes. The slice 4 builder measures both frames against the then-current
+catalog, before and after, and records them in the MCP amendment. If the headroom is
+shorter by then, the description sentences are the first thing to cut.
 
 ### Effect on the ratchet for this repository
 
@@ -575,7 +577,7 @@ MCP contract amendment of "Schema impact".
   `rules`, `access_rules`, `centralize`, `interfaces`, `test_features`, `specifiers`) is a
   located `invalid_rules` error in the nested file that names slice 5. It is never ignored.
 - `src/rules_edit.rs`: an edit whose target is in a nested scope is refused, typed.
-- `src/mcp/`: the two shape changes; `toolVersion` 46.
+- `src/mcp/`: the two shape changes; the next free `toolVersion`.
 
 Tests (`src/rules/` unit tests, one CLI and one MCP test):
 
