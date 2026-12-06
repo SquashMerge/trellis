@@ -1086,7 +1086,8 @@ def path_pattern(glob):
     src/rules/parse.rs admits (`pattern`) and src/rules/glob_language.rs restates. `*` and
     `?` consume bytes and never a `/`; `**` is a whole component, a leading one matching
     zero or more directories, a middle one too, a last one everything below."""
-    if re.search(r"[\0\\\[\]{}!]", glob) or not all(glob.split("/")):
+    if (re.search(r"[\0\\\[\]{}!:]", glob)
+            or any(component in ("", ".", "..") for component in glob.split("/"))):
         raise ValueError(f"not a glob the rules admit: {glob!r}")
     components = []
     for component in glob.split("/"):
@@ -1112,10 +1113,18 @@ def path_pattern(glob):
     return re.compile(out + rb"\Z", re.S)
 
 
+def extension(path):
+    """A path's extension as Rust's `Path::extension` gives it, which is what the product
+    reads: the file name's text after its last dot, and none for a name with no dot or
+    whose only dot is its first character."""
+    stem, dot, after = path.rsplit("/", 1)[-1].rpartition(".")
+    return after if dot and stem else None
+
+
 def unlayered(paths, globs, extensions):
     """The source files among `paths` that none of `globs` matches."""
     patterns = [path_pattern(glob) for glob in globs]
-    return [path for path in paths if path.rsplit(".", 1)[-1] in extensions and "." in path
+    return [path for path in paths if extension(path) in extensions
             and not any(pattern.match(path.encode()) for pattern in patterns)]
 
 
@@ -1141,6 +1150,9 @@ class Layers(unittest.TestCase):
         files = [f"new/file.{extension}" for extension in extensions]
         self.assertEqual(unlayered(files + ["new/file.jsx", "new/rs"], ["src/**"],
                                    extensions), files)
+        # A dotfile has no extension; a dotfile with a second dot has one.
+        self.assertEqual(unlayered(["new/.rs", "new/.x.rs", "new.rs/a", ".rs", "a.rs"],
+                                   ["src/**"], extensions), ["new/.x.rs", "a.rs"])
         self.assertEqual(unlayered(files, ["new/**"], extensions), [])
 
     def test_a_glob_matches_as_globset_matches_it(self):
@@ -1163,7 +1175,8 @@ class Layers(unittest.TestCase):
                 self.assertTrue(pattern.match(path.encode()), (glob, path))
             for path in misses:
                 self.assertFalse(pattern.match(path.encode()), (glob, path))
-        for glob in ("src/[ab].rs", "src/{a,b}.rs", "src/a**", "src//a", "!src", ""):
+        for glob in ("src/[ab].rs", "src/{a,b}.rs", "src/a**", "src//a", "!src", "",
+                     "src/a:b.rs", "./src/a.rs", "src/./a.rs", "src/../a.rs", "/src/a.rs"):
             with self.assertRaises(ValueError, msg=glob):
                 path_pattern(glob)
 
