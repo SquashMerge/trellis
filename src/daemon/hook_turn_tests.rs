@@ -186,6 +186,36 @@ fn baselines_match_turns_expire_and_evict() {
     assert!(baselines.baseline(&key("new"), None, at).is_some());
 }
 
+/// `trellis doctor`'s status (#1375): the checkout's recorded baselines and its newest grade,
+/// read without expiring anything.
+#[test]
+fn status_counts_a_checkouts_live_baselines_and_its_newest_grade() {
+    let start = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    let checkout = key("a").checkout;
+    assert_eq!(baselines.status(&checkout, start), (0, None));
+    begin(&mut baselines, "a", Some("p1"), 3, start);
+    begin(&mut baselines, "b", Some("p1"), 3, start);
+    // A begin still in flight has recorded nothing, and another checkout's doesn't count.
+    let _in_flight = baselines.start(key("c"), start);
+    let mut elsewhere = key("d");
+    elsewhere.checkout = "other".into();
+    let ticket = baselines.start(elsewhere.clone(), start);
+    assert!(baselines.begin(&elsewhere, ticket, None, pin(3), None, start));
+    assert_eq!(baselines.status(&checkout, start), (2, None));
+    let graded = start + Duration::from_secs(5);
+    assert!(baselines.baseline(&key("a"), Some("p1"), graded).is_some());
+    let now = graded + Duration::from_secs(7);
+    assert_eq!(
+        baselines.status(&checkout, now),
+        (2, Some(Duration::from_secs(7)))
+    );
+    // Past its idle expiry a baseline no longer counts, though nothing was swept.
+    let late = start + BASELINE_IDLE;
+    assert_eq!(baselines.status(&checkout, late), (1, Some(late - graded)));
+    assert_eq!(baselines.len(), 4);
+}
+
 /// A begin drops the key's baseline before it can fail: a begin that never records (it timed
 /// out, or was refused) leaves no baseline, even for turns without IDs, which would otherwise
 /// match the previous turn's. Of two overlapping begins, only the later one records.
