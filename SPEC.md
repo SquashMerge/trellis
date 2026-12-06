@@ -261,11 +261,13 @@ short:
   With `resident = true`, an approved automatic run may keep a producer process and emit
   [delta batches](docs/amendments/contract-v1/1416-delta-batches.md) after an edit, with
   periodic full runs to reconcile. `scip-typescript`, `rust-analyzer` and `pyrefly` have a
-  resident mode. `scip-typescript` uses its resident driver only when the compiled-in driver
-  is qualified for the build's target, with the qualified TypeScript version (amendments
+  resident mode. `scip-typescript` emits deltas only when the compiled-in driver is qualified
+  for the build's target, with the qualified TypeScript version (amendments
   [#1417](docs/amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md)
   and [#1558](docs/amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md));
-  on any other target an automatic run keeps the batch command. `rust-analyzer` and `pyrefly` use their
+  on any other target its resident driver emits full results
+  ([amendment #1575](docs/amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md)).
+  `rust-analyzer` and `pyrefly` use their
   resident driver only when the released driver is qualified for the build's target
   (amendments [#1419](docs/amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md)
   and [#1508](docs/amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md)).

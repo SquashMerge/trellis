@@ -152,32 +152,34 @@ pub fn native_row(target: Target) -> Option<NativeDriver> {
 
 /// The driver `row`'s resident mode runs, or the note of why the run keeps its batch command:
 /// a native driver must be installed with a SHA-256 the pin's delta mode qualifies for this
-/// target (#1419 design §6, #1508: without a passing record the resident row is not used), and
-/// the compiled-in driver must be the one the pin's delta mode qualifies for this target
-/// (#1558).
+/// target (#1419 design §6, #1508: without a passing record the resident row is not used).
+/// scip-typescript's compiled-in driver always runs; only its deltas need the qualification
+/// ([`delta_engine_on`], #1575).
 pub fn driver(row: &Row, pin: &PinnedProducer) -> std::result::Result<Driver, &'static str> {
     if row.target == Target::Real(ProducerName::ScipJava) {
         return Err("resident: no driver");
     }
     let Some(kind) = native_row(row.target) else {
-        return compiled_driver(pin, crate::producer_pin::BUILD_TARGET);
+        return Ok(Driver::TypeScript);
     };
     let (path, sha256) = super::detect::native_resident_driver(kind, pin)?;
     Ok(Driver::Native { kind, path, sha256 })
 }
 
-/// The compiled-in driver in a build for `target`, when `pin`'s delta mode qualifies it there.
-/// Otherwise the run keeps its batch command with the note a native driver's gives (#1558): an
-/// unqualified delta can yield wrong evidence silently, and a batch run is only slower.
-fn compiled_driver(
-    pin: &PinnedProducer,
-    target: &str,
-) -> std::result::Result<Driver, &'static str> {
-    if crate::producer_pin::delta_qualified_on(pin, target) {
-        Ok(Driver::TypeScript)
-    } else {
-        Err(super::detect::NOT_QUALIFIED)
+/// The TypeScript version scip-typescript's compiled-in driver may emit deltas for in a build
+/// for `target`: the one `pin`'s delta mode names, when it qualifies the driver there (#1558).
+/// Without it the resident driver stays on and emits in full only, which the run records as
+/// `resident: full (not qualified)` (#1575): an unqualified delta can yield wrong evidence
+/// silently, while a full emission is admitted as any full batch is. The test-support
+/// stand-in's version is the stub's.
+pub fn delta_engine_on(pin: &PinnedProducer, target: &str) -> Option<String> {
+    if !crate::producer_pin::delta_qualified_on(pin, target) {
+        return None;
     }
+    if let Some(mode) = crate::producer_pin::delta_mode(pin) {
+        return Some(mode.typescript_version);
+    }
+    cfg!(feature = "test-support").then(|| super::run::STUB_TYPESCRIPT.to_owned())
 }
 
 /// scip-java's driver (#1547), for a trusted Gradle build whose pin's delta mode qualifies the

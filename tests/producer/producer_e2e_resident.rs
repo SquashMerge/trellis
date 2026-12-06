@@ -188,13 +188,17 @@ fn resident_runs(availability: Availability) -> Option<String> {
         "a.ts",
         "export function first() { const s = AbortSignal.timeout(7); return { s, retries: 1 }; }\n",
     );
-    // On a target the pin's delta mode does not name, the run keeps its batch command (#1558).
+    // On a target the pin's delta mode does not name, the resident driver emits in full only
+    // (#1558, #1575).
     let qualified = trellis::producer_pin::pinned_producer_by_id(PRODUCER)
         .is_some_and(|pin| trellis::producer_pin::delta_qualified(&pin));
     let (first, expected) = if qualified {
         ("resident: full (first use)", "resident: delta")
     } else {
-        ("resident: not qualified", "resident: not qualified")
+        (
+            "resident: full (not qualified)",
+            "resident: full (not qualified)",
+        )
     };
     let records = ended(&checkout, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);

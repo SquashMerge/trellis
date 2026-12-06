@@ -15,6 +15,8 @@
 
    *Amended by [#1558: a compiled-in driver's delta mode is qualified per target](../../amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md).*
 
+   *Amended by [#1575: scip-typescript's resident driver emits in full on an unqualified target](../../amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md).*
+
    *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md).*
 
    *Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md).*
