@@ -961,3 +961,251 @@ fn manifests_that_are_no_nested_root_change_nothing() {
         ],
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Readings the source review of slice 1 ruled on. Each was added with the result the
+// implementation gave before the ruling; "Expected change" marks what the fix changed.
+// ---------------------------------------------------------------------------------------
+
+/// A root reserves its own manifest even when it is virtual. Two nested roots, one listing
+/// the other's virtual manifest: both are refused.
+#[test]
+fn two_nested_roots_one_listing_the_others_virtual_manifest_are_both_refused() {
+    let leaf = package("leaf", "2021", "");
+    expect(
+        describe(&[
+            ("src/lib.rs", "pub fn top() {}\n"),
+            ("a/Cargo.toml", "[workspace]\nmembers = [\"b\"]\n"),
+            ("a/b/Cargo.toml", "[workspace]\nmembers = [\"leaf\"]\n"),
+            ("a/b/leaf/Cargo.toml", &leaf),
+            ("a/b/leaf/src/lib.rs", "use std::fmt::Debug;\n"),
+        ]),
+        &[
+            "members []",
+            "unknown a/b/leaf/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+        ],
+    );
+}
+
+/// The checkout's root lists a nested virtual root's manifest: the nested root is refused
+/// and the checkout root's proofs stay. The virtual manifest is no package, so the outer
+/// root lists it as a manifest that proves nothing, as on the base commit.
+#[test]
+fn the_checkout_root_listing_a_nested_virtual_manifest_refuses_the_nested_root() {
+    let outer = package(
+        "outer",
+        "2021",
+        "[workspace]\nmembers = [\"tools\", \"m\"]\n",
+    );
+    let m = package("m", "2021", "");
+    let leaf = package("leaf", "2021", "");
+    expect(
+        describe(&[
+            ("Cargo.toml", &outer),
+            ("src/lib.rs", "pub fn top() {}\n"),
+            ("m/Cargo.toml", &m),
+            ("m/src/lib.rs", "use std::fmt::Debug;\n"),
+            ("tools/Cargo.toml", "[workspace]\nmembers = [\"leaf\"]\n"),
+            ("tools/leaf/Cargo.toml", &leaf),
+            ("tools/leaf/src/lib.rs", "use std::fmt::Debug;\n"),
+        ]),
+        &[
+            "root m/src/lib.rs lib uniform=true externs=[] packages=[]",
+            "root src/lib.rs lib uniform=true externs=[] packages=[]",
+            "members [m,outer]",
+            "unproved tools/Cargo.toml",
+            "edge m/src/lib.rs -> package std [std::fmt::Debug]",
+            "unknown tools/leaf/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+        ],
+    );
+}
+
+/// A checkout root manifest that does not parse, and one whose `[workspace]` cannot be
+/// read, give no checkout model. A nested root is still proved from its own manifest, the
+/// conventional `src/lib.rs` stays a crate root and the root manifest is still reported.
+#[test]
+fn a_checkout_root_with_no_model_does_not_stop_a_nested_proof() {
+    let inner = package(
+        "inner",
+        "2021",
+        "[workspace]\n[dependencies]\nserde = \"1\"\n",
+    );
+    for root in ["[workspace", "[workspace]\nmembers = 1\n"] {
+        expect(
+            describe(&[
+                ("Cargo.toml", root),
+                ("src/lib.rs", OUTER_LIB),
+                ("src/m.rs", OUTER_M),
+                ("inner/Cargo.toml", &inner),
+                ("inner/src/lib.rs", INNER_LIB),
+                ("inner/src/a.rs", INNER_A),
+            ]),
+            &[
+                "root inner/src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+                "members [inner]",
+                "declares inner/src/lib.rs serde from [inner/Cargo.toml#dependencies]",
+                "unproved Cargo.toml",
+                "edge inner/src/lib.rs -> inner/src/a.rs [a::X]",
+                "edge inner/src/lib.rs -> package serde [serde::Serialize]",
+                "edge inner/src/lib.rs -> package std [std::fmt::Debug]",
+                "edge src/lib.rs -> src/m.rs [m::Y]",
+                "edge src/m.rs -> src/lib.rs [crate::top]",
+            ],
+        );
+    }
+}
+
+/// Module directories are those of the targets the member model admits. `tools` has
+/// `autobins = false` and its library in `code/`, so it has no crate root in `tools/src`,
+/// and the workspace at `tools/src/service` is disjoint from it. Cargo lists just the two
+/// library targets.
+#[test]
+fn a_package_holds_no_module_directory_for_a_target_it_does_not_have() {
+    let tools = "[package]\nname = \"tools\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobins = false\n[lib]\npath = \"code/lib.rs\"\n[workspace]\n";
+    let service = package("service", "2021", "[workspace]\n");
+    expect(
+        describe(&[
+            ("src/lib.rs", "pub fn top() {}\n"),
+            ("tools/Cargo.toml", tools),
+            ("tools/code/lib.rs", "mod a;\nuse a::X;\n"),
+            ("tools/code/a.rs", INNER_A),
+            ("tools/src/service/Cargo.toml", &service),
+            ("tools/src/service/src/lib.rs", "mod a;\nuse a::X;\n"),
+            ("tools/src/service/src/a.rs", INNER_A),
+        ]),
+        &[
+            "members []",
+            "unknown tools/code/lib.rs [a::X] rust_nested_workspace_overlap",
+            "unknown tools/src/service/src/lib.rs [a::X] rust_nested_workspace_overlap",
+        ],
+    );
+}
+
+/// Containment: a drive-qualified `members` or `exclude` entry is outside the nested proof's
+/// relative path model.
+#[test]
+fn a_drive_qualified_members_or_exclude_entry_of_a_nested_root() {
+    for workspace in [
+        "[workspace]\nmembers = [\"C:/outside\"]\n",
+        "[workspace]\nexclude = [\"C:/outside\"]\n",
+    ] {
+        let inner = package("inner", "2021", workspace);
+        expect(
+            describe(&[
+                ("src/lib.rs", "pub fn top() {}\n"),
+                ("inner/Cargo.toml", &inner),
+                ("inner/src/lib.rs", "use std::fmt::Debug;\n"),
+            ]),
+            &[
+                "root inner/src/lib.rs lib uniform=true externs=[] packages=[]",
+                "members [inner]",
+                "edge inner/src/lib.rs -> package std [std::fmt::Debug]",
+            ],
+        );
+    }
+}
+
+/// The control: how the checkout root's own `members` and `exclude` are matched does not
+/// change. A drive-qualified entry there names nothing and the other members are proved.
+#[test]
+fn a_drive_qualified_entry_of_the_checkout_root_matches_as_before() {
+    let m = package("m", "2021", "");
+    for workspace in [
+        "[workspace]\nmembers = [\"C:/outside\", \"m\"]\n",
+        "[workspace]\nmembers = [\"m\"]\nexclude = [\"C:/outside\"]\n",
+    ] {
+        expect(
+            describe(&[
+                ("Cargo.toml", workspace),
+                ("m/Cargo.toml", &m),
+                ("m/src/lib.rs", "use std::fmt::Debug;\n"),
+            ]),
+            &[
+                "root m/src/lib.rs lib uniform=true externs=[] packages=[]",
+                "members [m]",
+                "edge m/src/lib.rs -> package std [std::fmt::Debug]",
+            ],
+        );
+    }
+}
+
+/// A refused root above a proved one. Only the no-ownership reason changes: a file with no
+/// owner under the deeper proved root has the refusal's reason, and the sites of the crate
+/// that root proves resolve as they would alone.
+#[test]
+fn a_refused_root_above_a_proved_one_relabels_only_unowned_files() {
+    let above = package("above", "2021", "[workspace]\nmembers = [\"../side\"]\n");
+    let deep = package("deep", "2021", "[workspace]\n");
+    expect(
+        describe(&[
+            ("src/lib.rs", "pub fn top() {}\n"),
+            ("above/Cargo.toml", &above),
+            ("above/src/lib.rs", "use std::fmt::Debug;\n"),
+            ("above/deep/Cargo.toml", &deep),
+            (
+                "above/deep/src/lib.rs",
+                "mod a;\nuse a::X;\nuse std::fmt::Debug;\n",
+            ),
+            ("above/deep/src/a.rs", INNER_A),
+            ("above/deep/src/orphan.rs", "use std::fmt::Debug;\n"),
+            ("above/deep/tests/t.rs", "use std::fmt::Debug;\n"),
+        ]),
+        &[
+            "root above/deep/src/lib.rs lib uniform=true externs=[] packages=[]",
+            "members [deep]",
+            "edge above/deep/src/lib.rs -> above/deep/src/a.rs [a::X]",
+            "edge above/deep/src/lib.rs -> package std [std::fmt::Debug]",
+            "unknown above/deep/src/orphan.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+            "unknown above/deep/tests/t.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+            "unknown above/src/lib.rs [std::fmt::Debug] rust_nested_workspace_overlap",
+        ],
+    );
+}
+
+/// A `[lib] path` that is not a string is no escaping path. Its package is not proved and is
+/// listed; its sibling is proved.
+#[test]
+fn a_non_string_library_path_leaves_only_its_package_unproved() {
+    let good = package("good", "2021", "");
+    let bad = package("bad", "2021", "[lib]\npath = 3\n");
+    expect(
+        describe(&[
+            ("src/lib.rs", "pub fn top() {}\n"),
+            (
+                "ws/Cargo.toml",
+                "[workspace]\nmembers = [\"good\", \"bad\"]\n",
+            ),
+            ("ws/good/Cargo.toml", &good),
+            ("ws/good/src/lib.rs", "use std::fmt::Debug;\n"),
+            ("ws/bad/Cargo.toml", &bad),
+            ("ws/bad/src/lib.rs", "use std::fmt::Debug;\n"),
+        ]),
+        &[
+            "root ws/good/src/lib.rs lib uniform=true externs=[] packages=[]",
+            "members [good]",
+            "unproved ws/bad/Cargo.toml",
+            "edge ws/good/src/lib.rs -> package std [std::fmt::Debug]",
+            "unknown ws/bad/src/lib.rs [std::fmt::Debug] rust_module_ownership_unproved",
+        ],
+    );
+}
+
+/// #1269: the unproved manifests are in one path order across workspaces, an outer member
+/// after a nested member that sorts before it.
+#[test]
+fn unproved_manifests_are_in_path_order_across_workspaces() {
+    expect(
+        describe(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"z\"]\n"),
+            ("z/Cargo.toml", "[package"),
+            ("z/src/lib.rs", "pub fn z() {}\n"),
+            ("a/Cargo.toml", "[workspace]\nmembers = [\"broken\"]\n"),
+            ("a/broken/Cargo.toml", "[package"),
+            ("a/broken/src/lib.rs", "pub fn a() {}\n"),
+        ])
+        .into_iter()
+        .filter(|line| line.starts_with("unproved "))
+        .collect(),
+        &["unproved z/Cargo.toml", "unproved a/broken/Cargo.toml"],
+    );
+}

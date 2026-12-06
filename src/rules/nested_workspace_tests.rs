@@ -281,3 +281,156 @@ fn one_package_name_in_two_workspaces_and_an_unproved_nested_member() {
         .collect();
     assert_eq!(unproved, ["tools/broken/Cargo.toml"]);
 }
+
+// ---------------------------------------------------------------------------------------
+// #1269 comparisons: a declaration needs its own workspace root. Added with the results
+// the first implementation gave; "Expected change" marks what the fix changed.
+// ---------------------------------------------------------------------------------------
+
+const TOOLS: &str = "[workspace]\nmembers = [\"gen\"]\n[workspace.dependencies]\naxum = \"0.7\"\n";
+const GEN: &str = "tools/gen/src/lib.rs";
+const DIRECT: &str = "[dependencies]\naxum = \"0.7\"\n";
+const INHERITED: &str = "[dependencies]\naxum = { workspace = true }\n";
+
+/// A virtual nested workspace `tools` with the manifest `root`, when it is retained, whose
+/// member `gen` has `tables`; and a second nested workspace `other`, with the manifest
+/// `other`, whose member declares nothing.
+fn nested_declarer(root: Option<&str>, tables: &str, other: &str) -> Snapshot {
+    let generator = package("gen", tables);
+    let quiet = package("quiet", "");
+    let mut files = vec![
+        ("src/lib.rs", "pub fn top() {}\n"),
+        ("tools/gen/Cargo.toml", generator.as_str()),
+        (GEN, "pub fn run() {}\n"),
+        ("other/Cargo.toml", other),
+        ("other/quiet/Cargo.toml", quiet.as_str()),
+        ("other/quiet/src/lib.rs", "pub fn run() {}\n"),
+    ];
+    if let Some(root) = root {
+        files.push(("tools/Cargo.toml", root));
+    }
+    snapshot(&files)
+}
+
+const OTHER: &str = "[workspace]\nmembers = [\"quiet\"]\n";
+
+/// The rules diff of the checks of two snapshots under `DENY`.
+fn diff_of(base: &Snapshot, head: &Snapshot) -> Value {
+    let (base, head) = (check(DENY, base), check(DENY, head));
+    let standing = BTreeMap::new();
+    let side = |check| DiffSide {
+        check,
+        standing: &standing,
+        workspace: None,
+        guards: None,
+        explain: true,
+    };
+    diff(side(&base), side(&head), &mut || Ok(())).unwrap()
+}
+
+/// The diff's (new, fixed, unconfirmed) counts.
+fn changes(answer: &Value) -> (u64, u64, u64) {
+    let count = |key: &str| answer["counts"][key].as_u64().unwrap();
+    (count("new"), count("fixed"), count("unconfirmed"))
+}
+
+/// A nested member's declaration that disappears because its own workspace root stopped
+/// being a proved root, with the member's manifest, source and declaration untouched, was
+/// not judged on that side. A standalone check reports nothing for the root.
+#[test]
+fn a_declaration_lost_with_its_nested_root_proof() {
+    for tables in [DIRECT, INHERITED] {
+        let proved = nested_declarer(Some(TOOLS), tables, OTHER);
+        assert_eq!(
+            outcome(DENY, &proved, DECLARATIONS),
+            Ok(pairs(&[(GEN, "deviates")]))
+        );
+        for broken in [
+            // The root's TOML is corrupt.
+            "[workspace\n".to_owned(),
+            // Its `[workspace]` cannot be read.
+            "[workspace]\nmembers = 1\n".to_owned(),
+            // It is refused: a `members` entry leaves its directory.
+            TOOLS.replace("[\"gen\"]", "[\"gen\", \"../src\"]"),
+            // It gained `package.workspace`, so it is no root.
+            format!(
+                "{TOOLS}[package]\nname = \"tools\"\nversion = \"0.1.0\"\nworkspace = \"..\"\n"
+            ),
+        ] {
+            let lost = nested_declarer(Some(&broken), tables, OTHER);
+            let data = check(DENY, &lost);
+            assert_eq!(rows(&data, "instances", DECLARATIONS), vec![], "{broken}");
+            // Standalone: no entry for a nested root that is not proved.
+            assert_eq!(data[UNPROVED_MANIFESTS], json!([]), "{broken}");
+            assert_eq!(data.get("nestedWorkspaceRoots"), None, "{broken}");
+            // The root broke.
+            let answer = diff_of(&proved, &lost);
+            assert_eq!(changes(&answer), (0, 1, 0), "{broken}: {answer}");
+            // The root was repaired.
+            let answer = diff_of(&lost, &proved);
+            assert_eq!(changes(&answer), (1, 0, 0), "{broken}: {answer}");
+        }
+    }
+}
+
+/// The controls: a declaration that goes while its member and its root are still proved is
+/// fixed, whatever another workspace's root does; so is one whose root is no longer
+/// retained, or no longer has a `workspace` key, as its members are no longer members.
+#[test]
+fn a_declaration_removed_with_healthy_prerequisites_is_fixed() {
+    for tables in [DIRECT, INHERITED] {
+        let proved = nested_declarer(Some(TOOLS), tables, OTHER);
+        for head in [
+            nested_declarer(Some(TOOLS), "", OTHER),
+            // Another workspace's root broke in the same change.
+            nested_declarer(Some(TOOLS), "", "[workspace\n"),
+            nested_declarer(None, tables, OTHER),
+            nested_declarer(Some(""), tables, OTHER),
+        ] {
+            let answer = diff_of(&proved, &head);
+            assert_eq!(changes(&answer), (0, 1, 0), "{answer}");
+            let answer = diff_of(&head, &proved);
+            assert_eq!(changes(&answer), (1, 0, 0), "{answer}");
+        }
+    }
+}
+
+/// A disjoint workspace `tools/service` under the directory of another nested root,
+/// `tools`. Its member `app` declares `axum` with `tables`.
+fn under_another_root(tools: &str, service: &str, tables: &str) -> Snapshot {
+    let app = package("app", tables);
+    let peer = package("peer", "");
+    snapshot(&[
+        ("src/lib.rs", "pub fn top() {}\n"),
+        ("tools/Cargo.toml", tools),
+        ("tools/peer/Cargo.toml", &peer),
+        ("tools/peer/src/lib.rs", "pub fn run() {}\n"),
+        ("tools/service/Cargo.toml", service),
+        ("tools/service/app/Cargo.toml", &app),
+        ("tools/service/app/src/lib.rs", "pub fn run() {}\n"),
+    ])
+}
+
+/// A declaration's root is the one its member belongs to, never a root that is only above
+/// it in the tree: `tools/Cargo.toml` is corrupted in the change that removes the
+/// dependency, and `tools/service` and `app` stay proved, so the removal is a fix. The
+/// member's own root breaking is the other case.
+#[test]
+fn a_root_above_a_declarations_own_root_is_no_prerequisite() {
+    let above = "[workspace]\nmembers = [\"peer\"]\n";
+    let own = "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\naxum = \"0.7\"\n";
+    for tables in [DIRECT, INHERITED] {
+        let proved = under_another_root(above, own, tables);
+        assert_eq!(
+            outcome(DENY, &proved, DECLARATIONS),
+            Ok(pairs(&[("tools/service/app/src/lib.rs", "deviates")]))
+        );
+        let removed = under_another_root("[workspace\n", own, "");
+        assert_eq!(changes(&diff_of(&proved, &removed)), (0, 1, 0));
+        assert_eq!(changes(&diff_of(&removed, &proved)), (1, 0, 0));
+        // Its own root breaks, with the root above it still proved.
+        let lost = under_another_root(above, "[workspace\n", tables);
+        assert_eq!(changes(&diff_of(&proved, &lost)), (0, 1, 0));
+        assert_eq!(changes(&diff_of(&lost, &proved)), (1, 0, 0));
+    }
+}
