@@ -35,7 +35,11 @@ A re-pin moves the commit and re-qualifies the driver.
   `deltaMode` in the hardware profile (`driverSourceSha256`, `driverSha256` per target,
   `pyreflyVersion`, `qualification`; amendment A4). A Trellis release then fetches the pinned
   binary for each target and ships it beside `trellis`. Without a qualified driver, automatic
-  runs keep `pyrefly check`.
+  runs keep `pyrefly check`. `driverSha256` names only targets whose published binary passed
+  the full harness on that target, so an unpinned target keeps `pyrefly check`. The full
+  result is checked in as `tools/resident-pyrefly/qualification-<tag>.json`. The Trellis
+  corpus is Trellis's own Python files, exported with `git archive`, not a checkout that also
+  holds the fetched `rich` corpus.
 
 ## Protocol
 
