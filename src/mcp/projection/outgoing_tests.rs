@@ -64,6 +64,282 @@ pub(super) fn syntax_only() -> crate::store::McpSemantic {
     crate::store::McpSemantic::syntax_only(crate::graph_query::NO_PRODUCER_NOTE, 0)
 }
 
+#[test]
+fn explore_native_closure_outgoing_keeps_only_shown_hints_and_required_root() {
+    use super::native::{RetainedRows, outgoing_rows};
+    let mut call = required_call(false);
+    call.omitted = Some(3);
+    for index in 0..2 {
+        let mut target = owner();
+        let path = format!("outside/hint{index}.js");
+        std::sync::Arc::make_mut(&mut target.declaration.document).path = path.clone();
+        target.declaration.syntax_id = format!("hint-{index}");
+        target.declaration.provenance_id = format!("hint-proof-{index}").into();
+        target.coverage[0].document_path = path;
+        target.provenance[0].document = (*target.declaration.document).clone();
+        target.provenance[0].id = target.declaration.provenance_id.to_string();
+        call.candidates.push(McpOutgoingCandidate {
+            declaration: target.declaration,
+            coverage: target.coverage.remove(0),
+            provenance: target.provenance.remove(0),
+        });
+    }
+    let mut second = call.clone();
+    second.call.id = "second-call".into();
+    let facts = with_lines(McpOutgoing {
+        owner: owner(),
+        calls: vec![call, second],
+        has_more: false,
+    });
+    let pin = facts.owner.selected.pin;
+    let mut semantic = syntax_only();
+    semantic.documents = std::iter::once(&facts.owner.source.document)
+        .chain(facts.calls[0].candidate_documents.iter())
+        .map(|version| crate::model::DocumentSemanticStatus {
+            producer_id: "fixture".into(),
+            language: version.document.language.clone(),
+            path: version.document.path.clone(),
+            projection: crate::model::SemanticProjection {
+                current_pin: pin,
+                semantic_basis_pin: pin,
+                basis_native_revision_id: version.revision_id.clone(),
+                semantic_status: crate::model::SemanticStatus::CatchingUp,
+            },
+        })
+        .collect();
+    let page = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 1..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[1],
+    )
+    .unwrap();
+    assert_eq!(page.data["calls"][0]["callId"], "second-call");
+    assert_eq!(page.data["calls"][0]["nativeCandidates"]["omitted"], 4);
+    assert_eq!(page.data["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(page.data["provenance"].as_array().unwrap().len(), 2);
+    assert_eq!(page.data["semanticDocuments"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page.data["calls"][0]["nativeCandidates"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        page.data["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|doc| doc["document"]["path"] != "outside/hint1.js")
+    );
+    let empty = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 2..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(empty.data["documents"], json!([]));
+    assert_eq!(empty.data["semanticBases"], json!([]));
+    assert_eq!(empty.data["coverage"].as_array().unwrap().len(), 1);
+    assert_eq!(empty.data["provenance"].as_array().unwrap().len(), 1);
+    assert_eq!(empty.data["semanticDocuments"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
+    use super::native::{RetainedRows, outgoing_rows};
+    use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
+    let mut fixture = PublishedFixture::new(
+        &[
+            ("root.rs", "fn Caller() { Target(); Target(); }\n"),
+            ("hints/a.rs", "fn Target() {}\n"),
+            ("hints/b.rs", "fn Target() {}\n"),
+        ],
+        &[("root.rs", "hints/a.rs")],
+    );
+    let basis_pin = fixture.pin;
+    let basis_revision = fixture.native.revision.id.clone();
+    // An unrelated native publication exposes each unchanged document's older basis.
+    fixture.advance_native();
+    let read = fixture.store.evidence_response().unwrap();
+    let owner = fixture.declaration("root.rs", "Caller");
+    let facts = read
+        .mcp_native_outgoing(
+            &owner.syntax_id,
+            Some(fixture.pin),
+            None,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts.calls.len(), 2);
+    assert!(
+        facts
+            .calls
+            .iter()
+            .all(|call| call.candidate_documents.len() == 2)
+    );
+    let semantic = read
+        .mcp_native_call_semantics(
+            Some(PRODUCER),
+            &owner.document,
+            facts.calls.iter().map(|call| &call.selected.call),
+            std::iter::once(&*owner.document)
+                .chain(facts.calls.iter().map(|call| &*call.selected.call.document))
+                .chain(facts.calls.iter().flat_map(|call| {
+                    call.candidate_documents
+                        .iter()
+                        .map(|version| &version.document)
+                })),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let paths: std::collections::BTreeSet<_> = semantic
+        .documents
+        .iter()
+        .map(|status| status.path.as_str())
+        .collect();
+    assert_eq!(paths, ["hints/a.rs", "hints/b.rs", "root.rs"].into());
+    assert_eq!(
+        semantic.documents.len(),
+        3,
+        "duplicate input documents must be captured once"
+    );
+    assert_eq!(semantic.calls.len(), 2);
+    assert!(semantic.calls.iter().all(Option::is_some));
+    for status in &semantic.documents {
+        assert_eq!(status.producer_id, PRODUCER);
+        assert_eq!(status.language, "rust");
+        assert_eq!(status.projection.current_pin, fixture.pin);
+        assert_eq!(status.projection.semantic_basis_pin, basis_pin);
+        assert_eq!(status.projection.basis_native_revision_id, basis_revision);
+        assert_eq!(
+            status.projection.semantic_status,
+            crate::model::SemanticStatus::OlderBasis
+        );
+    }
+    let page = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 1..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[1],
+    )
+    .unwrap();
+    let hint = &facts.calls[1].candidate_documents[0].document.path;
+    let statuses = page.data["semanticDocuments"].as_array().unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status["path"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [hint.as_str(), "root.rs"].into()
+    );
+    assert_eq!(page.labels["semanticStatus"], json!([]));
+    assert_eq!(
+        page.labels["warnings"],
+        json!([{
+            "code": "staleEvidence",
+            "message": "At least one returned provenance is possibly stale.",
+            "provenanceId": null,
+        }])
+    );
+    for status in statuses {
+        let captured = semantic
+            .documents
+            .iter()
+            .find(|captured| status["path"] == captured.path)
+            .unwrap();
+        assert_eq!(*status, serde_json::to_value(captured).unwrap());
+    }
+    let empty = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 2..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(empty.data["semanticDocuments"].as_array().unwrap().len(), 1);
+    assert_eq!(empty.data["semanticDocuments"][0]["path"], "root.rs");
+    assert_eq!(empty.labels["semanticStatus"], json!([]));
+    assert_eq!(empty.labels["warnings"], json!([]));
+}
+
+#[test]
+fn explore_native_closure_declarations_share_full_values_and_have_no_empty_page_evidence() {
+    let facts = with_lines(McpOutgoing {
+        owner: owner(),
+        calls: vec![],
+        has_more: false,
+    })
+    .owner;
+    let projected =
+        super::native::declaration_rows(&[&facts, &facts], &Default::default(), None).unwrap();
+    assert_eq!(projected.data["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(projected.data["provenance"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        projected.data["declarations"][0],
+        projected.data["declarations"][1]
+    );
+    let ordinary = declaration(
+        &json!(1),
+        facts,
+        &Default::default(),
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap();
+    for (field, value) in projected.data["declarations"][0].as_object().unwrap() {
+        assert_eq!(*value, ordinary["data"][field], "{field}");
+    }
+    let empty = super::native::declaration_rows(&[], &Default::default(), None).unwrap();
+    for field in ["declarations", "documents", "coverage", "provenance"] {
+        assert_eq!(empty.data[field], json!([]), "{field}");
+    }
+    assert_eq!(empty.labels["warnings"], json!([]));
+    assert_eq!(empty.labels["semanticStatus"], json!([]));
+    assert_eq!(empty.labels["partial"], false);
+    let mut scope = [[0; 5]; 5];
+    scope[3] = [1, 0, 1, 0, 0];
+    let incomplete =
+        super::native::declaration_rows(&[], &Default::default(), Some(&scope)).unwrap();
+    assert_eq!(incomplete.data["documents"], json!([]));
+    assert_eq!(incomplete.data["provenance"], json!([]));
+    assert_eq!(incomplete.labels["partial"], true);
+    assert_eq!(
+        incomplete.labels["warnings"][0]["code"],
+        "coverageIncomplete"
+    );
+    let excluded =
+        super::native::declaration_rows(&[], &Default::default(), Some(&[[0; 5]; 5])).unwrap();
+    assert_eq!(excluded.labels["warnings"], json!([]));
+    assert_eq!(excluded.labels["semanticStatus"], json!([]));
+}
+
 /// `src/a.ts` sorts before `src/b.js` by path bytes, so only the #22 language rank puts
 /// the JavaScript coverage row first.
 #[test]

@@ -180,6 +180,150 @@ fn frame_bytes(envelope: &Value) -> usize {
     serde_json::to_vec(&frame).unwrap().len() + 1
 }
 
+#[test]
+fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_statuses() {
+    use super::native::{RetainedRows, incoming_rows};
+    let (mut facts, mut semantic) = incoming(6);
+    facts.has_more = false;
+    semantic.calls[0].as_mut().unwrap().boundary_reason = crate::graph_query::BoundaryReason::None;
+    if let Some(crate::semantic_records::Target::Internal { syntax_id, .. }) =
+        &mut semantic.calls[2].as_mut().unwrap().binding.declared_target
+    {
+        *syntax_id = "sid:v1:ffffffffffffffffffffffffffffffff".into();
+    } else {
+        panic!("fixture needs an internal declared target");
+    }
+    semantic.calls[3] = None;
+    let pin = facts.selected.selected.pin;
+    let paths: std::collections::BTreeSet<_> =
+        std::iter::once(facts.selected.source.document.document.path.clone())
+            .chain(
+                facts
+                    .calls
+                    .iter()
+                    .map(|call| call.call.document.path.clone()),
+            )
+            .collect();
+    semantic.documents = paths
+        .into_iter()
+        .map(|path| crate::model::DocumentSemanticStatus {
+            producer_id: "rust-analyzer".into(),
+            language: "rust".into(),
+            path,
+            projection: crate::model::SemanticProjection {
+                current_pin: pin,
+                semantic_basis_pin: pin,
+                basis_native_revision_id: REVISION.into(),
+                semantic_status: crate::model::SemanticStatus::CatchingUp,
+            },
+        })
+        .collect();
+    let project = |range| {
+        incoming_rows(
+            &facts,
+            &semantic,
+            &Default::default(),
+            RetainedRows {
+                range,
+                compact: false,
+                local_closure: true,
+            },
+            7,
+        )
+        .unwrap()
+    };
+    let first = project(0..1);
+    assert_eq!(
+        first.data["bindingMatches"],
+        json!({
+            "boundHere":1,"pointsHere":0,"pointsElsewhere":0,"noTarget":0,
+        })
+    );
+    let page = project(1..4);
+    assert_eq!(
+        page.data["bindingMatches"],
+        json!({
+            "boundHere":0,"pointsHere":1,"pointsElsewhere":1,"noTarget":1,
+        })
+    );
+    assert_eq!(page.data["callers"][0]["callId"], facts.calls[1].call.id);
+    assert_eq!(page.data["callers"][0]["doc"], 0);
+    assert_eq!(page.data["callers"][1]["doc"], 1);
+    assert_eq!(page.data["callers"][2]["doc"], 1);
+    assert_eq!(page.data["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(page.data["semanticBases"].as_array().unwrap().len(), 1);
+    assert_eq!(page.data["semanticDocuments"].as_array().unwrap().len(), 3);
+    assert_eq!(page.data["boundElsewhereOmitted"], 7);
+    assert_eq!(page.data["match"]["sameNameDeclarations"], 1);
+    let proof_ids: Vec<_> = page.data["provenance"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|proof| proof["id"].as_str().unwrap())
+        .collect();
+    assert!(!proof_ids.contains(&semantic.calls[0].as_ref().unwrap().provenance.id.as_str()));
+    assert!(proof_ids.contains(&semantic.calls[2].as_ref().unwrap().provenance.id.as_str()));
+    for range in [4..4, 6..6] {
+        let empty = project(range);
+        assert_eq!(empty.data["documents"], json!([]));
+        assert_eq!(empty.data["semanticBases"], json!([]));
+        assert_eq!(
+            empty.data["bindingMatches"],
+            json!({
+                "boundHere":0,"pointsHere":0,"pointsElsewhere":0,"noTarget":0,
+            })
+        );
+        assert_eq!(empty.data["coverage"].as_array().unwrap().len(), 1);
+        assert_eq!(empty.data["provenance"].as_array().unwrap().len(), 1);
+        assert_eq!(empty.data["semanticDocuments"].as_array().unwrap().len(), 1);
+        assert_eq!(empty.data["boundElsewhereOmitted"], 7);
+    }
+    assert!(
+        incoming_rows(
+            &facts,
+            &semantic,
+            &Default::default(),
+            RetainedRows {
+                range: 7..7,
+                compact: false,
+                local_closure: true
+            },
+            0
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scope() {
+    let (mut facts, semantic) = incoming(0);
+    facts.has_more = false;
+    facts.scope = [[0; 5]; 5];
+    facts.selected.selected.coverage[0].state = "partial".into();
+    let page = super::native::incoming_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        super::native::RetainedRows {
+            range: 0..0,
+            compact: false,
+            local_closure: true,
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(page.labels["partial"], true);
+    assert_eq!(page.labels["warnings"][0]["code"], "coverageIncomplete");
+    assert_eq!(page.data["coverage"][0]["state"], "partial");
+    assert_eq!(
+        page.data["scopeCoverage"][1]["coverage"],
+        json!({
+            "selected":0,"complete":0,"partial":0,"failed":0,"unselected":0,
+        })
+    );
+    assert_eq!(page.data["documents"], json!([]));
+}
+
 fn project(callers: usize, compact: bool) -> Value {
     let (result, semantic) = incoming(callers);
     super::incoming(

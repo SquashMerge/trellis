@@ -1,6 +1,8 @@
 //! Closed MCP wire projection; no Store admission occurs in this layer.
 use serde_json::{Value, json};
 
+pub mod native;
+
 /// Build refs from precisely the items that survive the wire byte budget.
 type DocumentKey = (usize, String, String, String);
 fn document_key(version: &crate::store::mcp_read::McpDocumentVersion) -> DocumentKey {
@@ -306,39 +308,35 @@ pub fn declaration(
     catching_up: bool,
     modern: bool,
 ) -> Option<Value> {
+    let mut envelope = native::declaration_rows(&[&result], tiers, None)
+        .ok()?
+        .envelope(id, result.selected.pin, root, catching_up);
+    let row = envelope["data"]["declarations"].as_array_mut()?.pop()?;
+    envelope["data"].as_object_mut()?.remove("declarations");
+    envelope["data"]
+        .as_object_mut()?
+        .extend(row.as_object()?.clone());
+    let frame = json!({"jsonrpc":"2.0","id":id,
+        "result":super::tools::result("trellis_declaration", envelope.clone(), modern)});
+    (serde_json::to_vec(&frame).ok()?.len() < super::wire::RESPONSE_BYTES).then_some(envelope)
+}
+
+fn declaration_value(
+    result: &crate::store::mcp_read::McpDeclarationWithLines,
+    doc: usize,
+) -> Option<Value> {
     let source = &result.source;
     let result = &result.selected;
-    let (documents, refs) = document_table([&source.document]).ok()?;
     let mut compact = serde_json::to_value(&result.declaration).ok()?;
     let fields = compact.as_object_mut()?;
     for field in ["document", "revisionId", "provenanceId"] {
         fields.remove(field);
     }
-    let doc = document_ref(&refs, &source.document)?;
-    let syntax: Vec<&str> = result
-        .coverage
-        .iter()
-        .filter(|c| c.selected && c.state != "complete")
-        .map(|c| c.language.as_str())
-        .collect();
-    let incomplete = !syntax.is_empty();
-    let mut warnings: Vec<Value> = coverage_incomplete(&syntax, &[]).into_iter().collect();
-    warnings.extend(syntax_only(
-        tiers,
-        [result.declaration.document.language.as_str()],
-    ));
-    let basis = json!({"indexGeneration":result.pin.index_generation.to_string(),
-        "indexRevision":result.pin.index_revision});
-    let envelope = json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
-        "evidenceBasis":basis,
-        "data":{"stableLookupKey":source.stable_lookup_key,"displayKey":crate::references::display_key(&result.declaration),"declaration":compact,"doc":doc,"lines":source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),"documents":documents,
-            "evidence":{"evidenceTier":"syntax","semanticBasis":null,"freshness":"fresh","staleBecause":[]},
-            "coverage":result.coverage,"provenance":result.provenance},
-        "warnings":warnings,"partial":incomplete,"truncated":false,"truncationReason":null,
-        "semanticStatus":semantic_status(tiers, [result.declaration.document.language.as_str()])});
-    let frame = json!({"jsonrpc":"2.0","id":id,
-        "result":super::tools::result("trellis_declaration", envelope.clone(), modern)});
-    (serde_json::to_vec(&frame).ok()?.len() < super::wire::RESPONSE_BYTES).then_some(envelope)
+    Some(json!({"stableLookupKey":source.stable_lookup_key,
+        "displayKey":crate::references::display_key(&result.declaration),
+        "declaration":compact,"doc":doc,
+        "lines":source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
+        "evidence":{"evidenceTier":"syntax","semanticBasis":null,"freshness":"fresh","staleBecause":[]}}))
 }
 
 /// Budget the actual structured-plus-summary JSON-RPC frame, including LF.
@@ -1002,236 +1000,36 @@ pub fn outgoing(
     catching_up: bool,
     modern: bool,
 ) -> Result<Option<Value>, &'static str> {
-    use std::collections::BTreeMap;
-    let owner_display = crate::references::display_key(&result.owner.selected.declaration);
-    let basis = json!({"indexGeneration":result.owner.selected.pin.index_generation.to_string(),
-        "indexRevision":result.owner.selected.pin.index_revision});
-    let fits = |envelope: &Value| -> bool {
+    let build = |count, shown: &[usize], compacted| {
+        native::outgoing_rows(
+            &result,
+            semantic,
+            tiers,
+            native::RetainedRows {
+                range: 0..count,
+                compact: compacted,
+                local_closure: false,
+            },
+            shown,
+        )
+        .map(|projection| projection.envelope(id, result.owner.selected.pin, root, catching_up))
+    };
+    let fits = |envelope: &Value, cap| {
         let frame = json!({"jsonrpc":"2.0","id":id,
             "result":super::tools::result("trellis_outgoing_calls", envelope.clone(), modern)});
-        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
-    };
-    let build = |count: usize, shown: &[usize], compacted: bool| -> Result<Value, &'static str> {
-        // #944: compact items carry no hints, so its table lists the call documents only.
-        let versions = result.calls[..count]
-            .iter()
-            .enumerate()
-            .flat_map(|(index, item)| {
-                let hinted = if compacted { 0 } else { shown[index] };
-                std::iter::once(&item.source.document)
-                    .chain(item.candidate_documents[..hinted].iter())
-            });
-        let (documents, refs) = document_table(versions)?;
-        // The full answer's languages, shown hints included, in either mode.
-        let languages: Vec<&str> =
-            std::iter::once(result.owner.selected.declaration.document.language.as_str())
-                .chain(
-                    result.calls[..count]
-                        .iter()
-                        .zip(shown)
-                        .flat_map(|(item, n)| {
-                            std::iter::once(&item.source.document)
-                                .chain(&item.candidate_documents[..*n])
-                                .map(|version| version.document.language.as_str())
-                        }),
-                )
-                .collect();
-        let semantic_status = semantic_status(tiers, languages);
-        let mut coverage = BTreeMap::new();
-        let mut provenance = BTreeMap::new();
-        for row in &result.owner.selected.coverage {
-            coverage.insert(
-                (
-                    row.producer_id.clone(),
-                    row.language.clone(),
-                    row.source_set_id.clone(),
-                    row.document_path.clone(),
-                    row.revision_id.clone(),
-                ),
-                row.clone(),
-            );
-        }
-        for row in &result.owner.selected.provenance {
-            provenance.insert(row.id.clone(), row.clone());
-        }
-        let mut calls = Vec::new();
-        // Top-level truncation describes the required calls only (#167); optional
-        // hint clipping is reported per call in `nativeCandidates.omitted`.
-        let limited = result.has_more;
-        let mut clipped = false;
-        let mut boundary = false;
-        for (index, item) in result.calls[..count].iter().enumerate() {
-            let text = item.selected.callee_text.as_deref();
-            clipped |= item.selected.callee_text_truncated;
-            let n = shown[index];
-            for (candidate, version) in item.selected.candidates[..n]
-                .iter()
-                .zip(&item.candidate_documents[..n])
-            {
-                if *candidate.declaration.document != version.document
-                    || *candidate.declaration.revision_id != *version.revision_id
-                    || *candidate.declaration.provenance_id != *version.provenance_id
-                    || candidate.provenance.id != version.provenance_id
-                    || candidate.provenance.content_hash != version.content_hash
-                {
-                    return Err("store_unavailable: candidate proof mismatch");
-                }
-                let c = &candidate.coverage;
-                coverage.insert(
-                    (
-                        c.producer_id.clone(),
-                        c.language.clone(),
-                        c.source_set_id.clone(),
-                        c.document_path.clone(),
-                        c.revision_id.clone(),
-                    ),
-                    c.clone(),
-                );
-                provenance.insert(
-                    candidate.provenance.id.clone(),
-                    candidate.provenance.clone(),
-                );
-            }
-            let hinted = if compacted { 0 } else { n };
-            let suggestions: Vec<Value> = item.selected.candidates[..hinted].iter()
-                .zip(&item.candidate_documents[..hinted]).map(|(candidate, version)| {
-                    let d = &candidate.declaration;
-                    Ok(json!({"syntaxId":d.syntax_id,"name":d.name,"doc":document_ref(&refs, version).ok_or("store_unavailable: missing candidate ref")?,
-                        "range":d.range}))
-                }).collect::<Result<Vec<_>, &'static str>>()?;
-            let call = &item.selected.call;
-            let label = match text {
-                Some(text) => format!("{owner_display}@byte:{}:{text}", call.range.start),
-                None => format!("{owner_display}@byte:{}", call.range.start),
-            };
-            let bound = semantic.call(index);
-            if let Some(bound) = bound {
-                let c: crate::native_evidence::Coverage = wire_row(&bound.coverage)?;
-                coverage.insert(
-                    (
-                        c.producer_id.clone(),
-                        c.language.clone(),
-                        c.source_set_id.clone(),
-                        c.document_path.clone(),
-                        c.revision_id.clone(),
-                    ),
-                    c,
-                );
-                for proof in &bound.proofs {
-                    provenance.insert(proof.id.clone(), wire_row(proof)?);
-                }
-            }
-            boundary |= bound.is_none_or(|bound| {
-                bound.boundary_reason != crate::graph_query::BoundaryReason::None
-            });
-            let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
-            let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
-                "ordinal":call.ordinal,"doc":document_ref(&refs, &item.source.document).ok_or("store_unavailable: missing call ref")?,
-                "lines":item.source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
-                "range":call.range,"calleeRange":call.callee_range,
-                "calleeText":text,"calleeTextTruncated":item.selected.callee_text_truncated,
-                "binding":evidence.binding,"disposition":evidence.disposition,
-                "targetId":evidence.target_id,"boundaryReason":evidence.boundary_reason,
-                "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
-                "freshness":evidence.freshness,"staleBecause":[],
-                "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection});
-            // #944: compact leaves out the byte-offset site label and the optional name
-            // hints; `lines` and `calleeText` locate the call.
-            if !compacted {
-                row["displayKey"] = json!(label);
-                row["nativeCandidates"] = json!({"items":suggestions,
-                    "omitted":item.selected.omitted.map(|unexamined| unexamined + item.selected.candidates.len().saturating_sub(n)),
-                    "complete":false});
-            }
-            calls.push(row);
-        }
-        let mut coverage: Vec<_> = coverage.into_values().collect();
-        coverage.sort_by(|a, b| {
-            (
-                &a.producer_id,
-                language_rank(&a.language),
-                &a.source_set_id,
-                &a.document_path,
-                &a.revision_id,
-            )
-                .cmp(&(
-                    &b.producer_id,
-                    language_rank(&b.language),
-                    &b.source_set_id,
-                    &b.document_path,
-                    &b.revision_id,
-                ))
-        });
-        let incomplete = coverage.iter().any(|c| c.selected && c.state != "complete")
-            || semantic
-                .documents
-                .iter()
-                .any(|status| status.projection.semantic_status.is_pending());
-        let truncated = count < result.calls.len() || limited || clipped;
-        let reason = if count < result.calls.len() {
-            Some("response_bytes")
-        } else if limited {
-            Some("limit")
-        } else if clipped {
-            Some("callee_text")
-        } else {
-            None
-        };
-        // #980: the native tuples are the owner's and its shown candidates'; the emitted
-        // calls' own semantic tuples are the semantic tier's.
-        let syntax: Vec<&str> = result
-            .owner
-            .selected
-            .coverage
-            .iter()
-            .chain(
-                result.calls[..count]
-                    .iter()
-                    .zip(shown)
-                    .flat_map(|(item, n)| {
-                        item.selected.candidates[..*n]
-                            .iter()
-                            .map(|candidate| &candidate.coverage)
-                    }),
-            )
-            .filter(|c| c.selected && c.state != "complete")
-            .map(|c| c.language.as_str())
-            .collect();
-        let warnings = call_warnings(
-            &syntax,
-            &pending_languages(semantic),
-            semantic,
-            (0..count).filter_map(|index| semantic.call(index)),
-        );
-        let (bases, mut provenance) = intern_bases(&mut calls, provenance.into_values())?;
-        label_projected_proofs(&mut provenance, semantic, count)?;
-        let mut data = json!({"symbolId":result.owner.selected.declaration.syntax_id,
-            "stableLookupKey":result.owner.source.stable_lookup_key,"displayKey":owner_display,"calls":calls,"documents":documents,
-            "semanticBases":bases,"coverage":coverage,"provenance":provenance,
-            "semanticDocuments":semantic.documents});
-        if let Some(omitted) = result.external_omitted {
-            data["externalOmitted"] = json!(omitted);
-        }
-        if compacted {
-            compact_data(&mut data, "calls");
-        }
-        Ok(
-            json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
-            "evidenceBasis":basis,"data":data,
-            "warnings":warnings,"partial":incomplete || truncated || boundary,
-            "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
-        )
+        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < cap)
     };
     let mut count = 0;
     let mut shown = Vec::new();
-    let empty = build(0, &[], compact)?;
-    if !fits(&empty) {
+    if !fits(&build(0, &[], compact)?, super::wire::RESPONSE_BYTES) {
         return Ok(None);
     }
-    // Compact may fit more required calls than the full answer.
     while count < result.calls.len() {
         shown.push(0);
-        if !fits(&build(count + 1, &shown, compact)?) {
+        if !fits(
+            &build(count + 1, &shown, compact)?,
+            super::wire::RESPONSE_BYTES,
+        ) {
             shown.pop();
             break;
         }
@@ -1245,21 +1043,240 @@ pub fn outgoing(
     // chosen on the full answer whatever the mode, so compact uses the same optional
     // evidence to compute warnings and completeness for the same call prefix (#944: compact
     // does not show the hints themselves).
-    let fits_page = |envelope: &Value| -> bool {
-        let frame = json!({"jsonrpc":"2.0","id":id,
-            "result":super::tools::result("trellis_outgoing_calls", envelope.clone(), modern)});
-        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::architecture::PAGE_BYTES)
-    };
     'candidate: for (index, item) in result.calls[..count].iter().enumerate() {
         for _ in 0..item.selected.candidates.len().min(8) {
             shown[index] += 1;
-            if !fits_page(&build(count, &shown, false)?) {
+            if !fits(
+                &build(count, &shown, false)?,
+                super::architecture::PAGE_BYTES,
+            ) {
                 shown[index] -= 1;
                 break 'candidate;
             }
         }
     }
     Ok(Some(build(count, &shown, compact)?))
+}
+
+/// Uncapped shared DTO builder. The standalone fitter and retained-facts projection
+/// both use this implementation; it performs no admission, IO or timing.
+fn project_outgoing(
+    result: &crate::store::mcp_read::McpOutgoingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+    compact: bool,
+    count: usize,
+    shown: &[usize],
+) -> Result<native::NativeProjection, &'static str> {
+    use std::collections::BTreeMap;
+    let owner_display = crate::references::display_key(&result.owner.selected.declaration);
+    let compacted = compact;
+    // #944: compact items carry no hints, so its table lists the call documents only.
+    let versions = result.calls[..count]
+        .iter()
+        .enumerate()
+        .flat_map(|(index, item)| {
+            let hinted = if compacted { 0 } else { shown[index] };
+            std::iter::once(&item.source.document).chain(item.candidate_documents[..hinted].iter())
+        });
+    let (documents, refs) = document_table(versions)?;
+    // The full answer's languages, shown hints included, in either mode.
+    let languages: Vec<&str> =
+        std::iter::once(result.owner.selected.declaration.document.language.as_str())
+            .chain(
+                result.calls[..count]
+                    .iter()
+                    .zip(shown)
+                    .flat_map(|(item, n)| {
+                        std::iter::once(&item.source.document)
+                            .chain(&item.candidate_documents[..*n])
+                            .map(|version| version.document.language.as_str())
+                    }),
+            )
+            .collect();
+    let semantic_status = semantic_status(tiers, languages);
+    let mut coverage = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    for row in &result.owner.selected.coverage {
+        coverage.insert(
+            (
+                row.producer_id.clone(),
+                row.language.clone(),
+                row.source_set_id.clone(),
+                row.document_path.clone(),
+                row.revision_id.clone(),
+            ),
+            row.clone(),
+        );
+    }
+    for row in &result.owner.selected.provenance {
+        provenance.insert(row.id.clone(), row.clone());
+    }
+    let mut calls = Vec::new();
+    // Top-level truncation describes the required calls only (#167); optional
+    // hint clipping is reported per call in `nativeCandidates.omitted`.
+    let limited = result.has_more;
+    let mut clipped = false;
+    let mut boundary = false;
+    for (index, item) in result.calls[..count].iter().enumerate() {
+        let text = item.selected.callee_text.as_deref();
+        clipped |= item.selected.callee_text_truncated;
+        let n = shown[index];
+        for (candidate, version) in item.selected.candidates[..n]
+            .iter()
+            .zip(&item.candidate_documents[..n])
+        {
+            if *candidate.declaration.document != version.document
+                || *candidate.declaration.revision_id != *version.revision_id
+                || *candidate.declaration.provenance_id != *version.provenance_id
+                || candidate.provenance.id != version.provenance_id
+                || candidate.provenance.content_hash != version.content_hash
+            {
+                return Err("store_unavailable: candidate proof mismatch");
+            }
+            let c = &candidate.coverage;
+            coverage.insert(
+                (
+                    c.producer_id.clone(),
+                    c.language.clone(),
+                    c.source_set_id.clone(),
+                    c.document_path.clone(),
+                    c.revision_id.clone(),
+                ),
+                c.clone(),
+            );
+            provenance.insert(
+                candidate.provenance.id.clone(),
+                candidate.provenance.clone(),
+            );
+        }
+        let hinted = if compacted { 0 } else { n };
+        let suggestions: Vec<Value> = item.selected.candidates[..hinted].iter()
+                .zip(&item.candidate_documents[..hinted]).map(|(candidate, version)| {
+                    let d = &candidate.declaration;
+                    Ok(json!({"syntaxId":d.syntax_id,"name":d.name,"doc":document_ref(&refs, version).ok_or("store_unavailable: missing candidate ref")?,
+                        "range":d.range}))
+                }).collect::<Result<Vec<_>, &'static str>>()?;
+        let call = &item.selected.call;
+        let label = match text {
+            Some(text) => format!("{owner_display}@byte:{}:{text}", call.range.start),
+            None => format!("{owner_display}@byte:{}", call.range.start),
+        };
+        let bound = semantic.call(index);
+        if let Some(bound) = bound {
+            let c: crate::native_evidence::Coverage = wire_row(&bound.coverage)?;
+            coverage.insert(
+                (
+                    c.producer_id.clone(),
+                    c.language.clone(),
+                    c.source_set_id.clone(),
+                    c.document_path.clone(),
+                    c.revision_id.clone(),
+                ),
+                c,
+            );
+            for proof in &bound.proofs {
+                provenance.insert(proof.id.clone(), wire_row(proof)?);
+            }
+        }
+        boundary |= bound
+            .is_none_or(|bound| bound.boundary_reason != crate::graph_query::BoundaryReason::None);
+        let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
+        let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
+                "ordinal":call.ordinal,"doc":document_ref(&refs, &item.source.document).ok_or("store_unavailable: missing call ref")?,
+                "lines":item.source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
+                "range":call.range,"calleeRange":call.callee_range,
+                "calleeText":text,"calleeTextTruncated":item.selected.callee_text_truncated,
+                "binding":evidence.binding,"disposition":evidence.disposition,
+                "targetId":evidence.target_id,"boundaryReason":evidence.boundary_reason,
+                "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
+                "freshness":evidence.freshness,"staleBecause":[],
+                "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection});
+        // #944: compact leaves out the byte-offset site label and the optional name
+        // hints; `lines` and `calleeText` locate the call.
+        if !compacted {
+            row["displayKey"] = json!(label);
+            row["nativeCandidates"] = json!({"items":suggestions,
+                    "omitted":item.selected.omitted.map(|unexamined| unexamined + item.selected.candidates.len().saturating_sub(n)),
+                    "complete":false});
+        }
+        calls.push(row);
+    }
+    let mut coverage: Vec<_> = coverage.into_values().collect();
+    coverage.sort_by(|a, b| {
+        (
+            &a.producer_id,
+            language_rank(&a.language),
+            &a.source_set_id,
+            &a.document_path,
+            &a.revision_id,
+        )
+            .cmp(&(
+                &b.producer_id,
+                language_rank(&b.language),
+                &b.source_set_id,
+                &b.document_path,
+                &b.revision_id,
+            ))
+    });
+    let incomplete = coverage.iter().any(|c| c.selected && c.state != "complete")
+        || semantic
+            .documents
+            .iter()
+            .any(|status| status.projection.semantic_status.is_pending());
+    let truncated = count < result.calls.len() || limited || clipped;
+    let reason = if count < result.calls.len() {
+        Some("response_bytes")
+    } else if limited {
+        Some("limit")
+    } else if clipped {
+        Some("callee_text")
+    } else {
+        None
+    };
+    // #980: the native tuples are the owner's and its shown candidates'; the emitted
+    // calls' own semantic tuples are the semantic tier's.
+    let syntax: Vec<&str> = result
+        .owner
+        .selected
+        .coverage
+        .iter()
+        .chain(
+            result.calls[..count]
+                .iter()
+                .zip(shown)
+                .flat_map(|(item, n)| {
+                    item.selected.candidates[..*n]
+                        .iter()
+                        .map(|candidate| &candidate.coverage)
+                }),
+        )
+        .filter(|c| c.selected && c.state != "complete")
+        .map(|c| c.language.as_str())
+        .collect();
+    let warnings = call_warnings(
+        &syntax,
+        &pending_languages(semantic),
+        semantic,
+        (0..count).filter_map(|index| semantic.call(index)),
+    );
+    let (bases, mut provenance) = intern_bases(&mut calls, provenance.into_values())?;
+    label_projected_proofs(&mut provenance, semantic, count)?;
+    let mut data = json!({"symbolId":result.owner.selected.declaration.syntax_id,
+            "stableLookupKey":result.owner.source.stable_lookup_key,"displayKey":owner_display,"calls":calls,"documents":documents,
+            "semanticBases":bases,"coverage":coverage,"provenance":provenance,
+            "semanticDocuments":semantic.documents});
+    if let Some(omitted) = result.external_omitted {
+        data["externalOmitted"] = json!(omitted);
+    }
+    if compacted {
+        compact_data(&mut data, "calls");
+    }
+    Ok(native::NativeProjection {
+        data,
+        labels: json!({"warnings":warnings,"partial":incomplete || truncated || boundary,
+                "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
+    })
 }
 
 /// Project one rooted call-graph answer inside the response cap (D1, #40).
@@ -1480,6 +1497,46 @@ pub fn incoming(
     catching_up: bool,
     modern: bool,
 ) -> Result<Option<Value>, &'static str> {
+    let build = |count| {
+        native::incoming_rows(
+            &result,
+            semantic,
+            tiers,
+            native::RetainedRows {
+                range: 0..count,
+                compact,
+                local_closure: false,
+            },
+            result.bound_elsewhere_omitted,
+        )
+        .map(|projection| projection.envelope(id, result.selected.selected.pin, root, catching_up))
+    };
+    let fits = |envelope: &Value| {
+        let frame = json!({"jsonrpc":"2.0","id":id,
+            "result":super::tools::result("trellis_incoming_calls", envelope.clone(), modern)});
+        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
+    };
+    if !fits(&build(0)?) {
+        return Ok(None);
+    }
+    let mut count = 0;
+    while count < result.calls.len() && fits(&build(count + 1)?) {
+        count += 1;
+    }
+    if count == 0 && !result.calls.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(build(count)?))
+}
+
+fn project_incoming(
+    result: &crate::store::mcp_read::McpIncomingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+    compact: bool,
+    count: usize,
+    include_root_coverage: bool,
+) -> Result<native::NativeProjection, &'static str> {
     use std::collections::BTreeMap;
     /// #994 (owner ruling 2026-11-26, option B): what a caller's selected binding says
     /// about the selected declaration, as an index into `MATCHES`. It labels a listed
@@ -1503,93 +1560,97 @@ pub fn incoming(
         }
     }
     let owner = &result.selected.selected;
-    let basis = json!({"indexGeneration":owner.pin.index_generation.to_string(),
-        "indexRevision":owner.pin.index_revision});
-    let syntax = scope_incomplete(&result.scope);
-    let build = |count: usize| -> Result<Value, &'static str> {
-        let (documents, refs) = document_table(
-            result.calls[..count]
+    let mut syntax = scope_incomplete(&result.scope);
+    if include_root_coverage {
+        syntax.extend(LANGUAGES.into_iter().filter(|language| {
+            owner
+                .coverage
                 .iter()
-                .map(|item| &item.source.document),
-        )?;
-        let mut coverage = BTreeMap::new();
-        let mut provenance = BTreeMap::new();
-        for row in &owner.coverage {
+                .any(|row| row.language == *language && row.selected && row.state != "complete")
+        }));
+    }
+    let (documents, refs) = document_table(
+        result.calls[..count]
+            .iter()
+            .map(|item| &item.source.document),
+    )?;
+    let mut coverage = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    for row in &owner.coverage {
+        coverage.insert(
+            (
+                row.producer_id.clone(),
+                row.language.clone(),
+                row.source_set_id.clone(),
+                row.document_path.clone(),
+                row.revision_id.clone(),
+            ),
+            row.clone(),
+        );
+    }
+    for row in &owner.provenance {
+        provenance.insert(row.id.clone(), row.clone());
+    }
+    let mut callers = Vec::new();
+    let mut boundary = false;
+    // #994 (owner ruling 2026-11-26, option B): emitted callers per binding match.
+    let mut matches = [0_u64; 4];
+    for (index, item) in result.calls[..count].iter().enumerate() {
+        let call = &item.call;
+        let version = &item.source.document;
+        if *call.document != version.document
+            || *call.revision_id != *version.revision_id
+            || *call.provenance_id != *version.provenance_id
+            || *item.caller.document != version.document
+            || *item.caller.revision_id != *version.revision_id
+            || *item.caller.provenance_id != *version.provenance_id
+            || item.provenance.id != version.provenance_id
+            || item.provenance.content_hash != version.content_hash
+            || item.content_hash != version.content_hash
+            || item.coverage.document_path != version.document.path
+            || item.coverage.source_set_id != version.document.source_set_id
+            || item.coverage.revision_id != version.revision_id
+        {
+            return Err("store_unavailable: incoming proof mismatch");
+        }
+        let callee_range = call
+            .callee_range
+            .as_ref()
+            .ok_or("store_unavailable: missing callee range")?;
+        coverage.insert(
+            (
+                item.coverage.producer_id.clone(),
+                item.coverage.language.clone(),
+                item.coverage.source_set_id.clone(),
+                item.coverage.document_path.clone(),
+                item.coverage.revision_id.clone(),
+            ),
+            item.coverage.clone(),
+        );
+        provenance.insert(item.provenance.id.clone(), item.provenance.clone());
+        let bound = semantic.call(index);
+        if let Some(bound) = bound {
+            let c: crate::native_evidence::Coverage = wire_row(&bound.coverage)?;
             coverage.insert(
                 (
-                    row.producer_id.clone(),
-                    row.language.clone(),
-                    row.source_set_id.clone(),
-                    row.document_path.clone(),
-                    row.revision_id.clone(),
+                    c.producer_id.clone(),
+                    c.language.clone(),
+                    c.source_set_id.clone(),
+                    c.document_path.clone(),
+                    c.revision_id.clone(),
                 ),
-                row.clone(),
+                c,
             );
-        }
-        for row in &owner.provenance {
-            provenance.insert(row.id.clone(), row.clone());
-        }
-        let mut callers = Vec::new();
-        let mut boundary = false;
-        // #994 (owner ruling 2026-11-26, option B): emitted callers per binding match.
-        let mut matches = [0_u64; 4];
-        for (index, item) in result.calls[..count].iter().enumerate() {
-            let call = &item.call;
-            let version = &item.source.document;
-            if *call.document != version.document
-                || *call.revision_id != *version.revision_id
-                || *call.provenance_id != *version.provenance_id
-                || *item.caller.document != version.document
-                || *item.caller.revision_id != *version.revision_id
-                || *item.caller.provenance_id != *version.provenance_id
-                || item.provenance.id != version.provenance_id
-                || item.provenance.content_hash != version.content_hash
-                || item.content_hash != version.content_hash
-                || item.coverage.document_path != version.document.path
-                || item.coverage.source_set_id != version.document.source_set_id
-                || item.coverage.revision_id != version.revision_id
-            {
-                return Err("store_unavailable: incoming proof mismatch");
+            for proof in &bound.proofs {
+                provenance.insert(proof.id.clone(), wire_row(proof)?);
             }
-            let callee_range = call
-                .callee_range
-                .as_ref()
-                .ok_or("store_unavailable: missing callee range")?;
-            coverage.insert(
-                (
-                    item.coverage.producer_id.clone(),
-                    item.coverage.language.clone(),
-                    item.coverage.source_set_id.clone(),
-                    item.coverage.document_path.clone(),
-                    item.coverage.revision_id.clone(),
-                ),
-                item.coverage.clone(),
-            );
-            provenance.insert(item.provenance.id.clone(), item.provenance.clone());
-            let bound = semantic.call(index);
-            if let Some(bound) = bound {
-                let c: crate::native_evidence::Coverage = wire_row(&bound.coverage)?;
-                coverage.insert(
-                    (
-                        c.producer_id.clone(),
-                        c.language.clone(),
-                        c.source_set_id.clone(),
-                        c.document_path.clone(),
-                        c.revision_id.clone(),
-                    ),
-                    c,
-                );
-                for proof in &bound.proofs {
-                    provenance.insert(proof.id.clone(), wire_row(proof)?);
-                }
-            }
-            boundary |= bound.is_none_or(|bound| {
-                bound.boundary_reason != crate::graph_query::BoundaryReason::None
-            });
-            let tag = binding_match(bound, &owner.declaration.syntax_id);
-            matches[tag] += 1;
-            let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
-            callers.push(
+        }
+        boundary |= bound
+            .is_none_or(|bound| bound.boundary_reason != crate::graph_query::BoundaryReason::None);
+        let tag = binding_match(bound, &owner.declaration.syntax_id);
+        matches[tag] += 1;
+        let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
+        callers.push(
                 json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
                 "callerDisplayKey":crate::references::display_key(&item.caller),"callerRole":item.caller.role,
                 "doc":document_ref(&refs, version).ok_or("store_unavailable: missing caller ref")?,
@@ -1602,61 +1663,61 @@ pub fn incoming(
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection,
                 "bindingMatch":MATCHES[tag]}),
             );
-        }
-        let mut coverage: Vec<_> = coverage.into_values().collect();
-        coverage.sort_by(|a, b| {
-            (
-                &a.producer_id,
-                language_rank(&a.language),
-                &a.source_set_id,
-                &a.document_path,
-                &a.revision_id,
-            )
-                .cmp(&(
-                    &b.producer_id,
-                    language_rank(&b.language),
-                    &b.source_set_id,
-                    &b.document_path,
-                    &b.revision_id,
-                ))
-        });
-        let truncated = count < result.calls.len() || result.has_more;
-        let reason = if count < result.calls.len() {
-            Some("response_bytes")
-        } else if result.has_more {
-            Some("limit")
-        } else {
-            None
-        };
-        let warnings = call_warnings(
-            &syntax,
-            &[],
-            semantic,
-            (0..count).filter_map(|index| semantic.call(index)),
-        );
-        let incomplete = warnings
-            .first()
-            .is_some_and(|warning| warning["code"] == "coverageIncomplete")
-            || semantic
-                .documents
-                .iter()
-                .any(|status| status.projection.semantic_status.is_pending());
-        let (bases, mut provenance) = intern_bases(&mut callers, provenance.into_values())?;
-        label_projected_proofs(&mut provenance, semantic, count)?;
-        let semantic_status = semantic_status(
-            tiers,
-            std::iter::once(owner.declaration.document.language.as_str()).chain(
-                documents
-                    .iter()
-                    .filter_map(|document| document["document"]["language"].as_str()),
-            ),
-        );
-        let binding_matches: serde_json::Map<String, Value> = MATCHES
+    }
+    let mut coverage: Vec<_> = coverage.into_values().collect();
+    coverage.sort_by(|a, b| {
+        (
+            &a.producer_id,
+            language_rank(&a.language),
+            &a.source_set_id,
+            &a.document_path,
+            &a.revision_id,
+        )
+            .cmp(&(
+                &b.producer_id,
+                language_rank(&b.language),
+                &b.source_set_id,
+                &b.document_path,
+                &b.revision_id,
+            ))
+    });
+    let truncated = count < result.calls.len() || result.has_more;
+    let reason = if count < result.calls.len() {
+        Some("response_bytes")
+    } else if result.has_more {
+        Some("limit")
+    } else {
+        None
+    };
+    let warnings = call_warnings(
+        &syntax,
+        &[],
+        semantic,
+        (0..count).filter_map(|index| semantic.call(index)),
+    );
+    let incomplete = warnings
+        .first()
+        .is_some_and(|warning| warning["code"] == "coverageIncomplete")
+        || semantic
+            .documents
             .iter()
-            .zip(matches)
-            .map(|(tag, count)| ((*tag).to_owned(), json!(count)))
-            .collect();
-        let mut data = json!({
+            .any(|status| status.projection.semantic_status.is_pending());
+    let (bases, mut provenance) = intern_bases(&mut callers, provenance.into_values())?;
+    label_projected_proofs(&mut provenance, semantic, count)?;
+    let semantic_status = semantic_status(
+        tiers,
+        std::iter::once(owner.declaration.document.language.as_str()).chain(
+            documents
+                .iter()
+                .filter_map(|document| document["document"]["language"].as_str()),
+        ),
+    );
+    let binding_matches: serde_json::Map<String, Value> = MATCHES
+        .iter()
+        .zip(matches)
+        .map(|(tag, count)| ((*tag).to_owned(), json!(count)))
+        .collect();
+    let mut data = json!({
             "symbolId":owner.declaration.syntax_id,"displayKey":crate::references::display_key(&owner.declaration),
             "stableLookupKey":result.selected.source.stable_lookup_key,
             "match":{"basis":"name","sameNameDeclarations":result.same_name_declarations,
@@ -1667,50 +1728,32 @@ pub fn incoming(
             "documents":documents,"semanticBases":bases,"coverage":coverage,
             "scopeCoverage":language_status(&result.scope, tiers),
             "provenance":provenance,"semanticDocuments":semantic.documents});
-        // #724: callers excluded because their fresh, direct binding targets another
-        // declaration. Present only when some were excluded.
-        if result.bound_elsewhere_omitted > 0 {
-            data["boundElsewhereOmitted"] = json!(result.bound_elsewhere_omitted);
-        }
-        if compact {
-            compact_data(&mut data, "callers");
-            // #944: the other languages' rows count no native tuple of the searched scope.
-            let searched = owner.declaration.document.language.as_str();
-            data["scopeCoverage"] = Value::Array(
-                LANGUAGES
-                    .into_iter()
-                    .zip(&result.scope)
-                    .zip(language_status(&result.scope, tiers))
-                    .filter(|((language, row), _)| {
-                        *language == searched || row.iter().any(|count| *count != 0)
-                    })
-                    .map(|(_, status)| status)
-                    .collect(),
-            );
-        }
-        Ok(
-            json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
-            "evidenceBasis":basis,"data":data,
-            "warnings":warnings,"partial":incomplete || truncated || boundary,
-            "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
-        )
-    };
-    let fits = |envelope: &Value| {
-        let frame = json!({"jsonrpc":"2.0","id":id,
-            "result":super::tools::result("trellis_incoming_calls", envelope.clone(), modern)});
-        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
-    };
-    if !fits(&build(0)?) {
-        return Ok(None);
+    // #724: callers excluded because their fresh, direct binding targets another
+    // declaration. Present only when some were excluded.
+    if result.bound_elsewhere_omitted > 0 {
+        data["boundElsewhereOmitted"] = json!(result.bound_elsewhere_omitted);
     }
-    let mut count = 0;
-    while count < result.calls.len() && fits(&build(count + 1)?) {
-        count += 1;
+    if compact {
+        compact_data(&mut data, "callers");
+        // #944: the other languages' rows count no native tuple of the searched scope.
+        let searched = owner.declaration.document.language.as_str();
+        data["scopeCoverage"] = Value::Array(
+            LANGUAGES
+                .into_iter()
+                .zip(&result.scope)
+                .zip(language_status(&result.scope, tiers))
+                .filter(|((language, row), _)| {
+                    *language == searched || row.iter().any(|count| *count != 0)
+                })
+                .map(|(_, status)| status)
+                .collect(),
+        );
     }
-    if count == 0 && !result.calls.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(build(count)?))
+    Ok(native::NativeProjection {
+        data,
+        labels: json!({"warnings":warnings,"partial":incomplete || truncated || boundary,
+                "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
+    })
 }
 
 #[cfg(test)]
@@ -1731,12 +1774,7 @@ pub fn source(
         "schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
         "evidenceBasis":{"indexGeneration":result.pin.index_generation.to_string(),
             "indexRevision":result.pin.index_revision},
-        "data":{"path":result.path,"contentHash":result.content_hash,
-            "startLine":result.start_line,"endLine":result.end_line,
-            "byteRange":{"start":result.byte_start,"end":result.byte_end},
-            "text":result.text,
-            "evidence":{"evidenceTier":"syntax","semanticBasis":null,
-                "freshness":"fresh","staleBecause":[]}},
+        "data":native::source_value(&result),
         "warnings":[{"code":"syntaxOnly","message":"This answer is syntax-derived",
             "provenanceId":null}],
         "partial":false,"truncated":false,"truncationReason":null,
