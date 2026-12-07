@@ -3,7 +3,7 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** code references resolve across the boundary when the outer workspace, or any sibling workspace, declares a dependency on the other, and are judged under the rules as a reference between two apps; with no declared dependency there is no code resolution across ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), item 1)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 7 and 8 this text follows; not built. It builds on the [nested workspace roots amendment](1569-nested-workspace-roots.md) and is ratified separately from it
+- **Ratification:** Ratified by the supervisor on 2026-12-07 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1569 answer 1 of 2026-12-06 (a declared dependency binds across workspaces; none declared, nothing resolves across) and the alias-grouping correction posted on #1589. Text reviewed at 21a3c123 (PR #1591). It builds on the [nested workspace roots amendment](1569-nested-workspace-roots.md).
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means)
 
 Under [the roots amendment](1569-nested-workspace-roots.md) a `path` dependency binds a

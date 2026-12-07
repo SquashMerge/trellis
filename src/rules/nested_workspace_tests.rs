@@ -41,8 +41,8 @@ const REFUSED: &str = "[workspace]\nmembers = [\"../srv\"]\n";
 
 #[test]
 fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
-    // Baseline first; slice 2 changes this to two references (import plus call).
-    let binds = false;
+    // Slice 2 adds the call beside the retained declaration import.
+    let binds = true;
     let outer = package("outer", "[dependencies]\nservice = { path = \"inner\" }\n");
     let service = package("service", PROVED);
     let shot = snapshot(&[

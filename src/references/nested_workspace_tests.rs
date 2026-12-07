@@ -193,8 +193,8 @@ const INNER_LIB: &str =
 const INNER_A: &str = "pub struct X;\n";
 const INNER_MAIN: &str = "fn main() { inner::run(); }\n";
 
-// Slice 2 baseline: these fixtures deliberately pin the unchanged resolver first.
-const CROSS_WORKSPACE_BINDS: bool = false;
+// Slice 2 expectations; the preceding baseline commit pins slice 1.
+const CROSS_WORKSPACE_BINDS: bool = true;
 
 #[test]
 fn declared_cross_workspace_directions_and_renames() {
@@ -284,6 +284,13 @@ fn new_cross_workspace_names_are_grouped_by_crate_name() {
                 .iter()
                 .any(|line| line == "edge src/lib.rs -> src/local.rs [local::work]")
         );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("edge src/lib.rs -> a/src/lib.rs")
+                    || line.starts_with("edge src/lib.rs -> b/src/lib.rs")),
+            "{lines:#?}"
+        );
         if let Some(previous) = previous {
             assert_eq!(lines, previous);
         }
@@ -335,6 +342,26 @@ fn repeated_cross_workspace_target_and_binary_own_library() {
             .iter()
             .any(|line| line.starts_with("unknown src/lib.rs [service::work]")),
         !CROSS_WORKSPACE_BINDS,
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("root src/lib.rs ")
+                && line.contains("externs=[service=inner/src/lib.rs]"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(
+                |line| line.starts_with("edge src/lib.rs -> inner/src/lib.rs ")
+                    && line.contains("service::work")
+            )
+            .count(),
+        1,
         "{lines:#?}"
     );
     let outer = package(

@@ -1090,7 +1090,7 @@ Supported mapping is deliberately narrow:
   *Amended by [#1265: Rust external packages of Cargo workspace members](amendments/rules/1265-cargo-member-packages.md): each proved member crate root binds its own manifest's packages; build dependencies bind nothing in lib/bin sources.*
   *Amended by [#1271: native path reach sites for Cargo path dependencies, `#[path]` and `include!`](amendments/rules/1271-path-reach-sites.md): each `path` dependency entry is also an `import` site from the member's crate root to the dependency's library root; it binds no name and never feeds crate ownership or the edition proof.*
   *Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](amendments/rules/1569-nested-workspace-roots.md): a retained nested `Cargo.toml` with a `[workspace]` table is a workspace root with this same member model when it is disjoint from every other root; one that overlaps is not proved and changes nothing.*
-  *Amended by [#1569: a declared path dependency binds across Cargo workspaces](amendments/rules/1569-cross-workspace-dependencies.md): a `path` dependency also binds a proved package of another workspace; with no declared dependency nothing resolves across. (Proposed.)*
+  *Amended by [#1569: a declared path dependency binds across Cargo workspaces](amendments/rules/1569-cross-workspace-dependencies.md): a `path` dependency also binds a proved package of another workspace; with no declared dependency nothing resolves across.*
   Nothing runs `cargo metadata`, and manifest parsing shares the reference work bound.
   Custom roots/`#[path]`, macro/cfg uncertainty, ambiguous ownership and depth beyond
   four remain unknown. A macro call makes its module or block uncertain: its expansion
