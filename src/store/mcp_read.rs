@@ -3127,6 +3127,394 @@ mod outgoing_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod explore_semantic_tests {
+    use super::*;
+    use crate::{native_ids, semantic_records as s};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    pub(crate) const PRODUCER: &str = "semantic.native-facts";
+
+    /// A real selected publication, shared with the retained-projection regression.
+    pub(crate) struct PublishedFixture {
+        _state: tempfile::TempDir,
+        _root: tempfile::TempDir,
+        pub store: Store,
+        pub native: crate::native_records::Artifact,
+        pub pin: IndexPin,
+    }
+
+    impl PublishedFixture {
+        pub fn new(files: &[(&str, &str)], call_targets: &[(&str, &str)]) -> Self {
+            let state = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            for (path, text) in files {
+                let path = root.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (graph, native, capture) = crate::indexer::index_workspace_bundle(
+                &crate::model::IndexOptions::new(root.path().to_owned()),
+                store.root_id(),
+                &cancel,
+                |_| {},
+            )
+            .unwrap();
+            let (toolchain, config, dependency) = crate::native_evidence::captured_components(
+                &capture,
+                &native.producer.executable_hash,
+            )
+            .unwrap();
+            let producer = s::Producer {
+                id: PRODUCER.into(),
+                version: "v1".into(),
+                executable_hash: native_ids::digest(b"", b"native-facts-executable"),
+                kind: s::SemanticKind::Semantic,
+                languages: vec![s::Language::Rust],
+                position_encoding: s::PositionEncoding::Utf8,
+            };
+            let manifest: Vec<_> = native
+                .revision
+                .documents
+                .iter()
+                .map(|doc| serde_json::json!({"document":doc.key,"contentHash":doc.content_hash}))
+                .collect();
+            let basis = s::SemanticBasis {
+                producer_id: producer.id.clone(),
+                producer_version: producer.version.clone(),
+                producer_hash: producer.executable_hash.clone(),
+                artifact_hash: native_ids::digest(b"", b"native-facts-artifact"),
+                language: s::Language::Rust,
+                source_set_id: native.source_set.id.clone(),
+                revision_id: native.revision.id.clone(),
+                source_manifest_hash: native_ids::digest(
+                    b"",
+                    &native_ids::canonical(&serde_json::json!(manifest)),
+                ),
+                toolchain_hash: native.revision.toolchain_hash.clone(),
+                config_hash: native.revision.config_hash.clone(),
+                dependency_hash: native.revision.dependency_hash.clone(),
+                lookup_dependencies: vec![],
+            };
+            let proof = |id: String, document: &crate::native_records::DocumentKey, kind| {
+                let source = native
+                    .revision
+                    .documents
+                    .iter()
+                    .find(|doc| &doc.key == document)
+                    .unwrap();
+                s::Provenance {
+                    id,
+                    producer_id: producer.id.clone(),
+                    document: document.clone(),
+                    revision_id: native.revision.id.clone(),
+                    content_hash: source.content_hash.clone(),
+                    evidence_kind: kind,
+                    basis: Some(basis.clone()),
+                    freshness: s::Freshness::Fresh,
+                    derived_from: None,
+                }
+            };
+            let target = |declaration: &crate::native_records::Declaration| s::Target::Internal {
+                syntax_id: declaration.syntax_id.clone(),
+                document: (*declaration.document).clone(),
+                revision_id: native.revision.id.clone(),
+            };
+            let join = |document: &crate::native_records::DocumentKey, range, kind, id| {
+                let source = native
+                    .revision
+                    .documents
+                    .iter()
+                    .find(|doc| &doc.key == document)
+                    .unwrap();
+                s::Join {
+                    anchor: s::MeasuredAnchor {
+                        document: document.clone(),
+                        revision_id: native.revision.id.clone(),
+                        content_hash: source.content_hash.clone(),
+                        range,
+                        kind,
+                    },
+                    status: s::JoinStatus::Exact,
+                    candidate_ids: vec![id],
+                    diagnostic: None,
+                }
+            };
+            let mut semantic = s::SemanticPublication {
+                producers: vec![producer.clone()],
+                coverage: vec![],
+                provenance: vec![],
+                symbols: vec![],
+                declaration_bindings: vec![],
+                references: vec![],
+                call_bindings: vec![],
+                type_relationships: vec![],
+            };
+            for (ordinal, declaration) in native
+                .declarations
+                .iter()
+                .filter(|declaration| declaration.name_range.is_some())
+                .enumerate()
+            {
+                let id = format!("native-facts-declaration-{ordinal}");
+                let key = s::SymbolKey {
+                    scheme: s::SymbolScheme::Scip,
+                    symbol: format!(
+                        "native-facts {} {}",
+                        declaration.document.path, declaration.syntax_id
+                    ),
+                    scope: s::SymbolScope::Global,
+                    document: None,
+                };
+                semantic.provenance.push(proof(
+                    id.clone(),
+                    &declaration.document,
+                    s::EvidenceKind::DeclarationBinding,
+                ));
+                semantic.symbols.push(s::Symbol {
+                    key: key.clone(),
+                    display_name: declaration.name.clone(),
+                    declarations: vec![target(declaration)],
+                    provenance_id: id.clone(),
+                });
+                semantic.declaration_bindings.push(s::DeclarationBinding {
+                    syntax_id: Some(declaration.syntax_id.clone()),
+                    symbols: vec![key],
+                    join: join(
+                        &declaration.document,
+                        declaration.name_range.clone().unwrap(),
+                        s::JoinKind::DeclarationName,
+                        declaration.syntax_id.clone(),
+                    ),
+                    provenance_id: id,
+                });
+            }
+            for (ordinal, call) in native.calls.iter().enumerate() {
+                let Some((_, destination)) = call_targets
+                    .iter()
+                    .find(|(path, _)| *path == call.document.path)
+                else {
+                    continue;
+                };
+                let declaration = native
+                    .declarations
+                    .iter()
+                    .find(|declaration| {
+                        declaration.document.path == *destination
+                            && declaration.name.as_deref() == Some("Target")
+                    })
+                    .unwrap();
+                let id = format!("native-facts-call-{ordinal}");
+                semantic.provenance.push(proof(
+                    id.clone(),
+                    &call.document,
+                    s::EvidenceKind::SemanticReference,
+                ));
+                semantic.call_bindings.push(s::CallBinding {
+                    call_id: Some(call.id.clone()),
+                    join: join(
+                        &call.document,
+                        call.callee_range.clone().unwrap(),
+                        s::JoinKind::Callee,
+                        call.id.clone(),
+                    ),
+                    resolution: s::Resolution::Resolved,
+                    declared_target: Some(target(declaration)),
+                    candidates: vec![],
+                    dispatch: s::Dispatch::Direct,
+                    possible_dispatch: vec![],
+                    possible_dispatch_complete: false,
+                    stale_target: Some(false),
+                    provenance_id: id,
+                });
+            }
+            for doc in &native.revision.documents {
+                let mut observed = vec![s::Role::Definition];
+                if call_targets.iter().any(|(path, _)| *path == doc.key.path) {
+                    observed.push(s::Role::Call);
+                }
+                semantic.coverage.push(s::Coverage {
+                    producer_id: producer.id.clone(),
+                    language: s::Language::Rust,
+                    source_set_id: doc.key.source_set_id.clone(),
+                    document_path: doc.key.path.clone(),
+                    revision_id: native.revision.id.clone(),
+                    requested: true,
+                    selected: true,
+                    state: s::CoverageState::Complete,
+                    supported_roles: vec![s::Role::Definition, s::Role::Call],
+                    observed_roles: observed,
+                    diagnostic: None,
+                    reasons: None,
+                });
+            }
+            let captured = s::CapturedComponents {
+                producer_executables: BTreeMap::from([(
+                    producer.id.clone(),
+                    b"native-facts-executable".to_vec(),
+                )]),
+                artifacts: BTreeMap::from([(
+                    (producer.id.clone(), basis.artifact_hash.clone()),
+                    b"native-facts-artifact".to_vec(),
+                )]),
+                sources: native
+                    .revision
+                    .documents
+                    .iter()
+                    .map(|doc| {
+                        (
+                            doc.key.clone(),
+                            std::fs::read(root.path().join(&doc.key.path)).unwrap(),
+                        )
+                    })
+                    .collect(),
+                captured_revision: native.revision.clone(),
+                native_toolchain: toolchain.clone(),
+                native_config: config.clone(),
+                native_dependencies: dependency.clone(),
+                requested_producers: vec![producer],
+                toolchain: native_ids::canonical(&toolchain),
+                config: native_ids::canonical(&serde_json::json!(config)),
+                dependency: native_ids::canonical(&serde_json::json!(dependency)),
+                native_extraction_components: BTreeMap::new(),
+            };
+            crate::semantic_evidence::validate_evidence(&semantic, &native, &captured).unwrap();
+            let pin = {
+                let writer = store.writer().unwrap();
+                store
+                    .publish_native_semantic(
+                        &graph,
+                        &capture,
+                        &native,
+                        &semantic,
+                        &captured,
+                        &writer,
+                        store.index_baseline().unwrap(),
+                        &cancel,
+                    )
+                    .unwrap()
+            };
+            Self {
+                _state: state,
+                _root: root,
+                store,
+                native,
+                pin,
+            }
+        }
+
+        pub fn declaration(&self, path: &str, name: &str) -> &crate::native_records::Declaration {
+            self.native
+                .declarations
+                .iter()
+                .find(|declaration| {
+                    declaration.document.path == path && declaration.name.as_deref() == Some(name)
+                })
+                .unwrap()
+        }
+
+        pub fn advance_native(&mut self) {
+            std::fs::write(
+                self._root.path().join("unrelated.rs"),
+                "fn Unrelated() {}\n",
+            )
+            .unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (graph, native, capture) = crate::indexer::index_workspace_bundle(
+                &crate::model::IndexOptions::new(self._root.path().to_owned()),
+                self.store.root_id(),
+                &cancel,
+                |_| {},
+            )
+            .unwrap();
+            assert_ne!(native.revision.id, self.native.revision.id);
+            self.pin = {
+                let writer = self.store.writer().unwrap();
+                self.store
+                    .publish_native(&graph, &capture, &native, &writer, self.pin, &cancel)
+                    .unwrap()
+            };
+            self.native = native;
+        }
+    }
+
+    #[test]
+    fn explore_native_scoped_relation_records_published_ranked_exclusions() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("defs/other.rs", "fn Target() {}\n"),
+                ("excluded/first.rs", "fn Outside() { Target(); }\n"),
+                ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                ("src/b_else.rs", "fn B() { Target(); }\n"),
+                ("src/c_keep.rs", "fn C() { Target(); }\n"),
+                ("src/d_else.rs", "fn D() { Target(); }\n"),
+                ("src/e_keep.rs", "fn E() { Target(); }\n"),
+                ("src/f_else.rs", "fn F() { Target(); }\n"),
+            ],
+            &[
+                ("excluded/first.rs", "defs/other.rs"),
+                ("src/a_keep.rs", "defs/target.rs"),
+                ("src/b_else.rs", "defs/other.rs"),
+                ("src/c_keep.rs", "defs/target.rs"),
+                ("src/d_else.rs", "defs/other.rs"),
+                ("src/e_keep.rs", "defs/target.rs"),
+                ("src/f_else.rs", "defs/other.rs"),
+            ],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let sources = read
+            .mcp_native_documents(Some(fixture.pin), &mut || Ok(()))
+            .unwrap()
+            .into_iter()
+            .filter(|document| document.path.starts_with("src/"))
+            .collect();
+        let scoped = read
+            .mcp_native_incoming(
+                &root.syntax_id,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                Some(&sources),
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scoped
+                .relation
+                .calls
+                .iter()
+                .map(|call| call.call.document.path.as_str())
+                .collect::<Vec<_>>(),
+            ["src/a_keep.rs", "src/c_keep.rs", "src/e_keep.rs"]
+        );
+        assert_eq!(scoped.relation.same_name_declarations, 2);
+        assert_eq!(scoped.relation.scope[1], [6, 6, 0, 0, 0]);
+        assert!(!scoped.relation.has_more);
+        assert_eq!(scoped.relation.bound_elsewhere_omitted, 3);
+        assert_eq!(scoped.excluded_before, [0, 1, 2, 3]);
+        for (offset, limit, excluded) in [(0, 1, 1), (1, 1, 2), (2, 1, 3), (3, 1, 3), (0, 3, 3)] {
+            assert_eq!(scoped.bound_elsewhere_omitted(offset, limit), excluded);
+        }
+        let all = read
+            .mcp_native_incoming(
+                &root.syntax_id,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.excluded_before, [1, 2, 3, 4]);
+        assert_eq!(all.relation.bound_elsewhere_omitted, 4);
+        assert_eq!(all.bound_elsewhere_omitted(3, 1), 4);
+    }
+}
+
+#[cfg(test)]
 mod enriched_read_tests {
     use super::*;
     use crate::model::IndexOptions;
@@ -3360,14 +3748,6 @@ mod enriched_read_tests {
         assert!(empty.relation.calls.is_empty());
         assert_eq!(empty.relation.same_name_declarations, 3);
         assert_eq!(empty.relation.scope, [[0; 5]; 5]);
-        // A ranked kept/excluded stream: exclusions are not additive page counters.
-        let virtual_scan = McpNativeIncoming {
-            relation: scoped.relation,
-            excluded_before: vec![1, 3, 4],
-        };
-        assert_eq!(virtual_scan.bound_elsewhere_omitted(0, 1), 3);
-        assert_eq!(virtual_scan.bound_elsewhere_omitted(1, 1), 4);
-        assert_eq!(virtual_scan.bound_elsewhere_omitted(2, 50), 4);
         let error = read
             .mcp_native_incoming(&target, Some(pin), None, None, &mut || {
                 anyhow::bail!("deadline_exceeded: cancelled native read")

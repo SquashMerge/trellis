@@ -158,6 +158,137 @@ fn explore_native_closure_outgoing_keeps_only_shown_hints_and_required_root() {
 }
 
 #[test]
+fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
+    use super::native::{RetainedRows, outgoing_rows};
+    use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
+    let mut fixture = PublishedFixture::new(
+        &[
+            ("root.rs", "fn Caller() { Target(); Target(); }\n"),
+            ("hints/a.rs", "fn Target() {}\n"),
+            ("hints/b.rs", "fn Target() {}\n"),
+        ],
+        &[("root.rs", "hints/a.rs")],
+    );
+    let basis_pin = fixture.pin;
+    let basis_revision = fixture.native.revision.id.clone();
+    // An unrelated native publication exposes each unchanged document's older basis.
+    fixture.advance_native();
+    let read = fixture.store.evidence_response().unwrap();
+    let owner = fixture.declaration("root.rs", "Caller");
+    let facts = read
+        .mcp_native_outgoing(
+            &owner.syntax_id,
+            Some(fixture.pin),
+            None,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts.calls.len(), 2);
+    assert!(
+        facts
+            .calls
+            .iter()
+            .all(|call| call.candidate_documents.len() == 2)
+    );
+    let semantic = read
+        .mcp_native_call_semantics(
+            Some(PRODUCER),
+            &owner.document,
+            facts.calls.iter().map(|call| &call.selected.call),
+            std::iter::once(&*owner.document)
+                .chain(facts.calls.iter().map(|call| &*call.selected.call.document))
+                .chain(facts.calls.iter().flat_map(|call| {
+                    call.candidate_documents
+                        .iter()
+                        .map(|version| &version.document)
+                })),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let paths: std::collections::BTreeSet<_> = semantic
+        .documents
+        .iter()
+        .map(|status| status.path.as_str())
+        .collect();
+    assert_eq!(paths, ["hints/a.rs", "hints/b.rs", "root.rs"].into());
+    assert_eq!(
+        semantic.documents.len(),
+        3,
+        "duplicate input documents must be captured once"
+    );
+    assert_eq!(semantic.calls.len(), 2);
+    assert!(semantic.calls.iter().all(Option::is_some));
+    for status in &semantic.documents {
+        assert_eq!(status.producer_id, PRODUCER);
+        assert_eq!(status.language, "rust");
+        assert_eq!(status.projection.current_pin, fixture.pin);
+        assert_eq!(status.projection.semantic_basis_pin, basis_pin);
+        assert_eq!(status.projection.basis_native_revision_id, basis_revision);
+        assert_eq!(
+            status.projection.semantic_status,
+            crate::model::SemanticStatus::OlderBasis
+        );
+    }
+    let page = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 1..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[1],
+    )
+    .unwrap();
+    let hint = &facts.calls[1].candidate_documents[0].document.path;
+    let statuses = page.data["semanticDocuments"].as_array().unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status["path"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [hint.as_str(), "root.rs"].into()
+    );
+    assert_eq!(page.labels["semanticStatus"], json!([]));
+    assert_eq!(
+        page.labels["warnings"],
+        json!([{
+            "code": "staleEvidence",
+            "message": "At least one returned provenance is possibly stale.",
+            "provenanceId": null,
+        }])
+    );
+    for status in statuses {
+        let captured = semantic
+            .documents
+            .iter()
+            .find(|captured| status["path"] == captured.path)
+            .unwrap();
+        assert_eq!(*status, serde_json::to_value(captured).unwrap());
+    }
+    let empty = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 2..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(empty.data["semanticDocuments"].as_array().unwrap().len(), 1);
+    assert_eq!(empty.data["semanticDocuments"][0]["path"], "root.rs");
+    assert_eq!(empty.labels["semanticStatus"], json!([]));
+    assert_eq!(empty.labels["warnings"], json!([]));
+}
+
+#[test]
 fn explore_native_closure_declarations_share_full_values_and_have_no_empty_page_evidence() {
     let facts = with_lines(McpOutgoing {
         owner: owner(),
