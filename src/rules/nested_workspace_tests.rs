@@ -52,15 +52,22 @@ fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
         ("inner/src/lib.rs", "pub fn work() {}\n"),
     ]);
     let layers = "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n[layers.inner]\norder=2\npaths=['inner/**']\nproduction=false\n";
-    let access = "[[access_rules]]\nid='protect'\nselect=[{layer='inner'}]\nforbid_from=['src/**']\n";
+    let access =
+        "[[access_rules]]\nid='protect'\nselect=[{layer='inner'}]\nforbid_from=['src/**']\n";
     let data = check(&format!("{layers}{access}"), &shot);
     for rule in ["$layers", "$non_production", "protect"] {
         let row = super::access_tests::row(&data, rule, "src/main.rs", "inner/src/lib.rs");
         assert_eq!(row["referenceCount"], if binds { 2 } else { 1 }, "{row}");
         assert_eq!(row["kindCounts"]["import"], 1);
-        if binds { assert_eq!(row["kindCounts"]["call"], 1); }
-        if rule != "$layers" { assert_eq!(row["status"], "deviates"); }
-        let exception = format!("[[exceptions]]\nrule='{rule}'\ntarget={{language='rust',path='src/main.rs'}}\ndestination={{language='rust',path='inner/src/lib.rs'}}\nreason='Reviewed pair'\n");
+        if binds {
+            assert_eq!(row["kindCounts"]["call"], 1);
+        }
+        if rule != "$layers" {
+            assert_eq!(row["status"], "deviates");
+        }
+        let exception = format!(
+            "[[exceptions]]\nrule='{rule}'\ntarget={{language='rust',path='src/main.rs'}}\ndestination={{language='rust',path='inner/src/lib.rs'}}\nreason='Reviewed pair'\n"
+        );
         let excepted = check(&format!("{layers}{access}{exception}"), &shot);
         let row = super::access_tests::row(&excepted, rule, "src/main.rs", "inner/src/lib.rs");
         assert_eq!(row["exceptionReason"], "Reviewed pair", "{row}");
