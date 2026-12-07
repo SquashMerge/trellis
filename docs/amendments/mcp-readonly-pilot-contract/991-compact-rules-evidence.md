@@ -1,9 +1,9 @@
 # Amendment (#991): compact rules evidence
 
 - **Issue:** [#991](https://github.com/SquashMerge/trellis/issues/991)
-- **Owner ruling:** none; proposed
+- **Owner ruling:** none on the text; it implements the scope the owner approved for [#991](https://github.com/SquashMerge/trellis/issues/991) (0.3, assigned to trellisbot 2026-12-05)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-07 under the owner's amendment-ratification delegation (2026-11-08): it implements #991's owner-approved scope (opt-in `compact` on `trellis_rules_check` and `trellis_rules_explain`, and a compact CLI check format). Text reviewed against the implementation at c7613499 (PR #1568)
 - **Amends:** [Architecture references and reviewed rules](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [CLI JSON](../../rules.md#cli-json)
 
 `trellis_rules_check` and `trellis_rules_explain` accept optional strict boolean
