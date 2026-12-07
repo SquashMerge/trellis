@@ -793,7 +793,7 @@ changes, only the order of rows within two arrays. This section wins over the #7
 - **More than 50.** A pair with more than 50 references shows 50 at most, with `omittedEvidence` the exact remainder. `offset` pages whole instances, not evidence, so these evidence-sample operations (explain's and check's evidence) do not list a pair's sites past the fiftieth; the count says how many there are. `trellis_references` has the same 50-site sample bound per edge ([rules.md](rules.md#work-bounds-and-located-failures)).
 - **Unchanged:** each instance's verdict and `referenceCount`; only its evidence sample grows. Also unchanged: counts, `kindCounts`, instance order, paging, every bound (the 24,576-byte page target and the 65,536-byte response cap, past which an answer still fails `response_too_large`), the schemas and the catalog. The CLI and the browser's reads still evaluate with 5 sample sites per pair ([rules.md](rules.md#classified-reference-evidence-785), Limits); the sentence below that the CLI "keeps every evidence entry" means every entry of that evaluation.
 
-*Proposed amendment: [#990: declaration-grouped explain, toolVersion 47](amendments/mcp-readonly-pilot-contract/990-explain-group-by-declaration.md).*
+*Proposed amendment: [#990: declaration-grouped explain, toolVersion 49](amendments/mcp-readonly-pilot-contract/990-explain-group-by-declaration.md).*
 
 ## Tool catalog
 
@@ -1096,7 +1096,7 @@ meaning, clipping rules and errors unchanged. The three new flat closed inputs a
 | `trellis_rules_check` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,paths?:string[],limit?:UInt,offset?:UInt}` |
 | `trellis_rules_explain` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,rule:string,target:Target,destination?:Destination,limit?:UInt,offset?:UInt}` |
 
-*Proposed amendment: [#990: declaration-grouped explain, toolVersion 47](amendments/mcp-readonly-pilot-contract/990-explain-group-by-declaration.md).*
+*Proposed amendment: [#990: declaration-grouped explain, toolVersion 49](amendments/mcp-readonly-pilot-contract/990-explain-group-by-declaration.md).*
 *Amended by [#991: compact rules evidence](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md) (proposed): `compact:true` fits pages after dropping per-entry proof fields.*
 
 *Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md): a fourth read-only rules tool compares two retained revisions; `toolVersion` 38.*

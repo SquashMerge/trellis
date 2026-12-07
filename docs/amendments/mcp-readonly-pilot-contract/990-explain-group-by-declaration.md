@@ -9,7 +9,7 @@
 Review requirements (not an owner ruling): [declaration grouping review](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803).
 
 The catalog-visible input/output additions in this amendment use `toolVersion`
-**47**. Schema version remains 1. Default-mode responses remain unchanged.
+**49**. Schema version remains 1. Default-mode responses remain unchanged.
 
 ## Group explanation references by declaration
 
@@ -115,6 +115,7 @@ add reachable 20-group pages with
 page-concatenation coverage. The desired attribution is the nearest enclosing
 callable/type/item rather than parameter/local/field owners. The current range
 rule above still describes implementation behavior until that change lands.
-The core-tally/deadline fix and full MCP tools/call schema coverage also remain
-required. Update this amendment with the exact closed pagination fields when
+The core-tally/deadline improvement is deferred to [#1593](https://github.com/SquashMerge/trellis/issues/1593)
+and is not a ratification blocker here: very large files may return typed
+`deadline_exceeded`. Full MCP tools/call schema coverage remains outstanding. Update this amendment with the exact closed pagination fields when
 implemented; no unimplemented field is advertised here.

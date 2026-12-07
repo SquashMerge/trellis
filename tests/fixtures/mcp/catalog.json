@@ -905,7 +905,7 @@
                   "$ref": "#/$defs/SearchAvailability"
                 },
                 "toolVersion": {
-                  "const": 48
+                  "const": 49
                 },
                 "watcherDegraded": {
                   "type": "boolean"
