@@ -408,7 +408,10 @@ fn hook_status(world: &World) -> Value {
 fn the_installed_hook_reads_its_session_from_the_hook_input() {
     let world = git_auto_world();
     let status = hook_status(&world);
-    assert_eq!(status, json!({"hookSessions": 0, "newestPollAgeSec": null}));
+    assert_eq!(
+        status,
+        json!({"hookSessions": 0, "newestPollAgeSec": null, "turnBaselines": 0, "newestGradeAgeSec": null})
+    );
     let input =
         json!({"session_id": SESSION, "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
     let first = installed_hook(

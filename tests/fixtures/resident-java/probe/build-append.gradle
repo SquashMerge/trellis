@@ -1,0 +1,9 @@
+
+// #1544 probe: Lombok as an annotation processor.
+repositories {
+    mavenCentral()
+}
+dependencies {
+    compileOnly 'org.projectlombok:lombok:1.18.42'
+    annotationProcessor 'org.projectlombok:lombok:1.18.42'
+}

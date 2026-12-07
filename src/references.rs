@@ -677,17 +677,45 @@ pub fn project_with_workers(
 }
 
 #[cfg(feature = "test-support")]
-static TEST_SITE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(SITES);
+thread_local! {
+    static TEST_SITE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(SITES) };
+}
 
-/// Lower the site budget, so a test's small revision can exceed it.
+/// Restore the applying thread's previous site budget, including on unwinding.
 #[cfg(feature = "test-support")]
-pub fn set_site_limit_for_tests(limit: usize) {
-    TEST_SITE_LIMIT.store(limit, std::sync::atomic::Ordering::Release);
+#[must_use]
+pub struct SiteLimitGuardForTests {
+    previous: usize,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "test-support")]
+impl SiteLimitGuardForTests {
+    pub fn set(&mut self, limit: usize) {
+        TEST_SITE_LIMIT.set(limit);
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for SiteLimitGuardForTests {
+    fn drop(&mut self) {
+        TEST_SITE_LIMIT.set(self.previous);
+    }
+}
+
+/// Lower this thread's site budget until the guard drops. To cross a build-worker
+/// boundary, capture and apply [`ReferenceWorkLimitForTests`], which carries both budgets.
+#[cfg(feature = "test-support")]
+pub fn set_site_limit_for_tests(limit: usize) -> SiteLimitGuardForTests {
+    SiteLimitGuardForTests {
+        previous: TEST_SITE_LIMIT.replace(limit),
+        thread: std::marker::PhantomData,
+    }
 }
 
 fn site_limit() -> usize {
     #[cfg(feature = "test-support")]
-    return TEST_SITE_LIMIT.load(std::sync::atomic::Ordering::Acquire);
+    return TEST_SITE_LIMIT.get();
     #[cfg(not(feature = "test-support"))]
     SITES
 }
@@ -3265,6 +3293,9 @@ mod parallel_tests;
 
 #[cfg(test)]
 mod classification_tests;
+
+#[cfg(test)]
+mod nested_workspace_tests;
 
 #[cfg(test)]
 mod read_pins_tests;

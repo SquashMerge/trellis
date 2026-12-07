@@ -10,9 +10,10 @@ rows, source links, and deliberate per-branch expansion. Distinguish callers fro
 do not label an outgoing-only implementation as bidirectional. Question-focused selection
 is a separate mode, not a substitute for deterministic navigation.
 
-The approved visual direction is the user-provided `~/Downloads/Trellis UI.html` reference:
-a diagram-first charcoal/flame-orange application shell, compact explorer, large canvas,
-and selected-call inspector. See DESIGN.md. Use local fonts, readable spacing, secondary
+The approved visual direction is a diagram-first application shell: compact explorer, large
+canvas and selected-call inspector. [DESIGN.md](DESIGN.md) holds its frame and the brand
+tokens; the [workbench design packet](docs/design/workbench/README.md) is the mockup for the
+web app's redesign. Use local fonts, readable spacing, secondary
 path metadata, explicit loading/error/stale states, and collapsed detailed evidence.
 Source and annotations are untrusted text. No external runtime fonts, scripts, telemetry,
 or automatic inference. Token persistence is explicit opt-in on a trusted browser profile;
@@ -42,12 +43,14 @@ are scoped syntax candidates, never compiler/runtime proof. Unmatched type hints
 Keep source reads explicit, display limits visible, menus keyboard/touch accessible and all state
 bound to the indexed workspace revision. See [class diagrams](docs/class-diagrams.md).
 
-## Planned agent workflow
+## Agent workflow
 
-Keep agent terminals, source and diagrams in one workbench. Direct terminal agents and optional
-ACP agents use the same portable MCP tools; neither Mimir nor Herdr is mandatory. Real PTY tabs
-and ACP conversation/tool/approval tabs are separate surfaces. These integrations are not shipped.
 Every checkout and worktree gets its own index, kept current as agents edit, and agents reach it
-through a stdio MCP server launched in that checkout.
-See the [integration plan](docs/agent-integration-plan.md) and
+through a stdio MCP server launched in that checkout; `trellis install` sets it up. Neither Mimir
+nor Herdr is mandatory. The Herdr mod shows Trellis in a pane beside the agents.
+
+Planned, not shipped: keep agent terminals, source and diagrams in one workbench. Real PTY tabs
+and ACP conversation/tool/approval tabs are separate surfaces, and direct terminal agents and
+ACP agents use the same MCP tools.
+See the [architecture overview](SPEC.md), [agent setup](docs/agent-install.md) and the
 [terminal contract](docs/terminal-workbench-contract.md).

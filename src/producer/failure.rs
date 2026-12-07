@@ -129,6 +129,21 @@ pub fn summarize(
     })
 }
 
+/// `failure` with the reason its run's typed code already classified (#1547): a resident
+/// scip-java build recognizes Gradle's lock timeout as its output streams, so its code says
+/// `build_tool_busy` even when the bounded tail no longer holds the lock line.
+pub fn with_typed_reason(failure: Option<Failure>, error_code: Option<&str>) -> Option<Failure> {
+    failure.map(|mut failure| {
+        if failure.reason.is_none()
+            && error_code.and_then(|code| code.strip_prefix("producer_failed: "))
+                == Some(BUILD_TOOL_BUSY)
+        {
+            failure.reason = Some(BUILD_TOOL_BUSY.to_owned());
+        }
+        failure
+    })
+}
+
 /// The one stderr line `producer run` prints for a failed run.
 pub fn cli_line(code: &str, failure: &Failure) -> String {
     let mib = failure.peak_rss_bytes / (1024 * 1024);

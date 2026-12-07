@@ -126,6 +126,9 @@ Access rules use no order, so they judge edges within one app and across apps. T
 are reported in addition to `$layers` and `$external`; no rule overrides another.
 Per-app counts place an instance under its source's app.
 
+<a id="exceptions"></a>
+*Amended by [#1569: a nested app's own rules file](1569-nested-rules-files.md): an exception for a pair that leaves the rule-owning file's root is written in the root rules file. (Proposed.)*
+
 **Exceptions.** An `[[exceptions]]` entry may name an access-rule ID with the `$layers`
 portable form: `target` and `destination` are each exactly `{language,path}`, under the same
 single-source-set rule, and it matches that rule's instance for that file pair. An

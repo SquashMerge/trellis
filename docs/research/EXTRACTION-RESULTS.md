@@ -157,7 +157,8 @@ later partial-resolution tests. Do not modify its live deployment environment.
 
 ## Next steps
 
-1. Keep the corrected model assumptions in `SPEC.md`; do not freeze Appendix A yet.
+1. Keep the corrected model assumptions in `SPEC.md`; do not freeze Appendix A yet. (Appendix A
+   has since moved, unchanged, to [`spec-history.md`](spec-history.md#appendix-a--illustrative-schema-not-finalized).)
 2. Improve scoping/callback navigation on the current real graph and get a usefulness
    judgment before expanding the application shell.
 3. Evaluate a separately authorized Java fixture after reviewing compilation-side effects.

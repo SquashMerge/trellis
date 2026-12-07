@@ -2351,6 +2351,120 @@ async fn idle_detached(
     runtime
 }
 
+/// #1567: `git status` creates and removes `.git/index.lock`. By the time the watcher
+/// classifies those events the file is gone. It raises no watcher work, so a read stays
+/// `catchingUp: false`; a path that disappeared anywhere else is still uncertain.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_transient_file_under_git_does_not_make_reads_catch_up() {
+    use notify::{
+        Event, EventKind,
+        event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
+    };
+    let base = tempfile::tempdir().unwrap();
+    let checkout = base.path().canonicalize().unwrap().join("work");
+    let id = init_selection_checkout(&checkout, "function a() {}\n");
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    let runtime = idle_detached(&mut registry, &id).await;
+    assert!(!runtime.catching_up());
+    let lock = checkout.join(".git/index.lock");
+    assert!(checkout.join(".git").is_dir() && !lock.exists());
+    let held = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        // The worker is held, so an accepted hint would stay pending at each read.
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            let hint = Event::new(kind).add_path(lock.clone());
+            assert!(held.hold_worker_with_watch_hint_for_tests(Ok(hint), || {
+                assert!(!held.catching_up(), "{kind:?} of .git/index.lock");
+                assert_eq!(held.cli_symbols("a", 10).unwrap()["catchingUp"], false);
+            }));
+        }
+        // A rename that names only its vanished end may have a source at the other.
+        let unpaired = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+            .add_path(checkout.join(".git/transient"));
+        assert!(
+            held.hold_worker_with_watch_hint_for_tests(Ok(unpaired), || {
+                assert!(held.catching_up(), "an unpaired rename out of .git");
+            })
+        );
+        let gone =
+            Event::new(EventKind::Remove(RemoveKind::Any)).add_path(checkout.join("gone/old.js"));
+        assert!(held.hold_worker_with_watch_hint_for_tests(Ok(gone), || {
+            assert!(held.catching_up(), "a disappeared path elsewhere");
+            assert_eq!(held.cli_symbols("a", 10).unwrap()["catchingUp"], true);
+        }));
+    })
+    .await
+    .unwrap();
+    ready(&runtime).await;
+    assert!(!runtime.catching_up());
+}
+
+/// #1567: filtering `.git` leaves a branch switch to what has always noticed it, the
+/// working-tree files Git rewrites. Real Git and real OS watcher delivery.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_branch_switch_is_still_picked_up_with_git_noise_filtered() {
+    let base = tempfile::tempdir().unwrap();
+    let checkout = base.path().canonicalize().unwrap().join("work");
+    let id = init_selection_checkout(&checkout, "function onFirst() {}\n");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args([
+                "-c",
+                "user.name=Trellis Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["checkout", "--quiet", "-b", "first"]);
+    git(&["add", "a.js"]);
+    git(&["commit", "--quiet", "-m", "first"]);
+    git(&["checkout", "--quiet", "-b", "second"]);
+    fs::write(checkout.join("a.js"), "function onSecond() {}\n").unwrap();
+    git(&["commit", "--quiet", "-am", "second"]);
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    registry.enable_native_watcher_for_tests();
+    let runtime = idle_detached(&mut registry, &id).await;
+    let found = |name: &str| {
+        let symbols = runtime.cli_symbols(name, 10).unwrap();
+        symbols["data"]["items"].as_array().unwrap().len()
+    };
+    assert_eq!((found("onFirst"), found("onSecond")), (0, 1));
+    // No periodic inventory: only the watcher's own events can find the switch.
+    assert!(
+        runtime
+            .browser_scheduler()
+            .unwrap()
+            .delay_timed_work_for_tests()
+    );
+    git(&["checkout", "--quiet", "first"]);
+    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
+        while (found("onFirst"), found("onSecond")) != (1, 0) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the watcher did not pick up the branch switch");
+    ready(&runtime).await;
+    assert!(!runtime.catching_up());
+}
+
 /// Wait for a test hook on the worker thread without blocking the runtime.
 #[cfg(feature = "test-support")]
 async fn entered(rx: std::sync::mpsc::Receiver<()>, what: &str) {

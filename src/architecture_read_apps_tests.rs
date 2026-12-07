@@ -766,3 +766,66 @@ fn test_features_move_gated_references_out_of_the_production_check() {
         "{references}"
     );
 }
+
+/// #1562: what the core keeps of an app assignment. A read stopped at its deadline keeps
+/// nothing, so the next read computes it; a computed assignment is kept; a failure the
+/// revision repeats is kept and answered without computing again. A stop, a deadline or
+/// contention is never kept, even over a cause that would repeat.
+#[test]
+fn the_core_keeps_an_app_assignment_and_only_a_repeating_failure() {
+    let (_state, _root, store) = published_single_app();
+    let config = crate::rules::parse("version = 1\n[apps.server]\nroots = [\"src\"]\n").unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let build = || {
+        response
+            .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+            .unwrap()
+    };
+    let core = build();
+    let stopped = EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || {
+        anyhow::bail!("deadline_exceeded: architecture projection")
+    });
+    assert!(stopped.is_err());
+    assert!(core.app_part(Some(&config)).is_none());
+    let (assignment, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    assert_eq!(assignment.apps().len(), part.apps.len());
+    assert!(!part.modules.is_empty());
+    // Kept: this read takes it although its own check would stop any computation.
+    let (_, kept) = EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || {
+        anyhow::bail!("deadline_exceeded: architecture projection")
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(&part, &kept));
+    // A core of another rules file keeps and answers none of it.
+    assert!(core.app_part(None).is_none());
+
+    let failed = build();
+    failed.remember_app_part(
+        Some(&config),
+        Err(architecture_core::CoreFailure::of(&anyhow::anyhow!(
+            "bounded_work: rules selection budget"
+        ))),
+    );
+    let error = EvidenceResponse::app_assignment_at(Some(&config), &failed, &mut || {
+        panic!("a kept failure computes nothing")
+    })
+    .err()
+    .unwrap();
+    assert!(error.to_string().starts_with("bounded_work"), "{error:#}");
+
+    let integrity = || anyhow::Error::from(SelectedIntegrity("corrupt".into()));
+    assert!(keeps_app_failure(&integrity()));
+    assert!(keeps_app_failure(&anyhow::anyhow!("bounded_work: budget")));
+    assert!(!keeps_app_failure(
+        &integrity().context("cancelled: architecture build stopped")
+    ));
+    assert!(!keeps_app_failure(
+        &integrity().context("deadline_exceeded: architecture projection")
+    ));
+    assert!(!keeps_app_failure(&anyhow::Error::from(
+        crate::store::topology::StorageBusy
+    )));
+    assert!(!keeps_app_failure(&anyhow::anyhow!("store_unavailable: x")));
+}

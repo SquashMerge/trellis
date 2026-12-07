@@ -195,6 +195,7 @@ impl Encoder {
             ambiguous,
             externs,
             uniform,
+            refused,
             proofs,
             variants,
             shadows,
@@ -246,6 +247,7 @@ impl Encoder {
             }
         }
         self.indices(uniform);
+        self.indices(refused);
         self.word(proofs.len());
         for proof in proofs {
             let MacroProof {
@@ -547,6 +549,7 @@ mod tests {
             ambiguous: BTreeSet::from([0]),
             externs: BTreeMap::from([(0, BTreeMap::from([("dep".into(), Some(0))]))]),
             uniform: BTreeSet::from([0]),
+            refused: BTreeSet::new(),
             proofs: vec![MacroProof {
                 scope: 0,
                 macros: vec![
@@ -690,6 +693,9 @@ mod tests {
                     .insert("other".into(), Some(0));
             },
             |c| c.uniform.clear(),
+            |c| {
+                c.refused.insert(0);
+            },
             |c| c.proofs.clear(),
             |c| c.proofs[0].scope = 1,
             |c| {

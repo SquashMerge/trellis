@@ -924,23 +924,86 @@ pub fn resolve(
     Ok(resolution)
 }
 
-// --- rust-analyzer's resident driver (#1419) ---
+// --- Released native resident drivers (#1419, #1508) ---
+
+/// A resident driver Trellis releases as a native binary per target, beside `trellis`, and
+/// pins in the producer's delta mode: rust-analyzer's (#1419) and Pyrefly's (#1508).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeDriver {
+    RustAnalyzer,
+    Pyrefly,
+}
+
+impl NativeDriver {
+    /// The native driver of `producer`, if it has one.
+    pub fn of(producer: ProducerName) -> Option<Self> {
+        match producer {
+            ProducerName::RustAnalyzer => Some(Self::RustAnalyzer),
+            ProducerName::Pyrefly => Some(Self::Pyrefly),
+            ProducerName::ScipJava | ProducerName::ScipTypescript => None,
+        }
+    }
+
+    /// The binary's file name, beside `trellis` and in a server's `driver/`; also its
+    /// `generation.runtime` entry's name.
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => RUST_DRIVER_FILE,
+            Self::Pyrefly => PYREFLY_DRIVER_FILE,
+        }
+    }
+
+    /// The key its ready line and replies name the engine version under.
+    pub fn engine_key(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "rustAnalyzer",
+            Self::Pyrefly => "pyrefly",
+        }
+    }
+
+    /// The producer and the command `producer doctor` names for its batch runs.
+    pub fn producer(self) -> (&'static str, &'static str) {
+        match self {
+            Self::RustAnalyzer => ("rust-analyzer", "rust-analyzer scip"),
+            Self::Pyrefly => ("pyrefly", "pyrefly check --report-scip"),
+        }
+    }
+
+    /// The test-support variable that names a driver binary in its place, qualified.
+    #[cfg(feature = "test-support")]
+    fn test_variable(self) -> &'static str {
+        match self {
+            Self::RustAnalyzer => "TRELLIS_TEST_RA_DRIVER",
+            Self::Pyrefly => "TRELLIS_TEST_PYREFLY_DRIVER",
+        }
+    }
+
+    fn test_driver(self) -> Option<PathBuf> {
+        #[cfg(feature = "test-support")]
+        if let Some(path) = std::env::var_os(self.test_variable()) {
+            return Some(PathBuf::from(path));
+        }
+        None
+    }
+}
 
 /// rust-analyzer's resident driver binary, beside `trellis`.
 pub const RUST_DRIVER_FILE: &str = "trellis-rust-analyzer-driver";
-/// The run record's notes when rust-analyzer keeps its batch command (#1419 design §7).
+/// Pyrefly's resident driver binary, beside `trellis`.
+pub const PYREFLY_DRIVER_FILE: &str = "trellis-pyrefly-driver";
+/// The run record's notes when a producer with a native driver keeps its batch command
+/// (#1419 design §7).
 pub const NO_DRIVER: &str = "resident: no driver";
 pub const NOT_QUALIFIED: &str = "resident: not qualified";
 
-/// The installed rust-analyzer driver: `trellis-rust-analyzer-driver` beside the running
-/// `trellis`, or, in a test-support build, `TRELLIS_TEST_RA_DRIVER`.
-fn installed_rust_driver() -> Option<PathBuf> {
-    #[cfg(feature = "test-support")]
-    if let Some(path) = std::env::var_os("TRELLIS_TEST_RA_DRIVER") {
-        return Some(PathBuf::from(path));
+/// The installed driver: its file beside the running `trellis`, or, in a test-support build,
+/// the one its test variable names.
+fn installed_native_driver(driver: NativeDriver) -> Option<PathBuf> {
+    if let Some(path) = driver.test_driver() {
+        return Some(path);
     }
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join(RUST_DRIVER_FILE))
+    Some(exe.parent()?.join(driver.file()))
 }
 
 /// The SHA-256 of a regular file, read without following its contents anywhere else.
@@ -961,17 +1024,17 @@ fn file_sha256(path: &Path) -> Option<String> {
     Some(hex::encode(hash.finalize()))
 }
 
-/// rust-analyzer's installed resident driver and its SHA-256, when the pin's delta mode
-/// qualifies it for this target (#1419 A4), or the note of why it is not used. A test-support
-/// daemon's `TRELLIS_TEST_RA_DRIVER` stands in qualified. Nothing is executed.
-pub fn rust_resident_driver(
+/// The installed native resident driver and its SHA-256, when the pin's delta mode qualifies it
+/// for this target (#1419 A4, #1508 A4), or the note of why it is not used. In a test-support
+/// daemon, a driver its test variable names stands in qualified. Nothing is executed.
+pub fn native_resident_driver(
+    driver: NativeDriver,
     pin: &PinnedProducer,
 ) -> std::result::Result<(PathBuf, String), &'static str> {
-    let path = installed_rust_driver().ok_or(NO_DRIVER)?;
+    let path = installed_native_driver(driver).ok_or(NO_DRIVER)?;
     let sha256 = file_sha256(&path).ok_or(NO_DRIVER)?;
-    let test_driver =
-        cfg!(feature = "test-support") && std::env::var_os("TRELLIS_TEST_RA_DRIVER").is_some();
-    if !test_driver && !crate::producer_pin::rust_driver_qualified(pin, &sha256) {
+    let test_driver = driver.test_driver().is_some();
+    if !test_driver && !crate::producer_pin::native_driver_qualified(pin, &sha256) {
         return Err(NOT_QUALIFIED);
     }
     Ok((path, sha256))

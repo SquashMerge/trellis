@@ -1,5 +1,8 @@
 //! The shared test-support "settled" wait (#720). See `crate::testing` for when a
 //! test uses it and when it compares against the snapshot it rendered from instead.
+//!
+//! #1375: the same predicates, narrowed, are a production wait: [`CheckoutRuntime::settle_until`]
+//! waits for startup reconciliation, the watcher and the FIFO only, within a caller's deadline.
 use super::{ActiveResources, CheckoutRuntime};
 use crate::http::RuntimePhase;
 use crate::model::IndexPin;
@@ -69,6 +72,8 @@ pub enum NotSettled {
     },
     /// The runtime closed, retired or lost its root.
     Released(String),
+    /// #1375: [`CheckoutRuntime::settle_until`]'s deadline passed with this component still busy.
+    Deadline(SettleBusy),
 }
 
 impl std::fmt::Display for NotSettled {
@@ -91,6 +96,7 @@ impl std::fmt::Display for NotSettled {
                 expected.index_revision
             ),
             NotSettled::Released(reason) => write!(f, "not_settled: checkout released: {reason}"),
+            NotSettled::Deadline(busy) => write!(f, "not_settled: {busy} at the deadline"),
         }
     }
 }
@@ -101,6 +107,17 @@ enum Sample {
     Idle(IndexPin),
     Busy { busy: SettleBusy, contended: bool },
     Released(String),
+}
+
+/// What a settled wait waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Every component, as tests need: startup, watcher, FIFO, semantic catch-up (S), the
+    /// Architecture owner and `catchingUp`.
+    Tests,
+    /// #1375: startup reconciliation, the watcher and the FIFO only. The head then captures
+    /// the disk; semantic catch-up and the owner are left to the reader.
+    Capture,
 }
 
 impl CheckoutRuntime {
@@ -152,8 +169,29 @@ impl CheckoutRuntime {
         self.settled_within(at, false)
     }
 
+    /// #1375: wait until startup reconciliation has committed and the watcher holds no hint and
+    /// the FIFO no work, then return the published head: the head captures the disk as the
+    /// watcher last saw it. Semantic catch-up and the Architecture owner are not waited for.
+    ///
+    /// It waits on the runtime's published state version, as the test wait does, and never
+    /// polls; only external SQLite contention is retried after a bounded wait. Past `deadline`
+    /// it fails [`NotSettled::Deadline`], naming the component still busy.
+    pub fn settle_until(&self, deadline: Instant) -> Result<IndexPin, NotSettled> {
+        self.settle(None, deadline, true, Scope::Capture)
+    }
+
     fn settled_within(&self, at: Option<IndexPin>, wait: bool) -> Result<IndexPin, NotSettled> {
         let deadline = Instant::now() + crate::testing::HANG_BACKSTOP;
+        self.settle(at, deadline, wait, Scope::Tests)
+    }
+
+    fn settle(
+        &self,
+        at: Option<IndexPin>,
+        deadline: Instant,
+        wait: bool,
+        scope: Scope,
+    ) -> Result<IndexPin, NotSettled> {
         let resources = self
             .resources()
             .map_err(|error| NotSettled::Released(format!("{error:#}")))?;
@@ -164,7 +202,7 @@ impl CheckoutRuntime {
         loop {
             // Recorded before the sample: a change during it is never missed.
             let seen = scheduler.state_version();
-            let (busy, contended) = match self.settle_sample(&resources) {
+            let (busy, contended) = match self.settle_sample(&resources, scope) {
                 Sample::Idle(published) if scheduler.state_version() == seen => {
                     return match at {
                         Some(expected) if expected != published => Err(NotSettled::OtherHead {
@@ -182,7 +220,10 @@ impl CheckoutRuntime {
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || (!wait && busy != SettleBusy::Changing) {
-                return Err(NotSettled::Hang(busy));
+                return Err(match scope {
+                    Scope::Tests => NotSettled::Hang(busy),
+                    Scope::Capture => NotSettled::Deadline(busy),
+                });
             }
             let timeout = if contended {
                 CONTENTION_RETRY.min(remaining)
@@ -193,15 +234,15 @@ impl CheckoutRuntime {
         }
     }
 
-    fn settle_sample(&self, resources: &ActiveResources) -> Sample {
-        if let Some(busy) = Self::owner_busy(resources) {
+    fn settle_sample(&self, resources: &ActiveResources, scope: Scope) -> Sample {
+        if let Some(busy) = Self::owner_busy(resources, scope) {
             return busy;
         }
         let (response, catching_up) = match self.evidence_response() {
             Ok(admitted) => admitted,
             Err(error) => return read_refused(error),
         };
-        if catching_up {
+        if catching_up && scope == Scope::Tests {
             return Sample::Busy {
                 busy: SettleBusy::CatchingUp,
                 contended: false,
@@ -217,16 +258,22 @@ impl CheckoutRuntime {
         drop(response);
         // Again after the read: work accepted while it was taken has its flag
         // raised by now, and a publication since has moved the head.
-        if let Some(busy) = Self::owner_busy(resources) {
+        if let Some(busy) = Self::owner_busy(resources, scope) {
             return busy;
         }
         match resources.store.index_baseline() {
             // The owner builds each new head with no read asking (#798), and owes that build
             // until the worker has submitted this head and the owner's turn has ended.
-            Ok(head) if head == pin && resources.scheduler.architecture_owes(pin) => Sample::Busy {
-                busy: SettleBusy::Architecture,
-                contended: false,
-            },
+            Ok(head)
+                if head == pin
+                    && scope == Scope::Tests
+                    && resources.scheduler.architecture_owes(pin) =>
+            {
+                Sample::Busy {
+                    busy: SettleBusy::Architecture,
+                    contended: false,
+                }
+            }
             Ok(head) if head == pin => Sample::Idle(pin),
             Ok(_) => Sample::Busy {
                 busy: SettleBusy::Changing,
@@ -236,8 +283,8 @@ impl CheckoutRuntime {
         }
     }
 
-    /// The owner's published pending state: startup, watcher, FIFO and S.
-    fn owner_busy(resources: &ActiveResources) -> Option<Sample> {
+    /// The owner's published pending state: startup, watcher, FIFO and, for tests, S.
+    fn owner_busy(resources: &ActiveResources, scope: Scope) -> Option<Sample> {
         let scheduler = &resources.scheduler;
         let busy = |busy| {
             Some(Sample::Busy {
@@ -262,6 +309,9 @@ impl CheckoutRuntime {
         }
         if scheduler.fifo_pending() {
             return busy(SettleBusy::Fifo);
+        }
+        if scope == Scope::Capture {
+            return None;
         }
         match resources.store.pending_semantic_target() {
             Ok(None) => {}

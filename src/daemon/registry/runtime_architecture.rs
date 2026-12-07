@@ -5,7 +5,7 @@ use crate::http;
 use crate::model::IndexPin;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// #1459: the context of a rules diff's failure that comes from its base worktree's rules
 /// file, so the reply can say which worktree's file it is.
@@ -159,7 +159,8 @@ impl CheckoutRuntime {
     ) -> anyhow::Result<(Vec<u8>, bool)> {
         if options.validate().is_ok() {
             let wait = self.resources()?.scheduler.architecture_browser_wait();
-            self.await_architecture(options.pin, ArchitectureRules::Layers, true, wait, check);
+            let cutoff = Instant::now() + wait;
+            self.await_architecture(options.pin, ArchitectureRules::Layers, true, cutoff, check);
         }
         self.projected_response(check, hooks, max_bytes, |response, check| {
             options.validate()?;
@@ -196,13 +197,14 @@ impl CheckoutRuntime {
 
     /// Wait for the owner before admitting a read. Waiting inside one would hold SQLite's
     /// shared lock against the publication and the other readers. The read that follows
-    /// decides what to answer, so this needs no outcome and reports no failure.
+    /// decides what to answer, so this needs no outcome and reports no failure. The wait ends
+    /// at `cutoff`, which the read's preparation here counts against (#1375).
     fn await_architecture(
         &self,
         pin: Option<IndexPin>,
         rules: ArchitectureRules,
         older: bool,
-        wait: Duration,
+        cutoff: Instant,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) {
         let Ok(resources) = self.resources() else {
@@ -250,6 +252,7 @@ impl CheckoutRuntime {
         if !current {
             resources.scheduler.architecture_request_older(pin, rules);
         }
+        let wait = cutoff.saturating_duration_since(Instant::now());
         resources
             .scheduler
             .architecture_wait(pin, rules, wait, check);
@@ -279,6 +282,9 @@ impl CheckoutRuntime {
 
     /// Before a CLI architecture read: wait at most `wait` for the owner. An MCP read waits
     /// after its admitted read found the core building (#1252).
+    ///
+    /// The whole wait ends `wait` from now: a diff's base and head waits, and the preparation of
+    /// each, draw from that one cutoff, so together they never take longer (#1375).
     pub fn await_architecture_tool(
         &self,
         kind: &str,
@@ -286,6 +292,7 @@ impl CheckoutRuntime {
         wait: Duration,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) {
+        let cutoff = Instant::now() + wait;
         if let Ok(parsed) = crate::store::EvidenceResponse::architecture_arguments(kind, arguments)
         {
             // #1373: a diff waits for its base, an older retained revision the owner builds,
@@ -295,7 +302,7 @@ impl CheckoutRuntime {
                     Some(base),
                     ArchitectureRules::Evaluated,
                     true,
-                    wait,
+                    cutoff,
                     check,
                 );
             }
@@ -307,7 +314,7 @@ impl CheckoutRuntime {
                 ArchitectureRules::Unused
             };
             // A scoped read waits like any other: it does not repeat the owner's build (#798).
-            self.await_architecture(parsed.pin(), rules, false, wait, check);
+            self.await_architecture(parsed.pin(), rules, false, cutoff, check);
         }
     }
 
@@ -419,10 +426,10 @@ impl CheckoutRuntime {
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<std::collections::BTreeSet<String>> {
         let (config, core) = self.app_core(response, false, check)?;
-        let (assignment, whole) =
+        let (assignment, part) =
             crate::store::EvidenceResponse::app_assignment_at(config.as_ref(), &core, check)?;
         let named = assignment.named(app)?;
-        crate::store::EvidenceResponse::app_files(&assignment, &whole, &named, check)
+        crate::store::EvidenceResponse::app_files(&assignment, &part, &named, check)
     }
 
     /// #851: `trellis_workspace_describe`'s `apps`, from the head's core if the owner has
@@ -438,12 +445,12 @@ impl CheckoutRuntime {
         let answer = self
             .app_core(response, true, check)
             .and_then(|(config, core)| {
-                let (assignment, whole) = crate::store::EvidenceResponse::app_assignment_at(
+                let (assignment, part) = crate::store::EvidenceResponse::app_assignment_at(
                     config.as_ref(),
                     &core,
                     check,
                 )?;
-                crate::store::EvidenceResponse::app_inventory(&assignment, &whole, check)
+                crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
             });
         match answer {
             Ok(apps) => Ok(apps),
@@ -650,6 +657,46 @@ impl CheckoutRuntime {
         Ok(payload)
     }
 
+    /// #1375 part 3: the rules diff from a hook turn's `borrowed` start result to the admitted
+    /// head. The base is the result itself, which needs no index read, so its revision need not
+    /// be retained: `arguments`' `base` is not selected. A result of another rules file than
+    /// the current one never answers: the diff is then the pin route's, `architecture_tool`.
+    /// The caller compares the admitted head's index generation with the result's first: the
+    /// base is never selected, so nothing here refuses a replaced generation.
+    pub(crate) fn rules_diff_borrowed(
+        &self,
+        response: &CheckoutEvidence,
+        arguments: &serde_json::Value,
+        borrowed: &crate::architecture_core::ArchitectureCore,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        let parsed = crate::store::EvidenceResponse::architecture_arguments("diff", arguments)?;
+        check()?;
+        let config = response
+            .architecture_config("diff", &parsed)?
+            .ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        if parsed.base != Some(borrowed.pin)
+            || borrowed.rules_hash() != Some(config.content_hash.as_str())
+        {
+            return self.architecture_tool(response, "diff", arguments, check);
+        }
+        let head = response.selected_pin(parsed.pin())?;
+        let head_core = self.architecture_core_for_read(
+            response,
+            head,
+            Some(&config),
+            CoreNeeds {
+                rules: true,
+                metrics: false,
+                compute_older_pin: true,
+            },
+            check,
+        )?;
+        let mut payload = response.rules_diff_at(&parsed, &config, borrowed, &head_core, check)?;
+        crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+        Ok(payload)
+    }
+
     /// #1376 part 2: the rules diff of a proposed change, a git-format `patch` over the
     /// admitted head. The head is the base: an `expectedBasis` of any other revision is a
     /// `revision_conflict`. A patched `.trellis/rules.toml` is applied to the live file and
@@ -824,7 +871,7 @@ impl CheckoutRuntime {
             Some(query.pin),
             ArchitectureRules::Evaluated,
             true,
-            wait,
+            Instant::now() + wait,
             check,
         );
         self.projected_response(check, hooks, max_bytes, |response, check| {

@@ -1,760 +1,453 @@
 # Trellis — Architecture Spec
 
-**Status:** the Rust per-user daemon and embedded browser, per-checkout indexes with native watcher refresh, and the five-tool stdio MCP daemon client are implemented. JavaScript/Rust/Java/Python syntax extraction, static sequences, Java/Python class diagrams, authored Architecture layer summaries and JavaScript SCIP import are implemented. The [Architecture view](docs/architecture-view.md) counts pinned structural references as syntax evidence; module-level Flow (#324) and treemap navigation (#121) remain deferred. Multi-language semantic import, coding-agent ACP sessions and diagram artifacts below remain future work; the historical Stage 1–4 plan does not override the implemented [local topology](docs/local-topology.md) or the [MCP contract](docs/mcp-readonly-pilot-contract.md). The Tools tab, saved views/notes and one-shot Jev/ACP answer adapters were retired by the owner ruling (2026-10-24, [#305](https://github.com/SquashMerge/trellis/issues/305)); existing state is left in place and ignored. **Direction reviewed:** 2026-09-23.
+**Status:** this is an overview of Trellis as it is on `main` (reviewed 2026-12-05, #1555). It
+names what is built, what is still a sketch, and where each contract lives. It is not a
+contract. Where it disagrees with a ratified record, the record wins and this file is the one
+to correct. The ratified records are:
 
-**Validation:** The first extraction/storage spike is recorded in
-[docs/research/EXTRACTION-RESULTS.md](docs/research/EXTRACTION-RESULTS.md). It validates a bounded JavaScript
-pipeline, not M4 product usefulness or Java indexing. A subsequent
-[view-selection smoke test](docs/research/selection/SMOKE-RESULTS.md) exercised
-deterministic filtering, Jev and Claude through ACP. One easy question validated
-the integrations, not selector quality. A subsequent
-[three-question exploratory comparison](docs/research/selection/HARD-RESULTS.md) found
-matching main selections on two questions and a pruning/completeness tradeoff on the
-third. These are call-selection sketches, not validated sequence diagrams; the broader
-evaluation is still pending.
+- the [local topology](docs/local-topology.md);
+- [semantic evidence contract v1](docs/semantic-evidence/contract-v1.md) and the
+  [decisions](docs/semantic-evidence/decisions/README.md);
+- the [MCP contract](docs/mcp-readonly-pilot-contract.md);
+- the per-feature contracts linked in §0;
+- the [amendments](docs/amendments/README.md) to each of these.
 
-Trellis is a diagram-first read surface over a codebase, usable by people and pluggable
-coding agents through MCP. Agents may run directly in a terminal, optionally managed by
-Herdr, or connect through an optional ACP client/session surface, primarily for Mimir. Point it at a repository and get a readable class diagram; click a
-method and get a static sequence diagram. The future product vision adds a database connection
-and an ERD joined to the code that maps to it, then diagram edits applied through an agent.
-
-Named for *Báleygr*, "flame-eye", one of Odin's heiti. Sibling to Mimir: the well of
-memory, and the eye traded for sight.
+Trellis is a diagram-first read surface over a codebase, for people and for coding agents.
+Point it at a checkout and it indexes the code on your machine without running it. A web app
+then shows the architecture, file sizes, classes and static call sequences, and an MCP server
+answers the same questions for agents. Every answer says what it can prove and what it can't.
+Start with the [quickstart](docs/quickstart.md) and the
+[known limitations](docs/known-limitations.md).
 
 ---
 
-## 0. Accepted direction and first daemon slice
+## 0. Current state and precedence
 
-### Reconciliation and precedence (2026-09-20)
+### What is built
 
-This revision explicitly supersedes the earlier ACP-only / Trellis-supervises-every-agent
-architecture and the earlier claim that LSP is reserved exclusively for writing.
-Sections 4, 6, 8 and 12 are the current agent/semantic integration direction:
+| Area | What exists | Contract or guide |
+| --- | --- | --- |
+| Daemon and stores | One per-user daemon is the only writer of each checkout's index and request queue. A checkout worker reconciles at startup, watches, publishes, and runs retention and cleanup. Indexes are per checkout (every Git worktree has its own), outside the checkout, and disposable. | [Local topology](docs/local-topology.md) T01–T08; Decisions [0006](docs/semantic-evidence/decisions/0006-revision-retention-and-index-gc.md)–[0009](docs/semantic-evidence/decisions/0009-checkout-worker.md) |
+| Native (syntax) evidence | tree-sitter extraction for JavaScript, TypeScript, Rust, Java and Python: declarations, call sites, control regions and structural references. It never runs repository code. | [Contract v1](docs/semantic-evidence/contract-v1.md); [Decision 0020](docs/semantic-evidence/decisions/0020-typescript-language.md) |
+| Semantic evidence | SCIP import for the same five languages from pinned producers, run through `trellis producer`; optional automatic re-runs and resident delta producers; freshness labels on every answer. See §6. | [Contract v1](docs/semantic-evidence/contract-v1.md); [local topology T09](docs/local-topology.md#t09--semantic-producer-orchestration-21); [Decision 0017](docs/semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md) |
+| MCP server | `trellis mcp`, a stdio client of the daemon, with tools for symbols, source, calls, references, endpoints, rules and the viewer. See §8. | [MCP contract](docs/mcp-readonly-pilot-contract.md) |
+| Agent setup | `trellis install`, `uninstall` and `doctor` register the MCP server, a usage block and, on request, the events prompt hook for the supported clients. | [Set up coding agents](docs/agent-install.md); [amendment #1378](docs/amendments/local-topology/1378-agent-install.md) |
+| Web app | An authenticated loopback browser app. Diagrams has Architecture, Treemap, Sequence, Classes and Deviations; Files is a tree with a read-only source view; the Inspector shows the evidence for the selection. See §9. | [Viewer shell](docs/viewer-shell.md); [Files](docs/files-view.md); [workbench design packet](docs/design/workbench/README.md) |
+| Architecture rules | Human-reviewed layers, access rules and exceptions in `.trellis/rules.toml`, checked by the CLI, MCP and the Architecture view. Only the Architecture view writes the file, after a diff preview and confirmation. | [Rules](docs/rules.md) |
+| Apps and endpoints | Detected and authored apps inside a checkout, and HTTP endpoints matched between them from structural evidence. | [Architecture view](docs/architecture-view.md) |
+| Metrics | Size and complexity metrics computed at view time from pinned source and native facts; they drive the Treemap and the heat colors. | [Metrics](docs/metrics.md); [Treemap](docs/treemap.md) |
+| Symbol search | `trellis_search_symbols` ranks declarations by lexical match and, when the local model is installed, by embedding similarity. There is no literal text search over source. | Decisions [0013](docs/semantic-evidence/decisions/0013-symbol-search-trigram-prefilter.md) and [0018](docs/semantic-evidence/decisions/0018-semantic-symbol-retrieval.md); [local model and cache](docs/semantic-search-local-cache.md) |
+| Herdr mod | A Herdr app mod that shows Architecture, Sequence and Deviations in a pane beside the agents. It reads the daemon through `trellis api`. | [`herdr-mod/`](herdr-mod/README.md) |
+| Telemetry | Opt-in export of OpenTelemetry spans to an OTLP collector. Off unless an endpoint is set. | [Telemetry](docs/telemetry.md) |
+| Releases | Versioned binaries for ARM64 macOS and for x86-64 and ARM64 Linux. | [Release builds](docs/releases.md) and the release notes beside it |
 
-- MCP is the common portable tool contract for **direct terminal/Herdr agents and ACP agents**.
-  Neither Herdr nor Mimir is required. ACP is a supported peer connection mode, not the
-  universal agent runtime or the only way tools can be used.
-- Trellis may implement an ACP client UI and supervise an adapter it explicitly starts.
-  That is not a new agent reasoning harness. External agents and Herdr panes keep their
-  existing lifecycle owner. Mimir's single-client/provider-profile constraints still apply.
-- Agents reach Trellis through `trellis mcp`, a stdio MCP server the agent client launches in the
-  checkout it works in. Each checkout, including every Git worktree, has its own index: a pure cache
-  outside the checkout, keyed by the checkout's path. A shared per-file fact cache makes new and moved
-  checkouts cheap to index. The first catalog is five read-only tools over syntax-tier evidence. There
-  are no grants and no agent network listener; the boundary is the OS user. See the
-  [local topology](docs/local-topology.md).
-- The per-user daemon is the sole index and queue writer. Its checkout worker watches, reconciles
-  and publishes each active checkout; MCP clients relay selected reads to it. Native extraction is
-  the only automatic work; it executes no repository code. Snapshot text search, artifact writes
-  and broad agent orchestration are later independently tested slices.
-- SCIP is the preferred batch semantic-artifact route, generalized one language at a time.
-  LSP/compiler adapters remain possible complementary read/refactoring providers, not a
-  requirement for the MCP pilot. No indexer build, download or repository code runs implicitly.
+### What is still a sketch
 
-The [local topology](docs/local-topology.md), [agent integration plan](docs/agent-integration-plan.md),
-[read-only MCP contract](docs/mcp-readonly-pilot-contract.md), and
-[multi-language SCIP plan](docs/scip-multilanguage-plan.md) elaborate these decisions.
-If implementation status is unclear, [README](README.md) describes what currently works.
-The experiment/first-daemon subsections below are **historical implementation checkpoints**,
-not claims that their later-work lists or provider preferences describe today's deployment.
-Other unimplemented shell, database and authoring sections are future product sketches.
+Nothing in this list is built. Each needs its own contract and acceptance before work starts.
+The later sections refer back to this list instead of repeating it.
 
-### View planning after the selection experiment
+- **ACP client sessions** (a conversation, tool and approval surface for an ACP harness such
+  as Mimir) and **embedded terminal tabs** over an owned PTY service. The accepted design is
+  the [terminal workbench contract](docs/terminal-workbench-contract.md).
+- **A packaged desktop shell** (Tauri, React). The web app is plain JavaScript and CSS
+  embedded in the binary.
+- **Versioned diagram artifacts** that agents publish, and agent-authored explanatory diagrams.
+- **Literal text search** over cached source.
+- **LSP or compiler overlays** ([assessment](docs/lsp-integration-plan.md)).
+- **Database connections and the ERD** (§10), and **diagram edits as agent change requests**
+  (§11).
 
-Jev is the default **candidate** for fast bounded relevance selection. The exploratory
-results suggest comparable usefulness to Opus for these questions, not general model
-equivalence or a validated cost ratio. ACP frames the user's intent, seed, scope and
-display constraints; Jev selects the first-pass presentation; deterministic code checks
-IDs, measured relationships and limits. ACP review is selective (complex questions,
-uncertain boundaries or explicit requests), not mandatory on each interaction.
+### Retired
 
-**Evidence needed to understand code is not the same as detail that belongs on screen.**
-Prefer immediate interactions. Do not expand helpers merely because they are relevant.
-Question-specific deeper steps can be presented within an expandable conceptual step,
-with source-backed evidence rather than a box for every implementation function. Neither
-fixed traversal depth nor maximum completeness is the product's selection rule.
+The Tools tab, saved views, notes and the one-shot Jev/ACP answer adapters were retired by
+owner ruling (2026-10-24, [#305](https://github.com/SquashMerge/trellis/issues/305)). Their
+existing files stay in place and are ignored.
 
-Keep the measured graph separate from relevance labels, display grouping and human
-overrides. An agent cannot create a measured call or convert a callback reference into
-execution. Views produced by the current source-order model must be called **static
-call views**, not sequence diagrams. True sequence rendering remains gated on evaluation
-semantics, branches, ownership and dynamic boundaries.
+### History
 
-### Retired question-to-view slice
-
-The Tools-only question preview, Jev/ACP answers, saved views and annotations were
-retired by the owner ruling (2026-10-24, [#305](https://github.com/SquashMerge/trellis/issues/305)).
-Existing record and provider-ledger files are ignored, not read or deleted. The
-selection experiments above remain historical evidence, not a supported runtime.
-CLI query/search, MCP tools and shared source navigation remain available.
-
-### First Rust implementation
-
-Build one vertical slice before the Tauri shell or provider integrations:
-
-1. A CLI indexes a configured JavaScript workspace using native tree-sitter. Optional
-   imported SCIP supplies identities and callee resolution, only with a matching paired
-   source-hash manifest. No indexer subprocess or repository script runs implicitly.
-2. A rebuildable SQLite `cache.db` contains source snapshots, symbols, measured call
-   sites, control regions, diagnostics and revision metadata. A full rebuild publishes
-   in one transaction. Readers see either the old revision or the new one; cancellation,
-   validation failure and revision conflicts leave the old revision intact.
-3. The first slice included saved views and annotations in `workspace.db`; these
-   were retired by the owner ruling (2026-10-24, #305). Existing files stay ignored.
-4. A loopback-only HTTP API serves status, bounded graph queries and cached source. Explicit refresh runs as one cancellable background job.
-   CPU and SQLite work must not block the async request executor. Source lookups may pin
-   an expected revision; mismatches return conflicts rather than wrong source spans.
-5. A small browser inspection client exercises this API. It is an integration harness,
-   not a production structure renderer or a successful sequence-diagram usefulness test.
-
-Default state lives outside the indexed repository. Scanning respects ignores, excludes
-build/dependency/state directories and does not follow symlinks. The service has no
-arbitrary filesystem endpoint, shell execution, provider credentials or paid inference.
-A private bearer token, Host checks and same-origin enforcement protect even a loopback
-service from web-origin requests and DNS rebinding. Each database has an explicit schema
-version; unknown future versions must fail closed without resetting user data.
-
-**Acceptance:** deterministic normalized graph for identical inputs; Unicode source
-ranges; call/reference and callback separation; stale semantic invalidation; bounded,
-cycle-safe queries; snapshot-consistent reads; rollback and cancellation; durable orphan
-handling across cache rebuild; path/origin/auth rejection; and a real fixture-to-browser
-smoke test. Record measured results rather than declaring the broader product milestones
-complete. Explicit full refresh comes first; watching, dependency-aware invalidation,
-Java extraction, semantic-index generation, ACP/Jev adapters, PTY, Tauri and real sequence
-rendering remain later work.
-
-The implementation contract and reproducible commands live in
-[docs/daemon-v1.md](docs/daemon-v1.md). The first-pass result is recorded in
-[docs/daemon-validation.md](docs/daemon-validation.md): native extraction, storage,
-API and inspector checks passed. The product-level diagram and provider gates remain open.
+The earlier text of this spec described the first Rust daemon slice, a per-checkout leader
+design and an illustrative schema. Those sections are kept, unchanged, in
+[docs/research/spec-history.md](docs/research/spec-history.md). The earlier agent
+integration proposal is [docs/agent-integration-plan.md](docs/agent-integration-plan.md),
+also historical. The first extraction and view-selection experiments are under
+[docs/research/](docs/research/README.md).
 
 ## 1. Scope
 
-| Phase | What ships | Gated on |
+| Phase | What it covers | State |
 | --- | --- | --- |
-| 1. Read | File/method browsing, static sequences, class diagrams; portable MCP tools for direct terminal/optional Herdr agents or optional ACP sessions | Measured extraction + per-checkout stdio MCP; neither terminal embedding nor ACP is required for MCP |
-| 2. Data | DB connection, ERD, `mapsTo` links from entity types to tables | Phase 1 model, driver sandboxing |
-| 3. Author (later; not scheduled) | Edit Mermaid, diff its structure, ask an agent to change code, then re-index | Phases 1–2 plus revision-bound identities, an explicit change request and approval path |
+| 1. Read | File and method browsing, static sequences, class diagrams, architecture and rules, metrics, symbol search, and the same evidence for agents over MCP | Built (§0) |
+| 2. Data | A database connection, an ERD, and `mapsTo` links from entity types to tables | Sketch (§10) |
+| 3. Author | Edit generated Mermaid, diff its structure, ask an agent to change the code, then re-index | Sketch, not scheduled (§11) |
 
-**Non-goals.** No text editor — the agents edit. No debugger. No attempt to be an IDE.
-The file viewer is read-only with syntax highlighting and jump-to-symbol.
+**Non-goals.** No text editor: the agents edit. No debugger. No attempt to be an IDE. The
+file viewer is read-only.
 
 ## 2. The central design decision
 
-**The codebase is the source of truth. The graph is a derived index.** If the model and
-the code disagree, the code wins and the model re-derives.
+**The codebase is the source of truth. The index is derived.** If the index and the code
+disagree, the code wins and the index is rebuilt.
 
-The index exists because the codebase, as a pile of files, cannot answer the questions
-Trellis asks:
+The index exists because a pile of files cannot answer the questions Trellis asks:
 
-- **There is no query language over a codebase.** "Which types in this package
-  transitively reach the payment gateway" is a traversal, and traversals need a
-  structure to traverse.
-- **Latency.** A sequence diagram is a recursive expansion. Resolved live, that is
-  hundreds of round trips serialised by depth. Interactive means under 100ms.
-- **Some facts are not in the code.** Saved view selections, hidden-node choices,
-  notes, accepted agent-inferred edges, ORM mappings and provenance are annotations
-  keyed to symbols. Renderer positions do not need to be pinned or stored.
-- **The database schema is not in the repository at all.**
+- **There is no query language over a codebase.** "Which callers reach this function" is a
+  traversal, and traversals need a structure to traverse.
+- **Latency.** A sequence diagram is a recursive expansion. Resolved live against the files,
+  that is many round trips.
+- **Some facts are not in the code.** Reviewed architecture rules and exceptions are authored
+  by people and kept in the checkout (`.trellis/rules.toml`), not in the index.
 
 ### The discipline that keeps this honest
 
-The store is split in two, physically:
-
-- **The index** — derived source snapshots, graph and class projections. A pure cache: deletable,
-  rebuilt deterministically, never authoritative, never migrated. FTS and broader edge kinds are not
-  implemented. Today this is `cache.db` in an out-of-tree state directory. The accepted direction
-  keeps it out of tree in the per-user cache directory, keyed by the checkout's canonical path
-  (see [local topology](docs/local-topology.md#t02--locations-and-store-responsibilities)).
-- **Retired `workspace.db` and provider ledgers** — the owner ruling (2026-10-24,
-  [#305](https://github.com/SquashMerge/trellis/issues/305)) removed saved views and
-  annotations. Existing files stay untouched and ignored. Workspace UUIDs still
-  supply semantic root identity; token files remain explicitly configured outside
-  every checkout.
-
-With identical source bytes, pinned extraction tools, semantic-index artifacts and
-database snapshots, deleting the index must reproduce the same normalized semantic
-graph. Preserve durable accepted state under its remaining contracts; retired
-saved views, notes and provider ledgers stay untouched and ignored (#305). Re-indexing may change renderer
-coordinates; this decision does not migrate or delete stored records. SQLite
-file bytes and renderer pixels are not the determinism contract.
+- **Derived state is disposable.** The per-checkout index, the shared fact cache and the
+  vector cache are caches: deletable, rebuilt from source, never authoritative and never
+  migrated. An older or mismatched index is recreated. The locations and each store's
+  lifetime are in
+  [local topology T02](docs/local-topology.md#t02--locations-and-store-responsibilities).
+- **Nothing unvalidated is published.** A publication is atomic. A failed extraction,
+  cancellation or failed commit leaves the previous validated head readable. Failures are
+  typed, never partial results.
+- **Answers are pinned.** Every result carries its basis, `{indexGeneration, indexRevision}`.
+  A caller may pin a later read to it; a stale pin conflicts and never falls back to the head.
+- **Trellis writes nothing into the source tree during indexing.** The only topology write is
+  the workspace UUID in the Git directory. Rules edits from the Architecture view and
+  `trellis install` are explicit, previewed and confirmed.
 
 ## 3. Stack
 
-**Implemented:** Rust core daemon, SQLite and an embedded browser client using local
-JavaScript/CSS/SVG assets. There is no embedded terminal or React/Tauri shell today.
-The choices below are a future packaging sketch, not prerequisites for MCP or ACP.
-Indexing, queries and any explicitly owned adapter processes belong behind bounded,
-cancellable core services; externally run agents stay externally owned.
+**Implemented.** One Rust binary, `trellis`, holds the daemon, the CLI, the MCP server and
+the embedded web app.
 
 | Concern | Choice |
 | --- | --- |
-| Shell | Tauri 2 |
-| Terminal PTY | `portable-pty` (no native-module prebuild matrix) |
-| Parsing | tree-sitter, native bindings, `rayon` for parallelism |
+| Parsing | tree-sitter, native bindings |
 | Store | SQLite (rusqlite), WAL |
-| ACP | official Rust library, behind a thin local adapter |
-| Front end | React + TypeScript, Vite |
-| Structure rendering target | Generated Mermaid, rendered by a locally served, pinned Pele release; migrate one view at a time |
+| File watching | the `notify` crate, with periodic full reconciliation |
+| Semantic artifacts | SCIP, decoded and joined to native evidence in-process |
+| Embeddings for symbol search | Candle running `voyageai/voyage-4-nano` locally; Metal on macOS release builds, CPU elsewhere |
+| Web app | Plain JavaScript, CSS and SVG served from the binary; no framework and no CDN |
+| Structure rendering | Mermaid text generated from the revision-bound DTO, rendered by a locally served, exact-version-pinned Pele build ([Decision 0014](docs/semantic-evidence/decisions/0014-pele-structure-rendering.md); provenance in [`web/vendor/README.md`](web/vendor/README.md)) |
 | Diagram layout | Pele; positions are not pinned across revisions |
-| Terminal UI | xterm.js |
 
-**Current development mode: a plain daemon with an embedded browser front end.**
-A future packaged shell could add xterm.js over a WebSocket and a Vite development server. Wrap it in
-Tauri when the product loop is proven. Framework packaging must not block the part that
-is actually hard.
-
-**Known risk:** WebKitGTK is the weakest of the three webviews and this is a
-canvas-heavy app. If Linux becomes a first-class target and rendering diverges,
-reconsider.
+**Sketch.** A Tauri 2 shell, a React front end, `portable-pty` with xterm.js for terminal
+tabs, and an ACP client library are choices for the sketches listed in §0. None is a
+prerequisite for anything that is built.
 
 ## 4. Processes and connection modes
 
-The core owns Trellis's stores, query services and UI events. It supervises only processes
-that Trellis explicitly launches, such as a future ACP adapter. It does **not** own every
-agent, shell or Herdr pane associated with a project. `trellis mcp` processes are owned by the
-agent clients that launch them and exit with those clients; they need no supervisor. The browser
-daemon alone opens and writes each index; its checkout worker watches, reconciles and publishes.
-`trellis mcp` is a read-only stdio daemon client, not a standalone SQLite reader or writer.
-
 ```mermaid
 flowchart LR
-  UI[Trellis browser] -->|explicit requests| CORE[Per-user Trellis daemon]
-  CORE -->|evidence and future artifact events| UI
-  CORE -->|sole index and queue writer| M[(Per-checkout index and out-of-tree durable data)]
-  DIRECT[Direct agent: embedded or external terminal] -->|launches, stdio MCP| MCP[trellis mcp, one per agent session]
-  UI <-->|authenticated terminal stream| PTY[Owned PTY service]
-  PTY -->|explicit launch only| DIRECT
-  HERDR[Agent in optional Herdr pane] -->|same MCP contract| MCP
-  UI -->|optional ACP session controls| ACP[Trellis ACP client adapter]
-  ACP -->|negotiated ACP| HARNESS[Existing harness or Mimir proxy]
-  HARNESS -->|same tools via admitted local bridge| MCP
-  MCP -->|read-only selected snapshot requests| CORE
-  CORE -. optional metadata association .-> HM[Herdr adapter]
+  BROWSER[Web app] -->|loopback HTTP, bearer token| DAEMON[Per-user Trellis daemon]
+  AGENT[Coding agent client] -->|launches, stdio MCP| MCP[trellis mcp, one per agent session]
+  MCP -->|Unix socket| DAEMON
+  CLI[trellis CLI] -->|Unix socket| DAEMON
+  HERDR[Herdr mod pane] -->|trellis api or loopback HTTP| DAEMON
+  DAEMON -->|sole writer| INDEX[(Per-checkout index and request queue)]
+  DAEMON --> CACHES[(Shared fact cache and vector cache)]
+  DAEMON -->|explicit or approved runs only| PRODUCER[Semantic producer]
 ```
 
-**Direct mode.** The user launches an MCP-capable agent in a Trellis terminal tab, a normal
-terminal or Herdr and configures Trellis's MCP server. No ACP client, agent registry, Trellis-owned PTY or Herdr
-connection is required. The existing harness owns its agent lifecycle and write/command policy.
+- **One daemon per user** serves every checkout and worktree. It starts on demand when a
+  client attaches. It alone opens and writes each index; the CLI, the browser and MCP never
+  open an index as a fallback
+  ([T03](docs/local-topology.md#t03--use-locks-daemon-ownership-and-reads),
+  [Decision 0008](docs/semantic-evidence/decisions/0008-daemon-sole-writer.md)).
+- **One checkout worker per active checkout** owns startup reconciliation, the watcher,
+  publication, the request queue, retention and cleanup
+  ([Decision 0009](docs/semantic-evidence/decisions/0009-checkout-worker.md)).
+- **`trellis mcp`** is launched by the agent client and exits with it. A call is answered for
+  the launch workspace unless it selects another verified local Git checkout
+  ([Decision 0007](docs/semantic-evidence/decisions/0007-user-daemon-and-workspace-selection.md)).
+- **`trellis serve`** serves the web app on loopback only, with a bearer token, Host and
+  Origin checks. Stopping `serve` leaves the daemon running.
+- **Agents own their own lifecycle.** Trellis starts no agent, and it supervises only the
+  producer processes it starts itself.
 
-**ACP mode.** Trellis may offer a client/session UI to launch or connect to an explicitly
-configured ACP adapter, primarily Mimir. ACP carries prompts, progress, cancellation and
-negotiated permission requests. The same Trellis MCP tools remain the code/diagram interface.
-Client-hosted tools for a remote Mimir brain need its reviewed provider extension; arbitrary
-MCP servers cannot simply be added to today's fixed Hands profile. Do not attach a second
-observer/client beside an existing Mimir ACP client when the daemon admits only one.
+The threat model is
+[local topology T00](docs/local-topology.md#t00--threat-model): the boundary is the OS user.
 
-**Optional Herdr integration.** Discover workspace/pane/recognized-agent metadata and maintain
-explicit associations. Later user-initiated focus or prompt actions require target revalidation.
-Do not scrape terminal text as a tool protocol, steal focus, invent supported agent kinds, or
-close/restart external processes. A discovered workspace is not an indexing or access grant.
-
-**Accepted target UI: one workbench.** Keep diagrams and source in the main area, with docked,
-resizable terminal tabs so the user can watch and operate agents without leaving Trellis. ACP
-conversation/tool/approval tabs belong in the same workbench but are not fake terminal streams.
-External terminals remain supported; embedding is not a requirement for the MCP server.
-
-A direct agent launched from Trellis gets a real PTY and bounded/backpressured browser rendering
-(for example, a local xterm.js client with a Rust PTY host). A Herdr-managed terminal may be
-embedded only through a supported, tested attach/stream interface; metadata subscriptions,
-`pane.read` snapshots and `pane.send_input` alone do not establish a faithful interactive PTY.
-An explicit Herdr TUI attachment inside an owned PTY is a possible separate experiment, not proof
-of per-pane embedding. No parallel owner, automatic takeover or killing external processes.
-
-IPC, output history and resize/input queues must be bounded. Authenticate terminal transport,
-verify Host/Origin, exclude credentials from URLs/logs, and require an explicit grant for input.
-Treat terminal control sequences as untrusted: clipboard writes, external links and other side
-effects need a deliberate policy. Browser refresh/disconnect must not silently destroy a session;
-terminate is a separate explicit operation limited to processes Trellis owns. Source/diagram
-selection or publication must not start inference, read source, or execute commands. Cancellation
-revokes future operations but cannot undo completed effects or unsend disclosed source.
-See the [terminal workbench contract](docs/terminal-workbench-contract.md).
+ACP sessions, an owned PTY service and embedded terminals are sketches (§0). Agents run in
+their own terminal, in Herdr or in any MCP-capable client.
 
 ## 5. The semantic model
 
-One typed graph covers class diagrams, sequence diagrams and ERDs. Nodes include
-modules, standalone functions, types, methods, fields, tables and columns. Edges are `extends`, `implements`, `contains`,
-`hasField`, `calls`, `references`, `fkTo`, `mapsTo`. An ERD is not a special case; it is
-a subgraph whose nodes happen to be tables.
+The model has two tiers, kept apart in every answer:
 
-### Identity
+- **Syntax evidence** is what the code says: declarations, call sites, control regions and
+  structural references, measured by the native extractors with source ranges.
+- **Semantic evidence** is what a compiler-grade producer resolved: which declaration a call
+  or reference binds to. It is imported, joined to measured call sites, and labelled with its
+  producer and freshness.
 
-SCIP supplies semantic symbol strings; local SCIP IDs require document/artifact scoping.
-The existing JavaScript importer replaces syntax IDs with imported identities. **Owner decision
-(2026-09-23): that behavior is removed.** Every language uses **stable syntax IDs** for declarations:
-`sid:v1:` plus the first 128 bits (32 lowercase hex digits) of the domain-separated SHA-256 digest
-of the canonical source-set, path, language, and declaration key (enclosing declarations, kind,
-exact measured name, Java overload signature or same-key sibling ordinal). Range and file content
-hash remain separate fields, so a body-only edit changes no IDs. Readable path/key strings are
-separate presentation-only `displayKey` values, never identity, accepted input, or hashed. SCIP
-symbols remain in a separate binding layer, never as node IDs. Call sites and control regions use
-per-document `occ:v2:` IDs ([Decision 0003](docs/semantic-evidence/decisions/0003-per-document-occurrence-ids.md)):
-the first 128 bits of the domain-separated digest over the document's content hash, its
-authenticated extraction context, the native producer ID and version, the owner syntax ID,
-occurrence kind and ordinal. No revision is hashed: two revisions share an occurrence ID exactly when
-the document has identical bytes at the same `DocumentKey`, under the same native producer ID and
-version and the same authenticated extraction context, with the same owner, kind and ordinal. A
-producer-version or extraction-context change re-identifies even an unchanged file. The withdrawn revision-bound `occ:v1:` form is not accepted; backward
-compatibility is not required.
+The rules that hold everywhere:
 
-Identity and location are separate fields. Renames and moves of a declaration change its ID;
-annotations on a removed declaration remain visible orphans. Durable anchors also store a hash of the
-declaration's projected header metadata, so an ordinal that shifts onto a different same-named
-sibling orphans the anchor instead of silently moving it. Identical-header sibling anchors also
-require independently established group continuity; changed or unknown continuity orphans them.
+- **Identity.** Declarations have stable syntax IDs (`sid:v1:`); call sites and control
+  regions have per-document occurrence IDs (`occ:v2:`). SCIP symbols are bindings, never node
+  IDs. The definitions are in
+  [contract v1](docs/semantic-evidence/contract-v1.md#stable-identifiers) and Decisions
+  [0003](docs/semantic-evidence/decisions/0003-per-document-occurrence-ids.md) and
+  [0015](docs/semantic-evidence/decisions/0015-native-hash-based-identity.md).
+- **Provenance is mandatory.** Every item reports its tier, producer and freshness. Trellis
+  uses explicit evidence categories, not a numerical confidence.
+- **A binding is not a runtime dispatch.** A resolved declaration does not prove which
+  override or object executes. Only a semantic occurrence joined to a measured call site
+  enriches that call; a general reference or a passed callback is not a call. See
+  [Dispatch](docs/semantic-evidence/contract-v1.md#dispatch).
+- **Sequences are static.** Source ranges give lexical order, not execution order. Sequence
+  views show possible paths with their measured control structure and mark what is unknown.
+  They are never runtime traces.
+- **Name matches are labelled as such.** Incoming calls at the syntax tier
+  ([Decision 0012](docs/semantic-evidence/decisions/0012-incoming-calls-syntax-tier.md)),
+  class relationship candidates and HTTP endpoint matches are evidence, never proof.
+- **Agents cannot create measured facts.** An agent can select, explain and propose. It
+  cannot add an edge to the index.
 
-Illustrative only: node IDs are stable syntax IDs; the SCIP symbol is a separate binding; a measured
-call site keeps its own identity, separate from its declared target and dispatch kind. These example
-hashes assume logical source set `core`, Java, the displayed paths, `type` declaration keys for
-classes, zero-based declaration ordinals, ordinary Java method signatures (empty except
-`rateFor(Region)`). Occurrence IDs are shown as placeholders, since their digests depend on the
-document's content hash and extraction context, which this example does not fix. `displayKey` is a
-readable result label, never an identity or request selector; this is not a complete v1 DTO schema.
-
-```json
-{
-  "schemaVersion": 1,
-  "nodes": [{
-    "id": "sid:v1:b70d3246cbc86a736696fb558d1e2348",
-    "displayKey": "src/main/java/com/acme/billing/Invoice.java#class:Invoice",
-    "kind": "type",
-    "name": "Invoice",
-    "container": "com.acme.billing",
-    "anchor": { "path": "src/main/java/com/acme/billing/Invoice.java",
-                "range": [420, 2310], "blob": "9c1f8a2e" },
-    "provenance": { "source": "treesitter", "evidenceKind": "measuredSyntax", "indexRev": 148 }
-  }],
-  "semanticBindings": [{
-    "node": "sid:v1:b70d3246cbc86a736696fb558d1e2348",
-    "symbol": "scip-java maven acme/billing 1.4 com/acme/billing/Invoice#",
-    "provenance": { "source": "scip", "evidenceKind": "declarationBinding", "indexRev": 148 }
-  }],
-  "callSites": [{
-    "id": "occ:v2:<call-site digest>",
-    "displayKey": "...Invoice.java#class:Invoice/method:total()@call:3",
-    "caller": "sid:v1:f2ff8bd933db88969122e5d61d873746",
-    "range": [1312, 1340],
-    "ordinal": 3,
-    "regions": ["occ:v2:<region digest>"],
-    "provenance": { "source": "treesitter", "evidenceKind": "measuredSyntax", "indexRev": 148 }
-  }],
-  "callBindings": [{
-    "callSite": "occ:v2:<call-site digest>",
-    "declaredTarget": "sid:v1:7bfe74998e06c7d1c080fe6f60acf8f3",
-    "dispatch": "virtual",
-    "disposition": "resolved",
-    "provenance": { "source": "scip", "evidenceKind": "declarationBinding", "indexRev": 148 }
-  }]
-}
-```
-
-### Provenance is mandatory
-
-Every node and edge records whether it came from a parser, an index, an agent or a
-human. This is the difference between a diagram you trust and one you must re-verify.
-Agent-inferred edges belong to separately labelled authored explanations, never the measured
-cache. A user may accept an explanation, but that does not promote its edges into measured facts.
-Compiler declaration binding also does not prove which override or runtime object executes.
-Use explicit evidence categories, not an invented numerical confidence, to distinguish these cases.
-
-### Sequence diagrams need explicit call sites and control regions
-
-Call-site identity, control regions, and ordering semantics. Repeated calls to one
-target are distinct call sites. Branches need region ids, parent regions, arm labels
-and source spans; `{in, depth}` alone cannot distinguish sibling branches.
-
-Source ranges recover **lexical order**, not execution order: in `f(g())`, `g` executes
-first. Callback bodies are separate functions, not calls executed when passed as
-arguments. Async scheduling is not an ordinary synchronous edge. Until evaluation
-order and these boundaries are modeled, label the output a static source-order view,
-not an execution trace. The JSON below and Appendix A are illustrative, not a complete
-sequence schema.
-
-### Live views and published artifacts are different
-
-A live view is a query plus overrides: seed, bounded traversal, pins, hidden IDs and notes.
-On reindex, reevaluate only against an explicit new basis and expose orphaned IDs.
-Saved views were retired by the owner ruling (2026-10-24, #305); this model is future work. The IDs in the example are stable declaration IDs;
-readable display keys appear only in presentation results, not saved-view selectors. Anchors survive
-body edits under the contract's continuity rules and orphan on removal, rename, changed header, or
-unsafe sibling-group change.
-
-A proposed **published artifact** is an immutable version: preserve its query/options, frozen
-server-produced DTO or explicitly agent-authored graph, provenance and evidence basis. It must
-not silently change when the index changes. Frozen diagram data is intentional here; it does not
-promise historical source retention. Source links may become stale/unavailable. Authored diagrams
-remain distinct from evidence views even when they cite valid source ranges.
-
-```json
-{
-  "viewId": "v_8f21",
-  "kind": "sequence",
-  "query": { "seed": "sid:v1:a10398f88e7a816d9be9dc7a223dbaf8", "depth": 3,
-             "edgeKinds": ["calls"], "excludePackages": ["java.util"] },
-  "pins": { "sid:v1:73cb719e7a1458a1ad243bc28da2e229": { "x": 420, "y": 80 } },
-  "hidden": ["sid:v1:16cd2ced398a21036bd15efffdec0434"],
-  "notes": [{ "anchor": "sid:v1:a10398f88e7a816d9be9dc7a223dbaf8", "body": "retries twice" }]
-}
-```
+Tables, columns and the `fkTo` and `mapsTo` relationships belong to the database sketch (§10).
 
 ## 6. Extraction and semantic enrichment
 
-**Deterministic tools supply measured evidence; agents select, explain and propose.** Neither
-an agent explanation nor a compiler declaration binding is an observed runtime trace.
+### 6.1 Native extraction
 
-### Current implementation versus accepted direction
+The native extractors cover JavaScript, TypeScript, Rust, Java and Python. Extraction is
+bounded, treats repository content as untrusted, and never executes it: no package scripts,
+build tools, imports or decorators run. The per-language limits are in
+[known limitations](docs/known-limitations.md).
 
-- Implemented: native tree-sitter JavaScript, TypeScript, Rust, Java and Python extraction, plus optional
-  JavaScript SCIP import with paired source-hash freshness checks. The SCIP decoder/importer
-  lives in `src/indexer.rs`; there is no separate `src/scip.rs` today.
-- Not implemented: semantic import for the other three languages, automatic indexer execution,
-  LSP/compiler overlays, or universal full call resolution.
-- Accepted direction: generalize **artifact import first**, using a common bounded SCIP reader
-  plus tested language-specific declaration/reference joins. Prioritize Java, then Rust/Python
-  as independently gated slices. See [the multi-language plan](docs/scip-multilanguage-plan.md).
+### 6.2 Semantic producers
 
-### 6.1 SCIP is a format, not a universal call graph
+Semantic evidence comes from SCIP artifacts written by pinned producers
+([Decision 0017](docs/semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md)
+and its [amendments](docs/amendments/0017-conformance-corpus-storage-and-producers/)):
 
-SCIP can describe symbols, definitions, references and relationships for many languages.
-Candidates to evaluate include scip-java, rust-analyzer's SCIP exporter and Pyrefly's SCIP report.
-A producer name is not proof it supports the project's language version, build layout,
-annotation-generated members or all desired relationship kinds. Pin and test each producer.
-
-Keep the responsibilities separate:
-
-| Evidence | Producer and acceptance rule |
+| Language | Producer |
 | --- | --- |
-| Syntactic declarations, invocation sites, evaluation/control structure | Native language adapter with measured ranges |
-| Semantic symbol/declaration bindings and relationships | Validated SCIP artifact or future compiler/LSP provider |
-| Runtime dispatch and callback execution | Often unknown; never inferred merely from a reference binding |
-| Relevance, conceptual grouping and explanations | Agent-authored view metadata with provenance |
-| Proposed architecture or dynamic links | Separate authored artifact, assumptions visible |
+| JavaScript, TypeScript | `scip-typescript` |
+| Rust | `rust-analyzer` |
+| Java | `scip-java` |
+| Python | `pyrefly` |
 
-Only a semantic occurrence joined to an **actual measured invocation/callee span** can enrich
-that call. A general reference, method reference or passed callback is not a call. Definition
-`enclosing_range`, roles and relationship coverage vary by producer and must be checked.
-Validate position encoding and convert to measured UTF-8 byte ranges; never assume all artifacts
-use the JavaScript producer's UTF-16 conventions. Ambiguous/unsupported joins remain explicit.
-Local symbols need document scope, while external declarations remain external boundaries unless
-an independently authorized source/evidence contract supports more.
+Trellis accepts only the pinned versions; the [quickstart](docs/quickstart.md#5-add-semantic-evidence)
+lists them and the install commands. A language with no imported producer stays syntax-only,
+and its calls stay unresolved: Trellis does not guess targets. SCIP is a format, not a call
+graph, and each producer's coverage differs; the join rules are in contract v1.
 
-Store declared binding and dispatch certainty separately before enabling broader traversal.
-The current `Internal` call state is traversed by graph queries; do not set it for every virtual
-or interface binding and thereby imply a known runtime implementation. Semantic warnings must
-survive cached queries, diagrams and hashed evidence packets, not just indexing diagnostics.
+### 6.3 What runs, and under which approval
 
-### 6.2 Import is separate from producing an index
+The rules are in
+[local topology T09](docs/local-topology.md#t09--semantic-producer-orchestration-21). In
+short:
 
-Phase one accepts an explicitly supplied `.scip` artifact and a matching snapshot/manifest.
-It does not run an indexer, package manager, compiler plugin, build script or annotation processor.
-Java producer workflows may require build integration; Rust export may invoke Cargo/build scripts
-or proc macros; Python indexing still needs correct source/dependency/environment configuration.
-Treat producer execution as a separate trusted operation with explicit toolchain and execution policy.
-Artifacts produced elsewhere or in CI can be imported without reproducing that execution locally.
+- **Always automatic:** native capture, extraction and publication for a watched checkout,
+  and the rejoin of already imported evidence to a new native revision
+  ([native-first publication](docs/semantic-evidence/contract-v1.md#native-first-publication-and-older-basis-reads-620)).
+  Neither runs a producer or any repository code.
+- **Explicit:** a producer run. `trellis producer plan` shows what would run and prints a
+  hash; `trellis producer run --plan-sha256` runs only that plan. The default trust profile,
+  `restricted`, runs no repository code. `trusted` lets the producer run the repository's
+  build logic, unsandboxed; `rust-analyzer` has only that profile. A run works in a private
+  copy of the indexed files, except a trusted `scip-java` run, which builds in the checkout
+  itself ([amendment #1528](docs/amendments/local-topology/1528-trusted-java-in-checkout.md)).
+- **Explicit:** importing an artifact produced elsewhere (`trellis semantic import`,
+  `trellis producer pickup`). A pickup re-imports its configured file when the file changes.
+  It never runs a producer.
+- **Opt-in and approved:**
+  [automatic re-runs](docs/local-topology.md#automatic-producer-re-runs-660). They are off by
+  default. A checkout turns them on per producer in `.trellis/producers.toml`, and that file
+  alone starts nothing: a run also needs the approval record that only a manual run ending
+  `imported` writes. A run starts after the published head has been quiet, and a newer head
+  supersedes it.
+- **Opt-in and approved:**
+  [resident producer servers](docs/amendments/local-topology/1420-resident-producer-servers.md).
+  With `resident = true`, an approved automatic run may keep a producer process and emit
+  [delta batches](docs/amendments/contract-v1/1416-delta-batches.md) after an edit, with
+  periodic full runs to reconcile. `scip-typescript`, `rust-analyzer` and `pyrefly` have a
+  resident mode. `scip-typescript` emits deltas only when the compiled-in driver is qualified
+  for the build's target, with the qualified TypeScript version (amendments
+  [#1417](docs/amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md)
+  and [#1558](docs/amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md));
+  on any other target its resident driver emits full results
+  ([amendment #1575](docs/amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md)).
+  `rust-analyzer` and `pyrefly` use their
+  resident driver only when the released driver is qualified for the build's target
+  (amendments [#1419](docs/amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md)
+  and [#1508](docs/amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md)).
+- **Only on request:** installs. `trellis producer install <producer>` and
+  `trellis model install` run when asked. Nothing is downloaded when Trellis starts, indexes
+  or serves a request.
 
-Freshness must cover source bytes and the relevant tool/config/dependency basis, not only a commit
-SHA: dirty trees, non-Git roots and unchanged files with changed dependencies exist. Retain producer
-version, language/encoding metadata, manifest hashes and admitted root mapping. Reject mismatched,
-malformed, oversized or unsupported artifacts before publication. Do not download tools on opening
-Trellis or silently retry a build to resolve missing evidence.
+The watcher, the MCP server, the browser and daemon launch never start a producer outside
+those approved automatic runs.
 
-Stale semantic evidence must be rejected or downgraded visibly, preserving syntax-only browsing.
-The daemon's watcher already refreshes **native** evidence for changed files and reconciles missed
-events (see [local topology T05](docs/local-topology.md#t05--watch-capture-reassembly-and-publication)).
-It never runs a semantic producer. Future multi-language semantic overlays must stop applying when
-a changed file's content hash no longer matches. Other semantic facts must report possible staleness at read time
-when declaration surfaces or build/configuration inputs in their source set change after import.
-That semantic freshness work remains future; it does not make native watcher refresh future work.
+### 6.4 Freshness
 
-### 6.3 LSP and compiler APIs remain complementary
+Imported evidence describes the code as it was at import. After an edit, the evidence of a
+changed file is stale and no longer applies; other evidence from the same producer is
+possibly stale and is labelled so; evidence the daemon is still rejoining is catching up.
+Answers never present older evidence as current. The rules are in
+[contract v1, Basis and freshness](docs/semantic-evidence/contract-v1.md#basis-and-freshness)
+and Decisions [0002](docs/semantic-evidence/decisions/0002-publication-rejoin.md) and
+[0005](docs/semantic-evidence/decisions/0005-same-generation-producer-drift.md); the
+[quickstart](docs/quickstart.md#7-read-the-results) shows how each surface reports them.
 
-SCIP is well suited to repeatable offline/batch import and CI artifacts. LSP can provide interactive
-definition/type/reference navigation and later refactoring; a compiler API can provide a bounded
-batch overlay. They are not restricted to writing, and SCIP does not make interactive servers
-unnecessary in every workflow. Conversely, an LSP `Location` alone is not a stable symbol identity
-or proof of binding quality. Validate snapshot alignment, errors, mappings and server capabilities.
+### 6.5 What the agent contributes
 
-The [Java semantic investigation](docs/java-semantic-indexing-plan.md) is research, not an enabled
-resolver or permission to acquire JDT/build the inspected application. Investigate an optional
-read-only bridge, Java/JDT LS first, then rust-analyzer, Pyright and a tsserver LSP wrapper as useful.
-See the [LSP assessment direction](docs/lsp-integration-plan.md) for snapshot/live separation,
-capability validation and explicit startup/build policy. No language server is a prerequisite for
-MCP. Choose and validate semantic producers separately from agent transport.
-
-### 6.4 What the agent contributes
-
-Agents choose useful scope, name groups, explain branches, connect evidence across files and
-propose architecture. Static analysis can often recover **some** framework/DI/runtime relationships;
-others remain uncertain. Neither “all dynamic behavior is invisible” nor “the agent fully resolves
-it” is a valid guarantee. Preserve the distinction between evidence, candidate and hypothesis.
+Agents choose useful scope, name groups, explain branches and propose architecture rules.
+Their output stays separate from measured evidence: a rules proposal is a diff for human
+review, never a change the server applies.
 
 ## 7. The index
 
 ### 7.1 Construction
 
-Accepted incremental direction below; current publication is explicit full-index rebuild.
-Three conceptual passes, keyed on source and relevant extraction/configuration hashes.
+1. **Capture.** The checkout worker walks the checkout with the established ignore rules,
+   without following symlinks, and records source bytes and hashes. Watcher events are
+   hints; periodic full reconciliation catches what they miss.
+2. **Extract.** tree-sitter runs per file. The result is a pure function of the file bytes
+   and the extraction context, so it is kept in a per-user fact cache keyed by content hash
+   and shared by every checkout. A new or moved checkout parses only files the cache has
+   never seen.
+3. **Publish.** Graph rows, captured source, input inventory and the new revision commit in
+   one transaction. Readers see the old revision or the new one.
+4. **Catch up.** Semantic evidence for the new revision is published separately after the
+   native commit. Until it is, unchanged documents keep their earlier evidence under an
+   explicit label.
 
-1. **Discover and hash.** Walk respecting `.gitignore` with the existing walker. Record
-   `(path, size, mtime, ctime, inode, hash)`, hashing only files whose stat changed (Git's
-   racy-timestamp rule applies). This table *is* the incrementality story. No `git` subprocess runs.
-2. **Parse.** tree-sitter per file, in parallel, a pure function of file bytes and
-   therefore cacheable by hash. Emits local nodes, unresolved references, call
-   ordinals, control context. Results live in a per-user **fact cache** as a path-neutral record
-   keyed by language, extractor version, extraction-context digest and content hash, shared by every
-   checkout on the machine. Assembly binds records to paths and derives the node IDs. A new or moved
-   checkout parses only files the cache has never seen.
-3. **Enrich.** Ingest admitted semantic artifacts through the appropriate language adapter.
-   Syntax-only import/name matching may provide explicitly scoped navigation candidates, not
-   resolved dispatch. It must never silently replace missing compiler evidence with a guessed call.
+See [T05](docs/local-topology.md#t05--watch-capture-reassembly-and-publication) and contract
+v1.
 
-### 7.2 Maintenance — superseded historical sketch
+### 7.2 Maintenance
 
-The bullets below retain the **historical Stage 1 maintenance sketch**, not the current process
-or read-admission contract. Its per-checkout leader, follower/takeover, retention and cleanup details
-are superseded by the normative [local topology T03](docs/local-topology.md#t03--use-locks-daemon-ownership-and-reads),
-[T04](docs/local-topology.md#t04--one-native-queue-and-explicit-requests) and
-[T05](docs/local-topology.md#t05--watch-capture-reassembly-and-publication): the per-user daemon
-is the sole index/queue writer, and one checkout worker owns watcher, publication and FIFO work
-for each active checkout. Future semantic re-resolution and freshness still need their
-own implementation; automatic producer scheduling stays off.
-
-- **Leader.** An OS file lock picks one process per checkout. It alone writes native rows, running
-  watcher batches, reconciles and explicit requests one at a time from a single ordered queue. On
-  taking the lock it reconciles against the files; apart from a brief documented takeover window,
-  which serves only the previous leader's last reconciled revision, evidence is served only once the
-  current leader has done so. It re-checks that the root path still names the same directory before every
-  reconcile and publish. Other processes queue explicit requests in a small database that survives
-  index rebuilds; if there is no leader, the requester becomes one.
-- **Watcher.** FSEvents / inotify through the `notify` crate, debounced, re-extracting changed files
-  (or taking them from the fact cache) and publishing one short transaction per batch. Overflow, lost
-  events, watch-limit exhaustion, bulk changes and system wake trigger a full stat reconcile; a slow
-  periodic reconcile catches silently lost events. A branch switch is just a bulk change.
-- **Re-resolution.** Bindings record the names they looked up, including lookups that found nothing,
-  and the scopes they traversed (enclosing classes and modules, supertypes, imports, re-export
-  sources). A publish diffs each changed file's old and new declarations and re-resolves bindings that
-  recorded any name whose declaration was added, removed or changed in anything a lookup can see. Stable IDs
-  mean a body-only edit re-resolves nothing. Above a threshold, re-resolve everything.
-- **Cancellation over speed.** Every pass must abort cleanly mid-flight; the user will
-  switch branches while indexing.
-- **Atomic revisions, not timestamps.** Each publish is one SQLite transaction and advances the
-  revision. Readers pin a WAL read transaction. Only the current graph is retained.
-- **Semantic evidence.** Producers run only through the explicit owner workflow. Imported facts are
-  overlays that apply only while their document's content hash matches. An artifact whose manifest
-  does not match the current source set at import is possibly stale from the start; afterwards,
-  freshness is computed at read time against the last surface or configuration change in its source
-  set or any source set it depends on.
-- **Cache discipline.** Any schema, extractor or integrity mismatch means rebuild, inside the existing
-  file with a new generation; the file is deleted and recreated only when SQLite can no longer open or
-  rebuild it, and only while no process holds it open. Nothing in the index is migrated or repaired.
-- **Cleanup.** Automatic for derived state: indexes for vanished or long-unused paths (only when no
-  process has them open) and fact-cache entries beyond a size cap are deleted by the leader at most
-  daily. Durable records are created only on first write and never deleted automatically; orphaned
-  ones are reported, and `trellis forget` deletes one explicitly. Ledgers are never touched.
+Daemon ownership, the request queue, the watcher, rebuild, revision retention and garbage
+collection are specified in local topology
+[T03](docs/local-topology.md#t03--use-locks-daemon-ownership-and-reads)–[T06](docs/local-topology.md#t06--rebuild-and-cleanup)
+and [Decision 0006](docs/semantic-evidence/decisions/0006-revision-retention-and-index-gc.md).
+Storage contention between Trellis's own processes is typed and retried, never a raw SQLite
+error. The earlier per-checkout leader sketch is in
+[spec history](docs/research/spec-history.md).
 
 ### 7.3 Storage
 
-SQLite, WAL: a per-checkout index cache, durable data keyed by workspace UUID, and a per-user fact
-cache, all outside the checkout (§2, §7.1). Traversals are recursive CTEs
-and must be benchmarked on representative views. Illustrative DDL is in Appendix A;
-revision publication and sequence-region tables are not yet a production schema.
+Trellis's own state is SQLite or plain files under fixed per-user cache and data directories,
+outside every checkout: a derived index and a request queue per checkout, a shared fact cache, a
+shared vector cache, and private producer state.
+[T02](docs/local-topology.md#t02--locations-and-store-responsibilities) lists each one. The
+schemas are internal; a schema change recreates derived state.
 
-The one alternative worth benchmarking is **KuzuDB** — embedded property graph, Cypher,
-single file. If traversals become variable-length filtered paths, Cypher beats
-hand-written CTEs by a wide margin. The cost is a second storage engine, since
-Saved `workspace.db` persistence was retired by the owner ruling (2026-10-24, #305).
-The remaining stores use SQLite; move only when a specific query measurably hurts.
-
-Do not use a server-based graph database. Do not keep the graph in memory only.
-
-### 7.4 Prior art to read before writing any of this
+### 7.4 Prior art
 
 | What | Why |
 | --- | --- |
-| [SCIP](https://scip-code.org/) | The format and its indexers. Apache-2.0, neutral governance, Sourcegraph funds a maintainer |
-| [scip-io](https://github.com/GlitterKill/scip-io) | Orchestrates installing, running and merging SCIP indexers across languages |
-| [codegraph](https://github.com/colbymchenry/codegraph) | tree-sitter → SQLite + FTS5, file watcher with debounce, content-hash reconciliation, served over MCP. Essentially tier 0, already written |
+| [SCIP](https://scip-code.org/) | The semantic artifact format and its indexers |
+| [codegraph](https://github.com/colbymchenry/codegraph) | tree-sitter to SQLite with a debounced watcher and content-hash reconciliation, served over MCP |
 | [salsa](https://docs.rs/salsa) | Incremental memoized queries with cancellation |
-| [multilspy](https://github.com/microsoft/multilspy) | Possible reference for headless LSP integration; not the selected Rust-core client |
 
-Kythe and Glean are built for fleet-scale server deployments and are too heavy here.
-Joern/CPG is the right shape but heavyweight and security-oriented. CodeQL has excellent
-databases and licensing that does not permit closed-source commercial use — check before
-building on it. LSIF is superseded by SCIP.
+Kythe and Glean are built for fleet-scale servers. LSIF is superseded by SCIP.
 
-## 8. Agent integration: MCP tools, direct terminals and ACP
+## 8. Agent integration
 
-**The same MCP tools must be available in both connection modes.** This section supersedes
-the original ACP-only launcher/registry topology and its prototype `query_graph`, `get_symbol`,
-`emit_diagram` names, and the later owner-grant pilot. The [local topology](docs/local-topology.md),
-[integration plan](docs/agent-integration-plan.md) and [MCP contract](docs/mcp-readonly-pilot-contract.md)
-define the portable `trellis_*` names. The five read-only MCP tools are implemented;
-the general coding-agent ACP client and embedded terminal workbench are not.
+### 8.1 What ships
 
-### 8.1 Direct agents, including embedded terminals
+Agents reach Trellis through `trellis mcp`, a stdio MCP server that the agent client launches.
+`trellis install` writes that configuration for the supported clients; the
+[quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp) shows it by hand.
 
-An agent can run in an ordinary terminal, in a Trellis-owned terminal tab, or in an optional
-Herdr pane. Configure the shipped `trellis mcp` stdio daemon client through that agent's
-supported MCP settings; the agent client launches it in the selected checkout, and the daemon
-serves that checkout only. Trellis need not become its ACP client or its reasoning harness. A user may
-continue to launch agents outside Trellis; tools and published diagrams work the same way.
+The catalog, in `src/mcp/`, is:
 
-The target workbench includes terminal tabs alongside diagrams and source (§4). MCP and PTY
-transport are independent: terminal output is not a substitute for validated tool results.
-Herdr discovery does not automatically configure MCP, authorize source access, or transfer
-control of an existing pane. A remote agent needs an explicitly secured local-tool bridge,
-not an assumption that local stdio or localhost is reachable from its machine.
+- **Workspace and symbols:** `trellis_workspace_describe`, `trellis_find_symbols`,
+  `trellis_search_symbols`, `trellis_declaration`, `trellis_read_source`.
+- **Calls and references:** `trellis_outgoing_calls`, `trellis_incoming_calls`,
+  `trellis_call_graph`, `trellis_references`, `trellis_endpoints`.
+- **Architecture rules:** `trellis_rules_check`, `trellis_rules_explain`,
+  `trellis_rules_diff`, `trellis_rules_for`, and the `trellis_propose_rules` prompt.
+- **Viewer:** `trellis_show` asks the open viewers of a checkout to display a sequence, class
+  or source line. It changes only what they display.
 
-### 8.2 ACP client sessions, primarily Mimir
+Every tool reads one selected, validated snapshot and reports its basis, and each item
+reports its tier and freshness. Results carry semantic evidence where it is fresh. No tool
+indexes on request, runs repository code, starts a producer or writes to the checkout. The
+server also offers usage skills and events to clients that support them, and
+`trellis events pending` gives the same events to a prompt hook. The wire shapes, limits and
+errors are in the [MCP contract](docs/mcp-readonly-pilot-contract.md) and its
+[amendments](docs/amendments/mcp-readonly-pilot-contract/).
 
-Trellis may provide an ACP conversation/session surface and start a configured local adapter
-when explicitly requested. That adapter can connect to the existing Mimir runtime/proxy, or
-another ACP-compatible harness. Reuse the harness's agent loop, provider routing and permission
-policy instead of implementing another loop in Trellis.
+### 8.2 Authority
 
-Negotiate actual protocol/capabilities and test the selected adapter version. Supply the same
-Trellis tool contract through the agent's **admitted** MCP configuration/provider mechanism.
-Do not assert that every ACP peer accepts arbitrary `mcpServers`, supports identical transports,
-or implements a particular ACP major version because a registry lists it.
+There are no agent grants, principals or budgets. stdio has no network surface. The boundary
+is the OS user: any same-user process can launch the server or read the index, just as it can
+read the source. Configuring the server for an agent approves disclosure of the indexed
+checkout to that agent and its provider. The browser's bearer token is the browser's
+credential and is never given to agents. A tool's `readOnlyHint` is not access control. A
+hostile-agent threat model needs a separate OS account or sandbox, not a narrower catalog.
 
-Mimir currently admits one fixed five-tool Hands profile and one ACP client per daemon home.
-First-class client-hosted Trellis tools require a versioned Mimir provider extension. Trellis can
-be the chosen ACP client, but must not silently establish a second observer alongside an editor.
-Switching client ownership or adding multiplexing is separate explicit work. Mimir's generic
-MCP client on the daemon host is useful only when that is the intended data/tool host.
+### 8.3 Sketches
 
-ACP streams structured messages, tool activity and approvals, **not terminal bytes**. Display
-those in their own tab/panel; show an actual terminal separately when a real PTY is available.
-Do not expose the ACP adapter's protocol stdout as an interactive terminal or scrape chat into
-fake tool calls. `_meta` correlation is not a replacement for a versioned tool schema.
-
-### 8.3 Tool authority and first pilot
-
-The first catalog is `trellis_workspace_describe`, `trellis_find_symbols`,
-`trellis_declaration`, `trellis_outgoing_calls` and `trellis_read_source`, in that order, served by
-`trellis mcp` over stdio (MCP `2026-07-28`). Declaration and outgoing calls are separate syntax-tier
-tools: declaration accepts neither `limit` nor `view`; outgoing calls accepts optional `limit` but
-no `view`. Later stages may add incoming calls and other tools, plus semantic evidence.
-Find, declaration and outgoing data use compact `doc` references into a per-result `documents`
-table, with inclusive 1-based source `lines` on symbols, declaration data and calls. For a bounded
-source read, use the selected document's path and `contentHash`, the returned `lines`, and the same
-`evidenceBasis` pin; read caps still apply. Each tool returns a deterministic `content[0].text`
-summary of at most 512 UTF-8 bytes and the full schema-valid result in `structuredContent`.
-Every result reports its basis `{indexGeneration, indexRevision}` and per-item tier and freshness;
-pins are optional, carry the complete basis, and always conflict when stale. No registry, grep scan,
-artifact write, shell or on-request index operation is part of this path. Snapshot text search gets
-its own bounded literal-scan design; FTS does not exist today. See the
-[MCP contract](docs/mcp-readonly-pilot-contract.md) for exact wire shapes and limits.
-
-There are no agent grants, principals or budgets. stdio has no network surface, so there is no
-Host/Origin exposure and other OS users cannot connect. The boundary is the OS user: any
-same-user process can launch the server or read the index file, just as it can read the source.
-Configuring the server for an agent approves disclosure of the whole indexed checkout to that agent
-and its provider. The browser's bearer token remains the browser's credential and is never given
-to agents. A tool's `readOnlyHint` is not access control.
-
-The same rules apply whether the caller came from a direct terminal, Herdr, or ACP.
-Remote disclosure needs a runtime/destination policy; MCP alone cannot attest the downstream
-model provider. Read-only does not mean non-sensitive. A hostile-agent threat model needs a
-separate OS account or sandbox, not a narrower MCP catalog.
-
-### 8.4 Permissions, launch configuration and ownership
-
-Configure adapters as explicit data: command/profile, transport, workspace binding, supported
-capabilities and negotiated version. Never execute an agent-supplied launch command or silently
-install a harness. Trellis supervises only its own explicitly launched children; attach/detach
-must not kill externally owned agents, Herdr sessions or remote Mimir daemons.
-
-Do not automatically declare filesystem/terminal capabilities just because Trellis has a source
-viewer or terminal UI. Each advertised ACP capability needs an implemented and approved provider,
-with its own scope, cancellation and permission behavior. Mimir Hands authorization, operator
-approval and taint checks remain additional gates. Read/disclosure, artifact write/publication,
-repository edit, command execution, indexing and runtime control are separate permissions.
-
-### 8.5 Diagram output
-
-Agents use typed tools, not parsed chat text. Deterministic evidence views are generated by
-Trellis projectors; agent-authored explanatory/proposed graphs have a separate validated schema
-and visible attribution/assumptions. No agent can promote its own edges to measured facts.
-Artifacts use idempotent creation, version/CAS checks and explicit local publication. The browser
-receives an inbox event/deep link; publication must not steal focus, run a provider, or fetch source.
+ACP client sessions, embedded terminals and versioned diagram artifacts are sketches (§0).
+Their accepted design constraints are in the
+[terminal workbench contract](docs/terminal-workbench-contract.md). The proposal they came
+from, including its Mimir and Herdr analysis, is the historical
+[agent integration plan](docs/agent-integration-plan.md). The Herdr mod (§0) took the place
+of that plan's Herdr adapter.
 
 ## 9. Rendering
 
-The browser frame follows the [Viewer shell contract](docs/viewer-shell.md). Diagrams keeps
-Sequence, Classes and Libraries, with observed per-checkout freshness and pinned metric
-file/directory inspection. The [Files section](docs/files-view.md) shares its checkout/session
-and cached-source owner, with a pinned indexed-file catalog, all-symbol outline, explicit cached
-source selection, same-spelling syntax matches and faithful callable mini-sequences. Section
-switches never choose a file or start indexing. Files may separately display the existing net
-HEAD-to-working-tree staged+unstaged Git diff, labelled uncommitted and not indexed; indexed
-navigation and diagrams retain their complete `{indexGeneration,indexRevision}` basis.
+The browser frame follows the [viewer shell contract](docs/viewer-shell.md). Diagrams has
+Architecture, Treemap, Sequence, Classes and Deviations; Classes appears only for checkouts
+with a language the class catalog supports. The [Files section](docs/files-view.md) shares
+the checkout, session and cached-source owner, and may also show the uncommitted Git diff,
+labelled as not indexed. Section switches never choose a file or start indexing. Each view
+has its own contract: [Architecture](docs/architecture-view.md),
+[Treemap](docs/treemap.md), [Sequence](docs/sequence-slice-contract.md) and
+[Classes](docs/class-diagram-contract.md).
 
-**Target: generate Mermaid from the revision-bound structure model and render it with a
-locally served, exact-version-pinned Pele asset.** Mermaid is both the rendered source
-and an export format; it does not define evidence. Start with a read-only sequence
-slice. Class diagrams and later ERD, event, state, C4 and treemap views each need a
-measured model and their own acceptance before migration. The present hand-written
-sequence/class SVG remains usable until its replacement passes the corresponding
-interaction and evidence-parity tests. A future packaged shell or frontend framework
-is not a prerequisite.
+**Generate Mermaid from the revision-bound structure model and render it with a locally
+served, exact-version-pinned Pele asset**
+([Decision 0014](docs/semantic-evidence/decisions/0014-pele-structure-rendering.md)).
+Mermaid is the rendered source and an export format; it does not define evidence.
+Architecture, Treemap, Sequence and Classes are drawn this way. ERD, event, state and C4 views each need a measured
+model and their own acceptance first.
 
 | Concern | Rule |
 | --- | --- |
-| Projection | Each view projects its admitted DTO to Mermaid text; do not infer calls, targets, dispatch, runtime traces, return values or control paths from the renderer's capabilities. |
-| Layout | Pele lays out each result. Positions are **not pinned** and may move after re-indexing; selection and source evidence remain revision-bound. |
-| Source identity | Map rendered elements to original measured symbol/call/control IDs and source ranges. Pele's own `data-id` is positional renderer metadata, not a Trellis ID; pin/test its output and fail closed when the mapping changes. A prototype `alt` frame had no native `data-id`. |
-| Read behavior | Keep click and keyboard navigation, deliberate collapse/expand, source-inspector detail, original guards and alternates, unknown/partial labels, and snapshot checks. Unsupported DTO shapes must keep a safe fallback or fail visibly, never silently disappear. |
-| Browser safety | App-owned options, local assets under the existing CSP, bounded Mermaid/SVG/work, text-only repository labels, `textContent` error display and DESIGN.md tokens. |
+| Projection | Each view projects its admitted DTO to Mermaid text. Do not infer calls, targets, dispatch, runtime traces, return values or control paths from what the renderer can draw. |
+| Layout | Pele lays out each result. Positions are **not pinned** and may move after re-indexing; selection and source evidence stay revision-bound. |
+| Source identity | Map rendered elements to the original measured symbol, call and control IDs and source ranges. Pele's own element IDs are renderer metadata, not Trellis IDs; pin and test its output, and fail closed when the mapping changes. |
+| Read behavior | Keep click and keyboard navigation, deliberate collapse and expand, source-inspector detail, original guards and alternates, unknown and partial labels, and snapshot checks. A DTO shape the renderer cannot draw fails visibly; it never silently disappears. |
+| Browser safety | App-owned options, local assets under the existing CSP, bounded Mermaid, SVG and work, text-only repository labels, `textContent` error display and DESIGN.md tokens. |
 
-**Cap diagram size as a product rule.** Past roughly 150 boxes a class diagram is a
-poster. Default to a seeded query with a depth limit, expand-neighbours on each node,
-and collapse the frontier into package-level nodes. Limits and omissions remain visible.
+**Cap diagram size as a product rule.** Past roughly 150 boxes a class diagram is a poster.
+Default to a seeded query with a depth limit and deliberate expansion. Limits and omissions
+stay visible.
 
-**Sequence fidelity.** Lifelines, messages, notes and control frames must reflect the
-measured SequenceView, in call order. Display unresolved or terminal calls as such;
-do not draw a resolved target, self-call activation duration, return arrow or observed
-runtime order without supporting evidence. Preserve every source-bearing guard,
-alternate, exit and source action. A small Pele 1.6.0 feasibility probe for #182
-rendered a real indexed DTO and clicked one call, but did not prove all existing
-sequence interactions or a published-Store read. Migrate only after those tests pass.
-The loopback asset-size tradeoff is accepted; still measure actual deployed bytes and
-browser load/render behavior at normal size.
+**Sequence fidelity.** Lifelines, messages, notes and control frames reflect the measured
+sequence view, in call order. Unresolved and terminal calls are shown as such. Do not draw a
+resolved target, an activation, a return arrow or a runtime order without supporting
+evidence. Preserve every source-bearing guard, alternate, exit and source action.
 
-## 10. Database and ERD
+## 10. Database and ERD (sketch)
 
-**The differentiating feature is the `mapsTo` edge, not the ERD.** Standalone ERD tools
-are a solved and crowded space. What nobody does well is joining the data graph to the
-code graph: click a table, see the entity class, see the repository that queries it, see
-the service that calls the repository. That chain is one traversal. Harvest the mapping
-from ORM metadata — JPA/Hibernate annotations, SQLAlchemy models, Prisma schema,
-ActiveRecord, Ecto — and fall back to the agent where conventions are implicit.
+Nothing in this section is built or scheduled.
 
-**Per-engine introspection, not an abstraction layer.** Each engine's catalog query is
-about a hundred lines and they disagree in ways no common interface survives:
-`pg_catalog` for Postgres constraints, partial indexes and enums; `information_schema`
-for MySQL; `PRAGMA` for SQLite; `sys.*` for SQL Server.
+**The differentiating feature is the `mapsTo` edge, not the ERD.** Standalone ERD tools are a
+solved and crowded space. What few tools do well is join the data graph to the code graph:
+click a table, see the entity class, the repository that queries it and the service that calls
+the repository. Harvest the mapping from ORM metadata (JPA/Hibernate annotations, SQLAlchemy
+models, Prisma schema, ActiveRecord, Ecto).
 
-**Infer undeclared foreign keys.** Plenty of production schemas have no FK constraints.
-Infer from column naming, index presence and sampled value containment; write them with
-inferred provenance; render dashed. A correct-looking ERD with silently guessed
-relationships is worse than no ERD.
+**Per-engine introspection, not an abstraction layer.** Each engine's catalog query is small,
+and the engines disagree in ways no common interface survives.
+
+**Infer undeclared foreign keys, and label them.** Many production schemas have no foreign-key
+constraints. An inferred relationship is drawn dashed with inferred provenance. A
+correct-looking ERD with silently guessed relationships is worse than no ERD.
 
 **Credentials and the agent boundary.**
 
-1. Drivers run in the core process. The webview never sees a connection string.
-2. Credentials live in the OS keychain. Never in `workspace.db`, never in the repo.
-3. **The agent gets the introspected schema, never a connection.** It is a model with
-   shell access reading a codebase that may contain adversarial text; a live handle to a
-   production database is not a risk worth taking for a diagram.
+1. Drivers run in the daemon. The web app never sees a connection string.
+2. Credentials live in the OS keychain, never in Trellis state and never in the repository.
+3. **The agent gets the introspected schema, never a connection.**
 
-If data sampling is later wanted, expose it as a narrow MCP tool — read-only
-transaction, statement timeout, row cap, tables allowlisted per connection — off by
-default.
-
-Nearly free follow-on: diff the live schema against the repo's migration files and show
-drift on the ERD.
+If data sampling is wanted later, expose it as a narrow MCP tool (read-only transaction,
+statement timeout, row cap, tables allowlisted per connection), off by default.
 
 ## 11. Later direction — Mermaid edits to agent change requests (not scheduled)
 
@@ -786,167 +479,46 @@ markers. This direction does not ship GUI editing, a structural diff protocol or
 an agent handoff in Phase 1. Phases 2–3 require their own product criteria and
 permission review before implementation.
 
-## 12. Build order and current integration slices
+## 12. Build order
 
-Existing browsing, static sequences and class diagrams stay usable throughout. This order
-supersedes the old requirement to build an embedded terminal at M0 or route all agents through
-an ACP harness registry. It distinguishes the small first tool pilot from the target unified UI.
+The earlier build order named seven slices, A to G. This is where each stands:
 
-| Slice | Runnable acceptance |
+| Slice | State |
 | --- | --- |
-| A. Per-checkout read-only MCP | `trellis mcp` over stdio in any checkout or worktree; describe/find/declaration/outgoing calls/read source with basis pins; real-time native refresh by the daemon checkout worker; no ACP, Herdr, registry or grants required |
-| B. Bounded snapshot text search | Literal scan over cached payloads with separate byte/time/result budgets, cancellation and explicit partial results; no FTS assumption |
-| C. Versioned diagram artifacts | Evidence view or clearly authored draft -> CAS update -> local publish -> user opens deep link; stale source stays honest |
-| D. Unified workbench terminals | Real PTY tab for a user-launched direct agent, the same MCP tools, bounded terminal stream and explicit lifecycle/input permissions |
-| E. ACP client integration | Chosen adapter/Mimir proxy session, negotiated capabilities and same admitted MCP tools; no duplicate harness or second observer connection |
-| F. Optional Herdr integration and multi-project UI | Read-only association first; independently verified terminal attach later; per-project routing without merging stores |
-| G. Multi-language semantic import | Java then independently gated Rust/Python artifacts; exact snapshot/range joins, provenance and dispatch-safe traversal |
+| A. Per-checkout read-only MCP | Built (§8) |
+| B. Bounded snapshot text search | Sketch (§0) |
+| C. Versioned diagram artifacts | Sketch (§0) |
+| D. Workbench terminals | Sketch (§0) |
+| E. ACP client integration | Sketch (§0) |
+| F. Herdr integration and multi-project UI | The Herdr mod is built (§0). A terminal attach and the adapter the slice described are not. |
+| G. Multi-language semantic import | Built (§6) |
 
-Some slices can proceed in parallel once their contracts settle. The semantic-index program
-([#8](https://github.com/SquashMerge/trellis/issues/8)) sequences slices A and G: slice A ships
-with syntax-tier evidence right after the graph core, and slice G then enriches the same tools. SCIP does not
-require an MCP/ACP agent, and the read-only MCP surface does not require semantic resolution,
-embedded terminals, a project registry, snapshot search or paid inference. Embedded terminals
-are an accepted target UX, not a reason to expand the security-critical pilot.
+The semantic-index program that sequenced slices A and G
+([#8](https://github.com/SquashMerge/trellis/issues/8)) is closed. Current sequencing is in
+the [GitHub milestones](https://github.com/SquashMerge/trellis/milestones), not in this file.
 
-Database/ERD integration and diagram-to-code remain later product work with separate authorization.
+## 13. Risks
 
-## 13. Risks and open questions
+**Readability is the product risk, not extraction.** Most UML-from-code tools could extract a
+class diagram; they failed because the diagram was unreadable. Default to little detail and
+deliberate expansion.
 
-**Readability is the product risk, not extraction.** Nearly every UML-from-code tool
-could extract a class diagram; they died because the diagram was unreadable. The
-differentiator is the agent deciding what to leave out. Budget real effort there.
+**Degraded evidence must be loud.** Show the evidence tier per language, and the basis and
+freshness of semantic evidence, on every surface. With real-time native refresh, semantic
+evidence lags edits by design, and every result must say so.
 
-**Degraded mode will be silent unless made loud.** Show the active extraction tier per
-workspace, always, and the age and basis of semantic evidence. With real-time native refresh,
-semantic evidence lags edits by design; every result must say so.
+**Many live checkouts.** Agents work in several worktrees at once. Index cost must scale with
+what each checkout changed, processes must end with their clients, and storage must be
+reclaimed when checkouts disappear.
 
-**Many live checkouts.** Agents work in several worktrees at once. Index cost must scale with what
-each checkout changed, not its size; processes must end with their clients; and storage must be
-reclaimed when checkouts disappear. See the [local topology](docs/local-topology.md).
+**Producer coverage varies.** A pinned producer is validated against the language, position
+encoding, ranges, roles and relationships its adapter needs. Do not infer maturity or runtime
+resolution from the SCIP format or a producer's name.
 
-**Indexer coverage varies.** Validate a pinned producer against the exact language/toolchain,
-position encoding, ranges, roles and relationships needed by each adapter. Do not infer maturity
-or complete runtime resolution from the SCIP format or a producer's name.
+**Protocols vary.** Pin and negotiate the MCP versions and capabilities each client really
+supports.
 
-**Protocols and providers vary.** Pin and negotiate the actual MCP/ACP adapter versions and
-capabilities. A registry entry is discovery metadata, not a compatibility or permission guarantee.
-
-**Agent cost per diagram is a real constraint.** Cache on model revision plus query, and
-show the cost of a regeneration before it runs.
-
-**Scope.** Five subsystems — indexer, canvas, terminal, agent client, database layer —
-and any one is a project.
-
-### Open
-
-- [ ] Which repository is the test subject for M1–M4? Picks the first language and
-      probably the first ORM.
-- [ ] Single repository, or service graphs spanning several? Cheaper to decide now.
-- [ ] Personal tooling or a shipped product? Decides signing, auto-update, telemetry.
-- [ ] Must codebases stay on-machine? Constrains which harnesses are usable.
-
----
-
-## Appendix A — illustrative schema (not finalized)
-
-### Index (historical illustrative SQL, not the current `index.db` schema) — derived, deletable
-
-```sql
-CREATE TABLE files (
-  path       TEXT PRIMARY KEY,
-  lang       TEXT NOT NULL,
-  hash       BLOB NOT NULL,              -- blake3 of contents
-  size       INTEGER NOT NULL,
-  mtime_ms   INTEGER NOT NULL,
-  index_rev  INTEGER NOT NULL
-) WITHOUT ROWID;
-
-CREATE TABLE nodes (
-  id          TEXT PRIMARY KEY,          -- stable syntax ID; SCIP symbols live in a binding table
-  kind        TEXT NOT NULL,             -- class|interface|method|field|table|column
-  name        TEXT NOT NULL,
-  container   TEXT,                      -- parent node id
-  path        TEXT REFERENCES files(path),
-  range_start INTEGER,
-  range_end   INTEGER,
-  signature   TEXT,
-  source      TEXT NOT NULL,             -- treesitter|scip|lsp|agent|human
-  confidence  REAL NOT NULL DEFAULT 1.0,
-  index_rev   INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX nodes_container ON nodes(container);
-CREATE INDEX nodes_path      ON nodes(path);
-
-CREATE TABLE edges (
-  src         TEXT NOT NULL,
-  dst         TEXT NOT NULL,
-  kind        TEXT NOT NULL,             -- extends|implements|contains|hasField|calls|references|fkTo
-  ordinal     INTEGER NOT NULL DEFAULT 0,
-  control     TEXT,                      -- JSON: {"in":"if","depth":1}
-  path        TEXT,
-  range_start INTEGER,
-  source      TEXT NOT NULL,
-  confidence  REAL NOT NULL DEFAULT 1.0,
-  index_rev   INTEGER NOT NULL,
-  PRIMARY KEY (src, dst, kind, ordinal)
-) WITHOUT ROWID;
-CREATE INDEX edges_dst  ON edges(dst, kind);
-CREATE INDEX edges_path ON edges(path);
-
--- which files each resolved edge depended on, for invalidation
-CREATE TABLE edge_deps (
-  src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, ordinal INTEGER NOT NULL,
-  dep_path TEXT NOT NULL
-);
-CREATE INDEX edge_deps_path ON edge_deps(dep_path);
-
-CREATE VIRTUAL TABLE symbols_fts USING fts5(id UNINDEXED, name, container);
-
-CREATE TABLE index_state (k TEXT PRIMARY KEY, v TEXT);
--- keys: head_sha, index_rev, tier:<lang>, scip_indexed_at:<lang>
-```
-
-### `workspace.db` — durable, never truncated
-
-```sql
-CREATE TABLE views (
-  id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT,
-  query_json TEXT NOT NULL, created_at INTEGER, updated_at INTEGER
-);
-
-CREATE TABLE view_pins (
-  view_id TEXT NOT NULL, node_id TEXT NOT NULL,
-  x REAL, y REAL, hidden INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (view_id, node_id)
-);
-
-CREATE TABLE annotations (
-  id TEXT PRIMARY KEY, node_id TEXT, edge_key TEXT,
-  body TEXT NOT NULL, author TEXT, created_at INTEGER
-);
-
-CREATE TABLE inferred_edges (
-  src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL,
-  rationale TEXT, source TEXT NOT NULL, confidence REAL,
-  accepted INTEGER NOT NULL DEFAULT 0, created_at INTEGER,
-  PRIMARY KEY (src, dst, kind)
-);
-
-CREATE TABLE mappings (              -- code <-> database
-  node_id TEXT NOT NULL, table_name TEXT NOT NULL, column_name TEXT,
-  connection_id TEXT NOT NULL, source TEXT NOT NULL,
-  PRIMARY KEY (node_id, table_name, column_name)
-);
-
-CREATE TABLE connections (
-  id TEXT PRIMARY KEY, name TEXT, engine TEXT NOT NULL,
-  keychain_ref TEXT NOT NULL        -- never the secret itself
-);
-
-CREATE TABLE sessions (              -- ACP
-  id TEXT PRIMARY KEY, harness TEXT NOT NULL, acp_session_id TEXT,
-  cwd TEXT NOT NULL, protocol_version INTEGER, model_rev INTEGER,
-  created_at INTEGER
-);
-```
+The questions this section used to list as open are settled: Trellis is a released product
+for five languages; an index covers one checkout, with apps and their HTTP endpoints modelled
+inside it; and Trellis runs locally, for one user, with what an agent's provider sees decided
+by configuring the MCP server for that agent (§8.2).
