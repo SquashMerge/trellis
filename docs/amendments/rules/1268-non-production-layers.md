@@ -64,6 +64,9 @@ apps is not a `$layers` deviation, but an access rule, `$non_production` include
 deviate on a cross-app pair. There is no `--fail-on`: production-to-production cross-app
 pairs stay `unknown` under `$layers`.
 
+<a id="exceptions"></a>
+*Amended by [#1569: a nested app's own rules file](1569-nested-rules-files.md): a `$non_production` exception for a pair that leaves the layer's file's root is written in the root rules file. (Proposed.)*
+
 **Exceptions.** An `[[exceptions]]` entry may name `$non_production` with the access-rule
 file-pair form: `target` and `destination` are each exactly `{language,path}`. Without a
 `production = false` layer, there is no such rule and the entry is an unknown exception rule.
