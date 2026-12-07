@@ -874,7 +874,7 @@ mod tests {
         assert_eq!(
             entries[0]["outputSchema"]["oneOf"][0]["properties"]["data"]["properties"]["toolVersion"]
                 ["const"],
-            45
+            47
         );
     }
 

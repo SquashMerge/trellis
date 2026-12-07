@@ -1,7 +1,7 @@
 # Amendment (#990): group explain references by declaration
 
 - **Issue:** [#990](https://github.com/SquashMerge/trellis/issues/990)
-- **Owner ruling:** [review requirements for declaration grouping](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803)
+- **Review requirements (not an owner ruling):** [review requirements for declaration grouping](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803)
 - **Date:** 2026-12-05
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129); [Amendment (#985): explain's `limit` reaches the pair's sites](../../mcp-readonly-pilot-contract.md#amendment-985-explains-limit-reaches-the-pairs-sites)

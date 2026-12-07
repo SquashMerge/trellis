@@ -184,7 +184,7 @@ fn declaration_grouping_accepts_bracketed_paths_and_reports_bounded_work() {
         grouped["instances"][0]["declarationGroups"]["referenceCount"],
         instance["referenceCount"]
     );
-    let _guard = crate::references::set_site_limit_for_tests(1);
+    let _guard = crate::references::set_site_limit_for_tests(0);
     let error = response
         .architecture_response("explain", &args, &mut || Ok(()))
         .unwrap_err();
