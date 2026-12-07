@@ -50,7 +50,504 @@ pub(crate) struct DiffInput<'a> {
     pub(crate) explain: bool,
 }
 
+/// One read's live configuration, including captured absence. Consumers must reuse it:
+/// falling back to a fresh load would mix mappings, test features and governance.
+pub struct ArchitectureConfiguration {
+    pin: IndexPin,
+    config: Option<crate::rules::Config>,
+}
+
+impl ArchitectureConfiguration {
+    pub fn pin(&self) -> IndexPin {
+        self.pin
+    }
+
+    pub fn descriptor(&self) -> Option<serde_json::Value> {
+        self.config.as_ref().map(crate::rules::descriptor)
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.config.as_ref().map(|config| config.text.as_str())
+    }
+}
+
+/// An ordinal in the complete effective checker inventory, not a durable identifier.
+#[derive(Clone, Debug)]
+pub struct ArchitectureLayer {
+    pub ordinal: usize,
+    pub name: String,
+    pub apps: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchitectureMembership {
+    pub document: crate::native_evidence::DocumentKey,
+    pub app: Option<usize>,
+    pub layer: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchitectureDependency {
+    pub source: usize,
+    pub destination: usize,
+    pub source_app: Option<usize>,
+    pub destination_app: Option<usize>,
+}
+
+/// Complete client facts beside the ordinary structural Site DTO. The full caller
+/// identity is retained for exact symbol matching, not advertised as an invented Site.
+#[derive(Clone, Debug)]
+pub struct ArchitectureEndpointSite {
+    pub document: crate::native_evidence::DocumentKey,
+    pub caller: Option<serde_json::Value>,
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchitectureEndpoint {
+    pub ordinal: usize,
+    pub value: serde_json::Value,
+    /// The captured Handler, including its actual document, byte range and syntax ID.
+    pub handler: Option<serde_json::Value>,
+    pub sites: Vec<ArchitectureEndpointSite>,
+}
+
+pub struct ArchitectureEndpointInventory {
+    pub header: serde_json::Value,
+    pub items: Vec<ArchitectureEndpoint>,
+}
+
+/// Complete governance facts with the checkout-wide header kept once. A retained file
+/// projects to the entire ordinary GovernanceData, not a shortened per-path subrecord.
+pub struct ArchitectureGovernance {
+    header: serde_json::Value,
+    paths: Vec<serde_json::Value>,
+}
+
+impl ArchitectureGovernance {
+    pub fn paths(&self) -> &[serde_json::Value] {
+        &self.paths
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    pub fn row(&self, index: usize) -> Option<serde_json::Value> {
+        let path = self.paths.get(index)?;
+        let mut data = self.header.clone();
+        data["paths"] = serde_json::json!([path]);
+        Some(data)
+    }
+}
+
+impl ArchitectureEndpoint {
+    /// Source scope is an either-side witness, before the nested sample is chosen.
+    /// The opposite side, total and original order are never narrowed.
+    pub fn witnessed_by(&self, sources: &BTreeSet<String>) -> bool {
+        self.handler
+            .as_ref()
+            .and_then(|handler| handler["document"]["path"].as_str())
+            .is_some_and(|path| sources.contains(path))
+            || self
+                .sites
+                .iter()
+                .any(|site| sources.contains(&site.document.path))
+    }
+
+    pub fn row(&self, exact: bool) -> serde_json::Value {
+        let mut row = self.value.clone();
+        let limit = if exact {
+            crate::interfaces::ENDPOINT_SITES
+        } else {
+            crate::interfaces::LIST_SITES
+        };
+        row["callSites"] = self
+            .sites
+            .iter()
+            .take(limit)
+            .map(|site| site.value.clone())
+            .collect();
+        row
+    }
+
+    /// Complete scoped callers, before the composite caller's offset and limit.
+    pub fn scoped_sites(&self, sources: &BTreeSet<String>) -> Vec<&ArchitectureEndpointSite> {
+        self.sites
+            .iter()
+            .filter(|site| sources.contains(&site.document.path))
+            .collect()
+    }
+}
+
+/// Frozen configuration, assignments and owner-published core for one admitted attempt.
+/// It owns no connection or lease: the caller retains its original CheckoutEvidence and
+/// uses its normal finish fence. No method builds a core or loads checkout configuration.
+pub struct ArchitectureContext {
+    configuration: ArchitectureConfiguration,
+    core: Arc<ArchitectureCore>,
+    part: Arc<architecture_core::AppPart>,
+    apps: serde_json::Value,
+    layers: Vec<ArchitectureLayer>,
+    memberships: Vec<ArchitectureMembership>,
+}
+
+impl ArchitectureContext {
+    pub(crate) fn from_published(
+        configuration: ArchitectureConfiguration,
+        core: Arc<ArchitectureCore>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Self> {
+        check()?;
+        let config = configuration.config.as_ref();
+        if core.pin != configuration.pin
+            || core.rules_hash() != config.map(|config| config.content_hash.as_str())
+            || core.specifiers() != config.map_or(&[][..], crate::rules::Config::specifiers)
+        {
+            return Err(Self::building(configuration.pin, config));
+        }
+        // Unlike the standalone helper, this is never allowed to compute an app part.
+        let part = core
+            .app_part(config)
+            .ok_or_else(|| Self::building(core.pin, config))??;
+        let assignment =
+            crate::rules::AppAssignment::of(config, part.apps.clone(), part.layers.clone());
+        let apps = EvidenceResponse::app_inventory(&assignment, &part, &mut *check)?;
+        let layers: Vec<_> = config
+            .map(|config| config.architecture_layers(&part.apps))
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, (name, apps))| ArchitectureLayer {
+                ordinal,
+                name,
+                apps,
+            })
+            .collect();
+        let mut memberships = Vec::new();
+        for document in core.document_keys() {
+            check()?;
+            let layer = part
+                .layers
+                .get(&document.path)
+                .and_then(Option::as_ref)
+                .and_then(|name| layers.iter().position(|layer| &layer.name == name));
+            memberships.push(ArchitectureMembership {
+                app: assignment.file(&document.path),
+                layer,
+                document,
+            });
+        }
+        memberships.sort_by(|left, right| left.document.cmp(&right.document));
+        Ok(Self {
+            configuration,
+            core,
+            part,
+            apps,
+            layers,
+            memberships,
+        })
+    }
+
+    /// Full policy facts, independent of source scope. Materialize once, then fit the
+    /// returned rows; unrelated reads need not enumerate this relation.
+    pub fn dependencies(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<ArchitectureDependency>> {
+        let config = self.configuration.config.as_ref();
+        let layers = &self.layers;
+        let part = &self.part;
+        let mut dependencies = Vec::new();
+        if let Some(config) = config {
+            for (source, destination) in config.architecture_dependencies(&part.apps, check)? {
+                let contexts = |layer: usize| -> Vec<Option<usize>> {
+                    if layers[layer].apps.is_empty() {
+                        vec![None]
+                    } else {
+                        layers[layer].apps.iter().copied().map(Some).collect()
+                    }
+                };
+                for source_app in contexts(source) {
+                    for destination_app in contexts(destination) {
+                        check()?;
+                        dependencies.push(ArchitectureDependency {
+                            source,
+                            destination,
+                            source_app,
+                            destination_app,
+                        });
+                    }
+                }
+            }
+        }
+        dependencies.sort_by_key(|pair| {
+            (
+                pair.source,
+                pair.source_app,
+                pair.destination,
+                pair.destination_app,
+            )
+        });
+        check()?;
+        Ok(dependencies)
+    }
+
+    /// Full endpoint inventory and every actual client witness, before any target or
+    /// source filtering. This projects retained extraction only. An unrequested endpoint
+    /// part's kept failure must not prevent an independent references read.
+    pub fn endpoints(
+        &self,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<ArchitectureEndpointInventory> {
+        let config = self.configuration.config.as_ref();
+        let core = &self.core;
+        let part = &self.part;
+        let assignment =
+            crate::rules::AppAssignment::of(config, part.apps.clone(), part.layers.clone());
+        let parsed = EvidenceResponse::architecture_arguments("endpoints", &serde_json::json!({}))?;
+        let extraction = core.interfaces()?;
+        let mut endpoint_header = EvidenceResponse::endpoint_payload(
+            &parsed,
+            config,
+            core,
+            &assignment,
+            extraction,
+            check,
+        )?;
+        let rows = endpoint_header
+            .as_object_mut()
+            .and_then(|header| header.remove("endpoints"))
+            .and_then(|rows| rows.as_array().cloned())
+            .context("store_unavailable: endpoint inventory absent")?;
+        ensure!(
+            extraction.calls.len() == extraction.matched.len(),
+            "store_unavailable: endpoint matches absent"
+        );
+        let mut endpoints: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, value)| ArchitectureEndpoint {
+                ordinal,
+                value,
+                handler: extraction
+                    .routes
+                    .get(ordinal)
+                    .map(|route| serde_json::json!(route.handler)),
+                sites: Vec::new(),
+            })
+            .collect();
+        let mut unmatched = extraction.routes.len();
+        for (index, call) in extraction.calls.iter().enumerate() {
+            check()?;
+            let (ordinal, confidence) = match extraction.matched[index] {
+                Some(found) => (found.route, found.confidence),
+                None => {
+                    let ordinal = unmatched;
+                    unmatched += 1;
+                    (ordinal, crate::interfaces::Confidence::Unresolved)
+                }
+            };
+            let caller = call.caller.as_ref().map(|caller| serde_json::json!(caller));
+            let value = serde_json::json!({
+                "path": call.document.path, "lines": call.lines, "confidence": confidence,
+                "caller": caller.as_ref().map(|caller| serde_json::json!({
+                    "name": caller["name"], "stableLookupKey": caller["stableLookupKey"]
+                })),
+                "app": assignment.file(&call.document.path).map(|index| &part.apps[index].name),
+            });
+            endpoints
+                .get_mut(ordinal)
+                .context("store_unavailable: endpoint ordinal absent")?
+                .sites
+                .push(ArchitectureEndpointSite {
+                    document: call.document.clone(),
+                    caller,
+                    value,
+                });
+        }
+        Ok(ArchitectureEndpointInventory {
+            header: endpoint_header,
+            items: endpoints,
+        })
+    }
+
+    pub(crate) fn building(pin: IndexPin, config: Option<&crate::rules::Config>) -> anyhow::Error {
+        crate::http::architecture::ArchitectureBuilding {
+            pin,
+            progress: None,
+            rules: crate::http::architecture::CoreRules::Exactly(
+                config.map(|config| config.content_hash.as_str()),
+            )
+            .into(),
+            proposal: None,
+        }
+        .into()
+    }
+
+    pub fn pin(&self) -> IndexPin {
+        self.core.pin
+    }
+    pub fn configuration(&self) -> &ArchitectureConfiguration {
+        &self.configuration
+    }
+    pub fn apps(&self) -> &serde_json::Value {
+        &self.apps
+    }
+    pub fn layers(&self) -> &[ArchitectureLayer] {
+        &self.layers
+    }
+    pub fn memberships(&self) -> &[ArchitectureMembership] {
+        &self.memberships
+    }
+
+    /// Complete outgoing M∩S and incoming S→M projections. Exact native source membership
+    /// is supplied by the admitted reader; it never changes the destination map.
+    pub fn references(
+        &self,
+        sources: &BTreeSet<String>,
+        members: &BTreeSet<String>,
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<(serde_json::Value, serde_json::Value)> {
+        let selected = sources.intersection(members).cloned().collect();
+        let features = self
+            .configuration
+            .config
+            .as_ref()
+            .map_or(&[][..], crate::rules::Config::test_features);
+        let out = self
+            .core
+            .references_for_files(&selected, features, sample_limit, check)?
+            .data;
+        let incoming = self
+            .core
+            .incoming_references(sources, members, features, sample_limit, check)?
+            .data;
+        let file_mode = |mut data: serde_json::Value| {
+            data["groupBy"] = serde_json::json!("file");
+            data
+        };
+        Ok((file_mode(out), file_mode(incoming)))
+    }
+
+    /// The authoritative checker, with exact source selection and whole-checkout
+    /// assignment/resource ownership. Callers page instances separately from support rows.
+    pub fn rules(
+        &self,
+        sources: &BTreeSet<String>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let config = self
+            .configuration
+            .config
+            .as_ref()
+            .context("rules_not_found")?;
+        let references =
+            self.core
+                .references_for_files(sources, config.test_features(), 1, check)?;
+        Ok(config
+            .evaluate_architecture_files(
+                self.core.rules(config)?,
+                &references,
+                self.core.rules_interfaces(config)?,
+                sources,
+                check,
+            )?
+            .data)
+    }
+
+    /// A complete target-selected check relation, for example an endpoint's actual
+    /// resource/destination rows. Selection precedes counters, sampling and paging;
+    /// the checker still sees the full captured ownership and destination map.
+    pub fn rules_matching(
+        &self,
+        sources: &BTreeSet<String>,
+        select: &mut impl FnMut(&serde_json::Value) -> bool,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let mut data = self.rules(sources, check)?;
+        for field in ["instances", "testOnly"] {
+            let rows = data[field]
+                .as_array_mut()
+                .context("store_unavailable: rule relation absent")?;
+            let complete = std::mem::take(rows);
+            for row in complete {
+                check()?;
+                if select(&row) {
+                    rows.push(row);
+                }
+            }
+        }
+        let assignment = crate::rules::AppAssignment::of(
+            self.configuration.config.as_ref(),
+            self.part.apps.clone(),
+            self.part.layers.clone(),
+        );
+        assignment.check_relation_counts(&mut data, check)?;
+        Ok(data)
+    }
+
+    /// Full per-file GovernanceData under this capture, without the public tool's path cap.
+    /// A caller passes only included native files, so excluded files are not read.
+    pub fn governance(
+        &self,
+        response: &EvidenceResponse,
+        paths: &[String],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<ArchitectureGovernance> {
+        ensure!(
+            response.selected_pin(None)? == self.pin(),
+            "store_unavailable: architecture admission mismatch"
+        );
+        let mut header = response.rules_for_configuration(&self.configuration, paths, check)?;
+        let rows = header["paths"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .context("store_unavailable: governance paths absent")?;
+        Ok(ArchitectureGovernance {
+            header,
+            paths: rows,
+        })
+    }
+}
+
 impl EvidenceResponse {
+    /// Strict architecture/governance capture or the existing native-only lenient policy.
+    /// Even captured absence is reused; consumers never load it again.
+    pub fn capture_architecture_configuration(
+        &self,
+        strict: bool,
+    ) -> Result<ArchitectureConfiguration> {
+        let pin = self.selected_pin(None)?;
+        let config = match crate::rules::load(Path::new(self.store.workspace_root())) {
+            Ok(config) => config,
+            Err(_) if !strict => None,
+            Err(error) => return Err(error),
+        };
+        Ok(ArchitectureConfiguration { pin, config })
+    }
+
+    /// Core-free governance over an already captured configuration. Composite readers
+    /// select included files before calling; neither path count nor result is paged here.
+    pub fn rules_for_configuration(
+        &self,
+        configuration: &ArchitectureConfiguration,
+        paths: &[String],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        ensure!(
+            self.selected_pin(None)? == configuration.pin,
+            "store_unavailable: architecture admission mismatch"
+        );
+        let config = configuration.config.as_ref().context("rules_not_found")?;
+        self.governance_at(config, paths, check)
+    }
+
     /// The checked arguments of one architecture operation.
     pub(crate) fn architecture_arguments(
         kind: &str,
@@ -180,13 +677,30 @@ impl EvidenceResponse {
         check()?;
         let config = crate::rules::load(Path::new(self.store.workspace_root()))?
             .context("rules_not_found")?;
-        let (pin, stored) = self.rules_for_files(&paths)?;
+        self.governance_at(&config, &paths, check)
+    }
+
+    fn governance_at(
+        &self,
+        config: &crate::rules::Config,
+        paths: &[String],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<serde_json::Value> {
+        ensure!(
+            paths
+                .iter()
+                .all(|path| crate::rules::valid_rules_for_path(path)),
+            "invalid_request: paths"
+        );
+        check()?;
+        let (pin, stored) = self.rules_for_files(paths)?;
         let facts: Vec<crate::rules::PathFacts> = paths
-            .into_iter()
+            .iter()
+            .cloned()
             .zip(stored)
             .map(|(path, stored)| crate::rules::PathFacts { path, stored })
             .collect();
-        let mut payload = crate::rules::rules_for(&config, &facts, check)?;
+        let mut payload = crate::rules::rules_for(config, &facts, check)?;
         payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
         payload["indexRevision"] = serde_json::json!(pin.index_revision);
         Ok(payload)
@@ -642,6 +1156,17 @@ impl EvidenceResponse {
         );
         let extraction = core.interfaces()?;
         let (assignment, _) = Self::app_assignment_at(config, core, check)?;
+        Self::endpoint_payload(parsed, config, core, &assignment, extraction, check)
+    }
+
+    fn endpoint_payload(
+        parsed: &ArchitectureArguments,
+        config: Option<&crate::rules::Config>,
+        core: &ArchitectureCore,
+        assignment: &crate::rules::AppAssignment<'_>,
+        extraction: &crate::interfaces::Extraction,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
         let named = parsed
             .app
             .as_deref()
@@ -650,7 +1175,7 @@ impl EvidenceResponse {
         let extracted = architecture_core::interfaces_extracted(config, core.app_candidates()?);
         let rows = crate::interfaces::endpoints(
             extraction,
-            &assignment,
+            assignment,
             &crate::interfaces::EndpointQuery {
                 apps: named.as_ref(),
                 method: parsed.method.as_deref(),

@@ -284,6 +284,7 @@ impl SourceReferences {
             edge.others.shrink_to_fit();
             edge.call_facts.shrink_to_fit();
             edge.witnesses.shrink_to_fit();
+            edge.membership.shrink_to_fit();
             edge.witness_counts = BTreeMap::new();
             edge.path_counts = BTreeMap::new();
         }
@@ -302,6 +303,8 @@ impl SourceReferences {
                         - edge.call_facts.len()
                         + edge.witnesses.capacity()
                         - edge.witnesses.len()
+                        + edge.membership.capacity()
+                        - edge.membership.len()
                 })
                 .sum::<usize>()
     }
@@ -312,6 +315,10 @@ impl SourceReferences {
 struct EdgeSites {
     count: usize,
     semantic: usize,
+    /// Source-local ordinals before sampling, with their complete semantic-site status.
+    /// Each entry is bounded by the existing charged native-target resolution step.
+    /// Reverse selection unions these facts rather than double-counting multi-target sites.
+    membership: Vec<(u32, bool)>,
     kinds: KindCounts,
     calls: Vec<Site>,
     others: Vec<Site>,
@@ -2045,6 +2052,10 @@ fn record_site(
             .or_default();
         edge.count += 1;
         edge.semantic += usize::from(bound);
+        if native {
+            edge.membership
+                .push((u32::try_from(site.ordinal)?, semantic));
+        }
         edge.kinds.add(site.relation_kind);
         // #1270: a site of a Rust package edge is tallied by the path it names; it carries
         // the edge's shared copy of that path.
@@ -2212,6 +2223,64 @@ impl ReferenceBase {
         rules: SiteRules<'_>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Projection> {
+        self.select_direction(sources, sample_limit, rules, None, false, check)
+    }
+
+    pub(crate) fn select_files(
+        &self,
+        sources: &BTreeSet<String>,
+        test_features: &[String],
+        sample_limit: usize,
+        rules: SiteRules<'_>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Projection> {
+        self.select_direction(
+            Sources {
+                paths: &[],
+                prefix: None,
+                files: Some(sources),
+                test_features,
+            },
+            sample_limit,
+            rules,
+            None,
+            true,
+            check,
+        )
+    }
+
+    pub(crate) fn select_incoming(
+        &self,
+        sources: &BTreeSet<String>,
+        destinations: &BTreeSet<String>,
+        test_features: &[String],
+        sample_limit: usize,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Projection> {
+        self.select_direction(
+            Sources {
+                paths: &[],
+                prefix: None,
+                files: Some(sources),
+                test_features,
+            },
+            sample_limit,
+            SiteRules::default(),
+            Some(destinations),
+            true,
+            check,
+        )
+    }
+
+    fn select_direction(
+        &self,
+        sources: Sources<'_>,
+        sample_limit: usize,
+        rules: SiteRules<'_>,
+        destinations: Option<&BTreeSet<String>>,
+        checkout_partial_files: bool,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Projection> {
         let classifier = rules.calls;
         ensure!(
             (1..=self.sample_limit).contains(&sample_limit),
@@ -2232,6 +2301,12 @@ impl ReferenceBase {
             value
         };
         let identities = &self.identities;
+        let target_selected = |target: &Target| {
+            destinations.is_none_or(|paths| match target {
+                Target::Native(index) => paths.contains(&identities[*index].path),
+                Target::External(_) => false,
+            })
+        };
         let mut emitted_modules = BTreeSet::new();
         let mut external_packages: BTreeMap<_, external::ExternalPackage> = BTreeMap::new();
         let mut coverage: BTreeMap<(String, bool), SiteCoverage> = BTreeMap::new();
@@ -2248,19 +2323,52 @@ impl ReferenceBase {
             if !sources.selects(&globs, path) {
                 continue;
             }
+            let selected_sites: BTreeMap<u32, (bool, bool)> = if destinations.is_some() {
+                let mut sites = BTreeMap::new();
+                for ((target, test, gates), edge) in &found.edges {
+                    check()?;
+                    if target_selected(target) {
+                        for &(ordinal, semantic) in &edge.membership {
+                            check()?;
+                            sites.insert(ordinal, (*test || gated(gates), semantic));
+                        }
+                    }
+                }
+                sites
+            } else {
+                BTreeMap::new()
+            };
+            if destinations.is_some() && selected_sites.is_empty() {
+                continue;
+            }
             scanned += 1;
-            mapped += found.mapped;
-            semantic_sites += found.semantic;
+            mapped += destinations.map_or(found.mapped, |_| selected_sites.len());
+            semantic_sites += destinations.map_or(found.semantic, |_| {
+                selected_sites
+                    .values()
+                    .filter(|(_, semantic)| *semantic)
+                    .count()
+            });
             emitted_modules.insert(source);
             emitted_modules.extend(found.proof.iter().copied());
-            for ((test, gates), row) in &found.coverage {
-                let total = coverage
-                    .entry((path.clone(), *test || gated(gates)))
-                    .or_default();
-                total.sites += row.sites;
-                total.mapped += row.mapped;
-                total.unresolved += row.unresolved;
-                total.semantic += row.semantic;
+            if destinations.is_some() {
+                for &(test, semantic) in selected_sites.values() {
+                    check()?;
+                    let total = coverage.entry((path.clone(), test)).or_default();
+                    total.sites += 1;
+                    total.mapped += 1;
+                    total.semantic += usize::from(semantic);
+                }
+            } else {
+                for ((test, gates), row) in &found.coverage {
+                    let total = coverage
+                        .entry((path.clone(), *test || gated(gates)))
+                        .or_default();
+                    total.sites += row.sites;
+                    total.mapped += row.mapped;
+                    total.unresolved += row.unresolved;
+                    total.semantic += row.semantic;
+                }
             }
             for (identity, package) in self.external_packages.selected(source, &found.packages) {
                 match external_packages.get_mut(identity) {
@@ -2279,6 +2387,9 @@ impl ReferenceBase {
             let mut merged: BTreeMap<(&Target, bool), Vec<&EdgeSites>> = BTreeMap::new();
             for ((target, test, gates), edge) in &found.edges {
                 check()?;
+                if !target_selected(target) {
+                    continue;
+                }
                 merged
                     .entry((target, *test || gated(gates)))
                     .or_default()
@@ -2375,6 +2486,9 @@ impl ReferenceBase {
                 rows.push(edge);
             }
             for (site, reason) in &found.unresolved {
+                if destinations.is_some() {
+                    continue;
+                }
                 check()?;
                 unresolved.push(
                     json!({"source":identities[source],"site":site_json(site),"reason":reason}),
@@ -2397,7 +2511,7 @@ impl ReferenceBase {
         let partial_files: Vec<_> = self
             .partial_files
             .iter()
-            .filter(|file| sources.under(&file.path))
+            .filter(|file| checkout_partial_files || sources.under(&file.path))
             .collect();
         let bounds_limitation = syntax_bounds::limitation(partial_files.len());
         if !partial_files.is_empty() {
@@ -3287,3 +3401,188 @@ mod nested_workspace_tests;
 
 #[cfg(test)]
 mod read_pins_tests;
+
+#[test]
+fn explore_context_source_direction_deduplicates_unsampled_membership() {
+    let snapshot = parallel_tests::snapshot_of(&[
+        (
+            "source.js",
+            "import { a } from './a.js'; export function run() { a(); }\n",
+        ),
+        ("a.js", "export function a() {}\n"),
+        ("b.js", "export function b() {}\n"),
+    ]);
+    let mut base = resolve_all(&snapshot, &mut || Ok(())).unwrap();
+    let source = base
+        .identities
+        .iter()
+        .position(|identity| identity.path == "source.js")
+        .unwrap();
+    let targets: BTreeSet<_> = base
+        .identities
+        .iter()
+        .enumerate()
+        .filter(|(_, identity)| identity.path != "source.js")
+        .map(|(index, _)| Target::Native(index))
+        .collect();
+    let mut found = (*base.sources[source].take().unwrap()).clone();
+    let template = found
+        .edges
+        .values()
+        .flat_map(|edge| edge.calls.iter().chain(&edge.others))
+        .next()
+        .unwrap()
+        .clone();
+    found.edges.clear();
+    found.coverage.clear();
+    found.unresolved.clear();
+    found.mapped = 0;
+    found.semantic = 0;
+    let mut work = Work::new(10_000);
+    for ordinal in 0..61 {
+        let mut site = template.clone();
+        site.ordinal = ordinal;
+        site.role = Some(if ordinal % 3 == 0 {
+            "test"
+        } else {
+            "production"
+        });
+        record_site(
+            &mut found,
+            site,
+            SiteResolution {
+                targets: targets.clone(),
+                residual: (ordinal == 60).then_some("retained residual"),
+                ..SiteResolution::default()
+            },
+            1,
+            &mut work,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    }
+    found.shrink_to_fit();
+    base.sample_limit = 1;
+    base.sources[source] = Some(Arc::new(found));
+    let sources = BTreeSet::from(["source.js".into()]);
+    let members = BTreeSet::from(["a.js".into(), "b.js".into()]);
+    let incoming = base
+        .select_incoming(&sources, &members, &[], 1, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(
+        incoming.data["counts"]["mappedSites"], 61,
+        "multi-destination sites count once"
+    );
+    assert_eq!(incoming.data["counts"]["scannedDocuments"], 1);
+    assert_eq!(incoming.data["counts"]["semanticSites"], 0);
+    assert_eq!(incoming.data["counts"]["unresolvedSites"], 0);
+    assert!(incoming.data["unresolved"].as_array().unwrap().is_empty());
+    assert_eq!(incoming.data["production"].as_array().unwrap().len(), 2);
+    assert_eq!(incoming.data["tests"].as_array().unwrap().len(), 2);
+    assert_eq!(incoming.coverage[&("source.js".into(), false)].mapped, 40);
+    assert_eq!(incoming.coverage[&("source.js".into(), true)].mapped, 21);
+    for field in ["production", "tests"] {
+        for edge in incoming.data[field].as_array().unwrap() {
+            assert_eq!(edge["sites"].as_array().unwrap().len(), 1);
+            assert!(edge["omittedSites"].as_u64().unwrap() > 0);
+            assert_eq!(edge["source"]["path"], "source.js");
+        }
+    }
+    let empty = base
+        .select_incoming(&BTreeSet::new(), &members, &[], 1, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(empty.data["counts"]["mappedSites"], 0);
+    let one = base
+        .select_incoming(
+            &sources,
+            &BTreeSet::from(["a.js".into()]),
+            &[],
+            1,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(one.data["counts"]["mappedSites"], 61);
+    let canonical = base.canonical().unwrap();
+    Arc::make_mut(base.sources[source].as_mut().unwrap())
+        .edges
+        .values_mut()
+        .next()
+        .unwrap()
+        .membership[0]
+        .0 += 100;
+    assert_ne!(
+        base.canonical().unwrap(),
+        canonical,
+        "canonical comparison covers exact membership"
+    );
+}
+
+#[test]
+fn explore_context_source_direction_keeps_checkout_partial_files() {
+    let snapshot = parallel_tests::snapshot_of(&[
+        (
+            "source.js",
+            "import { a } from './a.js'; import {readFile} from 'node:fs'; a();\n",
+        ),
+        ("a.js", "export function a() {}\n"),
+    ]);
+    let mut base = resolve_all(&snapshot, &mut || Ok(())).unwrap();
+    let identity = base
+        .identities
+        .iter()
+        .find(|identity| identity.path == "a.js")
+        .unwrap();
+    base.partial_files.push(syntax_bounds::PartialFile {
+        source_set_id: identity.source_set_id.clone(),
+        language: identity.language.clone(),
+        path: "a.js".into(),
+        reason: "syntax_error",
+        range: crate::native_evidence::Range { start: 0, end: 1 },
+        subtrees: 1,
+    });
+    let sources = BTreeSet::from(["source.js".into()]);
+    let projected = base
+        .select_files(&sources, &[], 5, SiteRules::default(), &mut || Ok(()))
+        .unwrap();
+    assert_eq!(projected.data["partialFiles"].as_array().unwrap().len(), 1);
+    let incoming = base
+        .select_incoming(
+            &sources,
+            &BTreeSet::from(["a.js".into()]),
+            &[],
+            5,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        incoming.data["partialFiles"],
+        projected.data["partialFiles"]
+    );
+    assert!(
+        !projected.data["externalPackages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        incoming.data["externalPackages"], projected.data["externalPackages"],
+        "a selected source retains its structural package descriptors, not external incoming edges"
+    );
+    assert!(
+        incoming.data["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["target"]["path"] == "a.js")
+    );
+    let standalone = base
+        .select_where(&[], None, Some(&sources), &[], 5, &mut || Ok(()))
+        .unwrap();
+    assert!(
+        standalone.data["partialFiles"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "standalone file/prefix scope is unchanged"
+    );
+}
