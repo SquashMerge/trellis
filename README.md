@@ -207,6 +207,9 @@ Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.
 
+Rules check and explain support opt-in [compact evidence output](docs/rules-compact-output.md):
+use MCP `"compact": true` or CLI check `--format compact`; full JSON remains the default.
+
 The daemon watches and refreshes native evidence. Semantic evidence for all five languages comes
 from pinned producers run through `trellis producer`; a checkout can opt in to approved automatic
 re-runs (see the [quickstart](docs/quickstart.md#5-add-semantic-evidence)). Literal text search

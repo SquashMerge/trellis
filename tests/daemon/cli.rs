@@ -3739,6 +3739,27 @@ fn rules_check_denies_a_workspace_member_package() {
             && row["destination"]["package"] == "axum"),
         "{checked}"
     );
+    let compact = isolated_command(&home)
+        .args(["rules", "check", "--format", "compact", "--workspace"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(compact.status.code(), Some(1), "{compact:?}");
+    let compact: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    let mut expected = checked.clone();
+    trellis::rules::output::compact_evidence(&mut expected["payload"]);
+    assert_eq!(compact["payload"], expected["payload"]);
+    let evidence: Vec<_> = compact["payload"]["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|instance| instance["evidence"].as_array().into_iter().flatten())
+        .collect();
+    assert!(!evidence.is_empty());
+    for entry in evidence {
+        assert!(entry.get("provenanceId").is_none());
+        assert!(entry.get("revisionId").is_none());
+    }
     drop(daemon);
 }
 
