@@ -495,7 +495,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":45,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":48,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -821,8 +821,8 @@ fn call_tools_bound_the_explicit_semantic_producer() {
         }
     }
 }
-/// #528, #715: `compact` is an optional boolean on the call tools and on find and
-/// search (query and lookup-key find alike); other tools reject it.
+/// `compact` is an optional boolean on call, symbol and rules check/explain tools
+/// (query and lookup-key find alike); unsupported tools still reject it.
 #[test]
 fn compact_is_a_closed_boolean_on_the_call_and_symbol_tools() {
     let lookup = json!({"schemaVersion":1,"lookupKey":"src/a.rs::a"});
@@ -833,6 +833,8 @@ fn compact_is_a_closed_boolean_on_the_call_and_symbol_tools() {
         ("trellis_find_symbols", good("trellis_find_symbols")),
         ("trellis_find_symbols", lookup),
         ("trellis_search_symbols", good("trellis_search_symbols")),
+        ("trellis_rules_check", good("trellis_rules_check")),
+        ("trellis_rules_explain", good("trellis_rules_explain")),
     ] {
         let mut valid = base;
         for compact in [json!(true), json!(false)] {
