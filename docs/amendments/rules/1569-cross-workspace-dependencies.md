@@ -39,10 +39,12 @@ library root is not owned alone, the name is bound but unproved. A path through 
 unknown. It is never read as an external package (#1265: a path dependency is an in-repo
 crate), and one name bound to two identities is still `rust_dependency_conflict`.
 
-**An existing name is never taken away.** When the name an entry would bind across
-workspaces is already bound in that crate to another target, the entry binds nothing and
-every binding the crate has without it stays as it is. Cargo fails such a crate with
-`E0464`; the crate's other paths keep resolving as before.
+**New names are chosen together, and an existing name is never taken away.** In each crate, every cross-workspace entry is grouped by the name it would bind (its effective extern name: the key of a renamed entry, else the target's crate name) before any of them is bound.
+- If the crate binds that name without these entries (as under the roots amendment, a binary's own library included), that binding stays and the new entries bind nothing. A placeholder created by the same newly admitted entries is not an existing binding.
+- If every new entry for the name reaches the same proved library target, they bind it once.
+- If they reach two or more distinct proved targets, none of them binds, and a path through the name is unknown with `rust_dependency_conflict`.
+
+The result does not depend on the order of entries, manifests or tables. Cargo fails such a crate with `E0464`; the crate's other paths keep resolving as before. An unproved entry behaves as #1265 says.
 
 **No declared dependency, no resolution.** Nothing else binds a name across a workspace
 boundary.

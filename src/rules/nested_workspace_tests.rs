@@ -39,6 +39,46 @@ fn package(name: &str, tables: &str) -> String {
 const PROVED: &str = "[workspace]\n";
 const REFUSED: &str = "[workspace]\nmembers = [\"../srv\"]\n";
 
+#[test]
+fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
+    // Baseline first; slice 2 changes this to two references (import plus call).
+    let binds = false;
+    let outer = package("outer", "[dependencies]\nservice = { path = \"inner\" }\n");
+    let service = package("service", PROVED);
+    let shot = snapshot(&[
+        ("Cargo.toml", &outer),
+        ("src/main.rs", "fn main() { service::work(); }\n"),
+        ("inner/Cargo.toml", &service),
+        ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    let layers = "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n[layers.inner]\norder=2\npaths=['inner/**']\nproduction=false\n";
+    let access = "[[access_rules]]\nid='protect'\nselect=[{layer='inner'}]\nforbid_from=['src/**']\n";
+    let data = check(&format!("{layers}{access}"), &shot);
+    for rule in ["$layers", "$non_production", "protect"] {
+        let row = super::access_tests::row(&data, rule, "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["referenceCount"], if binds { 2 } else { 1 }, "{row}");
+        assert_eq!(row["kindCounts"]["import"], 1);
+        if binds { assert_eq!(row["kindCounts"]["call"], 1); }
+        if rule != "$layers" { assert_eq!(row["status"], "deviates"); }
+        let exception = format!("[[exceptions]]\nrule='{rule}'\ntarget={{language='rust',path='src/main.rs'}}\ndestination={{language='rust',path='inner/src/lib.rs'}}\nreason='Reviewed pair'\n");
+        let excepted = check(&format!("{layers}{access}{exception}"), &shot);
+        let row = super::access_tests::row(&excepted, rule, "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["exceptionReason"], "Reviewed pair", "{row}");
+    }
+    let within = "version=1\n[layers.all]\norder=1\npaths=['**']\n[[access_rules]]\nid='quiet'\nselect=[{layer='all'}]\nwithin='forbid_calls'\n";
+    let data = check(within, &shot);
+    assert_eq!(rows(&data, "instances", "quiet").len(), usize::from(binds));
+    if binds {
+        let row = super::access_tests::row(&data, "quiet", "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["referenceCount"], 1);
+        assert_eq!(row["status"], "deviates");
+        let exception = "[[exceptions]]\nrule='quiet'\ntarget={language='rust',path='src/main.rs'}\ndestination={language='rust',path='inner/src/lib.rs'}\nreason='Reviewed pair'\n";
+        let data = check(&format!("{within}{exception}"), &shot);
+        let row = super::access_tests::row(&data, "quiet", "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["exceptionReason"], "Reviewed pair");
+    }
+}
+
 const SERVER: &str = r#"
 const express = require("express");
 const app = express();

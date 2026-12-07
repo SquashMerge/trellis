@@ -193,6 +193,154 @@ const INNER_LIB: &str =
 const INNER_A: &str = "pub struct X;\n";
 const INNER_MAIN: &str = "fn main() { inner::run(); }\n";
 
+// Slice 2 baseline: these fixtures deliberately pin the unchanged resolver first.
+const CROSS_WORKSPACE_BINDS: bool = false;
+
+#[test]
+fn declared_cross_workspace_directions_and_renames() {
+    let outer = package("outer", "2021", "[dependencies]\nservice = { path = \"inner\", package = \"inner\" }\n");
+    let inner = package("inner", "2018", "[workspace]\n[dependencies]\nouter = { path = \"..\" }\npeer = { path = \"../peer\" }\n");
+    let peer = package("peer", "2024", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "pub fn top() {} fn test() { service::work(); }\n"),
+        ("inner/Cargo.toml", &inner),
+        ("inner/src/lib.rs", "pub fn work() { outer::top(); peer::work(); } pub(crate) fn hidden() {}\n"),
+        ("peer/Cargo.toml", &peer),
+        ("peer/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    for (source, spelling, destination) in [
+        ("src/lib.rs", "service::work", "inner/src/lib.rs"),
+        ("inner/src/lib.rs", "outer::top", "src/lib.rs"),
+        ("inner/src/lib.rs", "peer::work", "peer/src/lib.rs"),
+    ] {
+        if CROSS_WORKSPACE_BINDS {
+            assert!(lines.iter().any(|line| line.starts_with(&format!("edge {source} -> {destination} ")) && line.contains(spelling)), "{lines:#?}");
+        } else {
+            assert!(lines.contains(&format!("unknown {source} [{spelling}] rust_export_name_set_unknown")), "{lines:#?}");
+        }
+    }
+}
+
+#[test]
+fn new_cross_workspace_names_are_grouped_by_crate_name() {
+    let a = package("dep-a", "2021", "[workspace]\n[lib]\nname = \"clash\"\n");
+    let b = package("dep-b", "2021", "[workspace]\n[lib]\nname = \"clash\"\n");
+    let entries = ["dep-a = { path = \"a\" }\n", "dep-b = { path = \"b\" }\n"];
+    let mut previous = None;
+    for order in [[0, 1], [1, 0]] {
+        let outer = package("outer", "2021", &format!("[dependencies]\n{}{}", entries[order[0]], entries[order[1]]));
+        let lines = describe(&[
+            ("Cargo.toml", &outer),
+            ("src/lib.rs", "mod local; fn run() { clash::work(); local::work(); }\n"),
+            ("src/local.rs", "pub fn work() {}\n"),
+            ("a/Cargo.toml", &a), ("a/src/lib.rs", "pub fn work() {}\n"),
+            ("b/Cargo.toml", &b), ("b/src/lib.rs", "pub fn work() {}\n"),
+        ]);
+        let reason = if CROSS_WORKSPACE_BINDS { "rust_dependency_conflict" } else { "rust_export_name_set_unknown" };
+        assert!(lines.contains(&format!("unknown src/lib.rs [clash::work] {reason}")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line == "edge src/lib.rs -> src/local.rs [local::work]"));
+        if let Some(previous) = previous { assert_eq!(lines, previous); }
+        previous = Some(lines);
+    }
+}
+
+#[test]
+fn existing_member_name_survives_a_new_nested_candidate() {
+    let outer = package("outer", "2021", "[workspace]\nmembers = [\"a\"]\n[dependencies]\ndep-a = { path = \"a\" }\ndep-b = { path = \"b\" }\n");
+    let a = package("dep-a", "2021", "[lib]\nname = \"clash\"\n");
+    let b = package("dep-b", "2021", "[workspace]\n[lib]\nname = \"clash\"\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer), ("src/lib.rs", "fn run() { clash::own(); }\n"),
+        ("a/Cargo.toml", &a), ("a/src/lib.rs", "pub fn own() {}\n"),
+        ("b/Cargo.toml", &b), ("b/src/lib.rs", "pub fn other() {}\n"),
+    ]);
+    assert!(lines.iter().any(|line| line == "edge src/lib.rs -> a/src/lib.rs [clash::own | dep-a]"), "{lines:#?}");
+}
+
+#[test]
+fn repeated_cross_workspace_target_and_binary_own_library() {
+    let inner = package("service", "2021", "[workspace]\n");
+    let outer = package("outer", "2021", "[dependencies]\nservice = { path = \"inner\" }\n[target.'cfg(unix)'.dev-dependencies]\nservice = { path = \"inner\" }\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer), ("src/lib.rs", "fn run() { service::work(); }\n"),
+        ("inner/Cargo.toml", &inner), ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    assert_eq!(lines.iter().any(|line| line.starts_with("unknown src/lib.rs [service::work]")), !CROSS_WORKSPACE_BINDS, "{lines:#?}");
+    let outer = package("service", "2021", "[dependencies]\nservice = { path = \"inner\" }\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer), ("src/lib.rs", "pub fn own() {}\n"),
+        ("src/main.rs", "fn main() { service::own(); }\n"),
+        ("inner/Cargo.toml", &inner), ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    // Slice 1's placeholder suppresses the own-library binding; slice 2 must not.
+    assert_eq!(lines.iter().any(|line| line == "edge src/main.rs -> src/lib.rs [service::own]"), CROSS_WORKSPACE_BINDS, "{lines:#?}");
+}
+
+#[test]
+fn cross_workspace_unproved_targets_and_absent_declarations_stay_unknown() {
+    let outer = package("outer", "2021", "[dependencies]\nmissing = { path = \"missing\" }\nbroken = { path = \"broken\" }\nloose = { path = \"loose\" }\nshared = { path = \"shared\" }\nrefused = { path = \"refused\" }\n");
+    let loose = package("loose", "2021", "");
+    let shared = package("shared", "2021", "[workspace]\n");
+    let claimant = package("claimant", "2021", "[[test]]\nname = \"shared\"\npath = \"../shared/src/lib.rs\"\n");
+    let refused = package("refused", "2021", "[workspace]\nmembers = [\"../loose\"]\n");
+    let undeclared = package("undeclared", "2021", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "fn run() { missing::work(); broken::work(); loose::work(); shared::work(); refused::work(); undeclared::work(); }\n"),
+        ("missing/src/lib.rs", "pub fn work() {}\n"),
+        ("broken/Cargo.toml", "[package"),
+        ("broken/src/lib.rs", "pub fn work() {}\n"),
+        ("loose/Cargo.toml", &loose), ("loose/src/lib.rs", "pub fn work() {}\n"),
+        ("shared/Cargo.toml", &shared), ("shared/src/lib.rs", "pub fn work() {}\n"),
+        ("claimant/Cargo.toml", &claimant),
+        ("refused/Cargo.toml", &refused), ("refused/src/lib.rs", "pub fn work() {}\n"),
+        ("undeclared/Cargo.toml", &undeclared), ("undeclared/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    for name in ["missing", "broken", "loose", "shared", "refused", "undeclared"] {
+        assert!(lines.contains(&format!("unknown src/lib.rs [{name}::work] rust_export_name_set_unknown")), "{lines:#?}");
+    }
+    assert!(!lines.iter().any(|line| line.starts_with("edge src/lib.rs -> package ")));
+    assert!(lines.contains(&"site src/lib.rs missing -> rust_path_uncaptured".to_owned()));
+    assert!(lines.contains(&"site src/lib.rs broken -> rust_path_uncaptured".to_owned()));
+    for name in ["loose", "shared", "refused"] {
+        assert!(lines.contains(&format!("site src/lib.rs {name} -> {name}/src/lib.rs")));
+    }
+}
+
+#[test]
+fn cross_workspace_inheritance_uses_declaring_root_and_only_public_items() {
+    let root = "[workspace]\n[workspace.dependencies]\nservice = { path = \"wrong\" }\n";
+    let inner = "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\nservice = { path = \"../peer\", package = \"peer\" }\n";
+    let app = package("app", "2018", "[dev-dependencies]\nservice = { workspace = true }\n[target.'cfg(any())'.dependencies]\nbuild_only = { path = \"../../peer\", package = \"peer\" }\n[build-dependencies]\nno_bind = { path = \"../../peer\", package = \"peer\" }\n");
+    let peer = package("peer", "2021", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", root), ("src/lib.rs", ""),
+        ("inner/Cargo.toml", inner), ("inner/app/Cargo.toml", &app),
+        ("inner/app/src/lib.rs", "fn run() { service::work(); service::hidden(); build_only::work(); no_bind::work(); }\n"),
+        ("peer/Cargo.toml", &peer), ("peer/src/lib.rs", "pub fn work() {} pub(crate) fn hidden() {}\n"),
+    ]);
+    assert!(lines.contains(&"site inner/app/src/lib.rs service (test) -> peer/src/lib.rs".to_owned()));
+    assert_eq!(lines.iter().any(|line| line.starts_with("unknown inner/app/src/lib.rs [service::work]")), !CROSS_WORKSPACE_BINDS, "{lines:#?}");
+    assert_eq!(lines.iter().any(|line| line.starts_with("unknown inner/app/src/lib.rs [build_only::work]")), !CROSS_WORKSPACE_BINDS, "{lines:#?}");
+    for spelling in ["service::hidden", "no_bind::work"] {
+        assert!(lines.iter().any(|line| line.starts_with(&format!("unknown inner/app/src/lib.rs [{spelling}]"))), "{lines:#?}");
+    }
+}
+
+#[test]
+fn cross_workspace_package_identity_must_match_the_target_manifest() {
+    let outer = package("outer", "2021", "[dependencies]\nwrong = { path = \"inner\" }\nalias = { path = \"inner\", package = \"wrong\" }\n");
+    let inner = package("inner", "2021", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer), ("src/lib.rs", "fn run() { wrong::work(); alias::work(); }\n"),
+        ("inner/Cargo.toml", &inner), ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    for spelling in ["wrong::work", "alias::work"] {
+        assert!(lines.contains(&format!("unknown src/lib.rs [{spelling}] rust_export_name_set_unknown")), "{lines:#?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Proof: a disjoint nested root.
 // ---------------------------------------------------------------------------------------
