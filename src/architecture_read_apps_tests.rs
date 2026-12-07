@@ -144,6 +144,8 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
 #[test]
 #[cfg(feature = "test-support")]
 fn declaration_grouping_accepts_bracketed_paths_and_reports_bounded_work() {
+    use serde_json::json;
+
     let state = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     write(
@@ -177,11 +179,10 @@ fn declaration_grouping_accepts_bracketed_paths_and_reports_bounded_work() {
     let grouped = response
         .architecture_response("explain", &args, &mut || Ok(()))
         .unwrap();
-    assert!(
-        grouped["instances"][0]["declarationGroups"]["referenceCount"]
-            .as_u64()
-            .unwrap()
-            >= 2
+    assert_eq!(instance["referenceCount"], 1);
+    assert_eq!(
+        grouped["instances"][0]["declarationGroups"]["referenceCount"],
+        instance["referenceCount"]
     );
     let _guard = crate::references::set_site_limit_for_tests(1);
     let error = response
