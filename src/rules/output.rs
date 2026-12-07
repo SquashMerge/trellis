@@ -49,10 +49,9 @@ pub fn compact_evidence(value: &mut Value) {
                             let document = fields.get("document").cloned();
                             if let Some(caller) =
                                 fields.get_mut("caller").and_then(Value::as_object_mut)
+                                && caller.get("document") == document.as_ref()
                             {
-                                if caller.get("document") == document.as_ref() {
-                                    caller.remove("document");
-                                }
+                                caller.remove("document");
                             }
                             if fields.get("caller").is_some_and(|caller| !caller.is_null()) {
                                 fields.remove("owner");

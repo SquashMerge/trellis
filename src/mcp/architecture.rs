@@ -52,13 +52,12 @@ fn remove_syntax_id(schema: &mut Value) {
 fn compact_hint_schema(value: &mut Value) {
     match value {
         Value::Object(object) => {
-            if let Some(hint) = object.get_mut("nextCall") {
-                if let Some(properties) = hint
+            if let Some(hint) = object.get_mut("nextCall")
+                && let Some(properties) = hint
                     .pointer_mut("/properties/arguments/properties")
                     .and_then(Value::as_object_mut)
-                {
-                    properties.insert("compact".into(), json!({"type":"boolean"}));
-                }
+            {
+                properties.insert("compact".into(), json!({"type":"boolean"}));
             }
             for child in object.values_mut() {
                 compact_hint_schema(child);
@@ -1237,6 +1236,8 @@ fn capped_whole(id: &Value, name: &str, envelope: Value, modern: bool) -> Value 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn compact_rules_catalog_schemas_validate_full_and_projected_entries() {
         use std::io::Write;
@@ -1299,8 +1300,6 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    use super::*;
 
     /// #664: a rules answer whose evidence includes a producer binding is not syntax-only,
     /// even when sampling leaves that binding out; one with structural evidence only is.
@@ -2767,7 +2766,6 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
             let full_bytes = serde_json::to_vec(&full).unwrap().len();
             let compact_bytes = serde_json::to_vec(&compact).unwrap().len();
             assert!(compact_bytes < full_bytes);
-            println!("{name} 50-entry example: {full_bytes} -> {compact_bytes} bytes");
         }
     }
 
@@ -2828,6 +2826,27 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
                 );
             }
         }
+        // Compact check hints retain compact mode and are valid explain inputs.
+        let mut compact_payload = payload.clone();
+        next_call_context(
+            &mut compact_payload,
+            json!({"compact":true}).as_object().unwrap(),
+        );
+        let mut hint_count = 0;
+        for row in compact_payload["instances"].as_array().unwrap() {
+            if let Some(next) = row.get("nextCall") {
+                hint_count += 1;
+                assert_eq!(next["arguments"]["compact"], true);
+                assert!(
+                    super::super::tools::validate(
+                        "trellis_rules_explain",
+                        Some(&next["arguments"])
+                    )
+                    .is_ok()
+                );
+            }
+        }
+        assert!(hint_count > 0);
         assert!(payload["testOnly"][0].get("nextCall").is_none());
         // More than 50 evidence entries: the call asks for explain's most.
         let mut many = json!({"instances":[rule_instance(0, "unknown",

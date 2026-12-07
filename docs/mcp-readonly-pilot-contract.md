@@ -1083,7 +1083,7 @@ Input `{schemaVersion:1,workspace?:string,path:string,startLine:UInt,endLine:UIn
 
 ## Architecture references and reviewed rules (#129)
 
-See [proposed compact rules evidence amendment (#991)](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md).
+*Amended by [#991: compact rules evidence](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md) (proposed): check and explain accept `compact:true`, projecting evidence before byte fitting.*
 
 This additive surface leaves the six preceding tool inputs, outputs, evidence
 meaning, clipping rules and errors unchanged. The three new flat closed inputs are:
@@ -1093,6 +1093,8 @@ meaning, clipping rules and errors unchanged. The three new flat closed inputs a
 | `trellis_references` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,paths?:string[],limit?:UInt,offset?:UInt}` |
 | `trellis_rules_check` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,paths?:string[],limit?:UInt,offset?:UInt}` |
 | `trellis_rules_explain` | `{schemaVersion:1,workspace?:string,expectedBasis?:Basis,rule:string,target:Target,destination?:Destination,limit?:UInt,offset?:UInt}` |
+
+*Amended by [#991: compact rules evidence](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md) (proposed): `compact:true` fits pages after dropping per-entry proof fields.*
 
 *Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md): a fourth read-only rules tool compares two retained revisions; `toolVersion` 38.*
 *Amended by [#1376: `trellis_rules_for`, and a 253,952-byte catalog budget](amendments/mcp-readonly-pilot-contract/1376-rules-for.md): a fifth read-only rules tool says what governs each of 1 to 20 file paths before an edit; `toolVersion` 41.*

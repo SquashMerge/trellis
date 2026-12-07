@@ -1,7 +1,7 @@
 # Amendment (#991): compact rules evidence
 
 - **Issue:** [#991](https://github.com/SquashMerge/trellis/issues/991)
-- **Owner ruling:** [review requesting compact byte fitting and contract update](https://github.com/SquashMerge/trellis/pull/1568#pullrequestreview-6209507396)
+- **Owner ruling:** none; proposed
 - **Date:** 2026-12-06
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Architecture references and reviewed rules](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [CLI JSON](../../rules.md#cli-json)
@@ -21,10 +21,11 @@ empty and page boundaries can change. Concatenated membership, order, filters,
 counts and omittedEvidence remain unchanged. Compact nextCall hints include
 `compact:true` and their closed schema admits that field.
 
-Review measurements before this repair were 1,729 bytes full versus 949 projected
-for one semantic entry, and 245,823 modern / 245,766 legacy catalog frame bytes
-against the 253,952-byte cap. These are baseline measurements, not post-repair
-results. Regenerated fixture validation supplies the current catalog cap check;
-post-repair measured sizes must be recorded before review clearance. Full results
-can exceed the cap where 50 compact evidence entries fit. No universal 50-entry
-promise applies to arbitrary spellings and paths.
+Reviewer measurements at `4695befd`: one semantic entry is 1,910 bytes full
+versus 624 compact. Explain with 50 rows returns `response_too_large` in full
+mode and one 32,898-byte frame in compact mode. Check with 50 instances takes
+4 full pages versus 3 compact pages. The catalog frame is 245,980 bytes modern /
+245,923 legacy against the 253,952-byte cap (7,972 bytes modern headroom).
+These are measured examples, not a universal 50-entry promise for arbitrary
+spellings and paths. Updating describe's version constant from 45 to 48 does
+not change the serialized frame length.
