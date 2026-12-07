@@ -181,6 +181,7 @@ impl Store {
 }
 
 /// Verified raw source range from the one selected MCP read snapshot.
+#[derive(Clone)]
 pub struct McpSource {
     pub path: String,
     pub content_hash: String,
@@ -225,6 +226,18 @@ impl McpSelectedLines {
             }
         }
         Self { bytes, checkpoints }
+    }
+
+    fn line(&self, number: u64) -> Option<(usize, usize)> {
+        let index = self
+            .checkpoints
+            .partition_point(|&(_, line)| line < number)
+            .saturating_sub(1);
+        let (start, line) = self.checkpoints[index];
+        let skip = usize::try_from(number.checked_sub(line)?).ok()?;
+        mcp_lf_lines(&self.bytes[start..])
+            .nth(skip)
+            .map(|(from, to)| (start + from, start + to))
     }
 
     fn range(&self, range: &crate::native_records::Range) -> Result<Option<McpLines>> {
@@ -419,6 +432,7 @@ pub struct McpLines {
     pub end: u64,
 }
 
+#[derive(Clone)]
 pub struct McpItemSource {
     pub document: McpDocumentVersion,
     pub lines: Option<McpLines>,
@@ -797,6 +811,348 @@ pub struct McpFindWithLines {
     pub pin: IndexPin,
 }
 
+/// Frozen cached source. Loading validates the selected BLOB once; paging never reads again.
+pub struct McpSourceLines {
+    pub document: crate::native_records::DocumentKey,
+    pub content_hash: String,
+    pub pin: IndexPin,
+    source: McpSelectedLines,
+    total_lines: usize,
+    first_line: u64,
+}
+
+impl McpSourceLines {
+    pub fn total_lines(&self) -> usize {
+        self.total_lines
+    }
+
+    /// A complete LF-delimited line, with the standalone source guards and raw CRLF bytes.
+    pub fn line(&self, offset: usize) -> Result<McpSource> {
+        ensure!(offset < self.total_lines, SourceRangeRejected::LineAbsent);
+        let (byte_start, byte_end) = self
+            .source
+            .line(self.first_line + offset as u64)
+            .ok_or(SourceRangeRejected::LineAbsent)?;
+        ensure!(byte_end - byte_start <= 16384, SourceRangeRejected::ByteCap);
+        let text = std::str::from_utf8(&self.source.bytes[byte_start..byte_end])
+            .map_err(|_| SourceRangeRejected::NotUtf8)?
+            .to_owned();
+        Ok(McpSource {
+            path: self.document.path.clone(),
+            content_hash: self.content_hash.clone(),
+            start_line: self.first_line + offset as u64,
+            end_line: self.first_line + offset as u64,
+            byte_start,
+            byte_end,
+            text,
+            pin: self.pin,
+        })
+    }
+}
+
+impl EvidenceResponse {
+    /// Freeze aligned call semantics and own-document statuses for all potentially shown
+    /// evidence (including native hints). Retained projectors subsequently close this
+    /// inventory over the root, emitted calls and shown hints without another store read.
+    pub fn mcp_native_call_semantics<'c, 'd>(
+        &self,
+        producer: Option<&str>,
+        owner: &crate::native_records::DocumentKey,
+        calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
+        evidence_documents: impl IntoIterator<Item = &'d crate::native_records::DocumentKey>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpSemantic> {
+        check()?;
+        let selected = self.selected(None)?;
+        let mut semantic = self.mcp_call_semantics(producer, owner, calls)?;
+        let mut reader =
+            super::semantic_display::SemanticCalls::new(&self.db, &selected, producer)?;
+        reader.selection.relabel(&self.auto_run);
+        let mut known: BTreeSet<_> = semantic
+            .documents
+            .iter()
+            .map(|status| {
+                (
+                    status.producer_id.clone(),
+                    status.language.clone(),
+                    status.path.clone(),
+                )
+            })
+            .collect();
+        for document in evidence_documents {
+            check()?;
+            let Some(producer) = reader.selection.producer(&document.language) else {
+                continue;
+            };
+            let key = (
+                producer.to_owned(),
+                document.language.clone(),
+                document.path.clone(),
+            );
+            if !known.insert(key) {
+                continue;
+            }
+            if let Some(projection) = super::native_first::semantic_projection_for(
+                &self.db,
+                selected.pin,
+                producer,
+                &document.language,
+                &document.path,
+            )? {
+                semantic
+                    .documents
+                    .push(crate::model::DocumentSemanticStatus {
+                        producer_id: producer.to_owned(),
+                        language: document.language.clone(),
+                        path: document.path.clone(),
+                        projection,
+                    });
+            }
+        }
+        semantic.documents.sort_by(|a, b| {
+            (&a.language, &a.path, &a.producer_id).cmp(&(&b.language, &b.path, &b.producer_id))
+        });
+        check()?;
+        Ok(semantic)
+    }
+
+    /// Full indexed document identities, including files without measured declarations.
+    pub fn mcp_native_documents(
+        &self,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::native_records::DocumentKey>> {
+        let selected = self.selected(None)?;
+        ensure!(
+            expected.is_none_or(|pin| pin == selected.pin),
+            "revision conflict: expected basis differs from admitted head"
+        );
+        check()?;
+        let mut statement = self.db.prepare(
+            "SELECT s.id,m.language,m.path FROM revision_documents m
+             JOIN native_revisions r ON r.id=m.revision_id
+             JOIN native_source_sets s ON s.id=r.source_set_id
+             WHERE m.revision_id=?1 ORDER BY s.id,m.language,m.path",
+        )?;
+        let mut rows = statement.query([&selected.key])?;
+        let mut documents = Vec::new();
+        while let Some(row) = rows.next()? {
+            check()?;
+            let document = crate::native_records::DocumentKey {
+                source_set_id: row.get(0)?,
+                language: row.get(1)?,
+                path: row.get(2)?,
+            };
+            if crate::semantic_records::language_order(&document.language).is_none() {
+                return Err(
+                    self.corrupt_evidence("store_unavailable: invalid native coverage language")
+                );
+            }
+            documents.push(document);
+        }
+        Ok(documents)
+    }
+
+    /// Exhaustive literal matching, never a ranked search or a first-page uniqueness test.
+    pub fn mcp_resolve_native(
+        &self,
+        literal: &str,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpFindWithLines> {
+        let selected = self.selected(None)?;
+        ensure!(
+            expected.is_none_or(|pin| pin == selected.pin),
+            "revision conflict: expected basis differs from admitted head"
+        );
+        check()?;
+        let scope = self.mcp_find_scope(&selected, check)?;
+        let mut hits = BTreeSet::new();
+        let mut statement = self.db.prepare(
+            "SELECT v.id,d.syntax_id FROM native_version_declarations d
+             JOIN revision_documents m ON m.vid=d.vid AND m.revision_id=?1
+             JOIN document_versions v ON v.vid=d.vid
+             WHERE d.name=?2 OR d.lookup_key=?2 OR d.syntax_id=?3",
+        )?;
+        let mut rows = statement.query(params![
+            selected.key,
+            literal,
+            id_codec::encode_sid(literal)
+        ])?;
+        while let Some(row) = rows.next()? {
+            check()?;
+            hits.insert((
+                row.get::<_, String>(0)?,
+                id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
+            ));
+        }
+        for (version, document) in &scope.scopes {
+            check()?;
+            if !literal
+                .strip_prefix(&document.key.path)
+                .is_some_and(|suffix| suffix.starts_with("::"))
+            {
+                continue;
+            }
+            let keys = self.mcp_document_lookup_keys(&selected, document, None)?;
+            for (id, key) in keys.iter() {
+                check()?;
+                if key == literal {
+                    hits.insert((version.clone(), id.clone()));
+                }
+            }
+        }
+        let found = self.mcp_hydrate_find(&selected, &scope, hits, false, check)?;
+        self.mcp_find_lines(found, check)
+    }
+
+    /// All measured declarations of one full identity, optionally only true file children.
+    pub fn mcp_native_declarations(
+        &self,
+        document: &crate::native_records::DocumentKey,
+        top_level: bool,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpFindWithLines> {
+        self.mcp_native_declarations_in(
+            &BTreeSet::from([document.clone()]),
+            top_level,
+            expected,
+            check,
+        )
+    }
+
+    /// Batched file/member inventory: read the manifest once and hydrate each selected
+    /// document once, in full document-key then native range/identity order.
+    pub fn mcp_native_declarations_in(
+        &self,
+        documents: &BTreeSet<crate::native_records::DocumentKey>,
+        top_level: bool,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpFindWithLines> {
+        let selected = self.selected(None)?;
+        ensure!(
+            expected.is_none_or(|pin| pin == selected.pin),
+            "revision conflict: expected basis differs from admitted head"
+        );
+        check()?;
+        let scope = self.mcp_find_scope_in(&selected, Some(documents), check)?;
+        let mut hits = Vec::new();
+        let mut selected_documents: Vec<_> = scope
+            .scopes
+            .iter()
+            .filter(|(_, native)| documents.contains(&native.key))
+            .collect();
+        selected_documents.sort_by(|a, b| a.1.key.cmp(&b.1.key));
+        for (version, native) in selected_documents {
+            check()?;
+            let mut statement = self.db.prepare(
+                "SELECT syntax_id FROM native_version_declarations
+                 WHERE vid=?1 AND NOT(kind='module' AND name IS NULL AND owner_syntax_id IS NULL)
+                 AND (?2=0 OR owner_syntax_id IS NULL OR
+                   owner_syntax_id IN (SELECT syntax_id FROM native_version_declarations
+                     WHERE vid=?1 AND kind='module' AND name IS NULL AND owner_syntax_id IS NULL))
+                 ORDER BY start_byte,end_byte,syntax_id",
+            )?;
+            let mut rows = statement.query(params![native.vid, top_level])?;
+            while let Some(row) = rows.next()? {
+                check()?;
+                hits.push((
+                    version.clone(),
+                    id_codec::decode_sid(&row.get::<_, Vec<u8>>(0)?)?,
+                ));
+            }
+        }
+        let found = self.mcp_hydrate_find(&selected, &scope, hits, false, check)?;
+        self.mcp_find_lines(found, check)
+    }
+
+    /// Load only an included source; callers decide scope before invoking this method.
+    /// `range` is a measured byte range, expanded to complete source lines.
+    pub fn mcp_native_source_lines(
+        &self,
+        document: &crate::native_records::DocumentKey,
+        range: Option<&crate::native_records::Range>,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<McpSourceLines>> {
+        let selected = self.selected(None)?;
+        ensure!(
+            expected.is_none_or(|pin| pin == selected.pin),
+            "revision conflict: expected basis differs from admitted head"
+        );
+        check()?;
+        let Some(native) = v8_native_scope_for(&self.db, document, &selected)? else {
+            let declared: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM revision_documents m
+                 JOIN native_revisions r ON r.id=m.revision_id
+                 WHERE m.revision_id=?1 AND r.source_set_id=?2 AND m.language=?3 AND m.path=?4)",
+                params![
+                    selected.key,
+                    document.source_set_id,
+                    document.language,
+                    document.path
+                ],
+                |row| row.get(0),
+            )?;
+            if declared {
+                return Err(
+                    self.corrupt_evidence("store_unavailable: selected raw source version absent")
+                );
+            }
+            return Ok(None);
+        };
+        let (content_hash, length, bytes): (String, i64, Vec<u8>) = self
+            .db
+            .query_row(
+                "SELECT d.content_hash,d.byte_length,d.source_bytes
+             FROM revision_documents m JOIN document_versions d ON d.vid=m.vid
+             WHERE m.revision_id=?1 AND m.vid=?2 AND m.language=?3 AND m.path=?4
+               AND d.language=m.language AND d.path=m.path",
+                params![selected.key, native.vid, document.language, document.path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                self.corrupt_evidence("store_unavailable: selected raw source version absent")
+            })?;
+        use sha2::{Digest, Sha256};
+        if usize::try_from(length).ok() != Some(bytes.len())
+            || content_hash != hex::encode(Sha256::digest(&bytes))
+        {
+            return Err(self.corrupt_evidence(
+                "store_unavailable: selected raw source length or digest mismatch",
+            ));
+        }
+        let selected_lines = McpSelectedLines::new(bytes);
+        let bounds = range
+            .map(|range| selected_lines.range(range))
+            .transpose()?
+            .flatten();
+        let first_line = bounds.map_or(1, |lines| lines.start);
+        let mut total_lines = 0;
+        for (index, line) in mcp_lf_lines(&selected_lines.bytes).enumerate() {
+            check()?;
+            let number = index as u64 + 1;
+            if bounds.is_none_or(|bounds| number >= bounds.start && number <= bounds.end) {
+                ensure!(line.1 - line.0 <= 16384, SourceRangeRejected::ByteCap);
+                std::str::from_utf8(&selected_lines.bytes[line.0..line.1])
+                    .map_err(|_| SourceRangeRejected::NotUtf8)?;
+                total_lines += 1;
+            }
+        }
+        Ok(Some(McpSourceLines {
+            document: document.clone(),
+            content_hash,
+            pin: selected.pin,
+            source: selected_lines,
+            total_lines,
+            first_line,
+        }))
+    }
+}
+
 impl EvidenceResponse {
     pub fn mcp_find_with_lines(
         &self,
@@ -852,6 +1208,15 @@ impl EvidenceResponse {
         selected: &ReadRevision,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindScope> {
+        self.mcp_find_scope_in(selected, None, check)
+    }
+
+    fn mcp_find_scope_in(
+        &self,
+        selected: &ReadRevision,
+        documents: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpFindScope> {
         use crate::native_records::DocumentKey;
         // Include manifest rows without native declarations, including failed and unselected rows.
         let mut stmt = self.db.prepare(
@@ -874,6 +1239,9 @@ impl EvidenceResponse {
                 language: row.get(1)?,
                 path: row.get(2)?,
             };
+            if documents.is_some_and(|documents| !documents.contains(&key)) {
+                continue;
+            }
             let chosen: bool = row.get(3)?;
             let state: String = row.get(4)?;
             let Some(language) = crate::semantic_records::language_order(&key.language) else {
@@ -1116,6 +1484,7 @@ impl EvidenceResponse {
 }
 
 /// One selected native declaration with its complete required evidence closure.
+#[derive(Clone)]
 pub struct McpDeclaration {
     pub declaration: crate::native_records::Declaration,
     pub content_hash: String,
@@ -1218,6 +1587,7 @@ impl EvidenceResponse {
     }
 }
 
+#[derive(Clone)]
 pub struct McpDeclarationWithLines {
     pub selected: McpDeclaration,
     pub source: McpItemSource,
@@ -1257,6 +1627,7 @@ impl EvidenceResponse {
 }
 
 /// An outgoing call and its optional, independently verified lexical suggestions.
+#[derive(Clone)]
 pub struct McpOutgoingCall {
     pub call: crate::native_records::Call,
     pub content_hash: String,
@@ -1282,6 +1653,7 @@ pub struct McpOutgoing {
     pub has_more: bool,
 }
 
+#[derive(Clone)]
 pub struct McpOutgoingCallWithLines {
     pub selected: McpOutgoingCall,
     pub source: McpItemSource,
@@ -1289,6 +1661,7 @@ pub struct McpOutgoingCallWithLines {
     pub candidate_documents: Vec<McpDocumentVersion>,
 }
 
+#[derive(Clone)]
 pub struct McpOutgoingWithLines {
     pub owner: McpDeclarationWithLines,
     pub calls: Vec<McpOutgoingCallWithLines>,
@@ -1414,6 +1787,30 @@ impl EvidenceResponse {
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
     ) -> Result<Option<(McpOutgoing, usize)>> {
+        self.mcp_outgoing_policy(
+            symbol_id,
+            limit,
+            exclude_external,
+            expected,
+            hint_now,
+            required_deadline,
+            false,
+            &mut || Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_outgoing_policy(
+        &self,
+        symbol_id: &str,
+        limit: usize,
+        exclude_external: Option<Option<&str>>,
+        expected: Option<IndexPin>,
+        hint_now: &dyn Fn() -> std::time::Instant,
+        required_deadline: std::time::Instant,
+        deterministic: bool,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<(McpOutgoing, usize)>> {
         use crate::native_records::{DocumentKey, Provenance};
         let selected = self.selected(None)?;
         ensure!(
@@ -1439,6 +1836,7 @@ impl EvidenceResponse {
         }
         let mut measured = read_native_calls_v8(&self.db, &scope, Some(symbol_id))?;
         for call in &measured {
+            check()?;
             if !(call.owner_syntax_id == symbol_id
                 && *call.document == scope.key
                 && *call.revision_id == *scope.native_revision_id
@@ -1474,6 +1872,7 @@ impl EvidenceResponse {
         let has_more = measured.len() > limit;
         let mut calls = Vec::new();
         for call in measured.into_iter().take(limit) {
+            check()?;
             let (callee_text, callee_text_truncated) =
                 mcp_callee_text(&source.text, call.callee_range.as_ref())?;
             calls.push(McpOutgoingCall {
@@ -1494,7 +1893,11 @@ impl EvidenceResponse {
             .unwrap_or(required_deadline);
         let progress = OptionalHintProgress {
             now: hint_now,
-            end: (hint_now() + std::time::Duration::from_millis(1000)).min(required_hint_end),
+            end: if deterministic {
+                required_deadline
+            } else {
+                (hint_now() + std::time::Duration::from_millis(1000)).min(required_hint_end)
+            },
         };
         #[cfg(feature = "test-support")]
         crate::testing::phase_hook("outgoing_hint")?;
@@ -1515,6 +1918,7 @@ impl EvidenceResponse {
             ),
         >::new();
         for (item_index, item) in calls.iter_mut().enumerate() {
+            check()?;
             #[cfg(feature = "test-support")]
             if item_index == 1 {
                 crate::testing::phase_hook("outgoing_hint_item_1")?;
@@ -1574,6 +1978,7 @@ impl EvidenceResponse {
             let mut ranked = Vec::new();
             let mut timed_out = false;
             loop {
+                check()?;
                 if progress.expired() {
                     timed_out = true;
                     break;
@@ -1641,6 +2046,7 @@ impl EvidenceResponse {
             let mut candidates = BTreeMap::<String, McpOutgoingCandidate>::new();
             let mut unexamined = std::collections::BTreeSet::new();
             for (_, _, _, _, id, version, key) in ranked {
+                check()?;
                 if candidates.len() == 8 {
                     if !candidates.contains_key(&id) {
                         unexamined.insert(id);
@@ -1832,6 +2238,16 @@ impl EvidenceResponse {
             // Distinct eligible matches left unexamined once eight hints passed.
             item.omitted = Some(unexamined.len());
         }
+        check()?;
+        ensure!(
+            !deterministic || !progress.expired(),
+            "deadline_exceeded: native outgoing hints"
+        );
+        if deterministic && calls.iter().any(|call| call.omitted.is_none()) {
+            return Err(
+                self.corrupt_evidence("store_unavailable: incomplete native hint enumeration")
+            );
+        }
         Ok(Some((
             McpOutgoing {
                 owner,
@@ -1884,6 +2300,70 @@ impl EvidenceResponse {
         else {
             return Ok(None);
         };
+        self.mcp_outgoing_lines(
+            outgoing,
+            exclude_external.map(|_| external_omitted),
+            &mut || Ok(()),
+        )
+    }
+
+    /// Complete outgoing relation, with deterministic finite hint work and source-only scope.
+    /// Destination declarations and hints are deliberately not source-filtered.
+    pub fn mcp_native_outgoing(
+        &self,
+        symbol_id: &str,
+        expected: Option<IndexPin>,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        required_deadline: std::time::Instant,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<McpOutgoingWithLines>> {
+        check()?;
+        let Some(owner) = self.mcp_declaration(symbol_id, expected)? else {
+            return Ok(None);
+        };
+        let included = sources.is_none_or(|sources| sources.contains(&owner.declaration.document));
+        if !included {
+            ensure!(
+                std::time::Instant::now() < required_deadline,
+                "deadline_exceeded: native outgoing calls"
+            );
+            // Root closure needs raw line bounds, not decoded callee text or hint work.
+            let result = self.mcp_outgoing_lines(
+                McpOutgoing {
+                    owner,
+                    calls: Vec::new(),
+                    has_more: false,
+                },
+                None,
+                check,
+            )?;
+            check()?;
+            return Ok(result);
+        }
+        let Some((outgoing, _)) = self.mcp_outgoing_policy(
+            symbol_id,
+            usize::MAX - 1,
+            None,
+            expected,
+            &std::time::Instant::now,
+            required_deadline,
+            true,
+            check,
+        )?
+        else {
+            return Ok(None);
+        };
+        let result = self.mcp_outgoing_lines(outgoing, None, check)?;
+        check()?;
+        Ok(result)
+    }
+
+    fn mcp_outgoing_lines(
+        &self,
+        outgoing: McpOutgoing,
+        external_omitted: Option<usize>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<McpOutgoingWithLines>> {
         let selected = self.selected(Some(outgoing.owner.pin))?;
         let proof = outgoing
             .owner
@@ -1908,6 +2388,7 @@ impl EvidenceResponse {
             .calls
             .into_iter()
             .map(|call| {
+                check()?;
                 if !(call.call.document == outgoing.owner.declaration.document
                     && call.call.revision_id == outgoing.owner.declaration.revision_id
                     && call.call.provenance_id == outgoing.owner.declaration.provenance_id)
@@ -1951,12 +2432,13 @@ impl EvidenceResponse {
             },
             calls,
             has_more: outgoing.has_more,
-            external_omitted: exclude_external.map(|_| external_omitted),
+            external_omitted,
         }))
     }
 }
 
 /// Required syntax-tier reverse hits and their selected document evidence.
+#[derive(Clone)]
 pub struct McpIncomingCallWithLines {
     pub call: crate::native_records::Call,
     pub caller: crate::native_records::Declaration,
@@ -1967,6 +2449,7 @@ pub struct McpIncomingCallWithLines {
     pub provenance: crate::native_records::Provenance,
 }
 
+#[derive(Clone)]
 pub struct McpIncomingWithLines {
     pub selected: McpDeclarationWithLines,
     pub calls: Vec<McpIncomingCallWithLines>,
@@ -1979,6 +2462,24 @@ pub struct McpIncomingWithLines {
     /// another declaration, counted over the ranked callers scanned: those before the first
     /// kept caller beyond `limit`, or all of them when `has_more` is false.
     pub bound_elsewhere_omitted: u64,
+}
+
+/// Complete kept relation and the exclusion count at every ranked kept position.
+/// The final entry records the exhausted stream, including trailing excluded callers.
+pub struct McpNativeIncoming {
+    pub relation: McpIncomingWithLines,
+    pub excluded_before: Vec<u64>,
+}
+
+impl McpNativeIncoming {
+    /// #724's virtual scan includes the first kept caller beyond the requested page.
+    /// Frame fitting must not change the effective requested limit supplied here.
+    pub fn bound_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
+        self.excluded_before
+            .get(offset.saturating_add(limit).min(self.relation.calls.len()))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -2036,6 +2537,48 @@ impl EvidenceResponse {
         exclude: Option<Option<&str>>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
+        self.mcp_incoming_scan_scoped(symbol_id, limit, expected, exclude, None, None, check)
+    }
+
+    /// Complete incoming facts. Source filtering precedes exclusion and paging; name
+    /// ambiguity remains checkout-wide. `sources` contains full native document identities.
+    pub fn mcp_native_incoming(
+        &self,
+        symbol_id: &str,
+        expected: Option<IndexPin>,
+        producer: Option<&str>,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<McpNativeIncoming>> {
+        check()?;
+        let mut excluded_before = Vec::new();
+        Ok(self
+            .mcp_incoming_scan_scoped(
+                symbol_id,
+                usize::MAX - 1,
+                expected,
+                Some(producer),
+                sources,
+                Some(&mut excluded_before),
+                check,
+            )?
+            .map(|relation| McpNativeIncoming {
+                relation,
+                excluded_before,
+            }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_incoming_scan_scoped(
+        &self,
+        symbol_id: &str,
+        limit: usize,
+        expected: Option<IndexPin>,
+        exclude: Option<Option<&str>>,
+        sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
+        mut excluded_before: Option<&mut Vec<u64>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
         let selected = self.selected(None)?;
         ensure!(
@@ -2046,6 +2589,19 @@ impl EvidenceResponse {
             return Ok(None);
         };
         let selected_key = &owner.declaration.document;
+        let source_paths = sources
+            .map(|sources| {
+                sources
+                    .iter()
+                    .filter(|key| {
+                        key.source_set_id == selected_key.source_set_id
+                            && key.language == selected_key.language
+                    })
+                    .map(|key| &key.path)
+                    .collect::<Vec<_>>()
+            })
+            .map(|paths| serde_json::to_string(&paths))
+            .transpose()?;
         let mut scope_counts = [[0_u64; 5]; 5];
         let Some(language_index) = crate::semantic_records::language_order(&selected_key.language)
         else {
@@ -2058,6 +2614,7 @@ impl EvidenceResponse {
         let mut scopes = BTreeMap::new();
         let mut coverages = BTreeMap::new();
         for path in keys {
+            check()?;
             let key = DocumentKey {
                 source_set_id: selected_key.source_set_id.clone(),
                 language: selected_key.language.clone(),
@@ -2101,15 +2658,17 @@ impl EvidenceResponse {
                     .corrupt_evidence("store_unavailable: inconsistent incoming coverage tuple"));
             }
             let counts = &mut scope_counts[language_index];
-            if coverage.selected {
-                counts[0] += 1;
-                counts[match coverage.state.as_str() {
-                    "complete" => 1,
-                    "partial" => 2,
-                    _ => 3,
-                }] += 1;
-            } else {
-                counts[4] += 1;
+            if sources.is_none_or(|sources| sources.contains(&key)) {
+                if coverage.selected {
+                    counts[0] += 1;
+                    counts[match coverage.state.as_str() {
+                        "complete" => 1,
+                        "partial" => 2,
+                        _ => 3,
+                    }] += 1;
+                } else {
+                    counts[4] += 1;
+                }
             }
             coverages.insert(scope.version_id.clone(), coverage);
             scopes.insert(scope.version_id.clone(), scope);
@@ -2169,14 +2728,16 @@ impl EvidenceResponse {
                 "SELECT EXISTS(SELECT 1 FROM revision_documents m
                  JOIN native_version_calls c ON c.vid=m.vid
                  JOIN native_source_sets s ON s.id=?2
-                 WHERE m.revision_id=?1 AND m.language=?3
-                   AND c.callee_lookup_key=?4
-                   AND c.language<>m.language)",
+                  WHERE m.revision_id=?1 AND m.language=?3
+                    AND c.callee_lookup_key=?4
+                    AND (?5 IS NULL OR m.path IN (SELECT value FROM json_each(?5)))
+                    AND c.language<>m.language)",
                 params![
                     selected.key,
                     selected_key.source_set_id,
                     selected_key.language,
-                    lookup
+                    lookup,
+                    source_paths
                 ],
                 |r| r.get(0),
             )?;
@@ -2199,8 +2760,9 @@ impl EvidenceResponse {
                  JOIN document_versions v ON v.vid=c.vid
                  JOIN native_source_sets s ON s.id=?2
                  JOIN native_version_declarations d ON d.vid=c.vid AND d.syntax_id=c.owner_syntax_id
-                 WHERE c.language=?3 AND c.callee_lookup_key=?4
-                   AND m.language=c.language
+                  WHERE c.language=?3 AND c.callee_lookup_key=?4
+                    AND m.language=c.language
+                    AND (?8 IS NULL OR m.path IN (SELECT value FROM json_each(?8)))
                    AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
                  ORDER BY CASE d.role WHEN 'production' THEN 1 WHEN 'test' THEN 2 ELSE 0 END,
                    CASE WHEN m.path=?5 THEN 0
@@ -2220,11 +2782,12 @@ impl EvidenceResponse {
                 directory,
                 // Excluded callers do not fill the page, so an excluding scan reads the
                 // ranked rows until it has `limit + 1` kept callers.
-                if bindings.is_some() {
+                if bindings.is_some() || excluded_before.is_some() {
                     -1
                 } else {
                     i64::try_from(limit + 1)?
-                }
+                },
+                source_paths,
             ])?;
             let mut loaded = BTreeMap::new();
             // #724 review: rows are fetched one at a time, after the deadline check, and
@@ -2248,6 +2811,9 @@ impl EvidenceResponse {
                 let scope = scopes.get(&version).ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: incoming call scope absent")
                 })?;
+                if sources.is_some_and(|sources| !sources.contains(&scope.key)) {
+                    continue;
+                }
                 if !(scope.key.path == path
                     && matches!(coverages[&version].state.as_str(), "complete" | "partial"))
                 {
@@ -2331,6 +2897,9 @@ impl EvidenceResponse {
                     })?
                     .to_owned();
                 if calls.len() < limit {
+                    if let Some(counts) = excluded_before.as_mut() {
+                        counts.push(bound_elsewhere_omitted);
+                    }
                     calls.push(McpIncomingCallWithLines {
                         call: call.clone(),
                         caller: caller.clone(),
@@ -2346,6 +2915,9 @@ impl EvidenceResponse {
                     break;
                 }
             }
+        }
+        if let Some(counts) = excluded_before {
+            counts.push(bound_elsewhere_omitted);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
@@ -2559,6 +3131,474 @@ mod enriched_read_tests {
     use super::*;
     use crate::model::IndexOptions;
     use std::sync::{Arc, atomic::AtomicBool};
+
+    fn explore_fixture(
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, tempfile::TempDir, Store, IndexPin) {
+        let state = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = workspace.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let store = Store::open_for_tests(state.path(), workspace.path()).unwrap();
+        let (pin, _) = crate::index_coordinator::reconcile_workspace(
+            &store,
+            &IndexOptions::new(workspace.path().to_owned()),
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        (state, workspace, store, pin)
+    }
+
+    #[test]
+    fn explore_native_primitive_resolution_and_file_inventory_are_exhaustive() {
+        let repeated: String = (0..23)
+            .map(|i| format!("class C{i} {{ Target() {{}} }}\n"))
+            .collect();
+        let (_state, workspace, store, pin) = explore_fixture(&[
+            (
+                "src::part/a.js",
+                "class Box { Target() {} }\nfunction Top() { function Inner() {} }\n",
+            ),
+            ("src::part/b.js", "function Target() {}\n"),
+            ("src::part/many.js", &repeated),
+        ]);
+        let read = store.evidence_response().unwrap();
+        let documents = read
+            .mcp_native_documents(Some(pin), &mut || Ok(()))
+            .unwrap();
+        assert_eq!(documents.len(), 3);
+        let found = read
+            .mcp_resolve_native("Target", Some(pin), &mut || Ok(()))
+            .unwrap();
+        assert_eq!(found.symbols.len(), 25);
+        assert!(!found.has_more);
+        for symbol in &found.symbols {
+            for literal in [
+                symbol.symbol.declaration.syntax_id.as_str(),
+                symbol.source.stable_lookup_key.as_deref().unwrap(),
+            ] {
+                let exact = read
+                    .mcp_resolve_native(literal, Some(pin), &mut || Ok(()))
+                    .unwrap();
+                assert_eq!(exact.symbols.len(), 1, "{literal}");
+                assert_eq!(
+                    exact.symbols[0].symbol.declaration,
+                    symbol.symbol.declaration
+                );
+            }
+        }
+        assert!(
+            read.mcp_resolve_native("find Target please", Some(pin), &mut || Ok(()))
+                .unwrap()
+                .symbols
+                .is_empty()
+        );
+        let document = documents.iter().find(|d| d.path.ends_with("a.js")).unwrap();
+        let names = |top_level| {
+            read.mcp_native_declarations(document, top_level, Some(pin), &mut || Ok(()))
+                .unwrap()
+                .symbols
+                .into_iter()
+                .filter_map(|s| s.symbol.declaration.name)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            names(false),
+            ["Box", "Target", "Top", "Inner"].map(String::from).into()
+        );
+        assert_eq!(names(true), ["Box", "Top"].map(String::from).into());
+        assert_eq!(
+            read.mcp_native_declarations(document, true, Some(pin), &mut || Ok(()))
+                .unwrap()
+                .scope[3],
+            [1, 1, 0, 0, 0],
+        );
+        let batch = read
+            .mcp_native_declarations_in(
+                &documents.iter().cloned().collect(),
+                true,
+                Some(pin),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(batch.symbols.len(), 26);
+        assert_eq!(batch.scope[3], [3, 3, 0, 0, 0]);
+        assert!(batch.symbols.windows(2).all(|pair| {
+            pair[0].symbol.declaration.document <= pair[1].symbol.declaration.document
+        }));
+        std::fs::remove_file(workspace.path().join("src::part/a.js")).unwrap();
+        std::fs::write(workspace.path().join("unindexed.js"), "function New() {}").unwrap();
+        assert_eq!(
+            read.mcp_native_documents(Some(pin), &mut || Ok(()))
+                .unwrap(),
+            documents
+        );
+        assert_eq!(names(true), ["Box", "Top"].map(String::from).into());
+        let mut wrong = pin;
+        wrong.index_revision += 1;
+        assert!(
+            read.mcp_resolve_native("missing", Some(wrong), &mut || Ok(()))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("revision conflict")
+        );
+    }
+
+    #[test]
+    fn explore_native_scoped_relation_keeps_name_facts_roles_recursion_and_hint_destinations() {
+        let (_state, _workspace, store, pin) = explore_fixture(&[
+            ("target.js", "function Target() { Target(); }\n"),
+            ("elsewhere.js", "function Target() {}\n"),
+            ("src/in.js", "function Caller() { Target(); Target(); }\n"),
+            ("outside.js", "function Other() { Target(); }\n"),
+            (
+                "tests/caller.test.js",
+                "function TestCaller() { Target(); }\n",
+            ),
+            ("tests/target.test.js", "function Target() {}\n"),
+        ]);
+        let read = store.evidence_response().unwrap();
+        let documents = read
+            .mcp_native_documents(Some(pin), &mut || Ok(()))
+            .unwrap();
+        let target = read
+            .mcp_resolve_native("Target", Some(pin), &mut || Ok(()))
+            .unwrap()
+            .symbols
+            .into_iter()
+            .find(|s| s.symbol.declaration.document.path == "target.js")
+            .unwrap()
+            .symbol
+            .declaration
+            .syntax_id;
+        let caller = read
+            .mcp_resolve_native("Caller", Some(pin), &mut || Ok(()))
+            .unwrap()
+            .symbols
+            .remove(0)
+            .symbol
+            .declaration
+            .syntax_id;
+        let all = read
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.relation.calls.len(), 5);
+        assert!(
+            all.relation
+                .calls
+                .iter()
+                .any(|c| c.caller.syntax_id == target)
+        );
+        assert_eq!(
+            all.relation.calls.last().unwrap().caller.role,
+            crate::native_records::DeclarationRole::Test
+        );
+        let sources = documents
+            .into_iter()
+            .filter(|d| d.path == "src/in.js")
+            .collect();
+        let scoped = read
+            .mcp_native_incoming(&target, Some(pin), None, Some(&sources), &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.relation.calls.len(), 2);
+        assert_eq!(scoped.relation.same_name_declarations, 3);
+        assert_eq!(scoped.relation.scope[3], [1, 1, 0, 0, 0]);
+        assert!(!scoped.relation.has_more);
+        assert!(
+            scoped
+                .relation
+                .calls
+                .iter()
+                .all(|c| c.call.document.path == "src/in.js")
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outgoing = read
+            .mcp_native_outgoing(&caller, Some(pin), Some(&sources), deadline, &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(outgoing.calls.len(), 2);
+        let semantic = read
+            .mcp_native_call_semantics(
+                None,
+                &outgoing.owner.selected.declaration.document,
+                outgoing.calls.iter().map(|call| &call.selected.call),
+                outgoing.calls.iter().flat_map(|call| {
+                    call.candidate_documents
+                        .iter()
+                        .map(|version| &version.document)
+                }),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(semantic.calls.len(), outgoing.calls.len());
+        for call in &outgoing.calls {
+            assert_eq!(call.selected.candidates.len(), 2);
+            assert!(call.selected.candidates.iter().all(|hint| {
+                hint.declaration.document.path != "src/in.js"
+                    && hint.declaration.role == crate::native_records::DeclarationRole::Production
+            }));
+        }
+        assert!(
+            read.mcp_native_outgoing(&target, Some(pin), Some(&sources), deadline, &mut || Ok(()))
+                .unwrap()
+                .unwrap()
+                .calls
+                .is_empty()
+        );
+        let empty = BTreeSet::new();
+        let empty = read
+            .mcp_native_incoming(&target, Some(pin), None, Some(&empty), &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(empty.relation.calls.is_empty());
+        assert_eq!(empty.relation.same_name_declarations, 3);
+        assert_eq!(empty.relation.scope, [[0; 5]; 5]);
+        // A ranked kept/excluded stream: exclusions are not additive page counters.
+        let virtual_scan = McpNativeIncoming {
+            relation: scoped.relation,
+            excluded_before: vec![1, 3, 4],
+        };
+        assert_eq!(virtual_scan.bound_elsewhere_omitted(0, 1), 3);
+        assert_eq!(virtual_scan.bound_elsewhere_omitted(1, 1), 4);
+        assert_eq!(virtual_scan.bound_elsewhere_omitted(2, 50), 4);
+        let error = read
+            .mcp_native_incoming(&target, Some(pin), None, None, &mut || {
+                anyhow::bail!("deadline_exceeded: cancelled native read")
+            })
+            .err()
+            .unwrap();
+        assert!(error.to_string().starts_with("deadline_exceeded:"));
+    }
+
+    #[test]
+    fn explore_native_hint_policy_finishes_finite_work_without_optional_timeout() {
+        let mut files = vec![(
+            "owner.js".to_owned(),
+            "function Owner() { Target(); }\n".to_owned(),
+        )];
+        files.extend((0..12).map(|i| {
+            (
+                format!("target{i:02}.js"),
+                "function Target() {}\n".to_owned(),
+            )
+        }));
+        files.push((
+            "tests/target.test.js".into(),
+            "function Target() {}\n".into(),
+        ));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        let (_state, _workspace, store, pin) = explore_fixture(&files);
+        let read = store.evidence_response().unwrap();
+        let owner = read
+            .mcp_resolve_native("Owner", Some(pin), &mut || Ok(()))
+            .unwrap()
+            .symbols
+            .remove(0)
+            .symbol
+            .declaration
+            .syntax_id;
+        let start = std::time::Instant::now();
+        let run = |deterministic| {
+            let ticks = std::cell::Cell::new(0);
+            let clock = || {
+                let tick = ticks.get();
+                ticks.set(tick + 1);
+                start + std::time::Duration::from_secs(if tick < 5 { 0 } else { 2 })
+            };
+            read.mcp_outgoing_policy(
+                &owner,
+                50,
+                None,
+                Some(pin),
+                &clock,
+                start + std::time::Duration::from_secs(5),
+                deterministic,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap()
+            .0
+        };
+        assert_eq!(run(false).calls[0].omitted, None);
+        let deterministic = run(true);
+        assert_eq!(deterministic.calls[0].candidates.len(), 8);
+        assert_eq!(deterministic.calls[0].omitted, Some(4));
+        let paths = |facts: McpOutgoing| {
+            facts.calls[0]
+                .candidates
+                .iter()
+                .map(|hint| hint.declaration.document.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(run(true)), paths(deterministic));
+        assert!(
+            read.mcp_native_outgoing(&owner, Some(pin), None, start, &mut || Ok(()))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("deadline_exceeded")
+        );
+    }
+
+    #[test]
+    fn explore_native_source_ranges_are_cached_sparse_and_guarded() {
+        let prefix = "// prefix\n".repeat(257);
+        let text = format!("{prefix}function Target() {{\r\n  return 1;\r\n}}\r\n");
+        let (_state, workspace, store, pin) =
+            explore_fixture(&[("source.js", &text), ("empty.js", "")]);
+        let read = store.evidence_response().unwrap();
+        let found = read
+            .mcp_resolve_native("Target", Some(pin), &mut || Ok(()))
+            .unwrap();
+        let target = &found.symbols[0].symbol.declaration;
+        let source = read
+            .mcp_native_source_lines(
+                &target.document,
+                Some(&target.range),
+                Some(pin),
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.total_lines(), 3);
+        assert_eq!(source.line(0).unwrap().start_line, 258);
+        assert_eq!(source.line(0).unwrap().byte_start, prefix.len());
+        assert_eq!(source.line(2).unwrap().text, "}\r\n");
+        std::fs::write(workspace.path().join("source.js"), "changed on disk").unwrap();
+        assert_eq!(source.line(1).unwrap().text, "  return 1;\r\n");
+        let whole = read
+            .mcp_native_source_lines(&target.document, None, Some(pin), &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(whole.total_lines(), 260);
+        assert_eq!(whole.line(256).unwrap().text, "// prefix\n");
+        let empty = read
+            .mcp_native_documents(Some(pin), &mut || Ok(()))
+            .unwrap()
+            .into_iter()
+            .find(|d| d.path == "empty.js")
+            .unwrap();
+        assert_eq!(
+            read.mcp_native_source_lines(&empty, None, Some(pin), &mut || Ok(()))
+                .unwrap()
+                .unwrap()
+                .total_lines(),
+            0
+        );
+        let mut invalid = source;
+        invalid.source.bytes[prefix.len()] = 0xff;
+        assert_eq!(
+            invalid
+                .line(0)
+                .err()
+                .unwrap()
+                .downcast_ref::<SourceRangeRejected>(),
+            Some(&SourceRangeRejected::NotUtf8)
+        );
+        let huge = McpSourceLines {
+            document: empty,
+            content_hash: String::new(),
+            pin,
+            source: McpSelectedLines::new(vec![b'x'; 16385]),
+            first_line: 1,
+            total_lines: 1,
+        };
+        assert_eq!(
+            huge.line(0)
+                .err()
+                .unwrap()
+                .downcast_ref::<SourceRangeRejected>(),
+            Some(&SourceRangeRejected::ByteCap)
+        );
+    }
+
+    #[test]
+    fn explore_native_source_excluded_callees_do_not_decode_the_root_blob() {
+        use sha2::{Digest, Sha256};
+        let text = "function Owner() { Target(); }\n// x\n";
+        let (_state, _workspace, store, pin) = explore_fixture(&[("owner.js", text)]);
+        let read = store.evidence_response().unwrap();
+        let found = read
+            .mcp_resolve_native("Owner", Some(pin), &mut || Ok(()))
+            .unwrap();
+        let owner = found.symbols[0].symbol.declaration.clone();
+        read.finish(()).unwrap();
+        drop(read);
+        let mut bytes = text.as_bytes().to_vec();
+        let at = bytes.iter().rposition(|byte| *byte == b'x').unwrap();
+        bytes[at] = 0xff;
+        // Keep the cached BLOB's ordinary length/hash guards valid to reach UTF-8 decoding.
+        store.cache_write().unwrap().execute(
+            "UPDATE document_versions SET source_bytes=?1,content_hash=?2 WHERE path='owner.js'",
+            params![bytes, hex::encode(Sha256::digest(&bytes))],
+        ).unwrap();
+        let read = store.evidence_response().unwrap();
+        let empty = BTreeSet::new();
+        let outgoing = read
+            .mcp_native_outgoing(
+                &owner.syntax_id,
+                Some(pin),
+                Some(&empty),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(outgoing.calls.is_empty());
+        assert_eq!(outgoing.owner.selected.declaration.document, owner.document);
+        let error = read
+            .mcp_native_source_lines(&owner.document, None, Some(pin), &mut || Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<SourceRangeRejected>(),
+            Some(&SourceRangeRejected::NotUtf8)
+        );
+    }
+
+    #[test]
+    fn explore_native_source_lines_preserve_crlf() {
+        let state = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("source.js"),
+            "// é\r\nfunction Target() {}\n",
+        )
+        .unwrap();
+        let store = Store::open_for_tests(state.path(), workspace.path()).unwrap();
+        let (pin, _) = crate::index_coordinator::reconcile_workspace(
+            &store,
+            &IndexOptions::new(workspace.path().to_owned()),
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        let read = store.evidence_response().unwrap();
+        let document = read
+            .mcp_native_documents(Some(pin), &mut || Ok(()))
+            .unwrap()
+            .remove(0);
+        let source = read
+            .mcp_native_source_lines(&document, None, Some(pin), &mut || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.total_lines(), 2);
+        let first = source.line(0).unwrap();
+        assert_eq!(first.text, "// é\r\n");
+        assert_eq!((first.byte_start, first.byte_end), (0, 7));
+        assert_eq!(source.line(1).unwrap().start_line, 2);
+        assert!(source.line(2).is_err());
+    }
 
     #[test]
     fn corrupt_ranked_ids_mark_rebuild_in_outgoing_hints_and_incoming_calls() {

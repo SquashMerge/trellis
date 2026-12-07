@@ -64,6 +64,151 @@ pub(super) fn syntax_only() -> crate::store::McpSemantic {
     crate::store::McpSemantic::syntax_only(crate::graph_query::NO_PRODUCER_NOTE, 0)
 }
 
+#[test]
+fn explore_native_closure_outgoing_keeps_only_shown_hints_and_required_root() {
+    use super::native::{RetainedRows, outgoing_rows};
+    let mut call = required_call(false);
+    call.omitted = Some(3);
+    for index in 0..2 {
+        let mut target = owner();
+        let path = format!("outside/hint{index}.js");
+        std::sync::Arc::make_mut(&mut target.declaration.document).path = path.clone();
+        target.declaration.syntax_id = format!("hint-{index}");
+        target.declaration.provenance_id = format!("hint-proof-{index}").into();
+        target.coverage[0].document_path = path;
+        target.provenance[0].document = (*target.declaration.document).clone();
+        target.provenance[0].id = target.declaration.provenance_id.to_string();
+        call.candidates.push(McpOutgoingCandidate {
+            declaration: target.declaration,
+            coverage: target.coverage.remove(0),
+            provenance: target.provenance.remove(0),
+        });
+    }
+    let mut second = call.clone();
+    second.call.id = "second-call".into();
+    let facts = with_lines(McpOutgoing {
+        owner: owner(),
+        calls: vec![call, second],
+        has_more: false,
+    });
+    let pin = facts.owner.selected.pin;
+    let mut semantic = syntax_only();
+    semantic.documents = std::iter::once(&facts.owner.source.document)
+        .chain(facts.calls[0].candidate_documents.iter())
+        .map(|version| crate::model::DocumentSemanticStatus {
+            producer_id: "fixture".into(),
+            language: version.document.language.clone(),
+            path: version.document.path.clone(),
+            projection: crate::model::SemanticProjection {
+                current_pin: pin,
+                semantic_basis_pin: pin,
+                basis_native_revision_id: version.revision_id.clone(),
+                semantic_status: crate::model::SemanticStatus::CatchingUp,
+            },
+        })
+        .collect();
+    let page = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 1..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[1],
+    )
+    .unwrap();
+    assert_eq!(page.data["calls"][0]["callId"], "second-call");
+    assert_eq!(page.data["calls"][0]["nativeCandidates"]["omitted"], 4);
+    assert_eq!(page.data["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(page.data["provenance"].as_array().unwrap().len(), 2);
+    assert_eq!(page.data["semanticDocuments"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page.data["calls"][0]["nativeCandidates"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        page.data["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|doc| doc["document"]["path"] != "outside/hint1.js")
+    );
+    let empty = outgoing_rows(
+        &facts,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: 2..2,
+            compact: false,
+            local_closure: true,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(empty.data["documents"], json!([]));
+    assert_eq!(empty.data["semanticBases"], json!([]));
+    assert_eq!(empty.data["coverage"].as_array().unwrap().len(), 1);
+    assert_eq!(empty.data["provenance"].as_array().unwrap().len(), 1);
+    assert_eq!(empty.data["semanticDocuments"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn explore_native_closure_declarations_share_full_values_and_have_no_empty_page_evidence() {
+    let facts = with_lines(McpOutgoing {
+        owner: owner(),
+        calls: vec![],
+        has_more: false,
+    })
+    .owner;
+    let projected =
+        super::native::declaration_rows(&[&facts, &facts], &Default::default(), None).unwrap();
+    assert_eq!(projected.data["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(projected.data["provenance"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        projected.data["declarations"][0],
+        projected.data["declarations"][1]
+    );
+    let ordinary = declaration(
+        &json!(1),
+        facts,
+        &Default::default(),
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap();
+    for (field, value) in projected.data["declarations"][0].as_object().unwrap() {
+        assert_eq!(*value, ordinary["data"][field], "{field}");
+    }
+    let empty = super::native::declaration_rows(&[], &Default::default(), None).unwrap();
+    for field in ["declarations", "documents", "coverage", "provenance"] {
+        assert_eq!(empty.data[field], json!([]), "{field}");
+    }
+    assert_eq!(empty.labels["warnings"], json!([]));
+    assert_eq!(empty.labels["semanticStatus"], json!([]));
+    assert_eq!(empty.labels["partial"], false);
+    let mut scope = [[0; 5]; 5];
+    scope[3] = [1, 0, 1, 0, 0];
+    let incomplete =
+        super::native::declaration_rows(&[], &Default::default(), Some(&scope)).unwrap();
+    assert_eq!(incomplete.data["documents"], json!([]));
+    assert_eq!(incomplete.data["provenance"], json!([]));
+    assert_eq!(incomplete.labels["partial"], true);
+    assert_eq!(
+        incomplete.labels["warnings"][0]["code"],
+        "coverageIncomplete"
+    );
+    let excluded =
+        super::native::declaration_rows(&[], &Default::default(), Some(&[[0; 5]; 5])).unwrap();
+    assert_eq!(excluded.labels["warnings"], json!([]));
+    assert_eq!(excluded.labels["semanticStatus"], json!([]));
+}
+
 /// `src/a.ts` sorts before `src/b.js` by path bytes, so only the #22 language rank puts
 /// the JavaScript coverage row first.
 #[test]
