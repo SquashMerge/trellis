@@ -734,22 +734,24 @@ impl EvidenceResponse {
         };
         // Replay only the selected source, retaining the full snapshot for
         // resolution, module/layer assignment and destination identity.
-        let grouped_paths = if kind == "explain" && arguments["groupBy"] == "declaration" {
+        let grouped_files = if kind == "explain" && arguments["groupBy"] == "declaration" {
             arguments["target"]["path"]
                 .as_str()
-                .map(|path| vec![path.to_owned()])
+                .map(|path| BTreeSet::from([path.to_owned()]))
         } else {
             None
         };
         let references = crate::rules::project_for_rules(
             &config.into_iter().collect::<Vec<_>>(),
             &snapshot,
-            grouped_paths.as_deref().unwrap_or(&parsed.paths),
+            &parsed.paths,
             parsed.prefix.as_deref(),
-            assigned
-                .as_ref()
-                .filter(|_| kind == "references")
-                .map(|(_, _, files)| files),
+            grouped_files.as_ref().or_else(|| {
+                assigned
+                    .as_ref()
+                    .filter(|_| kind == "references")
+                    .map(|(_, _, files)| files)
+            }),
             &self.test_features(config),
             if kind == "explain" && arguments["groupBy"] == "declaration" {
                 crate::references::COMPLETE_EVIDENCE

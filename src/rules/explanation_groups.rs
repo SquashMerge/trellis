@@ -247,6 +247,7 @@ mod tests {
         )
         .unwrap();
         // Establish successful complete replay before reducing its site budget.
+        #[cfg(feature = "test-support")]
         {
             let _guard = crate::references::set_site_limit_for_tests(1);
             let error = crate::rules::project_for_rules(

@@ -140,6 +140,56 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
     }
 }
 
+// Exact source selection must not interpret route-directory brackets as globs.
+#[test]
+#[cfg(feature = "test-support")]
+fn declaration_grouping_accepts_bracketed_paths_and_reports_bounded_work() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "web/app/[id]/page.js",
+        "import { query } from '../../db.js';\nexport function page() { query(); query(); }\n",
+    );
+    write(root.path(), "web/db.js", "export function query() {}\n");
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.web]\norder=2\npaths=['web/app/**']\n[layers.db]\norder=1\npaths=['web/db.js']\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let instance = checked["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$layers"
+                && row["target"]["path"] == "web/app/[id]/page.js"
+                && row["destination"]["path"] == "web/db.js"
+        })
+        .expect("fixture must reach the selected rule instance");
+    let args = json!({"rule":"$layers", "target":instance["target"],
+        "destination":instance["destination"], "groupBy":"declaration"});
+    let grouped = response
+        .architecture_response("explain", &args, &mut || Ok(()))
+        .unwrap();
+    assert!(
+        grouped["instances"][0]["declarationGroups"]["referenceCount"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    let _guard = crate::references::set_site_limit_for_tests(1);
+    let error = response
+        .architecture_response("explain", &args, &mut || Ok(()))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("bounded_work"), "{error:#}");
+}
+
 fn validate_declaration_group_schema(row: &serde_json::Value) {
     use std::io::Write;
     use std::process::{Command, Stdio};
