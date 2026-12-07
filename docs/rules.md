@@ -1501,13 +1501,16 @@ incorrectly successful evaluation. SARIF is deferred.
 
 ## CLI JSON
 
+*Amended by [#991: compact rules evidence](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md) (proposed): `rules check --format compact` omits per-entry proofs; JSON remains full.*
+
 ```sh
 trellis references --workspace /absolute/checkout --path 'src/web/**' --limit 5
 trellis rules check --format json --workspace /absolute/checkout --path 'src/web/**'
 ```
 
 Both are read-only daemon operations; JSON is the references default and `json`
-is the only check format. Repeat `--path` for source globs. Omit it to check all
+is the default check format; `compact` omits per-entry proof fields. Repeat
+`--path` for source globs. Omit it to check all
 sources. Use `--pin GENERATION:REVISION` for a complete generation UUID and numeric
 revision, never a bare revision. MCP uses the object pair instead. CLI references
 defaults to 5 sample sites per edge; MCP references and the prompt use the same default. Both accept

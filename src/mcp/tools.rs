@@ -324,6 +324,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
     ToolSpec {
         name: "trellis_rules_check",
         fields: &[
+            "compact",
             "schemaVersion",
             "workspace",
             "expectedBasis",
@@ -340,6 +341,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
     ToolSpec {
         name: "trellis_rules_explain",
         fields: &[
+            "compact",
             "schemaVersion",
             "workspace",
             "expectedBasis",

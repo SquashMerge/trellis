@@ -22,6 +22,7 @@ mod evaluate;
 mod explanation_groups;
 mod glob_language;
 mod inheritance;
+pub mod output;
 mod parse;
 mod patch;
 mod rules_for;

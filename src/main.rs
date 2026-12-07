@@ -343,7 +343,8 @@ struct RulesForArgs {
 struct RulesCheckArgs {
     #[command(flatten)]
     workspace: WorkspaceArgs,
-    #[arg(long, default_value = "json", value_parser = ["json"])]
+    /// JSON with full evidence (default), or compact evidence without per-entry proofs.
+    #[arg(long, default_value = "json", value_parser = ["json", "compact"])]
     format: String,
     /// Full index generation:revision pair; omitted means the admitted head.
     #[arg(long)]
