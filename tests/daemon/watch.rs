@@ -1046,6 +1046,152 @@ fn ingress_filters_only_certain_excluded_noise_before_debounce() {
 }
 
 #[test]
+fn transient_build_output_during_capture_does_not_hide_concurrent_source() {
+    use notify::{
+        Event, EventKind,
+        event::{CreateKind, ModifyKind, RemoveKind},
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    for dir in ["target", "dist"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("ignored.js"), "function ignored() {}\n").unwrap();
+    }
+    let source = root.join("a.js");
+    fs::write(&source, "function before() {}\n").unwrap();
+    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    let before = store.status().unwrap().revision;
+    let published = work
+        .reconcile_due_observed(&store, &owner, &options, &cancel, true, |capture, watch| {
+            assert_eq!(capture.files.len(), 1);
+            for dir in ["target", "dist"] {
+                let path = root.join(dir).join("gone.js");
+                fs::write(&path, "function transient() {}\n").unwrap();
+                fs::remove_file(&path).unwrap();
+                for kind in [
+                    EventKind::Create(CreateKind::File),
+                    EventKind::Remove(RemoveKind::File),
+                ] {
+                    watch.submit_event(Ok(Event::new(kind).add_path(path.clone())));
+                }
+            }
+            assert!(!watch.accepted_unacked(), "output raised inventory intent");
+            fs::write(&source, "function after() {}\n").unwrap();
+            watch.submit_event(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(source.clone())
+            ));
+            assert!(watch.accepted_unacked(), "source intent was lost");
+        })
+        .unwrap();
+    assert!(
+        !published,
+        "the concurrent source must invalidate the capture"
+    );
+    assert_eq!(store.status().unwrap().revision, before);
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert_eq!(
+        store.source_at("a.js", None).unwrap().unwrap().1.text,
+        "function after() {}\n"
+    );
+    assert!(
+        store
+            .source_at("target/ignored.js", None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.source_at("dist/ignored.js", None).unwrap().is_none());
+}
+
+#[test]
+fn build_output_filter_preserves_ignore_changes_and_source_renames() {
+    use notify::{
+        Event, EventKind,
+        event::{ModifyKind, RenameMode},
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    for dir in [
+        "target",
+        "dist",
+        "src/main/java/target",
+        "src/test/java/dist",
+        "src/testFixtures/java/build",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("Example.java"), "class Example {}\n").unwrap();
+    }
+    fs::write(root.join(".gitignore"), "!target/\n!dist/\n").unwrap();
+    // Nested rules and negations apply in the Java exception, unlike root output.
+    fs::write(root.join("src/.gitignore"), "*.java\n").unwrap();
+    let nested_ignore = root.join("src/main/java/.gitignore");
+    fs::write(&nested_ignore, "!target/\n!target/Example.java\n").unwrap();
+    let store = Store::open_for_tests(state.path(), root).unwrap();
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    let included = |path: &str| store.source_at(path, None).unwrap().is_some();
+    assert!(!included("target/Example.java"));
+    assert!(!included("dist/Example.java"));
+    assert!(included("src/main/java/target/Example.java"));
+    assert!(!included("src/test/java/dist/Example.java"));
+    assert!(!included("src/testFixtures/java/build/Example.java"));
+
+    fs::write(&nested_ignore, "").unwrap();
+    work.submit_watch_event_for_tests(Ok(
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(nested_ignore.clone())
+    ));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(!included("src/main/java/target/Example.java"));
+    fs::write(&nested_ignore, "!target/\n!target/Example.java\n").unwrap();
+    work.submit_watch_event_for_tests(Ok(
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(nested_ignore)
+    ));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(included("src/main/java/target/Example.java"));
+
+    // Moves in either direction must re-inventory both the admitted source
+    // endpoint and the excluded endpoint, including the one that vanished.
+    let source = root.join("moved.java");
+    let output = root.join("target/Example.java");
+    fs::rename(&output, &source).unwrap();
+    let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+    work.submit_watch_event_for_tests(Ok(Event::new(renamed)
+        .add_path(output.clone())
+        .add_path(source.clone())));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(included("moved.java"));
+    fs::rename(&source, &output).unwrap();
+    work.submit_watch_event_for_tests(Ok(Event::new(renamed).add_path(source).add_path(output)));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(!included("moved.java"));
+    assert!(!included("target/Example.java"));
+}
+
+#[test]
 fn excluded_unselected_artifact_does_not_schedule_native_work() {
     use notify::{
         Event, EventKind,
