@@ -129,7 +129,8 @@ nothing when nothing changed. It adds no MCP tool and changes no `toolVersion`; 
   with no baseline (`no_baseline`). A turn longer than the 15-minute retention of a superseded
   revision ends `baseline_released`; part 3 of #1375 keeps the turn start's rules result
   instead. Subagents in the same checkout are covered by the main agent's `Stop`;
-  `SubagentStart`/`SubagentStop` are part 3.
+  `SubagentStart`/`SubagentStop` are part 3. Part 3: [a hook turn borrows its start's
+  result](../architecture-view/1375-borrowed-turn-base.md), which supersedes both sentences.
 - **Install.** `trellis install --hooks grade` registers the two handlers; see
   [install writes the grade hook](../local-topology/1375-grade-hook-install.md). The
   [quickstart](../../quickstart.md#grade-each-turn) also documents them by hand.

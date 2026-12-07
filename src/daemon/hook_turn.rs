@@ -11,12 +11,21 @@
 //! Baselines live in memory only, beside #1463's hook sessions and with their bounds: one
 //! expires [`BASELINE_IDLE`] after it was last used (the daemon's lifecycle owner sweeps them at
 //! its deadlines), beyond [`MAX_BASELINES`] the one used least recently is evicted, and a daemon
-//! restart loses them all. A baseline holds only the turn's index pin (PR 1 of #1375), so a turn
-//! whose start revision the index released is `baseline_released`.
+//! restart loses them all. A baseline holds the turn's index pin and, when the Architecture
+//! owner had it within begin's bound, the turn start's result itself (part 3 of #1375): a
+//! borrowed `Arc` that outlives the owner's eviction, so a turn longer than the index's
+//! retention is still graded. At most [`MAX_BORROWED`] distinct results are borrowed across the
+//! daemon; past them a baseline keeps the pin only, and a turn whose start revision the index
+//! released is then `baseline_released`.
+//!
+//! Claude Code's `SubagentStart` and `SubagentStop` are a subagent's begin and grade, keyed by
+//! its `agent_id`, and the report goes to the subagent.
+use crate::architecture_core::ArchitectureCore;
 use crate::model::IndexPin;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The most hook input the CLI reads: the bound install uses for client files. A Stop input
@@ -39,6 +48,11 @@ pub const REPLY_MARGIN: Duration = Duration::from_millis(250);
 pub const DIFF_RESERVE: Duration = Duration::from_secs(1);
 /// Turn baselines the daemon keeps, across all checkouts.
 pub const MAX_BASELINES: usize = 32;
+/// Distinct turn-start results the baselines borrow, across all checkouts (#1375 Q4).
+pub const MAX_BORROWED: usize = 4;
+/// Of begin's bound, what the daemon keeps for recording the baseline once it stops waiting for
+/// the Architecture owner's result.
+pub const BORROW_RESERVE: Duration = Duration::from_millis(250);
 /// A baseline nobody used for this long is dropped.
 pub const BASELINE_IDLE: Duration = Duration::from_secs(60 * 60);
 /// The most distinct results one turn reports; past them every result is a repeat.
@@ -72,11 +86,16 @@ impl Phase {
     /// The phase of a client hook event, for the events this command handles.
     pub fn of_event(event: &str) -> Option<Self> {
         match event {
-            "UserPromptSubmit" => Some(Self::Begin),
-            "Stop" => Some(Self::Grade),
+            "UserPromptSubmit" | "SubagentStart" => Some(Self::Begin),
+            "Stop" | "SubagentStop" => Some(Self::Grade),
             _ => None,
         }
     }
+}
+
+/// Whether a hook event is a subagent's own start or stop.
+pub fn subagent_event(event: &str) -> bool {
+    matches!(event, "SubagentStart" | "SubagentStop")
 }
 
 /// The client whose hook runs the command, which decides the output envelope.
@@ -172,6 +191,29 @@ pub fn read_input(input: impl std::io::Read) -> Option<HookInput> {
         agent,
         cwd,
         stop_hook_active,
+    })
+}
+
+/// The `hook_turn` arguments of a hook input under the client bound `wait` (begin's is
+/// [`BEGIN_BOUND`]), or `None` for `invalid_input`: an event this command does not handle, or a
+/// subagent event without an `agent_id` or from a client other than Claude Code. A subagent's
+/// turn is the subagent itself: it is keyed by its `agent_id`, unique per subagent, and carries
+/// no turn ID, because the parent's `prompt_id` can change while a background subagent runs.
+pub fn turn_args(input: &HookInput, client: Client, wait: Duration) -> Option<TurnArgs> {
+    let phase = Phase::of_event(&input.event)?;
+    let subagent = subagent_event(&input.event);
+    if subagent && (client != Client::Claude || input.agent.is_none()) {
+        return None;
+    }
+    Some(TurnArgs {
+        phase,
+        session: input.session.clone(),
+        turn: if subagent { None } else { input.turn.clone() },
+        agent: input.agent.clone(),
+        wait: match phase {
+            Phase::Begin => BEGIN_BOUND,
+            Phase::Grade => wait,
+        },
     })
 }
 
@@ -374,6 +416,26 @@ pub struct TurnKey {
     pub checkout: String,
 }
 
+/// A turn start's Architecture result, borrowed from the owner: holding it keeps it alive
+/// after the owner evicts it ("One computation per revision"). Two are equal when they are the
+/// same result.
+#[derive(Clone)]
+pub(crate) struct Borrowed(pub(crate) Arc<ArchitectureCore>);
+
+impl std::fmt::Debug for Borrowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Borrowed").field(&self.0.pin).finish()
+    }
+}
+
+impl PartialEq for Borrowed {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Borrowed {}
+
 /// One turn's baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Baseline {
@@ -386,6 +448,8 @@ pub struct Baseline {
     pub pin: IndexPin,
     /// The rules file's content hash at the turn's start, if it had one.
     pub rules_hash: Option<String>,
+    /// The turn start's result, when begin borrowed one.
+    pub(crate) borrowed: Option<Borrowed>,
     /// The digests of the results reported this turn, at most [`MAX_REPORTED`].
     pub reported: Vec<String>,
 }
@@ -438,33 +502,61 @@ impl TurnBaselines {
         self.tickets
     }
 
-    /// Record `key`'s baseline for `turn` at `now`, for the begin that took `ticket`. False, and
-    /// nothing recorded, when a later begin started meanwhile or the key was dropped.
-    pub fn begin(
+    /// Record `key`'s baseline for `turn` at `now`, for the begin that took `ticket`, with the
+    /// turn start's `borrowed` result unless that would make more than [`MAX_BORROWED`] distinct
+    /// results borrowed. `None`, and nothing recorded, when a later begin started meanwhile or
+    /// the key was dropped; otherwise whether the baseline kept the result.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin(
         &mut self,
         key: &TurnKey,
         ticket: u64,
         turn: Option<String>,
         pin: IndexPin,
         rules_hash: Option<String>,
+        borrowed: Option<Borrowed>,
         now: Instant,
-    ) -> bool {
-        let Some(entry) = self
-            .entries
-            .get_mut(key)
-            .filter(|entry| entry.ticket == ticket)
-        else {
-            return false;
-        };
+    ) -> Option<bool> {
+        if self.entries.get(key)?.ticket != ticket {
+            return None;
+        }
+        // Sessions at the same result share it, at no cost.
+        let borrowed = borrowed.filter(|borrowed| {
+            let held = self.borrowed();
+            held.contains(&borrowed) || held.len() < MAX_BORROWED
+        });
+        let entry = self.entries.get_mut(key)?;
+        let kept = borrowed.is_some();
         entry.baseline = Some(Baseline {
             ticket,
             turn,
             pin,
             rules_hash,
+            borrowed,
             reported: Vec::new(),
         });
         entry.last_used = now;
-        true
+        Some(kept)
+    }
+
+    /// The distinct results the baselines borrow.
+    fn borrowed(&self) -> Vec<&Borrowed> {
+        let mut held: Vec<&Borrowed> = Vec::new();
+        for borrowed in self
+            .entries
+            .values()
+            .filter_map(|entry| entry.baseline.as_ref()?.borrowed.as_ref())
+        {
+            if !held.contains(&borrowed) {
+                held.push(borrowed);
+            }
+        }
+        held
+    }
+
+    /// How many distinct results the baselines borrow.
+    pub fn borrowed_results(&self) -> usize {
+        self.borrowed().len()
     }
 
     /// `key`'s baseline when it was recorded for `turn`, which marks it used and graded at

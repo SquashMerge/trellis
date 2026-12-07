@@ -471,9 +471,28 @@ impl InProcess {
         turn: Option<&str>,
         wait: Duration,
     ) -> tokio::task::JoinHandle<(Value, Duration)> {
+        self.spawn_turn_as("s", phase, turn, wait)
+    }
+
+    /// One `hook_turn` of `session`'s turn `turn` within `wait`, as [`Self::turn`].
+    async fn turn_as(&self, session: &str, phase: Phase, turn: &str, wait: Duration) -> Value {
+        self.spawn_turn_as(session, phase, Some(turn), wait)
+            .await
+            .unwrap()
+            .0
+    }
+
+    /// [`Self::spawn_turn`] for `session`.
+    fn spawn_turn_as(
+        &self,
+        session: &str,
+        phase: Phase,
+        turn: Option<&str>,
+        wait: Duration,
+    ) -> tokio::task::JoinHandle<(Value, Duration)> {
         let args = TurnArgs {
             phase,
-            session: "s".into(),
+            session: session.into(),
             turn: turn.map(str::to_owned),
             agent: None,
             wait,
@@ -524,6 +543,19 @@ impl InProcess {
         self.begin_of(Some(turn)).await
     }
 
+    /// `session`'s begin of turn `turn`: the turn start, and whether its baseline borrowed the
+    /// start's result (part 3).
+    async fn begin_as(&self, session: &str, turn: &str) -> (IndexPin, bool) {
+        let outcome = self
+            .turn_as(session, Phase::Begin, turn, Duration::from_secs(2))
+            .await;
+        assert_eq!(outcome["outcome"], "recorded", "{outcome}");
+        let pin = serde_json::from_value(json!({"indexGeneration": outcome["indexGeneration"],
+            "indexRevision": outcome["indexRevision"]}))
+        .unwrap();
+        (pin, outcome["borrowed"].as_bool().unwrap())
+    }
+
     async fn begin_of(&self, turn: Option<&str>) -> IndexPin {
         let (outcome, _) = self
             .turn_of(Phase::Begin, turn, Duration::from_secs(2))
@@ -531,6 +563,97 @@ impl InProcess {
         assert_eq!(outcome["outcome"], "recorded", "{outcome}");
         serde_json::from_value(json!({"indexGeneration": outcome["indexGeneration"],
             "indexRevision": outcome["indexRevision"]}))
+        .unwrap()
+    }
+
+    /// Begin turn `turn` at a new head whose result the Architecture owner is held building:
+    /// begin waits for it within its bound, then records the pin only. The owner is released
+    /// once begin returns.
+    async fn begin_pin_only(&self, turn: &str) -> IndexPin {
+        let hold = OwnerHold::at(&self.runtime, "architecture_build_started");
+        self.publish(&[("src/peer.rs", "pub fn side() { let _start = 1; }\n")])
+            .await;
+        let reached = hold.reached;
+        tokio::task::spawn_blocking(move || reached.recv_timeout(trellis::testing::HANG_BACKSTOP))
+            .await
+            .unwrap()
+            .expect("the owner builds the new head");
+        let (start, borrowed) = self.begin_as("s", turn).await;
+        assert!(!borrowed, "the start's result was still being built");
+        self.runtime
+            .browser_scheduler()
+            .unwrap()
+            .set_architecture_hook_for_tests(Arc::new(|_| {}));
+        hold.release.send(()).unwrap();
+        self.runtime.settled_for_tests(Some(start)).await.unwrap();
+        start
+    }
+
+    /// Rebuild the index in place to a new generation, as the worker does once a read finds the
+    /// head's stored source damaged (#903): the rebuilt head.
+    async fn rebuild_generation(&self) -> IndexPin {
+        let before = self.runtime.settled_for_tests(None).await.unwrap();
+        let roots = TopologyRoots::isolated_for_tests(
+            self._base.path().join("cache"),
+            self._base.path().join("data"),
+        );
+        let identity = WorkspaceIdentity::discover(Some(&self.root), &self.root).unwrap();
+        let db = rusqlite::Connection::open(roots.index_db(&identity)).unwrap();
+        let damaged = db
+            .execute(
+                "UPDATE document_versions SET source_bytes=zeroblob(length(source_bytes))
+                 WHERE vid IN (SELECT m.vid FROM revision_documents m
+                   JOIN native_revisions r ON r.id=m.revision_id
+                   JOIN index_metadata i ON r.published_index_revision=i.index_revision)",
+                [],
+            )
+            .unwrap();
+        assert!(damaged > 0);
+        drop(db);
+        let runtime = self.runtime.clone();
+        let refused = tokio::task::spawn_blocking(move || runtime.cli_symbols("", 50))
+            .await
+            .unwrap();
+        assert!(
+            refused.is_err(),
+            "the damaged source schedules the re-index"
+        );
+        let after = self.runtime.settled_for_tests(None).await.unwrap();
+        assert_ne!(after.index_generation, before.index_generation);
+        after
+    }
+
+    /// Publish `edits` and wait until the checkout settled, the Architecture owner included.
+    async fn publish_settled(&self, edits: &[(&str, &str)]) -> IndexPin {
+        let head = self.publish(edits).await;
+        self.runtime.settled_for_tests(Some(head)).await.unwrap();
+        head
+    }
+
+    /// The pin route's rules diff from `base` to the head, as `trellis rules diff --base`
+    /// reads it: it needs `base` retained.
+    async fn pin_route_diff(&self, base: IndexPin) -> anyhow::Result<Value> {
+        let runtime = self.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let args = json!({ "base": base });
+            let mut check = || Ok(());
+            let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
+            loop {
+                runtime.await_architecture_tool("diff", &args, Duration::from_secs(5), &mut check);
+                let (response, _) = runtime.evidence_response()?;
+                match runtime
+                    .architecture_tool(&response, "diff", &args, &mut check)
+                    .and_then(|payload| response.finish(payload))
+                {
+                    // The owner was still building a core: wait for it again.
+                    Err(error)
+                        if error.to_string().starts_with("deadline_exceeded")
+                            && Instant::now() < deadline => {}
+                    other => return other,
+                }
+            }
+        })
+        .await
         .unwrap()
     }
 
@@ -629,12 +752,14 @@ async fn a_held_owner_or_watcher_is_not_checked_within_the_bound() {
     assert!(worker.await.unwrap(), "the checkout has a watcher");
 }
 
-/// Test 10 (pin-only): a turn whose start revision was released past its grace is
-/// `baseline_released`; when the rules file also changed, `rules_changed`.
+/// Test 10 (pin-only): a turn whose begin found the start's result still being built keeps
+/// the pin only, so once its start revision was released past its grace it is
+/// `baseline_released`; when the rules file also changed, a borrowed result of the old file is
+/// not used either, and the turn is `rules_changed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_turn_start_is_not_checked() {
     let fixture = InProcess::new(CLEAN).await;
-    let start = fixture.begin("p1").await;
+    let start = fixture.begin_pin_only("p1").await;
     let head = fixture.publish(&[("src/low.rs", UPWARD)]).await;
     fixture.runtime.settled_for_tests(Some(head)).await.unwrap();
     let runtime = fixture.runtime.clone();
@@ -652,7 +777,8 @@ async fn a_released_turn_start_is_not_checked() {
 
     // A fresh store: the release above moved this one's retention clock.
     let fixture = InProcess::new(CLEAN).await;
-    let start = fixture.begin("p2").await;
+    let (start, borrowed) = fixture.begin_as("s", "p2").await;
+    assert!(borrowed);
     let rules = format!("{RULES}[layers.extra]\norder = 3\npaths = [\"src/lib.rs\"]\n");
     let head = fixture
         .publish(&[(".trellis/rules.toml", &rules), ("src/low.rs", CLEAN)])
@@ -670,6 +796,145 @@ async fn a_released_turn_start_is_not_checked() {
         outcome,
         json!({"outcome": "not_checked", "reason": "rules_changed"})
     );
+}
+
+/// Test 10 (part 3): a turn whose begin borrowed the start's result is graded from it after
+/// the index released the start revision past its grace, and after the owner evicted its
+/// result: the deviation is reported, exactly as the pin route reported it before the release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_turn_is_graded_from_its_borrowed_start() {
+    let fixture = InProcess::new(CLEAN).await;
+    let (start, borrowed) = fixture.begin_as("s", "p1").await;
+    assert!(borrowed, "the owner had the start's result");
+    fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
+    // Two more publications, each built: the owner no longer keeps the start's result.
+    for text in [
+        "pub fn side() { let _a = 1; }\n",
+        "pub fn side() { let _b = 2; }\n",
+    ] {
+        fixture.publish_settled(&[("src/peer.rs", text)]).await;
+    }
+    let before = fixture.pin_route_diff(start).await.unwrap();
+    let runtime = fixture.runtime.clone();
+    tokio::task::spawn_blocking(move || runtime.release_past_grace_for_tests(start))
+        .await
+        .unwrap()
+        .unwrap();
+    let released = fixture.pin_route_diff(start).await.unwrap_err().to_string();
+    assert!(
+        released.starts_with("pin_expired") || released.starts_with("revision conflict"),
+        "the pin route can no longer grade the turn: {released}"
+    );
+    let (outcome, _) = fixture
+        .turn(Phase::Grade, "p1", Duration::from_secs(60))
+        .await;
+    let mut report = trellis::daemon::hook_turn::summarize(&before).unwrap();
+    report["repeat"] = json!(false);
+    assert_eq!(outcome, json!({"outcome": "checked", "report": report}));
+    assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
+    assert_eq!(outcome["report"]["new"][0]["source"], "src/low.rs");
+}
+
+/// #1541 review: grade compares the head's generation once settled, then waits for the owner
+/// and admits the diff's own read. When an in-place rebuild replaces the generation in
+/// between, the borrowed start result is never diffed against the new generation's head: the
+/// turn is `baseline_released`, with no report, as on the pin route.
+///
+/// The same holds when the rules file also changed while grade was paused: the generation is
+/// compared before either route, so the pin route's refusal of the start is not
+/// `rules_changed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generation_replaced_while_grade_waits_releases_the_borrowed_start() {
+    for rules_edit in [false, true] {
+        let fixture = InProcess::new(CLEAN).await;
+        let (start, borrowed) = fixture.begin_as("s", "p1").await;
+        assert!(borrowed);
+        fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
+        let (reached, release) = fixture.pause_at("grade_settled").await;
+        let grade = fixture.spawn_turn(Phase::Grade, Some("p1"), Duration::from_secs(60));
+        arrived(reached).await;
+        if rules_edit {
+            let rules = format!("{RULES}[layers.extra]\norder = 3\npaths = [\"src/lib.rs\"]\n");
+            fs::write(fixture.root.join(".trellis/rules.toml"), rules).unwrap();
+        }
+        let rebuilt = fixture.rebuild_generation().await;
+        assert_ne!(rebuilt.index_generation, start.index_generation);
+        release.send(()).unwrap();
+        let (outcome, _) = grade.await.unwrap();
+        assert_eq!(
+            outcome,
+            json!({"outcome": "not_checked", "reason": "baseline_released"}),
+            "rules edited: {rules_edit}"
+        );
+    }
+}
+
+/// Q4: at most four distinct results are borrowed across the daemon. A session at a result
+/// already borrowed shares it; past the cap a baseline keeps the pin only, and once its start
+/// is released the turn is `baseline_released`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_the_borrow_cap_a_turn_keeps_only_its_pin() {
+    use trellis::daemon::hook_turn::MAX_BORROWED;
+    let fixture = InProcess::new(CLEAN).await;
+    for n in 0..MAX_BORROWED {
+        if n > 0 {
+            let text = format!("pub fn side() {{ let _n = {n}; }}\n");
+            fixture.publish_settled(&[("src/peer.rs", &text)]).await;
+        }
+        let (_, borrowed) = fixture.begin_as(&format!("s{n}"), "p").await;
+        assert!(borrowed, "session {n}");
+    }
+    let (_, shared) = fixture.begin_as("shared", "p").await;
+    assert!(shared, "the head's result is borrowed already");
+    let borrowed = || async { fixture.registry.lock().await.borrowed_results_for_tests() };
+    assert_eq!(borrowed().await, MAX_BORROWED);
+
+    let start = fixture
+        .publish_settled(&[("src/peer.rs", "pub fn side() {}\n")])
+        .await;
+    let (over, kept) = fixture.begin_as("over", "p").await;
+    assert_eq!((over, kept), (start, false), "past the cap: the pin only");
+    assert_eq!(borrowed().await, MAX_BORROWED);
+    fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
+    let runtime = fixture.runtime.clone();
+    tokio::task::spawn_blocking(move || runtime.release_past_grace_for_tests(start))
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = fixture
+        .turn_as("over", Phase::Grade, "p", Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        outcome,
+        json!({"outcome": "not_checked", "reason": "baseline_released"})
+    );
+
+    // A session's next begin drops its baseline and with it the result it borrowed, which
+    // frees a place.
+    let (_, kept) = fixture.begin_as("s0", "p2").await;
+    assert!(kept);
+    assert_eq!(borrowed().await, MAX_BORROWED);
+}
+
+/// A borrowed result evaluated another rules file than the current one: grade takes the pin
+/// route, which evaluates both revisions under the current file, while the start is retained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rules_edit_moves_the_grade_to_the_pin_route() {
+    let fixture = InProcess::new(CLEAN).await;
+    let (start, borrowed) = fixture.begin_as("s", "p1").await;
+    assert!(borrowed);
+    let rules = format!("{RULES}[layers.extra]\norder = 3\npaths = [\"src/lib.rs\"]\n");
+    fixture
+        .publish_settled(&[(".trellis/rules.toml", &rules), ("src/low.rs", UPWARD)])
+        .await;
+    let (outcome, _) = fixture
+        .turn(Phase::Grade, "p1", Duration::from_secs(60))
+        .await;
+    let pin_route = fixture.pin_route_diff(start).await.unwrap();
+    let mut report = trellis::daemon::hook_turn::summarize(&pin_route).unwrap();
+    report["repeat"] = json!(false);
+    assert_eq!(outcome, json!({"outcome": "checked", "report": report}));
+    assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
 }
 
 /// Baselines live in memory with the hook sessions' bounds: the lifecycle owner drops one an
@@ -760,7 +1025,8 @@ async fn a_failed_begin_leaves_no_baseline_from_the_previous_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_base_and_head_waits_share_one_cutoff() {
     let fixture = InProcess::new(CLEAN).await;
-    fixture.begin("p1").await;
+    // The pin route: no borrowed start result.
+    fixture.begin_pin_only("p1").await;
     // Two more publications, each built: the owner no longer keeps the turn start's core.
     for text in [
         "pub fn run() { let _a = 1; }\n",
@@ -786,6 +1052,54 @@ async fn the_base_and_head_waits_share_one_cutoff() {
     );
     assert!(took < TurnArgs::daemon_budget(wait), "{took:?}");
     hold.release.send(()).unwrap();
+}
+
+/// Part 3 (Q6): Claude Code's `SubagentStart` and `SubagentStop` begin and grade a subagent's
+/// own turn, keyed by its `agent_id` whatever the parent's prompt is by then, and the report
+/// goes to the subagent. Another subagent and the main agent have no baseline from it. A
+/// subagent event without an `agent_id`, or from Codex, is `invalid_input`.
+#[test]
+fn a_subagent_is_graded_by_its_agent_id() {
+    let fixture = Fixture::new(CLEAN);
+    let subagent = |event: &str, agent: Option<&str>, prompt: &str, client: &str| {
+        let mut input = json!({"session_id": "session-1", "hook_event_name": event,
+            "prompt_id": prompt, "agent_type": "builder", "cwd": fixture.root,
+            "transcript_path": "/dev/null", "stop_hook_active": false});
+        if let Some(agent) = agent {
+            input["agent_id"] = json!(agent);
+        }
+        hook(&fixture.home, &input, &["--client", client])
+    };
+    silent(&subagent("SubagentStart", Some("agent-1"), "p1", "claude"));
+    fixture.edit("src/low.rs", UPWARD);
+    let no_baseline = json!({"systemMessage":
+        "Trellis: architecture not checked this turn (no turn baseline)."});
+    assert_eq!(
+        printed(&subagent("SubagentStop", Some("agent-2"), "p1", "claude")),
+        no_baseline
+    );
+    assert_eq!(printed(&fixture.hook("Stop", "p1", &[])), no_baseline);
+    // The parent's prompt moved on while the subagent ran: its turn is still its own.
+    let report = printed(&subagent("SubagentStop", Some("agent-1"), "p2", "claude"));
+    let output = &report["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "SubagentStop", "{report}");
+    let text = output["additionalContext"].as_str().unwrap();
+    assert_eq!(rows(text, "new").len(), 1, "{text}");
+    assert!(
+        rows(text, "new")[0].starts_with("- new: `src/low.rs` (layer `low`) -> `src/high.rs`"),
+        "{text}"
+    );
+
+    let invalid = json!({"systemMessage":
+        "Trellis: architecture not checked this turn (invalid hook input)."});
+    assert_eq!(
+        printed(&subagent("SubagentStop", None, "p2", "claude")),
+        invalid
+    );
+    assert_eq!(
+        printed(&subagent("SubagentStop", Some("agent-1"), "p2", "codex")),
+        invalid
+    );
 }
 
 /// Test 9 (A -> B -> A): a result already reported this turn is not reported again, even after

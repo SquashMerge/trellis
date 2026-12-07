@@ -22,31 +22,29 @@ impl CheckoutRegistry {
         ticket
     }
 
-    /// Record `key`'s baseline for `turn`, for the begin that took `ticket`, unless `deadline`
-    /// has passed: the client stopped waiting, and the turn may already be under way. Either
-    /// refusal leaves the key without a baseline: `timeout` past the deadline, `no_baseline`
-    /// when a later begin started meanwhile.
-    pub fn turn_begin(
+    /// Record `key`'s baseline for `turn`, for the begin that took `ticket`, with the turn
+    /// start's `borrowed` result within the daemon's cap, unless `deadline` has passed: the
+    /// client stopped waiting, and the turn may already be under way. Either refusal leaves the
+    /// key without a baseline: `timeout` past the deadline, `no_baseline` when a later begin
+    /// started meanwhile. `Ok` says whether the baseline kept the result.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn turn_begin(
         &mut self,
         key: &TurnKey,
         ticket: u64,
         turn: Option<String>,
         pin: IndexPin,
         rules_hash: Option<String>,
+        borrowed: Option<turn::Borrowed>,
         deadline: Instant,
-    ) -> Result<(), Reason> {
+    ) -> Result<bool, Reason> {
         if Instant::now() >= deadline {
             return Err(Reason::Timeout);
         }
         let now = self.turn_now();
-        if self
-            .turn_baselines
-            .begin(key, ticket, turn, pin, rules_hash, now)
-        {
-            Ok(())
-        } else {
-            Err(Reason::NoBaseline)
-        }
+        self.turn_baselines
+            .begin(key, ticket, turn, pin, rules_hash, borrowed, now)
+            .ok_or(Reason::NoBaseline)
     }
 
     /// `key`'s baseline when it was recorded for `turn`.
@@ -63,7 +61,8 @@ impl CheckoutRegistry {
     }
 
     /// Pause `hook_turn` at its named points: `begin_committing`, just before begin records,
-    /// and `grade_looked_up`, just after grade read its baseline.
+    /// `grade_looked_up`, just after grade read its baseline, and `grade_settled`, after grade
+    /// settled and compared the head's generation, just before the diff.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_turn_hook_for_tests(&mut self, hook: Arc<dyn Fn(&'static str) + Send + Sync>) {
@@ -89,6 +88,13 @@ impl CheckoutRegistry {
     pub fn turn_baselines_for_tests(&self) -> usize {
         self.turn_baselines.len()
     }
+
+    /// The distinct turn-start results the baselines borrow (#1375 part 3).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn borrowed_results_for_tests(&self) -> usize {
+        self.turn_baselines.borrowed_results()
+    }
 }
 
 impl CheckoutRuntime {
@@ -102,16 +108,54 @@ impl CheckoutRuntime {
             .map(|config| config.content_hash)
     }
 
+    /// The head's result for a turn starting at `head` to borrow (#1375 part 3): the
+    /// Architecture owner's core of `head` under the rules file `rules_hash`, waiting for the
+    /// owner on its signal until `cutoff`, as a CLI read waits, and asking for one as a read
+    /// does. In the usual case the owner already built it, and borrowing is free. `None`
+    /// without a rules file, or when the owner has no such core by `cutoff`: the baseline then
+    /// keeps the pin only.
+    fn borrow_head(
+        &self,
+        head: IndexPin,
+        rules_hash: Option<&str>,
+        cutoff: Instant,
+    ) -> Option<turn::Borrowed> {
+        let hash = rules_hash?;
+        let scheduler = self.resources().ok()?.scheduler.clone();
+        let wait = cutoff.saturating_duration_since(Instant::now());
+        let mut check = || {
+            anyhow::ensure!(Instant::now() < cutoff, "deadline_exceeded");
+            Ok(())
+        };
+        scheduler
+            .architecture_core_to_borrow(
+                head,
+                crate::http::architecture::CoreRules::Exactly(Some(hash)),
+                wait,
+                &mut check,
+            )
+            .filter(|core| core.pin == head && core.rules_hash() == Some(hash))
+            .map(turn::Borrowed)
+    }
+
     /// #1373's rules diff from `base` to the admitted head, waiting for the Architecture owner
     /// on its signal until [`turn::DIFF_RESERVE`] before `deadline`, as a CLI architecture read
-    /// waits. A failure the hook reports is the inner `Err`; external SQLite contention is the
-    /// outer one, for the caller's bounded retry.
+    /// waits. With a `borrowed` start result of the current rules file, the diff starts from that
+    /// result and only the head is waited for; otherwise it is the pin route, which needs the
+    /// base revision retained. The admitted head's index generation is compared with the
+    /// start's before either route: a replaced generation is `baseline_released`, whatever the
+    /// rules file did. A released start of the same generation is `rules_changed` when the
+    /// rules file is no longer `start_rules`, and `baseline_released` otherwise. A failure the hook reports is the inner `Err`; external SQLite contention
+    /// is the outer one, for the caller's bounded retry.
     fn hook_rules_diff(
         &self,
         base: IndexPin,
+        borrowed: Option<&turn::Borrowed>,
+        start_rules: Option<&str>,
         deadline: Instant,
     ) -> anyhow::Result<Result<Value, (Reason, Option<String>)>> {
         let args = json!({ "base": base });
+        let head_only = json!({});
         let mut check = || {
             anyhow::ensure!(Instant::now() < deadline, "deadline_exceeded");
             Ok(())
@@ -123,9 +167,28 @@ impl CheckoutRuntime {
             .unwrap_or_else(Instant::now);
         let error = loop {
             let wait = owner_cutoff.saturating_duration_since(Instant::now());
-            self.await_architecture_tool("diff", &args, wait, &mut check);
+            // Chosen again on each pass: a rules edit meanwhile moves the diff to the pin route.
+            let current = self.rules_hash();
+            let route = borrowed.filter(|borrowed| {
+                current.is_some() && borrowed.0.rules_hash() == current.as_deref()
+            });
+            match route {
+                Some(_) => self.await_architecture_tool("check", &head_only, wait, &mut check),
+                None => self.await_architecture_tool("diff", &args, wait, &mut check),
+            }
             let result = self.evidence_response().and_then(|(response, _)| {
-                let payload = self.architecture_tool(&response, "diff", &args, &mut check)?;
+                // First, before either route evaluates or falls back: an admitted head of
+                // another index generation released the turn's start, whatever the rules file
+                // did (§3.6). An in-place rebuild can replace it while grade waits.
+                if response.selected_pin(None)?.index_generation != base.index_generation {
+                    return Err(TurnGenerationReplaced.into());
+                }
+                let payload = match route {
+                    Some(borrowed) => {
+                        self.rules_diff_borrowed(&response, &args, &borrowed.0, &mut check)?
+                    }
+                    None => self.architecture_tool(&response, "diff", &args, &mut check)?,
+                };
                 response.finish(payload)
             });
             match result {
@@ -153,11 +216,18 @@ impl CheckoutRuntime {
                 diagnostic["column"]
             );
             (Reason::InvalidRules, Some(at))
+        } else if error.downcast_ref::<TurnGenerationReplaced>().is_some() {
+            // A new generation releases the turn's start whatever the rules file did (§3.6).
+            (Reason::BaselineReleased, None)
         } else if error.downcast_ref::<crate::store::PinExpired>().is_some()
             || message.starts_with("revision conflict")
             || code == "pin_expired"
         {
-            (Reason::BaselineReleased, None)
+            if self.rules_hash().as_deref() != start_rules {
+                (Reason::RulesChanged, None)
+            } else {
+                (Reason::BaselineReleased, None)
+            }
         } else {
             match Reason::of_error(&message) {
                 Reason::Failed => (Reason::Failed, Some(code.to_owned())),
@@ -166,6 +236,19 @@ impl CheckoutRuntime {
         }))
     }
 }
+
+/// The head a diff's read admitted is of another index generation than the turn's start, which
+/// releases the start (#1375 design note §3.6).
+#[derive(Debug)]
+struct TurnGenerationReplaced;
+
+impl std::fmt::Display for TurnGenerationReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pin_expired: the turn start's index generation was replaced")
+    }
+}
+
+impl std::error::Error for TurnGenerationReplaced {}
 
 /// Run the test hook, if one is set, at `point`.
 fn reached(
@@ -241,6 +324,11 @@ pub fn hook_turn(
                 return Ok(turn::not_checked(Reason::Timeout, None));
             }
             let rules_hash = checkout.rules_hash();
+            // The head's result, with time kept to record the baseline without it.
+            let cutoff = deadline
+                .checked_sub(turn::BORROW_RESERVE)
+                .unwrap_or_else(Instant::now);
+            let borrowed = checkout.borrow_head(head, rules_hash.as_deref(), cutoff);
             reached(registry, handle, "begin_committing");
             // The deadline is checked again under the registry lock, at the commit.
             let recorded = handle.block_on(async {
@@ -250,16 +338,19 @@ pub fn hook_turn(
                     args.turn.clone(),
                     head,
                     rules_hash,
+                    borrowed,
                     deadline,
                 )
             });
-            if let Err(reason) = recorded {
-                return Ok(turn::not_checked(reason, None));
-            }
+            let borrowed = match recorded {
+                Ok(borrowed) => borrowed,
+                Err(reason) => return Ok(turn::not_checked(reason, None)),
+            };
             Ok(json!({
                 "outcome": "recorded",
                 "indexGeneration": head.index_generation.to_string(),
                 "indexRevision": head.index_revision,
+                "borrowed": borrowed,
             }))
         }
         turn::Phase::Grade => {
@@ -280,13 +371,16 @@ pub fn hook_turn(
             if head == baseline.pin {
                 return Ok(json!({"outcome": "checked", "report": null}));
             }
-            let diff = match checkout.hook_rules_diff(baseline.pin, deadline)? {
+            // The generation is compared again in the diff's own admitted read: a rebuild may
+            // replace it while grade waits for the owner.
+            reached(registry, handle, "grade_settled");
+            let diff = match checkout.hook_rules_diff(
+                baseline.pin,
+                baseline.borrowed.as_ref(),
+                baseline.rules_hash.as_deref(),
+                deadline,
+            )? {
                 Ok(diff) => diff,
-                Err((Reason::BaselineReleased, _))
-                    if checkout.rules_hash() != baseline.rules_hash =>
-                {
-                    return Ok(turn::not_checked(Reason::RulesChanged, None));
-                }
                 Err((reason, detail)) => return Ok(turn::not_checked(reason, detail)),
             };
             let Some(mut report) = turn::summarize(&diff) else {

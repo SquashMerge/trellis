@@ -541,7 +541,8 @@ fn hooks_name_which_hooks_and_fail_on_needs_the_grade_hook() {
         .iter()
         .filter(|item| item["hook"] == "grade")
         .collect();
-    assert_eq!(grade.len(), 2, "{doctor:#}");
+    // Claude Code's prompt, stop and subagent handlers (#1375 part 3).
+    assert_eq!(grade.len(), 4, "{doctor:#}");
     assert!(
         grade
             .iter()
