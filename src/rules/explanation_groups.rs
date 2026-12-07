@@ -6,6 +6,32 @@ use std::collections::BTreeMap;
 
 const GROUP_LIMIT: usize = 20;
 
+// Sort the complete population before applying the response bound. Unknown/file
+// ownership follows known source positions when counts tie.
+fn sort_groups(groups: &mut [Value]) {
+    groups.sort_by(|a, b| {
+        b["referenceCount"]
+            .as_u64()
+            .cmp(&a["referenceCount"].as_u64())
+            .then_with(|| {
+                a["declaration"]["range"]["start"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX)
+                    .cmp(
+                        &b["declaration"]["range"]["start"]
+                            .as_u64()
+                            .unwrap_or(u64::MAX),
+                    )
+            })
+            .then_with(|| {
+                a["declaration"]["syntaxId"]
+                    .as_str()
+                    .cmp(&b["declaration"]["syntaxId"].as_str())
+            })
+            .then_with(|| a["document"].to_string().cmp(&b["document"].to_string()))
+    });
+}
+
 /// Ownership was assigned by the reference pipeline's indexed interval lookup. It
 /// chooses the smallest enclosing range (non-module, then deepest ancestor chain
 /// on ties); indistinguishable owners are unknown. Do not attribute to ancestors.
@@ -150,7 +176,9 @@ pub(crate) fn group_declarations(
                 "store_unavailable: incomplete grouped rule evidence"
             );
             let group_count = groups.len();
-            let groups: Vec<_> = groups.into_values().take(GROUP_LIMIT).collect();
+            let mut groups: Vec<_> = groups.into_values().collect();
+            sort_groups(&mut groups);
+            groups.truncate(GROUP_LIMIT);
             let shown: u64 = groups
                 .iter()
                 .map(|g| g["referenceCount"].as_u64().unwrap())
@@ -169,6 +197,30 @@ pub(crate) fn group_declarations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_order_prefers_count_then_position_then_identity_before_truncation() {
+        let mut groups: Vec<_> = (0..23)
+            .map(|i| {
+                json!({"document":"src/a.rs", "referenceCount":1,
+                "declaration":{"range":{"start":i},"syntaxId":format!("sid:{i:02}")}})
+            })
+            .collect();
+        groups[22]["referenceCount"] = json!(9);
+        groups[21]["declaration"]["range"]["start"] = json!(0);
+        groups[21]["declaration"]["syntaxId"] = json!("sid:00a");
+        let mut reversed = groups.clone();
+        reversed.reverse();
+        sort_groups(&mut groups);
+        sort_groups(&mut reversed);
+        assert_eq!(groups, reversed);
+        assert_eq!(groups[0]["referenceCount"], 9);
+        assert_eq!(groups[1]["declaration"]["syntaxId"], "sid:00");
+        assert_eq!(groups[2]["declaration"]["syntaxId"], "sid:00a");
+        groups.truncate(GROUP_LIMIT);
+        assert_eq!(groups.len(), 20);
+        assert_eq!(groups[0]["declaration"]["syntaxId"], "sid:22");
+    }
 
     #[test]
     fn endpoint_range_ownership_prefers_nested_declaration_without_borrowing_caller_identity() {

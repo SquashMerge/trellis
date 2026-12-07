@@ -38,8 +38,9 @@ Syntax IDs identify declarations in the indexed revision; stable lookup keys are
 the cross-revision navigation identity when available.
 
 Each group reports `referenceCount` and `kindCounts` (`call`, `type`, `import`,
-`reference`) for its instance's destination/layer. Group order is deterministic
-by canonical document identity and syntax ID (the file bucket uses null).
+`reference`) for its instance's destination/layer. Group order is reference count descending, then source range start ascending,
+then syntax ID, with canonical document identity as a final total-order fallback.
+File/unknown buckets follow known source positions on equal counts.
 Each instance returns at most **20** groups. `totalGroups`, `omittedGroups`,
 `referenceCount` and `omittedReferences` always describe the complete instance:
 returned group counts plus `omittedReferences` equal the instance's exact
@@ -107,8 +108,8 @@ failures remain in force. Unsupported `groupBy` values fail `invalid_request`.
 ## Ratification blockers
 
 This proposed amendment records the current implementation, not clearance of
-review. Before ratification, replace hash ordering with reference-count descending,
-source-position then syntax-ID ordering and add reachable 20-group pages with
+review. Count/position/identity ordering is implemented. Before ratification,
+add reachable 20-group pages with
 page-concatenation coverage. The desired attribution is the nearest enclosing
 callable/type/item rather than parameter/local/field owners. The current range
 rule above still describes implementation behavior until that change lands.
