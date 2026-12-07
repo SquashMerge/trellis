@@ -22,10 +22,21 @@ pub(crate) fn group_declarations(
         snapshot.documents.len(),
         work::snapshot_bytes(snapshot, check)?,
     ));
+    let selected_documents: std::collections::BTreeSet<String> = ["instances", "testOnly"]
+        .into_iter()
+        .filter_map(|field| payload[field].as_array())
+        .flatten()
+        .filter_map(|row| row["evidence"].as_array())
+        .flatten()
+        .map(|evidence| evidence["document"].to_string())
+        .collect();
     let mut declarations = BTreeMap::new();
     let mut documents = BTreeMap::new();
     for doc in &snapshot.documents {
         check()?;
+        if !selected_documents.contains(&json!(doc.key).to_string()) {
+            continue;
+        }
         documents.insert(
             json!(doc.key).to_string(),
             (
@@ -235,6 +246,22 @@ mod tests {
             &mut || Ok(()),
         )
         .unwrap();
+        // Establish successful complete replay before reducing its site budget.
+        {
+            let _guard = crate::references::set_site_limit_for_tests(1);
+            let error = crate::rules::project_for_rules(
+                &[&config],
+                &snapshot,
+                &[],
+                None,
+                None,
+                &[],
+                crate::references::COMPLETE_EVIDENCE,
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("bounded_work"));
+        }
         let evaluated =
             crate::rules::evaluate(&config, &snapshot, &refs, &[], &mut || Ok(())).unwrap();
         let row = evaluated["instances"]
