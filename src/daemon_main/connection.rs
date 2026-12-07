@@ -396,8 +396,9 @@ fn events_pending_result(
 
 /// `trellis doctor` (#1378, amendment A2): whether the checkout's events hook fires. The
 /// payload is closed: `{workspace}`, resolved read-only as `events_pending` resolves it. The
-/// reply is `{hookSessions, newestPollAgeSec}` from the in-memory hook sessions: nothing is
-/// registered, expired or evicted, and no checkout is activated or attached.
+/// reply is `{hookSessions, newestPollAgeSec}` from the in-memory hook sessions and, for the
+/// grade hook (#1375), `{turnBaselines, newestGradeAgeSec}` from the turn baselines: nothing
+/// is registered, expired or evicted, and no checkout is activated or attached.
 fn events_hook_status_result(
     request: &protocol::Request,
     registry: &Arc<tokio::sync::Mutex<registry::CheckoutRegistry>>,
@@ -412,11 +413,18 @@ fn events_hook_status_result(
         .context("invalid_request: events_hook_status takes only workspace")?;
     let identity = registry::event_checkout(std::path::Path::new(workspace))
         .map_err(|error| anyhow::anyhow!("workspace_selection_failed: {}", error.reason()))?;
-    let (sessions, newest) =
-        runtime.block_on(async { registry.lock().await.hook_status(&identity) });
+    let ((sessions, newest), (baselines, graded)) = runtime.block_on(async {
+        let registry = registry.lock().await;
+        (
+            registry.hook_status(&identity),
+            registry.turn_status(&identity),
+        )
+    });
     Ok(serde_json::json!({
         "hookSessions": sessions,
         "newestPollAgeSec": newest,
+        "turnBaselines": baselines,
+        "newestGradeAgeSec": graded,
     }))
 }
 
@@ -463,6 +471,7 @@ fn read_connection(mut stream: std::os::unix::net::UnixStream, ctx: &ReadCtx) ->
     let read_budget = match policy.budget {
         ReadBudget::MetricsWork => metrics_read_budget(request),
         ReadBudget::Fixed(wait) => wait,
+        ReadBudget::HookWait => hook_turn_budget(request),
     };
     // The read's deadline, as `run_read` finally set it: a wait for the first head
     // (#842) starts a fresh read budget after it.
@@ -494,6 +503,14 @@ fn read_connection(mut stream: std::os::unix::net::UnixStream, ctx: &ReadCtx) ->
         wait_for_serve_disconnect(stream, browser_shutdown.subscribe(), runtime)?;
     }
     Ok(())
+}
+
+/// #1375: a hook turn's budget, from the client's bound in its arguments; arguments
+/// `hook_turn` refuses get begin's bound, and are refused within it.
+fn hook_turn_budget(request: &protocol::Request) -> Duration {
+    use trellis::daemon::hook_turn::{BEGIN_BOUND, TurnArgs};
+    let wait = TurnArgs::parse(&request.payload["args"]).map_or(BEGIN_BOUND, |args| args.wait);
+    TurnArgs::daemon_budget(wait)
 }
 
 /// The work budget of a metrics read, from its request.
@@ -850,6 +867,14 @@ impl SelectedRead<'_> {
                 let options = metrics_options.expect("metrics options validated");
                 cli_metrics_read(checkout, options, request_deadline)
             }
+            Operation::HookTurn => registry::hook_turn(
+                ctx.registry,
+                ctx.runtime,
+                checkout,
+                &identity.root_key,
+                &trellis::daemon::hook_turn::TurnArgs::parse(args)?,
+                request_deadline,
+            ),
             Operation::Index => cli_index(checkout, identity, args),
             Operation::GcRun => checkout.cli_gc_run(),
             Operation::SemanticImport => {
@@ -924,6 +949,11 @@ fn cli_architecture_read(
             break (response, base_response, catching_up, result);
         }
         drop((response, base_response));
+        // #1376 part 2: a proposal the owner is building is waited for on its signal, with
+        // no read held, before the read is admitted again.
+        if let Err(error) = &result {
+            checkout.await_architecture_proposal(error, wait, &mut check);
+        }
         std::thread::sleep(Duration::from_millis(1));
     };
     // #1459: both admitted reads stay held until the reply is built, and each is fenced by its

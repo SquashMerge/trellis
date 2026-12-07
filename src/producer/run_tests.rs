@@ -35,6 +35,8 @@ fn abandoned_record(id: &str) -> RunRecord {
         origin: RunOrigin::Manual,
         settings_sha256: None,
         resident: None,
+        coverage: None,
+        build_output_omitted: None,
     }
 }
 

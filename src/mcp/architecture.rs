@@ -212,12 +212,22 @@ pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
     } else if message.starts_with("not_found:") {
         "not_found"
     } else {
-        ["rules_not_found", "bounded_work", "response_too_large"]
-            .into_iter()
-            .find(|code| message.starts_with(code))
-            .unwrap_or_else(|| super::evidence_failure_code(error))
+        [
+            "rules_not_found",
+            "bounded_work",
+            "response_too_large",
+            "patch_conflict",
+        ]
+        .into_iter()
+        .find(|code| message.starts_with(code))
+        .unwrap_or_else(|| super::evidence_failure_code(error))
     };
     let mut envelope = super::tools::failure_for(id, code, error);
+    // #1376 part 2: a patch's refusal or conflict names its line, file section or hunk by
+    // number. The text is the server's; it never echoes the patch.
+    if let Some(detail) = patch_detail(&message) {
+        envelope["error"]["message"] = json!(detail);
+    }
     if let Some(diagnostic) = diagnostic {
         envelope["error"]["diagnostic"] = diagnostic;
     }
@@ -226,6 +236,21 @@ pub fn failure(id: &Value, error: &anyhow::Error) -> Value {
         envelope["error"]["message"] = json!(crate::rules::UNKNOWN_APP);
     }
     envelope
+}
+
+/// The server text of a patch's failure (#1376 part 2): a conflict, a refused line, a bound
+/// or a proposal the first version does not support.
+fn patch_detail(message: &str) -> Option<String> {
+    if let Some(detail) = message.strip_prefix("patch_conflict: ") {
+        return Some(format!(
+            "The patch does not apply at the admitted head: {detail}"
+        ));
+    }
+    let detail = message.strip_prefix("invalid_request: ")?;
+    ["patch", "proposal"]
+        .iter()
+        .any(|prefix| detail.starts_with(prefix))
+        .then(|| format!("Invalid patch: {detail}"))
 }
 
 /// The proposal prompt's own framing: the payload it carries and the workflow over it. The
@@ -239,7 +264,8 @@ WORKFLOW
 1. Start from the overview, totals and limitations to sketch candidate layers.
 2. Refine particular areas by calling trellis_references with expectedBasis set to evidenceBasis below, paths globs for the area, and offset to page. (A future groupBy aggregation, #775, will make this step cheaper.)
 3. Draft rules.toml and test it with trellis_rules_check and trellis_rules_explain against the same expectedBasis; those tools read the checkout's current rules.toml, so they evaluate a draft only after a human applies it.
-4. Pull exact file-level edges from trellis_references only when writing baseline exceptions."##;
+4. Pull exact file-level edges from trellis_references only when writing baseline exceptions.
+5. With the rules diff, propose a short summary block for the checkout's agent instruction file, as its own diff for human review, so agents that later edit the checkout see the rules before they write code. Derive it only from the proposed rules.toml, never from the evidence. It has three parts. Layers: each layer's name, its order or shared, and its path globs, grouped by app when the layers are per app. Dependencies: with zero or one app, or when the two layers share an app (two ordered layers of the same app, an ordered layer and a shared layer that serves that app, or two shared layers that serve a common app), the ordinary directions: downward, within a layer and into a shared layer are allowed; upward always deviates; cross-peer and shared-to-ordered deviate unless an explicit peers="allow" or shared_outbound="allow" overrides the default, which the block names. For two layers that share no app, the authored may_use decides: if an app of the source layer declares may_use of an app of the destination layer and lists the destination layer, the reference conforms; if such declarations exist but none lists it, it deviates; if no app of the source layer declares may_use of any app of the destination layer, it is unknown (cross_app), not a deviation. Pointer: one line saying .trellis/rules.toml is the source of truth and trellis_rules_check checks a change against it. The block is the lines from <!-- trellis:rules begin --> to <!-- trellis:rules end -->, each marker a whole line of its own, so a later refresh replaces only that block: replace an existing trellis:rules block in place, otherwise add the block at the end of the file after one blank line, and keep every other line, the trellis:tools block included. The file is always AGENTS.md. Also propose the same block for .claude/rules/trellis.md exactly when trellis install would route Claude Code's instructions there (#1378): for example, a CLAUDE.md only in a directory above the checkout needs it, but a .claude/CLAUDE.md that imports AGENTS.md does not. Never create a CLAUDE.md."##;
 
 pub fn prompt_result(envelope: Value, modern: bool) -> Value {
     if let Some(error) = envelope.get("error") {
@@ -606,6 +632,8 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     if let Some(data) = envelope["data"].as_object_mut() {
         data.remove(crate::rules::UNJUDGED_CALLS);
         data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1569: and the nested workspace roots those comparisons read.
+        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
         // #1273: and each source's unresolved endpoint calls.
         data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
     }
@@ -1388,6 +1416,83 @@ mod tests {
         }
     }
 
+    /// #1371: the workflow's step 5 proposes the rules summary block between the
+    /// `trellis:rules` markers that #1378 reserved, names its three parts and the
+    /// instruction file it goes in, and keeps the no-writes rule. The skill carries the
+    /// same step, and the prompt text is the same on every get.
+    #[test]
+    fn prompt_proposes_the_rules_summary_block() {
+        use crate::agent_install::block;
+        let (begin, end) = (
+            block::begin_marker(block::RULES),
+            block::end_marker(block::RULES),
+        );
+        assert_eq!(begin, "<!-- trellis:rules begin -->");
+        assert_eq!(end, "<!-- trellis:rules end -->");
+        let skill = include_str!("../../skills/propose-rules/SKILL.md");
+        // The skill wraps its lines and puts names in code spans, so both texts are
+        // compared without backticks and with runs of whitespace collapsed to one space.
+        let flat = |text: &str| {
+            text.replace('`', "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for text in [flat(PROMPT_HEAD), flat(skill)] {
+            assert_eq!(text.matches(begin.as_str()).count(), 1);
+            assert_eq!(text.matches(end.as_str()).count(), 1);
+            for part in [
+                "propose a short summary block",
+                "Derive it only from the proposed",
+                "never from the evidence",
+                "Layers:",
+                "Dependencies:",
+                "Pointer:",
+                "is the source of truth",
+                "trellis_rules_check",
+                "peers=\"allow\"",
+                "shared_outbound=\"allow\"",
+                "each marker a whole line of its own",
+                "after one blank line",
+                "trellis:tools",
+                "with zero or one app, or when the two layers share an app",
+                "two shared layers that serve a common app",
+                "For two layers that share no app, the authored may_use decides",
+                "lists the destination layer, the reference conforms",
+                "if such declarations exist but none lists it, it deviates",
+                "it is unknown (cross_app), not a deviation",
+                "The file is always AGENTS.md",
+                ".claude/rules/trellis.md",
+                "would route Claude Code's instructions there (#1378)",
+                "only in a directory above the checkout needs it",
+                "imports AGENTS.md does not",
+                "Never create a ",
+            ] {
+                assert!(text.contains(part), "{part}");
+            }
+        }
+        for apps in [
+            vec![],
+            vec![app_row("a", "cargo", "a"), app_row("b", "npm", "b")],
+        ] {
+            let first = instructions(&prompt_with_apps(apps.clone()));
+            assert!(first.contains(
+                "4. Pull exact file-level edges from trellis_references only when writing \
+                 baseline exceptions.\n5. With the rules diff, propose a short summary block"
+            ));
+            assert!(first.contains(&begin) && first.contains(&end));
+            assert!(first.starts_with(
+                "SERVER INSTRUCTIONS\nPropose or refine .trellis/rules.toml as a diff for human review. Do not write \
+                 files through Trellis."
+            ));
+            assert_eq!(
+                first,
+                instructions(&prompt_with_apps(apps)),
+                "deterministic"
+            );
+        }
+    }
+
     /// #794: authored and detected apps reach the prompt's data whole, authored first.
     #[test]
     fn prompt_payload_lists_authored_and_detected_apps() {
@@ -1606,10 +1711,11 @@ mod tests {
             capped(&id, PROMPT_NAME, envelope, None, true)
         };
         // Rules bytes reach the line one for one, so this pad makes it exactly the cap
-        // less its LF byte.
-        let probe = padded(45_000);
+        // less its LF byte. The probe leaves room for the instructions (#1371 and #1273
+        // lengthened them).
+        let probe = padded(40_000);
         assert_eq!(overview(&probe)["rows"], json!([row]));
-        let pad = 45_000 + super::super::wire::RESPONSE_BYTES - 1 - prompt_line(&id, &probe);
+        let pad = 40_000 + super::super::wire::RESPONSE_BYTES - 1 - prompt_line(&id, &probe);
         let exact = padded(pad);
         assert!(exact.get("_promptError").is_none(), "{exact}");
         assert_eq!(
@@ -2639,6 +2745,9 @@ mod tests {
         whole["data"][crate::rules::UNRESOLVED_ENDPOINT_CALLS] = json!([{"target":
             {"sourceSetId":"app","language":"javascript","path":"web/a.js",
             "sid":format!("sid:v1:{}", "a".repeat(32))},"calls":1}]);
+        // #1569: nor the nested workspace roots.
+        whole["data"][crate::rules::NESTED_WORKSPACE_ROOTS] = json!({"proved":[],
+            "unproved":[{"sourceSetId":"app","path":"tools/Cargo.toml"}]});
         for field in [
             crate::rules::UNJUDGED_CALLS,
             crate::rules::UNPROVED_MANIFESTS,
@@ -2657,6 +2766,10 @@ mod tests {
                 );
                 assert!(
                     data.get(crate::rules::UNRESOLVED_ENDPOINT_CALLS).is_none(),
+                    "{name}"
+                );
+                assert!(
+                    data.get(crate::rules::NESTED_WORKSPACE_ROOTS).is_none(),
                     "{name}"
                 );
             }
@@ -2855,12 +2968,14 @@ mod tests {
                 standing: &standing,
                 workspace: None,
                 guards: None,
+                explain: true,
             },
             crate::rules::DiffSide {
                 check: &head,
                 standing: &standing,
                 workspace: None,
                 guards: None,
+                explain: true,
             },
             &mut || Ok(()),
         )

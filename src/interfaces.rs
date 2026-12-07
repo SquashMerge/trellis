@@ -20,6 +20,8 @@ mod python_tests;
 mod routes;
 mod rust_calls;
 #[cfg(test)]
+mod rust_client_tests;
+#[cfg(test)]
 mod sequence_hop_tests;
 
 use crate::native_evidence::{Declaration, DeclarationRole, DocumentKey, Range};
@@ -129,7 +131,7 @@ pub(crate) enum CallRole {
 }
 
 /// One call a client makes to a server route: a request wrapper, `fetch`, axios, a Rust
-/// `reqwest` call (#858), which is always [`ClientPrefix::Written`], a Python `requests`
+/// `reqwest`, `ureq` or `hyper` call (#858, #1274), which is always [`ClientPrefix::Written`], a Python `requests`
 /// or `httpx` call (#856), which is [`ClientPrefix::Joined`] only through an httpx base URL,
 /// or a Java client call (#857), which is [`ClientPrefix::Joined`] only under a base URL it
 /// reads.
@@ -151,6 +153,10 @@ pub(crate) struct ClientCall {
     /// A written method #788 does not match on, `TRACE` (#1273): `method` is then `None`, as
     /// before, and resource rules read this one, a read.
     pub(crate) other_method: Option<&'static str>,
+    /// Whether rules may read the call as an endpoint site (#1274): a Rust call whose crate is a
+    /// proved external package of the calling crate, and every call of the other clients.
+    /// #788 readers show every call either way (owner ruling 2026-12-03).
+    pub(crate) proved: bool,
     pub(crate) role: CallRole,
 }
 
@@ -181,6 +187,7 @@ pub(crate) struct Extraction {
 /// The routes and client calls of a snapshot, with each call matched to at most one route.
 /// `wrappers` are the rules file's `[[interfaces.wrappers]]` (#855), and `apps` the app of each
 /// file, for the wrappers scoped to an app.
+/// Rust documents' crate bindings come from resolving the snapshot's references (#1274).
 #[cfg(test)]
 pub(crate) fn extract(
     snapshot: &Snapshot,
@@ -189,7 +196,85 @@ pub(crate) fn extract(
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Extraction> {
-    Ok(extract_keeping(snapshot, wrappers, apps, work, None, None, false, check)?.0)
+    let crates = rust_crates_for_tests(snapshot);
+    Ok(extract_keeping(
+        snapshot, wrappers, apps, &crates, work, None, None, false, check,
+    )?
+    .0)
+}
+
+/// Makes each crate of `shot` (a `src/lib.rs` or `src/main.rs`, at the top or under a
+/// directory) a Cargo workspace member of edition 2021 whose manifest binds every client crate
+/// (#1274).
+#[cfg(test)]
+pub(crate) fn bind_client_crates(shot: &mut Snapshot) {
+    use sha2::Digest;
+    let crates: std::collections::BTreeSet<String> = shot
+        .documents
+        .iter()
+        .filter_map(|doc| {
+            let path = &doc.key.path;
+            path.strip_suffix("src/lib.rs")
+                .or_else(|| path.strip_suffix("src/main.rs"))
+                .map(|dir| dir.trim_end_matches('/').to_owned())
+        })
+        .collect();
+    let Some(source_set) = shot
+        .documents
+        .first()
+        .map(|doc| doc.key.source_set_id.clone())
+    else {
+        return;
+    };
+    if crates.is_empty() {
+        return;
+    }
+    let package = |name: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreqwest = \"0.12\"\nureq = \"2\"\nhyper = \"1\"\n"
+        )
+    };
+    let members: Vec<String> = crates
+        .iter()
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| format!("{dir:?}"))
+        .collect();
+    let mut root = format!("[workspace]\nmembers = [{}]\n", members.join(", "));
+    if crates.contains("") {
+        root.push_str(&package("root"));
+    }
+    let mut manifests = vec![("Cargo.toml".to_owned(), root)];
+    for dir in crates.iter().filter(|dir| !dir.is_empty()) {
+        manifests.push((format!("{dir}/Cargo.toml"), package(dir)));
+    }
+    for (path, text) in manifests {
+        shot.manifests
+            .push(crate::references::external::ManifestInput {
+                source_set_id: source_set.clone(),
+                native_revision_id: "native".into(),
+                dependency_hash: "dependencies".into(),
+                path,
+                content_hash: Some(hex::encode(sha2::Sha256::digest(text.as_bytes()))),
+                bytes: Some(text.into_bytes()),
+            });
+    }
+}
+
+/// The crate bindings of `snapshot`'s Rust documents, from resolving its references; none
+/// when it has no Rust document that spells a client crate.
+#[cfg(test)]
+pub(crate) fn rust_crates_for_tests(
+    snapshot: &Snapshot,
+) -> std::sync::Arc<crate::references::RustCrates> {
+    if !snapshot
+        .documents
+        .iter()
+        .any(|doc| rust_calls::reads(snapshot, doc, true))
+    {
+        return Default::default();
+    }
+    let base = crate::references::resolve_all(snapshot, &mut || Ok(())).unwrap();
+    base.rust_crates().clone()
 }
 
 /// One extractor's output and Work, for a digest of everything it reads (#1315).
@@ -201,9 +286,11 @@ struct KeptPart<T> {
 }
 
 /// The extractors' outputs of an earlier build (#1315), each reused while the inputs it
-/// reads are unchanged: the Rust route and `reqwest` extractors read only the documents
-/// their own predicates select, and the JavaScript/TypeScript, Python and Java extractors
-/// their language's documents. Matching always runs again.
+/// reads are unchanged: the Rust route and client extractors read only the documents their
+/// own predicates select (the client extractor every Rust document that spells a client
+/// crate's name, and those documents' crate roots, editions and bindings), and the
+/// JavaScript/TypeScript, Python and Java extractors their language's documents. Matching
+/// always runs again.
 #[derive(Clone, Default)]
 pub(crate) struct KeptInterfaces {
     rust_routes: Option<KeptPart<Vec<Route>>>,
@@ -288,6 +375,7 @@ pub(crate) fn extract_keeping(
     snapshot: &Snapshot,
     wrappers: &[crate::rules::InterfaceWrapper],
     apps: &BTreeMap<String, String>,
+    crates: &crate::references::RustCrates,
     work: &mut Work,
     kept: Option<&KeptInterfaces>,
     versions: Option<&[String]>,
@@ -355,13 +443,13 @@ pub(crate) fn extract_keeping(
     let (rust_client_calls, rust_calls) = part(
         kept.map(|kept| &kept.rust_calls),
         digest(
-            "interfaces:rust-calls:v1",
-            &|doc| rust_calls::reads(snapshot, doc, keep_tests),
-            "",
+            "interfaces:rust-calls:v2",
+            &rust_calls::candidate,
+            &rust_calls::proof_inputs(snapshot, crates),
         ),
         work,
         check,
-        |work, mut check| rust_calls::extract(snapshot, keep_tests, work, &mut check),
+        |work, mut check| rust_calls::extract(snapshot, crates, keep_tests, work, &mut check),
     )?;
     calls.extend(rust_client_calls);
     let ((python_routes, python_calls), python) = part(

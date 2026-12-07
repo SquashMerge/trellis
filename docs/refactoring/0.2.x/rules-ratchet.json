@@ -5,12 +5,12 @@
   "measurement": "`python3 tools/rules-ratchet.py --update`: a debug build of this checkout, its own daemon under a private HOME, a fresh index, then rust-analyzer (trusted) and scip-typescript (restricted) imported.",
   "deviatingPairs": 2,
   "deviatingReferences": 3,
-  "unknownReferences": 317,
+  "unknownReferences": 914,
   "partialFiles": 0,
   "unlayeredFiles": 0,
-  "comparablePairs": 2423,
-  "conformingPairs": 2287,
-  "unknownPairs": 129,
+  "comparablePairs": 2715,
+  "conformingPairs": 2557,
+  "unknownPairs": 151,
   "deviatingReferencesByPair": {
     "src/store/mcp_read.rs": {
       "src/symbol_lookup.rs": 1

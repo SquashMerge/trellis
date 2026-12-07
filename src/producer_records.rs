@@ -73,3 +73,85 @@ pub struct Failure {
     pub peak_rss_bytes: u64,
     pub stderr_lines: Vec<String>,
 }
+
+/// How much of the checkout a TypeScript run covered (#1511): its documents among the
+/// admitted JavaScript and TypeScript sources, and a warning when they are under
+/// [`LOW_COVERAGE_PERCENT`] of them.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Coverage {
+    pub documents: u64,
+    pub sources: u64,
+    pub warning: Option<String>,
+}
+
+/// A TypeScript run that covers under this share of the checkout's admitted JavaScript and
+/// TypeScript sources warns (#1511). A project's own config may leave tests, fixtures and
+/// scripts out, so a healthy project can cover well under all of them; the configurations
+/// this catches, such as one that lists only entry files, a referenced project TypeScript
+/// could not load, or sources outside every project, cover a few percent.
+pub const LOW_COVERAGE_PERCENT: u64 = 25;
+
+impl Coverage {
+    /// The coverage an import report shows for `languages` (#1511): documents with evidence
+    /// (`complete` or `partial`) among the requested ones (those and the `failed` and
+    /// `omitted` ones). The report counts each document's settled assignment, so a delta's
+    /// inherited documents count as the base left them, covered or excluded. `None` when the
+    /// report has no such rows.
+    pub fn from_report(
+        report: &serde_json::Value,
+        languages: &[&str],
+        config: &str,
+    ) -> Option<Self> {
+        let rows = report.get("languages")?.as_array()?;
+        let count = |row: &serde_json::Value, key: &str| {
+            row.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let (mut documents, mut sources) = (0_u64, 0_u64);
+        let mut seen = false;
+        for row in rows {
+            if !row
+                .get("language")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|language| languages.contains(&language))
+            {
+                continue;
+            }
+            seen = true;
+            let evidence = count(row, "complete") + count(row, "partial");
+            documents += evidence;
+            sources += evidence + count(row, "failed") + count(row, "omitted");
+        }
+        seen.then(|| Self::of(documents, sources, config))
+    }
+
+    /// The coverage of `documents` among `sources`, warning when it is low. `config` names
+    /// the project configs the run used.
+    pub fn of(documents: u64, sources: u64, config: &str) -> Self {
+        let warning = (sources > 0 && documents.saturating_mul(100) < sources.saturating_mul(LOW_COVERAGE_PERCENT))
+            .then(|| {
+                format!(
+                    "low coverage: the run's documents cover {documents} of the checkout's {sources} admitted JavaScript and TypeScript sources, under {LOW_COVERAGE_PERCENT}%; the project config was {config}. A config that lists only some files, a referenced project TypeScript could not load, or sources outside every project leave files without semantic evidence"
+                )
+            });
+        Self {
+            documents,
+            sources,
+            warning,
+        }
+    }
+}
+
+/// Documents a scip-java artifact named under build output directories that Trellis dropped
+/// before admission (#1510): generated sources the checkout's inventory never holds, such as
+/// annotation-processor output under Gradle's `build/` or Maven's `target/`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildOutputOmission {
+    /// How many documents were dropped.
+    pub documents: u64,
+    /// The build output directory names that were matched, in the order they were checked.
+    pub directories: Vec<String>,
+}

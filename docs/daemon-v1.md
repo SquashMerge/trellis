@@ -1,11 +1,16 @@
 # Rust daemon v1
 
-> Current language update: native Java and Python navigation/static sequences are now available.
-> See [support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
+> Current language update: native navigation and static sequences are available for JavaScript,
+> TypeScript, Rust, Java and Python. See [Rust support](rust-support.md) and
+> [Java and Python support and boundaries](java-python-support.md). Historical first-pass limits below remain dated.
 
-This is a runnable foundation, not the complete Trellis product. It implements explicit
-full JavaScript indexing, SQLite snapshots, a loopback API and an inspection client.
-No provider, ACP agent, shell, semantic indexer or source package script runs implicitly.
+This is a runnable foundation, not the complete Trellis product. It implements native
+JavaScript, TypeScript, Rust, Java and Python indexing, kept current by the daemon's watcher,
+SQLite snapshots, a loopback API, a stdio MCP server and an inspection client.
+Native indexing runs no provider, ACP agent, shell or source package script. A semantic
+producer runs only on an explicit `trellis producer run`, or as an
+[automatic re-run](local-topology.md#automatic-producer-re-runs-660) that the checkout has
+opted in to and approved.
 
 ## Run a syntax-only workspace
 
@@ -289,8 +294,10 @@ claims for it, and while a source of a language is unread, a symbol the artifact
 is unresolved rather than external in that language, and an unread Rust file a Cargo target
 reaches leaves every file of the workspace without a Cargo target. It recovers when the file changes back. Config
 inputs (the root `package.json`, `package-lock.json`, `Cargo.lock` and other root build and
-lock files, and nested `package.json`, `Cargo.toml`, (#807) `pyproject.toml` and (#854)
-`pom.xml`, `build.gradle` and `build.gradle.kts` manifests) are
+lock files, nested `package.json`, `Cargo.toml`, (#807) `pyproject.toml` and (#854)
+`pom.xml`, `build.gradle` and `build.gradle.kts` manifests, and (#1511) TypeScript project
+configs named `tsconfig.<name>.json`, such as `tsconfig.app.json`, at the root and above
+JavaScript and TypeScript sources, at most 256 of them in path order) are
 read for dependency, package-root and app facts, not as source, so `--max-file-bytes` doesn't apply to them: each has its
 own 16 MiB cap (#581). One over it isn't read; it is skipped with a `config-input-oversized`
 status diagnostic and the rest of the checkout indexes. Its stored bytes are a short

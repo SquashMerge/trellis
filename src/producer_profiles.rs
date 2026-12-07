@@ -176,6 +176,8 @@ pub struct Generated {
     /// A default under `worktree/`: written only when the retained revision has no root input
     /// at that worktree path, which then wins.
     pub default_only: bool,
+    /// Written executable: a build tool wrapper script supplied from the checkout (#1510).
+    pub executable: bool,
 }
 
 /// The scip-typescript project config when the checkout has no root `tsconfig.json` (owner
@@ -202,6 +204,7 @@ fn pyrefly_project_config() -> Generated {
         path: "worktree/pyproject.toml".into(),
         bytes: PYREFLY_PROJECT_CONFIG.to_vec(),
         default_only: true,
+        executable: false,
     }
 }
 
@@ -209,7 +212,7 @@ fn pyrefly_project_config() -> Generated {
 /// every nested input of that file name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Omission {
-    pub path: &'static str,
+    pub path: std::borrow::Cow<'static, str>,
     pub reason: String,
 }
 
@@ -247,12 +250,12 @@ pub fn rules(row: &Row) -> Rules {
         (Target::Real(ProducerName::ScipJava), TrustProfile::Restricted) => Rules {
             omit: JAVA_BUILD_FILES
                 .map(|path| Omission {
-                    path,
+                    path: path.into(),
                     reason: "java build logic is denied in the restricted profile".into(),
                 })
                 .into_iter()
                 .chain([Omission {
-                    path: "lsif-java.json",
+                    path: "lsif-java.json".into(),
                     reason: "the restricted profile writes its own lsif-java.json; the checkout's can name dependencies to fetch".into(),
                 }])
                 .collect(),
@@ -260,13 +263,22 @@ pub fn rules(row: &Row) -> Rules {
                 path: "worktree/lsif-java.json".into(),
                 bytes: br#"{"dependencies":[]}"#.to_vec(),
                 default_only: false,
+                executable: false,
             }],
             args: Vec::new(),
         },
         (Target::Real(ProducerName::Pyrefly), TrustProfile::Restricted) => Rules {
-            omit: ["pyproject.toml", "pyrightconfig.json"]
-                .map(|path| Omission {
-                    path,
+            // #1508: Pyrefly's own configs and mypy's, now captured, can name an interpreter or
+            // search paths too.
+            omit: [
+                "pyproject.toml",
+                "pyrightconfig.json",
+                "pyrefly.toml",
+                ".pyrefly.toml",
+                "mypy.ini",
+            ]
+            .map(|path| Omission {
+                path: path.into(),
                     reason: "a captured file that can configure the environment and search \
                              paths Pyrefly uses"
                         .into(),
@@ -286,6 +298,7 @@ pub fn rules(row: &Row) -> Rules {
                 path: "worktree/tsconfig.json".into(),
                 bytes: SCIP_TYPESCRIPT_TSCONFIG.to_vec(),
                 default_only: true,
+                executable: false,
             }],
             args: Vec::new(),
         },

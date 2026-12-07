@@ -102,7 +102,7 @@ pub(super) fn rows(data: &Value, field: &str, rule: &str) -> Vec<(String, String
         .collect()
 }
 
-fn row<'a>(data: &'a Value, rule: &str, source: &str, destination: &str) -> &'a Value {
+pub(super) fn row<'a>(data: &'a Value, rule: &str, source: &str, destination: &str) -> &'a Value {
     data["instances"]
         .as_array()
         .unwrap()
@@ -116,14 +116,14 @@ fn row<'a>(data: &'a Value, rule: &str, source: &str, destination: &str) -> &'a 
         .unwrap_or_else(|| panic!("no {rule} row {source} -> {destination}: {data}"))
 }
 
-fn owned(rows: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+pub(super) fn owned(rows: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
     rows.iter()
         .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), (*c).to_owned()))
         .collect()
 }
 
 /// The located error of an invalid `text`: its kind and line.
-fn invalid(text: &str) -> (String, usize) {
+pub(super) fn invalid(text: &str) -> (String, usize) {
     let error = parse(text).err().expect("expected invalid rules");
     let d = diagnostic(&error).unwrap();
     (
@@ -135,7 +135,7 @@ fn invalid(text: &str) -> (String, usize) {
 const LAYERS: &str = "version=1\n[layers.api]\norder=1\npaths=['src/api.rs']\n[layers.storage]\norder=2\npaths=['src/storage.rs']\n[layers.dblib]\norder=3\npaths=['src/db.rs']\n[layers.libs]\nshared=true\nexternal=[{language='rust',package='std',stdlib=true}]\n";
 
 /// The line of the first `marker` in `text` after `from`.
-fn line_of(text: &str, from: &str, marker: &str) -> usize {
+pub(super) fn line_of(text: &str, from: &str, marker: &str) -> usize {
     let start = text.find(from).unwrap();
     let at = start + text[start..].find(marker).unwrap();
     text[..at].matches('\n').count() + 1
@@ -744,12 +744,14 @@ fn the_rules_diff_sees_access_rule_changes() {
             standing: &standing,
             workspace: None,
             guards: None,
+            explain: true,
         },
         DiffSide {
             check: &head,
             standing: &standing,
             workspace: None,
             guards: None,
+            explain: true,
         },
         &mut || Ok(()),
     )

@@ -39,6 +39,7 @@ allow_only_from = ["ipc", "app/web/src/ipc/**"]
 | `within` | Optional, only when every `select` entry is `{layer}`. The one value is `"forbid_calls"`. |
 | `reason` | Optional, nonblank. Documentation only; it is not echoed in results. |
 
+*Amended by [#1270: module and item paths in access rules](1270-path-selectors.md): a Rust `{language,package,stdlib}` selector may add `path`, a module or item inside the package; an edge into a package a rule selects only by path is an instance through its sites under the paths alone, and `unknown` when it has only sites that may or may not lie under them.*
 *Amended by [#1273: `[[centralize]]` and endpoint destinations](1273-centralize.md): `select` takes a fourth form, `{resource = "endpoint", path_template, method?}`.*
 
 A rule has a mode, `within`, or both. `npm_scope` and `layer` are not accepted in
@@ -124,6 +125,9 @@ Access rules use no order, so they judge edges within one app and across apps. T
 `may_use`), and the access rule is the explicit policy beside it. Access-rule instances
 are reported in addition to `$layers` and `$external`; no rule overrides another.
 Per-app counts place an instance under its source's app.
+
+<a id="exceptions"></a>
+*Amended by [#1569: a nested app's own rules file](1569-nested-rules-files.md): an exception for a pair that leaves the rule-owning file's root is written in the root rules file. (Proposed.)*
 
 **Exceptions.** An `[[exceptions]]` entry may name an access-rule ID with the `$layers`
 portable form: `target` and `destination` are each exactly `{language,path}`, under the same

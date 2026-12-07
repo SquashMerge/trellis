@@ -777,13 +777,14 @@ fn reuse_accepts_every_admitted_project_root() {
     let run_dir = std::path::PathBuf::from(format!("/cache/producers/{root_key}/runs/{RUN_ID}"));
     let pickup_dir =
         std::path::PathBuf::from(format!("/cache/producers/{root_key}/pickups/{RUN_ID}"));
+    // A run binds to its worktree, or to the workspace when it ran in the checkout (#1528).
     let cases = [
-        (GenerationOrigin::OwnerPickup, pickup_dir, "ownerPickup"),
-        (GenerationOrigin::TrellisRun, run_dir, "trellisRun"),
+        (GenerationOrigin::OwnerPickup, pickup_dir, "ownerPickup", 2),
+        (GenerationOrigin::TrellisRun, run_dir, "trellisRun", 4),
     ];
-    for (origin, dir, name) in cases {
+    for (origin, dir, name, spellings) in cases {
         let input = StageInput::generated(workspace, origin, RUN_ID, &dir).unwrap();
-        assert_eq!(input.project_roots.len(), 2);
+        assert_eq!(input.project_roots.len(), spellings);
         for admitted in &input.project_roots {
             let mut value = with_generation(generation_json(name));
             value["metadata"]["projectRoot"] = json!(admitted);
@@ -806,11 +807,13 @@ fn reuse_accepts_every_admitted_project_root() {
     );
 }
 
+/// A run's root is its own worktree or (#1528) the workspace itself; nothing else.
 #[test]
 fn reuse_refuses_run_roots_outside_the_run_directory() {
     let root_key = "ab".repeat(32);
     for forbidden in [
-        "file:///work".to_owned(),
+        "file:///elsewhere".to_owned(),
+        "file:///work/sub".to_owned(),
         format!("file:///cache/producers/{root_key}/runs/{RUN_ID}"),
         format!(
             "file:///cache/producers/{root_key}/runs/{}/worktree",
@@ -826,10 +829,9 @@ fn reuse_refuses_run_roots_outside_the_run_directory() {
         let mut value = with_generation(generation_json("trellisRun"));
         value["metadata"]["projectRoot"] = json!(forbidden);
         let descriptor = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
-        assert!(
-            descriptor
-                .reuse_project_roots("file:///work", &root_key)
-                .is_empty(),
+        assert_eq!(
+            descriptor.reuse_project_roots("file:///work", &root_key),
+            ["file:///work", "file:///work/"],
             "{forbidden} was accepted for reuse"
         );
     }

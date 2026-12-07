@@ -1,0 +1,7 @@
+{
+  // Entry files only: the application is what main.ts imports.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "outDir": "./out-tsc/app", "types": [] },
+  "files": ["src/main.ts"],
+  "include": ["src/**/*.d.ts"],
+}

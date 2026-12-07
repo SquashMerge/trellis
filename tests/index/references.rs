@@ -1103,8 +1103,22 @@ fn references_rust_relevant_custom_layout_stays_unresolved() {
         ("src/elsewhere.rs", "pub fn run() {}"),
     ]);
     let data = project(&input);
-    assert!(data["production"].as_array().unwrap().is_empty());
+    // The `#[path]` attribute is a reach site of its own file (#1271); the custom root still
+    // proves no module, so the decoy `src/store.rs` is never mapped.
+    assert_eq!(rust_targets(&data), ["src/elsewhere.rs"], "{data}");
     assert!(!data["unresolved"].as_array().unwrap().is_empty());
+}
+
+/// The targets of every production edge, sorted.
+fn rust_targets(data: &Value) -> Vec<&str> {
+    let mut targets: Vec<&str> = data["production"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| edge["target"]["path"].as_str().unwrap())
+        .collect();
+    targets.sort_unstable();
+    targets
 }
 
 #[test]
@@ -1259,10 +1273,8 @@ fn references_rust_spaced_path_attributes_cannot_prove_decoy_file_edges() {
             ("src/store.rs", "pub fn run() {}"),
         ]);
         let data = project(&input);
-        assert!(
-            data["production"].as_array().unwrap().is_empty(),
-            "{source}: {data}"
-        );
+        // Only the `#[path]` reach site (#1271) maps, to the file it names.
+        assert_eq!(rust_targets(&data), ["src/actual.rs"], "{source}: {data}");
         assert!(!data["unresolved"].as_array().unwrap().is_empty());
     }
 }
@@ -1644,7 +1656,10 @@ fn references_rust_macro_call_inside_a_statement_keeps_its_block_unknown() {
         .iter()
         .map(|body| macro_opacity_lines(&format!("fn f(x: u8) {{ {body} }}\n")))
         .collect();
-    assert_eq!(measured, vec![(vec![], 1); bodies.len()], "{bodies:?}");
+    let mut expected = vec![(vec![], 1); bodies.len()];
+    // The `include!` is also a reach site (#1271), unknown: `other.rs` is not captured.
+    expected[9] = (vec![], 2);
+    assert_eq!(measured, expected, "{bodies:?}");
     // A `let` already confines a macro call to the nested block that holds it.
     assert_eq!(
         macro_opacity_lines("fn f(x: u8) { let _y = if x == 1 { y!() } else { 0 }; m::g(); }\n"),
@@ -3850,8 +3865,9 @@ fn references_rust_comments_preserve_custom_path_module_uncertainty() {
             ("src/actual.rs", "pub fn run() {}"),
         ]);
         let data = project_rust_source(&input, 20);
-        assert!(data["production"].as_array().unwrap().is_empty(), "{data}");
-        assert_eq!(data["counts"]["mappedSites"], 0, "{data}");
+        // The one mapped site is the `#[path]` reach site (#1271), to the file it names.
+        assert_eq!(rust_targets(&data), ["src/actual.rs"], "{data}");
+        assert_eq!(data["counts"]["mappedSites"], 1, "{data}");
         assert_eq!(data["counts"]["unresolvedSites"], 1, "{data}");
     }
 }

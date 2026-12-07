@@ -10,7 +10,6 @@ use super::{ProducerName, TrustProfile};
 use serde::Serialize;
 use std::{
     fmt::Write as _,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -18,14 +17,6 @@ use std::{
 pub const NATIVE_ONLY: &str = "Without producers, Trellis indexes every language with native \
      (syntax) evidence only: symbols, written calls and references. Producers are optional and \
      add semantic evidence, such as resolved call targets.";
-
-/// The JDK restricted scip-java runs on: its default JVM, fetched into the coursier archive
-/// cache beforehand because restricted runs are offline (producer-provisioning.md).
-const SCIP_JAVA_JDK_RELEASE: &str =
-    "https/github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.20.1%252B1";
-const SCIP_JAVA_JDK: &str = "jdk-17.0.20.1+1";
-/// Entries of the release directory looked at for the unpacked JDK.
-const MAX_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +77,9 @@ pub struct ProducerReport {
     /// outside the declared `PATH`.
     pub hint: Option<String>,
     pub prerequisites: Vec<Prerequisite>,
+    /// The low-coverage warning of the producer's newest imported run in this checkout
+    /// (#1511), or `null`.
+    pub coverage_warning: Option<String>,
 }
 
 /// The whole doctor reply.
@@ -123,6 +117,18 @@ pub enum InstallCommand {
     Run { argv: Vec<String> },
     /// A pinned release archive (#1506).
     Release(ReleaseInstall),
+    /// A pinned release launcher (#1510).
+    Download(DownloadInstall),
+}
+
+/// A pinned release launcher (#1510): `curl` fetches `url` over https, and the file is made
+/// executable and moved to `destination` only when its SHA-256 is `sha256`. A mismatch
+/// installs nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadInstall {
+    pub url: String,
+    pub sha256: String,
+    pub destination: PathBuf,
 }
 
 /// A pinned release archive holding one executable (#1506): `curl` fetches `url`, `tar`
@@ -147,11 +153,17 @@ impl InstallCommand {
                 destination = release.destination.display(),
                 sha256 = release.sha256,
             ),
+            Self::Download(download) => format!(
+                "curl {url}, then install it at {destination} once its sha256 is {sha256}",
+                url = download.url,
+                destination = download.destination.display(),
+                sha256 = download.sha256,
+            ),
         }
     }
 
-    /// The file the command writes: the one a run command names with `-o` (scip-java), or a
-    /// release's destination.
+    /// The file the command writes: the one a run command names with `-o`, or a release's or
+    /// download's destination.
     pub fn output(&self) -> Option<&Path> {
         match self {
             Self::Run { argv } => {
@@ -159,6 +171,7 @@ impl InstallCommand {
                 argv.get(at + 1).map(Path::new)
             }
             Self::Release(release) => Some(&release.destination),
+            Self::Download(download) => Some(&download.destination),
         }
     }
 }
@@ -167,8 +180,7 @@ impl InstallCommand {
 fn install_tool(producer: ProducerName) -> &'static str {
     match producer {
         ProducerName::ScipTypescript => "npm",
-        ProducerName::ScipJava => "coursier",
-        ProducerName::Pyrefly => "curl",
+        ProducerName::ScipJava | ProducerName::Pyrefly => "curl",
         ProducerName::RustAnalyzer => "rustup",
     }
 }
@@ -205,16 +217,33 @@ pub fn pyrefly_release(home: &Path, target: &str) -> Option<ReleaseInstall> {
     })
 }
 
-/// The pinned install command for `producer`. scip-typescript and scip-java run the
-/// reference profile row's `installMethod`, split on whitespace, with a leading `~` of an
-/// argument expanded to the declared `home` (no shell is involved). The rust-analyzer row
-/// records the component and toolchain in prose, so its command adds the component to the
-/// pinned toolchain, as the provisioning table says. Pyrefly installs the host target's
-/// release binary ([`pyrefly_release`]).
+/// scip-java's release launcher install (#1510): the reference row's `installMethod` is the
+/// `https` URL of the launcher upstream publishes, and the pin's hash is the launcher's. It goes
+/// to `~/.local/bin/scip-java`. The pinned version text is what the launcher reports
+/// (`0.0.0-SNAPSHOT`), so the URL, not the version, names the release.
+pub fn scip_java_download(home: &Path) -> Option<DownloadInstall> {
+    let pin = Target::Real(ProducerName::ScipJava).pin()?;
+    let url = crate::scip_admission::reference_install_method(ProducerName::ScipJava.as_str())?;
+    (url.starts_with("https://") && !url.contains(char::is_whitespace)).then(|| DownloadInstall {
+        url: url.to_owned(),
+        sha256: pin.executable_hash.clone(),
+        destination: home.join(".local/bin/scip-java"),
+    })
+}
+
+/// The pinned install command for `producer`. scip-typescript runs the reference profile row's
+/// `installMethod`, split on whitespace, with a leading `~` of an argument expanded to the
+/// declared `home` (no shell is involved). The rust-analyzer row records the component and
+/// toolchain in prose, so its command adds the component to the pinned toolchain, as the
+/// provisioning table says. Pyrefly installs the host target's release binary
+/// ([`pyrefly_release`]), and scip-java its release launcher ([`scip_java_download`]).
 pub fn pinned_install(producer: ProducerName, home: &Path) -> Option<InstallCommand> {
     if producer == ProducerName::Pyrefly {
         return pyrefly_release(home, &crate::scip_admission::host_target())
             .map(InstallCommand::Release);
+    }
+    if producer == ProducerName::ScipJava {
+        return scip_java_download(home).map(InstallCommand::Download);
     }
     let pin = Target::Real(producer).pin()?;
     let argv: Vec<String> = match producer {
@@ -259,25 +288,6 @@ fn rust_toolchain_dir(declared: &Declared) -> Option<PathBuf> {
     )))
 }
 
-/// Whether the cache holds an unpacked scip-java JDK with its platform `java` executable:
-/// `Contents/Home/bin/java` in a macOS JDK bundle, `bin/java` on Linux. An empty or
-/// partially unpacked directory, for example after an interrupted fetch, does not count.
-fn scip_java_jdk_cached(declared: &Declared) -> bool {
-    let Ok(entries) = fs::read_dir(declared.coursier_archive_cache.join(SCIP_JAVA_JDK_RELEASE))
-    else {
-        return false;
-    };
-    let java = if cfg!(target_os = "macos") {
-        "Contents/Home/bin/java"
-    } else {
-        "bin/java"
-    };
-    entries.take(MAX_CACHE_ENTRIES).flatten().any(|entry| {
-        let home = entry.path().join(SCIP_JAVA_JDK);
-        home.is_dir() && detect::is_executable_file(&home.join(java))
-    })
-}
-
 fn tool(name: &str, needed_for: Vec<&'static str>, declared: &Declared) -> Prerequisite {
     let found = on_path(name, declared);
     Prerequisite {
@@ -305,24 +315,19 @@ fn prerequisites(producer: ProducerName, declared: &Declared) -> Vec<Prerequisit
             tool("gzip", vec!["install"], declared),
         ],
         ProducerName::ScipJava => {
-            let cached = scip_java_jdk_cached(declared);
+            // The JDK a plan without a project toolchain selects (#1510).
+            let jdk = detect::select_jdk(declared, None);
             vec![
-                tool("java", vec!["run"], declared),
-                tool("coursier", vec!["install"], declared),
                 Prerequisite {
-                    name: "scip-java JDK".to_owned(),
-                    present: cached,
-                    needed_for: vec!["restrictedRun"],
-                    detail: if cached {
-                        format!("{SCIP_JAVA_JDK} in the coursier archive cache")
-                    } else {
-                        format!(
-                            "no {SCIP_JAVA_JDK} in the coursier archive cache {}; restricted \
-                             runs are offline and fetch nothing",
-                            declared.coursier_archive_cache.display()
-                        )
+                    name: "JDK".to_owned(),
+                    present: jdk.is_ok(),
+                    needed_for: vec!["run"],
+                    detail: match jdk {
+                        Ok(jdk) => jdk.home.display().to_string(),
+                        Err(error) => error.0,
                     },
                 },
+                tool(install_tool(producer), vec!["install"], declared),
             ]
         }
         ProducerName::RustAnalyzer => {
@@ -392,28 +397,28 @@ fn resident_driver_modules(
     })
 }
 
-/// rust-analyzer's resident driver (#1419): `trellis-rust-analyzer-driver` beside `trellis`,
-/// qualified for the pin on this target. Without it automatic runs keep the batch command, so
-/// its absence does not change the producer's state.
-fn rust_resident_driver(producer: ProducerName) -> Option<Prerequisite> {
-    if producer != ProducerName::RustAnalyzer {
-        return None;
-    }
+/// A native resident driver (rust-analyzer's, #1419; Pyrefly's, #1508): its released binary
+/// beside `trellis`, qualified for the pin on this target. Without it automatic runs keep the
+/// batch command, so its absence does not change the producer's state.
+fn native_resident_driver(producer: ProducerName) -> Option<Prerequisite> {
+    let driver = detect::NativeDriver::of(producer)?;
     let pin = Target::Real(producer).pin()?;
-    let (present, detail) = match detect::rust_resident_driver(&pin) {
+    let (name, batch) = driver.producer();
+    let file = driver.file();
+    let (present, detail) = match detect::native_resident_driver(driver, &pin) {
         Ok(_) => (
             true,
-            "a qualified trellis-rust-analyzer-driver is installed beside trellis".to_owned(),
+            format!("a qualified {file} is installed beside trellis"),
         ),
         Err(note) => (
             false,
             format!(
-                "{note}: automatic runs use `rust-analyzer scip`; resident deltas need the released trellis-rust-analyzer-driver beside trellis, qualified for this pin and target"
+                "{note}: automatic runs use `{batch}`; resident deltas need the released {file} beside trellis, qualified for this pin and target"
             ),
         ),
     };
     Some(Prerequisite {
-        name: "rust-analyzer resident driver".to_owned(),
+        name: format!("{name} resident driver"),
         present,
         needed_for: vec!["residentDelta"],
         detail,
@@ -434,7 +439,7 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
     let target = Target::Real(producer);
     let trust = check_profile(target);
     let mut prerequisites = prerequisites(producer, declared);
-    prerequisites.extend(rust_resident_driver(producer));
+    prerequisites.extend(native_resident_driver(producer));
     let pin = target.pin();
     let pinned = pin
         .as_ref()
@@ -515,6 +520,42 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         install_command,
         hint,
         prerequisites,
+        coverage_warning: None,
+    }
+}
+
+/// Fill each producer's `coverageWarning` from the run records of the checkout at
+/// `workspace`, read from its producer state without the daemon or the index. State that
+/// cannot be read adds nothing: doctor still reports. The records are read from storage, which
+/// owns them and executes nothing, not through a producer sibling: doctor reaches only
+/// detection and the profiles (`producer_spawn_inventory`).
+pub fn add_checkout_coverage(report: &mut Report, workspace: &Path) {
+    let runs = (|| -> anyhow::Result<Vec<crate::store::producer_state::RunRecord>> {
+        use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
+        let roots = TopologyRoots::production()?;
+        let identity = WorkspaceIdentity::discover_unattached(Some(workspace), workspace)?;
+        Ok(
+            match crate::store::producer_state::StateDir::existing(&roots, &identity)? {
+                Some(state) => state.runs()?,
+                None => Vec::new(),
+            },
+        )
+    })()
+    .unwrap_or_default();
+    add_coverage(report, &runs);
+}
+
+/// Fill each producer's `coverageWarning` from the checkout's run records, newest first
+/// (#1511): the warning of its newest imported run. Records that cannot be read add nothing.
+pub fn add_coverage(report: &mut Report, runs: &[crate::store::producer_state::RunRecord]) {
+    for entry in &mut report.producers {
+        entry.coverage_warning = runs
+            .iter()
+            .find(|record| {
+                record.producer == entry.name && record.outcome.as_deref() == Some("imported")
+            })
+            .and_then(|record| record.coverage.as_ref())
+            .and_then(|coverage| coverage.warning.clone());
     }
 }
 
@@ -607,6 +648,9 @@ pub fn render_producer(entry: &ProducerReport) -> String {
     if let Some(command) = &entry.install_command {
         let _ = writeln!(out, "  install: {command}");
         let _ = writeln!(out, "    or: trellis producer install {}", entry.name);
+    }
+    if let Some(warning) = &entry.coverage_warning {
+        let _ = writeln!(out, "  warning: {warning}");
     }
     for need in entry.prerequisites.iter().filter(|need| !need.present) {
         let _ = writeln!(

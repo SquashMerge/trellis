@@ -108,12 +108,22 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
             {
                 let mut arguments =
                     architecture_cli_arguments(args.pin.as_deref(), &args.paths, None)?;
-                match (&args.base, &args.base_workspace) {
-                    (Some(base), _) => arguments["base"] = cli_pin(base)?,
-                    (None, Some(path)) => {
+                match (&args.base, &args.base_workspace, &args.patch) {
+                    (Some(base), _, _) => arguments["base"] = cli_pin(base)?,
+                    (None, Some(path), _) => {
                         arguments["baseWorkspace"] = serde_json::json!(base_workspace_path(path)?)
                     }
-                    (None, None) => anyhow::bail!("invalid_argument: --base or --base-workspace"),
+                    // Base64, so JSON escaping cannot carry a patch within the bound past the
+                    // daemon's 1 MiB frame (#1376).
+                    (None, None, Some(source)) => {
+                        use base64::Engine;
+                        arguments["patchBase64"] = serde_json::json!(
+                            base64::engine::general_purpose::STANDARD.encode(read_patch(source)?)
+                        )
+                    }
+                    (None, None, None) => {
+                        anyhow::bail!("invalid_argument: --base, --base-workspace or --patch")
+                    }
                 }
                 arguments
             },
@@ -420,6 +430,31 @@ fn base_workspace_path(path: &std::path::Path) -> Result<String> {
         .to_str()
         .context("invalid_argument: non-UTF8 base workspace path")?
         .to_owned())
+}
+
+/// The `--patch` of `rules diff` (#1376): the file's bytes, or stdin's for `-`, as UTF-8 text
+/// of at most [`trellis::rules::CLI_PATCH_BYTES`]. A longer one is refused unread past the bound.
+fn read_patch(source: &str) -> Result<String> {
+    use std::io::Read;
+    let limit = trellis::rules::CLI_PATCH_BYTES;
+    let mut bytes = Vec::new();
+    let reader: Box<dyn Read> = if source == "-" {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(
+            std::fs::File::open(source)
+                .with_context(|| format!("invalid_argument: --patch {source}"))?,
+        )
+    };
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("invalid_argument: --patch could not be read")?;
+    ensure!(
+        bytes.len() <= limit,
+        "invalid_argument: --patch is larger than {limit} bytes"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid_argument: --patch is not UTF-8"))
 }
 
 /// Prints the daemon's reply for `command` and turns a reported failure into

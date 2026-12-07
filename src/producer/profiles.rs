@@ -233,23 +233,39 @@ pub fn command(
             if let Some(tool) = rules.arg("--build-tool") {
                 v.extend(["--build-tool".into(), tool.to_owned()]);
             }
+            // A run in the checkout (#1528) keeps scip-java's own intermediate files in the
+            // run's private `tmp/`, not under the checkout's build output directory.
+            if runs_in_checkout(row) {
+                v.extend(["--targetroot".into(), format!("{run}/tmp/scip-targetroot")]);
+            }
             argv = v;
-            let java_dir = resolution.java.as_ref().map(|java| java.dir.as_path());
-            path = path_with(&java_dir.into_iter().collect::<Vec<_>>());
+            // The resolved JDK (#1510): scip-java 0.14 provisions none, and reads JAVA_HOME.
+            // A trusted run without a wrapper in the checkout also finds `gradle` or `mvn`.
+            let dirs: Vec<&Path> = resolution
+                .java
+                .iter()
+                .chain(resolution.build_tool.iter().map(|tool| &tool.exe))
+                .map(|exe| exe.dir.as_path())
+                .collect();
+            path = path_with(&dirs);
             if let Some(home) = &resolution.java_home {
                 env.insert("JAVA_HOME".into(), text(home));
             }
-            env.insert("COURSIER_CACHE".into(), text(&declared.coursier_cache));
-            env.insert(
-                "COURSIER_ARCHIVE_CACHE".into(),
-                text(&declared.coursier_archive_cache),
-            );
-            match trust {
-                TrustProfile::Restricted => {
-                    env.insert("COURSIER_MODE".into(), "offline".into());
+            if trust == TrustProfile::Trusted {
+                env.insert("GRADLE_OPTS".into(), "-Dorg.gradle.daemon=false".into());
+                // Trellis-owned build tool homes (#1510), kept across runs.
+                for (name, dir) in declared_caches(row, declared) {
+                    env.insert(name.into(), text(&dir));
                 }
-                TrustProfile::Trusted => {
-                    env.insert("GRADLE_OPTS".into(), "-Dorg.gradle.daemon=false".into());
+                // Maven 3.9 reads its settings from Java's `user.home`, which the JVM takes from
+                // the account, not `HOME`, so a Maven build gets the Trellis-owned home there.
+                // `mvn` expands `MAVEN_OPTS` unquoted, so the properties go through
+                // `JDK_JAVA_OPTIONS`, which the `java` launcher parses with quotes.
+                // A home no quoting can pass was refused when the plan was prepared.
+                if rules.arg("--build-tool") == Some("Maven")
+                    && let Ok(options) = maven_java_options(declared)
+                {
+                    env.insert("JDK_JAVA_OPTIONS".into(), options);
                 }
             }
         }
@@ -309,20 +325,88 @@ pub fn keeps_build_data(row: &Row) -> bool {
     }
 }
 
-/// Cache locations the row's environment declares to the producer.
+/// Whether runs of `row` execute in the checkout itself rather than in a controlled worktree
+/// (#1528, owner ruling A): trusted scip-java, whose Gradle or Maven build needs the real
+/// checkout (its `.git`, resources and build logic). The run binds the captured revision before
+/// the producer starts and checks it again after. A test-support daemon with
+/// `TRELLIS_TEST_PRODUCER_IN_CHECKOUT=1` runs the test stub there as well.
+pub fn runs_in_checkout(row: &Row) -> bool {
+    match (row.target, row.trust) {
+        (Target::Real(ProducerName::ScipJava), TrustProfile::Trusted) => true,
+        (Target::Real(_), _) => false,
+        (Target::Stub, _) => {
+            cfg!(feature = "test-support")
+                && std::env::var("TRELLIS_TEST_PRODUCER_IN_CHECKOUT").as_deref() == Ok("1")
+        }
+    }
+}
+
+/// `value` as one quoted `JDK_JAVA_OPTIONS` argument: in double quotes, or in single quotes when
+/// it holds a double quote. The launcher strips the quotes and keeps spaces; it has no escape,
+/// so a value holding both quote characters has no quoting.
+pub fn java_option_quoted(value: &str) -> Option<String> {
+    match (value.contains('"'), value.contains('\'')) {
+        (true, true) => None,
+        (true, false) => Some(format!("'{value}'")),
+        (false, _) => Some(format!("\"{value}\"")),
+    }
+}
+
+/// A Maven build's `JDK_JAVA_OPTIONS` (#1510): Java's `user.home` and `maven.repo.local` in the
+/// Trellis-owned Maven home. A home path that holds both `'` and `"` cannot be quoted, and is
+/// the typed refusal `invalid_request`.
+pub fn maven_java_options(declared: &Declared) -> anyhow::Result<String> {
+    let maven = maven_home(declared);
+    let quoted = |path: &Path| {
+        java_option_quoted(&text(path)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid_request: the Trellis Maven home {} holds both ' and \", which \
+                 JDK_JAVA_OPTIONS cannot quote; use a HOME without both",
+                maven.display()
+            )
+        })
+    };
+    Ok(format!(
+        "-Duser.home={} -Dmaven.repo.local={}",
+        quoted(&maven)?,
+        quoted(&maven.join("repository"))?
+    ))
+}
+
+/// The Trellis-owned Gradle user home of trusted scip-java runs (#1510).
+pub fn gradle_home(declared: &Declared) -> PathBuf {
+    declared.build_tool_home.join("gradle")
+}
+
+/// The Trellis-owned Maven user home of trusted scip-java runs (#1510); its `repository` is
+/// the local repository.
+pub fn maven_home(declared: &Declared) -> PathBuf {
+    declared.build_tool_home.join("maven")
+}
+
+/// Cache locations the row's environment declares to the producer. Trusted scip-java runs
+/// share the Trellis-owned Gradle and Maven user homes, which a run creates when absent.
 pub fn declared_caches(row: &Row, declared: &Declared) -> Vec<(&'static str, PathBuf)> {
-    match row.target {
-        Target::Real(ProducerName::ScipJava) => vec![
-            ("COURSIER_CACHE", declared.coursier_cache.clone()),
-            (
-                "COURSIER_ARCHIVE_CACHE",
-                declared.coursier_archive_cache.clone(),
-            ),
+    match (row.target, row.trust) {
+        (Target::Real(ProducerName::ScipJava), TrustProfile::Trusted) => vec![
+            ("GRADLE_USER_HOME", gradle_home(declared)),
+            ("MAVEN_USER_HOME", maven_home(declared)),
         ],
-        Target::Real(ProducerName::RustAnalyzer) => vec![
+        (Target::Real(ProducerName::RustAnalyzer), _) => vec![
             ("RUSTUP_HOME", declared.rustup_home.clone()),
             ("CARGO_HOME", declared.cargo_home.clone()),
         ],
+        _ => Vec::new(),
+    }
+}
+
+/// The declared caches a run of `row` creates before it starts, private to the user: the
+/// Trellis-owned build tool homes of trusted scip-java (#1510).
+pub fn created_caches(row: &Row, declared: &Declared) -> Vec<PathBuf> {
+    match (row.target, row.trust) {
+        (Target::Real(ProducerName::ScipJava), TrustProfile::Trusted) => {
+            vec![gradle_home(declared), maven_home(declared)]
+        }
         _ => Vec::new(),
     }
 }
@@ -385,7 +469,7 @@ pub struct Policies {
 /// filesystem or network sandbox.
 pub fn policies(row: &Row) -> Policies {
     use Decision::{Allow, Deny};
-    use Enforcement::{Advisory, NotEnforced, ProducerFlag, Structural};
+    use Enforcement::{NotEnforced, ProducerFlag, Structural};
     let restricted = row.trust == TrustProfile::Restricted;
     let mut all = Policies {
         network: policy(
@@ -433,8 +517,8 @@ pub fn policies(row: &Row) -> Policies {
             if restricted {
                 all.network = policy(
                     Deny,
-                    Advisory,
-                    "COURSIER_MODE=offline; a missing cached JDK fails the run instead of downloading",
+                    NotEnforced,
+                    "the Trellis-written lsif-java.json declares no dependencies and scip-java 0.14 provisions no JDK, so nothing asks for a download; the network is not isolated",
                 );
                 all.package_manager = policy(
                     Deny,
@@ -455,17 +539,17 @@ pub fn policies(row: &Row) -> Policies {
                 all.network = policy(
                     Allow,
                     NotEnforced,
-                    "Gradle or Maven may download dependencies into the run's private HOME and the declared Coursier caches",
+                    "the project's Gradle or Maven, or its wrapper, may download distributions and dependencies into the Trellis-owned GRADLE_USER_HOME and MAVEN_USER_HOME",
                 );
                 all.package_manager = policy(
                     Allow,
                     NotEnforced,
-                    "scip-java runs the project's Gradle or Maven build; GRADLE_OPTS=-Dorg.gradle.daemon=false",
+                    "scip-java runs the project's Gradle or Maven build, through the checkout's wrapper when it has one; GRADLE_OPTS=-Dorg.gradle.daemon=false",
                 );
                 all.java_build_logic = policy(
                     Allow,
                     NotEnforced,
-                    "build files are included and their logic runs",
+                    "the build runs in the checkout itself (#1528), so its build files and their logic run and its build output directories are written as by the user's own build",
                 );
                 all.annotation_processors = policy(
                     Allow,

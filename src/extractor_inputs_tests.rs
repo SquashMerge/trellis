@@ -39,6 +39,10 @@ const NON_EXTRACTION_ITEMS: &[(&str, &str)] = &[
         "selects nested config inputs (#443, #394, #807, #717, #854), captured and compared per revision",
     ),
     (
+        "capture::project_config_input",
+        "selects tsconfig.<name>.json project config inputs (#1511), captured and compared per revision",
+    ),
+    (
         "skipped_config::CONFIG_INPUT_MAX_BYTES",
         "the default config input cap (#581); a skipped input's placeholder is captured and compared per revision",
     ),

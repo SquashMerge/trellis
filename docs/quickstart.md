@@ -149,12 +149,13 @@ The log says the status is unavailable rather than guessing it.
 
 The top bar switches between **Diagrams** and **Files**.
 
-**Diagrams** has four tabs:
+**Diagrams** has five tabs:
 
 - **Architecture** draws your layers and the references between them, with arrows that break your rules in red. It needs a [rules file](#6-architecture-rules). Without one, it tells you so.
 - **Treemap** shows folders and files sized by lines. Color shows a complexity metric that you choose, or production versus test.
 - **Sequence** shows what a method does, step by step: calls, branches and returns. Pick a method from **Most complex methods** or from the file tree. These are static possible paths, not a runtime trace. **Show all steps** restores admitted detail and incidental calls; **Show calls** returns to the calls-first view.
-- **Classes** finds a class and shows its declared fields and methods.
+- **Classes** finds a class and shows its declared fields and methods. The tab appears only when the checkout has production code in a language the class catalog reads.
+- **Deviations** lists every production reference that breaks your layer rules, as a tree of files, functions and lines. It uses the same [rules file](#6-architecture-rules) as Architecture.
 
 **Files** is a file tree with a read-only source view. It shows the indexed version of a file, and uncommitted changes against `HEAD` when you have them.
 
@@ -164,7 +165,7 @@ The **Inspector** panel on the right shows the evidence for whatever you've sele
 
 `trellis mcp` is a read-only MCP server that talks over stdin and stdout. It needs no token, and it starts the daemon if it isn't running, so you don't need `serve` for it.
 
-**The quick way.** `trellis install --agents claude,codex` (or `cursor`, `copilot`, `opencode`) registers the server, adds a short Trellis usage block to the agent's instruction file and, with `--hooks`, the events hook below. It previews every change and asks first; `trellis uninstall` removes it again and `trellis doctor` checks it. See [Set up coding agents](agent-install.md) for what it writes for each client. The sections below do the same by hand.
+**The quick way.** `trellis install --agents claude,codex` (or `cursor`, `copilot`, `opencode`) registers the server, adds a short Trellis usage block to the agent's instruction file and, with `--hooks`, the events and grade hooks below. It previews every change and asks first; `trellis uninstall` removes it again and `trellis doctor` checks it. See [Set up coding agents](agent-install.md) for what it writes for each client. The sections below do the same by hand.
 
 **Claude Code.** Put this in `.mcp.json` at the root of your repository. Replace
 both example paths with the absolute binary and checkout paths on your machine:
@@ -205,7 +206,7 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 
 Clients with MCP Events get Trellis's events pushed: evidence that became fresh, rules deviations that changed, and producers that need your attention. For a client without them, a prompt hook can add the same events to the agent's next prompt. `trellis events pending --session <id>` prints the events that session hasn't seen yet as short sentences, one per line, and then marks them delivered. With nothing new it prints nothing. Its first run for a session only registers it, so events from before then aren't reported. Sessions are kept in memory for an hour after their last poll. The command never starts the daemon and never starts a producer.
 
-**Claude Code.** `trellis install --agents claude --hooks` adds this hook for you. By hand, add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. `--hook-input` reads `session_id` from the hook's JSON input on stdin, and `|| true` makes sure a missing daemon never blocks your prompt:
+**Claude Code.** `trellis install --agents claude --hooks events` adds this hook for you. By hand, add a `UserPromptSubmit` hook to `.claude/settings.json` in your repository. `--hook-input` reads `session_id` from the hook's JSON input on stdin, and `|| true` makes sure a missing daemon never blocks your prompt:
 
 ```json
 {
@@ -247,7 +248,7 @@ To run one pinned install command, ask for it explicitly:
 trellis producer install scip-typescript   # prints the command, then asks; --yes skips the prompt
 ```
 
-It runs exactly the command `doctor` printed and nothing else, then checks the producer again. It never installs a prerequisite: with no Node, `rustup`, `coursier` or pinned Rust toolchain it refuses with `prerequisite_missing` and runs nothing. Without a terminal it refuses with `confirmation_required` unless you pass `--yes`. Trellis never installs a producer on its own: not the daemon, not `producer plan`, `run` or `pickup`, and not an automatic run.
+It runs exactly the command `doctor` printed and nothing else, then checks the producer again. It never installs a prerequisite: with no Node, `rustup`, `curl` or pinned Rust toolchain it refuses with `prerequisite_missing` and runs nothing. Without a terminal it refuses with `confirmation_required` unless you pass `--yes`. Trellis never installs a producer on its own: not the daemon, not `producer plan`, `run` or `pickup`, and not an automatic run.
 
 ### Install the producers
 
@@ -257,20 +258,12 @@ Trellis accepts only the exact versions below. It never installs them on its own
 | --- | --- | --- | --- |
 | JavaScript, TypeScript | `scip-typescript` | 0.4.0 | `npm install -g @sourcegraph/scip-typescript@0.4.0` |
 | Python | `pyrefly` | 1.6.0-dev.2 | `trellis producer install pyrefly` (downloads the release binary for your platform from GitHub, checks its SHA-256 and installs it at `~/.local/bin/pyrefly`) |
-| Java | `scip-java` | 0.12.3 | `coursier bootstrap --standalone com.sourcegraph:scip-java_2.13:0.12.3 -o ~/.local/bin/scip-java` |
+| Java | `scip-java` | 0.14.2 (it reports `0.0.0-SNAPSHOT`) | `trellis producer install scip-java` (downloads [upstream's release launcher](https://github.com/scip-code/scip-java/releases/tag/v0.14.2) `scip-java-v0.14.2`, checks its SHA-256 and installs it at `~/.local/bin/scip-java`) |
 | Rust | `rust-analyzer` | 1.99.1 | `rustup toolchain install 1.99.1 --component rust-analyzer`, or with the toolchain already installed, `rustup component add rust-analyzer --toolchain 1.99.1` (what `producer install` runs) |
 
-- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl`, `tar` and `gzip`.
-- `trellis producer install scip-java` runs the command in the table, with `~` expanded to your home folder, and creates `~/.local/bin` first if it doesn't exist; `trellis producer install pyrefly` installs there too. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
-- `scip-java` needs a JDK on your `PATH`. It also needs its own JDK in the Coursier cache, because Trellis runs it offline by default. To fetch that once (about 500 MB), run it by hand in an empty folder:
-
-  ```sh
-  mkdir /tmp/scip-java-setup && cd /tmp/scip-java-setup
-  echo '{}' > lsif-java.json
-  echo 'class Hello {}' > Hello.java
-  scip-java index
-  ```
-
+- `scip-typescript` needs Node. `pyrefly` is a single binary and needs nothing else; installing it needs `curl`, `tar` and `gzip`. Installing `scip-java` needs `curl`.
+- `trellis producer install scip-java` and `trellis producer install pyrefly` install into `~/.local/bin`, creating it first if it doesn't exist. Make sure `~/.local/bin` is on your `PATH`; `producer doctor` tells you if it isn't.
+- `scip-java` needs a JDK, 17 or newer: set `JAVA_HOME`, or put a JDK's `java` on your `PATH`. A trusted Gradle run whose root build file declares a toolchain (`JavaLanguageVersion.of(21)`) needs a JDK of that version there.
 - Version-manager shims (mise, asdf, pyenv) are refused. Put the real install's `bin` folder on your `PATH`, or pass the real file with `--executable` to both `plan` and `run`.
 
 Check what Trellis can see, from inside your repository:
@@ -302,10 +295,10 @@ trellis producer run --producer rust-analyzer --trust trusted --plan-sha256 "$PL
 
 **Trust profiles:**
 
-- `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml` and `pyrightconfig.json` are left out, and Java runs offline. That means calls into third-party dependencies may stay unresolved.
-- `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Trusted `pyrefly` runs nothing of yours, but reads the installed packages of the `python3` on your `PATH` (its virtual environment's `site-packages`), so calls into them resolve. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build, so that tool must be reachable: the run's `PATH` holds only your JDK's folder, `/usr/bin` and `/bin`.
+- `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml`, `pyrightconfig.json`, `pyrefly.toml`, `.pyrefly.toml` and `mypy.ini` are left out, and Java runs no build. That means calls into third-party dependencies may stay unresolved.
+- `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Trusted `pyrefly` runs nothing of yours, but reads the installed packages of the `python3` on your `PATH` (its virtual environment's `site-packages`), so calls into them resolve. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build in your checkout itself, as running scip-java yourself would: through its `gradlew` or `mvnw` wrapper when that script is executable, else the `gradle` or `mvn` on your `PATH`. It runs the build tool's `clean` first (Gradle `clean`, Maven `clean verify`), so your existing build outputs are removed and rebuilt, and it writes `build/`, `target/` and `.gradle/` there as your build does. If you edit an indexed file while it runs, the run ends `stale_basis` and imports nothing; run it again. If your own Gradle build holds the project's locks, the run fails with `producer_failed: build_tool_busy`. Gradle and Maven keep their downloads in a Trellis-owned cache (`~/Library/Caches/Trellis/producers` on macOS, `~/.cache/trellis/producers` on Linux). Generated sources under `build/` or `target/` are left out of the import, and the run's `buildOutputOmitted` counts them.
 
-Every run happens in a private copy of the indexed files. Your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. For scip-typescript, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
+Every other run happens in a private copy of the indexed files, and your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. For scip-typescript, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
 
 If a run fails, `producer run` prints one line saying why, and `.failure` in its output (and in `producer status`'s `lastRun`) has the exit, the peak memory and the last stderr lines. A `node_heap_exhausted` reason means Node ran out of heap: raise `--memory-mib`. `.diagnostics.stderrTail` and `.diagnostics.stdoutTail` have more.
 
@@ -352,9 +345,9 @@ Trellis starts a run only when the checkout has been quiet for `quietSecs`, no i
 `plan` reads each producer's settings from your project's own files, so you don't write producer config. Its `settings` list shows each setting, where it came from, and the hashes of those files. The settings are part of `planSha256`.
 
 - **Rust:** the Cargo features that your workspace's binaries, tests, benches and examples list in `required-features`, such as a `test-support` feature, so the code behind them is analyzed. Nothing else is turned on, never all features. The plan also lists the workspace members it read.
-- **TypeScript and JavaScript:** the root `tsconfig.json`, else the root `jsconfig.json`, else a config Trellis generates. The plan also lists the projects the root `tsconfig.json` reaches through `references`.
+- **TypeScript and JavaScript:** the root `tsconfig.json`, else the root `jsconfig.json`, else a config Trellis generates. The plan also lists the projects the root `tsconfig.json` reaches through `references`, such as Angular's `tsconfig.app.json` and `tsconfig.spec.json`. A project that lists only entry files, such as `files: ["src/main.ts"]`, is widened to every source under its directory, because scip-typescript indexes only the files a config names. If a run still covers under a quarter of your TypeScript and JavaScript files, `producer status` and `producer doctor` warn and name the config used.
 - **Python, trusted:** the project name and version from `pyproject.toml` (`[project]`, else `[tool.poetry]`), else from `setup.cfg` `[metadata]`. The restricted profile reads neither file, so it uses `trellis-workspace` and `0`.
-- **Java, trusted:** Maven if the root has `pom.xml`, Gradle if it has `build.gradle`, `build.gradle.kts` or `settings.gradle`, and scip-java's own SCIP build tool if it has `lsif-java.json`. Having two is refused; pick one with `--java-build-tool`.
+- **Java, trusted:** Maven if the root has `pom.xml`, Gradle if it has `build.gradle`, `build.gradle.kts`, `settings.gradle` or `gradlew`, and scip-java's own SCIP build tool if it has `lsif-java.json`. Having two is refused; pick one with `--java-build-tool`.
 
 To use other values, pass them to both `plan` and `run`. They replace what the plan read:
 
@@ -425,6 +418,115 @@ trellis rules check > rules-report.json
 ```
 
 Use `--path 'src/**'` to check only some source files.
+
+### Grade each turn
+
+A hook can check every agent turn against the rules, so an agent hears about a deviation in the turn that added it, before it says it's done. `trellis hook grade` runs from two hooks. When you submit a prompt it records where the turn started, and prints nothing. When the agent stops, it compares the checkout then with the turn's start and reports only what the turn changed: each new deviation with its file pair, layers, rule and the reference, and each fixed one. When the turn changed no deviation, it prints nothing.
+
+- **New deviations** go to the agent, once per distinct result in a turn, so it can fix them. Add `--fail-on new` to block the stop until it does; the hook still lets the turn end once the same result has been reported.
+- **Only fixed deviations**, and anything that kept the turn from being checked (no daemon, the index still catching up, the rules still being computed, an invalid rules file), are shown to you only, as one line. The hook never fails a turn and never starts the daemon.
+- **What counts** is the working tree, committed or not. The hook can't tell who made an edit, so an edit you make in your editor during the turn counts toward it.
+- **Long turns.** When a turn starts, the daemon keeps the turn's starting rules result in memory, so a turn of any length is graded, up to the hour a turn baseline lasts unused. It keeps at most four such results at once; a turn past that keeps only its starting revision, which Trellis keeps for about 15 minutes after the turn's first edit, and a longer turn then ends "turn start no longer retained".
+
+The hook reads the checkout from the hook input's `cwd`, so it follows an agent into a worktree; `--workspace` is used only when the input has none. Its stop hook waits at most `--wait-secs` (30 by default, at most 120) for the result.
+
+**Install them.** `trellis install --agents claude,codex --hooks grade` adds both hooks for Claude Code and Codex (a bare `--hooks` adds the events hook too), and `--fail-on new` makes them blocking. It previews the change and asks first; `trellis uninstall` removes them and `trellis doctor` checks them. See [Set up coding agents](agent-install.md#hooks).
+
+**Subagents (Claude Code).** The same command also runs from Claude Code's `SubagentStart` and `SubagentStop` hooks, which `trellis install` adds too. Each subagent's turn runs from its start to its stop, keyed by its `agent_id`, and its report goes to the subagent, which can fix what it added. Subagents working in the same checkout can't be told apart: each one's report covers every edit made in that checkout while it ran, and the main agent's `Stop` covers them all again. Claude Code says a subagent starts in the main conversation's working directory, and doesn't say that a subagent with `isolation: worktree` reports its worktree to hooks, so such a subagent may be graded in the main checkout rather than its own worktree, or get "no turn baseline".
+
+**Claude Code by hand.** Add the hooks to `.claude/settings.json` in your repository. Keep the `# trellis:grade` marker at the end of each command: it is how `trellis install`, `uninstall` and `doctor` find them.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client claude --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The agent then sees, after a turn that crossed a layer boundary:
+
+```text
+Trellis: this turn added 1 architecture deviation (rules at index revision 1012, turn start 1007).
+- new: `src/domain/order.rs` (layer `domain`) -> `src/ui/view.rs` (layer `ui`), rule `$layers`, at `src/domain/order.rs:12` `crate::ui::view::render`
+Fix the reference, or ask for a reviewed exception in .trellis/rules.toml. trellis_rules_explain explains a row.
+```
+
+**Codex by hand.** Add the same two hooks to `.codex/hooks.json` with `--client codex`, and trust them in Codex's `/hooks`. Codex has no way to give a stop hook's report to the agent without continuing the turn, so a new deviation always continues the turn with the report as its prompt, once per distinct result:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/trellis hook grade --client codex --workspace /absolute/path/to/repo 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Keep each hook's `timeout` above the hook's own bound: 2 seconds for the prompt and subagent-start hooks, and `--wait-secs` for the stop hooks, plus some margin. `trellis install` writes 10 and 45 seconds.
 
 Agents can use `trellis_rules_check` and `trellis_rules_explain`, and the `trellis_propose_rules` MCP prompt drafts apps and layers for you to review. See the [rules reference](rules.md) for exceptions and external package rules.
 

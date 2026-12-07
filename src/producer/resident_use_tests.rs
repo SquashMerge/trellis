@@ -297,6 +297,50 @@ fn facts<'a>(ours: &'a Ours, base: Option<&'a SelectedBase>) -> ModeFacts<'a> {
     }
 }
 
+fn typescript_row() -> Row {
+    profiles::row(
+        Target::Real(ProducerName::ScipTypescript),
+        TrustProfile::Restricted,
+    )
+    .unwrap()
+}
+
+/// #1558: where the pin's delta mode names the build's target, a use asks for a delta.
+#[test]
+fn a_qualified_target_runs_scip_typescript_deltas() {
+    assert_eq!(driver(&typescript_row(), &pin()), Ok(Driver::TypeScript));
+    let engine = delta_engine_on(&pin(), "aarch64-apple-darwin");
+    assert_eq!(engine.as_deref(), Some("5.9.3"));
+    let ours = ours();
+    let base = base(&ours);
+    let mode = decide(&ModeFacts {
+        qualified: engine.as_deref(),
+        ..facts(&ours, Some(&base))
+    });
+    assert!(matches!(mode, Mode::Delta { .. }), "{mode:?}");
+}
+
+/// #1575: elsewhere the resident driver still runs, in full only, and the run says so.
+#[test]
+fn an_unqualified_target_runs_scip_typescript_full_emissions() {
+    assert_eq!(driver(&typescript_row(), &pin()), Ok(Driver::TypeScript));
+    let engine = delta_engine_on(&pin(), "unrecorded-test-target");
+    assert_eq!(engine, None);
+    let ours = ours();
+    let base = base(&ours);
+    let asked = decide(&ModeFacts {
+        qualified: engine.as_deref(),
+        ..facts(&ours, Some(&base))
+    });
+    assert_eq!(asked, Mode::Full("not qualified"));
+    let reply = Reply::Full {
+        reason: None,
+        engine: "5.9.3".into(),
+        documents: None,
+    };
+    assert_eq!(note(&reply, &asked), "resident: full (not qualified)");
+}
+
 #[test]
 fn every_condition_holds_so_the_use_asks_for_a_delta_on_the_base() {
     let ours = ours();
@@ -449,14 +493,250 @@ fn project_references_keep_scip_typescript_on_its_batch_command() {
         from: Vec::new(),
         detail: String::new(),
     };
-    assert!(serves(&row, &[references(json!([]))]));
-    assert!(!serves(&row, &[references(json!(["a/tsconfig.json"]))]));
+    assert_eq!(unserved(&row, &[references(json!([]))]), None);
+    assert_eq!(
+        unserved(&row, &[references(json!(["a/tsconfig.json"]))]),
+        Some(PROJECT_REFERENCES)
+    );
+    // #1511: an Angular-style checkout is several programs, so its automatic runs use the
+    // batch command, which follows the references and keeps each file's first document.
+    assert_eq!(
+        unserved(
+            &row,
+            &[references(json!([
+                "tsconfig.app.json",
+                "tsconfig.spec.json"
+            ]))]
+        ),
+        Some(PROJECT_REFERENCES)
+    );
+}
+
+// --- scip-java's driver (#1547) ---
+
+fn setting(name: &'static str, value: Value) -> crate::producer::settings::Setting {
+    crate::producer::settings::Setting {
+        name,
+        value,
+        source: crate::producer::settings::Source::Default,
+        from: Vec::new(),
+        detail: String::new(),
+    }
+}
+
+#[test]
+fn only_a_trusted_gradle_build_has_a_resident_scip_java_server() {
+    let java = |trust| profiles::row(Target::Real(ProducerName::ScipJava), trust).unwrap();
+    let gradle = [setting("java.buildTool", json!("Gradle"))];
+    assert_eq!(unserved(&java(TrustProfile::Trusted), &gradle), None);
+    assert_eq!(
+        unserved(
+            &java(TrustProfile::Trusted),
+            &[setting("java.buildTool", json!("Maven"))]
+        ),
+        Some(JAVA_NOT_GRADLE)
+    );
+    assert_eq!(
+        unserved(&java(TrustProfile::Restricted), &gradle),
+        Some(JAVA_RESTRICTED)
+    );
+}
+
+/// #1558: scip-java's driver runs where the pin's delta mode names the build's target, and
+/// elsewhere the run keeps its batch command, with the note a native driver's gives.
+fn java_driver_for(target: &str) -> std::result::Result<Driver, &'static str> {
+    let pin = crate::producer_pin::pinned_producer_by_id("scip-java").unwrap();
+    let settings = [
+        setting("java.buildTool", json!("Gradle")),
+        setting(super::super::settings::JAVA_BUILD_LAUNCHER, json!("gradle")),
+    ];
+    java_driver_on(&pin, &settings, Path::new("/w"), target)
+}
+
+#[test]
+fn the_java_driver_serves_a_target_its_pin_qualifies() {
+    assert_eq!(
+        java_driver_for("aarch64-apple-darwin"),
+        Ok(Driver::Java {
+            build: PathBuf::from("gradle"),
+            exclude_tasks: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn an_unqualified_target_keeps_the_java_batch_command() {
+    assert_eq!(
+        java_driver_for("unrecorded-test-target"),
+        Err(crate::producer::detect::NOT_QUALIFIED)
+    );
+}
+
+#[test]
+fn the_java_driver_runs_the_approved_launcher_with_the_workspace_exclusions() {
+    let pin = crate::producer_pin::pinned_producer_by_id("scip-java").unwrap();
+    let workspace = Path::new("/w");
+    let settings = |launcher: &str, tasks: Value| {
+        [
+            setting("java.buildTool", json!("Gradle")),
+            setting(super::super::settings::JAVA_BUILD_LAUNCHER, json!(launcher)),
+            setting(super::super::settings::JAVA_RESIDENT_EXCLUDE_TASKS, tasks),
+        ]
+    };
+    let qualified = crate::producer_pin::java_delta_qualified(&pin);
+    let driver = java_driver(
+        &pin,
+        &settings("gradlew", json!(["bootBuildInfo"])),
+        workspace,
+    );
+    if !qualified {
+        assert_eq!(driver, Err(crate::producer::detect::NOT_QUALIFIED));
+        return;
+    }
+    assert_eq!(
+        driver,
+        Ok(Driver::Java {
+            build: PathBuf::from("/w/gradlew"),
+            exclude_tasks: vec!["bootBuildInfo".to_owned()],
+        })
+    );
+    assert_eq!(
+        java_driver(&pin, &settings("gradle", json!([])), workspace),
+        Ok(Driver::Java {
+            build: PathBuf::from("gradle"),
+            exclude_tasks: Vec::new(),
+        })
+    );
+    let driver = java_driver(&pin, &settings("gradlew", json!(["a", ":b:c"])), workspace).unwrap();
+    assert_eq!(driver.runtime_name(), JAVA_DRIVER_RUNTIME);
+    assert_eq!(driver.sha256(), crate::producer::java_driver::DRIVER_SHA256);
+    assert!(driver.answers_cancel() && driver.is_java() && !driver.is_native());
+    let argv = java_argv(
+        Path::new("/l/scip-java"),
+        Path::new("/w/gradlew"),
+        "{serverDir}",
+        &["a".to_owned(), ":b:c".to_owned()],
+        8 << 30,
+    )
+    .unwrap();
+    assert_eq!(argv[1], crate::producer::java_driver::SUBCOMMAND);
+    assert_eq!(
+        argv[2..],
+        [
+            "--driver-sha256",
+            crate::producer::java_driver::DRIVER_SHA256,
+            "--launcher",
+            "/l/scip-java",
+            "--build",
+            "/w/gradlew",
+            "--server",
+            "{serverDir}",
+            "--memory-bytes",
+            "8589934592",
+            "--exclude-task",
+            "a",
+            "--exclude-task",
+            ":b:c",
+        ]
+    );
+}
+
+#[test]
+fn the_java_ready_line_names_the_compiled_driver_and_the_pinned_scip_java() {
+    let sha = crate::producer::java_driver::DRIVER_SHA256;
+    let line = |sha: &str, version: &str| {
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "scipJava": version}).to_string()
+    };
+    assert!(check_java_ready(&line(sha, "0.0.0-SNAPSHOT"), "0.0.0-SNAPSHOT").is_ok());
+    let error = |text: &str| {
+        check_java_ready(text, "0.0.0-SNAPSHOT")
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(&line(&"0".repeat(64), "0.0.0-SNAPSHOT")),
+        "resident: driver hash mismatch"
+    );
+    assert_eq!(
+        error(&line(sha, "0.14.2")),
+        "resident: scip-java version mismatch"
+    );
+    let mut extra: Value = serde_json::from_str(&line(sha, "0.0.0-SNAPSHOT")).unwrap();
+    extra["node"] = json!("v1");
+    assert_eq!(error(&extra.to_string()), "resident: malformed ready line");
+}
+
+#[test]
+fn a_java_build_failure_is_its_own_reply() {
+    let reply = |reason: &str| {
+        parse_reply(
+            &json!({"v": 1, "id": "u", "type": "buildFailed", "reason": reason,
+                    "tail": ["Compilation failed"]})
+            .to_string(),
+            "u",
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        reply("build failed"),
+        Reply::BuildFailed {
+            reason: "build_failed".to_owned(),
+            tail: vec!["Compilation failed".to_owned()],
+        }
+    );
+    assert_eq!(
+        reply("build_tool_busy"),
+        Reply::BuildFailed {
+            reason: "build_tool_busy".to_owned(),
+            tail: vec!["Compilation failed".to_owned()],
+        }
+    );
+    let delta = parse_reply(
+        &json!({"v": 1, "id": "u", "type": "done", "mode": "delta", "scipJava": "0.0.0-SNAPSHOT",
+                "reemitted": ["A.java"], "emitted": ["A.java"]})
+        .to_string(),
+        "u",
+    )
+    .unwrap();
+    let Reply::Delta { engine, .. } = delta else {
+        panic!("{delta:?}")
+    };
+    assert_eq!(engine, "0.0.0-SNAPSHOT");
+}
+
+#[test]
+fn java_deltas_drop_generated_sources_under_build_output_only() {
+    let set =
+        |items: &[&str]| -> BTreeSet<String> { items.iter().map(|i| (*i).to_owned()).collect() };
+    let dirs = vec!["build".to_owned(), "target".to_owned(), "out".to_owned()];
+    let requested = set(&["src/A.java", "lib/src/B.java"]);
+    assert_eq!(
+        requested_only(
+            &set(&[
+                "src/A.java",
+                "build/generated/G.java",
+                "lib/build/generated/H.java",
+                "out/I.java",
+            ]),
+            &requested,
+            &dirs
+        )
+        .unwrap(),
+        set(&["src/A.java"])
+    );
+    assert_eq!(
+        requested_only(&set(&["src/Unlisted.java"]), &requested, &dirs)
+            .unwrap_err()
+            .to_string(),
+        "resident: re-emitted document outside the request"
+    );
 }
 
 // --- rust-analyzer's driver (#1419) ---
 
 fn rust_driver() -> Driver {
-    Driver::RustAnalyzer {
+    Driver::Native {
+        kind: NativeDriver::RustAnalyzer,
         path: PathBuf::from("/opt/trellis/trellis-rust-analyzer-driver"),
         sha256: "d".repeat(64),
     }
@@ -469,9 +749,15 @@ fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analy
     let line = |sha: &str, version: &str| {
         json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
     };
-    check_rust_ready(&line(&sha, pinned), &sha, pinned).unwrap();
+    check_native_ready(
+        &line(&sha, pinned),
+        NativeDriver::RustAnalyzer,
+        &sha,
+        pinned,
+    )
+    .unwrap();
     let error = |line: &str| {
-        check_rust_ready(line, &sha, pinned)
+        check_native_ready(line, NativeDriver::RustAnalyzer, &sha, pinned)
             .unwrap_err()
             .to_string()
     };
@@ -594,6 +880,7 @@ fn rust_analyzers_command_runs_the_copied_driver_under_the_pinned_toolchain() {
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: None,
         site_packages: None,
@@ -644,21 +931,28 @@ fn a_copied_rust_driver_must_have_the_verified_hash() {
     fs::create_dir(&server).unwrap();
     prepare_dirs(
         &server,
-        &Driver::RustAnalyzer {
+        &Driver::Native {
+            kind: NativeDriver::RustAnalyzer,
             path: installed.clone(),
             sha256,
         },
     )
     .unwrap();
     assert_eq!(
-        fs::read(server.join("driver").join(RUST_DRIVER_FILE)).unwrap(),
+        fs::read(
+            server
+                .join("driver")
+                .join(NativeDriver::RustAnalyzer.file())
+        )
+        .unwrap(),
         b"driver bytes"
     );
     let other = scratch.path().join("other");
     fs::create_dir(&other).unwrap();
     let error = prepare_dirs(
         &other,
-        &Driver::RustAnalyzer {
+        &Driver::Native {
+            kind: NativeDriver::RustAnalyzer,
             path: installed,
             sha256: "0".repeat(64),
         },
@@ -685,7 +979,12 @@ fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
         json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
     };
     for target in &pin.target_pins {
-        let accepted = check_rust_ready(&line(&target.version), &sha, &target.version);
+        let accepted = check_native_ready(
+            &line(&target.version),
+            NativeDriver::RustAnalyzer,
+            &sha,
+            &target.version,
+        );
         assert!(accepted.is_ok(), "{}", target.target);
     }
     let other = pin
@@ -695,10 +994,222 @@ fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
         .find(|version| *version != pin.version);
     if let Some(other) = other {
         assert_eq!(
-            check_rust_ready(&line(&other), &sha, &pin.version)
-                .unwrap_err()
-                .to_string(),
+            check_native_ready(
+                &line(&other),
+                NativeDriver::RustAnalyzer,
+                &sha,
+                &pin.version
+            )
+            .unwrap_err()
+            .to_string(),
             "resident: rust-analyzer version mismatch"
         );
     }
+}
+
+// --- Pyrefly's driver (#1508) ---
+
+fn pyrefly_driver() -> Driver {
+    Driver::Native {
+        kind: NativeDriver::Pyrefly,
+        path: PathBuf::from("/opt/trellis/trellis-pyrefly-driver"),
+        sha256: "e".repeat(64),
+    }
+}
+
+#[test]
+fn pyreflys_ready_line_names_the_verified_driver_and_the_pinned_pyrefly() {
+    let sha = "e".repeat(64);
+    let line = |value: Value| value.to_string();
+    let good = json!({"v": 1, "type": "ready", "driverSha256": sha, "pyrefly": "1.6.0-dev.2"});
+    let ready = check_native_ready(
+        &line(good.clone()),
+        NativeDriver::Pyrefly,
+        &sha,
+        "1.6.0-dev.2",
+    )
+    .unwrap();
+    assert_eq!(ready.engine, "1.6.0-dev.2");
+    let error = |value: Value| {
+        check_native_ready(&line(value), NativeDriver::Pyrefly, &sha, "1.6.0-dev.2")
+            .unwrap_err()
+            .to_string()
+    };
+    let mut other = good.clone();
+    other["pyrefly"] = json!("1.5.2");
+    assert_eq!(error(other), "resident: pyrefly version mismatch");
+    let mut other = good.clone();
+    other["driverSha256"] = json!("0".repeat(64));
+    assert_eq!(error(other), "resident: driver hash mismatch");
+    // rust-analyzer's ready line is not Pyrefly's, and nothing else may ride along.
+    assert_eq!(
+        error(json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": "1.6.0-dev.2"})),
+        "resident: malformed ready line"
+    );
+    let mut extra = good;
+    extra["files"] = json!(3);
+    assert_eq!(error(extra), "resident: malformed ready line");
+}
+
+#[test]
+fn pyreflys_replies_carry_its_version_and_echoed_hashes() {
+    let documents = json!([{"path": "pkg/a.py", "sha256": "a".repeat(64)}]);
+    let reply = json!({"v":1,"id":"u1","type":"done","mode":"delta","pyrefly":"1.6.0-dev.2","reemitted":["pkg/a.py","pkg/b.py"],"emitted":["pkg/a.py"],"documents":documents});
+    assert_eq!(
+        parse_reply(&reply.to_string(), "u1").unwrap(),
+        Reply::Delta {
+            engine: "1.6.0-dev.2".into(),
+            reemitted: BTreeSet::from(["pkg/a.py".to_owned(), "pkg/b.py".to_owned()]),
+            emitted: BTreeSet::from(["pkg/a.py".to_owned()]),
+            documents: Some(vec![("pkg/a.py".into(), "a".repeat(64))]),
+        }
+    );
+    let reload =
+        json!({"v":1,"id":"u1","type":"reload","reason":"config: pyproject.toml (pyproject.toml)"});
+    assert_eq!(
+        parse_reply(&reload.to_string(), "u1").unwrap(),
+        Reply::Reload {
+            reason: "config: pyproject.toml (pyproject.toml)".into()
+        }
+    );
+}
+
+/// Pyrefly's resident command is its driver with the batch command's `check` arguments after
+/// `--`, without the launcher, `check` and `--report-scip <output>`.
+#[test]
+fn pyreflys_check_arguments_are_the_batch_commands_without_its_output() {
+    let batch: Vec<String> = [
+        "/opt/bin/pyrefly",
+        "check",
+        "--config",
+        "pyproject.toml",
+        "--report-scip",
+        "{serverDir}/out/index.scip",
+        "--report-scip-project-name",
+        "app",
+        "--skip-interpreter-query",
+        "--site-package-path",
+        "/venv/lib/python3.12/site-packages",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(
+        pyrefly_check_args(&batch).unwrap(),
+        [
+            "--config",
+            "pyproject.toml",
+            "--report-scip-project-name",
+            "app",
+            "--skip-interpreter-query",
+            "--site-package-path",
+            "/venv/lib/python3.12/site-packages",
+        ]
+    );
+    let mut inline = batch.clone();
+    inline.splice(
+        4..6,
+        ["--report-scip={serverDir}/out/index.scip".to_owned()],
+    );
+    assert_eq!(
+        pyrefly_check_args(&inline).unwrap(),
+        pyrefly_check_args(&batch).unwrap()
+    );
+    let error = |argv: &[String]| pyrefly_check_args(argv).unwrap_err().to_string();
+    assert_eq!(
+        error(&batch[..4]),
+        "invalid_request: the Pyrefly batch command writes no SCIP"
+    );
+    assert_eq!(
+        error(&batch[..5]),
+        "invalid_request: `--report-scip` without its output"
+    );
+    let mut index = batch.clone();
+    index[1] = "index".into();
+    assert_eq!(
+        error(&index),
+        "invalid_request: the Pyrefly batch command is not `pyrefly check`"
+    );
+}
+
+#[test]
+fn pyreflys_driver_entry_and_stub_flag() {
+    let driver = pyrefly_driver();
+    assert!(driver.is_native());
+    assert_eq!(driver.native(), Some(NativeDriver::Pyrefly));
+    assert_eq!(driver.file(), "trellis-pyrefly-driver");
+    assert_eq!(runtime_entry(&driver).name, "trellis-pyrefly-driver");
+    assert_eq!(runtime_entry(&driver).sha256, "e".repeat(64));
+    for producer in ProducerName::ALL {
+        let expected = match producer {
+            ProducerName::RustAnalyzer => Some(NativeDriver::RustAnalyzer),
+            ProducerName::Pyrefly => Some(NativeDriver::Pyrefly),
+            ProducerName::ScipJava | ProducerName::ScipTypescript => None,
+        };
+        assert_eq!(NativeDriver::of(producer), expected, "{producer:?}");
+        assert_eq!(native_row(Target::Real(producer)), expected);
+    }
+}
+
+#[test]
+fn a_busy_resident_build_keeps_its_failure_reason() {
+    let busy = build_failure_diagnostics(&[
+        "> Task :compileJava".to_owned(),
+        "Timeout waiting to lock journal cache (/g/journal-1). It is currently in use by another Gradle instance.".to_owned(),
+    ]);
+    let failure = super::super::failure::summarize("scip-java", true, Some(&busy)).unwrap();
+    assert_eq!(failure.reason.as_deref(), Some("build_tool_busy"));
+    assert_eq!(failure.exit, "code 1");
+    // The build's last lines are the summary's diagnostics (Prime2, #1548).
+    assert_eq!(
+        failure.stderr_lines,
+        [
+            "> Task :compileJava",
+            "Timeout waiting to lock journal cache (/g/journal-1). It is currently in use by another Gradle instance.",
+        ]
+    );
+    let failed = build_failure_diagnostics(&["Compilation failed".to_owned()]);
+    let failure = super::super::failure::summarize("scip-java", true, Some(&failed)).unwrap();
+    assert_eq!(failure.reason, None);
+    assert_eq!(failure.stderr_lines, ["Compilation failed"]);
+}
+
+#[test]
+fn a_busy_reason_survives_a_tail_that_lost_the_lock_line() {
+    // Prime2's probe (#1548 re-review): the lock line, then 20 ordinary lines.
+    let mut lines = vec![
+        "Timeout waiting to lock journal cache (/g/journal-1). It is currently in use by another Gradle instance.".to_owned(),
+    ];
+    lines.extend((0..20).map(|i| format!("line {i}")));
+    let tail: Vec<String> = lines[lines.len() - 20..].to_vec();
+    let diagnostics = build_failure_diagnostics(&tail);
+    let summary = super::super::failure::summarize("scip-java", true, Some(&diagnostics));
+    assert_eq!(summary.as_ref().unwrap().reason, None);
+    let typed =
+        super::super::failure::with_typed_reason(summary, Some("producer_failed: build_tool_busy"));
+    assert_eq!(typed.unwrap().reason.as_deref(), Some("build_tool_busy"));
+    let failed = super::super::failure::with_typed_reason(
+        super::super::failure::summarize("scip-java", true, Some(&diagnostics)),
+        Some("producer_failed: build_failed"),
+    );
+    assert_eq!(failed.unwrap().reason, None);
+}
+
+#[test]
+fn an_artifact_limit_is_its_own_reply() {
+    let reply = |limit: &str| {
+        parse_reply(
+            &json!({"v": 1, "id": "u", "type": "limitExceeded", "limit": limit}).to_string(),
+            "u",
+        )
+    };
+    assert_eq!(
+        reply("producer artifact bytes").unwrap(),
+        Reply::LimitExceeded {
+            limit: "producer artifact bytes"
+        }
+    );
+    assert_eq!(
+        reply("anything").unwrap_err().to_string(),
+        "resident: malformed reply"
+    );
 }

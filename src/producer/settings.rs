@@ -14,8 +14,11 @@
 //! key `[project]` lacks), else the root `setup.cfg`, in the trusted profile, whose worktree
 //! holds those files (#717, #1506).
 //!
-//! scip-java: the build tool scip-java 0.12.3 detects from the retained root build files and
-//! `lsif-java.json`, in the trusted profile; two build tools together are contradictory.
+//! scip-java: the build tool scip-java detects from the retained root build files and
+//! `lsif-java.json`, in the trusted profile; two build tools together are contradictory. A
+//! trusted Gradle or Maven run also gets the checkout's wrapper, or else the `gradle` or `mvn`
+//! on the declared PATH, and a Gradle run the JDK its root build file's toolchain declares
+//! (#1510).
 
 use super::TrustProfile;
 use super::profiles::{Generated, Rules};
@@ -25,7 +28,9 @@ use crate::scip_raw::python_identifier as identifier;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// The rust-analyzer config a run gets when it enables features, under the run directory.
 pub const RUST_ANALYZER_CONFIG: &str = "producer-config/rust-analyzer.json";
@@ -49,12 +54,12 @@ pub const PYTHON_PROJECT_VERSION_FLAG: &str = "--report-scip-project-version";
 const PYPROJECT: &str = "pyproject.toml";
 const SETUP_CFG: &str = "setup.cfg";
 const MAX_PYTHON_VALUE_BYTES: usize = 256;
-/// The root files by which scip-java 0.12.3 detects Maven. It detects Gradle by
+/// The root files by which scip-java detects Maven. It detects Gradle by
 /// `build.gradle`, `build.gradle.kts` or `settings.gradle`; neither `settings.gradle.kts` nor
 /// `gradle.properties` alone selects Gradle (probed against the pinned launcher).
 const MAVEN_FILES: [&str; 1] = ["pom.xml"];
 const GRADLE_FILES: [&str; 3] = ["build.gradle", "build.gradle.kts", "settings.gradle"];
-/// scip-java 0.12.3 detects its SCIP build tool by a root `lsif-java.json`, beside any other
+/// scip-java detects its SCIP build tool by a root `lsif-java.json`, beside any other
 /// build tool it detects (probed with `--build-tool trellis-probe`, #717).
 const SCIP_FILES: [&str; 1] = ["lsif-java.json"];
 
@@ -187,18 +192,27 @@ pub enum Source {
     Default,
 }
 
-/// A project file a setting was read from, with its retained content hash.
+/// A project file a setting was read from, with its retained content hash; `null` for an
+/// optional file the setting found absent (#1528).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Origin {
     pub path: String,
-    pub sha256: String,
+    pub sha256: Option<String>,
 }
 
 impl Origin {
     pub fn of(input: &RootInput) -> Self {
         Self {
             path: input.path.clone(),
-            sha256: input.sha256(),
+            sha256: Some(input.sha256()),
+        }
+    }
+
+    /// A checkout file read with `bytes`.
+    fn read(path: &str, bytes: &[u8]) -> Self {
+        Self {
+            path: path.to_owned(),
+            sha256: Some(hex::encode(sha2::Sha256::digest(bytes))),
         }
     }
 }
@@ -561,6 +575,7 @@ pub fn rust(
             path: RUST_ANALYZER_CONFIG.into(),
             bytes: serde_json::to_vec(&json!({"cargo": {"features": features.value}}))?,
             default_only: false,
+            executable: false,
         });
     }
     settings.insert(0, features);
@@ -1127,6 +1142,7 @@ pub fn pyrefly_module_names(
             path: PYREFLY_MODULE_NAMES.into(),
             bytes: serde_json::to_vec(&names)?,
             default_only: false,
+            executable: false,
         });
     }
     Ok(())
@@ -1134,31 +1150,374 @@ pub fn pyrefly_module_names(
 
 /// scip-java's `java.buildTool`. The trusted profile passes it as `--build-tool`; the
 /// restricted profile omits the build files, so scip-java reads the Trellis-written
-/// `lsif-java.json` and nothing is passed.
+/// `lsif-java.json` and nothing is passed. A trusted Gradle or Maven run, which runs in the
+/// checkout itself (#1528), also lists `java.buildLauncher` (#1510), and a trusted Gradle run
+/// lists `java.toolchain`.
 pub fn java(
     rules: &mut Rules,
     inputs: &RetainedInputs,
     trust: TrustProfile,
     overridden: Option<JavaBuildTool>,
+    workspace: &Path,
 ) -> Result<Vec<Setting>> {
+    let mut settings = vec![java_build_tool(
+        rules, inputs, trust, overridden, workspace,
+    )?];
+    let tool = match settings[0].value.as_str() {
+        Some("Gradle") => JavaBuildTool::Gradle,
+        Some("Maven") => JavaBuildTool::Maven,
+        _ => return Ok(settings),
+    };
+    if tool == JavaBuildTool::Gradle {
+        settings.push(java_toolchain(inputs)?);
+    }
+    settings.push(build_launcher(tool, workspace)?);
+    if tool == JavaBuildTool::Gradle {
+        settings.push(resident_exclude_tasks(workspace)?);
+    }
+    Ok(settings)
+}
+
+/// The setting that lists the Gradle tasks a resident scip-java server excludes from its
+/// builds (#1547, owner ruling (b)).
+pub const JAVA_RESIDENT_EXCLUDE_TASKS: &str = "java.residentExcludeTasks";
+
+/// `java.residentExcludeTasks` (#1547): the workspace owner's `residentExcludeTasks` in the
+/// `[auto.scip-java]` table of `.trellis/producers.toml`, which a resident server passes to every
+/// build as `-x <task>`. It is a setting so that it is in `planSha256` and the settings digest: a
+/// delta's base was built under the same list. Trellis never invents an exclusion, and the batch
+/// command ignores the list. A file or table without the key, or a list `producers.toml`'s own
+/// check refuses (a resident run then never starts), gives `[]`.
+fn resident_exclude_tasks(workspace: &Path) -> Result<Setting> {
+    let name = JAVA_RESIDENT_EXCLUDE_TASKS;
+    let default = |detail: &str| Setting {
+        name,
+        value: json!([]),
+        source: Source::Default,
+        from: Vec::new(),
+        detail: detail.to_owned(),
+    };
+    let path = super::auto_config::PATH;
+    let Some(bytes) = checkout_file(workspace, path)? else {
+        return Ok(default(
+            "no .trellis/producers.toml, so a resident build excludes no task",
+        ));
+    };
+    let listed = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| super::auto_config::resident_exclude_tasks(text, "scip-java"));
+    match listed {
+        Some(Ok(tasks)) => Ok(Setting {
+            name,
+            value: json!(tasks),
+            source: Source::Project,
+            from: vec![Origin::read(path, &bytes)],
+            detail: "the workspace's [auto.scip-java] residentExcludeTasks, passed to each resident build as -x".into(),
+        }),
+        Some(Err(_)) => Ok(default(
+            "producers.toml's residentExcludeTasks is invalid, so no resident run starts",
+        )),
+        None => Ok(default(
+            "producers.toml names no residentExcludeTasks for scip-java, so a resident build excludes no task",
+        )),
+    }
+}
+
+/// The setting that names a trusted Gradle run's JDK feature release (#1510).
+pub const JAVA_TOOLCHAIN: &str = "java.toolchain";
+/// The setting that names what runs a trusted Gradle or Maven build (#1510).
+pub const JAVA_BUILD_LAUNCHER: &str = "java.buildLauncher";
+
+/// `java.toolchain`: the feature release `JavaLanguageVersion.of(N)` names in the root
+/// `build.gradle` or `build.gradle.kts`, read as text (Gradle build files are code, and are
+/// never run to find it). More than one release there is contradictory.
+fn java_toolchain(inputs: &RetainedInputs) -> Result<Setting> {
+    let name = JAVA_TOOLCHAIN;
+    let mut found: BTreeSet<u32> = BTreeSet::new();
+    let mut from = Vec::new();
+    for input in inputs
+        .config
+        .iter()
+        .filter(|input| matches!(input.path.as_str(), "build.gradle" | "build.gradle.kts"))
+    {
+        let releases = toolchain_releases(
+            &String::from_utf8_lossy(&input.bytes),
+            input.path.ends_with(".kts"),
+        );
+        if !releases.is_empty() {
+            from.push(Origin::of(input));
+            found.extend(releases);
+        }
+    }
+    match found.len() {
+        0 => Ok(Setting {
+            name,
+            value: Value::Null,
+            source: Source::Default,
+            from: Vec::new(),
+            detail: "the root Gradle build file declares no toolchain, so the configured JAVA_HOME, else the first JDK on the declared PATH, runs the build".into(),
+        }),
+        1 => {
+            let release = *found.first().expect("one release");
+            Ok(Setting {
+                name,
+                value: json!(release),
+                source: Source::Project,
+                detail: format!(
+                    "JavaLanguageVersion.of({release}) selects the JDK {release} at JAVA_HOME or on the declared PATH"
+                ),
+                from,
+            })
+        }
+        _ => Err(unresolved(format!(
+            "the root Gradle build file declares toolchains {}, and Trellis will not choose",
+            found
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ))),
+    }
+}
+
+/// The releases `JavaLanguageVersion.of(<N>)` or `JavaLanguageVersion.of("<N>")` name in the
+/// code of `text`, a Groovy or (`kotlin`) Kotlin build script. A call inside a comment or a
+/// string does not count, and a script the pass is uncertain about gives none
+/// ([`super::gradle_text::mask`]).
+pub fn toolchain_releases(text: &str, kotlin: bool) -> BTreeSet<u32> {
+    const CALL: &str = "JavaLanguageVersion.of(";
+    let masked = super::gradle_text::mask(text, kotlin);
+    let mut out = BTreeSet::new();
+    // A possible slashy string makes the code uncertain, so no toolchain is inferred and the
+    // configured JAVA_HOME or the PATH's JDK runs the build.
+    if masked.uncertain {
+        return out;
+    }
+    for (at, _) in masked.code.match_indices(CALL) {
+        let argument = masked.code_and_strings[at + CALL.len()..].trim_start();
+        let argument = argument.strip_prefix(['"', '\'']).unwrap_or(argument);
+        let digits: String = argument.chars().take_while(char::is_ascii_digit).collect();
+        let after = argument[digits.len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start();
+        if after.starts_with(')')
+            && let Ok(release) = digits.parse::<u32>()
+            && digits.len() <= 4
+        {
+            out.insert(release);
+        }
+    }
+    out
+}
+
+/// The largest wrapper file the plan reads from the checkout.
+pub const MAX_WRAPPER_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The bytes of the checkout's regular file `relative`, or `None` when it (or a directory on
+/// the way) is absent. A symlink is followed only to a regular file inside the checkout; one
+/// that leaves it, or anything else that is not a readable regular file within the cap,
+/// refuses.
+fn checkout_file(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = workspace.join(relative);
+    for dir in Path::new(relative).ancestors().skip(1) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(workspace.join(dir)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+        }
+    }
+    let path = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let inside = std::fs::canonicalize(&path).ok().filter(|real| {
+                std::fs::canonicalize(workspace).is_ok_and(|root| real.starts_with(root))
+            });
+            match inside {
+                Some(real) => real,
+                None => {
+                    return Err(unresolved(format!(
+                        "{relative} is a symlink that leaves the checkout"
+                    )));
+                }
+            }
+        }
+        Ok(_) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+    };
+    // Non-blocking, so a named pipe cannot stall the plan before the regular-file check.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unresolved(format!("{relative}: {error}"))),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| unresolved(format!("{relative}: {error}")))?;
+    ensure!(
+        meta.is_file(),
+        unresolved(format!("{relative} is not a regular file"))
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_WRAPPER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| unresolved(format!("{relative}: {error}")))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_WRAPPER_BYTES,
+        unresolved(format!(
+            "{relative} is larger than {MAX_WRAPPER_BYTES} bytes"
+        ))
+    );
+    Ok(Some(bytes))
+}
+
+/// Whether the checkout's `script` is executable by this user, as Java's
+/// `Files.isExecutable` (`access(2)` with `X_OK`) decides.
+fn executable(workspace: &Path, script: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(workspace.join(script).as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated C string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// `java.buildLauncher` (#1510, #1528): what runs the build, decided exactly as pinned
+/// scip-java 0.14.2 decides it. Upstream runs the checkout's wrapper script when it is a regular
+/// file and executable, and otherwise the build tool on the `PATH`, without looking at the
+/// wrapper's other files:
+///
+/// - `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/GradleBuildTool.kt:82`:
+///   `if (Files.isRegularFile(gradleWrapper) && Files.isExecutable(gradleWrapper))`, else
+///   `"gradle"`;
+/// - `scip-java/src/main/kotlin/org/scip_code/scip_java/buildtools/MavenBuildTool.kt:25`:
+///   `if (Files.isRegularFile(mvnw) && Files.isExecutable(mvnw)) mvnw.toString()`, else
+///   `"mvn"`.
+///
+/// So the script names the launcher iff it is an executable regular file. Its hash and its
+/// companions' are in `from`: Gradle's `gradle/wrapper/gradle-wrapper.jar` and
+/// `gradle-wrapper.properties`, and Maven's `.mvn/wrapper/maven-wrapper.properties`, which the
+/// script cannot run without, and Maven's optional `.mvn/wrapper/maven-wrapper.jar`, listed with
+/// a `null` hash when absent (the script then downloads it). An executable script missing a
+/// required companion refuses: the build would run an incomplete wrapper. A script that is not
+/// executable is not the wrapper, and the `gradle` or `mvn` on the declared PATH runs the build,
+/// which the plan resolves and lists in `runtimeExecutables`. The run is in the checkout, so
+/// nothing is supplied. A script that is not a regular file, or a symlink leaving the checkout,
+/// refuses as every checkout file read does.
+pub(crate) fn build_launcher(tool: JavaBuildTool, workspace: &Path) -> Result<Setting> {
+    let name = JAVA_BUILD_LAUNCHER;
+    let (script, required, optional, program): (&str, &[&str], &[&str], &str) = match tool {
+        JavaBuildTool::Gradle => (
+            "gradlew",
+            &[
+                "gradle/wrapper/gradle-wrapper.jar",
+                "gradle/wrapper/gradle-wrapper.properties",
+            ],
+            &[],
+            "gradle",
+        ),
+        _ => (
+            "mvnw",
+            &[".mvn/wrapper/maven-wrapper.properties"],
+            &[".mvn/wrapper/maven-wrapper.jar"],
+            "mvn",
+        ),
+    };
+    let on_path = |detail: String| Setting {
+        name,
+        value: json!(program),
+        source: Source::Default,
+        from: Vec::new(),
+        detail,
+    };
+    let Some(bytes) = checkout_file(workspace, script)? else {
+        return Ok(on_path(format!(
+            "the checkout has no {script}, so the {program} on the declared PATH runs the build"
+        )));
+    };
+    if !executable(workspace, script) {
+        return Ok(on_path(format!(
+            "the checkout's {script} is not executable, so scip-java runs the {program} on the declared PATH"
+        )));
+    }
+    let mut from = vec![Origin::read(script, &bytes)];
+    let mut missing = Vec::new();
+    for path in required {
+        match checkout_file(workspace, path)? {
+            Some(bytes) => from.push(Origin::read(path, &bytes)),
+            None => missing.push(*path),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(unresolved(format!(
+            "the checkout's {script} is executable, so scip-java runs it, but {} {} absent and the build would run an incomplete wrapper; restore the wrapper, or make {script} not executable to use the {program} on the declared PATH",
+            missing.join(" and "),
+            if missing.len() == 1 { "is" } else { "are" },
+        )));
+    }
+    for path in optional {
+        from.push(match checkout_file(workspace, path)? {
+            Some(bytes) => Origin::read(path, &bytes),
+            None => Origin {
+                path: (*path).to_owned(),
+                sha256: None,
+            },
+        });
+    }
+    Ok(Setting {
+        name,
+        value: json!(script),
+        source: Source::Project,
+        from,
+        detail: format!("the checkout's executable {script} wrapper runs the build"),
+    })
+}
+
+/// scip-java's `java.buildTool`.
+fn java_build_tool(
+    rules: &mut Rules,
+    inputs: &RetainedInputs,
+    trust: TrustProfile,
+    overridden: Option<JavaBuildTool>,
+    workspace: &Path,
+) -> Result<Setting> {
     let name = "java.buildTool";
     if trust == TrustProfile::Restricted {
-        return Ok(vec![Setting {
+        return Ok(Setting {
             name,
             value: json!("SCIP"),
             source: Source::Default,
             from: Vec::new(),
             detail: "the restricted profile omits the build files, so scip-java reads the Trellis-written lsif-java.json".into(),
-        }]);
+        });
     }
-    let present = |tool: JavaBuildTool| -> Vec<&RootInput> {
-        inputs
+    // scip-java 0.14 also detects Gradle by a root `gradlew`, which the retained revision does
+    // not hold, so the checkout's is read (#1510).
+    let gradlew = match checkout_file(workspace, "gradlew")? {
+        Some(bytes) => vec![Origin::read("gradlew", &bytes)],
+        None => Vec::new(),
+    };
+    let present = |tool: JavaBuildTool| -> Vec<Origin> {
+        let retained = inputs
             .config
             .iter()
             .filter(|input| tool.files().contains(&input.path.as_str()))
-            .collect()
+            .map(Origin::of);
+        match tool {
+            JavaBuildTool::Gradle => retained.chain(gradlew.iter().cloned()).collect(),
+            _ => retained.collect(),
+        }
     };
-    let detected: Vec<(JavaBuildTool, Vec<&RootInput>)> = [
+    let detected: Vec<(JavaBuildTool, Vec<Origin>)> = [
         JavaBuildTool::Scip,
         JavaBuildTool::Maven,
         JavaBuildTool::Gradle,
@@ -1167,7 +1526,7 @@ pub fn java(
     .map(|tool| (tool, present(tool)))
     .filter(|(_, files)| !files.is_empty())
     .collect();
-    let paths = |files: &[&RootInput]| {
+    let paths = |files: &[Origin]| {
         files
             .iter()
             .map(|file| file.path.as_str())
@@ -1178,9 +1537,14 @@ pub fn java(
         (Some(tool), _) => {
             if present(tool).is_empty() {
                 return Err(unresolved(format!(
-                    "--java-build-tool {}, but the checkout has no root {}",
+                    "--java-build-tool {}, but the checkout has no root {}{}",
                     tool.as_str().to_ascii_lowercase(),
-                    tool.files().join(" or ")
+                    tool.files().join(" or "),
+                    if tool == JavaBuildTool::Gradle {
+                        " or gradlew"
+                    } else {
+                        ""
+                    }
                 )));
             }
             Setting {
@@ -1192,25 +1556,25 @@ pub fn java(
             }
         }
         (None, []) => {
-            return Ok(vec![Setting {
+            return Ok(Setting {
                 name,
                 value: Value::Null,
                 source: Source::Default,
                 from: Vec::new(),
-                detail: "no root pom.xml, build.gradle, build.gradle.kts, settings.gradle or lsif-java.json, so scip-java detects no build tool".into(),
-            }]);
+                detail: "no root pom.xml, build.gradle, build.gradle.kts, settings.gradle, gradlew or lsif-java.json, so scip-java detects no build tool".into(),
+            });
         }
         (None, [(tool, files)]) => Setting {
             name,
             value: json!(tool.as_str()),
             source: Source::Project,
-            from: files.iter().map(|file| Origin::of(file)).collect(),
+            from: files.clone(),
             detail: format!("{} selects {}", paths(files), tool.as_str()),
         },
         (None, detected) => {
-            let all: Vec<&RootInput> = detected
+            let all: Vec<Origin> = detected
                 .iter()
-                .flat_map(|(_, files)| files.iter().copied())
+                .flat_map(|(_, files)| files.iter().cloned())
                 .collect();
             let tools: Vec<&str> = detected.iter().map(|(tool, _)| tool.as_str()).collect();
             return Err(unresolved(format!(
@@ -1228,5 +1592,5 @@ pub fn java(
     if let Some(tool) = setting.value.as_str() {
         rules.args.push(("--build-tool", tool.to_owned()));
     }
-    Ok(vec![setting])
+    Ok(setting)
 }

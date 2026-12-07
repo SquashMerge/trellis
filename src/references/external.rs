@@ -1145,15 +1145,37 @@ impl Bound {
 
 /// The external packages each proved Cargo crate root binds, from its own member's
 /// captured manifest (#1265). Path dependencies are in-repo crates, not packages.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RustPackages {
     /// Each crate root's bindings, by source set and root file: an index into `bindings`.
     roots: BTreeMap<(String, String), usize>,
     /// Each member's bindings, by extern prelude name: what it binds, or `None` when a
     /// declaration of it is unproved or a path dependency.
     bindings: Vec<BTreeMap<String, Option<RustBinding>>>,
+    /// Each crate root's Cargo path dependencies (#1271): reach sites, not bindings.
+    path_dependencies: super::cargo_workspace::PathDependencies,
 }
 impl RustPackages {
+    /// These bindings with the crate roots' Cargo path dependencies (#1271).
+    pub(super) fn with_path_dependencies(
+        self,
+        path_dependencies: super::cargo_workspace::PathDependencies,
+    ) -> Self {
+        Self {
+            path_dependencies,
+            ..self
+        }
+    }
+    /// The Cargo path dependencies of the crate root `root_path`, in manifest order (#1271).
+    pub(super) fn path_dependencies(
+        &self,
+        source_set_id: &str,
+        root_path: &str,
+    ) -> &[super::cargo_workspace::PathDependency] {
+        self.path_dependencies
+            .get(&(source_set_id.to_owned(), root_path.to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
     /// The bindings of every crate root the workspace model proves (#772): the root package
     /// and each workspace member, each from its own manifest.
     pub(super) fn new(
@@ -1184,6 +1206,7 @@ impl RustPackages {
                         key,
                         value,
                         member.dir,
+                        member.root,
                         member.inherited,
                     );
                     bound.entry(name).or_default().add(key, declared);
@@ -1287,7 +1310,7 @@ impl<'m> Captured<'m> {
         Ok(Self(captured))
     }
 
-    /// The member's own manifest and its source set's root manifest, when captured.
+    /// The member's own manifest and its own workspace root's manifest, when captured.
     fn member(
         &self,
         member: &super::cargo_workspace::CrateManifest<'_>,
@@ -1300,7 +1323,15 @@ impl<'m> Captured<'m> {
         let Some(&manifest) = self.0.get(&(member.source_set, path.as_str())) else {
             return Ok(None);
         };
-        let root = self.0.get(&(member.source_set, "Cargo.toml")).copied();
+        let root_path = if member.root.is_empty() {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{}/Cargo.toml", member.root)
+        };
+        let root = self
+            .0
+            .get(&(member.source_set, root_path.as_str()))
+            .copied();
         for input in std::iter::once(manifest).chain(root) {
             ensure!(
                 input.bytes.is_some() == input.content_hash.is_some(),
@@ -1334,6 +1365,8 @@ pub(crate) struct RustDeclarations {
     /// The captured manifests a package or member needs that prove nothing, by source set and
     /// path: their declarations cannot be judged.
     pub unproved: Vec<(String, String)>,
+    /// The nested workspace roots the comparisons of #1269 read (#1569).
+    pub nested: super::cargo_workspace::NestedRoots,
 }
 
 /// The packages each proved member of the #772 workspace model declares (#1269), in its
@@ -1355,6 +1388,7 @@ pub(crate) fn rust_declarations(
             .collect(),
         owners: Vec::new(),
         unproved: workspace.unproved().to_vec(),
+        nested: workspace.nested_roots().clone(),
     };
     for member in workspace.crate_manifests() {
         super::owner_step(work, check)?;
@@ -1374,6 +1408,7 @@ pub(crate) fn rust_declarations(
                     key,
                     value,
                     member.dir,
+                    member.root,
                     member.inherited,
                 ) {
                     declarations.push((package, test));
@@ -1402,9 +1437,12 @@ pub(crate) fn rust_declarations(
     Ok(result)
 }
 
-/// What one dependency entry of a member declares. `workspace = true` takes the root's
-/// `[workspace.dependencies]` entry of the same key, its `package` included; a member-side
-/// `package` beside it is ignored, as Cargo ignores it.
+/// What one dependency entry of a member declares. `workspace = true` takes the
+/// `[workspace.dependencies]` entry of the same key from the member's own workspace root,
+/// whose manifest is `root` and whose directory is `root_dir` (#1569), its `package`
+/// included; a member-side `package` beside it is ignored, as Cargo ignores it. An inherited
+/// `path` is read from `root_dir`.
+#[allow(clippy::too_many_arguments)] // One entry's captured inputs stay explicit.
 fn declared(
     manifest: &ManifestInput,
     root: Option<&ManifestInput>,
@@ -1412,6 +1450,7 @@ fn declared(
     key: &str,
     value: &toml::Value,
     dir: &str,
+    root_dir: &str,
     inherited: Option<&toml::Table>,
 ) -> Declared {
     let evidence =
@@ -1441,7 +1480,7 @@ fn declared(
         if entry.get("workspace").is_some() {
             return Declared::Unproved;
         }
-        let source = source(entry, "");
+        let source = source(entry, root_dir);
         let version = match source {
             Source::Package(_, version) => version,
             _ => None,

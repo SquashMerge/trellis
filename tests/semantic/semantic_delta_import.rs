@@ -271,6 +271,7 @@ impl World {
             node: None,
             java: None,
             java_home: None,
+            build_tool: None,
             rustup: None,
             python3: None,
             site_packages: None,
@@ -445,6 +446,8 @@ fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
         origin: RunOrigin::Manual,
         settings_sha256: settings.map(str::to_owned),
         resident: None,
+        coverage: None,
+        build_output_omitted: None,
     }
 }
 

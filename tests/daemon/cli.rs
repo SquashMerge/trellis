@@ -4778,6 +4778,123 @@ fn rules_diff_reports_new_fixed_and_unconfirmed_deviations_between_pins() {
     drop(daemon);
 }
 
+/// #1376 part 2: `rules diff --patch` checks a proposed change before it is written: from a
+/// file and from stdin the same answer, the forbidden reference the patch adds as the one new
+/// deviation (which fails the command); a patch that does not apply fails typed, with no
+/// payload; and nothing is written.
+#[test]
+fn rules_diff_checks_a_patch_from_a_file_or_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let daemon = FixtureDaemon::new(&home);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(root.join("src/lib.rs"), "mod high; mod low;\n").unwrap();
+    fs::write(root.join("src/high.rs"), "pub fn target() {}\n").unwrap();
+    fs::write(root.join("src/low.rs"), "pub fn run() {}\n").unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n\
+         [layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n",
+    )
+    .unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let patch = "diff --git a/src/low.rs b/src/low.rs\n--- a/src/low.rs\n+++ b/src/low.rs\n@@ -1 +1 @@\n-pub fn run() {}\n+pub fn run() { crate::high::target(); }\n";
+    let file = temp.path().join("change.patch");
+    fs::write(&file, patch).unwrap();
+    let diff = |source: &std::path::Path, stdin: Option<&str>| {
+        let mut command = isolated_command(&home);
+        command
+            .args(["rules", "diff", "--format", "json", "--workspace"])
+            .arg(&root)
+            .arg("--patch")
+            .arg(source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // The CLI stops reading past its bound, so the rest of a long patch may meet a
+        // closed pipe.
+        if let Some(text) = stdin {
+            let _ = input.write_all(text.as_bytes());
+        }
+        drop(input);
+        child.wait_with_output().unwrap()
+    };
+    let from_file = diff(&file, None);
+    assert!(
+        !from_file.status.success(),
+        "a new deviation fails the command"
+    );
+    let value: Value = serde_json::from_slice(&from_file.stdout).unwrap();
+    let payload = &value["payload"];
+    assert_eq!(
+        payload["counts"],
+        serde_json::json!({"new":1,"fixed":0,"unconfirmed":0,"unchanged":0,"exceptions":0}),
+        "{value}"
+    );
+    assert_eq!(payload["new"][0]["source"]["path"], "src/low.rs");
+    assert_eq!(payload["new"][0]["destination"]["path"], "src/high.rs");
+    assert_eq!(payload["proposal"]["files"][0]["evaluated"], "source");
+    let from_stdin = diff(std::path::Path::new("-"), Some(patch));
+    assert!(!from_stdin.status.success());
+    let stdin_value: Value = serde_json::from_slice(&from_stdin.stdout).unwrap();
+    assert_eq!(stdin_value["payload"], value["payload"]);
+
+    let conflict = diff(
+        std::path::Path::new("-"),
+        Some(&patch.replace("-pub fn run() {}", "-pub fn walk() {}")),
+    );
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty(), "no partial result");
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("patch_conflict"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+    // A patch over the CLI's 512 KiB bound is refused before the daemon reads it.
+    let long = format!("{patch}+{}\n", "x".repeat(512 * 1024));
+    let over = diff(std::path::Path::new("-"), Some(&long));
+    assert!(!over.status.success());
+    assert!(
+        String::from_utf8_lossy(&over.stderr).contains("larger than 524288 bytes"),
+        "{}",
+        String::from_utf8_lossy(&over.stderr)
+    );
+    // Prime review: a patch just under the bound whose text JSON escapes up to six times (a
+    // control character) still reaches the daemon, which reads it as base64.
+    let line = format!("+{}\n", "\u{1}\"\\".repeat(1024));
+    let lines = (512 * 1024 - 200) / line.len();
+    let escaped = format!(
+        "diff --git a/notes/escaped.txt b/notes/escaped.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes/escaped.txt\n@@ -0,0 +1,{lines} @@\n{}",
+        line.repeat(lines)
+    );
+    assert!(
+        escaped.len() <= 512 * 1024 && serde_json::to_string(&escaped).unwrap().len() > 1024 * 1024
+    );
+    let near = diff(std::path::Path::new("-"), Some(&escaped));
+    assert!(
+        near.status.success(),
+        "{}",
+        String::from_utf8_lossy(&near.stderr)
+    );
+    let near: Value = serde_json::from_slice(&near.stdout).unwrap();
+    assert_eq!(
+        near["payload"]["proposal"]["files"],
+        serde_json::json!([{"path":"notes/escaped.txt","language":null,"change":"added","evaluated":"ignored"}])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/low.rs")).unwrap(),
+        "pub fn run() {}\n"
+    );
+    drop(daemon);
+}
+
 /// #1376: `rules for` answers existing and new paths from the rules file and the paths, with
 /// the head's stored roles; an invalid rules file prints its located error and fails, a
 /// missing one and a bad path fail typed, with no payload.
@@ -4861,4 +4978,64 @@ fn rules_for_answers_paths_before_an_edit() {
         String::from_utf8_lossy(&output.stderr)
     );
     drop(daemon);
+}
+
+/// An auto-started daemon keeps no descriptor its starter inherited. A test's `output()` pipe
+/// can leak into a CLI another test spawns at that moment (macOS creates pipes close-on-exec
+/// in two steps), and a daemon that CLI started would then hold the pipe open, so the first
+/// test's `output()` waited for EOF until the daemon idled out 30 minutes later (#1375). Here
+/// the CLI is given such a descriptor on purpose: once the CLI exits, the pipe must reach EOF
+/// while the daemon it started keeps running.
+#[test]
+fn an_auto_started_daemon_keeps_no_descriptor_its_starter_inherited() {
+    use std::os::unix::process::CommandExt;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+    let _daemon = FixtureDaemon::new(&home);
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    for fd in fds {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    let [read, write] = fds;
+    // Descriptor 100 of the CLI only: dup2 clears close-on-exec on the copy.
+    const LEAKED: libc::c_int = 100;
+    let mut index = command(&root, &home, "index");
+    index
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        index.pre_exec(move || {
+            if libc::dup2(write, LEAKED) == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    assert!(
+        index.status().unwrap().success(),
+        "index started the daemon"
+    );
+    assert_eq!(unsafe { libc::close(write) }, 0);
+    let (eof, reached) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut byte = 0u8;
+        let read = unsafe { libc::read(read, (&mut byte as *mut u8).cast(), 1) };
+        let _ = eof.send(read);
+    });
+    assert_eq!(
+        reached.recv_timeout(trellis::testing::HANG_BACKSTOP),
+        Ok(0),
+        "the daemon kept the CLI's inherited pipe open"
+    );
+    let status = command(&root, &home, "status").output().unwrap();
+    crate::child::assert_cli_success(&status, "the daemon still serves");
 }

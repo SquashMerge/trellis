@@ -8,6 +8,9 @@ pub use crate::producer_records::Failure;
 
 /// The reason for a Node producer that V8 aborted at its heap limit.
 pub const NODE_HEAP_EXHAUSTED: &str = "node_heap_exhausted";
+/// The reason for a build in the checkout (#1528) that another build of the same checkout held
+/// the build tool's locks against: Gradle waits for the project's `.gradle/` caches, then fails.
+pub const BUILD_TOOL_BUSY: &str = "build_tool_busy";
 /// At most this many stderr lines are kept.
 pub const MAX_LINES: usize = 10;
 /// Each kept line is cut to at most this many bytes, on a character boundary.
@@ -30,6 +33,20 @@ pub fn node_heap_exhausted(producer: &str, diagnostics: &Diagnostics) -> bool {
     node_launched(producer)
         && aborted
         && (tail.contains("Reached heap limit") || tail.contains("JavaScript heap out of memory"))
+}
+
+/// Whether a scip-java run's Gradle build failed because another Gradle instance, such as
+/// the user's own build of the checkout, held a lock it waited for (#1528). Gradle reports it
+/// as "Timeout waiting to lock ... It is currently in use by another Gradle instance" on
+/// stdout or stderr.
+pub fn build_tool_busy(producer: &str, diagnostics: &Diagnostics) -> bool {
+    let busy = |tail: &str| {
+        tail.contains("Timeout waiting to lock")
+            && tail.contains("in use by another Gradle instance")
+    };
+    matches!(producer, "scip-java" | crate::scip_admission::STUB_PRODUCER)
+        && diagnostics.exit.code.is_some_and(|code| code != 0)
+        && (busy(&diagnostics.stderr_tail) || busy(&diagnostics.stdout_tail))
 }
 
 fn exit_text(diagnostics: &Diagnostics) -> String {
@@ -97,11 +114,33 @@ pub fn summarize(
         .then(|| heap_lines(&lines))
         .flatten()
         .unwrap_or_else(|| lines[lines.len().saturating_sub(MAX_LINES)..].to_vec());
+    let reason = if heap {
+        Some(NODE_HEAP_EXHAUSTED)
+    } else if build_tool_busy(producer, diagnostics) {
+        Some(BUILD_TOOL_BUSY)
+    } else {
+        None
+    };
     Some(Failure {
-        reason: heap.then(|| NODE_HEAP_EXHAUSTED.to_owned()),
+        reason: reason.map(str::to_owned),
         exit: exit_text(diagnostics),
         peak_rss_bytes: diagnostics.peak_rss_bytes,
         stderr_lines: kept.iter().map(|line| cut(line)).collect(),
+    })
+}
+
+/// `failure` with the reason its run's typed code already classified (#1547): a resident
+/// scip-java build recognizes Gradle's lock timeout as its output streams, so its code says
+/// `build_tool_busy` even when the bounded tail no longer holds the lock line.
+pub fn with_typed_reason(failure: Option<Failure>, error_code: Option<&str>) -> Option<Failure> {
+    failure.map(|mut failure| {
+        if failure.reason.is_none()
+            && error_code.and_then(|code| code.strip_prefix("producer_failed: "))
+                == Some(BUILD_TOOL_BUSY)
+        {
+            failure.reason = Some(BUILD_TOOL_BUSY.to_owned());
+        }
+        failure
     })
 }
 

@@ -1604,6 +1604,11 @@ fn finish_envelope(
     *resolved.lock().unwrap() = Some((answering.root().to_owned(), sampled_catching_up));
     envelope["workspace"] = serde_json::json!(answering.root());
     envelope["catchingUp"] = serde_json::json!(sampled_catching_up);
+    // #1376 part 2: a patch that does not apply at the head may apply once the workspace
+    // has caught up with the caller's tree.
+    if envelope["error"]["code"] == "patch_conflict" {
+        envelope["error"]["retryable"] = serde_json::json!(sampled_catching_up);
+    }
     if let Some((documents, request)) = pending_coverage
         && envelope.get("data").is_some()
     {

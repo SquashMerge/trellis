@@ -7687,6 +7687,7 @@ fn real_typescript_markers_reject_wrong_paths_and_other_documents() {
 
 /// One MCP session over a world's index (#467), served before daemon startup reconciles it.
 struct McpSession {
+    runtime: Arc<trellis::daemon::registry::CheckoutRuntime>,
     client: std::os::unix::net::UnixStream,
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,
     session: Option<std::thread::JoinHandle<std::io::Result<()>>>,
@@ -7741,6 +7742,7 @@ impl McpSession {
         });
         let reader = std::io::BufReader::new(client.try_clone().unwrap());
         let mut mcp = Self {
+            runtime: runtime.clone(),
             client,
             reader,
             session: Some(thread),
@@ -8245,7 +8247,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 44);
+    assert_eq!(describe["data"]["toolVersion"], 46);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -9696,7 +9698,11 @@ async fn catch_up_answers_architecture_within_the_basis_site_budget() {
     let budget = sites(&at_p);
     assert_eq!(budget, CATCH_UP_DOCUMENTS as u64, "{at_p}");
     // N's core is built under P's exact site count.
-    trellis::references::set_site_limit_for_tests(budget as usize);
+    let _limit = trellis::references::set_site_limit_for_tests(budget as usize);
+    mcp.runtime
+        .browser_scheduler()
+        .unwrap()
+        .capture_architecture_work_limit_for_tests();
     let pin = publish_catch_up_edit(&world, p, &producer);
     let references = catch_up_architecture_answers(&world, &producer, &mut mcp, pin);
     assert_eq!(sites(&references), budget, "{references}");

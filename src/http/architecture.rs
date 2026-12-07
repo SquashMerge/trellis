@@ -24,6 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+#[path = "architecture_proposal.rs"]
+mod proposal;
+pub(crate) use proposal::{ProposalKey, ProposalRequest};
+
 /// How long a browser read waits before it answers `building`; the page asks again.
 #[cfg(not(feature = "test-support"))]
 const BROWSER_WAIT: Duration = Duration::from_secs(1);
@@ -51,6 +55,9 @@ pub struct ArchitectureBuilding {
     /// The rules file the read needs its core to have evaluated, so the read can wait for
     /// that core after its read has ended (#1252).
     pub(crate) rules: WantedRules,
+    /// #1376 part 2: the digest of the proposal being built over `pin`, when the read waits
+    /// for a proposal's core rather than the revision's own.
+    pub(crate) proposal: Option<String>,
 }
 
 /// An owned [`CoreRules`].
@@ -209,6 +216,8 @@ struct OwnerState {
     /// A hash returning after a different live hash starts a new eligibility episode.
     live_rules: Option<(uuid::Uuid, Option<String>)>,
     eligible: Vec<CoreKey>,
+    /// #1376 part 2: the one proposal slot.
+    proposal: proposal::Slot,
 }
 /// A checkout holds at most this many cores.
 const PUBLISHED_CORES: usize = 2;
@@ -838,6 +847,21 @@ impl DaemonState {
         self.architecture_outcome(pin, otherwise, wait, check, true)
     }
 
+    /// #1375 part 3: the core of `pin` under `rules` for a hook turn to borrow, waiting at most
+    /// `wait` for the owner, which it asks for one as a read does. `None` when the owner has no
+    /// such core by then. Unlike a read, it never takes a failure reported once from the next
+    /// read.
+    pub(crate) fn architecture_core_to_borrow(
+        self: &Arc<Self>,
+        pin: IndexPin,
+        rules: CoreRules<'_>,
+        wait: Duration,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> Option<Arc<ArchitectureCore>> {
+        self.architecture_outcome(pin, rules, wait, check, false)
+            .ok()
+    }
+
     /// Wait for what `architecture_core` would answer, leaving any failure to that read.
     pub(crate) fn architecture_wait(
         self: &Arc<Self>,
@@ -863,6 +887,9 @@ impl DaemonState {
         wait: Duration,
         check: &mut impl FnMut() -> anyhow::Result<()>,
     ) -> Option<ArchitectureBuilding> {
+        if building.proposal.is_some() {
+            return self.architecture_proposal_still_building(building, wait, check);
+        }
         let pin = building.pin;
         let rules = building.rules.core_rules();
         let outcome = self.architecture_outcome(pin, rules, wait, check, false);
@@ -871,6 +898,7 @@ impl DaemonState {
         let state = self.architecture.0.state.lock().unwrap();
         if let Some(head) = state.head.filter(|_| state.passed(pin)) {
             return Some(ArchitectureBuilding {
+                proposal: None,
                 pin: head,
                 progress: state
                     .running
@@ -937,6 +965,7 @@ impl DaemonState {
                     pin,
                     progress,
                     rules: rules.into(),
+                    proposal: None,
                 }
                 .into());
             }
@@ -1093,14 +1122,33 @@ impl DaemonState {
             if defer {
                 state.deferred = Some(head);
             }
+            // #1376 part 2: a proposal is built only once the head's own core is.
+            state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
                 head_key
             } else if let Some(older) = state.older.clone() {
                 older
             } else {
+                let proposal = if defer || building_head || state.shutdown {
+                    None
+                } else {
+                    state.proposal.take_due(head, &head_key.rules_hash)
+                };
+                if proposal.is_some() {
+                    owner.stop.store(false, Ordering::Release);
+                    owner.head_may_have_moved.store(false, Ordering::Release);
+                }
                 drop(state);
                 if defer {
                     owner.hook("architecture_deferred_to_catchup");
+                }
+                if let Some(request) = proposal {
+                    self.architecture_proposal_build(
+                        owner,
+                        (lease, response),
+                        (head, config.as_ref()),
+                        request,
+                    );
                 }
                 return;
             };
@@ -1193,6 +1241,23 @@ impl DaemonState {
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
         let built =
             self.architecture_verified((pin, config.as_ref()), built, &mut check, &mut record);
+        // #1562: the whole checkout's app assignment is part of what the owner publishes. A
+        // read that assigns apps (endpoints, describe, an `app` filter) then takes it from
+        // the core, and never projects and evaluates the whole checkout inside its own
+        // deadline. A failure the revision repeats is kept with the core, as a read got it.
+        // Any other failure but a stopped build leaves the core as it was, and a read
+        // computes the assignment as before.
+        let built = built.and_then(|core| {
+            owner.hook("architecture_apps");
+            match crate::store::EvidenceResponse::app_assignment_at(
+                config.as_ref(),
+                &core,
+                &mut check,
+            ) {
+                Err(error) if cancelled(&error) => Err(error),
+                _ => Ok(core),
+            }
+        });
         owner.hook("architecture_build_finished");
         // Hooks can order a publication or retirement here too. Nothing checked before
         // the hook proves this operation is still current afterwards.
@@ -1710,7 +1775,7 @@ impl DaemonState {
         *self.architecture.0.mismatch.lock().unwrap() = Some(pointer);
     }
 
-    /// Capture the requesting thread's RAII override before the owner starts its work.
+    /// Capture the requesting thread's work and site RAII overrides before the owner starts.
     #[cfg(feature = "test-support")]
     pub fn capture_architecture_work_limit_for_tests(&self) {
         *self.architecture.0.work_limit.lock().unwrap() =

@@ -49,6 +49,10 @@ order = 2
 paths = [
   "src/main.rs", "src/cli/**", "src/daemon_main/**", "src/auth.rs", "src/http.rs", "src/http/**",
   "src/daemon/**", "src/mcp/**",
+  # `trellis install`, `uninstall` and `doctor` (#1378): the planner and writers behind
+  # src/cli/agents.rs. Entry code by its users (main.rs, the CLI, an MCP prompt test); it
+  # reads no lower layer, and its plan tests read the MCP catalog.
+  "src/agent_install/**",
 ]
 
 [layers.query]
@@ -71,6 +75,7 @@ paths = [
   # per-revision core, the Architecture operations and the metrics projection, with the tests
   # that moved with them. Storage keeps the read they start from.
   "src/architecture_core.rs", "src/architecture_read.rs", "src/architecture_read_apps_tests.rs",
+  "src/architecture_core_tests.rs", "src/architecture_read_diff_tests.rs",
   # The core's submodules, such as its dependency projection (#1308), are query code with it
   # (#1393).
   "src/architecture_core/**",
@@ -111,7 +116,7 @@ paths = [
   "src/scip_admission.rs", "src/semantic_evidence.rs", "src/semantic_import.rs",
   "src/search_capture.rs",
   "src/native_rust_macros_tests.rs", "src/extractor_inputs_tests.rs", "src/indexer_projection_vectors_tests.rs",
-  "src/semantic_import_complexity_tests.rs", "src/native_rust_macros.rs", "src/producer/**", "src/evidence_budget.rs", "src/semantic_batch.rs", "src/semantic_batch/**", "src/semantic_catchup.rs",
+  "src/semantic_import_complexity_tests.rs", "src/semantic_import_reservation_tests.rs", "src/native_rust_macros.rs", "src/producer/**", "src/evidence_budget.rs", "src/semantic_batch.rs", "src/semantic_batch/**", "src/semantic_catchup.rs",
   "src/semantic_import/**",
   "src/language_set_tests.rs", "src/native_typescript_tests.rs", "src/semantic_join_inputs_tests.rs",
   # In-file test modules moved out of src/native_evidence.rs (R1, #1004).

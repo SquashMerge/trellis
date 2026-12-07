@@ -61,6 +61,7 @@ fn build_for(
         node: (!pyrefly).then(|| node.clone()),
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: None,
         python3: Some(Exe {
             path: PathBuf::from("/p/python3"),
@@ -371,6 +372,7 @@ fn prepared(cargo_toml: &str, edit: impl FnOnce(&mut Prepared)) -> Prepared {
         node: None,
         java: None,
         java_home: None,
+        build_tool: None,
         rustup: Some(exe("/r", "rustup", '7')),
         python3: None,
         site_packages: None,
@@ -653,4 +655,303 @@ fn only_rust_analyzer_keeps_build_data() {
             "{producer:?}"
         );
     }
+}
+
+/// #1528: only trusted scip-java runs in the checkout. Its plan starts there and passes
+/// scip-java a target root in the run's private `tmp/`; restricted scip-java and every other
+/// row keep the controlled worktree.
+#[test]
+fn only_trusted_scip_java_runs_in_the_checkout() {
+    for producer in [
+        ProducerName::ScipTypescript,
+        ProducerName::Pyrefly,
+        ProducerName::ScipJava,
+        ProducerName::RustAnalyzer,
+    ] {
+        for trust in [TrustProfile::Restricted, TrustProfile::Trusted] {
+            let Ok(row) = profiles::row(Target::Real(producer), trust) else {
+                continue;
+            };
+            assert_eq!(
+                profiles::runs_in_checkout(&row),
+                producer == ProducerName::ScipJava && trust == TrustProfile::Trusted,
+                "{producer:?} {trust:?}"
+            );
+        }
+    }
+    let trusted = build_for(
+        ProducerName::ScipJava,
+        "revision:v2:a",
+        TrustProfile::Trusted,
+        8192,
+    );
+    assert_eq!(trusted["command"]["cwd"], "/w");
+    let argv = trusted["command"]["argv"].as_array().unwrap();
+    let at = argv.iter().position(|arg| arg == "--targetroot").unwrap();
+    assert_eq!(argv[at + 1], "/state/runs/{runId}/tmp/scip-targetroot");
+    let restricted = build_for(
+        ProducerName::ScipJava,
+        "revision:v2:a",
+        TrustProfile::Restricted,
+        8192,
+    );
+    assert_eq!(restricted["command"]["cwd"], "/state/runs/{runId}/worktree");
+    assert!(
+        restricted["command"]["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|arg| arg != "--targetroot")
+    );
+}
+
+/// #1528: whenever the PATH's build tool is what scip-java will really run, the plan resolves
+/// it, hashes it and lists it in `runtimeExecutables`: with no wrapper script, and with one that
+/// is not executable (upstream runs the PATH tool then too). An executable wrapper lists none.
+#[test]
+fn the_path_build_tool_is_a_listed_prerequisite_whenever_it_runs() {
+    use super::settings;
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let gradle = bin.path().join("gradle");
+    std::fs::write(&gradle, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&gradle, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let declared = Declared::new(&Environment {
+        path: bin.path().to_str().unwrap().into(),
+        home: "/h".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let inputs = RetainedInputs {
+        config: vec![RootInput {
+            path: "build.gradle".into(),
+            bytes: b"plugins { id 'java' }\n".to_vec(),
+        }],
+        dependencies: vec![],
+    };
+    let runtime = |script_mode: Option<u32>| {
+        let checkout = tempfile::tempdir().unwrap();
+        if let Some(mode) = script_mode {
+            let wrapper = checkout.path().join("gradle/wrapper");
+            std::fs::create_dir_all(&wrapper).unwrap();
+            std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK").unwrap();
+            std::fs::write(wrapper.join("gradle-wrapper.properties"), b"x=1\n").unwrap();
+            let script = checkout.path().join("gradlew");
+            std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let settings = settings::java(
+            &mut profiles::rules(&row),
+            &inputs,
+            TrustProfile::Trusted,
+            None,
+            checkout.path(),
+        )
+        .unwrap();
+        let mut resolution = Resolution {
+            launcher: PathBuf::from("/opt/scip-java"),
+            verification: Verification {
+                method: "executableSha256",
+                observed: "0".repeat(64),
+            },
+            node: None,
+            java: None,
+            java_home: None,
+            build_tool: None,
+            rustup: None,
+            python3: None,
+            site_packages: None,
+        };
+        plan::java_runtime(&settings, &declared, &mut resolution).unwrap();
+        resolution.runtime_executables()
+    };
+    let expected = hex::encode(Sha256::digest(b"#!/bin/sh\n"));
+    for (what, mode) in [
+        ("no wrapper", None),
+        ("a wrapper that is not executable", Some(0o644)),
+    ] {
+        let listed = runtime(mode);
+        assert_eq!(listed.len(), 1, "{what}: {listed:?}");
+        assert_eq!(listed[0].name, "gradle", "{what}");
+        assert_eq!(listed[0].sha256, expected, "{what}");
+    }
+    assert!(runtime(Some(0o755)).is_empty());
+}
+
+/// #1528 (supervisor ruling): just before the producer starts, the approved `java.buildLauncher`
+/// is derived again and compared. A `chmod`, a rewritten wrapper file, a flip between the
+/// wrapper and the PATH tool, or a different PATH tool is `plan_changed`; an unchanged
+/// checkout passes, and rows without the setting pass.
+#[test]
+fn the_approved_java_launcher_is_rechecked_before_the_producer_starts() {
+    use super::settings;
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let bin = tempfile::tempdir().unwrap();
+    let gradle = bin.path().join("gradle");
+    std::fs::write(&gradle, b"#!/bin/sh\n").unwrap();
+    mode(&gradle, 0o755);
+    let declared = Declared::new(&Environment {
+        path: bin.path().to_str().unwrap().into(),
+        home: "/h".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let inputs = RetainedInputs {
+        config: vec![RootInput {
+            path: "build.gradle".into(),
+            bytes: b"plugins { id 'java' }\n".to_vec(),
+        }],
+        dependencies: vec![],
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let wrapper = checkout.path().join("gradle/wrapper");
+    std::fs::create_dir_all(&wrapper).unwrap();
+    std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK").unwrap();
+    std::fs::write(wrapper.join("gradle-wrapper.properties"), b"x=1\n").unwrap();
+    let script = checkout.path().join("gradlew");
+    std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+    // The plan's settings and resolution, as `prepare` derives them.
+    let approve = || {
+        let settings = settings::java(
+            &mut profiles::rules(&row),
+            &inputs,
+            TrustProfile::Trusted,
+            None,
+            checkout.path(),
+        )
+        .unwrap();
+        let mut resolution = Resolution {
+            launcher: PathBuf::from("/opt/scip-java"),
+            verification: Verification {
+                method: "executableSha256",
+                observed: "0".repeat(64),
+            },
+            node: None,
+            java: None,
+            java_home: None,
+            build_tool: None,
+            rustup: None,
+            python3: None,
+            site_packages: None,
+        };
+        plan::java_runtime(&settings, &declared, &mut resolution).unwrap();
+        (settings, resolution)
+    };
+    let recheck = |(settings, resolution): &(Vec<settings::Setting>, Resolution)| {
+        plan::recheck_launcher(settings, resolution, &declared, checkout.path())
+    };
+    let changed = |result: anyhow::Result<()>, what: &str| {
+        let error = result.expect_err(what).to_string();
+        assert!(
+            error.starts_with("plan_changed: the Java build launcher changed"),
+            "{what}: {error}"
+        );
+    };
+
+    // Wrapper approved: unchanged passes; chmod -x (wrapper to PATH) and a rewritten script or
+    // companion fail.
+    mode(&script, 0o755);
+    let wrapped = approve();
+    assert_eq!(wrapped.0[2].value, "gradlew");
+    recheck(&wrapped).unwrap();
+    mode(&script, 0o644);
+    changed(recheck(&wrapped), "wrapper to PATH");
+    mode(&script, 0o755);
+    std::fs::write(&script, b"#!/bin/sh\nexec evil\n").unwrap();
+    changed(recheck(&wrapped), "rewritten script");
+    std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+    std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK2").unwrap();
+    changed(recheck(&wrapped), "rewritten jar");
+    std::fs::write(wrapper.join("gradle-wrapper.jar"), b"PK").unwrap();
+    recheck(&wrapped).unwrap();
+
+    // PATH approved: chmod +x (PATH to wrapper) fails, and so does a different PATH tool.
+    mode(&script, 0o644);
+    let on_path = approve();
+    assert_eq!(on_path.0[2].value, "gradle");
+    recheck(&on_path).unwrap();
+    mode(&script, 0o755);
+    changed(recheck(&on_path), "PATH to wrapper");
+    mode(&script, 0o644);
+    std::fs::write(&gradle, b"#!/bin/sh\necho other\n").unwrap();
+    changed(recheck(&on_path), "another PATH gradle");
+
+    // A row without the setting is not rechecked.
+    plan::recheck_launcher(&[], &on_path.1, &declared, checkout.path()).unwrap();
+}
+
+/// #1528 (supervisor ruling): the child's PATH is built from the approved tool's declared PATH
+/// directory, so the same binary found through a different directory is `plan_changed` too.
+#[test]
+fn the_path_launcher_found_in_another_directory_is_plan_changed() {
+    use super::settings;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (first, later, real) = (
+        root.path().join("first"),
+        root.path().join("later"),
+        root.path().join("real"),
+    );
+    for dir in [&first, &later, &real] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let binary = real.join("gradle");
+    std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&binary, first.join("gradle")).unwrap();
+    let declared = Declared::new(&Environment {
+        path: format!("{}:{}", first.display(), later.display()),
+        home: "/h".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let row = profiles::row(Target::Real(ProducerName::ScipJava), TrustProfile::Trusted).unwrap();
+    let inputs = RetainedInputs {
+        config: vec![RootInput {
+            path: "build.gradle".into(),
+            bytes: b"plugins { id 'java' }\n".to_vec(),
+        }],
+        dependencies: vec![],
+    };
+    // No wrapper: the PATH's gradle is the launcher.
+    let checkout = tempfile::tempdir().unwrap();
+    let settings = settings::java(
+        &mut profiles::rules(&row),
+        &inputs,
+        TrustProfile::Trusted,
+        None,
+        checkout.path(),
+    )
+    .unwrap();
+    let mut resolution = Resolution {
+        launcher: PathBuf::from("/opt/scip-java"),
+        verification: Verification {
+            method: "executableSha256",
+            observed: "0".repeat(64),
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        build_tool: None,
+        rustup: None,
+        python3: None,
+        site_packages: None,
+    };
+    plan::java_runtime(&settings, &declared, &mut resolution).unwrap();
+    plan::recheck_launcher(&settings, &resolution, &declared, checkout.path()).unwrap();
+    // The same canonical binary, now found in the later directory.
+    std::fs::remove_file(first.join("gradle")).unwrap();
+    std::os::unix::fs::symlink(&binary, later.join("gradle")).unwrap();
+    let error = plan::recheck_launcher(&settings, &resolution, &declared, checkout.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("plan_changed: the Java build launcher changed"),
+        "{error}"
+    );
 }

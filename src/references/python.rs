@@ -1115,6 +1115,7 @@ impl Catalog {
                     targets: BTreeSet::from([Target::Native(layout.document)]),
                     proof: layout.proof,
                     residual: None,
+                    item: None,
                 })
             }
             Err(reason) => {
@@ -1987,6 +1988,7 @@ pub(super) fn extract(
                     spelling: doc.file.text[import.start..import.end].to_owned(),
                     destination: Ok(import.path),
                     namespace: None,
+                    attributed: None,
                 });
             }
             return Ok(true);

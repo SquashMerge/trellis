@@ -22,6 +22,7 @@ impl ReferenceBase {
             javascript_catalog_digest: _,
             java_catalog_digest: _,
             source_facts: _,
+            rust_crates,
             producers,
             document_status,
             sample_limit,
@@ -56,6 +57,7 @@ impl ReferenceBase {
             "javascriptCatalogDigest": hex::encode(self.javascript_catalog_digest()),
             "javaCatalogDigest": hex::encode(self.java_catalog_digest()),
             "sourceFacts": self.source_facts().iter().map(super::SourceFacts::canonical).collect::<Vec<_>>(),
+            "rustCrates": rust_crates.canonical(),
             "producers": producers,
             "documentStatus": document_status,
             "sampleLimit": sample_limit,
@@ -94,6 +96,8 @@ impl SourceReferences {
                     call_facts,
                     witnesses,
                     witness_counts: _,
+                    paths,
+                    path_counts: _,
                 } = sites;
                 json!({
                     "target": match target {
@@ -111,6 +115,9 @@ impl SourceReferences {
                     "callFacts": call_facts.iter().map(|fact| {
                         json!([fact.owner, fact.target.as_ref().map(|(key, sid)| json!([key, sid.as_ref()])),
                             fact.anonymous, fact.ordinal])
+                    }).collect::<Vec<_>>(),
+                    "paths": paths.iter().map(|(path, tally)| {
+                        json!([path.segments, path.star, tally.count, tally.kinds])
                     }).collect::<Vec<_>>(),
                 })
             })
@@ -174,6 +181,7 @@ impl Site {
             owner_index,
             anonymous,
             target_declaration,
+            item,
         } = self;
         let mut value = json!(self);
         value["gates"] = json!(gates);
@@ -185,6 +193,7 @@ impl Site {
                 .as_ref()
                 .map(|(key, sid)| json!([key, sid.as_ref()]))
         );
+        value["item"] = json!(item.as_ref().map(|path| json!([path.segments, path.star])));
         value["basis"] = json!(semantic_metadata.basis_fields().map(|(basis, _)| basis));
         value
     }

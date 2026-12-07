@@ -1,7 +1,8 @@
 # Viewer shell
 
 The Viewer has Diagrams and Files sections within one checkout/session frame. Diagrams has
-Architecture, Treemap, Sequence and Classes tabs and its collapsible source dock. Architecture shows
+Architecture, Treemap, Sequence, Classes and Deviations tabs and its collapsible source dock. Deviations is the
+[tree of production deviations](architecture-view.md#deviations-tree-786). Architecture shows
 authored layer bands over pinned structural-reference evidence; see the
 [Architecture contract](architecture-view.md) for counts, stored roles, metrics and limits. Files is a primary cached-source
 surface with a pinned indexed-file catalog, all-symbol outline and declaration evidence, as

@@ -539,6 +539,7 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
   path is what follows the host of an `http://` or `https://` URL (`/` when there is none), or the text itself when it starts
   with `/`; a URL that starts with a substitution, or anything else, is unreadable and
   `unresolved`. The path is cut at `?` or `#` and split as above.
+  *Amended by [#1274: Rust HTTP clients as endpoint client sites](amendments/architecture-view/1274-rust-http-clients.md): `ureq` and `hyper` builders are read too, as are `TRACE` and exact uppercase string methods; a call is a resource rule site only when its crate is conservatively proved to be an external package of the calling crate (edition 2018 or later, nothing in the crate spelling the name where it could bind it, no glob import around the call but an inline module's `use super::*`), and `trellis_endpoints` is unchanged.*
 - **Python clients (#856).** Read in production Python documents that mention `requests` or
   `httpx`:
   - `requests.get/post/put/delete/patch/head/options(url)` and `requests.request(method,
@@ -611,6 +612,27 @@ with an evidence gap are skipped. Work is bounded; over the bound the read fails
     written with no base (or a base with an empty path), joined under the base URL's path
     with `ClientPrefix` joined (so its match is `wrapperInferred`), and unreadable when the
     base is unknown. Anything else is unreadable and `unresolved`.
+- **Local JavaScript wrappers (#943).** Propagate paths through exactly one source-resolved,
+  same-document `const` arrow declared before its call, with parenthesized plain identifier
+  parameters and a returned built-in/configured request wrapper or fetch call. Each site's
+  plain string literal arguments substitute by parameter identity; missing or other arguments
+  contribute `{}`. Template-literal arguments, including herdr's architecture, details and
+  methods suffixes, remain unresolved. TypeScript parameter nodes and bare-parameter arrows
+  are currently rejected. Reject aliases, duplicate/shadowed bindings, writes, spread/default/
+  rest/pattern parameters, outer argument spreads, nested callables, declarations, catch,
+  alternate returns, eval and parse errors. No cross-document or second-level propagation.
+  Global fetch roots must be unbound; a named wrapper transport may instead have one preceding
+  same-document `const` binding in an enclosing scope. All other uses of either transport or
+  wrapper name must be direct calls. This deliberately rejects unrelated same-name bindings
+  and non-call receiver uses such as `window.x`. Inner spreads, unreadable options and supplied
+  parameters forwarded outside the path (including shorthand properties) leave the method
+  unreadable and cannot match either verb. Root paths before adding configured prefixes;
+  dynamic-leading, relative and absolute-URL arguments cannot manufacture rooted paths.
+  Index identifier uses once per document and memoize declaration/body/transport verdicts
+  by declarator position; charge traversal and repeated substitution bytes before copying.
+  Keep existing direct/body evidence. Every propagated match is `wrapperInferred`, even if
+  the wrapper adds no prefix, under the proposed
+  [confidence amendment](amendments/contract-v1/943-local-wrapper-arguments.md).
 - **Segment matching.** Methods must be equal, or the route is `ANY`. A literal segment must equal a literal
   segment. A server `{name}` matches exactly one segment, and `{*name}` matches the rest.
   A client substitution segment matches only a server `{name}` or `{*name}`. If nothing
@@ -972,8 +994,12 @@ builds on the catch-up's publication. It builds the skipped head itself as soon 
 it, so reads still answer at the catch-up head (#934), or when a catch-up unit ends without
 publishing it. Each of these wakes the owner by signal, not a timer. Reads never compute the head: any number of them wait for
 the same build, and each rechecks the pin and rules hash, so a new revision or an edited rules
-file is never served from an older result. A daemon restart or an idle checkout's retirement
-drops the result, and the next activation builds it again.
+file is never served from an older result. The build's last step is each file's app from the
+whole checkout's evaluation, the one assignment of describe's `apps`, an `app` filter and
+`trellis_endpoints`; the owner keeps it with the result, a repeating failure included, so a read
+never repeats the whole checkout's projection and evaluation inside its own deadline (#1562). A
+daemon restart or an idle checkout's retirement drops the result, and the next activation builds
+it again.
 
 A build reads every document's Architecture input fingerprints, and the native rows of every
 document the owner does not keep (below), in one admitted read transaction. It parses the admitted documents and builds fresh catalogs, then reads semantic
@@ -1041,6 +1067,8 @@ first index, an older-revision request and a rules transition have no base; chan
 does not resurrect A's old base. Failed or stopped attempts do not displace the base. Eviction
 releases a result when no reader or in-flight computation still borrows it.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the older place also serves a rules diff's base.*
+*Amended by [#1376: a rules check of a proposed change](amendments/rules/1376-proposed-diff.md): the owner also keeps one proposal slot, built after the head.*
+*Amended by [#1375: a hook turn borrows its start's result](amendments/architecture-view/1375-borrowed-turn-base.md): a live turn baseline borrows its start's result, at most 4 across the daemon, which outlives eviction.*
 
 Dirty is the union of native changes, semantic changes, projected documents whose retained
 endpoint documents changed projection under the projected document's producer, and sources with

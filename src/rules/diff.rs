@@ -54,6 +54,9 @@ pub(crate) struct DiffSide<'a> {
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when `check` is already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
+    /// Whether `trellis_rules_explain` can show this side's instances: false for a proposed
+    /// change (#1376 part 2), which no index holds.
+    pub(crate) explain: bool,
 }
 
 /// A rule instance's identity across revisions: the portable exception key for pairs, and
@@ -95,6 +98,12 @@ struct SideView<'a> {
     /// #1269: the paths of the Cargo manifests each external package's descriptor cites, by
     /// the package's identity as JSON.
     package_manifests: BTreeMap<String, BTreeSet<String>>,
+    /// #1569: the manifests of the proved nested workspace roots each member manifest belongs
+    /// to on this side, by path: a declaration's own root. Read from the side that has the
+    /// declaration, so kept only when this side has one.
+    member_roots: BTreeMap<String, BTreeSet<String>>,
+    /// #1569: the paths of the retained nested manifests that are no proved root on this side.
+    nested_unproved: BTreeSet<String>,
     /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
     /// here, by the package's identity as JSON: computed once a package.
     lost_prerequisites: std::cell::RefCell<BTreeMap<String, bool>>,
@@ -103,6 +112,9 @@ struct SideView<'a> {
     workspace: Option<&'a str>,
     /// What the change guards compare, checkout-wide (#1273).
     guards: Guards,
+    /// This side's pin, at which its hints explain.
+    pin: Value,
+    explain: bool,
 }
 
 /// What a side's guards compare (#1273), from its checkout-wide check: each source file's
@@ -326,9 +338,30 @@ impl<'a> SideView<'a> {
             .flatten()
             .map(manifest_of)
             .collect::<Result<_>>()?;
+        let nested = &side.check[super::NESTED_WORKSPACE_ROOTS];
+        let nested_unproved = nested["unproved"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(manifest_of)
+            .collect::<Result<_>>()?;
         let mut package_manifests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut member_roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // Only a declaration change reads them, from the side that has the declaration.
         if entries.values().any(|entry| entry.definite) {
+            for root in nested["proved"].as_array().into_iter().flatten() {
+                check()?;
+                let path = manifest_of(root)?;
+                for member in root["members"].as_array().into_iter().flatten() {
+                    let member = member
+                        .as_str()
+                        .context("store_unavailable: rules diff: nested root member absent")?;
+                    member_roots
+                        .entry(member.to_owned())
+                        .or_default()
+                        .insert(path.clone());
+                }
+            }
             for package in side.check["externalPackages"]
                 .as_array()
                 .into_iter()
@@ -353,11 +386,15 @@ impl<'a> SideView<'a> {
             partial,
             unproved_manifests,
             package_manifests,
+            member_roots,
+            nested_unproved,
             lost_prerequisites: Default::default(),
             standing: side.standing,
             semantic,
             workspace: side.workspace,
             guards: Guards::of(side.guards.unwrap_or(side.check), check)?,
+            pin: pin_of(side.check),
+            explain: side.explain,
         })
     }
 
@@ -377,9 +414,13 @@ impl<'a> SideView<'a> {
     /// package's descriptor cites, which holds the declaring member's own; when the
     /// descriptor cites none, any manifest that proved nothing may be one. The cited set is
     /// borrowed, and read only when this side has a manifest that proved nothing.
+    /// It also needs (#1569) the nested workspace root each cited manifest is a member of on
+    /// the side `has`, its actual root and never one only above it: that root is lost when
+    /// it is a retained nested manifest that is no proved root here. A package that cites no
+    /// manifest takes no nested file as a root.
     /// In a diff `has` is always the other side, so the answer is kept by package.
     fn lost_prerequisite(&self, has: &SideView<'_>, destination: &Value) -> bool {
-        if self.unproved_manifests.is_empty() {
+        if self.unproved_manifests.is_empty() && self.nested_unproved.is_empty() {
             return false;
         }
         let key = destination.to_string();
@@ -392,19 +433,27 @@ impl<'a> SideView<'a> {
             .filter(|cited| !cited.is_empty())
         {
             Some(cited) => {
-                self.unproved_manifests.contains("Cargo.toml") || {
-                    // Each element of the smaller set is looked up in the larger one.
-                    let (small, large) = if cited.len() <= self.unproved_manifests.len() {
-                        (cited, &self.unproved_manifests)
-                    } else {
-                        (&self.unproved_manifests, cited)
-                    };
-                    #[cfg(test)]
-                    PREREQUISITE_VISITS.with(|visits| visits.set(visits.get() + small.len()));
-                    small.iter().any(|path| large.contains(path))
-                }
+                let unproved = !self.unproved_manifests.is_empty()
+                    && (self.unproved_manifests.contains("Cargo.toml") || {
+                        // Each element of the smaller set is looked up in the larger one.
+                        let (small, large) = if cited.len() <= self.unproved_manifests.len() {
+                            (cited, &self.unproved_manifests)
+                        } else {
+                            (&self.unproved_manifests, cited)
+                        };
+                        #[cfg(test)]
+                        PREREQUISITE_VISITS.with(|visits| visits.set(visits.get() + small.len()));
+                        small.iter().any(|path| large.contains(path))
+                    });
+                unproved
+                    || (!self.nested_unproved.is_empty()
+                        && cited.iter().any(|member| {
+                            has.member_roots.get(member).is_some_and(|roots| {
+                                roots.iter().any(|root| self.nested_unproved.contains(root))
+                            })
+                        }))
             }
-            None => true,
+            None => !self.unproved_manifests.is_empty(),
         };
         self.lost_prerequisites.borrow_mut().insert(key, lost);
         lost
@@ -429,8 +478,9 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let entry = &has.entries[key];
     // #1269: a dependency declaration follows from the manifests alone, never from the source
     // file's references or semantic evidence, so weaker source evidence on the other side
-    // cannot hide it: it is new or fixed when the member's manifest is proved on that side
-    // too. A manifest that proved nothing there leaves the declaration unknown there.
+    // cannot hide it: it is new or fixed when the member's manifest, and (#1569) its own
+    // nested workspace root, are proved on that side too. A manifest that proved nothing
+    // there leaves the declaration unknown there.
     if entry.definite {
         return if lacks.lost_prerequisite(has, &entry.instance["destination"]) {
             vec!["unknown"]
@@ -526,13 +576,13 @@ fn next_call(instance: &Value, pin: &Value) -> Value {
 }
 
 /// One change: the identity, both sides, and the evidence pointer of the side that has the
-/// instance (`from`, at `pin`).
+/// instance (`from`). A side explain cannot read (a proposal) points at the base's instance
+/// when there is one, and otherwise the change has no pointer.
 fn change(
     key: &Key,
     base: &SideView<'_>,
     head: &SideView<'_>,
     from: &SideView<'_>,
-    pin: &Value,
     extra: Option<(&str, Vec<&'static str>)>,
 ) -> Result<Value> {
     let entry = &from.entries[key];
@@ -548,15 +598,25 @@ fn change(
         "head": side_value(head, key),
         "reasons": [],
         "sample": sample(instance),
-        "nextCall": next_call(instance, pin),
     });
     if let Some((direction, reasons)) = extra {
         value["direction"] = json!(direction);
         value["reasons"] = json!(reasons);
     }
-    // #1459: across worktrees, the hint explains the row in its own side's worktree.
-    if let Some(workspace) = from.workspace {
-        value["nextCall"]["arguments"]["workspace"] = json!(workspace);
+    let hint = if from.explain {
+        Some((from, instance))
+    } else {
+        base.entries
+            .get(key)
+            .filter(|_| base.explain)
+            .map(|entry| (base, entry.instance))
+    };
+    if let Some((side, instance)) = hint {
+        value["nextCall"] = next_call(instance, &side.pin);
+        // #1459: across worktrees, the hint explains the row in its own side's worktree.
+        if let Some(workspace) = side.workspace {
+            value["nextCall"]["arguments"]["workspace"] = json!(workspace);
+        }
     }
     Ok(value)
 }
@@ -586,18 +646,17 @@ pub(crate) fn diff(
     for key in keys {
         check()?;
         match (base.deviates(key), head.deviates(key)) {
-            (true, true) => unchanged.push(change(key, &base, &head, &head, &head_pin, None)?),
+            (true, true) => unchanged.push(change(key, &base, &head, &head, None)?),
             (true, false) => {
                 let why = reasons(key, &base, &head);
                 if why.is_empty() {
-                    fixed.push(change(key, &base, &head, &base, &base_pin, None)?);
+                    fixed.push(change(key, &base, &head, &base, None)?);
                 } else {
                     unconfirmed.push(change(
                         key,
                         &base,
                         &head,
                         &base,
-                        &base_pin,
                         Some(("disappeared", why)),
                     )?);
                 }
@@ -605,40 +664,19 @@ pub(crate) fn diff(
             (false, true) => {
                 let why = reasons(key, &head, &base);
                 if why.is_empty() {
-                    new.push(change(key, &base, &head, &head, &head_pin, None)?);
+                    new.push(change(key, &base, &head, &head, None)?);
                 } else {
-                    unconfirmed.push(change(
-                        key,
-                        &base,
-                        &head,
-                        &head,
-                        &head_pin,
-                        Some(("appeared", why)),
-                    )?);
+                    unconfirmed.push(change(key, &base, &head, &head, Some(("appeared", why)))?);
                 }
             }
             (false, false) => match (base.excepted(key), head.excepted(key)) {
                 (true, false) => {
                     let why = reasons(key, &base, &head);
-                    exceptions.push(change(
-                        key,
-                        &base,
-                        &head,
-                        &base,
-                        &base_pin,
-                        Some(("unmatched", why)),
-                    )?);
+                    exceptions.push(change(key, &base, &head, &base, Some(("unmatched", why)))?);
                 }
                 (false, true) => {
                     let why = reasons(key, &head, &base);
-                    exceptions.push(change(
-                        key,
-                        &base,
-                        &head,
-                        &head,
-                        &head_pin,
-                        Some(("matched", why)),
-                    )?);
+                    exceptions.push(change(key, &base, &head, &head, Some(("matched", why)))?);
                 }
                 _ => {}
             },
@@ -694,6 +732,23 @@ pub(crate) fn diff(
     }
     Ok(answer)
 }
+
+/// #1376 part 2: a proposal's answer names the live rules file the head was evaluated under,
+/// says what the proposal side is, and reports what the patch did with each path.
+pub(crate) fn proposal_answer(payload: &mut Value, rules_file: Value, proposal: Value) {
+    payload["rulesFile"] = rules_file;
+    if let Some(limitations) = payload["limitations"].as_array_mut() {
+        limitations[0] = json!(PROPOSAL);
+        limitations.push(json!(PROPOSAL_IGNORED));
+    }
+    payload["proposal"] = proposal;
+}
+
+/// The first limitation of a proposal's diff, in place of the one-checkout rules file's.
+const PROPOSAL: &str = "The later side is the head with the patch applied in memory, under the patched .trellis/rules.toml when the patch changes it. Its changed files are measured natively; semantic evidence is the head's, kept only where neither end of a binding changed, so a deviation that rests on it is unconfirmed rather than new or fixed.";
+
+/// What a proposal cannot know without the checkout's ignore files.
+const PROPOSAL_IGNORED: &str = "A new path is evaluated as indexing would admit it, without the checkout's .gitignore and .ignore files: a path Git would ignore is still evaluated.";
 
 /// What every diff says of itself.
 const LIMITATIONS: [&str; 4] = [

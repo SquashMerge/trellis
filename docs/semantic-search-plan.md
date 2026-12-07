@@ -1,11 +1,12 @@
 # Semantic symbol and code search — plan
 
-Status: **proposed, not ratified**. This document is a design direction. It does not govern any
-issue, authorize implementation or a Feature Factory run, or amend the
-[semantic evidence contract](semantic-evidence/contract-v1.md), the
-[local topology](local-topology.md) or the [MCP contract](mcp-readonly-pilot-contract.md). The
-contract changes it implies (see [Contract fit](#contract-fit)) need their own review when the work
-is scheduled.
+Status: **historical design background; never ratified as a whole**. Semantic symbol search has
+since shipped as `trellis_search_symbols`, under
+[Decision 0018](semantic-evidence/decisions/0018-semantic-symbol-retrieval.md). That decision,
+the [local topology](local-topology.md) and the [MCP contract](mcp-readonly-pilot-contract.md)
+govern it. This document governs nothing: where it differs from them, they are right. It was
+written before the work was scheduled, so its present tense ("proposed", "would", "needs its own
+review") describes that time.
 
 The owner’s #211 D1–D13 rulings and later runtime/backend rulings are recorded in [Decision 0018](semantic-evidence/decisions/0018-semantic-symbol-retrieval.md), [#23](local-topology.md) and [#24](mcp-readonly-pilot-contract.md). Those records govern search; this plan/proposal is not ratified wholesale. Historical alternatives and counts below are not current implementation authority.
 

@@ -1078,6 +1078,8 @@ fn record(
         origin,
         settings_sha256: None,
         resident: None,
+        coverage: None,
+        build_output_omitted: None,
     }
 }
 

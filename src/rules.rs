@@ -22,6 +22,7 @@ mod evaluate;
 mod glob_language;
 mod inheritance;
 mod parse;
+mod patch;
 mod rules_for;
 
 pub(crate) use apps::{
@@ -33,8 +34,10 @@ use apps::{LayerMatcher, effective_apps, validate_apps};
 pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
-pub(crate) use dependency_declarations::UNPROVED_MANIFESTS;
-pub(crate) use diff::{DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff};
+pub(crate) use dependency_declarations::{NESTED_WORKSPACE_ROOTS, UNPROVED_MANIFESTS};
+pub(crate) use diff::{
+    DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff, proposal_answer,
+};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
@@ -45,6 +48,10 @@ pub use evaluate::{evaluate, explain, project_for_rules};
 use evaluate::{portable_source_set, semantic_evidence};
 pub use parse::{descriptor, load, parse};
 pub(crate) use parse::{load_specifiers, load_test_features};
+pub use patch::{CLI_PATCH_BYTES, MCP_PATCH_BYTES};
+pub(crate) use patch::{
+    FileChange, PROPOSED_BYTES, Patch, parse_patch, patch_argument, proposed_rules,
+};
 pub(crate) use rules_for::{PathFacts, rules_for};
 pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 
@@ -284,6 +291,8 @@ struct RawAccessSelector {
     npm_scope: Option<String>,
     stdlib: Option<bool>,
     layer: Option<String>,
+    /// A module or item path inside a Rust package (#1270).
+    path: Option<Spanned<Vec<Spanned<String>>>>,
     /// `"endpoint"` (#1273), with `path_template` and an optional `method`.
     resource: Option<String>,
     path_template: Option<String>,
@@ -475,6 +484,18 @@ impl Config {
     /// every call site classified.
     pub(crate) fn has_within(&self) -> bool {
         self.access_rules.iter().any(|rule| rule.within)
+    }
+
+    /// The paths each access rule selects in a Rust package it selects only by path (#1270),
+    /// sorted and distinct: a projection for this file's evaluation matches each edge's
+    /// sites against them before sampling.
+    pub(crate) fn path_selections(&self) -> Vec<crate::references::item_path::PathSelection> {
+        let selections: BTreeSet<_> = self
+            .access_rules
+            .iter()
+            .flat_map(|rule| rule.paths.values().cloned())
+            .collect();
+        selections.into_iter().collect()
     }
 
     /// Whether the file has a resource rule (#1273): a `[[centralize]]` rule or an access rule
@@ -840,6 +861,8 @@ pub(crate) struct RulesBase {
     file_modules: BTreeMap<String, Value>,
     /// The Cargo dependency declarations the declaration policy judges (#1269).
     declarations: dependency_declarations::Prepared,
+    /// The paths the file's access rules select in Rust packages (#1270), sorted.
+    path_selections: Vec<crate::references::item_path::PathSelection>,
 }
 
 /// One document's prepared declaration rows: production and test-only.
@@ -868,6 +891,7 @@ impl RulesBase {
             call_oracle,
             file_modules,
             declarations,
+            path_selections,
         } = self;
         json!({
             "limit": limit,
@@ -890,6 +914,10 @@ impl RulesBase {
             "callOracle": call_oracle.as_ref().map(inheritance::CallOracle::canonical),
             "fileModules": file_modules,
             "declarations": declarations.canonical(),
+            "pathSelections": path_selections
+                .iter()
+                .map(|s| json!([s.language, s.package, s.standard_library, s.paths]))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -899,6 +927,14 @@ impl RulesBase {
         self.call_oracle
             .as_ref()
             .map(|oracle| oracle as &dyn crate::references::CallClassifier)
+    }
+
+    /// What a projection for this file's evaluation judges per site (#1266, #1270).
+    pub(crate) fn site_rules(&self) -> crate::references::SiteRules<'_> {
+        crate::references::SiteRules {
+            calls: self.call_classifier(),
+            paths: &self.path_selections,
+        }
     }
 
     /// The effective apps for this snapshot (#794): authored apps by name, then the detected
@@ -930,10 +966,19 @@ mod app_scope_tests;
 mod access_tests;
 
 #[cfg(test)]
+mod path_selector_tests;
+
+#[cfg(test)]
 mod dependency_declarations_tests;
 
 #[cfg(test)]
 mod non_production_tests;
+
+#[cfg(test)]
+mod path_reach_tests;
+
+#[cfg(test)]
+mod nested_workspace_tests;
 
 #[cfg(test)]
 mod unassigned_tests;

@@ -35,6 +35,7 @@ mod daemon_stop;
 mod daemon_stop_clients;
 mod gc_record_report;
 mod git_status;
+mod hook_grade;
 mod index_coordinator;
 #[cfg(feature = "test-support")]
 mod metrics_ranked;

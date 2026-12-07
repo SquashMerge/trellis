@@ -5,6 +5,10 @@
 //! then every present entry of the retained config component, then every
 //! present entry of the dependency component. The first insert of a path
 //! wins. The row then removes its omissions and adds its generated files.
+//!
+//! A row that runs in the checkout itself (#1528) gets no worktree: its run binds the same
+//! retained revision as a [`Binding`] and checks the checkout against it before and after the
+//! producer runs.
 
 use super::profiles::{BinLink, Rules};
 /// The controlled-profile input digest, at its old path for the tests that name it there.
@@ -164,13 +168,18 @@ fn private_dirs(path: &Path) -> Result<()> {
 
 /// Written once each, never replacing an existing file.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_mode(path, bytes, 0o600)
+}
+
+/// `write_new` with `mode`: 0o700 for an executable wrapper script (#1510).
+fn write_new_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         private_dirs(parent)?;
     }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
     file.write_all(bytes)
@@ -222,7 +231,8 @@ pub fn materialize(
     for file in &rules.generated {
         check_cancel(cancel)?;
         if !replaced(file, |path| written.contains(path)) {
-            write_new(&run_dir.join(&file.path), &file.bytes)?;
+            let mode = if file.executable { 0o700 } else { 0o600 };
+            write_new_mode(&run_dir.join(&file.path), &file.bytes, mode)?;
         }
     }
     Ok(count)
@@ -237,6 +247,125 @@ pub fn write_bin_links(run_dir: &Path, links: &[BinLink]) -> Result<PathBuf> {
             .with_context(|| format!("link {}", link.name))?;
     }
     Ok(bin)
+}
+
+// --- A run in the checkout (#1528) ---
+
+/// The captured tree a run in the checkout binds to: every retained document, and every
+/// retained config and dependency input, by content. An input the capture found absent must
+/// stay absent. A source or config input the capture admitted unread (#576, #581) holds only
+/// its placeholder, so it is not compared.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Binding {
+    /// Relative path to the length and SHA-256 of its retained bytes; `None` for an input the
+    /// capture found absent.
+    files: BTreeMap<String, Option<(u64, [u8; 32])>>,
+}
+
+/// Whether `bytes` are a placeholder a capture stores for a source it did not read.
+fn skipped_source(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    crate::skipped_source::LANGUAGES
+        .iter()
+        .any(|language| crate::skipped_source::skipped(language, text).is_some())
+}
+
+impl Binding {
+    /// The binding of the retained revision `source`. The first entry of a path wins, as in
+    /// [`materialize`].
+    pub fn capture(source: &dyn RetainedSource, cancel: &AtomicBool) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        let digest = |bytes: &[u8]| Some((bytes.len() as u64, Sha256::digest(bytes).into()));
+        source.each_document(&mut |path, bytes| {
+            check_cancel(cancel)?;
+            if !files.contains_key(path) && !skipped_source(&bytes) {
+                files.insert(path.to_owned(), digest(&bytes));
+            }
+            Ok(())
+        })?;
+        let (config, dependencies) = source.components()?;
+        for entry in config.iter().chain(&dependencies) {
+            check_cancel(cancel)?;
+            let Some(path) = entry["path"].as_str() else {
+                continue;
+            };
+            if files.contains_key(path) {
+                continue;
+            }
+            match (entry["type"].as_str(), entry["bytes"].as_str()) {
+                (Some("absent"), _) => {
+                    files.insert(path.to_owned(), None);
+                }
+                (Some("present"), Some(hex_bytes)) => {
+                    let bytes = hex::decode(hex_bytes).context("retained root input bytes")?;
+                    if bytes != crate::skipped_config::PLACEHOLDER {
+                        files.insert(path.to_owned(), digest(&bytes));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { files })
+    }
+
+    /// How many paths the binding holds.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether the binding holds no path.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The first path, in path order, whose live state in `workspace` differs from the
+    /// binding, or `None` when the checkout still holds the captured tree. A bound file must
+    /// be a regular file (opened without following a symlink and without blocking) with the
+    /// same bytes; at most its retained length plus one byte is read. Any error reading it is
+    /// a difference.
+    pub fn first_difference(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>> {
+        for (path, expected) in &self.files {
+            check_cancel(cancel)?;
+            if !live_matches(&workspace.join(path), *expected) {
+                return Ok(Some(path.clone()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn live_matches(path: &Path, expected: Option<(u64, [u8; 32])>) -> bool {
+    use std::io::Read;
+    let Some((len, sha256)) = expected else {
+        return matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == len)
+    {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    if file.take(len + 1).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    bytes.len() as u64 == len && <[u8; 32]>::from(Sha256::digest(&bytes)) == sha256
 }
 
 // --- A resident server's worktree (#1417) ---
@@ -455,4 +584,158 @@ pub fn sync_server(
         inputs: written,
     };
     Ok(synced)
+}
+
+// --- A resident server in the checkout (#1547) ---
+
+/// The most directory entries one walk for the live build logic looks at, the most files it
+/// hashes, and the most bytes it reads; past any bound live build logic is not tracked (a
+/// documented limit the periodic reconciliation full corrects).
+const LIVE_ENTRIES: usize = 500_000;
+const LIVE_FILES: usize = 4_096;
+const LIVE_BYTES: u64 = 64 << 20;
+/// The `inputs` key that stands for live build logic past a bound.
+const LIVE_UNBOUNDED: &str = "live:(over bound)";
+
+/// The step of a resident server that runs in the checkout (#1547; the checkout is bound to the
+/// captured revision by a [`Binding`], so nothing is written). The manifest's `documents` come
+/// from the captured inventory, exactly as [`sync_server`] would record them, so the step's
+/// changed, added and deleted documents are the same; its `inputs` are what the build reads
+/// besides documents: the captured config and dependency inputs by SHA-256, and the live Gradle
+/// build logic the capture does not retain ([`live_build_logic`], keys `live:<path>`). Any
+/// difference in `inputs` from `previous` is `inputs_changed`.
+pub fn sync_checkout(
+    source: &dyn SyncSource,
+    previous: Option<&ServerManifest>,
+    languages: &[&str],
+    revision: &str,
+    workspace: &Path,
+    cancel: &AtomicBool,
+) -> Result<Synced> {
+    let empty = ServerManifest::default();
+    let old = previous.unwrap_or(&empty);
+    let mut synced = Synced::default();
+    let mut documents = BTreeMap::new();
+    source.each_entry(&mut |entry, _bytes| {
+        check_cancel(cancel)?;
+        if documents.contains_key(entry.path) {
+            return Ok(());
+        }
+        let value = (entry.language.to_owned(), entry.content_hash.to_owned());
+        let before = old.documents.get(entry.path);
+        if before != Some(&value) {
+            if languages.contains(&entry.language) {
+                let list = if before.is_some() {
+                    &mut synced.changed
+                } else {
+                    &mut synced.added
+                };
+                list.push(entry.path.to_owned());
+            } else {
+                synced.others.push(entry.path.to_owned());
+            }
+        }
+        documents.insert(entry.path.to_owned(), value);
+        Ok(())
+    })?;
+    for (path, (language, _)) in &old.documents {
+        if !documents.contains_key(path) {
+            if languages.contains(&language.as_str()) {
+                synced.deleted.push(path.clone());
+            } else {
+                synced.others.push(path.clone());
+            }
+        }
+    }
+    let retained = RetainedInputs::read(source)?;
+    let mut inputs: BTreeMap<String, String> = retained
+        .config
+        .iter()
+        .chain(&retained.dependencies)
+        .map(|file| (file.path.clone(), hex::encode(Sha256::digest(&file.bytes))))
+        .collect();
+    inputs.extend(live_build_logic(workspace, cancel)?);
+    synced.inputs_changed = previous.is_some() && old.inputs != inputs;
+    synced.changed.sort();
+    synced.added.sort();
+    synced.deleted.sort();
+    synced.others.sort();
+    synced.manifest = ServerManifest {
+        version: 1,
+        revision: revision.to_owned(),
+        emitted: old.emitted.clone(),
+        documents,
+        inputs,
+    };
+    Ok(synced)
+}
+
+/// Whether `relative` (a checkout path) is Gradle build logic a warm build reads but the capture
+/// does not retain (#1528 item 6's live-only set): anything under the root `buildSrc/` or
+/// `gradle/`, the root `gradlew`, and every `settings.gradle(.kts)`, `gradle.properties`,
+/// `*.gradle` and `*.gradle.kts`.
+pub fn is_build_logic(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    relative.starts_with("buildSrc/")
+        || relative.starts_with("gradle/")
+        || relative == "gradlew"
+        || name == "gradle.properties"
+        || name.ends_with(".gradle")
+        || name.ends_with(".gradle.kts")
+}
+
+/// The live Gradle build logic of `workspace`, by SHA-256, keyed `live:<path>` (#1547). One
+/// walk that enters no hidden directory, `node_modules`, `build` or `target`, follows no
+/// symlink, and reads only regular files. Past [`LIVE_ENTRIES`], [`LIVE_FILES`] or
+/// [`LIVE_BYTES`] the map is the single entry [`LIVE_UNBOUNDED`], the same every time: such a
+/// checkout's live build logic is not tracked, rather than restarting its server at every use.
+pub fn live_build_logic(workspace: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, String>> {
+    let unbounded = || BTreeMap::from([(LIVE_UNBOUNDED.to_owned(), String::new())]);
+    let mut out = BTreeMap::new();
+    let (mut entries, mut bytes) = (0_usize, 0_u64);
+    let mut stack = vec![(workspace.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        check_cancel(cancel)?;
+        let listing = match fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("read {}", dir.display())),
+        };
+        for entry in listing {
+            let entry = entry?;
+            entries += 1;
+            if entries > LIVE_ENTRIES {
+                return Ok(unbounded());
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                if !(name.starts_with('.')
+                    || matches!(name.as_str(), "node_modules" | "build" | "target"))
+                {
+                    stack.push((entry.path(), relative));
+                }
+            } else if kind.is_file() && is_build_logic(&relative) {
+                let length = entry.metadata()?.len();
+                bytes += length;
+                if out.len() >= LIVE_FILES || bytes > LIVE_BYTES {
+                    return Ok(unbounded());
+                }
+                let content = fs::read(entry.path())
+                    .with_context(|| format!("read {}", entry.path().display()))?;
+                out.insert(
+                    format!("live:{relative}"),
+                    hex::encode(Sha256::digest(&content)),
+                );
+            }
+        }
+    }
+    Ok(out)
 }

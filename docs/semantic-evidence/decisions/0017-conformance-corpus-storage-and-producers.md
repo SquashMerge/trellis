@@ -13,7 +13,21 @@
 
    *Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md).*
 
+   *Amended by [#1558: a compiled-in driver's delta mode is qualified per target](../../amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md).*
+
+   *Amended by [#1575: scip-typescript's resident driver emits in full on an unqualified target](../../amendments/0017-conformance-corpus-storage-and-producers/1575-typescript-full-on-unqualified-targets.md).*
+
    *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md).*
+
+   *Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md).*
+
+   *Amended by [#1545: the delta harness compares relationships](../../amendments/0017-conformance-corpus-storage-and-producers/1545-harness-relationships.md).*
+
+   *Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md).*
+
+   *Amended by [#1547: scip-java's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1547-java-delta-mode-pin.md).*
+
+   *Amended by [#1528: trusted scip-java runs in the real checkout](../../amendments/local-topology/1528-trusted-java-in-checkout.md).*
 
 ## Rationale for decision 2
 
@@ -75,7 +89,13 @@ A re-pin edits only the profile. The policy and cohort files are ratified Stage 
 
 *Amended by [#1417: a pin records its qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1417-delta-mode-pin.md): the closed shape accepts an optional `deltaMode`.*
 
+*Amended by [#1558: a compiled-in driver's delta mode is qualified per target](../../amendments/0017-conformance-corpus-storage-and-producers/1558-delta-mode-per-target.md): scip-typescript's `deltaMode` names its driver hash per target.*
+
 *Amended by [#1419: rust-analyzer's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md): rust-analyzer's `deltaMode` names a driver hash per target.*
+
+*Amended by [#1508: Pyrefly's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1508-pyrefly-delta-mode-pin.md): Pyrefly's `deltaMode` names a driver hash per target.*
+
+*Amended by [#1547: scip-java's qualified delta mode](../../amendments/0017-conformance-corpus-storage-and-producers/1547-java-delta-mode-pin.md): scip-java's `deltaMode` names its driver and the pinned launcher.*
 
 ## Amendment 3 (2026-10-23): production native captures
 
@@ -139,6 +159,8 @@ Item 5 pinned one rust-analyzer hash, the `aarch64-apple-darwin` binary, so `tre
 | `aarch64-unknown-linux-gnu` | `a0c3f11a153e5d5f12a6de6ceabd2def60c2793293e901a4a045946050456e2f` | `a0fd960a9ab36193ae9ba4310e5f780f6ca38fa86160fae739be4ac541b6d10c` |
 
 A rust-analyzer re-pin now records every target. `scip-java`'s launcher hash stays a known limitation, to verify during the release candidate.
+
+*Amended by [#1510: scip-java 0.14.2, its release launcher and its JDK](../../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md): scip-java is pinned to upstream's reproducible release launcher.*
 
 ## Amendment 7 (2026-11-07): TypeScript corpus
 

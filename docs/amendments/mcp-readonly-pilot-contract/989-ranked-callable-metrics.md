@@ -13,7 +13,7 @@ response or catalog caps, scoring, topology, or CI failure policy.
 ## Query and population
 
 Append `trellis_metrics` after `trellis_rules_for`, making
-sixteen tools and `toolVersion:44` (after main's catalog reached version 43; the earlier integration used 41). It is read-only,
+sixteen tools and `toolVersion:46` (after main's catalog reached version 45; the earlier integration used 41). It is read-only,
 nondestructive, idempotent and closed-world. Its entry follows the #1455 exact
 cleanups, and its description says that, with `app`, `building` (retryable) means
 the architecture is still being computed: call again after `error.retryAfterMs`.
@@ -121,8 +121,8 @@ full partialFiles are never clipped: fixed metadata overflow fails even with no
 crossing rows or an empty terminal page. Fixed metadata over the target but
 under the hard cap may succeed empty or with a fitting single row.
 
-Request 16,384, response 65,536 and catalog transport 262,144-byte caps
-are unchanged. The catalog test budget is 245,760 bytes after #1455 (#1472),
+Request 16,384, response 65,536 and catalog transport 262,146-byte caps
+are unchanged. The catalog test budget is 253,952 bytes after #1376 (#1526), following #1455 (#1472),
 not the historical 235,520-byte compacted-frame gate. The complete modern and
 legacy tools/list frames must fit that budget.
 

@@ -16,6 +16,8 @@ mod cargo_workspace;
 mod catalog_digest;
 mod charge_plan;
 pub mod external;
+pub(crate) mod item_path;
+use item_path::{EdgePaths, ItemPath, PathMatch, PathSelection, PathTallies};
 mod java;
 mod javascript;
 mod js_workspace;
@@ -65,6 +67,79 @@ pub struct Projection {
     /// role (test = true) and its index in `production` or `tests`, how its calls are
     /// classified. Never serialized.
     pub(crate) calls: Option<BTreeMap<(bool, usize), EdgeCalls>>,
+    /// The crate bindings of every Rust document of the snapshot, whatever the source filter
+    /// selects (#1274).
+    pub(crate) rust_crates: Arc<RustCrates>,
+    /// With path selections (#1270): for each edge to a Rust package that one of them
+    /// selects, by its role, its index in `production` or `tests` and the selection's index
+    /// in `path_selections`, the edge's sites under it. An edge with no matched or unknown
+    /// site has no entry. Never serialized.
+    pub(crate) paths: BTreeMap<(bool, usize, usize), EdgePaths>,
+    /// The path selections `paths` answers, sorted and distinct.
+    pub(crate) path_selections: Vec<PathSelection>,
+}
+
+/// Each Rust document's proved crate and what that crate's own manifest binds (#1274): how
+/// the interface extractor proves that a client crate's name is that external package.
+#[derive(Debug, Default)]
+pub(crate) struct RustCrates {
+    packages: external::RustPackages,
+    /// Each Rust document a unique, witnessed module chain reaches from one crate root, by
+    /// key: that root's path, and whether that crate is proved to be of edition 2018 or later.
+    roots: BTreeMap<DocumentKey, (String, bool)>,
+}
+
+impl RustCrates {
+    fn new(catalogs: &Catalogs, docs: &[&DocumentInput]) -> Self {
+        Self {
+            packages: catalogs.packages.clone(),
+            roots: catalogs
+                .rust
+                .crate_roots()
+                .into_iter()
+                .map(|(document, root, modern)| {
+                    (
+                        docs[document].key.clone(),
+                        (docs[root].key.path.clone(), modern),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether `name`, in the crate of `document`, is the external package of that same name:
+    /// a registry or git dependency the crate's own manifest declares under it (#1265). A
+    /// document no proved crate root reaches binds nothing.
+    pub(crate) fn binds(&self, document: &DocumentKey, name: &str) -> bool {
+        let Some((root, _)) = self.roots.get(document) else {
+            return false;
+        };
+        matches!(
+            self.packages.binding(&document.source_set_id, root, name),
+            Some(external::RustBinding::Package(package))
+                if !package.identity.standard_library && package.identity.package == name
+        )
+    }
+
+    /// The crate root `document`'s proved module chain reaches, by path, and whether that
+    /// crate is proved to be of edition 2018 or later; `None` when no proved chain reaches it.
+    pub(crate) fn root(&self, document: &DocumentKey) -> Option<(&str, bool)> {
+        self.roots
+            .get(document)
+            .map(|(root, modern)| (root.as_str(), *modern))
+    }
+
+    /// Each document's crate root and edition proof, for a canonical comparison.
+    fn canonical(&self) -> Value {
+        json!(
+            self.roots
+                .iter()
+                .map(|(key, (root, modern))| {
+                    json!([key.source_set_id, key.language, key.path, root, modern])
+                })
+                .collect::<Vec<_>>()
+        )
+    }
 }
 
 /// How a `within` access rule sees the call sites of one edge (#1266): every call site
@@ -113,6 +188,16 @@ pub(crate) trait CallClassifier: Sync {
     /// The class of `fact`, a call site of the source document `(language, path)`.
     fn classify(&self, source: (&str, &str), fact: &CallFact) -> CallClass;
 }
+
+/// What a rules evaluation needs a projection to judge per site, before sampling: the
+/// classes of calls for `within` access rules (#1266) and the sites under the paths access
+/// rules select (#1270).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SiteRules<'a> {
+    pub(crate) calls: Option<&'a dyn CallClassifier>,
+    /// Sorted and distinct.
+    pub(crate) paths: &'a [PathSelection],
+}
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SiteCoverage {
     pub sites: usize,
@@ -139,6 +224,8 @@ pub struct ReferenceBase {
     javascript_catalog_digest: [u8; 32],
     java_catalog_digest: [u8; 32],
     source_facts: Vec<SourceFacts>,
+    /// Every Rust document's crate bindings (#1274).
+    rust_crates: Arc<RustCrates>,
     /// Language to selected producer.
     producers: BTreeMap<String, String>,
     /// How many projected documents (#620) are in each read status: older basis, catching
@@ -198,6 +285,7 @@ impl SourceReferences {
             edge.call_facts.shrink_to_fit();
             edge.witnesses.shrink_to_fit();
             edge.witness_counts = BTreeMap::new();
+            edge.path_counts = BTreeMap::new();
         }
     }
 
@@ -237,6 +325,14 @@ struct EdgeSites {
     witnesses: Vec<Site>,
     /// How many calls of each key the edge has seen while its source resolves.
     witness_counts: BTreeMap<WitnessKey, usize>,
+    /// On an edge to a Rust package (#1270): its sites by the path each names, counted
+    /// exactly. Past the samples, `witnesses` keeps the first calls and the first other
+    /// sites of each path, up to the sample limit, so a path selection's first sites are
+    /// always kept.
+    paths: PathTallies,
+    /// How many calls (true) and other sites of each path the edge has seen while its
+    /// source resolves.
+    path_counts: BTreeMap<(Arc<ItemPath>, bool), usize>,
 }
 
 /// What a call's class depends on (#1266): its owner, its bound target and whether it is in
@@ -254,7 +350,11 @@ enum RelationKind {
 impl RelationKind {
     fn from_raw(kind: &'static str) -> Self {
         match kind {
-            "import" => Self::Import,
+            // #1271: a path reach site is an import of the module at its path.
+            "import"
+            | rust::reach::PATH_ATTRIBUTE
+            | rust::reach::INCLUDE
+            | rust::reach::CARGO_PATH => Self::Import,
             "call" => Self::Call,
             "type" => Self::Type,
             _ => Self::Reference,
@@ -263,7 +363,7 @@ impl RelationKind {
 }
 /// Exact site counts per relation kind of one edge or aggregated row.
 #[derive(Clone, Copy, Default, Serialize)]
-struct KindCounts {
+pub(crate) struct KindCounts {
     call: usize,
     r#type: usize,
     import: usize,
@@ -351,6 +451,10 @@ struct Site {
     /// The internal declaration of `target`: its document and syntax ID (#1266).
     #[serde(skip)]
     target_declaration: Option<(Arc<DocumentKey>, Arc<str>)>,
+    /// On an edge to a Rust package, the path the site names below the package root
+    /// (#1270), shared with the edge's tally of that path.
+    #[serde(skip)]
+    item: Option<Arc<ItemPath>>,
 }
 #[derive(Clone, Copy, Serialize)]
 struct Lines {
@@ -365,6 +469,10 @@ pub(crate) struct RawSite {
     spelling: String,
     destination: std::result::Result<Vec<String>, &'static str>,
     namespace: Option<u8>,
+    /// #1271: the range of the `mod` item a `#[path]` site's attribute applies to, found
+    /// once when the site is extracted. The site takes that item's role.
+    #[serde(skip)]
+    attributed: Option<(usize, usize)>,
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
@@ -376,6 +484,9 @@ struct SiteResolution {
     targets: BTreeSet<Target>,
     proof: BTreeSet<usize>,
     residual: Option<&'static str>,
+    /// For a Rust site that reaches an external package, the path it names below the
+    /// package root (#1270).
+    item: Option<ItemPath>,
 }
 impl SiteResolution {
     fn unknown(reason: &'static str) -> Self {
@@ -464,9 +575,9 @@ pub fn project_where(
     .map(|(projection, _)| projection)
 }
 
-/// [`project_where`] with each edge's calls classified by `classifier` (#1266). The judged
-/// call sample is drawn from up to [`MAX_SAMPLE_LIMIT`] kept call sites per edge, as a
-/// revision's core keeps them.
+/// [`project_where`] with each edge's sites judged as `rules` asks: calls classified (#1266)
+/// and paths matched (#1270). Their samples are drawn from up to [`MAX_SAMPLE_LIMIT`] kept
+/// sites per edge, as a revision's core keeps them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_classified(
     snapshot: &Snapshot,
@@ -475,7 +586,7 @@ pub(crate) fn project_classified(
     files: Option<&BTreeSet<String>>,
     test_features: &[String],
     sample_limit: usize,
-    classifier: &dyn CallClassifier,
+    rules: SiteRules<'_>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Projection> {
     ensure!(
@@ -490,14 +601,8 @@ pub(crate) fn project_classified(
     };
     let request = parallel_check::RequestCheck::new(check);
     let workers = crate::parallel::default_workers().clamp(1, crate::parallel::MAX_WORKERS);
-    let result = resolve(snapshot, sources, MAX_SAMPLE_LIMIT, workers, &request).and_then(|base| {
-        base.select_inner(
-            sources,
-            sample_limit,
-            Some(classifier),
-            &mut request.worker(),
-        )
-    });
+    let result = resolve(snapshot, sources, MAX_SAMPLE_LIMIT, workers, &request)
+        .and_then(|base| base.select_inner(sources, sample_limit, rules, &mut request.worker()));
     request.result(result)
 }
 
@@ -561,17 +666,45 @@ pub fn project_with_workers(
 }
 
 #[cfg(feature = "test-support")]
-static TEST_SITE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(SITES);
+thread_local! {
+    static TEST_SITE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(SITES) };
+}
 
-/// Lower the site budget, so a test's small revision can exceed it.
+/// Restore the applying thread's previous site budget, including on unwinding.
 #[cfg(feature = "test-support")]
-pub fn set_site_limit_for_tests(limit: usize) {
-    TEST_SITE_LIMIT.store(limit, std::sync::atomic::Ordering::Release);
+#[must_use]
+pub struct SiteLimitGuardForTests {
+    previous: usize,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "test-support")]
+impl SiteLimitGuardForTests {
+    pub fn set(&mut self, limit: usize) {
+        TEST_SITE_LIMIT.set(limit);
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for SiteLimitGuardForTests {
+    fn drop(&mut self) {
+        TEST_SITE_LIMIT.set(self.previous);
+    }
+}
+
+/// Lower this thread's site budget until the guard drops. To cross a build-worker
+/// boundary, capture and apply [`ReferenceWorkLimitForTests`], which carries both budgets.
+#[cfg(feature = "test-support")]
+pub fn set_site_limit_for_tests(limit: usize) -> SiteLimitGuardForTests {
+    SiteLimitGuardForTests {
+        previous: TEST_SITE_LIMIT.replace(limit),
+        thread: std::marker::PhantomData,
+    }
 }
 
 fn site_limit() -> usize {
     #[cfg(feature = "test-support")]
-    return TEST_SITE_LIMIT.load(std::sync::atomic::Ordering::Acquire);
+    return TEST_SITE_LIMIT.get();
     #[cfg(not(feature = "test-support"))]
     SITES
 }
@@ -617,7 +750,12 @@ fn project_configured(
     let request = parallel_check::RequestCheck::new(check);
     let workers = workers.clamp(1, crate::parallel::MAX_WORKERS);
     let result = resolve(snapshot, sources, sample_limit, workers, &request).and_then(|base| {
-        let projection = base.select_inner(sources, sample_limit, None, &mut request.worker())?;
+        let projection = base.select_inner(
+            sources,
+            sample_limit,
+            SiteRules::default(),
+            &mut request.worker(),
+        )?;
         Ok((projection, base.work_used))
     });
     request.result(result)
@@ -836,6 +974,7 @@ fn resolve_keeping(
     };
     external_packages.validate(&sources)?;
     drop_trees(trees, workers);
+    let rust_crates = Arc::new(RustCrates::new(&catalogs, &docs));
     let base = ReferenceBase {
         pin: snapshot.pin,
         partial_files,
@@ -848,6 +987,7 @@ fn resolve_keeping(
         javascript_catalog_digest,
         java_catalog_digest,
         source_facts,
+        rust_crates,
         producers,
         document_status: docs
             .iter()
@@ -1108,6 +1248,17 @@ fn build_catalog(
                 &mut work,
                 &mut check,
             )?;
+            // #1271: each crate root's Cargo path dependencies, sites at an indexed root.
+            let indexed = |source_set: &str, path: &str| {
+                document_map.contains_key(&DocumentKey {
+                    source_set_id: source_set.to_owned(),
+                    language: "rust".into(),
+                    path: path.to_owned(),
+                })
+            };
+            let path_dependencies =
+                workspace.path_dependencies(&snapshot.manifests, indexed, &mut work, &mut check)?;
+            let packages = packages.with_path_dependencies(path_dependencies);
             let (prepared, execution) = match rust_source {
                 RustSource::Fresh { .. } => {
                     rust::kept::Prepared::build(docs, trees, &workspace, work, &mut check)?
@@ -1593,6 +1744,16 @@ fn file_references<'a>(
         sites,
     } = prepared;
     let doc = docs[source];
+    // #1271: a crate root's Cargo path dependencies are sites of its own, after its syntax.
+    let mut sites = sites;
+    if doc.key.language == "rust" {
+        sites.extend(cargo_sites(
+            doc,
+            catalogs
+                .packages
+                .path_dependencies(&doc.key.source_set_id, &doc.key.path),
+        ));
+    }
     #[cfg(feature = "test-support")]
     crate::architecture_core::architecture_execution_event(
         crate::architecture_core::ArchitectureExecutionEvent::ReferenceInvocation,
@@ -1741,6 +1902,73 @@ fn file_references<'a>(
     })
 }
 
+/// The Cargo `path` dependency sites of a crate root (#1271): one structural `import` site
+/// an entry, owned by the file module, with the role of the entry's table. The manifest is
+/// no document, so the site's range is `{0,0}`, it has no lines, and its spelling is the
+/// entry's key as written: not a source position.
+fn cargo_sites(
+    doc: &DocumentInput,
+    dependencies: &[cargo_workspace::PathDependency],
+) -> Vec<PreparedSite> {
+    let Some(index) = doc
+        .declarations
+        .iter()
+        .position(|d| d.kind == "module" && d.ancestors.is_empty())
+    else {
+        return Vec::new();
+    };
+    let module = &doc.declarations[index];
+    let range = crate::native_evidence::Range { start: 0, end: 0 };
+    dependencies
+        .iter()
+        .map(|dependency| PreparedSite {
+            raw: Some(RawSite {
+                start: 0,
+                end: 0,
+                kind: rust::reach::CARGO_PATH,
+                spelling: dependency.key.clone(),
+                destination: dependency.library.clone().map(|path| vec![path]),
+                namespace: None,
+                attributed: None,
+            }),
+            site: Site {
+                owner_syntax_id: Some(module.syntax_id.clone()),
+                role: Some(if dependency.test {
+                    "test"
+                } else {
+                    "production"
+                }),
+                range: range.clone(),
+                lines: None,
+                relation_kind: RelationKind::Import,
+                spelling: dependency.key.clone(),
+                call_id: None,
+                caller: None,
+                caller_reason: Some("syntax_only"),
+                owner: Some(SiteOwner {
+                    syntax_id: module.syntax_id.clone(),
+                    name: None,
+                    stable_lookup_key: None,
+                }),
+                target: None,
+                target_reason: None,
+                mapping: "structural",
+                provenance_id: None,
+                semantic_metadata: SemanticMetadata::default(),
+                gates: Vec::new(),
+                ordinal: 0,
+                owner_index: u32::try_from(index).ok(),
+                anonymous: false,
+                target_declaration: None,
+                // A Cargo path dependency reaches a native module, never an external
+                // package: there is no path below a package root (#1270).
+                item: None,
+            },
+            anchor: None,
+        })
+        .collect()
+}
+
 /// The lookup admission shared by output construction and compact charge replay.
 fn internal_target_charge<'a>(
     semantic: bool,
@@ -1807,6 +2035,7 @@ fn record_site(
     found.semantic += usize::from(semantic);
     found.mapped += usize::from(mapped);
     found.proof.extend(resolution.proof);
+    let mut item = resolution.item;
     for target in resolution.targets {
         owner_step(work, check)?;
         let native = matches!(target, Target::Native(_));
@@ -1817,6 +2046,28 @@ fn record_site(
         edge.count += 1;
         edge.semantic += usize::from(bound);
         edge.kinds.add(site.relation_kind);
+        // #1270: a site of a Rust package edge is tallied by the path it names; it carries
+        // the edge's shared copy of that path.
+        let mut site_item = None;
+        let path_seen = match (native, item.take()) {
+            (false, Some(path)) => {
+                let key = match edge.paths.get_key_value(&path) {
+                    Some((key, _)) => key.clone(),
+                    None => Arc::new(path),
+                };
+                let tally = edge.paths.entry(key.clone()).or_default();
+                tally.count += 1;
+                tally.kinds.add(site.relation_kind);
+                let seen = edge
+                    .path_counts
+                    .entry((key.clone(), site.relation_kind == RelationKind::Call))
+                    .or_insert(0);
+                *seen += 1;
+                site_item = Some(key);
+                Some(*seen)
+            }
+            _ => None,
+        };
         // #1266: every call site of an edge to a module, for `within` access rules.
         if native && site.relation_kind == RelationKind::Call {
             edge.call_facts.push(CallFact {
@@ -1847,10 +2098,17 @@ fn record_site(
         } else {
             &mut edge.others
         };
+        let kept = |site: &Site| Site {
+            item: site_item.clone(),
+            ..site.clone()
+        };
         if sample.len() < sample_limit {
-            sample.push(site.clone());
-        } else if key_seen.is_some_and(|seen| seen <= sample_limit) {
-            edge.witnesses.push(site.clone());
+            sample.push(kept(&site));
+        } else if key_seen
+            .or(path_seen)
+            .is_some_and(|seen| seen <= sample_limit)
+        {
+            edge.witnesses.push(kept(&site));
         }
     }
     if let Some(reason) = resolution.residual {
@@ -1915,13 +2173,14 @@ impl ReferenceBase {
             files,
             test_features,
             sample_limit,
-            None,
+            SiteRules::default(),
             check,
         )
     }
 
-    /// [`Self::select_where`], with each edge's calls classified by `classifier` when it is
-    /// given (#1266): [`Projection::calls`].
+    /// [`Self::select_where`], with each edge's sites judged as `rules` asks: calls
+    /// classified (#1266, [`Projection::calls`]) and paths matched (#1270,
+    /// [`Projection::paths`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_classified(
         &self,
@@ -1930,7 +2189,7 @@ impl ReferenceBase {
         files: Option<&BTreeSet<String>>,
         test_features: &[String],
         sample_limit: usize,
-        classifier: Option<&dyn CallClassifier>,
+        rules: SiteRules<'_>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         self.select_inner(
@@ -1941,7 +2200,7 @@ impl ReferenceBase {
                 test_features,
             },
             sample_limit,
-            classifier,
+            rules,
             check,
         )
     }
@@ -1950,9 +2209,10 @@ impl ReferenceBase {
         &self,
         sources: Sources<'_>,
         sample_limit: usize,
-        classifier: Option<&dyn CallClassifier>,
+        rules: SiteRules<'_>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Projection> {
+        let classifier = rules.calls;
         ensure!(
             (1..=self.sample_limit).contains(&sample_limit),
             "invalid_request: reference sample limit"
@@ -1979,6 +2239,7 @@ impl ReferenceBase {
         let mut tests = Vec::new();
         let mut unresolved = Vec::new();
         let mut classified = classifier.map(|_| BTreeMap::new());
+        let mut path_matches = BTreeMap::new();
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
         for (source, found) in self.sources.iter().enumerate() {
             check()?;
@@ -2038,6 +2299,7 @@ impl ReferenceBase {
                     sites
                 };
                 check()?;
+                let target_key: &Target = target;
                 let target = match target {
                     Target::Native(target) => {
                         emitted_modules.insert(*target);
@@ -2097,6 +2359,19 @@ impl ReferenceBase {
                         .collect();
                     classified.insert((*test, rows.len()), calls);
                 }
+                // #1270: the sites under each path selection of this package, before sampling.
+                if let Target::External(identity) = target_key {
+                    for (index, selection) in rules.paths.iter().enumerate() {
+                        if !selection.selects(identity) {
+                            continue;
+                        }
+                        check()?;
+                        if let Some(paths) = edge_paths(parts, selection, sample_limit, &site_json)
+                        {
+                            path_matches.insert((*test, rows.len(), index), paths);
+                        }
+                    }
+                }
                 rows.push(edge);
             }
             for (site, reason) in &found.unresolved {
@@ -2155,8 +2430,83 @@ impl ReferenceBase {
             modules: self.modules.clone(),
             coverage,
             calls: classified,
+            rust_crates: self.rust_crates.clone(),
+            paths: path_matches,
+            path_selections: rules.paths.to_vec(),
         })
     }
+}
+
+/// The sites of one merged edge to a Rust package under `selection` (#1270): exact counts from
+/// the edge's path tallies, and samples drawn from its kept sites in the edge's own order,
+/// calls first. `None` when no site matches or is unknown.
+fn edge_paths(
+    parts: &[&EdgeSites],
+    selection: &PathSelection,
+    sample_limit: usize,
+    site_json: &impl Fn(&Site) -> Value,
+) -> Option<EdgePaths> {
+    let mut matched = (0usize, KindCounts::default());
+    let mut unknown = (0usize, KindCounts::default());
+    let mut classes: BTreeMap<&ItemPath, PathMatch> = BTreeMap::new();
+    for part in parts {
+        for (path, tally) in &part.paths {
+            let class = *classes
+                .entry(path.as_ref())
+                .or_insert_with(|| selection.classify(path));
+            let into = match class {
+                PathMatch::Match => &mut matched,
+                PathMatch::Unknown => &mut unknown,
+                PathMatch::None => continue,
+            };
+            into.0 += tally.count;
+            into.1.merge(&tally.kinds);
+        }
+    }
+    if matched.0 == 0 && unknown.0 == 0 {
+        return None;
+    }
+    // Every kept site, in sample order: calls, then the rest, each by site order.
+    let mut kept: Vec<&Site> = parts
+        .iter()
+        .flat_map(|part| part.calls.iter().chain(&part.others).chain(&part.witnesses))
+        .collect();
+    kept.sort_by_key(|site| (site.relation_kind != RelationKind::Call, site.ordinal));
+    let sample = |wanted: PathMatch| -> Vec<Value> {
+        kept.iter()
+            .filter(|site| {
+                site.item
+                    .as_deref()
+                    .and_then(|path| classes.get(path))
+                    .is_some_and(|class| *class == wanted)
+            })
+            .take(sample_limit)
+            .map(|site| site_json(site))
+            .collect()
+    };
+    let matched_sites = if matched.0 > 0 {
+        sample(PathMatch::Match)
+    } else {
+        Vec::new()
+    };
+    let unknown_sites = if unknown.0 > 0 {
+        sample(PathMatch::Unknown)
+    } else {
+        Vec::new()
+    };
+    Some(EdgePaths {
+        matched: matched.0,
+        matched_kinds: json!(matched.1),
+        matched_sites,
+        unknown: unknown.0,
+        unknown_kinds: json!(unknown.1),
+        unknown_sites,
+        reasons: if unknown.0 > 0 {
+            BTreeSet::from([item_path::THROUGH_GLOB])
+        } else {
+            BTreeSet::new()
+        },
+    })
 }
 
 /// A semantic target's document: its line starts and declarations by syntax ID, filled on
@@ -2379,6 +2729,7 @@ impl SiteContext<'_> {
             owner_index: owner_index.and_then(|index| u32::try_from(index).ok()),
             anonymous: doc.key.language == "java" && java_anonymous_body(self.tree, start, end),
             target_declaration: None,
+            item: None,
         })
     }
 }
@@ -2467,15 +2818,36 @@ fn prepare_file(
         if !seen.insert((item.start, item.end, item.kind, item.spelling.clone())) {
             continue;
         }
-        let site = context.site(
-            item.start,
-            item.end,
+        // #1271: a `#[path]` site takes the role of the `mod` item its attribute is on.
+        let attributed = item.attributed;
+        let (start, end) = attributed.unwrap_or((item.start, item.end));
+        let mut site = context.site(
+            start,
+            end,
             item.kind,
             item.spelling.clone(),
             None,
             &mut work,
             check,
         )?;
+        if attributed.is_some() {
+            site.range = crate::native_evidence::Range {
+                start: item.start,
+                end: item.end,
+            };
+            site.lines = site
+                .lines
+                .map(|_| lines_of(&context.newlines, item.start, item.end));
+        }
+        // A path reach is structural: no semantic anchor binds it, and it consumes none.
+        if rust::reach::is_reach(item.kind) {
+            sites.push(PreparedSite {
+                raw: Some(item),
+                site,
+                anchor: None,
+            });
+            continue;
+        }
         let mut anchor: Option<usize> = None;
         let mut invocation: Option<usize> = None;
         let mut historical_anchor: Option<usize> = None;
@@ -2840,6 +3212,7 @@ fn raw(
         spelling: text(doc, node).to_owned(),
         destination,
         namespace: None,
+        attributed: None,
     }
 }
 fn extract(
@@ -2908,6 +3281,9 @@ mod parallel_tests;
 
 #[cfg(test)]
 mod classification_tests;
+
+#[cfg(test)]
+mod nested_workspace_tests;
 
 #[cfg(test)]
 mod read_pins_tests;

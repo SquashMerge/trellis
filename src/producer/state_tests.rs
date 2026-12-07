@@ -75,6 +75,8 @@ fn record(n: u32, state: RunState, daemon: DaemonIdentity) -> RunRecord {
         origin: RunOrigin::Manual,
         settings_sha256: None,
         resident: None,
+        coverage: None,
+        build_output_omitted: None,
     }
 }
 
@@ -224,6 +226,26 @@ fn terminal_run_strips_to_record() {
         .write_run_record(&record(1, RunState::Done, DaemonIdentity::current()))
         .unwrap();
     populate(&dir, &["worktree", "logs", "out", "batch"]);
+    state.strip_to_record(&run_id(1)).unwrap();
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["run.json"]);
+}
+
+/// #1510: the copy of an artifact without its build output documents takes the snapshot slot,
+/// so a terminal run strips it with the producer's own output (T09).
+#[test]
+fn a_filtered_artifact_is_stripped_with_the_run() {
+    let fixture = fixture();
+    let state = state(&fixture);
+    let dir = state.create_run_dir(&run_id(1)).unwrap();
+    state
+        .write_run_record(&record(1, RunState::Failed, DaemonIdentity::current()))
+        .unwrap();
+    let (slot, _) = super::batch::SNAPSHOT_PATH.split_once('/').unwrap();
+    populate(&dir, &["out", slot, "batch"]);
     state.strip_to_record(&run_id(1)).unwrap();
     let left: Vec<_> = fs::read_dir(&dir)
         .unwrap()
@@ -1393,4 +1415,92 @@ fn a_symlinked_resident_server_directory_is_refused() {
     assert_unsafe(state.write_resident_record("trellis-stub", &id, b"{}"));
     assert_unsafe(state.remove_resident_dir("trellis-stub", &id));
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "external");
+}
+
+/// #1511: a TypeScript run under a quarter of the checkout's JavaScript and TypeScript sources
+/// warns, naming the config it used; at a quarter or above, or with no sources, it does not.
+#[test]
+fn coverage_warns_under_a_quarter_of_the_sources() {
+    use crate::producer_records::Coverage;
+    let low = Coverage::of(3, 1766, "tsconfig.json, with no project references");
+    assert_eq!((low.documents, low.sources), (3, 1766));
+    let warning = low.warning.unwrap();
+    assert!(warning.starts_with("low coverage: "), "{warning}");
+    assert!(
+        warning.contains("cover 3 of the checkout's 1766"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("tsconfig.json, with no project references"),
+        "{warning}"
+    );
+    assert!(Coverage::of(24, 100, "c").warning.is_some());
+    assert!(Coverage::of(25, 100, "c").warning.is_none());
+    assert!(Coverage::of(100, 100, "c").warning.is_none());
+    assert!(Coverage::of(0, 0, "c").warning.is_none());
+}
+
+/// #1511: `run.json` keeps the coverage, and a record written before it reads none.
+#[test]
+fn run_record_coverage_round_trips_and_defaults_to_none() {
+    let mut imported = record(1, RunState::Done, other_daemon());
+    imported.coverage = Some(crate::producer_records::Coverage::of(1, 6, "c"));
+    let json = serde_json::to_value(&imported).unwrap();
+    assert_eq!(json["coverage"]["documents"], 1);
+    assert_eq!(
+        serde_json::from_value::<RunRecord>(json.clone()).unwrap(),
+        imported
+    );
+    let mut old = json;
+    old.as_object_mut().unwrap().remove("coverage");
+    assert_eq!(
+        serde_json::from_value::<RunRecord>(old).unwrap().coverage,
+        None
+    );
+}
+
+/// #1511: doctor reports the warning of each producer's newest imported run, and a newer run
+/// that did not import does not hide it.
+#[test]
+fn doctor_reports_the_newest_imported_runs_coverage_warning() {
+    use super::detect::{Declared, Environment};
+    use super::doctor;
+    let declared = Declared::new(&Environment {
+        path: "/nonexistent-trellis-doctor".into(),
+        home: "/nonexistent-home".into(),
+        ..Environment::default()
+    })
+    .unwrap();
+    let mut report = doctor::report(Ok(None), Ok(&declared));
+    let mut warned = record(1, RunState::Done, other_daemon());
+    warned.outcome = Some("imported".into());
+    warned.coverage = Some(crate::producer_records::Coverage::of(1, 6, "tsconfig.json"));
+    let mut failed = record(2, RunState::Failed, other_daemon());
+    failed.outcome = Some("producer_failed".into());
+    // Newest first, as `StateDir::runs` returns them.
+    doctor::add_coverage(&mut report, &[failed, warned.clone()]);
+    let entry = |report: &doctor::Report, name: &str| {
+        report
+            .producers
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .clone()
+    };
+    let warning = warned.coverage.unwrap().warning.unwrap();
+    assert_eq!(
+        entry(&report, "scip-typescript")
+            .coverage_warning
+            .as_deref(),
+        Some(warning.as_str())
+    );
+    assert_eq!(entry(&report, "rust-analyzer").coverage_warning, None);
+    let text = doctor::render_producer(&entry(&report, "scip-typescript"));
+    assert!(text.contains(&format!("  warning: {warning}")), "{text}");
+    // A newer imported run that covers enough clears it.
+    let mut covered = record(3, RunState::Done, other_daemon());
+    covered.outcome = Some("imported".into());
+    covered.coverage = Some(crate::producer_records::Coverage::of(6, 6, "tsconfig.json"));
+    doctor::add_coverage(&mut report, &[covered]);
+    assert_eq!(entry(&report, "scip-typescript").coverage_warning, None);
 }

@@ -8,7 +8,7 @@ use super::profiles::{self, GenerationTable, Row, Rules, Stub, Target};
 use super::settings::{Overrides, Setting};
 use super::state::{RunRecord, StateDir};
 use super::worktree::{self, RetainedInputs};
-use super::{PRODUCER_UNAVAILABLE, TrustProfile};
+use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, TrustProfile};
 use crate::native_ids::canonical;
 use crate::scip_admission::PinnedProducer;
 use crate::semantic_batch::descriptor::SourceManifestHasher;
@@ -260,13 +260,19 @@ pub fn build(parts: &Parts<'_>) -> Value {
         .into_iter()
         .map(|(name, path)| json!({"name": name, "path": path.to_string_lossy()}))
         .collect();
+    // A run in the checkout (#1528) starts there; any other in its controlled worktree.
+    let cwd = if profiles::runs_in_checkout(row) {
+        parts.workspace.to_owned()
+    } else {
+        format!("{run}/worktree")
+    };
     json!({
         "workspace": parts.workspace,
         "producer": producer_json(*row, parts.pin, parts.resolution),
         "trustProfile": row.trust,
         "command": {
             "argv": spec.argv,
-            "cwd": format!("{run}/worktree"),
+            "cwd": cwd,
             "env": spec.env,
         },
         "settings": parts.settings,
@@ -460,6 +466,7 @@ pub(crate) fn settings_for(
             let project =
                 super::tsconfig::apply(rules, inputs, workspace, overrides.typescript_project)?;
             let references = super::tsconfig::references(inputs, &project)?;
+            super::tsconfig::cover_entry_projects(rules, inputs, &project, &references)?;
             Ok(vec![project, references])
         }
         Target::Real(RustAnalyzer) => {
@@ -470,11 +477,96 @@ pub(crate) fn settings_for(
             super::settings::pyrefly_module_names(rules, &basis.requested_paths, inputs)?;
             Ok(settings)
         }
-        Target::Real(ScipJava) => {
-            super::settings::java(rules, inputs, row.trust, overrides.java_build_tool)
-        }
+        Target::Real(ScipJava) => super::settings::java(
+            rules,
+            inputs,
+            row.trust,
+            overrides.java_build_tool,
+            workspace,
+        ),
         Target::Stub => Ok(Vec::new()),
     }
+}
+
+/// What scip-java's settings select at run time (#1510): the JDK of a declared Gradle
+/// toolchain, and the `gradle` or `mvn` on the declared PATH whenever `java.buildLauncher` says
+/// scip-java runs it (#1528): the checkout has no wrapper script, or one that is not executable.
+/// That tool is resolved, hashed and listed in `runtimeExecutables`, or the plan is
+/// `producer_unavailable`. Other producers' settings select nothing here.
+pub(crate) fn java_runtime(
+    settings: &[Setting],
+    declared: &Declared,
+    resolution: &mut Resolution,
+) -> Result<(), detect::Unavailable> {
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .map(|setting| &setting.value)
+    };
+    if let Some(release) = value(super::settings::JAVA_TOOLCHAIN).and_then(Value::as_u64) {
+        let release = u32::try_from(release).unwrap_or(u32::MAX);
+        let jdk = detect::select_jdk(declared, Some(release))?;
+        resolution.java = Some(jdk.java);
+        resolution.java_home = Some(jdk.home);
+    }
+    match value(super::settings::JAVA_BUILD_LAUNCHER).and_then(Value::as_str) {
+        Some("gradle") => {
+            resolution.build_tool = Some(detect::resolve_build_tool("gradle", declared)?)
+        }
+        Some("mvn") => resolution.build_tool = Some(detect::resolve_build_tool("mvn", declared)?),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Recheck, just before the producer starts, the `java.buildLauncher` the run's plan approved
+/// (#1528). A trusted scip-java run builds in the checkout, where the wrapper and its companions
+/// are live files that `planSha256` binds but the captured tree does not hold, so a `chmod` or
+/// a rewrite after the plan was compared could change what runs. The setting is derived again
+/// by the same rule, [`super::settings::build_launcher`], and must equal the approved one: the
+/// launcher, the script's and companions' hashes and any optional companion's absence. When the
+/// PATH's `gradle` or `mvn` is the launcher, it must still resolve to the approved tool: the
+/// same path, hash and declared PATH directory, from which the child's PATH is built. Any
+/// difference, including a launcher that now refuses, is `plan_changed`. Settings without the
+/// setting (every other row) pass. A change between this recheck and the producer's exec is not
+/// detected.
+pub(crate) fn recheck_launcher(
+    settings: &[Setting],
+    resolution: &Resolution,
+    declared: &Declared,
+    workspace: &Path,
+) -> Result<()> {
+    use super::settings::{JAVA_BUILD_LAUNCHER, JavaBuildTool};
+    let Some(approved) = settings.iter().find(|s| s.name == JAVA_BUILD_LAUNCHER) else {
+        return Ok(());
+    };
+    let changed = || {
+        anyhow::anyhow!(
+            "{PLAN_CHANGED}: the Java build launcher changed after the plan was inspected"
+        )
+    };
+    let tool = match settings
+        .iter()
+        .find(|s| s.name == "java.buildTool")
+        .and_then(|s| s.value.as_str())
+    {
+        Some("Gradle") => JavaBuildTool::Gradle,
+        Some("Maven") => JavaBuildTool::Maven,
+        _ => return Err(changed()),
+    };
+    let now = super::settings::build_launcher(tool, workspace).map_err(|_| changed())?;
+    ensure!(now == *approved, changed());
+    let program = match now.value.as_str() {
+        Some("gradle") => "gradle",
+        Some("mvn") => "mvn",
+        _ => return Ok(()),
+    };
+    let live = detect::resolve_build_tool(program, declared).map_err(|_| changed())?;
+    // The whole tool: its name, canonical path, hash and the declared PATH directory it was
+    // found in, from which the child's PATH is built.
+    ensure!(resolution.build_tool.as_ref() == Some(&live), changed());
+    Ok(())
 }
 
 /// Resolve and verify the producer and read the retained revision a plan binds to, and for
@@ -499,6 +591,15 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
         Path::new(store.workspace_root()),
         &request.settings,
     )?;
+    let mut resolution = resolution;
+    java_runtime(&settings, &declared, &mut resolution).map_err(detect::Unavailable::into_error)?;
+    // A Maven build passes its home to Java, which needs a home it can quote (#1510).
+    if settings
+        .iter()
+        .any(|setting| setting.name == "java.buildTool" && setting.value == "Maven")
+    {
+        profiles::maven_java_options(&declared)?;
+    }
     Ok(Prepared {
         row,
         pin,
@@ -614,6 +715,14 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 }
             };
             let last = runs.iter().find(|record| record.producer == target.name());
+            // The newest imported run's coverage, with its low-coverage warning (#1511).
+            let coverage = runs
+                .iter()
+                .find(|record| {
+                    record.producer == target.name()
+                        && record.outcome.as_deref() == Some("imported")
+                })
+                .and_then(|record| record.coverage.clone());
             json!({
                 "name": target.name(),
                 "languages": target.languages(),
@@ -624,6 +733,7 @@ pub fn status(store: &Store, request: &StatusRequest, stub: Option<&Stub>) -> Re
                 },
                 "mode": mode(last),
                 "lastRun": last.map(last_run),
+                "coverage": coverage,
                 "pickup": null,
             })
         })

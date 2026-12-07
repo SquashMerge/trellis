@@ -1,0 +1,55 @@
+// Trellis's resident scip-java init script (#1547). It is scip-java 0.14.2's own Gradle init
+// script (GradleBuildTool.kt:152-180, applying the Gradle plugin embedded in the pinned launcher),
+// plus one hook a warm incremental build needs. ScipGradlePlugin sets `options.incremental = false`
+// on every JavaCompile and passes `-Xplugin:scip ... -randomtimestamp=<nanoTime>` through an
+// @Input argument provider, so every build recompiles every source. Here, after the plugin has
+// configured each task, the provider is replaced by the same argument without the timestamp and
+// incremental compilation is turned back on. Everything else (the compileOnly/annotationProcessor
+// plugin jar, scipCompileAll, scipPrintDependencies) is the plugin's own. The driver writes this
+// file into its server directory with the three paths below filled in.
+initscript {
+    dependencies {
+        classpath(files('@GRADLE_PLUGIN_JAR@'))
+    }
+}
+
+import org.scip_code.scip_java.gradle.ScipGradlePlugin
+
+class TrellisStableScipArgument implements org.gradle.process.CommandLineArgumentProvider {
+    private final org.gradle.api.tasks.compile.CompileOptions options
+    private final String argument
+    TrellisStableScipArgument(org.gradle.api.tasks.compile.CompileOptions options, String argument) {
+        this.options = options
+        this.argument = argument
+    }
+    @org.gradle.api.tasks.Input
+    String getArgument() { argument }
+    Iterable<String> asArguments() {
+        // As the plugin's own provider: javac rejects a second -Xplugin:scip.
+        boolean already = options.compilerArgs.any { String.valueOf(it).startsWith('-Xplugin:scip') }
+        already ? [] : [argument]
+    }
+}
+
+allprojects {
+    project.ext['scipTarget'] = '@TARGETROOT@'
+    project.ext['javacPluginJar'] = '@SCIP_PLUGIN_JAR@'
+    project.ext['dependenciesOut'] = '@TARGETROOT@/dependencies.txt'
+    apply plugin: ScipGradlePlugin
+    // Registered after the plugin's own afterEvaluate (ScipGradlePlugin.apply), so for each task
+    // this configureEach action runs after the plugin's.
+    afterEvaluate { p ->
+        def g = p.gradle
+        while (g.parent != null) g = g.parent
+        String sourceRoot = g.startParameter.currentDir.toString()
+        p.tasks.withType(JavaCompile).configureEach { t ->
+            def providers = t.options.compilerArgumentProviders
+            boolean had = providers.removeIf { it.getClass().name.endsWith('JavacPluginArgument') }
+            if (had) {
+                t.options.incremental = true
+                providers.add(new TrellisStableScipArgument(t.options,
+                    '-Xplugin:scip -targetroot:@TARGETROOT@ -sourceroot:' + sourceRoot))
+            }
+        }
+    }
+}
