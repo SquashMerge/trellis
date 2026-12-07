@@ -98,6 +98,459 @@ fn core(store: &Store) -> Result<ArchitectureCore> {
     )
 }
 
+fn captured_context(store: &Store) -> ArchitectureContext {
+    let response = store.evidence_response().unwrap();
+    let configuration = response.capture_architecture_configuration(true).unwrap();
+    let core = Arc::new(
+        response
+            .architecture_core_at(
+                response.selected_pin(None).unwrap(),
+                configuration.config.as_ref(),
+                false,
+                &mut || Ok(()),
+                &|_| {},
+            )
+            .unwrap(),
+    );
+    // Fixture publication does the same preparation as the owner, before the read.
+    EvidenceResponse::app_assignment_at(configuration.config.as_ref(), &core, &mut || Ok(()))
+        .unwrap();
+    ArchitectureContext::from_published(configuration, core, &mut || Ok(())).unwrap()
+}
+
+#[test]
+fn explore_context_endpoint_witness_keeps_opposite_side() {
+    let (_state, _root, store) = published(false);
+    let context = captured_context(&store);
+    let inventory = context.endpoints(&mut || Ok(())).unwrap();
+    let endpoint = inventory
+        .items
+        .iter()
+        .find(|endpoint| endpoint.value["pathTemplate"] == "/health")
+        .unwrap();
+    assert!(endpoint.witnessed_by(&BTreeSet::from(["web/app.js".into()])));
+    assert!(endpoint.witnessed_by(&BTreeSet::from(["crates/alpha/src/main.rs".into()])));
+    assert!(!endpoint.witnessed_by(&BTreeSet::from(["a.js".into()])));
+    let row = endpoint.row(false);
+    assert_eq!(row["handler"]["path"], "crates/alpha/src/main.rs");
+    assert_eq!(row["callSites"][0]["path"], "web/app.js");
+    assert_eq!(row["callSiteCount"], 1);
+    assert!(
+        endpoint
+            .scoped_sites(&BTreeSet::from(["crates/alpha/src/main.rs".into()]))
+            .is_empty()
+    );
+}
+
+fn explore_fixture(
+    files: &[(&str, &str)],
+    rules: Option<&str>,
+) -> (tempfile::TempDir, tempfile::TempDir, Store) {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        write(root.path(), path, text);
+    }
+    if let Some(rules) = rules {
+        write(root.path(), crate::rules::RULES_PATH, rules);
+    }
+    let store = publish(&state, root.path());
+    (state, root, store)
+}
+
+#[test]
+fn explore_context_capture_governance_reuses_bytes_after_edit() {
+    let original = "version=1\n[layers.api]\norder=1\npaths=['src/**']\n";
+    let (_state, root, store) = explore_fixture(
+        &[
+            ("src/a.js", "export function a() {}\n"),
+            ("src/b.js", "export function b() {}\n"),
+        ],
+        Some(original),
+    );
+    let response = store.evidence_response().unwrap();
+    let capture = response.capture_architecture_configuration(true).unwrap();
+    let expected = response
+        .rules_for(&serde_json::json!({"paths":["src/a.js"]}), &mut || Ok(()))
+        .unwrap();
+    let descriptor = capture.descriptor().unwrap();
+    assert_eq!(descriptor["path"], ".trellis/rules.toml");
+    assert_eq!(descriptor["source"], "checkout-config");
+    assert_eq!(capture.text(), Some(original));
+    write(root.path(), crate::rules::RULES_PATH, "invalid = [");
+    let data = response
+        .rules_for_configuration(&capture, &["src/a.js".into()], &mut || Ok(()))
+        .unwrap();
+    assert_eq!(data, expected);
+    assert_eq!(capture.descriptor(), Some(descriptor));
+    assert!(response.capture_architecture_configuration(true).is_err());
+    assert!(
+        response
+            .capture_architecture_configuration(false)
+            .unwrap()
+            .descriptor()
+            .is_none()
+    );
+}
+
+#[test]
+fn explore_context_capture_absence_and_admission_are_frozen() {
+    let (_state, root, store) = explore_fixture(&[("a.js", "export function a() {}\n")], None);
+    let response = store.evidence_response().unwrap();
+    let capture = response.capture_architecture_configuration(true).unwrap();
+    write(root.path(), crate::rules::RULES_PATH, "version=1\n");
+    assert!(capture.descriptor().is_none());
+    assert!(capture.text().is_none());
+    let error = response
+        .rules_for_configuration(&capture, &["a.js".into()], &mut || Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "rules_not_found");
+    let (_other_state, _other_root, other) =
+        explore_fixture(&[("a.js", "export function a() {}\n")], None);
+    let other = other.evidence_response().unwrap();
+    let error = other
+        .rules_for_configuration(&capture, &["a.js".into()], &mut || Ok(()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("architecture admission mismatch")
+    );
+}
+
+#[test]
+fn explore_context_core_requires_published_assignment_without_fallback() {
+    let (_state, _root, store) = published(false);
+    let response = store.evidence_response().unwrap();
+    let capture = response.capture_architecture_configuration(true).unwrap();
+    let core = Arc::new(core(&store).unwrap());
+    #[cfg(feature = "test-support")]
+    let handle = ArchitectureCore::test_handle(core.clone());
+    #[cfg(feature = "test-support")]
+    let before = handle.whole_projections();
+    let error = ArchitectureContext::from_published(capture, core.clone(), &mut || Ok(()))
+        .err()
+        .expect("a read never prepares its own app part");
+    assert!(
+        error
+            .downcast_ref::<crate::http::ArchitectureBuilding>()
+            .is_some()
+    );
+    #[cfg(feature = "test-support")]
+    assert_eq!(handle.whole_projections(), before);
+    assert!(core.app_part(None).is_none());
+}
+
+#[test]
+fn explore_context_source_direction_uses_complete_destination_map_and_roles() {
+    let (_state, _root, store) = explore_fixture(
+        &[
+            ("target.js", "export function target() {}\n"),
+            (
+                "inside.js",
+                "import {target} from './target.js'; import unknown from './missing.js'; export function run() { target(); unknown(); }\n",
+            ),
+            (
+                "inside.test.js",
+                "import {target} from './target.js'; export function test() { target(); }\n",
+            ),
+            (
+                "outside.js",
+                "import {target} from './target.js'; target();\n",
+            ),
+        ],
+        None,
+    );
+    let context = captured_context(&store);
+    let sources = BTreeSet::from(["inside.js".into(), "inside.test.js".into()]);
+    let target = BTreeSet::from(["target.js".into()]);
+    let (out, incoming) = context
+        .references(&sources, &target, 1, &mut || Ok(()))
+        .unwrap();
+    assert!(out["production"].as_array().unwrap().is_empty());
+    assert!(out["tests"].as_array().unwrap().is_empty());
+    assert!(
+        !incoming["production"].as_array().unwrap().is_empty(),
+        "{incoming}"
+    );
+    assert!(
+        !incoming["tests"].as_array().unwrap().is_empty(),
+        "{incoming}"
+    );
+    for field in ["production", "tests"] {
+        for edge in incoming[field].as_array().unwrap() {
+            assert!(sources.contains(edge["source"]["path"].as_str().unwrap()));
+            assert_eq!(edge["target"]["path"], "target.js");
+        }
+    }
+    assert!(incoming["unresolved"].as_array().unwrap().is_empty());
+    assert_eq!(incoming["counts"]["scannedDocuments"], 2);
+    let (out, _) = context
+        .references(
+            &sources,
+            &BTreeSet::from(["inside.js".into()]),
+            1,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert!(
+        out["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|module| module["identity"]["path"] == "target.js")
+    );
+    assert!(!out["unresolved"].as_array().unwrap().is_empty(), "{out}");
+    assert_eq!(out["groupBy"], "file");
+}
+
+#[test]
+fn explore_context_policy_uses_checker_predicate_and_full_membership() {
+    let rules = "version=1\n[layer_policy]\npeers='allow'\nshared_outbound='allow'\n\
+        [apps.front]\nroots=['front']\nmay_use={back=['storage']}\n[apps.back]\nroots=['back']\n\
+        [layers.ui]\norder=1\napp='front'\npaths=['front/ui.js']\n\
+        [layers.peer]\norder=1\napp='front'\npaths=['front/peer.js']\n\
+        [layers.storage]\norder=2\napp='back'\npaths=['back/storage.js']\n\
+        [layers.shared]\nshared=true\napps=['front','back']\npaths=['shared.js']\n";
+    let (_state, _root, store) = explore_fixture(
+        &[
+            (
+                "front/ui.js",
+                "import {store} from '../back/storage.js'; export function ui() { store(); }\n",
+            ),
+            ("front/peer.js", "export function peer() {}\n"),
+            ("back/storage.js", "export function store() {}\n"),
+            ("shared.js", "export function shared() {}\n"),
+            ("idle.js", "export function idle() {}\n"),
+        ],
+        Some(rules),
+    );
+    let context = captured_context(&store);
+    let layer = |name: &str| {
+        context
+            .layers()
+            .iter()
+            .find(|layer| layer.name == name)
+            .unwrap()
+            .ordinal
+    };
+    let dependencies = context.dependencies(&mut || Ok(())).unwrap();
+    assert!(dependencies.windows(2).all(|pair| {
+        let key = |dependency: &ArchitectureDependency| {
+            (
+                dependency.source,
+                dependency.source_app,
+                dependency.destination,
+                dependency.destination_app,
+            )
+        };
+        key(&pair[0]) <= key(&pair[1])
+    }));
+    let allows = |source, destination| {
+        dependencies
+            .iter()
+            .any(|pair| pair.source == layer(source) && pair.destination == layer(destination))
+    };
+    assert!(allows("ui", "storage"), "declared may_use");
+    assert!(
+        !allows("storage", "ui"),
+        "undeclared cross-app is not a permission"
+    );
+    assert!(allows("ui", "peer"), "actual peers policy");
+    assert!(allows("shared", "storage"), "actual shared-outbound policy");
+    assert_eq!(context.layers()[layer("shared")].apps.len(), 2);
+    assert_eq!(
+        dependencies
+            .iter()
+            .filter(|pair| pair.source == layer("shared") && pair.destination == layer("shared"))
+            .count(),
+        4
+    );
+    let selected = BTreeSet::from(["front/ui.js".into()]);
+    let check = context.rules(&selected, &mut || Ok(())).unwrap();
+    let same = context
+        .rules_matching(&selected, &mut |_| true, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(same["counts"], check["counts"]);
+    assert_eq!(same["apps"], check["apps"]);
+    assert_eq!(same["noApp"], check["noApp"]);
+    assert!(
+        check["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["rule"] == "$layers" && row["status"] == "conforms"),
+        "{check}"
+    );
+    let empty = context.rules(&BTreeSet::new(), &mut || Ok(())).unwrap();
+    assert!(empty["instances"].as_array().unwrap().is_empty());
+    assert_eq!(empty["unassignedFileCount"], check["unassignedFileCount"]);
+    assert_eq!(empty["unassignedFileCount"], 1);
+    assert_eq!(context.memberships().len(), 5);
+    assert_eq!(context.dependencies(&mut || Ok(())).unwrap(), dependencies);
+    let response = store.evidence_response().unwrap();
+    let governance = context
+        .governance(
+            &response,
+            &["front/ui.js".into(), "back/storage.js".into()],
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(governance.len(), 2);
+    assert!(!governance.is_empty());
+    assert_eq!(governance.paths().len(), 2);
+    assert_eq!(
+        governance.row(0).unwrap()["paths"][0]["layer"]["name"],
+        "ui"
+    );
+    let expected = response
+        .rules_for_configuration(
+            context.configuration(),
+            &["front/ui.js".into()],
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        governance.row(0).unwrap(),
+        expected,
+        "retained governance is the whole DTO"
+    );
+    assert!(governance.row(2).is_none());
+}
+
+#[test]
+fn explore_context_endpoint_witness_after_list_sample_and_full_inventory_order() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "Cargo.toml", "[package]\nname='server'\n");
+    write(root.path(), "src/main.rs", SERVER);
+    write(root.path(), "web/package.json", "{\"name\":\"client\"}");
+    for index in 0..7 {
+        write(
+            root.path(),
+            &format!("web/c{index}.js"),
+            &format!("export function c{index}() {{ return fetch('/health'); }}\n"),
+        );
+    }
+    write(
+        root.path(),
+        "web/unmatched.js",
+        "export function missing() { return fetch('/missing'); }\n",
+    );
+    let store = publish(&state, root.path());
+    let context = captured_context(&store);
+    let inventory = context.endpoints(&mut || Ok(())).unwrap();
+    let endpoint = inventory
+        .items
+        .iter()
+        .find(|endpoint| endpoint.value["pathTemplate"] == "/health")
+        .unwrap();
+    let late = BTreeSet::from(["web/c6.js".into()]);
+    assert_eq!(
+        endpoint.row(false)["callSites"].as_array().unwrap().len(),
+        5
+    );
+    assert_eq!(endpoint.row(false)["callSiteCount"], 7);
+    assert!(endpoint.witnessed_by(&late));
+    assert_eq!(endpoint.scoped_sites(&late).len(), 1);
+    assert_eq!(endpoint.row(true)["callSites"].as_array().unwrap().len(), 7);
+    assert_eq!(endpoint.row(false), endpoint.value);
+    assert!(endpoint.sites.iter().all(|site| {
+        site.caller
+            .as_ref()
+            .is_some_and(|caller| caller["document"]["path"] == site.document.path)
+    }));
+    for (ordinal, endpoint) in inventory.items.iter().enumerate() {
+        assert_eq!(endpoint.ordinal, ordinal);
+    }
+    let missing = inventory
+        .items
+        .iter()
+        .find(|endpoint| endpoint.value["pathTemplate"] == "/missing")
+        .unwrap();
+    assert!(missing.handler.is_none());
+    assert_eq!(missing.value["list"], "clientOnly");
+    assert!(missing.witnessed_by(&BTreeSet::from(["web/unmatched.js".into()])));
+}
+
+#[test]
+fn explore_context_policy_retained_check_bases_and_samples_are_page_local() {
+    let basis = |revision| serde_json::json!({"indexGeneration":"g","indexRevision":revision});
+    let header = serde_json::json!({
+        "counts":{"deviates":9}, "unassignedFileCount":12,
+        "semanticDocumentStatus":{"olderBasis":2,"catchingUp":3,"needsReimport":4},
+        "instances":[], "testOnly":[], "unassigned":[], "externalPackages":[],
+        "rulesFile":{"path":".trellis/rules.toml","source":"checkout-config","contentHash":"hash"}
+    });
+    let first = serde_json::json!({
+        "rule":"one", "status":"deviates", "target":null, "destination":null,
+        "referenceCount":4,
+        "evidence":[{"basis":basis(1)},{"basis":basis(3)}],
+        "constraints":[{"evidence":[{"basis":basis(2)}]}]
+    });
+    let rows = vec![("instances", first)];
+    let projected = crate::mcp::architecture::retained_check(&header, &rows);
+    assert_eq!(projected["instances"][0]["omittedEvidence"], 3);
+    assert_eq!(
+        projected["instances"][0]["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(projected["semanticBases"].as_array().unwrap().len(), 2);
+    assert_eq!(projected["instances"][0]["evidence"][0]["basisRef"], 0);
+    assert_eq!(
+        projected["instances"][0]["constraints"][0]["evidence"][0]["basisRef"],
+        1
+    );
+    assert_eq!(projected["counts"], header["counts"]);
+    assert_eq!(
+        projected["semanticDocumentStatus"],
+        header["semanticDocumentStatus"]
+    );
+    let empty = crate::mcp::architecture::retained_check(&header, &[]);
+    assert_eq!(empty["semanticBases"], serde_json::json!([]));
+    assert_eq!(empty["unassignedFileCount"], 12);
+    let mut sequence = header.clone();
+    sequence["instances"] = (0..21)
+        .map(|index| {
+            serde_json::json!({
+                "rule":index.to_string(), "status":if index == 20 { "deviates" } else { "conforms" }
+            })
+        })
+        .collect();
+    sequence["testOnly"] = serde_json::json!([{"rule":"test","status":"unknown"}]);
+    sequence["unassigned"] = serde_json::json!([{"sourceSetId":"root","language":"rust","path":"src/unassigned.rs","sid":"module"}]);
+    let sequence = crate::mcp::architecture::check_rows(&sequence);
+    assert_eq!(
+        sequence.len(),
+        23,
+        "complete facts, not an independently capped tool page"
+    );
+    assert_eq!(sequence[0].1["rule"], "20");
+    assert_eq!(sequence[1].1["rule"], "0", "stable order inside a verdict");
+    assert_eq!(sequence[21].0, "testOnly");
+    assert_eq!(sequence[22].0, "unassigned");
+    let references = serde_json::json!({"counts":{"mappedSites":40}, "production":[{"count":40}], "tests":[], "modules":[], "externalPackages":[], "unresolved":[]});
+    let retained = crate::mcp::architecture::retained_references(&references, &[]);
+    assert_eq!(retained["counts"]["mappedSites"], 40);
+    assert_eq!(retained["production"], serde_json::json!([]));
+    assert_eq!(
+        crate::mcp::architecture::reference_rows(&references).len(),
+        1
+    );
+    assert!(!crate::mcp::architecture::retained_semantic_evidence(&[]));
+    assert!(crate::mcp::architecture::retained_semantic_evidence(&[(
+        "production",
+        serde_json::json!({"semanticSites":2})
+    )]));
+    assert!(crate::mcp::architecture::retained_semantic_evidence(&[(
+        "testOnly",
+        serde_json::json!({"evidence":[{"kind":"semanticBinding"}]})
+    )]));
+}
+
 #[test]
 fn nested_manifests_reach_core_app_candidates_with_their_outcomes() {
     let (_state, _root, store) = published(true);

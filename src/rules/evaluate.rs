@@ -166,6 +166,51 @@ fn counts<'a>(rows: impl IntoIterator<Item = &'a Value>) -> Value {
     }
     json!({"comparable":comparable,"conforms":conforms,"deviates":deviates,"unknown":unknown,"excepted":excepted})
 }
+
+impl super::AppAssignment<'_> {
+    /// Aggregate a complete selected rule relation, before sampling or paging.
+    /// Checkout counters and support inventories deliberately keep their original scope.
+    pub(crate) fn check_relation_counts(
+        &self,
+        data: &mut Value,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let instances = data["instances"]
+            .as_array()
+            .context("store_unavailable: rule instances absent")?;
+        let production = counts(instances);
+        let tests = counts(
+            data["testOnly"]
+                .as_array()
+                .context("store_unavailable: test rule instances absent")?,
+        );
+        let mut apps = Vec::new();
+        for index in 0..self.apps().len() {
+            check()?;
+            apps.push(counts(
+                instances
+                    .iter()
+                    .filter(|row| self.bucket(row) == Some(index)),
+            ));
+        }
+        let no_app = counts(instances.iter().filter(|row| self.bucket(row).is_none()));
+        data["counts"] = production;
+        data["testCounts"] = tests;
+        data["noApp"]["counts"] = no_app;
+        let rows = data["apps"]
+            .as_array_mut()
+            .context("store_unavailable: rule app counts absent")?;
+        ensure!(
+            rows.len() == apps.len(),
+            "store_unavailable: rule app inventory mismatch"
+        );
+        for (row, counts) in rows.iter_mut().zip(apps) {
+            row["counts"] = counts;
+        }
+        check()
+    }
+}
+
 /// A reference site as rule evidence: a semantic site carries its binding's proof (#523).
 /// Every reference site also carries its call-site `lines`, `relationKind`, `spelling`,
 /// `owner`, reference `target` and `targetReason`, copied as the site has them (#785).
@@ -499,6 +544,41 @@ pub(crate) fn evaluate_prepared<'a>(
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
     let filter = path_filter(config, paths)?;
+    evaluate_filtered(config, base, refs, interfaces, filter, check)
+}
+
+impl Config {
+    /// The checker's evaluation over exact native source paths. An empty set selects
+    /// nothing, and metacharacters in indexed filenames stay literal.
+    pub(crate) fn evaluate_architecture_files<'a>(
+        &'a self,
+        base: &RulesBase,
+        refs: &'a Projection,
+        interfaces: Option<&crate::interfaces::Extraction>,
+        files: &BTreeSet<String>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Evaluation<'a>> {
+        let mut builder = globset::GlobSetBuilder::new();
+        for path in files {
+            check()?;
+            builder.add(
+                globset::GlobBuilder::new(&globset::escape(path))
+                    .literal_separator(true)
+                    .build()?,
+            );
+        }
+        evaluate_filtered(self, base, refs, interfaces, vec![builder.build()?], check)
+    }
+}
+
+fn evaluate_filtered<'a>(
+    config: &'a Config,
+    base: &RulesBase,
+    refs: &'a Projection,
+    interfaces: Option<&crate::interfaces::Extraction>,
+    filter: Vec<GlobSet>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Evaluation<'a>> {
     ensure!(
         !config.has_resource_rules() || interfaces.is_some(),
         "store_unavailable: rules interface evidence absent"

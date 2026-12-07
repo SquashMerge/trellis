@@ -90,6 +90,7 @@ impl SourceReferences {
                 let EdgeSites {
                     count,
                     semantic,
+                    membership,
                     kinds,
                     calls,
                     others,
@@ -108,6 +109,7 @@ impl SourceReferences {
                     "gates": gates,
                     "count": count,
                     "semantic": semantic,
+                    "membership": membership,
                     "kinds": kinds,
                     "calls": calls.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "others": others.iter().map(Site::canonical).collect::<Vec<_>>(),

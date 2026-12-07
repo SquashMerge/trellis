@@ -41,6 +41,46 @@ struct CoreNeeds {
 }
 
 impl CheckoutRuntime {
+    /// Bind one captured configuration to this admission's already published head core.
+    /// Missing or mismatched publication is retryable; this path never submits core work.
+    pub fn explore_architecture_context(
+        &self,
+        response: &CheckoutEvidence,
+        configuration: super::ArchitectureConfiguration,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<super::ArchitectureContext> {
+        check()?;
+        let pin = response.selected_pin(None)?;
+        anyhow::ensure!(
+            pin == configuration.pin(),
+            "store_unavailable: architecture admission mismatch"
+        );
+        let descriptor = configuration.descriptor();
+        let hash = descriptor
+            .as_ref()
+            .and_then(|descriptor| descriptor["contentHash"].as_str());
+        let core = self.resources()?.scheduler.architecture_published(
+            pin,
+            crate::http::architecture::CoreRules::Exactly(hash),
+            check,
+        )?;
+        super::ArchitectureContext::from_published(configuration, core, check)
+    }
+
+    /// Explore's released-attempt retry wait. The ordinary Architecture wait may ask
+    /// the owner for a core; a published-only composite must use this signal-only path.
+    pub fn explore_architecture_still_building(
+        &self,
+        building: &crate::http::architecture::ArchitectureBuilding,
+        wait: Duration,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> Option<crate::http::architecture::ArchitectureBuilding> {
+        self.resources()
+            .ok()?
+            .scheduler
+            .architecture_published_still_building(building, wait, check)
+    }
+
     pub fn metrics_response(
         &self,
         options: &crate::metrics_read::MetricsOptions,

@@ -154,22 +154,23 @@ pub fn envelope(id: &Value, payload: Value) -> Value {
 /// sites, or rule evidence that cites a producer's call binding or type relationship. Read
 /// before evidence sampling, so evidence the sample leaves out still counts.
 pub fn uses_semantic_evidence(payload: &Value) -> bool {
-    fn binding(value: &Value) -> bool {
-        match value {
-            Value::Object(object) => {
-                matches!(
-                    object.get("kind").and_then(Value::as_str),
-                    Some("semanticBinding" | "typeRelationship")
-                ) || object.values().any(binding)
-            }
-            Value::Array(items) => items.iter().any(binding),
-            _ => false,
-        }
-    }
     payload["evidenceTier"] == "mixed"
         || ["instances", "testOnly"]
             .iter()
-            .any(|field| binding(&payload[*field]))
+            .any(|field| semantic_binding(&payload[*field]))
+}
+
+fn semantic_binding(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            matches!(
+                object.get("kind").and_then(Value::as_str),
+                Some("semanticBinding" | "typeRelationship")
+            ) || object.values().any(semantic_binding)
+        }
+        Value::Array(items) => items.iter().any(semantic_binding),
+        _ => false,
+    }
 }
 
 /// The envelope of an answer whose evidence tier was read before sampling.
@@ -543,6 +544,142 @@ fn intern_rule_bases(items: &mut [(&str, Value)]) -> Vec<Value> {
         });
     }
     unique.into_values().collect()
+}
+
+/// Project retained, unsampled checker rows without paging or reopening the read.
+/// Every proposed composite fit gets its own evidence sample and local basis table.
+/// Whole-checkout and selected-relation header counters remain those of `header`.
+pub fn retained_check(header: &Value, rows: &[(&str, Value)]) -> Value {
+    let mut data = retained_header(
+        header,
+        &[
+            "instances",
+            "testOnly",
+            "unassigned",
+            "externalPackages",
+            "semanticBases",
+            crate::rules::UNJUDGED_CALLS,
+            crate::rules::UNPROVED_MANIFESTS,
+            crate::rules::NESTED_WORKSPACE_ROOTS,
+            crate::rules::UNRESOLVED_ENDPOINT_CALLS,
+        ],
+    );
+    for field in ["instances", "testOnly", "unassigned", "externalPackages"] {
+        data[field] = json!([]);
+    }
+    for (field, row) in rows {
+        if let Some(items) = data[*field].as_array_mut() {
+            items.push(row.clone());
+        }
+    }
+    sample_evidence(&mut data, CHECK_EVIDENCE_SAMPLE);
+    next_calls(&mut data);
+    retain_valid_next_calls(&mut data);
+    let mut instances = Vec::new();
+    for field in ["instances", "testOnly"] {
+        if let Some(items) = data[field].as_array_mut() {
+            instances.extend(std::mem::take(items).into_iter().map(|item| (field, item)));
+        }
+    }
+    let bases = intern_rule_bases(&mut instances);
+    for (field, item) in instances {
+        data[field]
+            .as_array_mut()
+            .expect("retained checker array")
+            .push(item);
+    }
+    data["semanticBases"] = bases
+        .iter()
+        .enumerate()
+        .map(|(index, basis)| basis_entry(basis, index))
+        .collect();
+    data
+}
+
+/// Full check sequence before the instance limit. Support rows do not consume that
+/// limit; callers retain their field tags when fitting a composite page.
+pub fn check_rows(payload: &Value) -> Vec<(&'static str, Value)> {
+    let mut items = Vec::new();
+    for field in ["instances", "testOnly", "unassigned", "externalPackages"] {
+        let mut rows = payload[field].as_array().cloned().unwrap_or_default();
+        if is_instance_field(field) {
+            rows.sort_by_key(status_rank);
+        }
+        items.extend(rows.into_iter().map(|row| (field, row)));
+    }
+    items
+}
+
+/// The retained rows' semantic claim, before nested evidence sampling. Whole-relation
+/// header counts are deliberately not a substitute for this page-local label.
+pub fn retained_semantic_evidence(rows: &[(&str, Value)]) -> bool {
+    rows.iter().any(|(field, row)| match *field {
+        "production" | "tests" => row["semanticSites"].as_u64().is_some_and(|count| count > 0),
+        "instances" | "testOnly" => semantic_binding(row),
+        _ => false,
+    })
+}
+
+/// The existing file-mode reference sequence, unpaged and with its original nested
+/// samples. Counts, status counts, partial files and limitations remain whole-relation.
+pub fn reference_rows(payload: &Value) -> Vec<(&'static str, Value)> {
+    [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+    ]
+    .into_iter()
+    .flat_map(|field| {
+        payload[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .map(move |row| (field, row))
+    })
+    .collect()
+}
+
+pub fn retained_references(header: &Value, rows: &[(&str, Value)]) -> Value {
+    let mut data = retained_header(
+        header,
+        &[
+            "modules",
+            "externalPackages",
+            "production",
+            "tests",
+            "unresolved",
+        ],
+    );
+    for field in [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+    ] {
+        data[field] = json!([]);
+    }
+    for (field, row) in rows {
+        if let Some(items) = data[*field].as_array_mut() {
+            items.push(row.clone());
+        }
+    }
+    data
+}
+
+fn retained_header(header: &Value, omitted: &[&str]) -> Value {
+    Value::Object(
+        header
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(field, _)| !omitted.contains(&field.as_str()))
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 /// The whole-result basis refs one rule instance uses.

@@ -39,6 +39,11 @@ mod lifecycle;
 mod probes;
 mod registration;
 mod runtime_architecture;
+pub use crate::architecture_read::{
+    ArchitectureConfiguration, ArchitectureContext, ArchitectureDependency, ArchitectureEndpoint,
+    ArchitectureEndpointInventory, ArchitectureEndpointSite, ArchitectureGovernance,
+    ArchitectureLayer, ArchitectureMembership,
+};
 pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
 mod runtime_events;
@@ -1539,3 +1544,88 @@ fn probe_worktree_root_with_executable(
 
 #[cfg(test)]
 mod selection_tests;
+
+#[test]
+fn git_probe_discovery_postamble_remains_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp.path().join("git-refusal");
+    fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository' 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2\nexit 128\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        probe_worktree_root_with_executable(
+            temp.path(),
+            Instant::now() + crate::testing::HANG_BACKSTOP,
+            &executable
+        ),
+        WorktreeProbe::Unavailable,
+    );
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod explore_context_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explore_context_core_runtime_reuses_one_admission_and_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join(".trellis")).unwrap();
+        fs::write(root.join("a.js"), "export function a() {}\n").unwrap();
+        fs::write(
+            root.join(".trellis/rules.toml"),
+            "version=1\n[layers.app]\norder=1\npaths=['*.js']\n",
+        )
+        .unwrap();
+        let identity = WorkspaceIdentity::discover(Some(&root), &root).unwrap();
+        let mut registry = CheckoutRegistry::new();
+        registry.roots = Some(TopologyRoots::isolated_for_tests(
+            temp.path().join("cache"),
+            temp.path().join("data"),
+        ));
+        registry.attach_launch(1, &identity).unwrap();
+        let runtime = registry.activate(&identity.root_key).unwrap();
+        let pin = runtime.settled_for_tests(None).await.unwrap();
+        let waiting = runtime.clone();
+        tokio::task::spawn_blocking(move || waiting.await_architecture_for_tests())
+            .await
+            .unwrap();
+        let (response, _) = runtime.evidence_response().unwrap();
+        let configuration = response.capture_architecture_configuration(true).unwrap();
+        let descriptor = configuration.descriptor();
+        let context = runtime
+            .explore_architecture_context(&response, configuration, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(context.pin(), pin);
+        assert_eq!(context.configuration().descriptor(), descriptor);
+        let sources = BTreeSet::from(["a.js".into()]);
+        let (out, incoming) = context
+            .references(&sources, &sources, 5, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(out["indexRevision"], pin.index_revision);
+        assert_eq!(
+            incoming["indexGeneration"],
+            pin.index_generation.to_string()
+        );
+        let rules = context.rules(&sources, &mut || Ok(())).unwrap();
+        assert_eq!(rules["rulesFile"], descriptor.unwrap());
+        let governance = context
+            .governance(&response, &["a.js".into()], &mut || Ok(()))
+            .unwrap();
+        let governance = governance.row(0).unwrap();
+        assert_eq!(governance["indexRevision"], pin.index_revision);
+        assert_eq!(governance["paths"][0]["layer"]["name"], "app");
+        let error = context
+            .references(&sources, &sources, 5, &mut || anyhow::bail!("cancelled"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        response.finish(()).unwrap();
+        drop(context);
+        drop(response);
+        registry.disconnect(1);
+        CheckoutRegistry::shutdown(Arc::new(tokio::sync::Mutex::new(registry)))
+            .await
+            .unwrap();
+    }
+}
