@@ -657,6 +657,46 @@ impl CheckoutRuntime {
         Ok(payload)
     }
 
+    /// #1375 part 3: the rules diff from a hook turn's `borrowed` start result to the admitted
+    /// head. The base is the result itself, which needs no index read, so its revision need not
+    /// be retained: `arguments`' `base` is not selected. A result of another rules file than
+    /// the current one never answers: the diff is then the pin route's, `architecture_tool`.
+    /// The caller compares the admitted head's index generation with the result's first: the
+    /// base is never selected, so nothing here refuses a replaced generation.
+    pub(crate) fn rules_diff_borrowed(
+        &self,
+        response: &CheckoutEvidence,
+        arguments: &serde_json::Value,
+        borrowed: &crate::architecture_core::ArchitectureCore,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        let parsed = crate::store::EvidenceResponse::architecture_arguments("diff", arguments)?;
+        check()?;
+        let config = response
+            .architecture_config("diff", &parsed)?
+            .ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        if parsed.base != Some(borrowed.pin)
+            || borrowed.rules_hash() != Some(config.content_hash.as_str())
+        {
+            return self.architecture_tool(response, "diff", arguments, check);
+        }
+        let head = response.selected_pin(parsed.pin())?;
+        let head_core = self.architecture_core_for_read(
+            response,
+            head,
+            Some(&config),
+            CoreNeeds {
+                rules: true,
+                metrics: false,
+                compute_older_pin: true,
+            },
+            check,
+        )?;
+        let mut payload = response.rules_diff_at(&parsed, &config, borrowed, &head_core, check)?;
+        crate::mcp::architecture::retain_valid_next_calls(&mut payload);
+        Ok(payload)
+    }
+
     /// #1376 part 2: the rules diff of a proposed change, a git-format `patch` over the
     /// admitted head. The head is the base: an `expectedBasis` of any other revision is a
     /// `revision_conflict`. A patched `.trellis/rules.toml` is applied to the live file and

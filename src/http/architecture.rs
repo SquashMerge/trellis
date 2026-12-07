@@ -847,6 +847,21 @@ impl DaemonState {
         self.architecture_outcome(pin, otherwise, wait, check, true)
     }
 
+    /// #1375 part 3: the core of `pin` under `rules` for a hook turn to borrow, waiting at most
+    /// `wait` for the owner, which it asks for one as a read does. `None` when the owner has no
+    /// such core by then. Unlike a read, it never takes a failure reported once from the next
+    /// read.
+    pub(crate) fn architecture_core_to_borrow(
+        self: &Arc<Self>,
+        pin: IndexPin,
+        rules: CoreRules<'_>,
+        wait: Duration,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> Option<Arc<ArchitectureCore>> {
+        self.architecture_outcome(pin, rules, wait, check, false)
+            .ok()
+    }
+
     /// Wait for what `architecture_core` would answer, leaving any failure to that read.
     pub(crate) fn architecture_wait(
         self: &Arc<Self>,
