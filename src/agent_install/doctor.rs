@@ -5,17 +5,19 @@
 //! needs no daemon.
 use super::{
     Action, Client, Env, Item, ItemKind, ItemState, Request, Scope, claude_imports_agents_md,
-    claude_route_blocker, plan, registered_trellis,
+    claude_route_blocker, hooks::Hook, plan, registered_trellis,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// What the daemon reports about the checkout's events hook sessions (amendment A2), or why
-/// it could not be asked.
+/// What the daemon reports about the checkout's events hook sessions (amendment A2) and grade
+/// hook turn baselines (#1375), or why it could not be asked.
 pub enum HookStatus {
     Reported {
         sessions: u64,
         newest_poll_age_sec: Option<u64>,
+        turn_baselines: u64,
+        newest_grade_age_sec: Option<u64>,
     },
     DaemonNotRunning,
     Unavailable(String),
@@ -55,6 +57,13 @@ fn item_json(item: &Item, running: &Path) -> Value {
         "path": item.path,
         "state": item.state,
     });
+    if let (Some(hook), Some(event)) = (item.hook, item.event) {
+        value["hook"] = json!(hook);
+        value["event"] = json!(event);
+    }
+    if let Some(fail_on) = item.fail_on {
+        value["failOn"] = json!(fail_on);
+    }
     if let Some(command) = &item.command {
         let path = PathBuf::from(command);
         value["command"] = json!(command);
@@ -82,10 +91,21 @@ fn client_report(
             && matches!(item.state, ItemState::Current | ItemState::Different)
     });
     let mut notes: Vec<String> = Vec::new();
-    let stale = items.iter().any(|item| match item.kind {
-        ItemKind::Hook => item.state == ItemState::Different,
-        _ => item.state != ItemState::Current,
-    });
+    // A hook install didn't ask for is absent, not stale; a grade hook with only some of its
+    // handlers can't grade every turn, so a missing one is stale.
+    let grade = |present: bool| {
+        items.iter().any(|item| {
+            item.kind == ItemKind::Hook
+                && item.hook == Some(Hook::Grade)
+                && (item.state != ItemState::Absent) == present
+        })
+    };
+    let grade_partial = grade(true) && grade(false);
+    let stale = grade_partial
+        || items.iter().any(|item| match item.kind {
+            ItemKind::Hook => item.state == ItemState::Different,
+            _ => item.state != ItemState::Current,
+        });
     let clean = !installed || (!stale && errors.is_empty());
     if installed {
         for item in items {
@@ -119,7 +139,7 @@ fn client_report(
                 }
                 if hook_present && claude_hooks_disabled(env, checkout) {
                     notes.push(
-                        "disableAllHooks is in effect, so the events hook doesn't run".into(),
+                        "disableAllHooks is in effect, so the Trellis hooks don't run".into(),
                     );
                 }
                 if scope == Scope::Global
@@ -138,6 +158,11 @@ fn client_report(
                     .into(),
             ),
             _ => {}
+        }
+        if grade_partial {
+            notes.push(
+                "the grade hook needs all its handlers (UserPromptSubmit and Stop, and for Claude Code SubagentStart and SubagentStop); trellis install --hooks grade adds the missing ones".into(),
+            );
         }
         if scope == Scope::Global {
             notes.push("user scope relies on the client starting the server in the checkout; doctor can't check that".into());
@@ -168,7 +193,8 @@ pub fn report(env: &Env, checkout: Option<&Path>, running: &Path, hook: HookStat
             action: Action::Install,
             scope,
             clients: Client::ALL.to_vec(),
-            hooks: true,
+            hooks: Hook::ALL.to_vec(),
+            fail_on_new: None,
             checkout: checkout.map(Path::to_path_buf),
             trellis: trellis.clone(),
         };
@@ -214,23 +240,43 @@ pub fn report(env: &Env, checkout: Option<&Path>, running: &Path, hook: HookStat
             "warnings": planned.warnings,
         }));
     }
-    let events_hook = match hook {
+    let (events_hook, grade_hook) = match hook {
         HookStatus::Reported {
             sessions,
             newest_poll_age_sec,
-        } => json!({
-            "state": if sessions > 0 { "polled" } else { "never_polled" },
-            "hookSessions": sessions,
-            "newestPollAgeSec": newest_poll_age_sec,
-        }),
-        HookStatus::DaemonNotRunning => json!({"state": "daemon_not_running"}),
-        HookStatus::Unavailable(reason) => json!({"state": "unavailable", "reason": reason}),
+            turn_baselines,
+            newest_grade_age_sec,
+        } => (
+            json!({
+                "state": if sessions > 0 { "polled" } else { "never_polled" },
+                "hookSessions": sessions,
+                "newestPollAgeSec": newest_poll_age_sec,
+            }),
+            json!({
+                "state": match (turn_baselines, newest_grade_age_sec) {
+                    (0, _) => "never_recorded",
+                    (_, None) => "recorded",
+                    (_, Some(_)) => "graded",
+                },
+                "turnBaselines": turn_baselines,
+                "newestGradeAgeSec": newest_grade_age_sec,
+            }),
+        ),
+        HookStatus::DaemonNotRunning => (
+            json!({"state": "daemon_not_running"}),
+            json!({"state": "daemon_not_running"}),
+        ),
+        HookStatus::Unavailable(reason) => (
+            json!({"state": "unavailable", "reason": reason}),
+            json!({"state": "unavailable", "reason": reason}),
+        ),
     };
     json!({
         "trellis": {"path": trellis, "running": running, "warnings": trellis_warnings},
         "checkout": checkout,
         "scopes": scopes,
         "eventsHook": events_hook,
+        "gradeHook": grade_hook,
         "clean": clean,
     })
 }
@@ -270,9 +316,18 @@ pub fn render(report: &Value) -> String {
             out.push_str(&format!("  {label}: {status}\n"));
             if client["installed"] == true {
                 for item in client["items"].as_array().into_iter().flatten() {
+                    let mut kind = item["kind"].as_str().unwrap_or("").to_owned();
+                    if let (Some(hook), Some(event)) =
+                        (item["hook"].as_str(), item["event"].as_str())
+                    {
+                        kind = format!("{kind} {hook} {event}");
+                    }
+                    let mode = match item["failOn"].as_str() {
+                        Some("new") if item["state"] != "absent" => " (fail-on new)",
+                        _ => "",
+                    };
                     out.push_str(&format!(
-                        "    {} {}: {}\n",
-                        item["kind"].as_str().unwrap_or(""),
+                        "    {kind} {}: {}{mode}\n",
                         item["path"].as_str().unwrap_or(""),
                         item["state"].as_str().unwrap_or("")
                     ));
@@ -307,6 +362,24 @@ pub fn render(report: &Value) -> String {
         _ => format!(
             "unavailable ({})\n",
             hook["reason"].as_str().unwrap_or("unknown")
+        ),
+    });
+    let grade = &report["gradeHook"];
+    out.push_str("grade hook: ");
+    out.push_str(&match grade["state"].as_str() {
+        Some("graded") => format!(
+            "{} turn(s) recorded; last grade attempt {} s ago\n",
+            grade["turnBaselines"], grade["newestGradeAgeSec"]
+        ),
+        Some("recorded") => format!(
+            "{} turn(s) recorded; no grade attempted yet\n",
+            grade["turnBaselines"]
+        ),
+        Some("never_recorded") => "no turn recorded since the daemon started\n".to_owned(),
+        Some("daemon_not_running") => "the daemon isn't running, so it can't say\n".to_owned(),
+        _ => format!(
+            "unavailable ({})\n",
+            grade["reason"].as_str().unwrap_or("unknown")
         ),
     });
     let any_installed = report["scopes"]

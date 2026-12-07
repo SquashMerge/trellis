@@ -656,6 +656,8 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     if let Some(data) = envelope["data"].as_object_mut() {
         data.remove(crate::rules::UNJUDGED_CALLS);
         data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1569: and the nested workspace roots those comparisons read.
+        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
         // #1273: and each source's unresolved endpoint calls.
         data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
     }
@@ -2834,6 +2836,9 @@ mod tests {
         whole["data"][crate::rules::UNRESOLVED_ENDPOINT_CALLS] = json!([{"target":
             {"sourceSetId":"app","language":"javascript","path":"web/a.js",
             "sid":format!("sid:v1:{}", "a".repeat(32))},"calls":1}]);
+        // #1569: nor the nested workspace roots.
+        whole["data"][crate::rules::NESTED_WORKSPACE_ROOTS] = json!({"proved":[],
+            "unproved":[{"sourceSetId":"app","path":"tools/Cargo.toml"}]});
         for field in [
             crate::rules::UNJUDGED_CALLS,
             crate::rules::UNPROVED_MANIFESTS,
@@ -2852,6 +2857,10 @@ mod tests {
                 );
                 assert!(
                     data.get(crate::rules::UNRESOLVED_ENDPOINT_CALLS).is_none(),
+                    "{name}"
+                );
+                assert!(
+                    data.get(crate::rules::NESTED_WORKSPACE_ROOTS).is_none(),
                     "{name}"
                 );
             }

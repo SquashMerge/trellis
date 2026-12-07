@@ -32,6 +32,9 @@ too. A file is **production** when its stored file-module role is not test
 test-convention paths and Decision 0011). A test file is no instance at all, not even in
 `testOnly`. There is no new classifier.
 
+<a id="scope"></a>
+*Amended by [#1569: a nested app's own rules file](1569-nested-rules-files.md): the key counts the unassigned production files of its own rules file's scope. (Proposed.)*
+
 **Scope.** Layer assignment is checkout-wide, so every indexed file counts, whether or not
 it is under an app root: a file at the checkout root, or at the root of a virtual
 workspace, deviates when no layer assigns it. A file in any layer is assigned, whatever the

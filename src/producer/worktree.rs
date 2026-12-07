@@ -585,3 +585,157 @@ pub fn sync_server(
     };
     Ok(synced)
 }
+
+// --- A resident server in the checkout (#1547) ---
+
+/// The most directory entries one walk for the live build logic looks at, the most files it
+/// hashes, and the most bytes it reads; past any bound live build logic is not tracked (a
+/// documented limit the periodic reconciliation full corrects).
+const LIVE_ENTRIES: usize = 500_000;
+const LIVE_FILES: usize = 4_096;
+const LIVE_BYTES: u64 = 64 << 20;
+/// The `inputs` key that stands for live build logic past a bound.
+const LIVE_UNBOUNDED: &str = "live:(over bound)";
+
+/// The step of a resident server that runs in the checkout (#1547; the checkout is bound to the
+/// captured revision by a [`Binding`], so nothing is written). The manifest's `documents` come
+/// from the captured inventory, exactly as [`sync_server`] would record them, so the step's
+/// changed, added and deleted documents are the same; its `inputs` are what the build reads
+/// besides documents: the captured config and dependency inputs by SHA-256, and the live Gradle
+/// build logic the capture does not retain ([`live_build_logic`], keys `live:<path>`). Any
+/// difference in `inputs` from `previous` is `inputs_changed`.
+pub fn sync_checkout(
+    source: &dyn SyncSource,
+    previous: Option<&ServerManifest>,
+    languages: &[&str],
+    revision: &str,
+    workspace: &Path,
+    cancel: &AtomicBool,
+) -> Result<Synced> {
+    let empty = ServerManifest::default();
+    let old = previous.unwrap_or(&empty);
+    let mut synced = Synced::default();
+    let mut documents = BTreeMap::new();
+    source.each_entry(&mut |entry, _bytes| {
+        check_cancel(cancel)?;
+        if documents.contains_key(entry.path) {
+            return Ok(());
+        }
+        let value = (entry.language.to_owned(), entry.content_hash.to_owned());
+        let before = old.documents.get(entry.path);
+        if before != Some(&value) {
+            if languages.contains(&entry.language) {
+                let list = if before.is_some() {
+                    &mut synced.changed
+                } else {
+                    &mut synced.added
+                };
+                list.push(entry.path.to_owned());
+            } else {
+                synced.others.push(entry.path.to_owned());
+            }
+        }
+        documents.insert(entry.path.to_owned(), value);
+        Ok(())
+    })?;
+    for (path, (language, _)) in &old.documents {
+        if !documents.contains_key(path) {
+            if languages.contains(&language.as_str()) {
+                synced.deleted.push(path.clone());
+            } else {
+                synced.others.push(path.clone());
+            }
+        }
+    }
+    let retained = RetainedInputs::read(source)?;
+    let mut inputs: BTreeMap<String, String> = retained
+        .config
+        .iter()
+        .chain(&retained.dependencies)
+        .map(|file| (file.path.clone(), hex::encode(Sha256::digest(&file.bytes))))
+        .collect();
+    inputs.extend(live_build_logic(workspace, cancel)?);
+    synced.inputs_changed = previous.is_some() && old.inputs != inputs;
+    synced.changed.sort();
+    synced.added.sort();
+    synced.deleted.sort();
+    synced.others.sort();
+    synced.manifest = ServerManifest {
+        version: 1,
+        revision: revision.to_owned(),
+        emitted: old.emitted.clone(),
+        documents,
+        inputs,
+    };
+    Ok(synced)
+}
+
+/// Whether `relative` (a checkout path) is Gradle build logic a warm build reads but the capture
+/// does not retain (#1528 item 6's live-only set): anything under the root `buildSrc/` or
+/// `gradle/`, the root `gradlew`, and every `settings.gradle(.kts)`, `gradle.properties`,
+/// `*.gradle` and `*.gradle.kts`.
+pub fn is_build_logic(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    relative.starts_with("buildSrc/")
+        || relative.starts_with("gradle/")
+        || relative == "gradlew"
+        || name == "gradle.properties"
+        || name.ends_with(".gradle")
+        || name.ends_with(".gradle.kts")
+}
+
+/// The live Gradle build logic of `workspace`, by SHA-256, keyed `live:<path>` (#1547). One
+/// walk that enters no hidden directory, `node_modules`, `build` or `target`, follows no
+/// symlink, and reads only regular files. Past [`LIVE_ENTRIES`], [`LIVE_FILES`] or
+/// [`LIVE_BYTES`] the map is the single entry [`LIVE_UNBOUNDED`], the same every time: such a
+/// checkout's live build logic is not tracked, rather than restarting its server at every use.
+pub fn live_build_logic(workspace: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, String>> {
+    let unbounded = || BTreeMap::from([(LIVE_UNBOUNDED.to_owned(), String::new())]);
+    let mut out = BTreeMap::new();
+    let (mut entries, mut bytes) = (0_usize, 0_u64);
+    let mut stack = vec![(workspace.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        check_cancel(cancel)?;
+        let listing = match fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("read {}", dir.display())),
+        };
+        for entry in listing {
+            let entry = entry?;
+            entries += 1;
+            if entries > LIVE_ENTRIES {
+                return Ok(unbounded());
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                if !(name.starts_with('.')
+                    || matches!(name.as_str(), "node_modules" | "build" | "target"))
+                {
+                    stack.push((entry.path(), relative));
+                }
+            } else if kind.is_file() && is_build_logic(&relative) {
+                let length = entry.metadata()?.len();
+                bytes += length;
+                if out.len() >= LIVE_FILES || bytes > LIVE_BYTES {
+                    return Ok(unbounded());
+                }
+                let content = fs::read(entry.path())
+                    .with_context(|| format!("read {}", entry.path().display()))?;
+                out.insert(
+                    format!("live:{relative}"),
+                    hex::encode(Sha256::digest(&content)),
+                );
+            }
+        }
+    }
+    Ok(out)
+}

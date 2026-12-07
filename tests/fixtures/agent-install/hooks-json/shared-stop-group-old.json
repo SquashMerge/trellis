@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          { "type": "command", "command": "notify" },
+          {
+            "type": "command",
+            "command": "/old/trellis hook grade --client claude 2>/dev/null || true # trellis:grade",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -298,9 +298,52 @@ pub(crate) struct ArchitectureCore {
     specifiers: Vec<crate::architecture_inputs::SpecifierMapping>,
     /// Each document's producer evidence standing, which a rules diff compares (#1373).
     semantic_standing: Arc<BTreeMap<crate::rules::DocumentPath, crate::rules::SemanticStanding>>,
+    /// The whole checkout's app assignment under this core's rules file (#1562), once
+    /// computed. The owner computes it before it publishes the core, so a read never
+    /// repeats the whole checkout's projection and evaluation inside its deadline.
+    app_part: KeptAppPart,
+}
+
+#[derive(Default)]
+struct KeptAppPart {
+    outcome: std::sync::OnceLock<std::result::Result<Arc<AppPart>, CoreFailure>>,
+    /// How often the whole checkout was projected from this core, by any reader.
+    #[cfg(feature = "test-support")]
+    whole_projections: std::sync::atomic::AtomicUsize,
+}
+
+/// Each file's app from the whole checkout's evaluation (#851), kept with the core (#1562).
+pub(crate) struct AppPart {
+    /// The effective app inventory, in inventory order.
+    pub(crate) apps: Vec<crate::apps::App>,
+    /// Each native module's layer, as the evaluation assigned it; empty without a rules file.
+    pub(crate) layers: BTreeMap<String, Option<String>>,
+    /// Every native module's path and language, in the projection's order.
+    pub(crate) modules: Vec<(String, String)>,
 }
 
 impl ArchitectureCore {
+    /// The kept app assignment, when `config` is the rules file this core was built for.
+    pub(crate) fn app_part(&self, config: Option<&Config>) -> Option<Result<Arc<AppPart>>> {
+        self.keeps_app_part(config)
+            .then(|| self.app_part.outcome.get())
+            .flatten()
+            .map(|part| part.clone().map_err(|failure| failure.error()))
+    }
+    /// Keep `part` as this core's app assignment. A core of another rules file keeps none,
+    /// and the first kept outcome stays.
+    pub(crate) fn remember_app_part(
+        &self,
+        config: Option<&Config>,
+        part: std::result::Result<Arc<AppPart>, CoreFailure>,
+    ) {
+        if self.keeps_app_part(config) {
+            let _ = self.app_part.outcome.set(part);
+        }
+    }
+    fn keeps_app_part(&self, config: Option<&Config>) -> bool {
+        self.rules_hash() == config.map(|config| config.content_hash.as_str())
+    }
     pub(crate) fn incremental_base_eligible(&self) -> bool {
         self.metrics_if_computed().is_some()
             && self.dependencies.order.len() == self.dependencies.documents.len()
@@ -325,6 +368,12 @@ impl ArchitectureCore {
         sample_limit: usize,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
+        #[cfg(feature = "test-support")]
+        if paths.is_empty() {
+            self.app_part
+                .whole_projections
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         self.references.select_classified(
             paths,
             None,
@@ -910,6 +959,7 @@ impl ArchitectureCore {
             dependencies,
             specifiers: snapshot.specifiers.clone(),
             semantic_standing,
+            app_part: KeptAppPart::default(),
         })
     }
 }
@@ -1382,6 +1432,14 @@ mod engine {
         pub fn pin(&self) -> IndexPin {
             self.0.pin
         }
+        /// How often the whole checkout was projected from this core (#1562), by the owner
+        /// or by any read: the cost a read that only assigns apps must not repeat.
+        pub fn whole_projections(&self) -> usize {
+            self.0
+                .app_part
+                .whole_projections
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
         pub fn sharing(&self, other: &Self) -> BTreeMap<DocumentKey, super::ArchitectureSharing> {
             let old = &other.0;
             self.0
@@ -1661,7 +1719,8 @@ mod engine {
 
 impl ArchitectureCore {
     /// Every part of this core in one canonical value (#1301): two cores are equal when every
-    /// read answers the same from them. The summary cache is left out; reads fill it.
+    /// read answers the same from them. The summary cache is left out; reads fill it. So is
+    /// the app assignment, which is computed from the compared parts.
     pub(crate) fn canonical(&self) -> Result<serde_json::Value> {
         use serde_json::json;
         // Exhaustive, so a new field fails to compile until it is compared.
@@ -1676,6 +1735,7 @@ impl ArchitectureCore {
             dependencies,
             specifiers,
             semantic_standing,
+            app_part: _,
         } = self;
         let failure = |failure: &CoreFailure| {
             let CoreFailure {

@@ -847,6 +847,21 @@ impl DaemonState {
         self.architecture_outcome(pin, otherwise, wait, check, true)
     }
 
+    /// #1375 part 3: the core of `pin` under `rules` for a hook turn to borrow, waiting at most
+    /// `wait` for the owner, which it asks for one as a read does. `None` when the owner has no
+    /// such core by then. Unlike a read, it never takes a failure reported once from the next
+    /// read.
+    pub(crate) fn architecture_core_to_borrow(
+        self: &Arc<Self>,
+        pin: IndexPin,
+        rules: CoreRules<'_>,
+        wait: Duration,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> Option<Arc<ArchitectureCore>> {
+        self.architecture_outcome(pin, rules, wait, check, false)
+            .ok()
+    }
+
     /// Wait for what `architecture_core` would answer, leaving any failure to that read.
     pub(crate) fn architecture_wait(
         self: &Arc<Self>,
@@ -1226,6 +1241,23 @@ impl DaemonState {
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
         let built =
             self.architecture_verified((pin, config.as_ref()), built, &mut check, &mut record);
+        // #1562: the whole checkout's app assignment is part of what the owner publishes. A
+        // read that assigns apps (endpoints, describe, an `app` filter) then takes it from
+        // the core, and never projects and evaluates the whole checkout inside its own
+        // deadline. A failure the revision repeats is kept with the core, as a read got it.
+        // Any other failure but a stopped build leaves the core as it was, and a read
+        // computes the assignment as before.
+        let built = built.and_then(|core| {
+            owner.hook("architecture_apps");
+            match crate::store::EvidenceResponse::app_assignment_at(
+                config.as_ref(),
+                &core,
+                &mut check,
+            ) {
+                Err(error) if cancelled(&error) => Err(error),
+                _ => Ok(core),
+            }
+        });
         owner.hook("architecture_build_finished");
         // Hooks can order a publication or retirement here too. Nothing checked before
         // the hook proves this operation is still current afterwards.
@@ -1743,7 +1775,7 @@ impl DaemonState {
         *self.architecture.0.mismatch.lock().unwrap() = Some(pointer);
     }
 
-    /// Capture the requesting thread's RAII override before the owner starts its work.
+    /// Capture the requesting thread's work and site RAII overrides before the owner starts.
     #[cfg(feature = "test-support")]
     pub fn capture_architecture_work_limit_for_tests(&self) {
         *self.architecture.0.work_limit.lock().unwrap() =

@@ -994,8 +994,12 @@ builds on the catch-up's publication. It builds the skipped head itself as soon 
 it, so reads still answer at the catch-up head (#934), or when a catch-up unit ends without
 publishing it. Each of these wakes the owner by signal, not a timer. Reads never compute the head: any number of them wait for
 the same build, and each rechecks the pin and rules hash, so a new revision or an edited rules
-file is never served from an older result. A daemon restart or an idle checkout's retirement
-drops the result, and the next activation builds it again.
+file is never served from an older result. The build's last step is each file's app from the
+whole checkout's evaluation, the one assignment of describe's `apps`, an `app` filter and
+`trellis_endpoints`; the owner keeps it with the result, a repeating failure included, so a read
+never repeats the whole checkout's projection and evaluation inside its own deadline (#1562). A
+daemon restart or an idle checkout's retirement drops the result, and the next activation builds
+it again.
 
 A build reads every document's Architecture input fingerprints, and the native rows of every
 document the owner does not keep (below), in one admitted read transaction. It parses the admitted documents and builds fresh catalogs, then reads semantic
@@ -1064,6 +1068,7 @@ does not resurrect A's old base. Failed or stopped attempts do not displace the 
 releases a result when no reader or in-flight computation still borrows it.
 *Amended by [#1373: the rules diff between two revisions](amendments/rules/1373-rules-diff.md): the older place also serves a rules diff's base.*
 *Amended by [#1376: a rules check of a proposed change](amendments/rules/1376-proposed-diff.md): the owner also keeps one proposal slot, built after the head.*
+*Amended by [#1375: a hook turn borrows its start's result](amendments/architecture-view/1375-borrowed-turn-base.md): a live turn baseline borrows its start's result, at most 4 across the daemon, which outlives eviction.*
 
 Dirty is the union of native changes, semantic changes, projected documents whose retained
 endpoint documents changed projection under the projected document's producer, and sources with

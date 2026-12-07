@@ -30,6 +30,12 @@ fn world(hooks: &[&'static str]) -> World {
 
 /// `world` with `faults` set in the daemon's environment.
 fn world_with(hooks: &[&'static str], faults: &[&str]) -> World {
+    let faults: Vec<(&str, &str)> = faults.iter().map(|fault| (*fault, "1")).collect();
+    world_env(hooks, &faults)
+}
+
+/// `world` with `extra` in the daemon's environment.
+fn world_env(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
     let hooks: Vec<(&str, &str)> = hooks
         .iter()
         .map(|hook| match *hook {
@@ -45,7 +51,7 @@ fn world_with(hooks: &[&'static str], faults: &[&str]) -> World {
         (trellis::testing::NATIVE_WATCHER_ENV, "on"),
         (name.as_str(), value.as_str()),
     ];
-    env.extend(faults.iter().map(|fault| (*fault, "1")));
+    env.extend_from_slice(extra);
     World::with_env(&hooks, &env)
 }
 
@@ -219,6 +225,88 @@ fn the_first_use_is_full_and_the_next_a_delta_on_the_resident_base() {
     // One server served both uses.
     assert_eq!(resident(&world)["consecutiveFailures"], 0);
     assert_eq!(resident(&world)["state"], "ready");
+}
+
+/// #1575: in a build that does not qualify scip-typescript's delta mode, the resident driver
+/// still serves every automatic run, in full only. The qualified counterpart is
+/// `the_first_use_is_full_and_the_next_a_delta_on_the_resident_base`.
+#[test]
+fn an_unqualified_build_runs_resident_full_emissions_only() {
+    let world = world_env(&[USE], &[("TRELLIS_TEST_RESIDENT_DRIVER", "unqualified")]);
+    opted_in(&world);
+
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    mode(
+        &world,
+        None,
+        json!({"full": {"emit": world.artifact(|_| {})}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: full (not qualified)");
+    let (first, _, _) = head_selection(&world);
+
+    rearm(&world, USE);
+    edit(
+        &world,
+        "javascript/u00001.js",
+        "function edited() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    let full = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("second".into());
+    });
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (not qualified)");
+
+    // No delta was asked for, and none was admitted: the head selects a new full batch.
+    let ops: Vec<Value> = requests(&world).iter().map(|r| r["op"].clone()).collect();
+    assert_eq!(ops, [json!("full"), json!("full")]);
+    let (second, base, deltas) = head_selection(&world);
+    assert_ne!(second, first);
+    assert_eq!((base, deltas), (None, 0));
+    // The resident driver emitted it, and one server served both uses.
+    assert_eq!(base_runtime(&world), ["trellis-scip-typescript-driver"]);
+    assert_eq!(resident(&world)["state"], "ready");
+}
+
+/// #1558: in a build that does not qualify scip-java's delta mode, an automatic run of its
+/// resident row keeps the batch command and starts no server.
+#[test]
+fn an_unqualified_build_keeps_the_java_rows_batch_command() {
+    let world = world_env(&[], &[("TRELLIS_TEST_RESIDENT_DRIVER", "java")]);
+    approve(&world, &[]);
+    world.emitting_variant(1);
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: not qualified");
+    // The batch command's batch: no driver entry, and the driver was never asked anything.
+    assert!(base_runtime(&world).is_empty());
+    assert!(requests(&world).is_empty());
+    assert_ne!(resident(&world)["state"], "ready");
 }
 
 #[test]

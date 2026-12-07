@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, io::ErrorKind, path::Path, time::Duration};
 
 /// Where the file lives, relative to the checkout root.
-const PATH: &str = ".trellis/producers.toml";
+pub(crate) const PATH: &str = ".trellis/producers.toml";
 /// The most bytes read from the file.
 pub(crate) const PRODUCERS_CONFIG_BYTES: usize = 65_536;
 
@@ -34,6 +34,10 @@ pub(crate) const QUIET_RANGE: &str = "producers.toml quietSecs out of range";
 pub(crate) const INTERVAL_RANGE: &str = "producers.toml minIntervalSecs out of range";
 pub(crate) const RESIDENT_UNSUPPORTED: &str = "producers.toml resident unsupported";
 pub(crate) const RESIDENT_IDLE_RANGE: &str = "producers.toml residentIdleSecs out of range";
+pub(crate) const EXCLUDE_UNSUPPORTED: &str = "producers.toml residentExcludeTasks unsupported";
+pub(crate) const EXCLUDE_INVALID: &str = "producers.toml residentExcludeTasks invalid";
+/// The producer whose resident builds take an exclusion list (#1547).
+const EXCLUDE_PRODUCER: &str = "scip-java";
 
 /// One producer's `[auto.<producer>]` table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +99,7 @@ struct RawAuto {
     load_gate: Option<bool>,
     resident: Option<bool>,
     resident_idle_secs: Option<u64>,
+    resident_exclude_tasks: Option<toml::Value>,
 }
 
 /// Read and validate the file of the checkout at `root`. `known` says whether a producer name
@@ -165,6 +170,15 @@ pub(crate) fn parse(
         if !interval_range.contains(&interval) {
             return Err(INTERVAL_RANGE);
         }
+        // A resident scip-java server's excluded Gradle tasks (#1547, owner ruling (b)): only
+        // with `resident = true` on scip-java, and only valid task names. The plan reads the
+        // list (`java.residentExcludeTasks`); here it is only checked.
+        if let Some(tasks) = &auto.resident_exclude_tasks {
+            if !(resident && name == EXCLUDE_PRODUCER) {
+                return Err(EXCLUDE_UNSUPPORTED);
+            }
+            exclude_tasks(tasks)?;
+        }
         let idle = auto
             .resident_idle_secs
             .unwrap_or(DEFAULT_RESIDENT_IDLE_SECS);
@@ -185,4 +199,43 @@ pub(crate) fn parse(
         );
     }
     Ok(tables)
+}
+
+/// A `residentExcludeTasks` value, checked: an array of at most 16 distinct Gradle task names or
+/// paths (`java_driver::valid_task_name`). Anything else is [`EXCLUDE_INVALID`], never clamped.
+fn exclude_tasks(value: &toml::Value) -> Result<Vec<String>, &'static str> {
+    use super::java_driver::{MAX_EXCLUDED_TASKS, valid_task_name};
+    let items = value.as_array().ok_or(EXCLUDE_INVALID)?;
+    if items.len() > MAX_EXCLUDED_TASKS {
+        return Err(EXCLUDE_INVALID);
+    }
+    let mut tasks: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let task = item.as_str().filter(|task| valid_task_name(task));
+        match task {
+            Some(task) if !tasks.iter().any(|seen| seen == task) => tasks.push(task.to_owned()),
+            _ => return Err(EXCLUDE_INVALID),
+        }
+    }
+    Ok(tasks)
+}
+
+/// `producer`'s `residentExcludeTasks` in the file `text`, checked as [`parse`] checks it:
+/// `None` when the file cannot be read as TOML or names none, `Some(Err)` for a value `parse`
+/// refuses. The plan derives `java.residentExcludeTasks` from it (#1547).
+pub(crate) fn resident_exclude_tasks(
+    text: &str,
+    producer: &str,
+) -> Option<Result<Vec<String>, &'static str>> {
+    if text.len() > PRODUCERS_CONFIG_BYTES {
+        return None;
+    }
+    let table = text.parse::<toml::Table>().ok()?;
+    let value = table
+        .get("auto")?
+        .as_table()?
+        .get(producer)?
+        .as_table()?
+        .get("residentExcludeTasks")?;
+    Some(exclude_tasks(value))
 }

@@ -4979,3 +4979,63 @@ fn rules_for_answers_paths_before_an_edit() {
     );
     drop(daemon);
 }
+
+/// An auto-started daemon keeps no descriptor its starter inherited. A test's `output()` pipe
+/// can leak into a CLI another test spawns at that moment (macOS creates pipes close-on-exec
+/// in two steps), and a daemon that CLI started would then hold the pipe open, so the first
+/// test's `output()` waited for EOF until the daemon idled out 30 minutes later (#1375). Here
+/// the CLI is given such a descriptor on purpose: once the CLI exits, the pipe must reach EOF
+/// while the daemon it started keeps running.
+#[test]
+fn an_auto_started_daemon_keeps_no_descriptor_its_starter_inherited() {
+    use std::os::unix::process::CommandExt;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+    let _daemon = FixtureDaemon::new(&home);
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    for fd in fds {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    let [read, write] = fds;
+    // Descriptor 100 of the CLI only: dup2 clears close-on-exec on the copy.
+    const LEAKED: libc::c_int = 100;
+    let mut index = command(&root, &home, "index");
+    index
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        index.pre_exec(move || {
+            if libc::dup2(write, LEAKED) == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    assert!(
+        index.status().unwrap().success(),
+        "index started the daemon"
+    );
+    assert_eq!(unsafe { libc::close(write) }, 0);
+    let (eof, reached) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut byte = 0u8;
+        let read = unsafe { libc::read(read, (&mut byte as *mut u8).cast(), 1) };
+        let _ = eof.send(read);
+    });
+    assert_eq!(
+        reached.recv_timeout(trellis::testing::HANG_BACKSTOP),
+        Ok(0),
+        "the daemon kept the CLI's inherited pipe open"
+    );
+    let status = command(&root, &home, "status").output().unwrap();
+    crate::child::assert_cli_success(&status, "the daemon still serves");
+}

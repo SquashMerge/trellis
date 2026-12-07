@@ -77,6 +77,9 @@ These declare nothing, as #1265 proves nothing from them:
 - an entry with non-string fields, or with neither `version` nor `git`;
 - a missing workspace entry, or a `workspace` value other than `true`.
 
+<a id="members-checked"></a>
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): the members checked are the proved members of every workspace root, and a `declare_only_in` name is every proved member of that name.*
+
 A root `[workspace.dependencies]` entry alone is not a declaration: only a member's
 `workspace = true` entry declares it. Only the #772 members are checked, the root package
 when it has `[package]` and the matched members that `exclude` does not name. An excluded
@@ -145,6 +148,7 @@ by its rule, target and destination, as any instance with a destination
 ([MCP amendment](../mcp-readonly-pilot-contract/1266-access-rule-destinations.md)). No MCP
 schema or description changes.
 
+<a id="rules-diff"></a>
 **Rules diff.** A declaration instance is a pair, identified by its rule, its crate root's
 `{language,path}` and its portable package destination ([#1373](1373-rules-diff.md#identity)).
 The instance follows from the captured manifests and the crate root's proof, never from the
@@ -171,10 +175,13 @@ pair (`partialFile`, `unknownRise` and `semanticEvidence`) do not apply to it. I
   side lists an unproved manifest, so a clean change costs nothing more, and it is decided
   once a package and direction, whatever number of its pairs change.
 
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a declaration's own nested workspace root, the one its member belongs to, is a prerequisite too, direct or inherited; when it is retained on the lacking side, cannot be read or parsed or still has a `workspace` key, and is not a proved root there, the change is unconfirmed. A root that is gone, or whose `workspace` key was removed, is a membership change.*
+
 The diff recognizes a declaration instance by its shape: an external package destination
 with no references and no evidence, which no reference edge has. This narrows the supervisor's
 first ruling, which made every declaration change definite.
 
+<a id="ratchet"></a>
 **Ratchet.** `tools/rules-ratchet.py` counts declaration instances, a `$declarations` one
 included. It counts them in `deviatingReferencesByRule` under their rule, the crate root's path
 and the package as destination JSON, with 0 references, and the record's schema is
@@ -196,5 +203,7 @@ record does not list. The record keeps `unprovedManifests` and
 as before. Any other gone
 declaration pair is a notice. A pair with a package destination is never a `within` pair,
 even when its two layers are one.
+
+*Amended by [#1569: a nested Cargo workspace root is proved from its own manifest](1569-nested-workspace-roots.md): a recorded declaration pair that is gone is lost coverage also when its member's own nested workspace root was proved in the record and, in the measurement, is retained, cannot be read or parsed or still has a `workspace` key, and is not proved.*
 
 **Not covered.** `package.json` declarations are deferred to a later follow-up.

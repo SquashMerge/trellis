@@ -1,6 +1,31 @@
 # Coding-agent integration plan
 
-Status: **per-checkout indexes, the native watcher and the five-tool stdio MCP daemon client are
+> **Historical proposal (marked 2026-12-05, #1555). Do not implement from it.** This is the
+> September 2026 proposal for agent integration. Parts of it were built differently, parts
+> were not built, and its status notes, tool names and delivery phases are out of date. What
+> replaced each part:
+>
+> - **Indexes, the daemon and the watcher:** the [local topology](local-topology.md).
+> - **Agent tools:** the [MCP contract](mcp-readonly-pilot-contract.md) and its
+>   [amendments](amendments/mcp-readonly-pilot-contract/). The catalog grew well past the five
+>   tools named here, incoming calls included, and serves semantic evidence under
+>   [contract v1](semantic-evidence/contract-v1.md). The `trellis_search_text`,
+>   `trellis_navigate`, `trellis_diagram_preview` and `trellis_artifact_*` tools were never
+>   built.
+> - **Server configuration:** [`trellis install`](agent-install.md)
+>   ([amendment #1378](amendments/local-topology/1378-agent-install.md)) writes it; the
+>   [quickstart](quickstart.md#4-connect-a-coding-agent-with-mcp) shows it by hand.
+> - **Herdr:** the Herdr app mod in [`herdr-mod/`](../herdr-mod/README.md) took the place of
+>   the Phase 4 adapter.
+> - **Not built:** diagram artifacts (Phase 2), the Mimir local tool bridge (Phase 3), the
+>   registry and project picker, embedded terminals and ACP tabs. The design that still stands
+>   for the last two is the [terminal workbench contract](terminal-workbench-contract.md).
+>
+> The current overview is [`SPEC.md`](../SPEC.md). This file is kept because it records the
+> Mimir and Herdr constraints and the reasoning behind those sketches. "Evidence reviewed"
+> and the inspection notes describe September 2026 checkouts, not current code.
+
+Status (historical, as of 2026-09-23): **per-checkout indexes, the native watcher and the five-tool stdio MCP daemon client are
 implemented.** The owner accepted this direction on 2026-09-23; the historical Stage 1–4 sequence
 below does not replace the implemented [local topology](local-topology.md) or the normative
 [MCP contract](mcp-readonly-pilot-contract.md). The registry, artifact, Herdr, terminal and ACP parts

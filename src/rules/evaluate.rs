@@ -706,6 +706,11 @@ pub(crate) fn evaluate_prepared<'a>(
     if config.access_index.selects_endpoints() {
         data[UNRESOLVED_ENDPOINT_CALLS] = json!(unresolved_endpoints);
     }
+    // #1569: the nested workspace roots, for the CLI's #1269 comparisons; MCP leaves the
+    // field out.
+    if let Some(nested) = base.declarations.nested_roots() {
+        data[super::NESTED_WORKSPACE_ROOTS] = nested.clone();
+    }
     Ok(Evaluation {
         data,
         layers: assignments,

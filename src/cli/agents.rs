@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use trellis::agent_install::{
     self as install, AGENTS_REQUIRED, Action, CONFIRMATION_REQUIRED, Client, Env, INSTALL_DECLINED,
-    NO_AGENTS_DETECTED, Request, SCOPE_UNSUPPORTED, Scope, doctor,
+    NO_AGENTS_DETECTED, Request, SCOPE_UNSUPPORTED, Scope, doctor, hooks::Hook,
 };
 use trellis::daemon::client;
 use trellis::store::topology::WorkspaceIdentity;
@@ -58,7 +58,45 @@ fn confirm(action: Action) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn agents_command(action: Action, args: &AgentArgs, hooks: bool) -> Result<()> {
+/// The hooks `trellis install` was asked for, and the grade hook's mode.
+#[derive(Default)]
+pub(crate) struct RequestedHooks {
+    hooks: Vec<Hook>,
+    fail_on_new: Option<bool>,
+}
+
+/// `--hooks [events,grade]` (bare: every hook) and `--fail-on`, which needs the grade hook.
+pub(crate) fn requested_hooks(
+    hooks: Option<&[String]>,
+    fail_on: Option<&str>,
+) -> Result<RequestedHooks> {
+    let mut chosen: Vec<Hook> = match hooks {
+        None => Vec::new(),
+        Some([]) => Hook::ALL.to_vec(),
+        Some(names) => names
+            .iter()
+            .map(|name| Hook::parse(name).ok_or_else(|| anyhow!("invalid_request: hook {name}")))
+            .collect::<Result<_>>()?,
+    };
+    chosen.sort();
+    chosen.dedup();
+    if fail_on.is_some() && !chosen.contains(&Hook::Grade) {
+        bail!(
+            "invalid_request: --fail-on applies to the grade hook; pass --hooks grade (or a bare \
+             --hooks); nothing was written"
+        );
+    }
+    Ok(RequestedHooks {
+        hooks: chosen,
+        fail_on_new: fail_on.map(|mode| mode == "new"),
+    })
+}
+
+pub(crate) fn agents_command(
+    action: Action,
+    args: &AgentArgs,
+    hooks: RequestedHooks,
+) -> Result<()> {
     let env = Env::from_process().map_err(|error| anyhow!(error))?;
     let running = std::env::current_exe()?;
     let scope = if args.global {
@@ -78,7 +116,8 @@ pub(crate) fn agents_command(action: Action, args: &AgentArgs, hooks: bool) -> R
         action,
         scope,
         clients: Vec::new(),
-        hooks,
+        hooks: hooks.hooks,
+        fail_on_new: hooks.fail_on_new,
         checkout,
         trellis,
     };
@@ -111,11 +150,11 @@ pub(crate) fn agents_command(action: Action, args: &AgentArgs, hooks: bool) -> R
             }
         }
     }
-    if hooks {
+    if !request.hooks.is_empty() {
         for client in &clients {
             if !client.has_hooks() {
                 notes.push(format!(
-                    "{}: no events hook in this version; only Claude Code and Codex get one",
+                    "{}: no hooks in this version; only Claude Code and Codex get them",
                     client.display()
                 ));
             }
@@ -285,8 +324,8 @@ fn finish(
     write_stdout(&out)
 }
 
-/// The daemon's answer about the checkout's events hook sessions (amendment A2). Never
-/// starts the daemon; one deadline bounds the exchange.
+/// The daemon's answer about the checkout's events hook sessions (amendment A2) and grade hook
+/// turn baselines (#1375). Never starts the daemon; one deadline bounds the exchange.
 fn hook_status(checkout: Option<&std::path::Path>) -> doctor::HookStatus {
     let Some(checkout) = checkout else {
         return doctor::HookStatus::Unavailable("no checkout selected".into());
@@ -312,6 +351,8 @@ fn hook_status(checkout: Option<&std::path::Path>) -> doctor::HookStatus {
             Some(result) => doctor::HookStatus::Reported {
                 sessions: result["hookSessions"].as_u64().unwrap_or(0),
                 newest_poll_age_sec: result["newestPollAgeSec"].as_u64(),
+                turn_baselines: result["turnBaselines"].as_u64().unwrap_or(0),
+                newest_grade_age_sec: result["newestGradeAgeSec"].as_u64(),
             },
             None => doctor::HookStatus::Unavailable(
                 reply.payload["error"]

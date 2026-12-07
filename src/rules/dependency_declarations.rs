@@ -21,6 +21,16 @@ use std::collections::BTreeMap;
 /// leaves it out and answers the limitation.
 pub(crate) const UNPROVED_MANIFESTS: &str = "unprovedManifests";
 
+/// The check payload's nested Cargo workspace roots (#1569), for the #1269 comparisons:
+/// `{proved:[{sourceSetId,path,members:[path]}],unproved:[{sourceSetId,path}]}`, each list in
+/// source-set and path order, with a declaration policy and left out when both are empty.
+/// `proved` names each proved nested root's manifest with its proved members' manifests;
+/// `unproved` the retained nested manifests that cannot be read, do not parse, or have a
+/// `workspace` key and are not a proved root. The rules diff and the ratchet read it from
+/// the CLI payload, to test a declaration's own workspace root on the side that lacks it;
+/// MCP leaves it out, and nothing else reads it.
+pub(crate) const NESTED_WORKSPACE_ROOTS: &str = "nestedWorkspaceRoots";
+
 /// The declarations of one package by one member's crate root, in one role.
 #[derive(Debug)]
 pub(crate) struct Declaration {
@@ -59,6 +69,8 @@ pub(crate) struct Prepared {
     declarations: Vec<Declaration>,
     /// The manifests that prove nothing, as `{sourceSetId, path}`.
     unproved: Vec<Value>,
+    /// The payload's [`NESTED_WORKSPACE_ROOTS`], when either list has an entry.
+    nested_roots: Option<Value>,
 }
 
 impl Prepared {
@@ -67,14 +79,20 @@ impl Prepared {
         let Self {
             declarations,
             unproved,
+            nested_roots,
         } = self;
         json!({"declarations":declarations.iter().map(Declaration::canonical).collect::<Vec<_>>(),
-            "unproved":unproved})
+            "unproved":unproved,"nestedRoots":nested_roots})
     }
 
     /// The manifests whose declarations could not be judged, for the payload.
     pub(super) fn unproved(&self) -> &[Value] {
         &self.unproved
+    }
+
+    /// The nested workspace roots, for the CLI payload (#1569).
+    pub(super) fn nested_roots(&self) -> Option<&Value> {
+        self.nested_roots.as_ref()
     }
 }
 
@@ -200,9 +218,19 @@ pub(super) fn prepare(
         .into_iter()
         .map(|(source_set, path)| json!({"sourceSetId":source_set,"path":path}))
         .collect();
+    let nested = &declared.nested;
+    let nested_roots = (!nested.proved.is_empty() || !nested.unproved.is_empty()).then(|| {
+        json!({
+            "proved":nested.proved.iter().map(|(source_set, path, members)|
+                json!({"sourceSetId":source_set,"path":path,"members":members})).collect::<Vec<_>>(),
+            "unproved":nested.unproved.iter().map(|(source_set, path)|
+                json!({"sourceSetId":source_set,"path":path})).collect::<Vec<_>>(),
+        })
+    });
     Ok(Prepared {
         declarations,
         unproved,
+        nested_roots,
     })
 }
 

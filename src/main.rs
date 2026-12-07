@@ -25,6 +25,7 @@ use cli::{
     api::api_command,
     dispatch::{cli_call, report_cli_result},
     events::events_pending,
+    hook::hook_grade,
     serve::{serve_via_daemon, stop_existing_daemon},
     transport::{daemon_request, send_daemon, socket_path},
 };
@@ -49,6 +50,9 @@ struct Cli {
 enum Command {
     #[command(hide = true)]
     GitRead(GitReadArgs),
+    /// The resident scip-java driver a resident server runs (#1547); not for direct use.
+    #[command(hide = true, name = "resident-java-driver")]
+    ResidentJavaDriver(ResidentJavaDriverArgs),
     /// Export fixture snapshots through the real native extractor (test-support build only).
     #[cfg(feature = "test-support")]
     NativeCapture(NativeCaptureArgs),
@@ -92,8 +96,10 @@ enum Command {
     Api(ApiArgs),
     /// Report Trellis events to clients without MCP Events, through their prompt hook.
     Events(EventsArgs),
+    /// Commands a coding agent's hooks run (#1375).
+    Hook(HookArgs),
     /// Set up coding agents to use Trellis: register the MCP server, add a managed usage block
-    /// to their instruction files and, with --hooks, the events prompt hook. Previews every
+    /// to their instruction files and, with --hooks, the events and grade hooks. Previews every
     /// change and asks first; writes no Trellis state.
     Install(AgentInstallArgs),
     /// Remove what `trellis install` wrote for the chosen agents. Previews and asks first.
@@ -128,9 +134,15 @@ struct AgentArgs {
 struct AgentInstallArgs {
     #[command(flatten)]
     agents: AgentArgs,
-    /// Also install the events prompt hook (Claude Code and Codex).
-    #[arg(long)]
-    hooks: bool,
+    /// Also install hooks (Claude Code and Codex), comma-separated: `events` (events in the
+    /// prompt) and `grade` (grade each turn against the rules). Bare `--hooks` installs both.
+    #[arg(long, num_args = 0.., value_delimiter = ',', value_parser = ["events", "grade"])]
+    hooks: Option<Vec<String>>,
+    /// The grade hook's mode: `new` blocks a stop, once per distinct result, when the turn
+    /// added a deviation; `none` reports only. Needs the grade hook in --hooks. Omitted, a
+    /// rerun keeps the installed grade hook's mode.
+    #[arg(long, value_parser = ["none", "new"], requires = "hooks")]
+    fail_on: Option<String>,
 }
 #[derive(Args)]
 struct AgentUninstallArgs {
@@ -176,6 +188,38 @@ struct EventsPendingArgs {
     workspace: WorkspaceArgs,
     /// `text`: one sentence per line; `json`: a JSON array of `{name, timestamp, message}`.
     #[arg(long, value_parser = ["text", "json"], default_value = "text")]
+    format: String,
+}
+#[derive(Args)]
+struct HookArgs {
+    #[command(subcommand)]
+    command: HookCommand,
+}
+#[derive(Subcommand)]
+enum HookCommand {
+    /// Grade each agent turn against the rules (#1375). Run from the client's prompt hook, it
+    /// records the turn's start; run from its stop hook, it reports the architecture deviations
+    /// the turn added or fixed, as the client's hook JSON, and prints nothing when there are
+    /// none. Reads the hook's JSON input from stdin. Never starts the daemon; always exits 0.
+    Grade(HookGradeArgs),
+}
+#[derive(Args)]
+struct HookGradeArgs {
+    /// The client whose hook runs the command, which decides the output.
+    #[arg(long, value_parser = ["claude", "codex"])]
+    client: String,
+    /// The checkout, when the hook input has no `cwd`; the input's `cwd` comes first.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// `new`: block the stop, once per distinct result, when the turn added a deviation.
+    #[arg(long, value_parser = ["none", "new"], default_value = "none")]
+    fail_on: String,
+    /// How long the stop hook waits for the result, 1 to 120 seconds.
+    #[arg(long, default_value_t = trellis::daemon::hook_turn::DEFAULT_WAIT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=trellis::daemon::hook_turn::MAX_WAIT_SECS))]
+    wait_secs: u64,
+    /// `json`: print the outcome, with the hook output it gives, as one JSON object.
+    #[arg(long, hide = true, value_parser = ["hook", "json"], default_value = "hook")]
     format: String,
 }
 /// `trellis api` (#817). Prints the daemon's JSON answer on stdout. Exit 0 for a 2xx answer,
@@ -367,6 +411,21 @@ struct ReferencesArgs {
     paths: Vec<String>,
     #[arg(long, default_value_t = 5)]
     limit: usize,
+}
+#[derive(Args)]
+struct ResidentJavaDriverArgs {
+    #[arg(long)]
+    driver_sha256: String,
+    #[arg(long)]
+    launcher: PathBuf,
+    #[arg(long)]
+    build: PathBuf,
+    #[arg(long)]
+    server: PathBuf,
+    #[arg(long = "exclude-task")]
+    exclude_tasks: Vec<String>,
+    #[arg(long)]
+    memory_bytes: u64,
 }
 #[derive(Args)]
 struct GitReadArgs {
@@ -670,6 +729,16 @@ async fn main() -> Result<()> {
         trellis::git_status::write_child_response(&args.root, &args.mode, args.path.as_deref())?;
         return Ok(());
     }
+    if let Command::ResidentJavaDriver(args) = command {
+        return trellis::producer::java_driver::main(trellis::producer::java_driver::Config {
+            driver_sha256: args.driver_sha256,
+            launcher: args.launcher,
+            build: args.build,
+            server: args.server,
+            exclude_tasks: args.exclude_tasks,
+            memory_bytes: args.memory_bytes,
+        });
+    }
     if matches!(&command, Command::Index(_) | Command::Serve(_)) {
         trellis::capture::pin_running_executable()?;
     }
@@ -720,7 +789,10 @@ async fn main() -> Result<()> {
                 &args.mode,
             )?)?;
         }
-        Command::Daemon(_) | Command::Serve(_) | Command::GitRead(_) => unreachable!(),
+        Command::Daemon(_)
+        | Command::Serve(_)
+        | Command::GitRead(_)
+        | Command::ResidentJavaDriver(_) => unreachable!(),
         #[cfg(feature = "test-support")]
         command @ Command::TestSettled(_) => dispatch_cli(&command)?,
         Command::Mcp(args) => {
@@ -749,15 +821,17 @@ async fn main() -> Result<()> {
         Command::Events(EventsArgs {
             command: EventsCommand::Pending(args),
         }) => events_pending(&args)?,
-        Command::Install(args) => agents::agents_command(
-            trellis::agent_install::Action::Install,
-            &args.agents,
-            args.hooks,
-        )?,
+        Command::Hook(HookArgs {
+            command: HookCommand::Grade(args),
+        }) => hook_grade(&args),
+        Command::Install(args) => {
+            let hooks = agents::requested_hooks(args.hooks.as_deref(), args.fail_on.as_deref())?;
+            agents::agents_command(trellis::agent_install::Action::Install, &args.agents, hooks)?
+        }
         Command::Uninstall(args) => agents::agents_command(
             trellis::agent_install::Action::Uninstall,
             &args.agents,
-            false,
+            Default::default(),
         )?,
         Command::Doctor(args) => agents::doctor_command(&args)?,
         Command::Gc(args) if !args.run => {
@@ -1092,8 +1166,30 @@ fn exec_with_requested_allocator() -> Result<()> {
     Err(error).context("restart the daemon with MallocSpaceEfficient=1")
 }
 
+/// Mark every descriptor this process inherited beyond stdio close-on-exec, so the daemon it
+/// starts does not keep them. The daemon outlives its starter: an inherited pipe it kept
+/// would hold off EOF for whoever reads that pipe until the daemon exits. A parent can leak
+/// such a descriptor without meaning to: macOS has no atomic close-on-exec `pipe`, so a pipe
+/// another thread of the parent was creating can reach a child spawned at that moment. The
+/// CLI's own descriptors are close-on-exec already, so marking them changes nothing.
+fn close_inherited_on_exec() {
+    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    let descriptors: Vec<libc::c_int> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in descriptors {
+        // The listing's own descriptor is closed by now: that call fails harmlessly.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
 fn start_daemon() -> std::io::Result<client::StartOutcome> {
     use std::os::unix::process::CommandExt;
+    close_inherited_on_exec();
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .arg("daemon")
