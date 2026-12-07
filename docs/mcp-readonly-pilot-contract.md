@@ -1083,6 +1083,8 @@ Input `{schemaVersion:1,workspace?:string,path:string,startLine:UInt,endLine:UIn
 
 ## Architecture references and reviewed rules (#129)
 
+See [proposed compact rules evidence amendment (#991)](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md).
+
 This additive surface leaves the six preceding tool inputs, outputs, evidence
 meaning, clipping rules and errors unchanged. The three new flat closed inputs are:
 

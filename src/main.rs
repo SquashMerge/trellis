@@ -319,8 +319,6 @@ struct RulesArgs {
 #[derive(Subcommand)]
 enum RulesCommand {
     Check(RulesCheckArgs),
-    /// Explain one rule instance and its sampled evidence.
-    Explain(RulesExplainArgs),
     /// New and fixed deviations between two retained revisions (#1373), under the
     /// checkout's current rules file, (#1459) between another worktree's head and this
     /// checkout, each under its own rules file, or (#1376) between the head and a proposed
@@ -354,27 +352,6 @@ struct RulesCheckArgs {
     /// Source path glob; target evidence is not restricted.
     #[arg(long = "path")]
     paths: Vec<String>,
-}
-#[derive(Args)]
-struct RulesExplainArgs {
-    #[command(flatten)]
-    workspace: WorkspaceArgs,
-    /// JSON with full evidence (default), or compact evidence without per-entry proofs.
-    #[arg(long, default_value = "json", value_parser = ["json", "compact"])]
-    format: String,
-    #[arg(long)]
-    pin: Option<String>,
-    #[arg(long)]
-    rule: String,
-    /// Rule instance identity as a JSON object copied from rules check.
-    #[arg(long)]
-    target: String,
-    /// Optional destination as a JSON object copied from rules check.
-    #[arg(long)]
-    destination: Option<String>,
-    /// Evidence entries sampled per instance (1 to 50).
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=50))]
-    limit: u64,
 }
 #[derive(Args)]
 struct RulesDiffArgs {

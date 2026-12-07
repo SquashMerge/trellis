@@ -1498,6 +1498,8 @@ incorrectly successful evaluation. SARIF is deferred.
 
 ## CLI JSON
 
+See [proposed compact rules evidence amendment (#991)](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md).
+
 ```sh
 trellis references --workspace /absolute/checkout --path 'src/web/**' --limit 5
 trellis rules check --format json --workspace /absolute/checkout --path 'src/web/**'

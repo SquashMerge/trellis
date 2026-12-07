@@ -1,27 +1,25 @@
 # Compact rules evidence
 
-Full JSON evidence remains the default. To omit per-entry proofs:
+Full JSON remains the default. Pass `compact:true` to MCP `trellis_rules_check`
+or `trellis_rules_explain`, or use CLI `trellis rules check --format compact`.
+Omitted and false compact inputs preserve full output and share its cached evaluation.
+CLI explain is not introduced here. Rules diff and rules_for are unchanged because
+neither carries RuleEvidence.
 
-- MCP: pass `"compact": true` to `trellis_rules_check` or `trellis_rules_explain`.
-  Omitting it or passing `false` keeps full evidence.
-- CLI: use `trellis rules check --format compact` or
-  `trellis rules explain --rule RULE --target 'IDENTITY_JSON' --format compact`.
-  Copy the target identity and, when present, `--destination 'DESTINATION_JSON'`
-  from a check instance. Explain accepts `--limit 1..50` (default 5) and `--pin`.
-  `--format json` is the default full output for both commands.
+Compact entries retain document, range, kind, caller name and stableLookupKey,
+callerReason, lines, relationKind, spelling, target navigation, targetReason,
+request, freshness, historicalFreshness and semanticBoundary. Manifest evidence
+retains sourceSetId, language, path, importRoot, section, key, versionConstraint,
+catalog and entry. Fields absent or null remain so, except owner is omitted when
+caller is non-null, and caller.document is omitted when equal to entry.document.
+Nested navigation syntaxId and all proof fields (revision/provenance IDs, basis,
+basisRef, derivedFrom, projection, hashes and call IDs) are dropped.
 
-Compact evidence retains document identity, byte ranges, available source line
-spans, caller names and stable lookup keys, spelling, relation kind, target
-display keys and locations, requests, and freshness indicators. Optional fields
-remain absent or null as in full output; declarations need not have line spans.
-Manifest evidence retains its path, section and dependency key.
+MCP projects before basis interning and byte fitting: compact pages can fit more
+instances and have different offsets. Membership, ordering, status filtering,
+counts and omittedEvidence are unchanged across concatenated pages. semanticBases
+is empty because no compact entry refers to it. Copy compact nextCall hints to
+retain compact mode. Re-fetch without compact at the same pin to recover proofs;
+page boundaries may differ. No fixed entries-per-page guarantee is made.
 
-Revision IDs, provenance IDs, semantic bases/references, fact digests, hashes,
-binding projections and syntax/call IDs are omitted from individual entries.
-The result's non-evidence metadata (including its pin and shared semantic basis
-table) stays unchanged. Constraint and test-only evidence use the same projection.
-
-This is presentation only: evaluation, persisted evidence, ordering, sampling,
-omission counts and tool pagination remain unchanged. Pages are selected using
-full evidence sizes; compact output does not promise a fixed number of entries
-per page.
+See [proposed contract amendment](amendments/mcp-readonly-pilot-contract/991-compact-rules-evidence.md).

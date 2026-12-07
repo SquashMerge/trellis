@@ -93,30 +93,6 @@ pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
             true,
         ),
         Command::Rules(RulesArgs {
-            command: RulesCommand::Explain(args),
-        }) => call(
-            "rules_explain",
-            &args.workspace,
-            {
-                let mut arguments = architecture_cli_arguments(args.pin.as_deref(), &[], None)?;
-                arguments.as_object_mut().unwrap().remove("paths");
-                arguments["rule"] = serde_json::json!(args.rule);
-                arguments["target"] = serde_json::from_str(&args.target)
-                    .context("invalid_argument: --target must be JSON")?;
-                if let Some(destination) = &args.destination {
-                    arguments["destination"] = serde_json::from_str(destination)
-                        .context("invalid_argument: --destination must be JSON")?;
-                }
-                arguments["limit"] = serde_json::json!(args.limit);
-                let mut validation = arguments.clone();
-                validation["schemaVersion"] = serde_json::json!(1);
-                trellis::mcp::tools::validate("trellis_rules_explain", Some(&validation))
-                    .map_err(|_| anyhow::anyhow!("invalid_argument: rules explain arguments"))?;
-                arguments
-            },
-            true,
-        ),
-        Command::Rules(RulesArgs {
             command: RulesCommand::Check(args),
         }) => call(
             "rules_check",
@@ -471,8 +447,7 @@ fn rules_cli_output<'a>(
     command: &Command,
     value: &'a serde_json::Value,
 ) -> std::borrow::Cow<'a, serde_json::Value> {
-    let compact = matches!(command, Command::Rules(RulesArgs { command: RulesCommand::Check(args) }) if args.format == "compact")
-        || matches!(command, Command::Rules(RulesArgs { command: RulesCommand::Explain(args) }) if args.format == "compact");
+    let compact = matches!(command, Command::Rules(RulesArgs { command: RulesCommand::Check(args) }) if args.format == "compact");
     if compact {
         std::borrow::Cow::Owned(compact_rules_result(value))
     } else {
@@ -603,14 +578,10 @@ mod compact_rules_tests {
     use serde_json::json;
 
     #[test]
-    fn compact_rules_cli_formats_and_explain_dispatch() {
-        for operation in ["check", "explain"] {
+    fn compact_rules_cli_formats() {
+        for operation in ["check"] {
             for format in [None, Some("json"), Some("compact")] {
                 let mut argv = vec!["trellis", "rules", operation];
-                if operation == "explain" {
-                    argv.extend(["--rule", "layers", "--target",
-                        r#"{"sourceSetId":"s","language":"rust","path":"src/a.rs","sid":"sid:v1:00000000000000000000000000000001"}"#]);
-                }
                 if let Some(format) = format {
                     argv.extend(["--format", format]);
                 }
@@ -621,7 +592,7 @@ mod compact_rules_tests {
                     {"kind":"call","spelling":"f()","revisionId":"r"}]}]}});
                 let projected = rules_cli_output(&cli.command, &full);
                 let expected = if format == Some("compact") {
-                    compact_rules_result(&full)
+                    json!({"payload":{"instances":[{"evidence":[{"kind":"call","spelling":"f()"}]}]}})
                 } else {
                     full.clone()
                 };
@@ -630,11 +601,6 @@ mod compact_rules_tests {
                     call.payload.get("compact").is_none(),
                     "presentation stays local"
                 );
-                if operation == "explain" {
-                    assert_eq!(call.payload["rule"], "layers");
-                    assert_eq!(call.payload["limit"], 5);
-                    assert_eq!(call.payload["target"]["path"], "src/a.rs");
-                }
             }
         }
         let value = json!({"payload":{"counts":{"deviates":1},"instances":[
@@ -655,14 +621,5 @@ mod compact_rules_tests {
                 .get("revisionId")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn compact_rules_cli_explain_rejects_invalid_identity() {
-        let cli = crate::Cli::try_parse_from([
-            "trellis", "rules", "explain", "--rule", "layers", "--target", "{}",
-        ])
-        .unwrap();
-        assert!(cli_call(&cli.command).is_err());
     }
 }
