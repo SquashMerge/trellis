@@ -5,10 +5,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
 ENV = os.environ.copy()
+# Bound independent Cargo work and test harnesses on shared development hosts.
+ENV["CARGO_BUILD_JOBS"] = "2"
+ENV["RUST_TEST_THREADS"] = "2"
 # The existing non-worktree fixture expects Git's single-line refusal (#1459).
 # A TMPDIR on a separate mount otherwise adds a discovery postamble. Normalize
 # discovery for test subprocesses; production still rejects multiline diagnostics.
@@ -65,6 +69,25 @@ def run(argv, capture=False):
 def main():
     if Path.cwd().resolve() != ROOT:
         raise SystemExit("run this driver from the repository root")
+    # Lease discovery/builds and behavioral tests as well as the nested lint lane.
+    # The helper sets LOCK_HELD for descendants, so neither this re-entry nor
+    # tools/verify reacquires it. With no configured lease, run normally.
+    if ENV.get("MIMIR_HEAVY_LOCK_FILE") and not ENV.get("MIMIR_HEAVY_LOCK_HELD"):
+        os.execvpe("sh", [
+            "sh", str(ROOT / "tools/heavy_run.sh"),
+            sys.executable, str(Path(__file__).resolve()),
+        ], ENV)
+    short_parent = Path("/var/lib/mimir-worklink/daemon/tmp/opencode")
+    parent = short_parent if short_parent.is_dir() else None
+    # Do not inherit the orchestrator's long session TMPDIR: existing raw Unix
+    # socket fixtures need headroom below their platform's sockaddr_un limit.
+    with tempfile.TemporaryDirectory(prefix="a-", dir=parent) as temporary:
+        ENV["TMPDIR"] = temporary
+        print(f"verification TMPDIR: {temporary}", flush=True)
+        verify()
+
+
+def verify():
     run(["./tools/verify", "--lane", "lint"])
     inventories = []
     for selectors in SUITES:
