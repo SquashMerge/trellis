@@ -23,7 +23,13 @@ Cargo manifest it needs newly proves nothing. It needs the root manifest and the
 its package's descriptor cites, which the record keeps once a package
 (`declarationManifestsByPackage`); the measurement has `unprovedManifests` from rules check.
 A package whose descriptor cites none is recorded as null: any newly unproved manifest
-counts, as it does for a package the record does not list.
+counts, as it does for a package the record does not list. A declaring member of a proved
+nested Cargo workspace (#1569) also needs its own workspace root, the root whose members
+include the member's manifest in rules check's `nestedWorkspaceRoots`. The record keeps
+those roots apart, once a package (`declarationRootsByPackage`, only when there is one), and
+only a recorded root in the measurement's `nestedWorkspaceRoots.unproved` (retained, but
+unreadable, unparsable or a `workspace` that is no proved root) is lost too. A record
+without the field, older ones included, reads as before: no nested file counts.
 
 A pair of `$layers` is its source path and its destination path. A pair of any other rule
 (#1266) is kept apart, in maps keyed by its rule, then its source path, then its
@@ -162,6 +168,21 @@ UNPROVED = "unprovedManifests"
 # package. null, or a package not listed, means no manifest was cited: any newly unproved
 # manifest may be one. Kept only when there is one.
 NEEDS = "declarationManifestsByPackage"
+# #1569: rules check's proved nested Cargo workspace roots with their members, and the
+# retained nested manifests that are no proved root: {"proved": [{path, members}],
+# "unproved": [{path}]}.
+NESTED = "nestedWorkspaceRoots"
+# #1569: the actual nested workspace roots the declaration pairs of each package need, the
+# roots whose members include a manifest NEEDS records for it: {destination JSON: [root
+# manifest paths]}, only for a package that has one, and kept only when there is one. Only
+# these are tested against the measurement's NESTED_UNPROVED; a record without the field
+# reads as before. DESCRIPTION is unchanged by this field, byte for byte, so a version-8
+# record written before it still reads: a gone declaration pair is also lost coverage when a
+# root this field records for its package is in the measurement's NESTED_UNPROVED.
+ROOTS = "declarationRootsByPackage"
+# The paths of the measurement's nested manifests that are no proved root. Only a
+# measurement has them.
+NESTED_UNPROVED = "nestedUnprovedManifests"
 # The paths of the unlayered files, which a measurement has so a failure can name them;
 # the record keeps only their number (#1393).
 UNLAYERED = "unlayeredPaths"
@@ -439,21 +460,29 @@ def summarize(payload):
                         if is_within(row)}),
         UNLAYERED: unlayered,
         UNPROVED: sorted({entry["path"] for entry in payload.get(UNPROVED, [])}),
-        NEEDS: declaration_manifests(payload, (*deviating, *excepted)),
+        NESTED_UNPROVED: sorted({entry["path"]
+                                 for entry in payload.get(NESTED, {}).get("unproved", [])}),
+        **dict(zip((NEEDS, ROOTS), declaration_manifests(payload, (*deviating, *excepted)))),
     }, (len(instances) - len(internal), len(internal) - len(first_party))
 
 
 def declaration_manifests(payload, rows):
     """{destination JSON: [manifest paths] or None} for the packages of the declaration rows
     among `rows` (#1269): the manifests each package's descriptor cites, once a package, or
-    None when it cites none. The root manifest is implied."""
+    None when it cites none. The root manifest is implied. With it (#1569), {destination
+    JSON: [root manifest paths]} for the packages a cited manifest of which is a member of a
+    proved nested workspace root: the member's actual root, never one only above it."""
+    roots_of = {}
+    for root in payload.get(NESTED, {}).get("proved", []):
+        for member in root.get("members", []):
+            roots_of.setdefault(member, set()).add(root["path"])
     cited = {}
     for package in payload.get("externalPackages", []):
         identity = package["identity"]
         key = destination_json({"destination": identity})
         cited.setdefault(key, set()).update(
             item["path"] for item in package.get("evidence", []) if item.get("kind") == "manifest")
-    needs = {}
+    needs, roots = {}, {}
     for row in rows:
         destination = row["destination"]
         if (row["rule"] == "$layers" or row["referenceCount"] != 0 or destination is None
@@ -466,7 +495,10 @@ def declaration_manifests(payload, rows):
         paths = cited.get(key)
         PREREQUISITE_VISITS[0] += len(paths or ())
         needs[key] = sorted(paths) if paths else None
-    return dict(sorted(needs.items()))
+        own = set().union(*(roots_of.get(path, ()) for path in paths or ()))
+        if own:
+            roots[key] = sorted(own)
+    return dict(sorted(needs.items())), dict(sorted(roots.items()))
 
 
 # #1269: the cited manifest paths the prerequisite bookkeeping visits, counted so a test can
@@ -514,7 +546,7 @@ def recorded(figures):
                             for source, destinations in sorted(sources.items())}
                      for rule, sources in sorted(figures.get(key, {}).items())}
     sources = sorted(pair_sources(figures))
-    unproved = {key: figures[key] for key in (UNPROVED, NEEDS) if figures.get(key)}
+    unproved = {key: figures[key] for key in (UNPROVED, NEEDS, ROOTS) if figures.get(key)}
     return {**{key: figures[key] for key in KEYS}, **maps,
             BY_SOURCE: {source: figures[BY_SOURCE].get(source, 0) for source in sources},
             UNJUDGED: {source: figures[UNJUDGED].get(source, 0)
@@ -532,15 +564,20 @@ def lost_coverage(record, measured):
     lines = []
     # #1269: the manifests that newly prove nothing.
     newly = set(measured.get(UNPROVED, [])) - set(record.get(UNPROVED, []))
+    # #1569: the retained nested manifests that are no proved root in the measurement. A
+    # recorded root among them was proved in the record, so its proof newly fails.
+    nested = set(measured.get(NESTED_UNPROVED, []))
     needs = record.get(NEEDS, {})
+    roots = record.get(ROOTS, {})
 
     lost_by_package = {}
 
     def lost_prerequisites(pair):
         """The newly unproved manifests a gone declaration pair needs: the root manifest,
-        and its package's recorded manifests, or any when none is recorded. Nothing is read
-        when no manifest newly proves nothing, and each package is computed once."""
-        if not newly:
+        and its package's recorded manifests, or any when none is recorded; and (#1569) its
+        package's recorded nested roots that are no proved root in the measurement. Nothing
+        is read when no manifest newly proves nothing, and each package is computed once."""
+        if not newly and not nested:
             return set()
         package = pair[2]
         if package not in lost_by_package:
@@ -549,7 +586,8 @@ def lost_coverage(record, measured):
                 lost_by_package[package] = newly
             else:
                 PREREQUISITE_VISITS[0] += len(cited)
-                lost_by_package[package] = newly & {"Cargo.toml", *cited}
+                lost_by_package[package] = ((newly & {"Cargo.toml", *cited})
+                                            | (nested & set(roots.get(package, ()))))
         return lost_by_package[package]
     for key, what, mark in PAIR_MAPS:
         now = pairs(measured, key)
@@ -738,7 +776,13 @@ def read_record(path):
                         and all(paths is None or (isinstance(paths, list) and paths
                                                   and all(isinstance(path, str)
                                                           for path in paths))
-                                for paths in record[NEEDS].values())))):
+                                for paths in record[NEEDS].values())))
+            or not (ROOTS not in record
+                    or (isinstance(record[ROOTS], dict) and record[ROOTS]
+                        and set(record[ROOTS]) <= set(record.get(NEEDS, {}))
+                        and all(isinstance(paths, list) and paths
+                                and all(isinstance(path, str) for path in paths)
+                                for paths in record[ROOTS].values())))):
         raise Failed(f"{path}: not a version {SCHEMA_VERSION} rules-ratchet record; "
                      f"rewrite it with {UPDATE}")
     return record

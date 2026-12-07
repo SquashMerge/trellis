@@ -220,6 +220,10 @@ pub(super) struct Catalog {
     /// The crate root scopes whose crate is proved to be of edition 2018 or later, where a
     /// `use` path starts in its own module (#1162). Any other crate may be edition 2015.
     uniform: BTreeSet<usize>,
+    /// The Rust documents under the directory of a nested Cargo workspace root that is not
+    /// disjoint from every other root (#1569): a site there with no crate root is unknown
+    /// with `rust_nested_workspace_overlap`.
+    refused: BTreeSet<usize>,
     /// The items under a known attribute macro whose scope stays transparent until the
     /// macro's path is proved to reach its own package, after the scan.
     proofs: Vec<MacroProof>,
@@ -477,6 +481,7 @@ impl Catalog {
             ambiguous: BTreeSet::new(),
             externs: BTreeMap::new(),
             uniform: BTreeSet::new(),
+            refused: BTreeSet::new(),
             proofs: Vec::new(),
             variants: BTreeMap::new(),
             shadows: MacroShadows::default(),
@@ -644,10 +649,13 @@ impl RustResolver<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         for (&document, &scope) in &self.files.clone() {
+            let key = &docs[document].key;
+            if workspace.refused(&key.source_set_id, &key.path) {
+                self.refused.insert(document);
+            }
             if crate_root(workspace, docs[document]).is_none() {
                 continue;
             }
-            let key = &docs[document].key;
             self.bind_externs(documents, workspace, key, scope, check)?;
             self.reach_from_root(scope, edges, check)?;
         }
@@ -3281,7 +3289,14 @@ impl RustResolver<'_> {
             return Ok(SiteResolution::unknown("rust_scope_unproved"));
         };
         if self.root(scope).is_none() {
-            return Ok(SiteResolution::unknown("rust_module_ownership_unproved"));
+            // A refused nested workspace root adds nothing; the reason makes that visible.
+            return Ok(SiteResolution::unknown(
+                if self.refused.contains(&document) {
+                    "rust_nested_workspace_overlap"
+                } else {
+                    "rust_module_ownership_unproved"
+                },
+            ));
         }
         let import = self.find_import_at(scope, site, check)?;
         // A leading `::` (#1270) names a crate of the extern prelude, never a local name.
@@ -5199,6 +5214,7 @@ mod cache_tests {
                 ambiguous: BTreeSet::new(),
                 externs: BTreeMap::new(),
                 uniform: BTreeSet::new(),
+                refused: BTreeSet::new(),
                 proofs: Vec::new(),
                 variants: BTreeMap::new(),
                 shadows: MacroShadows::default(),

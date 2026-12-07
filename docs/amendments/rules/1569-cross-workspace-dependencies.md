@@ -1,0 +1,62 @@
+# Amendment (#1569): a declared path dependency binds across Cargo workspaces
+
+- **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
+- **Owner ruling:** code references resolve across the boundary when the outer workspace, or any sibling workspace, declares a dependency on the other, and are judged under the rules as a reference between two apps; with no declared dependency there is no code resolution across ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), item 1)
+- **Date:** 2026-12-06
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 7 and 8 this text follows; not built. It builds on the [nested workspace roots amendment](1569-nested-workspace-roots.md) and is ratified separately from it
+- **Amends:** [What a reference means](../../rules.md#what-a-reference-means)
+
+Under [the roots amendment](1569-nested-workspace-roots.md) a `path` dependency binds a
+name only between members of one workspace. This amendment removes that condition. It
+changes two phrases of the #772 text: "names another member's library root" and "a path
+dependency outside the members prove nothing". Everything else of #772, #1265 and #1271 is
+preserved.
+
+## The binding
+
+In a proved member, an otherwise unbound first path segment names the library root of a
+proved package of **any** workspace of the source set, when a dependency entry of the
+member's own manifest declares it.
+
+- **The entry.** An entry of `[dependencies]` or `[dev-dependencies]`, also under
+  `[target.*]`, in the declaring package's own manifest, that has a `path`, or that
+  inherits one with `workspace = true` from the **declaring** member's own workspace
+  root, read from that root's directory. The target's workspace tables are never read for
+  the binding. Build tables bind nothing in lib and bin sources (#1265).
+- **The target.** The entry's directory holds a retained manifest that its own workspace's
+  model proves as a package, with a library root it owns alone. The entry's `package`, or
+  its key when it has none, is that manifest's `package.name`.
+- **The name.** A renamed entry (`package = "..."`) binds its key. Any other binds the
+  target's crate name: its `[lib] name`, else its package name with `-` as `_`.
+- **Not read.** Features, `optional` and target `cfg` on either side: they do not prove
+  activation and do not stop the binding, as before.
+- **Editions and visibility.** Each crate's paths are read under its own edition proof.
+  Local names shadow the crate, and only `pub` items are visible through it.
+
+**An unproved target binds nothing.** When the entry's directory has no retained manifest,
+its manifest does not parse or is no package, no proved root claims it, or its
+library root is not owned alone, the name is bound but unproved. A path through it is
+unknown. It is never read as an external package (#1265: a path dependency is an in-repo
+crate), and one name bound to two identities is still `rust_dependency_conflict`.
+
+**An existing name is never taken away.** When the name an entry would bind across
+workspaces is already bound in that crate to another target, the entry binds nothing and
+every binding the crate has without it stays as it is. Cargo fails such a crate with
+`E0464`; the crate's other paths keep resolving as before.
+
+**No declared dependency, no resolution.** Nothing else binds a name across a workspace
+boundary.
+
+**The #1271 site** for the entry is unchanged, whether or not the name is bound. The
+members #1269 checks are unchanged.
+
+## The verdict
+
+A reference resolved this way is an ordinary reference between two files. When the two
+are in different apps, the rules judge it as any reference between two apps
+([#783 ruling 4](../../rules.md#amendment-783-apps-and-per-app-layers), #1131): `unknown`
+with `cross_app` under `$layers`, unless the source's app declares `may_use` of the
+destination's app, and judged by any access rule that protects the destination's layer.
+The declaration in `Cargo.toml` is not itself a permission.
+
+There is no wire change, and `toolVersion` is unchanged.

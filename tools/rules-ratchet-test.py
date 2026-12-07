@@ -354,7 +354,8 @@ class Ratchet(unittest.TestCase):
             "deviatingReferencesByRule": {}, "exceptedReferencesByRule": {},
             "unknownReferencesBySource": {"src/http.rs": 2}, "unjudgedCallsBySource": {},
             "withinSources": [], "unlayeredPaths": [], "unprovedManifests": [],
-        "declarationManifestsByPackage": {}}, (2, 0)))
+            "nestedUnprovedManifests": [], "declarationManifestsByPackage": {},
+            "declarationRootsByPackage": {}}, (2, 0)))
 
     def test_a_file_no_layer_covers_fails_from_payloads_and_passes_once_mapped(self):
         # #1393, as src/architecture_core/dependencies.rs was: every instance from a file no
@@ -694,6 +695,145 @@ class Ratchet(unittest.TestCase):
             RR.PREREQUISITE_VISITS[0] = 0
             self.assertEqual(RR.compare(RR.recorded(record), dirty)[0], "lower")
             self.assertEqual(RR.PREREQUISITE_VISITS[0], members)
+
+    # #1569: a nested member's declaration also needs its own workspace root, which the
+    # CLI payload's `nestedWorkspaceRoots` carries. First added with the results before the
+    # fix; "Expected change" marks what it changed.
+    GEN = "tools/gen/src/lib.rs"
+
+    # The members of each nested root of the fixture. `tools/gen` is under `tools`, and so
+    # is the disjoint workspace `tools/service`, whose member is `app`.
+    MEMBERS = {"tools/Cargo.toml": ["tools/gen/Cargo.toml"],
+               "tools/service/Cargo.toml": ["tools/service/app/Cargo.toml"],
+               "other/Cargo.toml": ["other/quiet/Cargo.toml"]}
+
+    def nested(self, *instances, proved=("other/Cargo.toml", "tools/Cargo.toml"),
+               unproved=(), manifest="tools/gen/Cargo.toml"):
+        """`declared` for a member of a nested workspace, with the proved nested roots and
+        the retained nested manifests that are no proved root."""
+        measured = self.declared(*instances, manifest=manifest)
+        entry = lambda path: {"sourceSetId": "source-set:v1:0", "path": path}
+        if proved or unproved:
+            measured["nestedWorkspaceRoots"] = {
+                "proved": [{**entry(path), "members": self.MEMBERS[path]} for path in proved],
+                "unproved": [entry(path) for path in unproved]}
+        return measured
+
+    def nested_loss(self, record, **roots):
+        """compare's verdict for `record` against a tree whose declaration is gone, and
+        whether an update is refused."""
+        measured, _ = RR.summarize(self.nested(*TREE, **roots))
+        return (RR.compare(RR.recorded(record), measured)[0],
+                RR.update_refusal(RR.recorded(record), measured, False)[0])
+
+    def test_a_declaration_gone_with_its_nested_root_proof(self):
+        record, _ = RR.summarize(self.nested(*TREE, self.declaration(source=self.GEN)))
+        # The package's list of the manifests it needs is as before. Expected change: the
+        # record keeps the member's own root apart (#1582 review), and not `other`'s.
+        self.assertEqual(record["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["tools/gen/Cargo.toml"]})
+        self.assertEqual(record["declarationRootsByPackage"],
+                         {self.AXUM_JSON: ["tools/Cargo.toml"]})
+        self.assertNotIn("nestedUnprovedManifests", RR.recorded(record))
+        # The field is written and read back.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, record)
+            self.assertEqual(RR.recorded(RR.read_record(path)), RR.recorded(record))
+            # A malformed field is no record.
+            written = json.loads(path.read_text())
+            written["declarationRootsByPackage"] = {self.AXUM_JSON: []}
+            path.write_text(json.dumps(written))
+            with self.assertRaises(RR.Failed):
+                RR.read_record(path)
+        # The root `tools/Cargo.toml` stopped parsing, or is refused: the member's
+        # declaration vanished unjudged. Expected change: lost coverage, not a fix.
+        self.assertEqual(
+            self.nested_loss(record, proved=("other/Cargo.toml",),
+                             unproved=("tools/Cargo.toml",)),
+            ("fail", True))
+        # A record without the field reads as before.
+        without = RR.recorded(record)
+        del without["declarationRootsByPackage"]
+        measured, _ = RR.summarize(self.nested(*TREE, proved=("other/Cargo.toml",),
+                                               unproved=("tools/Cargo.toml",)))
+        self.assertEqual(RR.compare(without, measured)[0], "lower")
+        # The member's own manifest in the nested list, its root still proved, is no root:
+        # rules check would list it in unprovedManifests when its root still claims it.
+        self.assertEqual(self.nested_loss(record, unproved=("tools/gen/Cargo.toml",)),
+                         ("lower", False))
+        measured, _ = RR.summarize(self.nested(*TREE, proved=("other/Cargo.toml",),
+                                               unproved=("tools/Cargo.toml",)))
+        self.assertIn(f"  {self.GEN} -> {self.AXUM_JSON} [rule $declarations]: deviating "
+                      "references recorded 0, measured 0; Cargo manifests it needs newly "
+                      "prove nothing: tools/Cargo.toml",
+                      RR.compare(RR.recorded(record), measured)[1])
+        # The controls. The declaration was removed with its root still proved.
+        self.assertEqual(self.nested_loss(record), ("lower", False))
+        # Another workspace's root broke.
+        self.assertEqual(
+            self.nested_loss(record, proved=("tools/Cargo.toml",),
+                             unproved=("other/Cargo.toml",)),
+            ("lower", False))
+        # The root is no longer retained.
+        self.assertEqual(self.nested_loss(record, proved=("other/Cargo.toml",)),
+                         ("lower", False))
+
+    def test_a_root_above_a_declarations_own_root_is_no_prerequisite(self):
+        # `app` is a member of `tools/service`, a disjoint workspace under `tools`.
+        both = ("tools/Cargo.toml", "tools/service/Cargo.toml")
+        app = "tools/service/app/Cargo.toml"
+        record, _ = RR.summarize(self.nested(
+            *TREE, self.declaration(source="tools/service/app/src/lib.rs"), proved=both,
+            manifest=app))
+        # The dependency is removed and `tools/Cargo.toml` is corrupted: a fix.
+        self.assertEqual(
+            self.nested_loss(record, proved=both[1:], unproved=both[:1], manifest=app),
+            ("lower", False))
+        # Its own root is corrupted. Expected change: lost coverage.
+        self.assertEqual(
+            self.nested_loss(record, proved=both[:1], unproved=both[1:], manifest=app),
+            ("fail", True))
+
+    def test_a_checkout_member_manifest_is_no_nested_root(self):
+        # The review of ef46cc3f: a record that cites `crates/app/Cargo.toml`, an ordinary
+        # member of the checkout's root and never a nested root. The member is removed from
+        # the workspace and its retained manifest is left unparsable: rules check lists it
+        # in `nestedWorkspaceRoots.unproved` only, and the diff has no nested prerequisite
+        # for it. Expected change: lower, as the ratchet before #1569 gives, where
+        # ef46cc3f failed and refused the update.
+        record, _ = RR.summarize(self.declared(*TREE, self.declaration()))
+        self.assertEqual(record["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["crates/app/Cargo.toml"]})
+        self.assertNotIn("declarationRootsByPackage", RR.recorded(record))
+        measured = self.declared(*TREE)
+        measured["nestedWorkspaceRoots"] = {"proved": [], "unproved": [
+            {"sourceSetId": "source-set:v1:0", "path": "crates/app/Cargo.toml"}]}
+        measured, _ = RR.summarize(measured)
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
+        self.assertEqual(RR.update_refusal(RR.recorded(record), measured, False)[0], False)
+
+    def test_a_package_citing_no_manifest_takes_no_nested_file_as_a_root(self):
+        # #1269's fallback and no more: an unreadable nested file is no evidence of a
+        # prerequisite, for a package with no cited manifest or an older record.
+        record, _ = RR.summarize(self.nested(
+            *TREE, self.declaration(source=self.GEN), manifest=None))
+        self.assertEqual(
+            self.nested_loss(record, proved=("other/Cargo.toml",),
+                             unproved=("tools/Cargo.toml",), manifest=None),
+            ("lower", False))
+        record = RR.recorded(record)
+        del record["declarationManifestsByPackage"]
+        measured, _ = RR.summarize(self.nested(
+            *TREE, proved=("other/Cargo.toml",), unproved=("tools/Cargo.toml",)))
+        self.assertEqual(RR.compare(record, measured)[0], "lower")
+        # A record written before #1569 lists the member's manifest and not its root: it
+        # reads as before.
+        record, _ = RR.summarize(self.declared(
+            *TREE, self.declaration(source=self.GEN), manifest="tools/gen/Cargo.toml"))
+        self.assertEqual(record["declarationManifestsByPackage"],
+                         {self.AXUM_JSON: ["tools/gen/Cargo.toml"]})
+        self.assertEqual(RR.compare(RR.recorded(record), measured)[0], "lower")
 
     def test_an_excepted_access_pair_joins_the_excepted_map(self):
         # #1266: an excepted access-rule pair is checked for lost coverage like a
@@ -1063,6 +1203,33 @@ class Ratchet(unittest.TestCase):
                 path.write_text(json.dumps(old))
                 with self.assertRaisesRegex(RR.Failed, "--update"):
                     RR.read_record(path)
+
+    # #1569: version-8 records written before `declarationRootsByPackage`, copied byte for
+    # byte from main at 3e1aa36b and from #1577 at 5ee1ff02. Each is read from disk as a
+    # record without the field, older ones included, must be.
+    LEGACY = ("record-v8-main.json", "record-v8-1577.json")
+
+    def test_a_legacy_version_8_record_on_disk_reads_as_before(self):
+        # Expected change: each reads, where 29af3d88 rejected both, and compares as it
+        # does on main.
+        for name in self.LEGACY:
+            path = RR.ROOT / "tests/fixtures/rules-ratchet" / name
+            record = RR.read_record(path)
+            self.assertEqual(record, json.loads(path.read_text()), name)
+            self.assertNotIn("declarationRootsByPackage", record, name)
+            self.assertEqual(RR.compare(record, record)[0], "equal", name)
+            # A measurement with a nested manifest that is no proved root, and no other
+            # change, is no lost coverage for a record without the field.
+            measured = dict(record, nestedUnprovedManifests=["tools/Cargo.toml"])
+            self.assertEqual(RR.compare(record, measured)[0], "equal", name)
+            self.assertEqual(RR.update_refusal(record, measured, False)[0], False, name)
+        # The record this script writes keeps the same description, so it reads too.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            RR.write_record(path, RR.read_record(
+                RR.ROOT / "tests/fixtures/rules-ratchet" / self.LEGACY[0]))
+            self.assertEqual(json.loads(path.read_text()), json.loads(
+                (RR.ROOT / "tests/fixtures/rules-ratchet" / self.LEGACY[0]).read_text()))
 
     def test_the_checked_in_record_is_well_formed(self):
         record = RR.read_record(RR.RECORD)
