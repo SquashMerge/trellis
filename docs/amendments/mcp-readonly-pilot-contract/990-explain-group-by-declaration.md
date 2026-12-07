@@ -1,0 +1,117 @@
+# Amendment (#990): group explain references by declaration
+
+- **Issue:** [#990](https://github.com/SquashMerge/trellis/issues/990)
+- **Owner ruling:** [review requirements for declaration grouping](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803)
+- **Date:** 2026-12-05
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129); [Amendment (#985): explain's `limit` reaches the pair's sites](../../mcp-readonly-pilot-contract.md#amendment-985-explains-limit-reaches-the-pairs-sites)
+
+The catalog-visible input/output additions in this amendment use `toolVersion`
+**47**. Schema version remains 1. Default-mode responses remain unchanged.
+
+## Group explanation references by declaration
+
+Add `"groupBy":"declaration"` to an existing `trellis_rules_explain` request
+(`schemaVersion`, `rule`, `target`, and the instance's non-null `destination`,
+copied from check). Omit `groupBy` for the unchanged response and behavior.
+The opt-in response adds `data.groupBy:"declaration"` and
+`declarationGroups` to each selected production/test instance. It does **not**
+select additional instances or destinations: destination identity and layer stay
+on each group, so evidence from different destinations is never conflated.
+
+Counts use **all selected reference evidence before sampling**, not the bounded
+`evidence` array. The grouped read replays the admitted indexed snapshot rather
+than using the architecture core's bounded witnesses; normal work budgets still
+apply and a budget failure is an error, never partial counts. No live source
+scan or regex attribution is used.
+
+Ownership reuses the reference pipeline's indexed declaration intervals: choose
+the smallest enclosing byte range, preferring a non-module declaration, then the
+deepest ancestor chain on ties. Indistinguishable tied owners are unknown.
+Thus nested declarations get their own references, exactly once, never also on
+their ancestors. Unknown/missing ownership and file modules go into an explicit
+`attribution:"file", declaration:null` bucket per source document.
+Named groups include syntax ID, stable lookup key when available, display and
+qualified names, document identity, byte range (end-exclusive) and 1-based
+inclusive declaration lines. Same-named methods remain separate by syntax ID.
+Syntax IDs identify declarations in the indexed revision; stable lookup keys are
+the cross-revision navigation identity when available.
+
+Each group reports `referenceCount` and `kindCounts` (`call`, `type`, `import`,
+`reference`) for its instance's destination/layer. Group order is deterministic
+by canonical document identity and syntax ID (the file bucket uses null).
+Each instance returns at most **20** groups. `totalGroups`, `omittedGroups`,
+`referenceCount` and `omittedReferences` always describe the complete instance:
+returned group counts plus `omittedReferences` equal the instance's exact
+`referenceCount`. `limit` still controls evidence samples only (default 5,
+maximum 50), with the existing `omittedEvidence` remainder; it does not limit
+grouped counts. Non-reference declaration evidence contributes no references
+and yields zero groups. A site associated with multiple destinations counts in
+each applicable instance, exactly as in ungrouped rule evidence.
+
+Example grouped response **fragment**, for a selected file/destination pair
+with two calls in one method and one file-level import:
+
+```json
+{
+  "groupBy": "declaration",
+  "instances": [{
+    "referenceCount": 3,
+    "declarationGroups": {
+      "groups": [{
+        "attribution": "declaration",
+        "document": {"sourceSetId":"checkout","language":"rust","path":"src/store.rs"},
+        "declaration": {
+          "syntaxId": "method-syntax-id",
+          "stableLookupKey": "src/store.rs::Store::save",
+          "name": "save",
+          "qualifiedName": "save",
+          "document": {"sourceSetId":"checkout","language":"rust","path":"src/store.rs"},
+          "range": {"start":40,"end":160},
+          "lines": {"start":4,"end":8}
+        },
+        "destination": {"sourceSetId":"checkout","language":"rust","path":"src/db.rs","sid":"sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "destinationLayer": "database",
+        "referenceCount": 2,
+        "kindCounts": {"call":2,"type":0,"import":0,"reference":0}
+      }, {
+        "attribution": "file",
+        "document": {"sourceSetId":"checkout","language":"rust","path":"src/store.rs"},
+        "declaration": null,
+        "destination": {"sourceSetId":"checkout","language":"rust","path":"src/db.rs","sid":"sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "destinationLayer": "database",
+        "referenceCount": 1,
+        "kindCounts": {"call":0,"type":0,"import":1,"reference":0}
+      }],
+      "groupLimit": 20,
+      "totalGroups": 2,
+      "omittedGroups": 0,
+      "referenceCount": 3,
+      "omittedReferences": 0
+    }
+  }]
+}
+```
+
+
+## Display names and failures
+
+Unnamed impl ancestors currently contribute no type name to `qualifiedName`;
+`syntaxId` and `stableLookupKey`, not that display name, distinguish methods.
+Count reconciliation failures currently use
+`store_unavailable: incomplete grouped rule evidence`; this is a failed complete
+projection, never a valid partial or zero answer and not proof of index damage.
+Existing typed request, stale-pin, deadline, response-size and `bounded_work`
+failures remain in force. Unsupported `groupBy` values fail `invalid_request`.
+
+## Ratification blockers
+
+This proposed amendment records the current implementation, not clearance of
+review. Before ratification, replace hash ordering with reference-count descending,
+source-position then syntax-ID ordering and add reachable 20-group pages with
+page-concatenation coverage. The desired attribution is the nearest enclosing
+callable/type/item rather than parameter/local/field owners. The current range
+rule above still describes implementation behavior until that change lands.
+The core-tally/deadline fix and full MCP tools/call schema coverage also remain
+required. Update this amendment with the exact closed pagination fields when
+implemented; no unimplemented field is advertised here.
