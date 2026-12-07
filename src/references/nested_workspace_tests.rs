@@ -732,13 +732,14 @@ fn the_set_wide_guarantees_hold_for_a_nested_root() {
     );
 }
 
-/// #1271 reaches across workspaces and names do not. A nested package depends on the outer
-/// package by `path`, direct and inherited, the inherited entry in a build table: each is a
-/// structural site to the outer library root, and `use outer::top` is still unknown. The
+/// Declared #1271 paths and dependency names both reach across proved workspaces.
+/// A nested package depends on the outer package by `path`, direct and inherited,
+/// the inherited entry in a build table: each is a
+/// structural site to the outer library root, and `use outer::top` resolves there. The
 /// outer package's `workspace = true` path into the nested package keeps the site the base
 /// commit gives, read from the outer root's directory.
 #[test]
-fn path_sites_reach_across_workspaces_and_names_do_not() {
+fn path_sites_and_declared_names_reach_across_workspaces() {
     let outer = package(
         "outer",
         "2021",
@@ -757,16 +758,14 @@ fn path_sites_reach_across_workspaces_and_names_do_not() {
             ("inner/src/lib.rs", "use outer::top;\npub fn run() {}\n"),
         ]),
         &[
-            "root inner/src/lib.rs lib uniform=true externs=[outer=?] packages=[]",
-            "root src/lib.rs lib uniform=true externs=[inner=?] packages=[]",
+            "root inner/src/lib.rs lib uniform=true externs=[outer=src/lib.rs] packages=[]",
+            "root src/lib.rs lib uniform=true externs=[inner=inner/src/lib.rs] packages=[]",
             "site inner/src/lib.rs outer -> src/lib.rs",
             "site inner/src/lib.rs outer-build -> src/lib.rs",
             "site src/lib.rs inner -> inner/src/lib.rs",
             "members [inner,outer]",
-            "edge inner/src/lib.rs -> src/lib.rs [outer | outer-build]",
-            "edge src/lib.rs -> inner/src/lib.rs [inner]",
-            "unknown inner/src/lib.rs [outer::top] rust_export_name_set_unknown",
-            "unknown src/lib.rs [inner::run] rust_export_name_set_unknown",
+            "edge inner/src/lib.rs -> src/lib.rs [outer | outer-build | outer::top]",
+            "edge src/lib.rs -> inner/src/lib.rs [inner | inner::run]",
         ],
     );
 }

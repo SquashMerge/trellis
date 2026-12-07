@@ -215,6 +215,7 @@ pub(super) struct Catalog {
     /// The extern crate names each crate root scope binds to proved Cargo workspace member
     /// libraries (#772): the library root's file scope, or `None` when bound but unproved.
     externs: BTreeMap<usize, BTreeMap<String, Option<usize>>>,
+    extern_conflicts: BTreeMap<usize, BTreeSet<String>>,
     /// The crate root scopes whose crate is proved to be of edition 2018 or later, where a
     /// `use` path starts in its own module (#1162). Any other crate may be edition 2015.
     uniform: BTreeSet<usize>,
@@ -478,6 +479,7 @@ impl Catalog {
             roots: BTreeMap::new(),
             ambiguous: BTreeSet::new(),
             externs: BTreeMap::new(),
+            extern_conflicts: BTreeMap::new(),
             uniform: BTreeSet::new(),
             refused: BTreeSet::new(),
             proofs: Vec::new(),
@@ -683,6 +685,8 @@ impl RustResolver<'_> {
                 externs.insert(name, library);
             }
             self.externs.insert(scope, externs);
+            self.extern_conflicts
+                .insert(scope, workspace.extern_conflicts(&key.source_set_id, root));
             if workspace.uniform_paths(&key.source_set_id, &key.path) {
                 self.uniform.insert(scope);
             }
@@ -3004,11 +3008,7 @@ impl RustResolver<'_> {
         if self.prelude_blocked(scope, first, packages, docs, excluding, strict, check)? {
             return Ok(None);
         }
-        let document = self.scopes[scope].document;
-        let root = self.root(scope).expect("proved root");
-        let root_path = &docs[self.scopes[root].document].key.path;
-        let source_set = &docs[document].key.source_set_id;
-        Ok(packages.binding(source_set, root_path, first))
+        Ok(self.prelude_binding(scope, first, packages, docs))
     }
     /// Whether a scope from `scope` up to its module binds `first`, or could, before the
     /// extern prelude, as `external_target` reads it. A walk with no import excluded reads
@@ -3413,6 +3413,13 @@ impl RustResolver<'_> {
         docs: &[&DocumentInput],
     ) -> Option<external::RustBinding> {
         let root = self.root(scope)?;
+        if self
+            .extern_conflicts
+            .get(&root)
+            .is_some_and(|names| names.contains(first))
+        {
+            return Some(external::RustBinding::Conflict);
+        }
         let root_path = &docs[self.scopes[root].document].key.path;
         let source_set = &docs[self.scopes[scope].document].key.source_set_id;
         packages.binding(source_set, root_path, first)
@@ -5186,6 +5193,7 @@ mod cache_tests {
                 file_declarations: BTreeMap::new(),
                 ambiguous: BTreeSet::new(),
                 externs: BTreeMap::new(),
+                extern_conflicts: BTreeMap::new(),
                 uniform: BTreeSet::new(),
                 refused: BTreeSet::new(),
                 proofs: Vec::new(),

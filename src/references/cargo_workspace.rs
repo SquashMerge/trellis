@@ -1354,6 +1354,38 @@ impl Workspace {
         })
     }
 
+    /// New cross-workspace names with multiple independently proved library targets.
+    /// Slice-1 bindings, including a binary's own library, keep precedence.
+    pub(super) fn extern_conflicts(&self, source_set: &str, from: &CrateRoot) -> BTreeSet<String> {
+        let Some(set) = self.sets.get(source_set) else {
+            return BTreeSet::new();
+        };
+        let member = &set.members[from.member];
+        member
+            .cross_bindings
+            .iter()
+            .filter_map(|(name, targets)| {
+                if member.bindings.contains_key(name)
+                    || (!from.library && name == &member.crate_name)
+                {
+                    return None;
+                }
+                let proved: BTreeSet<&str> = targets
+                    .iter()
+                    .filter_map(|&target| {
+                        let path = set.members[target].library.as_deref()?;
+                        (set.roots
+                            .get(path)
+                            .is_some_and(|root| root.member == target && root.library)
+                            && !set.shared.contains(path))
+                        .then_some(path)
+                    })
+                    .collect();
+                (proved.len() > 1).then(|| name.clone())
+            })
+            .collect()
+    }
+
     /// The extern crate names the crate `from` binds to member libraries: each dependency on
     /// another member, and a binary's own library, with the library root file, or `None`
     /// when the name is bound but unproved (to two crates, or to a crate with no proved
