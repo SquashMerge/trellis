@@ -588,6 +588,13 @@ function selfTest(documents) {
           const document = structuredClone(base);
           delete at(document)[key];
           assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
+        } else if (route.at(-1) === "driverSha256" && route.at(-2) === "deltaMode" &&
+                   Object.keys(value).length > 1) {
+          // A delta mode qualifies any non-empty set of targets (#1558), so one target of
+          // several may go; a map of one target still rejects losing it.
+          const document = structuredClone(base);
+          delete at(document)[key];
+          assert.doesNotThrow(() => checkDocument(buffer(document), HARDWARE), `optional ${label}.${key}`);
         } else {
           hardwareMutation(base, `${label} missing ${key}`, (document) => { delete at(document)[key]; });
         }
