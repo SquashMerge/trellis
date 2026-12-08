@@ -45,7 +45,7 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
   for (const result of [{messages}, {resultType: "complete", messages}]) {
     assert.ok(GetPromptResultSchema.safeParse(result).success);
   }
-  assert.equal(tools.length, 15);
+  assert.equal(tools.length, 16);
   assert.ok(!tools.some(tool => tool.name === "trellis_propose_rules"));
 });
 
@@ -54,7 +54,7 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the fifteen-tool order and unchanged schemas are explicit", () => {
+test("the sixteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",

@@ -413,6 +413,13 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
         ),
     },
     ToolSpec {
+        name: "trellis_rules_for",
+        fields: &["schemaVersion", "workspace", "paths"],
+        required: &["schemaVersion", "paths"],
+        validate: rules_for_args,
+        summary: Summary::Count(&[(&["paths"], "rules_for paths")], "paths"),
+    },
+    ToolSpec {
         name: "trellis_metrics",
         fields: &[
             "schemaVersion",
@@ -434,13 +441,6 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             &[(&["declarations"], "ranked declarations")],
             "declarations",
         ),
-    },
-    ToolSpec {
-        name: "trellis_rules_for",
-        fields: &["schemaVersion", "workspace", "paths"],
-        required: &["schemaVersion", "paths"],
-        validate: rules_for_args,
-        summary: Summary::Count(&[(&["paths"], "rules_for paths")], "paths"),
     },
 ];
 fn spec(name: &str) -> Option<&'static ToolSpec> {
