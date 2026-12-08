@@ -16516,7 +16516,7 @@
           "type": "object"
         },
         "groupBy": {
-          "description": "Group complete selected reference evidence by indexed enclosing declaration. Counts are independent of limit; each instance returns at most 20 groups with exact omission totals.",
+          "description": "Group complete evidence by indexed declaration. With grouping, offset pages groups; limit also caps groups (default 20, max 20).",
           "enum": [
             "declaration"
           ]
@@ -17281,6 +17281,19 @@
               "maxItems": 20,
               "type": "array"
             },
+            "nextOffset": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/UInt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "offset": {
+              "$ref": "#/$defs/UInt"
+            },
             "omittedGroups": {
               "$ref": "#/$defs/UInt"
             },
@@ -17297,6 +17310,8 @@
           "required": [
             "groups",
             "groupLimit",
+            "offset",
+            "nextOffset",
             "totalGroups",
             "omittedGroups",
             "referenceCount",

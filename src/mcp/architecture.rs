@@ -100,7 +100,7 @@ pub fn entries() -> Vec<Value> {
         .unwrap();
     explain["inputSchema"]["properties"]["groupBy"] = json!({
         "enum":["declaration"],
-        "description":"Group complete selected reference evidence by indexed enclosing declaration. Counts are independent of limit; each instance returns at most 20 groups with exact omission totals."
+        "description":"Group complete evidence by indexed declaration. With grouping, offset pages groups; limit also caps groups (default 20, max 20)."
     });
     explain["outputSchema"]["$defs"]["DeclarationGroups"] =
         serde_json::from_str(include_str!("declaration_groups_schema.json")).expect("group schema");
@@ -420,7 +420,9 @@ pub fn response(id: &Value, mut result: Value) -> Value {
 pub fn store_arguments(name: &str, arguments: &Value) -> Value {
     let mut arguments = arguments.clone();
     if let Some(object) = arguments.as_object_mut() {
-        object.remove("offset");
+        if name != "trellis_rules_explain" || object.get("groupBy").and_then(Value::as_str) != Some("declaration") {
+            object.remove("offset");
+        }
         object.remove("status");
         object.remove("depth");
         object.remove("compact");
@@ -712,6 +714,17 @@ fn status_rank(instance: &Value) -> u8 {
     }
 }
 
+fn clear_internal_rule_fields(data: &mut Value) {
+    if let Some(data) = data.as_object_mut() {
+        data.remove(crate::rules::UNJUDGED_CALLS);
+        data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1569: and the nested workspace roots those comparisons read.
+        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
+        // #1273: and each source's unresolved endpoint calls.
+        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
+    }
+}
+
 /// Fit one page of a successful result into the page target. The paged arrays
 /// form one ordered sequence; this page holds the items from `offset` that fit,
 /// and `page.nextOffset` continues it. Counts always describe the whole result.
@@ -738,14 +751,7 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
     // tools answer only the limitation's total.
     // #1269: so are the manifests whose declarations were not judged.
-    if let Some(data) = envelope["data"].as_object_mut() {
-        data.remove(crate::rules::UNJUDGED_CALLS);
-        data.remove(crate::rules::UNPROVED_MANIFESTS);
-        // #1569: and the nested workspace roots those comparisons read.
-        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
-        // #1273: and each source's unresolved endpoint calls.
-        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
-    }
+    clear_internal_rule_fields(&mut envelope["data"]);
     if name == "trellis_references" {
         envelope["data"]["groupBy"] = json!(match &group {
             None => "file",
@@ -1120,6 +1126,30 @@ pub fn capped(
     modern: bool,
 ) -> Value {
     match paging {
+        Some(paging)
+            if name == "trellis_rules_explain" && envelope["data"]["groupBy"] == "declaration" =>
+        {
+            // Offset was applied to groups, not to the matched rule instances or their
+            // descriptors. Keep this page together, including the usual evidence basis table.
+            let mut envelope = envelope;
+            let data = &mut envelope["data"];
+            let mut items = Vec::new();
+            for field in ["instances", "testOnly"] {
+                for mut item in data[field].as_array_mut().map(std::mem::take).into_iter().flatten() {
+                    if paging.compact {
+                        crate::rules::output::compact_evidence(&mut item);
+                    }
+                    items.push((field, item));
+                }
+            }
+            let bases = intern_rule_bases(&mut items);
+            for (field, item) in items {
+                data[field].as_array_mut().expect("grouped rule rows").push(item);
+            }
+            page_bases(data, &bases);
+            clear_internal_rule_fields(data);
+            capped_whole(id, name, envelope, modern)
+        }
         Some(paging) if is_tool(name) && envelope.get("data").is_some() => {
             paged(id, name, envelope, paging, modern)
         }

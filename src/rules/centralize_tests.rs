@@ -845,7 +845,7 @@ fn declaration_groups_count_endpoint_calls_beyond_the_resource_sample() {
         &mut || Ok(()),
     )
     .unwrap();
-    crate::rules::group_declarations(&mut explained, &shot, &mut || Ok(())).unwrap();
+    crate::rules::group_declarations(&mut explained, &shot, 0, None, &mut || Ok(())).unwrap();
     let summary = &explained["instances"][0]["declarationGroups"];
     assert_eq!(summary["referenceCount"], 65);
     assert_eq!(summary["totalGroups"], 1);

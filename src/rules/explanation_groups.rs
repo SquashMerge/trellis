@@ -38,6 +38,8 @@ fn sort_groups(groups: &mut [Value]) {
 pub(crate) fn group_declarations(
     payload: &mut Value,
     snapshot: &Snapshot,
+    offset: u64,
+    limit: Option<usize>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<()> {
     use crate::references::{
@@ -103,6 +105,8 @@ pub(crate) fn group_declarations(
             );
         }
     }
+    let limit = limit.unwrap_or(GROUP_LIMIT).min(GROUP_LIMIT);
+    let mut max_groups = 0;
     for field in ["instances", "testOnly"] {
         for row in payload[field].as_array_mut().into_iter().flatten() {
             let mut groups: BTreeMap<String, Value> = BTreeMap::new();
@@ -176,21 +180,54 @@ pub(crate) fn group_declarations(
                 "store_unavailable: incomplete grouped rule evidence"
             );
             let group_count = groups.len();
+            max_groups = max_groups.max(group_count);
             let mut groups: Vec<_> = groups.into_values().collect();
             sort_groups(&mut groups);
-            groups.truncate(GROUP_LIMIT);
+            let start = offset.min(group_count as u64) as usize;
+            let end = (start + limit).min(group_count);
+            let groups = &groups[start..end];
             let shown: u64 = groups
                 .iter()
                 .map(|g| g["referenceCount"].as_u64().unwrap())
                 .sum();
             row["declarationGroups"] = json!({
                 "groups": groups, "groupLimit": GROUP_LIMIT,
-                "totalGroups": group_count, "omittedGroups": group_count.saturating_sub(GROUP_LIMIT),
+                "offset": offset, "nextOffset": (end < group_count).then_some(end),
+                "totalGroups": group_count, "omittedGroups": group_count - groups.len(),
                 "referenceCount": total, "omittedReferences": total as u64 - shown
             });
         }
     }
+    ensure!(offset <= max_groups as u64, "range_too_large: group offset");
+    let next = offset + limit as u64;
+    payload["page"] = json!({"offset":offset,"nextOffset":(next < max_groups as u64).then_some(next),"total":max_groups});
     payload["groupBy"] = json!("declaration");
+    Ok(())
+}
+
+/// Copy only the extension from the complete replay; never publish replay witnesses
+/// or descriptors. Fail closed if it did not cover the same rule rows and counts.
+pub(crate) fn attach_declaration_groups(
+    payload: &mut Value,
+    replay: &mut Value,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<()> {
+    for field in ["instances", "testOnly"] {
+        let rows = payload[field].as_array_mut().context("store_unavailable: default rule rows absent")?;
+        let grouped = replay[field].as_array_mut().context("store_unavailable: grouped rule rows absent")?;
+        ensure!(rows.len() == grouped.len(), "store_unavailable: grouped rule row mismatch");
+        for (row, grouped) in rows.iter_mut().zip(grouped) {
+            check()?;
+            ensure!(
+                ["rule", "target", "destination", "referenceCount", "kindCounts", "status", "constraints"]
+                    .iter().all(|key| row[*key] == grouped[*key]),
+                "store_unavailable: grouped rule row mismatch"
+            );
+            row["declarationGroups"] = grouped["declarationGroups"].take();
+        }
+    }
+    payload["groupBy"] = replay["groupBy"].take();
+    payload["page"] = replay["page"].take();
     Ok(())
 }
 
@@ -240,7 +277,7 @@ mod tests {
                 "caller":{"syntaxId":outer.syntax_id,"stableLookupKey":"outer-key"}
             }]
         }],"testOnly":[]});
-        group_declarations(&mut payload, &snapshot, &mut || Ok(())).unwrap();
+        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
         let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
         assert_eq!(group["declaration"]["name"], "inner");
         assert_eq!(group["declaration"]["stableLookupKey"], Value::Null);
@@ -259,7 +296,7 @@ mod tests {
                 {"document":document,"owner":null,"relationKind":"reference"}
             ]}],"testOnly":[]});
         let original = payload.clone();
-        group_declarations(&mut payload, &snapshot, &mut || Ok(())).unwrap();
+        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
         let summary = &payload["instances"][0]["declarationGroups"];
         assert_eq!(summary["totalGroups"], 1);
         assert_eq!(summary["referenceCount"], 3);
@@ -271,7 +308,7 @@ mod tests {
         );
         let mut incomplete = original;
         incomplete["instances"][0]["referenceCount"] = json!(4);
-        assert!(group_declarations(&mut incomplete, &snapshot, &mut || Ok(())).is_err());
+        assert!(group_declarations(&mut incomplete, &snapshot, 0, None, &mut || Ok(())).is_err());
     }
 
     #[test]
@@ -332,7 +369,7 @@ mod tests {
             &mut || Ok(()),
         )
         .unwrap();
-        group_declarations(&mut explained, &snapshot, &mut || Ok(())).unwrap();
+        group_declarations(&mut explained, &snapshot, 0, None, &mut || Ok(())).unwrap();
         let summary = &explained["instances"][0]["declarationGroups"];
         assert_eq!(summary["referenceCount"], 46);
         assert_eq!(summary["totalGroups"], 23);
@@ -354,7 +391,17 @@ mod tests {
             &mut || Ok(()),
         )
         .unwrap();
-        group_declarations(&mut repeat, &snapshot, &mut || Ok(())).unwrap();
+        let mut second = repeat.clone();
+        group_declarations(&mut repeat, &snapshot, 0, None, &mut || Ok(())).unwrap();
         assert_eq!(repeat, explained);
+        assert_eq!(summary["nextOffset"], 20);
+        group_declarations(&mut second, &snapshot, 20, Some(20), &mut || Ok(())).unwrap();
+        let tail = &second["instances"][0]["declarationGroups"];
+        assert_eq!(tail["nextOffset"], Value::Null);
+        assert_eq!(tail["totalGroups"], 23);
+        assert_eq!(tail["omittedReferences"], 40);
+        let names = [summary, tail].into_iter().flat_map(|page| page["groups"].as_array().unwrap())
+            .map(|group| group["declaration"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
     }
 }

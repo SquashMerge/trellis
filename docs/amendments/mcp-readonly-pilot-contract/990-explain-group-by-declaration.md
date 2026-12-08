@@ -43,12 +43,20 @@ Each group reports `referenceCount` and `kindCounts` (`call`, `type`, `import`,
 `reference`) for its instance's destination/layer. Group order is reference count descending, then source range start ascending,
 then syntax ID, with canonical document identity as a final total-order fallback.
 File/unknown buckets follow known source positions on equal counts.
-Each instance returns at most **20** groups. `totalGroups`, `omittedGroups`,
-`referenceCount` and `omittedReferences` always describe the complete instance:
-returned group counts plus `omittedReferences` equal the instance's exact
-`referenceCount`. `limit` still controls evidence samples only (default 5,
-maximum 50), with the existing `omittedEvidence` remainder; it does not limit
-grouped counts. Non-reference declaration evidence contributes no references
+In grouped mode, `offset` (default 0) indexes this order independently in each
+selected instance; it never skips the instance itself. `limit` still bounds
+per-instance evidence samples (default 5, maximum 50) and, when supplied, also
+bounds groups per instance, capped at 20. When omitted, the group limit is 20.
+Each `declarationGroups` includes `offset`, nullable `nextOffset`, `groupLimit`
+(the hard cap of 20), `totalGroups`, `referenceCount`, `omittedGroups` and
+`omittedReferences`. Omission counts include everything outside that page.
+`data.page.total` is the largest `totalGroups` among the selected rows;
+`data.page.nextOffset` continues while any row has more groups. Keep the same
+rule, target, destination and `limit`, and use the returned `evidenceBasis` as
+`expectedBasis` to pin continuation. An offset past `data.page.total` fails with
+`range_too_large`. The original rows, evidence and package descriptors come
+from the default evaluation and are not sliced at a group offset.
+Non-reference declaration evidence contributes no references
 and yields zero groups. A site associated with multiple destinations counts in
 each applicable instance, exactly as in ungrouped rule evidence.
 
@@ -87,6 +95,8 @@ with two calls in one method and one file-level import:
         "kindCounts": {"call":0,"type":0,"import":1,"reference":0}
       }],
       "groupLimit": 20,
+      "offset": 0,
+      "nextOffset": null,
       "totalGroups": 2,
       "omittedGroups": 0,
       "referenceCount": 3,
@@ -110,12 +120,10 @@ failures remain in force. Unsupported `groupBy` values fail `invalid_request`.
 ## Ratification blockers
 
 This proposed amendment records the current implementation, not clearance of
-review. Count/position/identity ordering is implemented. Before ratification,
-add reachable 20-group pages with
-page-concatenation coverage. The desired attribution is the nearest enclosing
+review. Count/position/identity ordering and reachable group pages are implemented.
+The desired attribution is the nearest enclosing
 callable/type/item rather than parameter/local/field owners. The current range
 rule above still describes implementation behavior until that change lands.
 The core-tally/deadline improvement is deferred to [#1593](https://github.com/SquashMerge/trellis/issues/1593)
 and is not a ratification blocker here: very large files may return typed
-`deadline_exceeded`. Full MCP tools/call schema coverage remains outstanding. Update this amendment with the exact closed pagination fields when
-implemented; no unimplemented field is advertised here.
+`deadline_exceeded`. Full MCP tools/call schema coverage remains outstanding.

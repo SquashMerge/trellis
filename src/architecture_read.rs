@@ -345,11 +345,7 @@ impl EvidenceResponse {
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        // A core deliberately retains bounded witnesses, not complete evidence. Replay
-        // the same admitted indexed snapshot for this opt-in read, before any sampling.
-        if kind == "explain" && arguments["groupBy"] == "declaration" {
-            return self.architecture_response_scoped(kind, arguments, parsed, config, check);
-        }
+        let grouped = kind == "explain" && arguments["groupBy"] == "declaration";
         if kind == "endpoints" {
             return Self::endpoints_at(parsed, config, core, check);
         }
@@ -444,6 +440,14 @@ impl EvidenceResponse {
             && let Some((assignment, _, named)) = &assigned
         {
             Self::check_rows_in(&mut payload, assignment, named, check)?;
+        }
+        if grouped {
+            // Keep the default explain authoritative for every non-group field. The
+            // target-only replay cannot, for example, see all package manifest witnesses.
+            let mut pinned = parsed.clone();
+            pinned.pin = Some(core.pin);
+            let mut replay = self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
+            crate::rules::attach_declaration_groups(&mut payload, &mut replay, check)?;
         }
         Ok(payload)
     }
@@ -818,7 +822,16 @@ impl EvidenceResponse {
             check,
         )?;
         if kind == "explain" && arguments["groupBy"] == "declaration" {
-            crate::rules::group_declarations(&mut payload, &snapshot, check)?;
+            let offset = arguments.get("offset").map_or(Ok(0), |value| {
+                crate::mcp::wire::uint(value).context("invalid_request: offset")
+            })?;
+            crate::rules::group_declarations(
+                &mut payload,
+                &snapshot,
+                offset,
+                arguments.get("limit").map(|_| parsed.sample_limit),
+                check,
+            )?;
         }
         if let Some(apps) = apps {
             payload["apps"] = serde_json::Value::Array(apps);

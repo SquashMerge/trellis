@@ -72,10 +72,12 @@
       }
     },
     "groupLimit": { "const": 20 },
+    "offset": { "$ref": "#/$defs/UInt" },
+    "nextOffset": { "anyOf": [{ "$ref": "#/$defs/UInt" }, { "type": "null" }] },
     "totalGroups": { "$ref": "#/$defs/UInt" },
     "omittedGroups": { "$ref": "#/$defs/UInt" },
     "referenceCount": { "$ref": "#/$defs/UInt" },
     "omittedReferences": { "$ref": "#/$defs/UInt" }
   },
-  "required": ["groups", "groupLimit", "totalGroups", "omittedGroups", "referenceCount", "omittedReferences"]
+  "required": ["groups", "groupLimit", "offset", "nextOffset", "totalGroups", "omittedGroups", "referenceCount", "omittedReferences"]
 }
