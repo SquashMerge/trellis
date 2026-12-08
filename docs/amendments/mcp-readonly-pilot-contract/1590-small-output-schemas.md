@@ -3,7 +3,7 @@
 - **Issue:** [#1590](https://github.com/SquashMerge/trellis/issues/1590)
 - **Owner ruling:** each tool advertises a small output envelope by default; the full, closed schemas stay in the code and tests and are documented in the contract; `trellis mcp --full-output-schemas` advertises the full schemas, and there is no schema resource; nothing a tool accepts or returns changes ([ruling](https://github.com/SquashMerge/trellis/issues/1590#issuecomment-7482595092), owner, 2026-12-07)
 - **Date:** 2026-12-07
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1590 ruling of 2026-12-07 (small advertised envelope by default, full schemas behind `--full-output-schemas`, no schema resource). Text reviewed against the implementation at 85cdc2fa (PR #1596), with the supervisor-accepted 6,144-byte budget for `trellis_rules_explain`
 - **Amends:** [Amendment (#836): catalog compaction](../../mcp-readonly-pilot-contract.md#amendment-836-catalog-compaction)
 
 `toolVersion` is **49** (previously 48, #1568), because the catalog changes. That is the one
