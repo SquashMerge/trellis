@@ -6371,9 +6371,9 @@ async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
     gate.await_held(4);
     assert_eq!(workers.live(), 4);
     gate.open();
-    for id in 5..=8 {
-        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
-    }
+    // Drain replies before waiting for the second wave's admission events:
+    // a call holds its active slot through the blocking socket write, and
+    // the first wave's replies need not fit in the socket buffer together.
     let mut answered: Vec<i64> = (0..8)
         .map(|_| {
             let reply = next_reply(&mut reader);
@@ -6381,6 +6381,9 @@ async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
             reply["id"].as_i64().unwrap()
         })
         .collect();
+    for id in 5..=8 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
     answered.sort_unstable();
     assert_eq!(answered, (1..=8).collect::<Vec<_>>());
     drop(reader);
