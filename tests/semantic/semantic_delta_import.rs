@@ -563,6 +563,51 @@ fn inherited_documents_reuse_base_payloads_by_key() {
     assert_eq!(world.payload(pin, "src/b.js").1, selected.batch_id);
 }
 
+/// #1611 over an inherited document: x.js and y.js both define `dup`, a key the base artifact
+/// shares. Renaming `beta` misses x.js's base payload, so the delta keys x.js's payload, which
+/// leaves `dup` out. Deleting y.js then restores `dup` in x.js through S's FULL over the
+/// effective batch: the base's retained shared claims decide x.js's restored keys for either
+/// candidate batch, so the delta's earlier payload is not reused (the in-S oracle checks hits).
+#[test]
+fn an_inherited_document_restores_a_shared_key_without_reusing_its_suppressed_payload() {
+    let world = world_of(
+        &[
+            ("src/b.js", "function beta(){ }\n"),
+            ("src/x.js", "function dup(){ beta(); }\n"),
+            ("src/y.js", "function dup(){ }\n"),
+        ],
+        "javascript",
+    );
+    world.import(&world.full()).unwrap();
+    world.edit(&[("src/b.js", Some("function beta2(){ }\n"))]);
+    let delta = world.delta(&["src/b.js"]);
+    let pin = world.import(&delta).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    let (suppressed, batch) = world.payload(pin, "src/x.js");
+    assert_eq!(batch, selected.batch_id);
+    let dup = |pin| {
+        world
+            .store
+            .semantic_at(pin)
+            .unwrap()
+            .symbols
+            .iter()
+            .any(|row| row.key.symbol == "pkg dup.")
+    };
+    assert!(!dup(pin));
+    world
+        .store
+        .update_semantic_test_hooks_for_tests(|hooks| hooks.full_oracle = true);
+    world.edit(&[("src/y.js", None)]);
+    let head = world.head();
+    assert!(dup(head));
+    assert_ne!(world.payload(head, "src/x.js").0, suppressed);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The equality oracle.
 // ---------------------------------------------------------------------------------------------

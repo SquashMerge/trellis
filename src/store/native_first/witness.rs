@@ -1817,8 +1817,10 @@ pub(crate) fn source_authority(
                 cursor.authority.take().unwrap(),
             )));
         };
-        if shared_key_restorable(db, authority, target.pin, &symbol, cancel)? {
-            return Ok(AuthorityStep::Full(SHARED_KEY_RESTORABLE));
+        match shared_key_restorable(db, authority, target.pin, &symbol, cancel)? {
+            Some(true) => return Ok(AuthorityStep::Full(SHARED_KEY_RESTORABLE)),
+            Some(false) => {}
+            None => return Ok(AuthorityStep::Full(SHARED_KEY_CHECK_BOUND)),
         }
         cursor.shared_symbol = symbol;
         return Ok(AuthorityStep::Progress);
@@ -1862,24 +1864,37 @@ pub(crate) fn source_authority(
 /// The fallback reason of a witness that declines because FULL would restore a shared key.
 pub(crate) const SHARED_KEY_RESTORABLE: &str = "shared_key_restorable";
 
+/// The fallback reason of a witness that declines because one shared symbol has more retained
+/// claims than one bounded step decides (#620): FULL decides it instead.
+pub(crate) const SHARED_KEY_CHECK_BOUND: &str = "shared_key_check_bound";
+
+/// The most retained claims of one shared symbol that one authority step reads, each with two
+/// keyed version reads.
+const SHARED_KEY_CHECK_CLAIMS: usize = 64;
+
 /// Whether a key of `symbol` that the original artifact shared (#1602) has exactly one claim
 /// left at the destination (#1611): the retained claims of its shared keys, kept only where
 /// the claim's document has the captured bytes at `destination`, decide it by #1602's rule.
+/// `None` when the symbol has more claims than [`SHARED_KEY_CHECK_CLAIMS`].
 fn shared_key_restorable(
     db: &Connection,
     authority: &SourceAuthority,
     destination: IndexPin,
     symbol: &str,
     cancel: &CancelFlag,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let rows: Vec<(String, String, String)> = db
         .prepare_cached(
-            "SELECT scope,language,path FROM semantic_raw_shared_keys WHERE capture_id=?1 AND symbol=?2",
+            "SELECT scope,language,path FROM semantic_raw_shared_keys WHERE capture_id=?1 AND symbol=?2 LIMIT ?3",
         )?
-        .query_map(params![authority.capture_id, symbol], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(
+            params![authority.capture_id, symbol, SHARED_KEY_CHECK_CLAIMS as i64 + 1],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
         .collect::<rusqlite::Result<_>>()?;
+    if rows.len() > SHARED_KEY_CHECK_CLAIMS {
+        return Ok(None);
+    }
     let mut kept = Vec::with_capacity(rows.len());
     for (scope, language, path) in rows {
         check_cancel(cancel)?;
@@ -1897,7 +1912,7 @@ fn shared_key_restorable(
             kept.push((scope, key.language, key.path));
         }
     }
-    Ok(restores_a_key(symbol, &kept))
+    Ok(Some(restores_a_key(symbol, &kept)))
 }
 
 /// #1602's rule over the claims a destination keeps of a key the original shared, one

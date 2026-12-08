@@ -287,7 +287,9 @@ pub(super) const SHARED_SYMBOL_KEY: &str = "duplicate_symbol_key";
 
 /// Whether `doc` reports a captured join diagnostic at a rejoin's destination: any the captured
 /// join gave it, except a shared key's, which the destination's own join decides over the
-/// claims it keeps (#1611). On a shared pin both joins are one.
+/// claims it keeps (#1611). On a shared pin both joins are one. A witnessed settlement carries
+/// the original's stored flag as an empty code set: the witness declined every restore
+/// (#1611), so that flag stands as it is.
 pub(super) fn reports_captured_diagnostic(
     captured: &BTreeMap<native::DocumentKey, BTreeSet<String>>,
     destination: &BTreeMap<native::DocumentKey, BTreeSet<String>>,
@@ -295,7 +297,7 @@ pub(super) fn reports_captured_diagnostic(
 ) -> bool {
     captured
         .get(doc)
-        .is_some_and(|codes| codes.iter().any(|code| code != SHARED_SYMBOL_KEY))
+        .is_some_and(|codes| codes.is_empty() || codes.iter().any(|code| code != SHARED_SYMBOL_KEY))
         || destination
             .get(doc)
             .is_some_and(|codes| codes.contains(SHARED_SYMBOL_KEY))

@@ -425,7 +425,9 @@ pub(in crate::store) fn payload_key(
 
 /// The keys of `symbols`, a document's published symbol rows, that the batch's original
 /// artifact shared (#1602) and a rejoin restored (#1611), each as its canonical key, sorted.
-/// Empty for every import: a shared key publishes no row there.
+/// Empty for every import: a shared key publishes no row there. A delta's inherited document
+/// takes its claims from its base's artifact (#1416), so the base's retained shared claims
+/// decide it whichever of the two batches keys the payload.
 pub(in crate::store) fn restored_shared_keys<'s>(
     db: &Connection,
     batch: i64,
@@ -436,7 +438,10 @@ pub(in crate::store) fn restored_shared_keys<'s>(
     let shared: BTreeSet<String> = db
         .prepare_cached(
             "SELECT k.symbol FROM semantic_raw_captures c JOIN semantic_raw_shared_keys k \
-             ON k.capture_id=c.capture_id AND k.language=?2 AND k.path=?3 WHERE c.batch_id=?1",
+             ON k.capture_id=c.capture_id AND k.language=?2 AND k.path=?3 WHERE c.batch_id=\
+             CASE WHEN EXISTS(SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=?1 \
+             AND i.language=?2 AND i.path=?3) THEN (SELECT base_batch_id FROM semantic_raw_batches \
+             WHERE batch_id=?1) ELSE ?1 END",
         )?
         .query_map(params![batch, language, path], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;

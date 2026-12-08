@@ -2451,6 +2451,15 @@ fn target_symbol(world: &World, pin: IndexPin) -> Option<trellis::semantic_recor
 /// Publishes native N after `change`, checks that the key is still left out while S is
 /// pending, then runs S and returns its work counts and the published pin.
 fn change_then_catch_up(world: &World, change: impl FnOnce(&Path)) -> (Value, IndexPin) {
+    catch_up_after(world, change, true)
+}
+
+/// [`change_then_catch_up`], checking B's pending evidence only when `pending_left_out`.
+fn catch_up_after(
+    world: &World,
+    change: impl FnOnce(&Path),
+    pending_left_out: bool,
+) -> (Value, IndexPin) {
     let counts = world._state.path().join("work-counts.json");
     let _ = fs::remove_file(&counts);
     world.work_counts(&counts);
@@ -2475,19 +2484,21 @@ fn change_then_catch_up(world: &World, change: impl FnOnce(&Path)) -> (Value, In
         .unwrap();
     drop(leader);
     // Nothing early (#1611): until S publishes, B's projected evidence still leaves it out.
-    let (_, pending) = world
-        .store
-        .projected_semantic_document_at(native, &producer, &b)
-        .unwrap()
-        .unwrap();
-    let pending = pending.unwrap();
-    assert!(!pending.coverage.is_empty());
-    assert!(
-        pending
-            .symbols
-            .iter()
-            .all(|row| row.key.symbol != "pkg target.")
-    );
+    if pending_left_out {
+        let (_, pending) = world
+            .store
+            .projected_semantic_document_at(native, &producer, &b)
+            .unwrap()
+            .unwrap();
+        let pending = pending.unwrap();
+        assert!(!pending.coverage.is_empty());
+        assert!(
+            pending
+                .symbols
+                .iter()
+                .all(|row| row.key.symbol != "pkg target.")
+        );
+    }
     let semantic = world
         .store
         .catch_up_semantic_for_tests(&world.cancel)
@@ -2558,6 +2569,68 @@ fn a_shared_key_is_restored_once_a_deletion_or_an_edit_leaves_one_claim() {
         // Original evidence at a destination whose producer documents changed (rule 2).
         assert_eq!(provenance.freshness, Freshness::PossiblyStale);
     }
+}
+
+/// #1611: once C returns byte for byte, the key is shared again. The witness no longer declines,
+/// and B's restored payload from the previous S is not copied: B settles from the original,
+/// so it keeps its original captured diagnostic and leaves the key out, as FULL does (the in-S
+/// oracle compares them).
+#[test]
+fn a_restored_key_is_left_out_again_once_its_other_claim_returns() {
+    let world = shared_target_world(&[], &[17]);
+    let original = fs::read(world.root.join("src/C.js")).unwrap();
+    let (_, restored) = change_then_catch_up(&world, |root| {
+        fs::remove_file(root.join("src/C.js")).unwrap();
+    });
+    assert!(target_symbol(&world, restored).is_some());
+    // B's labelled older basis is the restoring S until this S publishes.
+    let (work, pin) = catch_up_after(
+        &world,
+        |root| fs::write(root.join("src/C.js"), &original).unwrap(),
+        false,
+    );
+    assert_eq!(work["witnessedRejoins"], 1, "{work}");
+    assert_eq!(work["fallbackReasons"], json!([]), "{work}");
+    let copied: Vec<_> = work["copiedDocuments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|document| document["path"].as_str().unwrap())
+        .collect();
+    assert!(!copied.contains(&"src/B.js"), "{work}");
+    assert!(target_symbol(&world, pin).is_none());
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    for path in ["src/B.js", "src/C.js"] {
+        let row = snapshot
+            .coverage
+            .iter()
+            .find(|row| row.document_path == path)
+            .unwrap();
+        assert!(
+            row.reasons.as_ref().is_some_and(|r| r.captured_diagnostics),
+            "{row:?}"
+        );
+    }
+}
+
+/// #1611 under #620's bounded units: the witness reads at most a bounded number of one shared
+/// symbol's claims in one step. A key with more claims declines to FULL with
+/// `shared_key_check_bound`, which decides it (here it stays shared).
+#[test]
+fn a_shared_key_with_too_many_claims_for_one_step_declines_to_full() {
+    let extra: Vec<String> = (0..65).map(|n| format!("src/D{n}.js")).collect();
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let world = shared_target_world(&extra, &[17]);
+    let (work, pin) = change_then_catch_up(&world, |root| {
+        fs::remove_file(root.join("src/C.js")).unwrap();
+    });
+    assert_eq!(work["witnessedRejoins"], 0, "{work}");
+    assert_eq!(
+        work["fallbackReasons"],
+        json!(["shared_key_check_bound"]),
+        "{work}"
+    );
+    assert!(target_symbol(&world, pin).is_none());
 }
 
 /// #1611: a key still shared at the destination stays left out, and the witnessed route keeps
