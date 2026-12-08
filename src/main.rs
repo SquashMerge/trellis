@@ -435,6 +435,9 @@ struct WorkspaceArgs {
 struct McpArgs {
     #[command(flatten)]
     workspace: WorkspaceArgs,
+    /// Select the MCP tool catalog. Use `all` to enable bounded snapshot file-range reads.
+    #[arg(long, value_enum, default_value = "default")]
+    tools: trellis::mcp::catalog::ToolSet,
     /// Advertise each tool's full, closed output schema in `tools/list`, for clients that
     /// validate or generate code from it. By default each tool advertises a small, open
     /// envelope, because code-mode clients put output schemas in model context.
@@ -793,7 +796,7 @@ async fn main() -> Result<()> {
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
             let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Mcp);
-            let relayed = client::relay_stdio(stream, &identity, schemas, |deadline| {
+            let relayed = client::relay_stdio(stream, &identity, schemas, args.tools, |deadline| {
                 client::connect_or_start_until(&socket, start_daemon, deadline)
             });
             #[cfg(feature = "test-support")]

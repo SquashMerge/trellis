@@ -7694,18 +7694,20 @@ struct McpSession {
     release: std::sync::mpsc::SyncSender<()>,
     next_id: i64,
     pairs: Vec<Value>,
+    tool_set: trellis::mcp::catalog::ToolSet,
 }
 
 impl McpSession {
     fn start(world: &World, session: u64) -> Self {
-        Self::start_with_readiness(world, session, false)
+        Self::start_with_readiness(world, session, false, Default::default())
     }
 
-    fn start_settled(world: &World, session: u64) -> Self {
-        Self::start_with_readiness(world, session, true)
-    }
-
-    fn start_with_readiness(world: &World, session: u64, settled: bool) -> Self {
+    fn start_with_readiness(
+        world: &World,
+        session: u64,
+        settled: bool,
+        tool_set: trellis::mcp::catalog::ToolSet,
+    ) -> Self {
         use std::io::Write;
         use trellis::daemon::registry::CheckoutRegistry;
         let identity = WorkspaceIdentity::discover(Some(&world.root), &world.root)
@@ -7735,6 +7737,7 @@ impl McpSession {
             .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
             .unwrap();
         let workspace = trellis::mcp::OpenedWorkspace::new(identity)
+            .with_tool_set(tool_set)
             .with_call_workers_for_tests(Default::default());
         let handle = tokio::runtime::Handle::current();
         let thread = std::thread::spawn(move || {
@@ -7749,6 +7752,7 @@ impl McpSession {
             release,
             next_id: 1,
             pairs: vec![],
+            tool_set,
         };
         writeln!(
             mcp.client,
@@ -7823,8 +7827,10 @@ impl McpSession {
         assert_eq!(reply["id"], self.next_id);
         let catalog = reply["result"]["tools"].clone();
         // #1590: by default `tools/list` advertises each tool's small output envelope.
-        let expected: Value =
-            serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
+        let expected = json!(trellis::mcp::catalog::advertised(
+            trellis::mcp::catalog::OutputSchemas::Envelope,
+            self.tool_set
+        ));
         assert_eq!(
             catalog, expected,
             "advertised catalog differs from validated schemas"
@@ -7854,8 +7860,11 @@ const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.j
 for (const {name, structuredContent} of JSON.parse(readFileSync(0, 'utf8'))) {
     const validate = ajv.compile(catalog.find(tool => tool.name === name).outputSchema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)} structuredContent=${JSON.stringify(structuredContent)}`);
-    const envelope = ajv.compile(envelopes.find(tool => tool.name === name).outputSchema);
-    if (!envelope(structuredContent)) throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
+    const envelopeSchema = envelopes.find(tool => tool.name === name)?.outputSchema;
+    if (envelopeSchema) {
+        const envelope = ajv.compile(envelopeSchema);
+        if (!envelope(structuredContent)) throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
+    }
     const missingVersion = {...structuredContent};
     delete missingVersion.schemaVersion;
     if (validate(missingVersion)) throw Error(`${name}: validator accepted missing schemaVersion`);
@@ -8252,7 +8261,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 49);
+    assert_eq!(describe["data"]["toolVersion"], 50);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -10306,7 +10315,12 @@ forbid = [{{ calls = "helper" }}]
         )
         .unwrap();
         let ids = declaration_ids(&world);
-        let mut mcp = McpSession::start_settled(&world, 599);
+        let mut mcp = McpSession::start_with_readiness(
+            &world,
+            599,
+            true,
+            trellis::mcp::catalog::ToolSet::All,
+        );
         let catalog = mcp.catalog();
         // Startup may republish/rejoin. Use its settled head, and prove the real import
         // survived rather than silently exercising a syntax-only replacement.

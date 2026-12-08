@@ -29,6 +29,7 @@ pub struct OpenedWorkspace {
     call_deadline: std::time::Duration,
     /// What this connection's `tools/list` advertises (#1590).
     output_schemas: catalog::OutputSchemas,
+    tool_set: catalog::ToolSet,
     #[cfg(feature = "test-support")]
     hooks: TransportHooksForTests,
     /// A fixture's call-worker budget, in place of the process-wide one.
@@ -115,6 +116,7 @@ impl OpenedWorkspace {
             label,
             call_deadline: CALL_DEADLINE,
             output_schemas: catalog::OutputSchemas::default(),
+            tool_set: catalog::ToolSet::default(),
             #[cfg(feature = "test-support")]
             hooks: TransportHooksForTests::default(),
             #[cfg(feature = "test-support")]
@@ -125,6 +127,11 @@ impl OpenedWorkspace {
     /// `trellis mcp --full-output-schemas`, else the small envelopes (#1590).
     pub fn with_output_schemas(mut self, schemas: catalog::OutputSchemas) -> Self {
         self.output_schemas = schemas;
+        self
+    }
+
+    pub fn with_tool_set(mut self, tool_set: catalog::ToolSet) -> Self {
+        self.tool_set = tool_set;
         self
     }
     /// Count this connection's call workers against `budget`, which only the
@@ -2274,6 +2281,7 @@ impl<W: std::io::Write> Connection<W> {
                         frame,
                         relay,
                         accepted,
+                        self.workspace.tool_set,
                         &mut self.session,
                         &mut self.arrivals,
                     ) {
@@ -2339,6 +2347,7 @@ impl<W: std::io::Write> Connection<W> {
                         frame,
                         relay,
                         accepted,
+                        self.workspace.tool_set,
                         &mut self.session,
                         &mut self.arrivals,
                     ) {
@@ -2886,7 +2895,11 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::PromptList => architecture::list(modern),
                         session::Action::EventsList => events::list(),
                         session::Action::Skills(method) => skills::answer(*method),
-                        _ => catalog::list(modern, self.workspace.output_schemas),
+                        _ => catalog::list(
+                            modern,
+                            self.workspace.output_schemas,
+                            self.workspace.tool_set,
+                        ),
                     })
                 }
             };
@@ -3086,6 +3099,7 @@ fn receive(
     frame: wire::Frame,
     relay: Option<u64>,
     accepted: std::time::Instant,
+    tool_set: catalog::ToolSet,
     session: &mut session::Session,
     outcomes: &mut std::collections::VecDeque<impl_receive::Outcome>,
 ) -> bool {
@@ -3099,7 +3113,7 @@ fn receive(
             session.eof();
             return true;
         }
-        Ok(Some(request)) => match session.accept(request, catalog::known) {
+        Ok(Some(request)) => match session.accept(request, |name| tool_set.allows(name)) {
             session::Event::Error(error) => {
                 outcomes.push_back(impl_receive::Outcome::Error(error, relay))
             }
@@ -3128,7 +3142,11 @@ mod w1_error_tests {
         let error = anyhow::Error::new(crate::store::topology::StorageBusy);
         let code = super::mcp_read_error(&error);
         assert_eq!(code, "deadline_exceeded");
-        let catalog = super::catalog::list(true, super::catalog::OutputSchemas::Full);
+        let catalog = super::catalog::list(
+            true,
+            super::catalog::OutputSchemas::Full,
+            Default::default(),
+        );
         let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
             ["properties"]["code"]["enum"]
             .as_array()
@@ -3148,7 +3166,11 @@ mod w1_error_tests {
         let error = anyhow::Error::new(rebuild).context("selected read");
         let code = super::mcp_read_error(&error);
         assert_eq!(code, "rebuild_in_progress");
-        let catalog = super::catalog::list(true, super::catalog::OutputSchemas::Full);
+        let catalog = super::catalog::list(
+            true,
+            super::catalog::OutputSchemas::Full,
+            Default::default(),
+        );
         let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
             ["properties"]["code"]["enum"]
             .as_array()
@@ -3157,6 +3179,40 @@ mod w1_error_tests {
         let resolved = super::tools::failure(&serde_json::json!(1), code);
         assert_eq!(resolved["error"]["retryable"], true);
         assert!(!crate::store::cli_read_retryable_contention(&error));
+    }
+}
+
+#[cfg(test)]
+mod tool_set_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn default_daemon_refuses_source_call_before_dispatch() {
+        let mut session = session::Session::new();
+        let mut outcomes = std::collections::VecDeque::new();
+        let frame = wire::Frame::Line(
+            serde_json::to_vec(&json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"trellis_read_source",
+                    "arguments":{"schemaVersion":1,"path":"a.rs","startLine":1,"endLine":1},
+                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities":{}}}
+            }))
+            .unwrap(),
+        );
+        receive(
+            frame,
+            None,
+            std::time::Instant::now(),
+            catalog::ToolSet::Default,
+            &mut session,
+            &mut outcomes,
+        );
+        let Some(impl_receive::Outcome::Error(error, None)) = outcomes.pop_front() else {
+            panic!("disabled source tool reached dispatch");
+        };
+        assert_eq!(error.response()["error"]["code"], -32602);
     }
 }
 

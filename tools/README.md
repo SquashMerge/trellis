@@ -71,9 +71,10 @@ changes. Only its usage message still says `scripts/heavy_run.sh`.
 
 ## MCP catalog fixture
 
-`tests/fixtures/mcp/catalog.json` is the reviewed golden of the MCP tool catalog with its full
-output schemas (`entries()` in `src/mcp/catalog.rs`, what `trellis mcp --full-output-schemas`
-advertises). `tests/fixtures/mcp/catalog-envelope.json` is the golden of the default catalog,
+`tests/fixtures/mcp/catalog.json` is the reviewed golden of the opt-in catalog with its full
+output schemas (`entries()` in `src/mcp/catalog.rs`, advertised by
+`trellis mcp --tools all --full-output-schemas`). `tests/fixtures/mcp/catalog-envelope.json`
+is the golden of the default catalog,
 where each output schema is its small envelope (#1590). Don't edit them by hand or patch code
 to print them. After a catalog change, or to settle a merge conflict in a fixture, take either
 side and run:

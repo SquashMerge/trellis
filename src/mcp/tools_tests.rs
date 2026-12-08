@@ -315,6 +315,16 @@ fn find_and_inspect_boundaries() {
         }
     }
     let n = "trellis_declaration";
+    for (include_body, expected) in [
+        (json!(true), Ok(())),
+        (json!(false), Ok(())),
+        (Value::Null, Err("invalid_request")),
+        (json!("true"), Err("invalid_request")),
+    ] {
+        let mut args = good(n);
+        args["includeBody"] = include_body;
+        assert_eq!(validate(n, Some(&args)), expected);
+    }
     for view in [
         "incoming_calls",
         "call_paths",
@@ -495,7 +505,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":49,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":50,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},

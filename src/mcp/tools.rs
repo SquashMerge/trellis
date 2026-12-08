@@ -221,6 +221,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "schemaVersion",
             "symbolId",
             "lookupKey",
+            "includeBody",
             "expectedBasis",
             "workspace",
         ],
@@ -852,6 +853,11 @@ fn one_selector(o: &Args, r: &Reject) -> Result<(), Rejection> {
     selector(o).map_err(|field| r.bad(field))
 }
 fn declaration_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if o.get("includeBody")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(r.bad("includeBody"));
+    }
     one_selector(o, r)
 }
 /// `trellis_outgoing_calls` and `trellis_incoming_calls`.
@@ -892,7 +898,7 @@ fn source_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if start == 0 || end == 0 || end < start {
         return Err(r.bad("endLine"));
     }
-    if end - start >= 200 {
+    if end - start >= crate::store::mcp_read::SOURCE_LINES {
         return Err(Rejection {
             code: "range_too_large",
             message: None,

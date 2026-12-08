@@ -351,16 +351,21 @@ Agents reach Trellis through `trellis mcp`, a stdio MCP server that the agent cl
 `trellis install` writes that configuration for the supported clients; the
 [quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp) shows it by hand.
 
-The catalog, in `src/mcp/`, is:
+The default catalog, in `src/mcp/`, is:
 
 - **Workspace and symbols:** `trellis_workspace_describe`, `trellis_find_symbols`,
-  `trellis_search_symbols`, `trellis_declaration`, `trellis_read_source`.
+  `trellis_search_symbols`, `trellis_declaration`.
 - **Calls and references:** `trellis_outgoing_calls`, `trellis_incoming_calls`,
   `trellis_call_graph`, `trellis_references`, `trellis_endpoints`.
 - **Architecture rules:** `trellis_rules_check`, `trellis_rules_explain`,
   `trellis_rules_diff`, `trellis_rules_for`, and the `trellis_propose_rules` prompt.
 - **Viewer:** `trellis_show` asks the open viewers of a checkout to display a sequence, class
   or source line. It changes only what they display.
+
+Use Trellis for navigation and evidence and the agent's own file reader to open paths and lines.
+`trellis_declaration` can also return a bounded snapshot excerpt with `includeBody:true`.
+Clients without file access can enable explicit cached range reads (`trellis_read_source`)
+with `trellis mcp --tools all`.
 
 Every tool reads one selected, validated snapshot and reports its basis, and each item
 reports its tier and freshness. Results carry semantic evidence where it is fresh. No tool
