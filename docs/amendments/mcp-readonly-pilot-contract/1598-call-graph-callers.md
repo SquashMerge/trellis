@@ -3,7 +3,7 @@
 - **Issue:** [#1598](https://github.com/SquashMerge/trellis/issues/1598)
 - **Owner ruling:** The [2026-12-08 ruling](https://github.com/SquashMerge/trellis/issues/1598#issue-6861035857) adds transitive caller graphs to `trellis_call_graph`.
 - **Date:** 2026-12-08
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08): it implements the owner's #1598 ruling. Text cleared by Prime2 at 7e5e2b05 (PR #1616)
 - **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40)
 
 `toolVersion` is **51** (previously 49, [#1590](1590-small-output-schemas.md); #1597 takes 50).
