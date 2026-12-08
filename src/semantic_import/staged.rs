@@ -335,7 +335,9 @@ impl JoinCtx<'_> {
     }
 }
 
-/// Contract `Symbol.key`: a conflicting duplicate key in one producer artifact invalidates it.
+/// Contract `Symbol.key`: a key is unique per namespace in one producer artifact. The join
+/// leaves out the rows of a key the producer shares (#1602), so a duplicate here is a broken
+/// closure invariant, reported typed.
 const DUPLICATE_SYMBOL_KEY: &str = "duplicate semantic symbol key";
 
 /// Rows between output-bytes checks.
@@ -2636,9 +2638,8 @@ impl StagedJoin<'_> {
             ),
         ] {
             if count(sql)? != 0 {
-                // A producer that gives one global symbol information in two documents of an
-                // artifact (rust-analyzer does across Cargo targets) is an invalid artifact,
-                // reported typed like any other, not an internal error.
+                // The join leaves out every key a producer shares (#1602), so this guards
+                // that invariant; it stays a typed artifact failure, never a partial result.
                 if message == DUPLICATE_SYMBOL_KEY {
                     return Err(ScipCaptureError::InvalidArtifact(message.into()).into());
                 }

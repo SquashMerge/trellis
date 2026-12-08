@@ -2203,29 +2203,28 @@ fn competing_definitions_across_artifacts_stay_ambiguous() {
     assert!(reference.declared_target.is_none());
 }
 
+/// #1602: two symbol informations of one document giving one key with different fields name
+/// no one symbol. Only that key's rows are left out; the document is `partial` and the rest
+/// imports, and the use of the key still resolves through its definition.
 #[test]
-fn duplicate_symbol_key_within_one_artifact_is_rejected_typed() {
+fn conflicting_symbol_informations_of_one_key_leave_out_only_that_key() {
     let world = definitions_world();
     let (a, b) = definitions_docs();
     let b = b.symbol("pkg target.", 12, &[]);
     let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![a, b])]);
-    let error = world
-        .join_with(
-            &descriptor,
-            &BatchLimits::PRODUCTION,
-            DestinationMutations::default(),
-        )
-        .map(|_| ())
-        .unwrap_err();
-    // A producer artifact error, typed (#394: rust-analyzer gives `crate/` and `main().` to
-    // every Cargo target), not an internal one.
-    assert_eq!(
-        error.downcast_ref::<ScipCaptureError>(),
-        Some(&ScipCaptureError::InvalidArtifact(
-            "duplicate semantic symbol key".into()
-        )),
-        "{error:#}"
+    let staged = assert_shared_key_left_out(
+        &world,
+        &descriptor,
+        "one document",
+        "pkg target.",
+        &[],
+        &["src/B.js"],
     );
+    assert_eq!(
+        symbol_scopes(&staged, "pkg run."),
+        [("Global".to_owned(), None)]
+    );
+    assert_eq!(target_reference(&staged).resolution, Resolution::Resolved);
 }
 
 #[test]
@@ -13859,43 +13858,55 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     assert_eq!(EvidenceResponse::take_incoming_rows_fetched_for_tests(), 2);
 }
 
-/// Asserts the batch join rejects `descriptor` as a duplicate key, typed, that contract
-/// validation rejects the in-memory oracle's rows alike, and that nothing is published.
-fn assert_duplicate_key_rejected(world: &World, descriptor: &(PathBuf, String), case: &str) {
-    let head = world.store.index_baseline().unwrap();
-    let error = world
-        .join_with(
-            descriptor,
-            &BatchLimits::PRODUCTION,
-            DestinationMutations::default(),
-        )
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<ScipCaptureError>(),
-        Some(&ScipCaptureError::InvalidArtifact(
-            "duplicate semantic symbol key".into()
-        )),
-        "{case}: {error:#}"
-    );
-    // The in-memory oracle builds the same rows; contract validation rejects them.
-    let memory = world.memory_publication(descriptor, DestinationMutations::default());
-    let invalid = world
-        .full_validation(descriptor, DestinationMutations::default(), &memory)
-        .unwrap_err();
-    assert!(
-        format!("{invalid:#}").contains("duplicate semantic symbol key"),
-        "{case}: {invalid:#}"
-    );
-    assert_nothing_published(world, head);
+/// Asserts that the batch join of `descriptor` leaves out the rows of the shared key `symbol`
+/// but keeps `kept` (its `symbol_scopes`), that each document of `partial` is `partial` with a
+/// captured diagnostic and no other is, that the in-memory oracle and contract validation agree,
+/// and that the batch publishes (#1602). Returns the staged publication.
+fn assert_shared_key_left_out(
+    world: &World,
+    descriptor: &(PathBuf, String),
+    case: &str,
+    symbol: &str,
+    kept: &[(String, Option<String>)],
+    partial: &[&str],
+) -> SemanticPublication {
+    let limits = BatchLimits::PRODUCTION;
+    let (mut admitted, _, _) = world
+        .join_with(descriptor, &limits, DestinationMutations::default())
+        .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+    let staged = testing::staged_publication(&mut admitted).unwrap();
+    drop(admitted);
+    let memory = world
+        .memory_rejoin_with(descriptor, DestinationMutations::default(), &limits)
+        .unwrap()
+        .publication;
+    assert_same_publication(&staged, &memory, case);
+    world
+        .full_validation(descriptor, DestinationMutations::default(), &staged)
+        .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+    assert_eq!(symbol_scopes(&staged, symbol), kept, "{case}");
+    for coverage in &staged.coverage {
+        let diagnosed = coverage
+            .reasons
+            .as_ref()
+            .is_some_and(|reasons| reasons.captured_diagnostics);
+        assert_eq!(
+            diagnosed,
+            partial.contains(&coverage.document_path.as_str()),
+            "{case}: {coverage:?}"
+        );
+    }
+    world
+        .publish(descriptor)
+        .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+    staged
 }
 
-/// A key is unique per Cargo target (#394): a second document of one target giving the same
-/// key, or a document without a determined target giving a key some target has, still
-/// rejects the artifact typed.
+/// A key is unique per Cargo target (#394). A second document of one target giving the same
+/// key, or a document without a determined target giving a key some target has, shares the key
+/// (#1602): only the rows of that namespace's key are left out, and the artifact imports.
 #[test]
-fn real_rust_analyzer_duplicate_keys_within_a_target_or_against_a_global_key_reject() {
-    let world = rust_targets_world();
+fn real_rust_analyzer_duplicate_keys_within_a_target_or_against_a_global_key_are_left_out() {
     let index = scip::types::Index::parse_from_bytes(&rust_targets_documents()).unwrap();
     let library_run = index
         .documents
@@ -13904,19 +13915,38 @@ fn real_rust_analyzer_duplicate_keys_within_a_target_or_against_a_global_key_rej
         .and_then(|d| d.symbols.iter().find(|s| s.symbol == RA_RUN))
         .cloned()
         .unwrap();
-    for (case, path) in [
-        // src/util.rs is in the library target, which already has `run()`.
-        ("same target", "src/util.rs"),
+    let other = ("Target".to_owned(), Some("tests/other.rs".to_owned()));
+    for (case, path, kept, partial) in [
+        // src/util.rs is in the library target, which already has `run()`; the `run()` of
+        // tests/other.rs is another target's and stays.
+        (
+            "same target",
+            "src/util.rs",
+            vec![other],
+            &["src/lib.rs", "src/util.rs"][..],
+        ),
         // tests/common/mod.rs has no target: its global `run()` meets two targets' keys.
-        ("global against target", "tests/common/mod.rs"),
+        (
+            "global against target",
+            "tests/common/mod.rs",
+            vec![],
+            &["src/lib.rs", "tests/common/mod.rs", "tests/other.rs"][..],
+        ),
     ] {
+        let world = rust_targets_world();
         let edit = |document: &mut scip::types::Document| {
             if document.relative_path == path {
                 document.symbols.push(library_run.clone());
             }
         };
         let descriptor = rust_targets_batch(&world, Some(&edit));
-        assert_duplicate_key_rejected(&world, &descriptor, case);
+        let staged = assert_shared_key_left_out(&world, &descriptor, case, RA_RUN, &kept, partial);
+        // Uses still resolve through the definitions.
+        assert_eq!(
+            use_resolution(&staged, "tests/it.rs", "run").0,
+            Resolution::Resolved,
+            "{case}"
+        );
     }
 }
 
@@ -13951,7 +13981,6 @@ fn rust_shared_keys_batch(world: &World) -> (PathBuf, String) {
 /// in-memory oracle and publication agree.
 #[test]
 fn real_rust_analyzer_key_shared_by_documents_without_a_target_imports_the_rest() {
-    use trellis::semantic_evidence::CoverageState;
     let world = world(|root| {
         copy_tree(
             &Path::new(RUST_ANALYZER_SHARED_KEYS).join("workspace"),
@@ -13959,12 +13988,14 @@ fn real_rust_analyzer_key_shared_by_documents_without_a_target_imports_the_rest(
         )
     });
     let descriptor = rust_shared_keys_batch(&world);
-    let staged =
-        rust_analyzer_publications(&world, &descriptor, &BatchLimits::PRODUCTION, "shared");
-    world
-        .full_validation(&descriptor, DestinationMutations::default(), &staged)
-        .unwrap();
-    assert!(symbol_scopes(&staged, SHARED_CRATE).is_empty());
+    let staged = assert_shared_key_left_out(
+        &world,
+        &descriptor,
+        "shared",
+        SHARED_CRATE,
+        &[],
+        &["src/lib.rs", "tests/first.rs", "tests/second.rs"],
+    );
     let global = [("Global".to_owned(), None)];
     assert_eq!(
         symbol_scopes(&staged, "rust-analyzer cargo fixture 0.1.0 run()."),
@@ -13974,25 +14005,6 @@ fn real_rust_analyzer_key_shared_by_documents_without_a_target_imports_the_rest(
         symbol_scopes(&staged, "rust-analyzer cargo fixture 0.1.0 inner/value()."),
         global
     );
-    for path in ["src/lib.rs", "tests/first.rs", "tests/second.rs"] {
-        let coverage = coverage_of(&staged, path);
-        assert_eq!(coverage.state, CoverageState::Partial, "{path}");
-        assert!(
-            coverage
-                .reasons
-                .as_ref()
-                .is_some_and(|reasons| reasons.captured_diagnostics),
-            "{path}: {coverage:?}"
-        );
-    }
-    let inner = coverage_of(&staged, "src/inner.rs");
-    assert!(
-        inner
-            .reasons
-            .as_ref()
-            .is_none_or(|reasons| !reasons.captured_diagnostics),
-        "{inner:?}"
-    );
     // Uses still resolve through the definitions: the test crates' `fixture::run()` calls.
     for path in ["tests/first.rs", "tests/second.rs"] {
         assert_eq!(
@@ -14000,28 +14012,6 @@ fn real_rust_analyzer_key_shared_by_documents_without_a_target_imports_the_rest(
             (Resolution::Resolved, Some("src/lib.rs".to_owned()))
         );
     }
-    let (pin, _, _) = world.publish(&descriptor).unwrap();
-    let published = world.store.semantic_at(pin).unwrap();
-    assert!(
-        published
-            .symbols
-            .iter()
-            .all(|row| row.key.symbol != SHARED_CRATE)
-    );
-    assert!(
-        published
-            .symbols
-            .iter()
-            .any(|row| row.key.symbol == "rust-analyzer cargo fixture 0.1.0 run().")
-    );
-    assert_eq!(
-        published
-            .coverage
-            .iter()
-            .filter(|row| row.state == CoverageState::Partial)
-            .count(),
-        3
-    );
 }
 
 // Real rust-analyzer 1.98.1 output for the two-package workspace in

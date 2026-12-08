@@ -210,6 +210,11 @@ pub(super) trait GlobalJoinReads {
     /// The Cargo targets in which `symbol` is present, as `(crate root, library package)`
     /// (#394).
     fn defining_targets(&self, symbol: &str) -> Result<Vec<ClaimTarget>>;
+    /// Whether the key `key` that the symbol information `claim` defines is shared (#1602):
+    /// another symbol information of the claim's artifact defines the same key, or the key is
+    /// global or target-scoped and the artifact gives its symbol both a global key and another
+    /// key. A shared key names no one symbol, so none of its symbol rows is emitted.
+    fn shared_information_key(&self, claim: &CapturedClaim, key: &ScopedKey) -> Result<bool>;
     fn source_methods(
         &self,
         document: &native::DocumentKey,
@@ -325,6 +330,8 @@ pub(super) trait JoinIndex: DocumentJoinState {
         symbol: &str,
         method: &MethodSummary,
     ) -> Result<()>;
+    /// Counts one symbol information of `artifact` defining `key` (#1602).
+    fn put_information(&mut self, artifact: &str, key: &ScopedKey) -> Result<()>;
 }
 
 /// The Cargo target of a claim's document: its crate root and, for a library, its package
@@ -351,6 +358,11 @@ pub(super) trait GlobalDiscoverySink {
         common_compatible: bool,
         callable: TargetCallable,
     ) -> Result<()>;
+    /// One symbol information of `artifact` defining `key` (#1602). A sink whose reads count
+    /// the admitted claims themselves ignores it.
+    fn symbol_information(&mut self, _artifact: &str, _key: &ScopedKey) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<I: JoinIndex> GlobalDiscoverySink for I {
@@ -376,6 +388,10 @@ impl<I: JoinIndex> GlobalDiscoverySink for I {
             self.put_declaration(key, document, syntax_id, callable)?;
         }
         Ok(())
+    }
+
+    fn symbol_information(&mut self, artifact: &str, key: &ScopedKey) -> Result<()> {
+        self.put_information(artifact, key)
     }
 }
 

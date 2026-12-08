@@ -387,6 +387,10 @@ pub(super) struct MemoryJoinIndex {
     targets: BTreeMap<String, BTreeSet<super::join_store::ClaimTarget>>,
     source_methods: BTreeMap<(native::DocumentKey, String), Vec<MethodSummary>>,
     target_methods: BTreeMap<(String, ScopedKey), Vec<MethodSummary>>,
+    /// Symbol informations by artifact and the key they define, and by artifact and
+    /// non-local symbol the `(global, all)` counts of their keys (#1602).
+    information_keys: BTreeMap<(String, ScopedKey), u64>,
+    information_scopes: BTreeMap<(String, String), (u64, u64)>,
 }
 
 impl GlobalJoinReads for MemoryJoinIndex {
@@ -430,6 +434,24 @@ impl GlobalJoinReads for MemoryJoinIndex {
                 )
             }
         })
+    }
+
+    fn shared_information_key(&self, claim: &CapturedClaim, key: &ScopedKey) -> Result<bool> {
+        let artifact = &claim.artifact_hash;
+        let same = self
+            .information_keys
+            .get(&(artifact.clone(), key.clone()))
+            .copied()
+            .unwrap_or(0);
+        if same > 1 || key.0.starts_with("local ") {
+            return Ok(same > 1);
+        }
+        let (global, all) = self
+            .information_scopes
+            .get(&(artifact.clone(), key.0.clone()))
+            .copied()
+            .unwrap_or_default();
+        Ok(global > 0 && all > 1)
     }
 
     fn defining_targets(&self, symbol: &str) -> Result<Vec<super::join_store::ClaimTarget>> {
@@ -673,6 +695,22 @@ impl JoinIndex for MemoryJoinIndex {
             ))
             .or_default()
             .push(method.clone());
+        Ok(())
+    }
+
+    fn put_information(&mut self, artifact: &str, key: &ScopedKey) -> Result<()> {
+        *self
+            .information_keys
+            .entry((artifact.to_owned(), key.clone()))
+            .or_default() += 1;
+        if !key.0.starts_with("local ") {
+            let (global, all) = self
+                .information_scopes
+                .entry((artifact.to_owned(), key.0.clone()))
+                .or_default();
+            *global += u64::from(key.1.is_none());
+            *all += 1;
+        }
         Ok(())
     }
 }

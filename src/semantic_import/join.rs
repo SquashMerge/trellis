@@ -208,6 +208,10 @@ pub(super) fn discover_join_claim<S: JoinStore, G: GlobalDiscoverySink>(
     if claim.envelope.record_kind == "symbolInformation" {
         if let Some(symbol) = claim.envelope.raw["symbol"].as_str() {
             global.symbol_presence(symbol, target.as_ref(), false, true)?;
+            global.symbol_information(
+                &claim.artifact_hash,
+                &defining_key(symbol, &doc, target.as_ref()),
+            )?;
         }
     } else if claim.envelope.record_kind == "occurrence" {
         let symbol = claim.envelope.raw["symbol"]
@@ -282,6 +286,9 @@ pub(super) fn build_join_index<S: IndexedJoinStore>(
     Ok(index)
 }
 
+/// The captured join diagnostic of a document that gives a shared symbol key (#1602).
+pub(super) const SHARED_SYMBOL_KEY: &str = "duplicate_symbol_key";
+
 pub(super) fn emit_join_symbols<S: JoinStore, G: GlobalJoinReads, K: JoinSink>(
     store: &S,
     index: &G,
@@ -312,6 +319,12 @@ pub(super) fn emit_join_symbols<S: JoinStore, G: GlobalJoinReads, K: JoinSink>(
             .filter(|s| !s.is_empty())
             .context("missing symbol key")?;
         let scoped = defining_key(key, &doc, claim_target(source_set_id, &claim).as_ref());
+        // A key another symbol information of the artifact also defines names no one symbol
+        // (#1602): its rows are left out, and the document reports why.
+        if index.shared_information_key(&claim, &scoped)? {
+            out.diagnostic(&doc, SHARED_SYMBOL_KEY)?;
+            continue;
+        }
         let declarations = scoped_declaration_targets(store, index, &scoped, &mut operation)?;
         let display_name = claim.envelope.raw["displayName"]
             .as_str()
