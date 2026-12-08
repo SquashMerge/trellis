@@ -944,12 +944,7 @@ impl WorkspaceSearch {
                 work,
             )
         });
-        match workspace.root_of(
-            &dir,
-            &self.member,
-            #[cfg(test)]
-            work,
-        ) {
+        match workspace.root_of(&dir, &self.member) {
             Root::Not => None,
             Root::Unproved => Some(None),
             // A selected root without an edition proves none: Cargo rejects the member.
@@ -958,79 +953,108 @@ impl WorkspaceSearch {
     }
 }
 
-/// One `[workspace]` root's membership, normalized once: Cargo's `is_excluded` checks
-/// literal `exclude` and `members` paths as prefixes, so both are sets probed with each of
-/// the member's ancestors; a `members` glob is filed under its literal leading directory and
-/// its depth, so a member only tries the globs that could match it.
+/// One `members` or `exclude` entry whose matches this module can prove (#1610): a literal
+/// path, or (in `members` only) `dir/*`, every child directory of `dir`. Any other glob is
+/// one this module doesn't match, and Cargo rejects some of them.
+enum WorkspaceEntry {
+    Path(String),
+    Children(String),
+}
+
+/// A root's `members` (`children` true) or `exclude` entries, resolved against `dir`.
+/// `None` when the key isn't a list of strings or any entry is outside the supported forms,
+/// so membership in that root can't be proved.
+fn workspace_entries(
+    workspace: &toml::Table,
+    dir: &str,
+    key: &str,
+    children: bool,
+) -> Option<Vec<WorkspaceEntry>> {
+    const GLOB: [char; 6] = ['*', '?', '[', ']', '{', '}'];
+    let entry = |raw: &str| -> Option<WorkspaceEntry> {
+        if !raw.contains(GLOB) {
+            return relative(dir, raw).map(WorkspaceEntry::Path);
+        }
+        let raw = raw.trim_end_matches('/');
+        let parent = match raw.rsplit_once('/') {
+            Some((parent, "*")) => parent,
+            None if raw == "*" => "",
+            _ => return None,
+        };
+        let literal = !parent.contains(GLOB) && !parent.split('/').any(|part| part == "..");
+        if !(children && literal) {
+            return None;
+        }
+        relative(dir, parent).map(WorkspaceEntry::Children)
+    };
+    match workspace.get(key) {
+        None => Some(vec![]),
+        Some(toml::Value::Array(values)) => {
+            values.iter().map(|value| entry(value.as_str()?)).collect()
+        }
+        Some(_) => None,
+    }
+}
+
+/// One `[workspace]` root's membership, read once for all its members: literal paths in sets
+/// probed with the member's directories (Cargo's `is_excluded` prefix rule and literal
+/// membership), and the parents named by `dir/*` entries, probed with the member's parent.
 struct WorkspaceIndex {
-    /// `members` or `exclude` couldn't be read exactly, or the edition isn't a string.
+    /// `members` or `exclude` can't be proved, or the edition isn't a string.
     unproved: bool,
     members: BTreeSet<String>,
+    children_of: BTreeSet<String>,
     exclude: BTreeSet<String>,
-    globs: BTreeMap<(String, usize), Vec<String>>,
     edition: Option<String>,
 }
 
 impl WorkspaceIndex {
     fn new(workspace: &toml::Value, dir: &str, #[cfg(test)] work: &mut usize) -> Self {
         let mut index = Self {
-            unproved: false,
+            unproved: true,
             members: BTreeSet::new(),
+            children_of: BTreeSet::new(),
             exclude: BTreeSet::new(),
-            globs: BTreeMap::new(),
             edition: None,
         };
         let Some(workspace) = workspace.as_table() else {
-            index.unproved = true;
             return index;
         };
-        let entries = |key: &str| -> Option<Vec<String>> {
-            match workspace.get(key) {
-                None => Some(vec![]),
-                Some(toml::Value::Array(values)) => values
-                    .iter()
-                    .map(|value| relative(dir, value.as_str()?))
-                    .collect(),
-                Some(_) => None,
-            }
-        };
-        let (Some(members), Some(exclude)) = (entries("members"), entries("exclude")) else {
-            index.unproved = true;
+        let (Some(members), Some(exclude)) = (
+            workspace_entries(workspace, dir, "members", true),
+            workspace_entries(workspace, dir, "exclude", false),
+        ) else {
             return index;
         };
         #[cfg(test)]
         {
             *work += members.len() + exclude.len();
         }
-        // A member pattern with glob syntax is a glob; one this doesn't follow never matches.
-        for pattern in &members {
-            let segments: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
-            if let Some(wild) = segments
-                .iter()
-                .position(|segment| segment.contains(['*', '?', '[', ']', '{', '}']))
-            {
-                index
-                    .globs
-                    .entry((segments[..wild].join("/"), segments.len()))
-                    .or_default()
-                    .push(pattern.clone());
+        for entry in members {
+            match entry {
+                WorkspaceEntry::Path(path) => index.members.insert(path),
+                WorkspaceEntry::Children(parent) => index.children_of.insert(parent),
+            };
+        }
+        for entry in exclude {
+            if let WorkspaceEntry::Path(path) = entry {
+                index.exclude.insert(path);
             }
         }
-        index.members = members.into_iter().collect();
-        index.exclude = exclude.into_iter().collect();
         match workspace
             .get("package")
             .and_then(|package| package.get("edition"))
         {
             None => {}
             Some(toml::Value::String(edition)) => index.edition = Some(edition.clone()),
-            Some(_) => index.unproved = true,
+            Some(_) => return index,
         }
+        index.unproved = false;
         index
     }
 
     /// Whether this root at `dir` is the workspace root of the package at `member`.
-    fn root_of(&self, dir: &str, member: &str, #[cfg(test)] work: &mut usize) -> Root<'_> {
+    fn root_of(&self, dir: &str, member: &str) -> Root<'_> {
         if self.unproved {
             return Root::Unproved;
         }
@@ -1043,22 +1067,9 @@ impl WorkspaceIndex {
         if under(&self.exclude) && !under(&self.members) {
             return Root::Not;
         }
-        let depth = member.split('/').filter(|p| !p.is_empty()).count();
         let listed = member == dir
             || self.members.contains(member)
-            || ancestors.iter().any(|prefix| {
-                self.globs
-                    .get(&((*prefix).to_owned(), depth))
-                    .is_some_and(|patterns| {
-                        patterns.iter().any(|pattern| {
-                            #[cfg(test)]
-                            {
-                                *work += 1;
-                            }
-                            glob_matches(pattern, member) == Some(true)
-                        })
-                    })
-            });
+            || self.children_of.contains(parent(member));
         if !listed {
             return Root::Unproved;
         }
@@ -1094,35 +1105,29 @@ fn workspace_root<'t>(table: &'t toml::Table, dir: &str, member: &str) -> Root<'
     let Some(workspace) = workspace.as_table() else {
         return Root::Unproved;
     };
-    let entries = |key: &str| -> Option<Vec<String>> {
-        match workspace.get(key) {
-            None => Some(vec![]),
-            Some(toml::Value::Array(values)) => values
-                .iter()
-                .map(|value| relative(dir, value.as_str()?))
-                .collect(),
-            Some(_) => None,
-        }
-    };
-    let (Some(members), Some(exclude)) = (entries("members"), entries("exclude")) else {
+    let (Some(members), Some(exclude)) = (
+        workspace_entries(workspace, dir, "members", true),
+        workspace_entries(workspace, dir, "exclude", false),
+    ) else {
         return Root::Unproved;
     };
-    let under = |prefix: &String| {
-        prefix.is_empty() || member == prefix || member.starts_with(&format!("{prefix}/"))
+    let under = |entry: &WorkspaceEntry| match entry {
+        WorkspaceEntry::Path(prefix) => {
+            prefix.is_empty() || member == prefix || member.starts_with(&format!("{prefix}/"))
+        }
+        WorkspaceEntry::Children(_) => false,
     };
     // Cargo's `is_excluded`: under an `exclude` path and not under a literal `members` path.
     if exclude.iter().any(under) && !members.iter().any(under) {
         return Root::Not;
     }
-    if member != dir {
-        match members
-            .iter()
-            .map(|pattern| glob_matches(pattern, member))
-            .try_fold(false, |any, matched| Some(any || matched?))
-        {
-            Some(true) => {}
-            Some(false) | None => return Root::Unproved,
-        }
+    let listed = member == dir
+        || members.iter().any(|entry| match entry {
+            WorkspaceEntry::Path(path) => path == member,
+            WorkspaceEntry::Children(children_of) => parent(member) == children_of,
+        });
+    if !listed {
+        return Root::Unproved;
     }
     let edition = workspace
         .get("package")
@@ -1151,53 +1156,6 @@ fn relative(dir: &str, entry: &str) -> Option<String> {
         }
     }
     Some(parts.join("/"))
-}
-
-/// Whether the `members` glob `pattern` matches the directory `path`, segment by segment
-/// with `*` and `?`. `None` for glob syntax this doesn't follow (`[`, `{`, `**`).
-fn glob_matches(pattern: &str, path: &str) -> Option<bool> {
-    let patterns: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
-    if patterns
-        .iter()
-        .any(|segment| segment.contains(['[', ']', '{', '}']) || segment.contains("**"))
-    {
-        return None;
-    }
-    let segments: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    Some(
-        patterns.len() == segments.len()
-            && patterns
-                .iter()
-                .zip(&segments)
-                .all(|(pattern, segment)| segment_matches(pattern.as_bytes(), segment.as_bytes())),
-    )
-}
-
-/// `*` and `?` matching that resumes only from the last `*`: at most pattern × text work.
-fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        match pattern.get(p) {
-            Some(b'*') => {
-                star = Some((p, t));
-                p += 1;
-            }
-            Some(&byte) if byte == b'?' || byte == text[t] => {
-                p += 1;
-                t += 1;
-            }
-            _ => match star {
-                Some((star_p, star_t)) => {
-                    p = star_p + 1;
-                    t = star_t + 1;
-                    star = Some((star_p, star_t + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[p..].iter().all(|byte| *byte == b'*')
 }
 
 /// The test oracle's inherited edition: the same rule as `WorkspaceSearch`, as one loop.
@@ -2264,20 +2222,6 @@ mod tests {
         assert_eq!(steps("edition.workspace = true"), (5, auto));
     }
 
-    #[test]
-    fn members_globs_match_one_segment_each() {
-        assert_eq!(glob_matches("core/*", "core/ast"), Some(true));
-        assert_eq!(glob_matches("core/*", "core/ast/inner"), Some(false));
-        assert_eq!(glob_matches("tools/gen-?", "tools/gen-x"), Some(true));
-        assert_eq!(glob_matches("a*b*c", "aXbYc"), Some(true));
-        assert_eq!(glob_matches("a*b*c", "aXbY"), Some(false));
-        assert_eq!(glob_matches("crates/[ab]", "crates/a"), None);
-        assert_eq!(glob_matches("crates/**", "crates/a"), None);
-        // Many stars against a long non-match stays cheap.
-        let pattern = format!("{}b", "*a".repeat(64));
-        assert_eq!(glob_matches(&pattern, &"a".repeat(4096)), Some(false));
-    }
-
     /// #1610 re-review: a selected root that states no edition ends the search. Cargo picks the
     /// nearer workspace, which lists `a`, and rejects the missing edition; the outer 2024
     /// workspace never applies, so the member has no targets (the oracle agrees).
@@ -2360,8 +2304,98 @@ mod tests {
         // Literal members: each entry read once (members plus one exclude), no glob tried.
         assert_eq!(work(16, false), 17);
         assert_eq!(work(32, false), 33);
-        // One glob: read once, tried once per member.
-        assert_eq!(work(16, true), 2 + 16);
-        assert_eq!(work(32, true), 2 + 32);
+        // One `crates/*`: read once, then a set lookup per member.
+        assert_eq!(work(16, true), 2);
+        assert_eq!(work(32, true), 2);
+    }
+
+    /// #1610 re-review: many `dir/*` roots, each read once, so the work is one entry per root.
+    #[test]
+    fn many_child_glob_roots_are_each_read_once() {
+        let work = |roots: usize| {
+            let mut config = vec![];
+            let mut builder_files = vec![];
+            for r in 0..roots {
+                config.push((
+                    format!("w{r}/Cargo.toml"),
+                    "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nedition = \"2024\"\n"
+                        .to_owned(),
+                ));
+                for m in 0..2 {
+                    config.push((
+                        format!("w{r}/crates/m{m}/Cargo.toml"),
+                        format!(
+                            "[package]\nname = \"m{m}\"\nedition.workspace = true\n\
+                             [[bench]]\nname = \"full\"\n"
+                        ),
+                    ));
+                    builder_files.push(format!("w{r}/crates/m{m}/benches/auto.rs"));
+                }
+            }
+            let config: Vec<Value> = config
+                .into_iter()
+                .map(|(path, text)| {
+                    json!({"path": path, "type": "present", "bytes": hex::encode(text)})
+                })
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for path in &builder_files {
+                builder.add_document(path, b"");
+            }
+            let mut continuation = builder.into_continuation();
+            let targets = loop {
+                if let Some(targets) = continuation.advance() {
+                    break targets;
+                }
+            };
+            for path in &builder_files {
+                assert_eq!(of(&targets, path), owned("bench", path));
+            }
+            continuation.membership_work
+        };
+        assert_eq!(work(16), 16);
+        assert_eq!(work(32), 32);
+    }
+
+    /// #1610 re-review: `members` and `exclude` are proved only for literal paths and a whole
+    /// final `dir/*`. Any other glob (`?`, a partial `*`, `[`, `{`, `**`), or one Cargo rejects,
+    /// makes the root's membership unprovable even beside a literal hit: no targets.
+    #[test]
+    fn only_literal_and_child_glob_members_are_proved() {
+        let member =
+            "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+        let files = [
+            ("crates/a/src/lib.rs", ""),
+            ("crates/a/benches/auto.rs", ""),
+        ];
+        let auto = |members: &str, exclude: &str| {
+            let root = format!(
+                "[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n\
+                 [workspace.package]\nedition = \"2024\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("crates/a/Cargo.toml", member)],
+                &files,
+            );
+            of(&targets, "crates/a/benches/auto.rs")
+        };
+        let bench = owned("bench", "crates/a/benches/auto.rs");
+        assert_eq!(auto("\"crates/a\"", ""), bench);
+        assert_eq!(auto("\"crates/*\"", ""), bench);
+        assert_eq!(auto("\"crates/*/\"", ""), bench);
+        for unproved in [
+            "\"crates/[bad\", \"crates/a\"",
+            "\"crates/?\"",
+            "\"crates/a*\"",
+            "\"crates/*a\"",
+            "\"*/a\"",
+            "\"crates/**\"",
+            "\"crates/{a,b}\"",
+            "\"crates/[ab]\", \"crates/a\"",
+        ] {
+            assert_eq!(auto(unproved, ""), None, "{unproved}");
+        }
+        // An unsupported `exclude` entry also leaves the root unproved.
+        assert_eq!(auto("\"crates/a\"", "\"other/*\""), None);
     }
 }
