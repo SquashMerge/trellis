@@ -284,11 +284,22 @@ fn new_cross_workspace_names_are_grouped_by_crate_name() {
                 .iter()
                 .any(|line| line == "edge src/lib.rs -> src/local.rs [local::work]")
         );
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.starts_with("edge src/lib.rs -> a/src/lib.rs")
-                    || line.starts_with("edge src/lib.rs -> b/src/lib.rs")),
+        // #1271 still emits a structural edge for each manifest entry. Neither
+        // edge may include a code reference through the conflicting extern name.
+        let target_edges: Vec<_> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| {
+                line.starts_with("edge src/lib.rs -> a/src/lib.rs ")
+                    || line.starts_with("edge src/lib.rs -> b/src/lib.rs ")
+            })
+            .collect();
+        assert_eq!(
+            target_edges,
+            [
+                "edge src/lib.rs -> a/src/lib.rs [dep-a]",
+                "edge src/lib.rs -> b/src/lib.rs [dep-b]",
+            ],
             "{lines:#?}"
         );
         if let Some(previous) = previous {
@@ -720,7 +731,7 @@ fn the_set_wide_guarantees_hold_for_a_nested_root() {
             ("other/Cargo.toml", &other),
         ]),
         &[
-            "root named/src/lib.rs lib uniform=false externs=[outer=?] packages=[]",
+            "root named/src/lib.rs lib uniform=false externs=[outer=src/lib.rs] packages=[]",
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
             "members [named,outer,twice]",
             "declares named/src/main.rs serde from [named/Cargo.toml#dependencies]",
