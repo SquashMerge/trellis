@@ -2203,9 +2203,9 @@ fn competing_definitions_across_artifacts_stay_ambiguous() {
     assert!(reference.declared_target.is_none());
 }
 
-/// #1602: two symbol informations of one document giving one key with different fields name
-/// no one symbol. Only that key's rows are left out; the document is `partial` and the rest
-/// imports, and the use of the key still resolves through its definition.
+/// #1602: two symbol informations of one document giving one key with different kinds name no
+/// one symbol. Only that key's rows are left out; the document is `partial` and the rest
+/// imports. The conflicting kinds prove no kind, so the use of the key names no target.
 #[test]
 fn conflicting_symbol_informations_of_one_key_leave_out_only_that_key() {
     let world = definitions_world();
@@ -2224,7 +2224,9 @@ fn conflicting_symbol_informations_of_one_key_leave_out_only_that_key() {
         symbol_scopes(&staged, "pkg run."),
         [("Global".to_owned(), None)]
     );
-    assert_eq!(target_reference(&staged).resolution, Resolution::Resolved);
+    let reference = target_reference(&staged);
+    assert_eq!(reference.resolution, Resolution::Unresolved);
+    assert!(reference.declared_target.is_none());
 }
 
 /// #1602: symbol informations that state different kinds for one key in one document prove no
@@ -2361,7 +2363,10 @@ fn a_shared_key_stays_left_out_when_a_rejoin_drops_its_other_document() {
     let (a, b) = definitions_docs();
     // B also gives A's `pkg run.`: the artifact shares that key.
     let b = b.symbol("pkg run.", 17, &[]);
-    let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![a, b])]);
+    // A real producer's batch: the synthetic one never takes the witnessed route.
+    let mut fixture = world.fixture().reference("scip-typescript");
+    fixture.artifact("javascript", vec![a, b]);
+    let descriptor = world.write(&fixture);
     drop(world.publish(&descriptor).unwrap());
     let published = |world: &World| {
         world
