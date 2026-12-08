@@ -149,7 +149,7 @@ test('installed-binary stdio entry point suppresses child stderr, tool text and 
     writeFileSync(binary, `#!/usr/bin/env node
 const {createInterface} = require('node:readline');
 const fixture = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(fixture)}));
-if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(['mcp','--workspace',${JSON.stringify(temporary)}])) process.exit(3);
+if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(['mcp','--workspace',${JSON.stringify(temporary)},'--full-output-schemas'])) process.exit(3);
 process.stderr.write('SECRET token\\n');
 createInterface({input: process.stdin}).on('line', line => {
  const request = JSON.parse(line);

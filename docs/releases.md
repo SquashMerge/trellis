@@ -128,8 +128,9 @@ npm ci --prefix tests/mcp --ignore-scripts
 ```
 
 `--binary` is required: the runner never builds, installs, or substitutes a Cargo
-binary. It starts that executable's `mcp` command with the given checkout and your
-normal environment. An existing daemon may still be running older bytes. Before
+binary. It starts that executable's `mcp --full-output-schemas` command with the given
+checkout and your normal environment, so each answer is validated against its tool's full,
+closed output schema rather than the small default envelope (#1590). An existing daemon may still be running older bytes. Before
 candidate qualification, explicitly stop your old daemon using the
 [quickstart stopping steps](quickstart.md#2-start-trellis-and-connect-the-web-app),
 then index/import with the candidate. The runner never stops a daemon, and leaves
