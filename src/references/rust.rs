@@ -3132,31 +3132,60 @@ impl RustResolver<'_> {
                     if strict {
                         return Ok(true);
                     }
-                    let document = self.scopes[at].document;
-                    let source_set = &docs[document].key.source_set_id;
-                    let root = self.root(at).expect("proved root");
-                    let root_path = &docs[self.scopes[root].document].key.path;
-                    // #1270: a glob over a crate-root alias of a dependency (`use std as s;
-                    // pub use s::*;`) is a glob over that dependency: one named import of the
-                    // scope, read no further.
-                    let package = |name: &String| {
-                        !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
-                            && packages.resolve(source_set, root_path, name).is_some()
+                    let Some(name) = import.path.first().filter(|_| !import.uncertain) else {
+                        return Ok(true);
                     };
-                    let declared_external = !import.uncertain
-                        && import.path.first().is_some_and(|name| {
-                            package(name) || {
-                                let mut named = self.scopes[at].imports.named(name);
-                                match (named.next(), named.next()) {
-                                    (Some(alias), None) => {
+                    let declared_external = if import.global {
+                        matches!(
+                            self.global_package(at, name, packages, docs, check)?,
+                            Some(external::RustBinding::Package(_))
+                        )
+                    } else {
+                        let document = self.scopes[at].document;
+                        let source_set = &docs[document].key.source_set_id;
+                        let root = self.root(at).expect("proved root");
+                        let root_path = &docs[self.scopes[root].document].key.path;
+                        let explicit = |name: &String| {
+                            self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
+                        };
+                        let package = |name: &String| {
+                            !explicit(name)
+                                && packages.resolve(source_set, root_path, name).is_some()
+                        };
+                        // #1270: follow at most one named import in this scope. An absolute
+                        // alias must obey the same root rule as an absolute glob.
+                        let alias = {
+                            let mut named = self.scopes[at].imports.named(name);
+                            match (named.next(), named.next()) {
+                                (Some(alias), None) => Some(alias),
+                                _ => None,
+                            }
+                        };
+                        match alias {
+                            Some(alias) if alias.global => {
+                                let first = alias
+                                    .path
+                                    .first()
+                                    .filter(|_| !explicit(name) && !alias.uncertain && !alias.star)
+                                    .cloned();
+                                match first {
+                                    Some(first) => matches!(
+                                        self.global_package(at, &first, packages, docs, check)?,
+                                        Some(external::RustBinding::Package(_))
+                                    ),
+                                    None => false,
+                                }
+                            }
+                            alias => {
+                                package(name)
+                                    || alias.is_some_and(|alias| {
                                         !alias.uncertain
                                             && !alias.star
                                             && alias.path.first().is_some_and(package)
-                                    }
-                                    _ => false,
-                                }
+                                    })
                             }
-                        });
+                        }
+                    };
                     if !declared_external {
                         return Ok(true);
                     }
@@ -3760,6 +3789,11 @@ impl RustResolver<'_> {
         if !matches!(path[0].as_str(), "crate" | "self" | "super")
             && let Some((at, import)) = self.named_binding(scope, &path[0], excluding, check)?
         {
+            // Do not follow an absolute import into a checkout module. External paths
+            // through this alias were already considered by `external_path`.
+            if import.global {
+                return Ok(false);
+            }
             let mut full = import.path.clone();
             full.extend_from_slice(&path[1..]);
             let excluding = Some((import.start, import.end));
@@ -3792,6 +3826,15 @@ impl RustResolver<'_> {
                 .cloned()
                 .collect();
             for found in &named {
+                if found.global {
+                    if self
+                        .import_target(module, found, edges + 1, packages, docs, check)?
+                        .is_some()
+                    {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 let mut full = found.path.clone();
                 full.extend_from_slice(&path[end + 1..]);
                 let excluding = Some((found.start, found.end));

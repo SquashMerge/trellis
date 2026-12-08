@@ -277,6 +277,35 @@ fn a_reexport_stays_unknown_with_its_reason() {
     );
 }
 
+#[test]
+fn an_absolute_named_reexport_stays_unknown_with_its_reason() {
+    let snapshot = crate_with(
+        &[(
+            "io",
+            "pub fn f() { crate::adapters::platform::io::read(\"x\"); }",
+        )],
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/adapters/mod.rs", "pub mod platform;\n"),
+            (
+                "src/adapters/platform.rs",
+                "mod std {} pub use ::std::fs as io;\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        reason(
+            &snapshot,
+            "src/domain/io.rs",
+            "crate::adapters::platform::io::read",
+        ),
+        THROUGH_REEXPORT
+    );
+}
+
 /// #1512 review: a re-export through an alias of a package path, and a `pub` glob through a
 /// crate-root alias (of the root or of a module below it), stay unknown with the re-export
 /// reason, never a generic one.

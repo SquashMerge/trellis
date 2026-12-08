@@ -3416,6 +3416,39 @@ fn references_rust_wildcard_imported_local_std_module_precedes_standard_library(
 }
 
 #[test]
+fn references_rust_absolute_globs_respect_the_edition_root() {
+    for (edition, local, imports, external_core) in [
+        (
+            PACKAGE,
+            "mod alloc { pub mod core { pub fn item() {} } }",
+            "use ::alloc::*;",
+            false,
+        ),
+        (
+            PACKAGE,
+            "mod alloc { pub mod core { pub fn item() {} } }",
+            "use ::alloc as a; use a::*;",
+            false,
+        ),
+        (EDITION_2021, "", "mod std {} use ::std::*;", true),
+        (
+            EDITION_2021,
+            "",
+            "mod std {} use ::std as s; use s::*;",
+            true,
+        ),
+    ] {
+        let source = format!("{local} mod child {{ {imports} fn f() {{ core::item(); }} }}");
+        let input = with_cargo_manifest(snapshot(&[("src/lib.rs", &source)]), edition);
+        let data = project_rust_source(&input, 20);
+        let core_edge = data["production"].as_array().unwrap().iter().any(|edge| {
+            edge["target"]["kind"] == "externalPackage" && edge["target"]["package"] == "core"
+        });
+        assert_eq!(core_edge, external_core, "{edition}: {source}\n{data}");
+    }
+}
+
+#[test]
 fn references_rust_absolute_imports_never_fall_back_to_local_modules() {
     for (edition, import, local) in [
         (EDITION_2021, "use std::fs;", true),
