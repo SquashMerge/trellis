@@ -144,7 +144,8 @@ fn watcher_skips_source_symlinks_as_they_come_and_go() {
         assert!(store.source_at("src/a.ts", None).unwrap().is_some());
     };
     add();
-    let store = Store::open_for_tests(state.path(), workspace.path()).unwrap();
+    let store =
+        trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), workspace.path()));
     let options = IndexOptions::new(workspace.path().to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let session =
