@@ -173,12 +173,14 @@ async fn call_graph_callers_matches_fresh_incoming_sites_under_app_and_test_filt
     let data = &incoming["data"];
     let callers = data["callers"].as_array().unwrap();
     assert_eq!(callers.len(), 3);
-    for (app, tests, expected_count) in [
-        (None, false, 2),
-        (None, true, 3),
-        (Some("web"), false, 1),
-        (Some("web"), true, 2),
-        (Some("admin"), true, 1),
+    // The filters apply to each name match's stored caller before its binding is read, so
+    // `filtered` also counts `wrong_target`'s site (bound elsewhere) when `app` removes it.
+    for (app, tests, expected_count, filtered) in [
+        (None, false, 2, 1),
+        (None, true, 3, 0),
+        (Some("web"), false, 1, 2),
+        (Some("web"), true, 2, 1),
+        (Some("admin"), true, 1, 3),
     ] {
         let mut arguments = json!({
             "schemaVersion":1,"lookupKey":"src/lib.rs::root",
@@ -213,10 +215,7 @@ async fn call_graph_callers_matches_fresh_incoming_sites_under_app_and_test_filt
             })
             .collect();
         assert_eq!(actual, expected);
-        assert_eq!(
-            result["omitted"]["filtered"],
-            callers.len() - expected.len()
-        );
+        assert_eq!(result["omitted"]["filtered"], filtered);
         assert_eq!(result["omitted"]["evidence"], 0);
     }
     session.finish();

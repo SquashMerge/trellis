@@ -841,6 +841,10 @@ impl Expansion {
         Ok(())
     }
 
+    /// Inspects the next admitted node's callers: the native name matches that
+    /// `trellis_incoming_calls` lists. The `includeTests` and `app` filters and the depth
+    /// frontier use each match's stored caller role and path, so a match they remove is
+    /// counted without reading its document's evidence.
     fn inspect_callers(
         &mut self,
         request: &GraphRequest,
@@ -852,29 +856,58 @@ impl Expansion {
         self.head += 1;
         let target = &node.declaration;
         let target_id = &target.syntax_id;
-        if node.depth < request.depth {
-            let doc = source.document(&target.document)?;
-            let reason = match &doc.projection {
-                Some(projection) if projection.semantic_status.is_pending() => {
-                    Some(BoundaryReason::pending(projection.semantic_status))
-                }
-                Some(_) => Some(BoundaryReason::Stale),
-                None => {
-                    let covered = semantic(scope, &doc)?.is_some_and(|semantic| {
-                        matches!(
-                            semantic.coverage.state,
-                            CoverageState::Complete | CoverageState::Partial
-                        )
-                    });
-                    (!covered).then_some(BoundaryReason::MissingEvidence)
-                }
-            };
-            if let Some(reason) = reason {
-                // Without current target evidence, zero known sites cannot establish absence.
-                self.cut_evidence(target_id, reason, 0);
+        // (test, outside app) of each candidate site a filter removes.
+        let mut removed = Vec::new();
+        let mut admit = |path: &str, role: native::DeclarationRole| {
+            let test = role == native::DeclarationRole::Test;
+            let outside_app = request
+                .app_paths
+                .as_ref()
+                .is_some_and(|files| !files.contains(path));
+            if (test && !request.include_tests) || outside_app {
+                removed.push((test, outside_app));
+                return false;
             }
+            true
+        };
+        if node.depth == request.depth {
+            // Like the callee frontier's unread calls, the caller frontier counts the
+            // unexpanded candidate sites the filters keep, without proving their bindings.
+            let mut sites = 0;
+            source.visit_incoming(
+                target,
+                &mut |path, role| {
+                    if admit(path, role) {
+                        sites += 1;
+                    }
+                    false
+                },
+                &mut |_, _, _| Ok(()),
+            )?;
+            add_omission(&mut self.frontier, target_id, FrontierReason::Depth, sites);
+            return Ok(());
         }
-        source.visit_incoming(target, &mut |source, caller, call| {
+        let doc = source.document(&target.document)?;
+        let reason = match &doc.projection {
+            Some(projection) if projection.semantic_status.is_pending() => {
+                Some(BoundaryReason::pending(projection.semantic_status))
+            }
+            Some(_) => Some(BoundaryReason::Stale),
+            None => {
+                let covered = semantic(scope, &doc)?.is_some_and(|semantic| {
+                    matches!(
+                        semantic.coverage.state,
+                        CoverageState::Complete | CoverageState::Partial
+                    )
+                });
+                (!covered).then_some(BoundaryReason::MissingEvidence)
+            }
+        };
+        if let Some(reason) = reason {
+            // Without current target evidence, zero known sites cannot establish absence.
+            self.cut_evidence(target_id, reason, 0);
+        }
+        source.visit_incoming(target, &mut admit, &mut |source, caller, call| {
             let doc = source.document(&call.document)?;
             let semantic = semantic(scope, &doc)?;
             let disposition = call_disposition(semantic, call, source)?;
@@ -898,23 +931,8 @@ impl Expansion {
                 exact_target: disposition.exact_target,
                 external: false,
                 test: caller.role == native::DeclarationRole::Test,
-                outside_app: request
-                    .app_paths
-                    .as_ref()
-                    .is_some_and(|files| !files.contains(&caller.document.path)),
+                outside_app: false,
             };
-            if node.depth == request.depth {
-                if proven_target.is_some()
-                    && (request.include_tests || !class.test)
-                    && !class.outside_app
-                {
-                    add_omission(&mut self.frontier, target_id, FrontierReason::Depth, 1);
-                }
-                return Ok(());
-            }
-            if self.filtered(request, target_id, &class) {
-                return Ok(());
-            }
             if proven_target.is_none() {
                 let reason = match class.reason {
                     BoundaryReason::None => BoundaryReason::Stale,
@@ -964,7 +982,19 @@ impl Expansion {
                 request.direction,
             );
             Ok(())
-        })
+        })?;
+        for (test, outside_app) in removed {
+            let class = CallClass {
+                selected: None,
+                reason: BoundaryReason::None,
+                exact_target: None,
+                external: false,
+                test,
+                outside_app,
+            };
+            self.filtered(request, target_id, &class);
+        }
+        Ok(())
     }
 
     fn cut_evidence(&mut self, node_id: &str, reason: BoundaryReason, count: u64) {

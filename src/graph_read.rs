@@ -199,6 +199,7 @@ impl GraphSource for SnapshotGraphSource<'_> {
     fn visit_incoming(
         &mut self,
         target: &crate::native_records::Declaration,
+        admit: &mut crate::call_selection::IncomingFilter<'_>,
         visit: &mut crate::call_selection::IncomingVisitor<'_>,
     ) -> Result<()> {
         let Some(lookup) = &target.lookup_key else {
@@ -228,11 +229,16 @@ impl GraphSource for SnapshotGraphSource<'_> {
                 language: key.language.clone(),
                 path: row.get(3)?,
             };
+            let role =
+                crate::native_records::DeclarationRole::from_stored(&row.get::<_, String>(4)?)
+                    .map_err(|error| SelectedIntegrity(error.to_string()))?;
+            if !admit(&caller_key.path, role) {
+                continue;
+            }
             let scope = self.scope(&caller_key)?;
             let version: String = row.get(0)?;
             let call_id = id_codec::decode_occ(&row.get::<_, Vec<u8>>(1)?)?;
             let caller_id = id_codec::decode_sid(&row.get::<_, Vec<u8>>(2)?)?;
-            let role = row.get::<_, String>(4)?;
             let ordinal = usize::try_from(row.get::<_, i64>(5)?)
                 .map_err(|error| SelectedIntegrity(error.to_string()))?;
             let document = self.document(&caller_key)?;
@@ -247,7 +253,7 @@ impl GraphSource for SnapshotGraphSource<'_> {
                 );
             };
             ensure!(
-                version == scope.version_id && caller.role.as_str() == role && call.id == call_id,
+                version == scope.version_id && caller.role == role && call.id == call_id,
                 SelectedIntegrity("incoming graph call or caller proof mismatch".into())
             );
             visit(self, caller, call)?;

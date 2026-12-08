@@ -21,7 +21,10 @@ different declaration is excluded, as in `trellis_incoming_calls`. The
 standalone tool and its name-match limitations are unchanged. `app` restricts
 the reached caller's stored file, `includeTests` admits stored test callers
 (production only by default), and `includeExternal` cannot add an external
-caller. The selected root is always retained.
+caller. Both filters apply to each name match's stored caller path and role
+before its evidence is read, so `omitted.filtered` counts the candidate sites
+they remove, including a site whose binding would have placed it elsewhere.
+The selected root is always retained.
 
 Edges still point from the measured caller to the callee; depth is the shortest
 distance from the root in the requested traversal direction. Each node is
@@ -31,7 +34,9 @@ admitting the caller node, with a `nodeLimit` boundary and frontier entry
 anchored at the expanded callee. The existing bounds, grouping, compact
 defaults, ancestor-closed response prefix, `omitted` counts and
 `responseOmitted` node/edge counts still apply. In caller mode the `depth` count
-reports eligible, bound caller sites at the depth frontier.
+reports each frontier node's unread candidate caller sites, the name matches the
+filters keep, as callee mode counts a frontier node's unread calls; their
+bindings are not read, so the count can include sites that are not callers.
 
 When evidence prevents expansion, a `frontier` row with `reason:"evidence"`
 identifies the node whose callers could not be fully established, gives the

@@ -157,10 +157,13 @@ pub struct HistoryFacts {
 
 /// Everything the evaluation reads. Errors are read failures, aborts or [`GraphIntegrity`].
 pub trait GraphSource {
-    /// Visits the same selected native name matches as the incoming-call list.
+    /// Visits the same selected native name matches as the incoming-call list. `admit`
+    /// sees each match's stored caller path and role first; only an admitted match's
+    /// document is read and passed to `visit`.
     fn visit_incoming(
         &mut self,
         _target: &native::Declaration,
+        _admit: &mut IncomingFilter<'_>,
         _visit: &mut IncomingVisitor<'_>,
     ) -> Result<()> {
         anyhow::bail!("store_unavailable: incoming graph source unavailable")
@@ -219,6 +222,7 @@ pub trait GraphSource {
     }
 }
 
+pub(crate) type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
 pub(crate) type IncomingVisitor<'a> =
     dyn FnMut(&mut dyn GraphSource, &native::Declaration, &native::Call) -> Result<()> + 'a;
 
