@@ -972,6 +972,10 @@ fn workspace_entries(
 ) -> Option<Vec<WorkspaceEntry>> {
     const GLOB: [char; 6] = ['*', '?', '[', ']', '{', '}'];
     let entry = |raw: &str| -> Option<WorkspaceEntry> {
+        // An absolute path (`/x`, `/*`, `C:/x`) or a `\` separator is no relative entry.
+        if raw.starts_with('/') || raw.contains('\\') || raw.get(1..2) == Some(":") {
+            return None;
+        }
         if !raw.contains(GLOB) {
             return relative(dir, raw).map(WorkspaceEntry::Path);
         }
@@ -994,6 +998,32 @@ fn workspace_entries(
         }
         Some(_) => None,
     }
+}
+
+/// The most `members` plus `exclude` entries one root may have and still prove membership:
+/// one continuation unit reads a root's whole list, so this bounds that unit's work. A root
+/// with more leaves its members' inherited editions unknown.
+const MAX_WORKSPACE_ENTRIES: usize = 256;
+
+/// A root's `members` and `exclude` entries, or `None` when its membership can't be proved:
+/// over `MAX_WORKSPACE_ENTRIES` entries, or an entry `workspace_entries` doesn't accept.
+fn workspace_membership(
+    workspace: &toml::Table,
+    dir: &str,
+) -> Option<(Vec<WorkspaceEntry>, Vec<WorkspaceEntry>)> {
+    let count = |key: &str| {
+        workspace
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    if count("members") + count("exclude") > MAX_WORKSPACE_ENTRIES {
+        return None;
+    }
+    Some((
+        workspace_entries(workspace, dir, "members", true)?,
+        workspace_entries(workspace, dir, "exclude", false)?,
+    ))
 }
 
 /// One `[workspace]` root's membership, read once for all its members: literal paths in sets
@@ -1020,10 +1050,7 @@ impl WorkspaceIndex {
         let Some(workspace) = workspace.as_table() else {
             return index;
         };
-        let (Some(members), Some(exclude)) = (
-            workspace_entries(workspace, dir, "members", true),
-            workspace_entries(workspace, dir, "exclude", false),
-        ) else {
+        let Some((members, exclude)) = workspace_membership(workspace, dir) else {
             return index;
         };
         #[cfg(test)]
@@ -1105,10 +1132,7 @@ fn workspace_root<'t>(table: &'t toml::Table, dir: &str, member: &str) -> Root<'
     let Some(workspace) = workspace.as_table() else {
         return Root::Unproved;
     };
-    let (Some(members), Some(exclude)) = (
-        workspace_entries(workspace, dir, "members", true),
-        workspace_entries(workspace, dir, "exclude", false),
-    ) else {
+    let Some((members, exclude)) = workspace_membership(workspace, dir) else {
         return Root::Unproved;
     };
     let under = |entry: &WorkspaceEntry| match entry {
@@ -2397,5 +2421,100 @@ mod tests {
         }
         // An unsupported `exclude` entry also leaves the root unproved.
         assert_eq!(auto("\"crates/a\"", "\"other/*\""), None);
+    }
+
+    /// #1610 re-review: a root over `MAX_WORKSPACE_ENTRIES` entries proves no membership and
+    /// isn't normalized; at the cap it is, in one unit of at most the cap's work.
+    #[test]
+    fn a_root_over_the_entry_cap_proves_no_membership() {
+        let run = |literals: usize| {
+            let mut members: Vec<String> = (1..literals).map(|i| format!("\"x/m{i}\"")).collect();
+            members.push("\"crates/a\"".to_owned());
+            let root = format!(
+                "[workspace]\nmembers = [{}]\n[workspace.package]\nedition = \"2024\"\n",
+                members.join(", ")
+            );
+            let member =
+                "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+            let config: Vec<Value> = [
+                ("Cargo.toml", root.as_str()),
+                ("crates/a/Cargo.toml", member),
+            ]
+            .iter()
+            .map(
+                |(path, text)| json!({"path": path, "type": "present", "bytes": hex::encode(text)}),
+            )
+            .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            builder.add_document("crates/a/src/lib.rs", b"");
+            builder.add_document("crates/a/benches/auto.rs", b"");
+            let mut continuation = builder.into_continuation();
+            let mut most = 0;
+            let targets = loop {
+                let before = continuation.membership_work;
+                let done = continuation.advance();
+                most = most.max(continuation.membership_work - before);
+                if let Some(targets) = done {
+                    break targets;
+                }
+            };
+            (of(&targets, "crates/a/benches/auto.rs"), most)
+        };
+        let bench = owned("bench", "crates/a/benches/auto.rs");
+        assert_eq!(run(MAX_WORKSPACE_ENTRIES), (bench, MAX_WORKSPACE_ENTRIES));
+        assert_eq!(run(MAX_WORKSPACE_ENTRIES + 1), (None, 0));
+        // The oracle agrees on both sides of the cap.
+        for literals in [MAX_WORKSPACE_ENTRIES, MAX_WORKSPACE_ENTRIES + 1] {
+            let members: Vec<String> = (1..literals)
+                .map(|i| format!("\"x/m{i}\""))
+                .chain(["\"crates/a\"".to_owned()])
+                .collect();
+            let root = format!(
+                "[workspace]\nmembers = [{}]\n[workspace.package]\nedition = \"2024\"\n",
+                members.join(", ")
+            );
+            targets(
+                &[
+                    ("Cargo.toml", &root),
+                    (
+                        "crates/a/Cargo.toml",
+                        "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n",
+                    ),
+                ],
+                &[
+                    ("crates/a/src/lib.rs", ""),
+                    ("crates/a/benches/auto.rs", ""),
+                ],
+            );
+        }
+    }
+
+    /// #1610 re-review: an absolute entry (`/*`, `/*/`, `/a`) is no relative member, even for
+    /// an immediate child package of the root, so it proves nothing.
+    #[test]
+    fn an_absolute_workspace_entry_proves_nothing() {
+        let member =
+            "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+        let auto = |members: &str| {
+            let root = format!(
+                "[workspace]\nmembers = [{members}]\n[workspace.package]\nedition = \"2024\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("a/Cargo.toml", member)],
+                &[("a/src/lib.rs", ""), ("a/benches/auto.rs", "")],
+            );
+            of(&targets, "a/benches/auto.rs")
+        };
+        assert_eq!(auto("\"*\""), owned("bench", "a/benches/auto.rs"));
+        assert_eq!(auto("\"a\""), owned("bench", "a/benches/auto.rs"));
+        for absolute in [
+            "\"/*\"",
+            "\"/*/\"",
+            "\"/a\"",
+            "\"C:/a\"",
+            "\"a\\\\b\", \"a\"",
+        ] {
+            assert_eq!(auto(absolute), None, "{absolute}");
+        }
     }
 }
