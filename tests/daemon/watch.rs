@@ -1060,8 +1060,7 @@ fn transient_build_output_during_capture_does_not_hide_concurrent_source() {
     }
     let source = root.join("a.js");
     fs::write(&source, "function before() {}\n").unwrap();
-    let store =
-        trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
     let options = IndexOptions::new(root.to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let owner =
@@ -1137,8 +1136,7 @@ fn build_output_filter_preserves_ignore_changes_and_source_renames() {
     fs::write(root.join("src/.gitignore"), "*.java\n").unwrap();
     let nested_ignore = root.join("src/main/java/.gitignore");
     fs::write(&nested_ignore, "!target/\n!target/Example.java\n").unwrap();
-    let store =
-        trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
     let options = IndexOptions::new(root.to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let owner =
