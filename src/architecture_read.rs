@@ -446,7 +446,8 @@ impl EvidenceResponse {
             // target-only replay cannot, for example, see all package manifest witnesses.
             let mut pinned = parsed.clone();
             pinned.pin = Some(core.pin);
-            let mut replay = self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
+            let mut replay =
+                self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
             crate::rules::attach_declaration_groups(&mut payload, &mut replay, check)?;
         }
         Ok(payload)

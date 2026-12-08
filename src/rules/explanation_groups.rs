@@ -213,14 +213,30 @@ pub(crate) fn attach_declaration_groups(
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<()> {
     for field in ["instances", "testOnly"] {
-        let rows = payload[field].as_array_mut().context("store_unavailable: default rule rows absent")?;
-        let grouped = replay[field].as_array_mut().context("store_unavailable: grouped rule rows absent")?;
-        ensure!(rows.len() == grouped.len(), "store_unavailable: grouped rule row mismatch");
+        let rows = payload[field]
+            .as_array_mut()
+            .context("store_unavailable: default rule rows absent")?;
+        let grouped = replay[field]
+            .as_array_mut()
+            .context("store_unavailable: grouped rule rows absent")?;
+        ensure!(
+            rows.len() == grouped.len(),
+            "store_unavailable: grouped rule row mismatch"
+        );
         for (row, grouped) in rows.iter_mut().zip(grouped) {
             check()?;
             ensure!(
-                ["rule", "target", "destination", "referenceCount", "kindCounts", "status", "constraints"]
-                    .iter().all(|key| row[*key] == grouped[*key]),
+                [
+                    "rule",
+                    "target",
+                    "destination",
+                    "referenceCount",
+                    "kindCounts",
+                    "status",
+                    "constraints"
+                ]
+                .iter()
+                .all(|key| row[*key] == grouped[*key]),
                 "store_unavailable: grouped rule row mismatch"
             );
             row["declarationGroups"] = grouped["declarationGroups"].take();
@@ -400,8 +416,11 @@ mod tests {
         assert_eq!(tail["nextOffset"], Value::Null);
         assert_eq!(tail["totalGroups"], 23);
         assert_eq!(tail["omittedReferences"], 40);
-        let names = [summary, tail].into_iter().flat_map(|page| page["groups"].as_array().unwrap())
-            .map(|group| group["declaration"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+        let names = [summary, tail]
+            .into_iter()
+            .flat_map(|page| page["groups"].as_array().unwrap())
+            .map(|group| group["declaration"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
     }
 }

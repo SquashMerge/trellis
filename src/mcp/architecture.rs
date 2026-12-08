@@ -420,7 +420,9 @@ pub fn response(id: &Value, mut result: Value) -> Value {
 pub fn store_arguments(name: &str, arguments: &Value) -> Value {
     let mut arguments = arguments.clone();
     if let Some(object) = arguments.as_object_mut() {
-        if name != "trellis_rules_explain" || object.get("groupBy").and_then(Value::as_str) != Some("declaration") {
+        if name != "trellis_rules_explain"
+            || object.get("groupBy").and_then(Value::as_str) != Some("declaration")
+        {
             object.remove("offset");
         }
         object.remove("status");
@@ -1135,7 +1137,12 @@ pub fn capped(
             let data = &mut envelope["data"];
             let mut items = Vec::new();
             for field in ["instances", "testOnly"] {
-                for mut item in data[field].as_array_mut().map(std::mem::take).into_iter().flatten() {
+                for mut item in data[field]
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .into_iter()
+                    .flatten()
+                {
                     if paging.compact {
                         crate::rules::output::compact_evidence(&mut item);
                     }
@@ -1144,7 +1151,10 @@ pub fn capped(
             }
             let bases = intern_rule_bases(&mut items);
             for (field, item) in items {
-                data[field].as_array_mut().expect("grouped rule rows").push(item);
+                data[field]
+                    .as_array_mut()
+                    .expect("grouped rule rows")
+                    .push(item);
             }
             page_bases(data, &bases);
             clear_internal_rule_fields(data);

@@ -148,57 +148,107 @@ fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
 
     let state = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
-    write(root.path(), "Cargo.toml", "[workspace]\nmembers=['a','b']\nresolver='2'\n");
+    write(
+        root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+    );
     for member in ["a", "b"] {
         write(
             root.path(),
             &format!("{member}/Cargo.toml"),
-            &format!("[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde_json='1'\n"),
+            &format!(
+                "[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde_json='1'\n"
+            ),
         );
         let source: String = (0..23)
-            .map(|i| format!("pub fn f{i}() {{ serde_json::from_str::<bool>(\"true\").unwrap(); }}\n"))
+            .map(|i| {
+                format!("pub fn f{i}() {{ serde_json::from_str::<bool>(\"true\").unwrap(); }}\n")
+            })
             .collect();
         write(root.path(), &format!("{member}/src/lib.rs"), &source);
     }
-    write(root.path(), ".trellis/rules.toml", "version=1\n[external_policy]\ndeny=[{language='rust',package='serde_json',stdlib=false}]\n");
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[external_policy]\ndeny=[{language='rust',package='serde_json',stdlib=false}]\n",
+    );
     let store = publish(&state, root.path());
     let response = store.evidence_response().unwrap();
-    let checked = response.architecture_response("check", &json!({}), &mut || Ok(())).unwrap();
-    let instance = checked["instances"].as_array().unwrap().iter().find(|row| {
-        row["rule"] == "$external" && row["target"]["path"] == "a/src/lib.rs"
-            && row["destination"]["package"] == "serde_json"
-    }).expect("fixture must resolve the external package");
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let instance = checked["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$external"
+                && row["target"]["path"] == "a/src/lib.rs"
+                && row["destination"]["package"] == "serde_json"
+        })
+        .expect("fixture must resolve the external package");
+    // Keep sampled reference evidence small so the default wire page can fit its
+    // package descriptor alongside the rule instance. The source still has >20 groups.
+    const PAGE_SIZE: usize = 5;
     let mut args = json!({"rule":"$external", "target":instance["target"],
-        "destination":instance["destination"], "limit":20});
+        "destination":instance["destination"], "limit":PAGE_SIZE});
     let explain = |args: &serde_json::Value| {
         let store_args = architecture::store_arguments("trellis_rules_explain", args);
-        let mut payload = response.architecture_response("explain", &store_args, &mut || Ok(())).unwrap();
+        let mut payload = response
+            .architecture_response("explain", &store_args, &mut || Ok(()))
+            .unwrap();
         let semantic = architecture::uses_semantic_evidence(&payload);
-        architecture::sample_evidence(&mut payload, 20);
+        architecture::sample_evidence(&mut payload, PAGE_SIZE);
         let id = json!(1);
-        architecture::capped(&id, "trellis_rules_explain", architecture::envelope_with(&id, payload, semantic),
-            Some(Paging::from_arguments("trellis_rules_explain", Some(args))), true)["structuredContent"].clone()
+        let result = architecture::capped(
+            &id,
+            "trellis_rules_explain",
+            architecture::envelope_with(&id, payload, semantic),
+            Some(Paging::from_arguments("trellis_rules_explain", Some(args))),
+            true,
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
     };
-    let default = explain(&args);
-    let witnesses = default["data"]["externalPackages"][0]["evidence"].as_array().unwrap();
+    let mut default = explain(&args);
+    assert!(default["data"]["page"]["nextOffset"].is_null(), "{default}");
+    let witnesses = default["data"]["externalPackages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|package| package["identity"] == instance["destination"])
+        })
+        .and_then(|package| package["evidence"].as_array())
+        .unwrap_or_else(|| panic!("default explain omitted the package descriptor: {default}"));
     for path in ["a/Cargo.toml", "b/Cargo.toml"] {
-        assert!(witnesses.iter().any(|row| row["path"] == path), "{witnesses:?}");
+        assert!(
+            witnesses.iter().any(|row| row["path"] == path),
+            "{witnesses:?}"
+        );
     }
     args["groupBy"] = json!("declaration");
-    let first = explain(&args);
-    assert_eq!(first["data"]["page"], json!({"offset":0,"nextOffset":20,"total":23}));
-    args["expectedBasis"] = first["evidenceBasis"].clone();
-    args["offset"] = first["data"]["page"]["nextOffset"].clone();
-    let second = explain(&args);
-    assert_eq!(second["data"]["page"], json!({"offset":20,"nextOffset":null,"total":23}));
+    args["expectedBasis"] = default["evidenceBasis"].clone();
     let mut names = Vec::new();
     let mut count = 0;
-    let mut default = default;
     default["data"].as_object_mut().unwrap().remove("page");
-    for (mut page, size) in [(first, 20), (second, 3)] {
+    for offset in (0..23).step_by(PAGE_SIZE) {
+        args["offset"] = json!(offset);
+        let mut page = explain(&args);
+        let end = (offset + PAGE_SIZE).min(23);
+        let size = end - offset;
+        assert_eq!(
+            page["data"]["page"],
+            json!({"offset":offset,"nextOffset":(end < 23).then_some(end),"total":23})
+        );
         page["data"].as_object_mut().unwrap().remove("page");
         page["data"].as_object_mut().unwrap().remove("groupBy");
-        let summary = page["data"]["instances"][0].as_object_mut().unwrap().remove("declarationGroups").unwrap();
+        let summary = page["data"]["instances"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("declarationGroups")
+            .unwrap();
         assert_eq!(summary["totalGroups"], 23);
         let groups = summary["groups"].as_array().unwrap();
         assert_eq!(groups.len(), size);
@@ -210,7 +260,10 @@ fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
         assert_eq!(page, default);
     }
     assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
-    assert_eq!(Some(count), default["data"]["instances"][0]["referenceCount"].as_u64());
+    assert_eq!(
+        Some(count),
+        default["data"]["instances"][0]["referenceCount"].as_u64()
+    );
 }
 
 // Exact source selection must not interpret route-directory brackets as globs.
