@@ -548,18 +548,13 @@ impl CompletionOutcome {
             }
             Err(error) => {
                 // A terminal row retains only a typed code and a reason from a closed set.
-                // Opt-in diagnostics preserve the full cause in either process's log
-                // without letting a broken stderr change the terminal outcome.
-                if std::env::var("TRELLIS_INDEX_DIAGNOSTICS").as_deref() == Ok("1") {
+                // The full cause always reaches the process's log (#1603), without letting a
+                // broken stderr change the terminal outcome.
+                {
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr(), "index-phase request_failure={error:#}");
                 }
-                let (code, reason) = failure::classify(kind, &error);
-                Self::Failed(if reason == failure::NO_REASON {
-                    code.to_owned()
-                } else {
-                    format!("{code}: {reason}")
-                })
+                Self::Failed(stored_failure(kind, &error))
             }
         })
     }
@@ -574,6 +569,15 @@ impl CompletionOutcome {
                     && row.revision.is_none()
             }
         }
+    }
+}
+/// The terminal error a failed request's row records: its typed code and closed-set reason.
+pub(crate) fn stored_failure(kind: RequestKind, error: &anyhow::Error) -> String {
+    let (code, reason) = failure::classify(kind, error);
+    if reason == failure::NO_REASON {
+        code.to_owned()
+    } else {
+        format!("{code}: {reason}")
     }
 }
 /// The typed code a failed request's terminal row records, without its reason (#1442).

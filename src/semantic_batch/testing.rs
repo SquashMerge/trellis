@@ -139,6 +139,14 @@ pub(crate) fn edit_row<T: serde::Serialize + serde::de::DeserializeOwned>(
     })
 }
 
+/// The terminal error a semantic import request that failed with `error` records (#445).
+pub fn semantic_import_stored_failure(error: &anyhow::Error) -> String {
+    crate::store::requests::stored_failure(
+        crate::store::requests::RequestKind::SemanticImport,
+        error,
+    )
+}
+
 pub(crate) fn run_before_closure_hook(conn: &Connection) {
     if let Some(hook) = BEFORE_CLOSURE.with(|slot| slot.borrow_mut().take()) {
         hook(conn);

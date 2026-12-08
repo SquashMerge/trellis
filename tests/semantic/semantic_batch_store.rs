@@ -4456,6 +4456,111 @@ fn python_whole_document_module_definition_binds_nothing() {
     assert!(!join.targets.contains(&join.root));
 }
 
+/// #1603: a Python class redefined in one scope is one symbol in Pyrefly's output, its later
+/// definition a plain occurrence (textual's `tests/test_binding.py` defines `BrokenApp(App)`
+/// twice in one function). Both definitions name the same direct base, so the relationship
+/// claim `Broken# -> Base#` is the endpoint pair of two syntactic bases.
+fn redefined_class_world() -> (World, (PathBuf, String)) {
+    let source = "class Base:\n    pass\n\n\ndef test_redefined():\n    class Broken(Base):\n        pass\n\n    class Broken(Base):\n        pass\n";
+    let world =
+        world(|root| write_files(root, &[("app/__init__.py", ""), ("app/main.py", source)]));
+    let symbol = |name: &str| format!("scip-python python app 0 `app.main`/{name}");
+    let (base, test, broken) = (
+        symbol("Base#"),
+        symbol("test_redefined()."),
+        symbol("test_redefined().Broken#"),
+    );
+    let mut doc = DocSpec::new("app/main.py");
+    for (needle, nth, symbol, roles) in [
+        ("Base", 0, &base, 1),
+        ("test_redefined", 0, &test, 1),
+        ("Broken", 0, &broken, 1),
+        ("Base", 1, &base, 0),
+        // Pyrefly's redefinition: the same symbol, without the definition role.
+        ("Broken", 1, &broken, 0),
+        ("Base", 2, &base, 0),
+    ] {
+        doc = occ_at(doc, source, (needle, nth), None, symbol, roles);
+    }
+    let doc = doc
+        .symbol(&base, 7, &[])
+        .symbol(&test, 17, &[])
+        .symbol(&broken, 7, &[base.as_str()]);
+    let mut fixture = world.fixture().reference("pyrefly");
+    fixture.artifact("python", vec![doc]);
+    let descriptor = world.write(&fixture);
+    (world, descriptor)
+}
+
+/// #1603: the redefined class's relationship claim is one fact. The staged join, the memory
+/// rejoin and publication each derive exactly one `Extends` row, rather than failing closure
+/// with a duplicate relationship fact.
+#[test]
+fn python_class_redefined_in_one_scope_extends_its_base_once() {
+    use trellis::semantic_evidence::{RelationshipKind, TypeRelationship};
+    let (world, descriptor) = redefined_class_world();
+    let extends = |relationships: &[TypeRelationship]| {
+        relationships
+            .iter()
+            .filter(|r| r.kind == RelationshipKind::Extends)
+            .count()
+    };
+    let (mut admitted, _, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    let staged = testing::staged_publication(&mut admitted).unwrap();
+    assert_eq!(extends(&staged.type_relationships), 1);
+    drop(admitted);
+    let memory = world
+        .memory_rejoin(&descriptor, DestinationMutations::default())
+        .unwrap()
+        .publication;
+    assert_eq!(extends(&memory.type_relationships), 1);
+    let (pin, admitted, _) = world.publish(&descriptor).unwrap();
+    drop(admitted);
+    let published = world.store.semantic_at(pin).unwrap();
+    assert_published_matches_staged(&published, &staged);
+}
+
+/// #1603: a publication closure check that fails is typed, `index_failed: <check>`, never an
+/// internal error, and its cause names the offending document and fact for the daemon's log.
+#[test]
+fn duplicate_relationship_fact_fails_closure_typed_naming_its_document() {
+    let (world, descriptor) = redefined_class_world();
+    testing::before_join_closure(|conn| {
+        let inserted = conn
+            .execute(
+                "INSERT INTO out_type_relationships SELECT \
+                 (SELECT MAX(ord)+1 FROM out_type_relationships), doc, provenance_id, body \
+                 FROM out_type_relationships WHERE ord=(SELECT MIN(ord) FROM out_type_relationships)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+    });
+    let error = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(
+        testing::semantic_import_stored_failure(&error),
+        "index_failed: duplicate relationship fact"
+    );
+    let cause = format!("{error:#}");
+    assert!(
+        cause.contains("python document app/main.py: {") && cause.contains("extends"),
+        "{cause}"
+    );
+}
+
 /// Anchors `doc` with an occurrence of `len` bytes at `delta` into the first `anchor` in `source`.
 fn occ_in(
     doc: DocSpec,

@@ -30,7 +30,8 @@ pub(crate) const NO_REASON: &str = "";
 const STORAGE_FULL_REASON: &str = "database or disk is full";
 
 /// Every detail Trellis's SCIP capture, admission and import spell for `invalid_request`,
-/// `invalid_artifact` and `limit_exceeded` (limit names included), and the areas a
+/// `invalid_artifact` and `limit_exceeded` (limit names included), the publication closure
+/// checks a semantic import's `index_failed` names (#1603), and the areas a
 /// `producer_state_corrupt` failure names. It also maps the detail of any text-spelled code
 /// in [`PREFIXED_CODES`]. Byte-sorted for lookup.
 const REASONS: &[&str] = &[
@@ -46,6 +47,7 @@ const REASONS: &[&str] = &[
     "artifacts",
     "base batch changed",
     "candidate facts",
+    "captured proof document hash mismatch",
     "captured revision not retained",
     "captured source hash",
     "checked-in producer profile",
@@ -54,9 +56,11 @@ const REASONS: &[&str] = &[
     "competing range tags",
     "coverage artifact",
     "coverage completion",
+    "coverage count differs from the requested-language source count",
     "coverage disposition",
     "decoder context",
     "delta base",
+    "derived provenance without staged claim",
     "descriptor bytes",
     "descriptor decoder version",
     "descriptor digest",
@@ -65,8 +69,12 @@ const REASONS: &[&str] = &[
     "document entries",
     "document source binding",
     "duplicate artifact",
+    "duplicate binding fact",
+    "duplicate call binding fact",
     "duplicate coverage row",
+    "duplicate declaration binding fact",
     "duplicate document path",
+    "duplicate relationship fact",
     "duplicate semantic symbol key",
     "duplicate source path",
     "empty or reversed SCIP range",
@@ -108,6 +116,7 @@ const REASONS: &[&str] = &[
     "position encoding",
     "producer not pinned",
     "producer profile pin",
+    "proof on non-fact-bearing coverage",
     "protobuf parse",
     "range column outside source",
     "range components",
@@ -129,6 +138,8 @@ const REASONS: &[&str] = &[
     "selected role absent",
     "selected role is not absolute",
     "semantic import options",
+    "semantic row without coverage",
+    "semantic row without provenance",
     "signature occurrences",
     "signature position encoding",
     "signature relative path",
@@ -293,6 +304,18 @@ mod tests {
                 &typed("invalid_request", "producer not pinned")
             ),
             ("invalid_request", "producer not pinned")
+        );
+    }
+
+    /// #1603: a failed publication closure check is `index_failed` with the check as its
+    /// reason, never `internal error`; the document it names stays out of the row.
+    #[test]
+    fn closure_check_failure_keeps_its_check() {
+        let error = typed("index_failed", "duplicate relationship fact")
+            .context("python document tests/test_binding.py: {\"kind\":\"extends\"}");
+        assert_eq!(
+            classify(RequestKind::SemanticImport, &error),
+            ("index_failed", "duplicate relationship fact")
         );
     }
 

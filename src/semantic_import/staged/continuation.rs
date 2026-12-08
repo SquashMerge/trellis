@@ -700,10 +700,9 @@ impl JoinContinuation {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (ord, doc) in &page {
                 join.ctx.check_cancel()?;
-                anyhow::ensure!(
-                    exists(conn, "SELECT 1 FROM out_coverage WHERE ord=?1", &[doc])?,
-                    "semantic row without coverage"
-                );
+                if !exists(conn, "SELECT 1 FROM out_coverage WHERE ord=?1", &[doc])? {
+                    return Err(closure_failure("semantic row without coverage", None));
+                }
                 self.last = *ord;
             }
             if page.is_empty() {
@@ -730,6 +729,18 @@ impl JoinContinuation {
     }
 }
 
+/// A per-document closure check (#1603): a failure is typed `index_failed: <check>` and names
+/// the document for the daemon's failure line.
+fn closure_check(ok: bool, check: &'static str, document: &native::DocumentKey) -> Result<()> {
+    if ok {
+        return Ok(());
+    }
+    Err(closure_failure(
+        check,
+        Some(format!("{} document {}", document.language, document.path)),
+    ))
+}
+
 /// The captured side's completed global rows, with a live reservation for their source set.
 fn captured_global<'a>(join: &StagedJoin<'a>) -> Result<streaming::CompletedGlobal<'a>> {
     streaming::CompletedGlobal::new(join.ctx, 0, false, join.captured.source_set_id())
@@ -754,10 +765,11 @@ impl JoinContinuation {
             .producer
             .languages
             .contains(&language_of(&document.language)?);
-        anyhow::ensure!(
+        closure_check(
             coverage.is_some() == requested,
-            "coverage count differs from the requested-language source count"
-        );
+            "coverage count differs from the requested-language source count",
+            document,
+        )?;
         let Some((doc, body, provenance)) = coverage else {
             return Ok(());
         };
@@ -768,35 +780,37 @@ impl JoinContinuation {
         let state: semantic::Coverage = serde_json::from_str(&body)?;
         if let Some(provenance) = provenance.as_deref() {
             let provenance: serde_json::Value = serde_json::from_str(provenance)?;
-            anyhow::ensure!(
+            closure_check(
                 exists(
                     conn,
                     "SELECT 1 FROM nat_docs WHERE rev=0 AND language=?1 AND path=?2 AND content_hash=?3",
                     &[
                         &document.language,
                         &document.path,
-                        &provenance["contentHash"].as_str()
-                    ]
+                        &provenance["contentHash"].as_str(),
+                    ],
                 )? && provenance["document"]["language"].as_str()
                     == Some(document.language.as_str())
                     && provenance["document"]["path"].as_str() == Some(document.path.as_str()),
-                "captured proof document hash mismatch"
-            );
+                "captured proof document hash mismatch",
+                document,
+            )?;
         }
         for table in &OUTPUT_TABLES[2..] {
-            anyhow::ensure!(
+            closure_check(
                 !exists(
                     conn,
                     &format!(
                         "SELECT 1 FROM {table} o WHERE o.doc=?1 AND NOT EXISTS \
                  (SELECT 1 FROM out_provenance p WHERE p.id=o.provenance_id AND p.doc=o.doc) LIMIT 1"
                     ),
-                    &[&doc]
+                    &[&doc],
                 )?,
-                "semantic row without provenance"
-            );
+                "semantic row without provenance",
+                document,
+            )?;
         }
-        anyhow::ensure!(
+        closure_check(
             !exists(
                 conn,
                 // `proof_identities` by its arms (claims hold positive IDs, witness proofs negative
@@ -806,48 +820,52 @@ impl JoinContinuation {
              LEFT JOIN witness_proofs w ON w.identity_id=o.claim_id \
              LEFT JOIN sources s ON s.ord=COALESCE(c.source_ord,w.source_ord) WHERE o.doc=?1 AND \
              (s.ord IS NULL OR s.language<>?2 OR s.path<>?3 OR o.kind NOT IN (0,1,2,3)) LIMIT 1",
-                &[&doc, &document.language, &document.path]
+                &[&doc, &document.language, &document.path],
             )?,
-            "derived provenance without staged claim"
-        );
+            "derived provenance without staged claim",
+            document,
+        )?;
         if provenance.is_none()
             || !matches!(
                 state.state,
                 semantic::CoverageState::Complete | semantic::CoverageState::Partial
             )
         {
-            anyhow::ensure!(
+            closure_check(
                 !exists(
                     conn,
                     "SELECT 1 FROM out_provenance WHERE doc=?1 LIMIT 1",
-                    &[&doc]
+                    &[&doc],
                 )?,
-                "proof on non-fact-bearing coverage"
-            );
+                "proof on non-fact-bearing coverage",
+                document,
+            )?;
         }
         for table in ["out_declaration_bindings", "out_call_bindings"] {
-            anyhow::ensure!(
+            closure_check(
                 !exists(
                     conn,
                     &format!(
                         "SELECT 1 FROM {table} WHERE doc=?1 GROUP BY provenance_id, \
                  json_extract(body,'$.join.anchor') HAVING COUNT(*)>1 LIMIT 1"
                     ),
-                    &[&doc]
+                    &[&doc],
                 )?,
-                "duplicate binding fact"
-            );
+                "duplicate binding fact",
+                document,
+            )?;
         }
-        anyhow::ensure!(
+        closure_check(
             !exists(
                 conn,
                 "SELECT 1 FROM out_type_relationships WHERE doc=?1 GROUP BY provenance_id, \
              json_extract(body,'$.kind'),json_extract(body,'$.source'),json_extract(body,'$.target') \
              HAVING COUNT(*)>1 LIMIT 1",
-                &[&doc]
+                &[&doc],
             )?,
-            "duplicate relationship fact"
-        );
+            "duplicate relationship fact",
+            document,
+        )?;
         let mut symbols = conn.prepare_cached(
             "SELECT c.artifact,json_extract(s.body,'$.key'),json_extract(s.body,'$.key.symbol'), \
              json_extract(s.body,'$.key.scope') FROM out_symbols s JOIN out_provenance p \

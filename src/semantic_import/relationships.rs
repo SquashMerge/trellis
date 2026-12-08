@@ -278,7 +278,9 @@ fn java_base_ranges<S: JoinStore>(
 }
 
 /// Extends and implements: one relationship per claim between a direct base's two exact
-/// endpoints.
+/// endpoints. Two direct bases can name one endpoint pair: Pyrefly gives a class redefined in
+/// one scope a single symbol, so each definition's base is the same claim's (#1603). The claim
+/// is one fact, emitted for the first such base only.
 fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     store: &S,
     index: &I,
@@ -286,6 +288,8 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     doc: &native::DocumentKey,
     bases: Vec<DirectBase>,
 ) -> Result<()> {
+    let mut emitted_operation = store.operation()?;
+    let mut emitted = BTreeSet::new();
     for (owner_range, base_range, kind) in bases {
         let mut operation = store.operation()?;
         store.reserve_operation(&mut operation, || {
@@ -331,6 +335,16 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             }
             continue;
         };
+        store.reserve_operation(&mut emitted_operation, || {
+            staged::sizes::sum(&[
+                staged::sizes::map_entries::<(String, String, semantic::RelationshipKind), ()>(1)?,
+                source_symbol.len() as u64,
+                target_symbol.len() as u64,
+            ])
+        })?;
+        if !emitted.insert((source_symbol.clone(), target_symbol.clone(), kind)) {
+            continue;
+        }
         store.reserve_operation(&mut operation, || {
             index.relationship_endpoints_clone_bytes(
                 &doc.language,
