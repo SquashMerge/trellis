@@ -3,7 +3,7 @@
 - **Issue:** [#1597](https://github.com/SquashMerge/trellis/issues/1597)
 - **Owner ruling:** remove `trellis_read_source` from the default catalog and let `trellis_declaration` return a bounded body ([ruling](https://github.com/SquashMerge/trellis/issues/1597#issue-6861035241))
 - **Date:** 2026-12-08
-- **Ratification:** proposed
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08): it implements the owner's #1597 ruling as written. Text cleared by Prime2 at 625463ba (PR #1615)
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [Catalog compaction (#836)](../../mcp-readonly-pilot-contract.md#amendment-836-catalog-compaction), [Declaration (W3)](../../mcp-readonly-pilot-contract.md#trellis_declaration-w3), [Source ranges (W5)](../../mcp-readonly-pilot-contract.md#trellis_read_source-w5)
 
 ## Why
