@@ -9,7 +9,7 @@
 Review requirements (not an owner ruling): [declaration grouping review](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803).
 
 The catalog-visible input/output additions in this amendment use `toolVersion`
-**49**. Schema version remains 1. Default-mode responses remain unchanged.
+**50**. Schema version remains 1. Default-mode responses remain unchanged.
 
 ## Group explanation references by declaration
 
