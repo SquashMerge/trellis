@@ -335,7 +335,9 @@ impl JoinCtx<'_> {
     }
 }
 
-/// Contract `Symbol.key`: a conflicting duplicate key in one producer artifact invalidates it.
+/// Contract `Symbol.key`: a key is unique per namespace in one producer artifact. The join
+/// leaves out the rows of a key the producer shares (#1602), so a duplicate here is a broken
+/// closure invariant, reported typed.
 const DUPLICATE_SYMBOL_KEY: &str = "duplicate semantic symbol key";
 
 /// A failed publication closure check (#1603): the join's own typed error, holding only the
@@ -779,13 +781,20 @@ impl DocumentClaims {
             let claim = decode_reserved_claim(row, &side.ctx.live, &mut reservation)?;
             if claim.envelope.record_kind == "symbolInformation"
                 && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
-                && !symbol_kinds.contains_key(symbol)
             {
-                reservation.grow(sizes::sum(&[
-                    symbol.len() as u64,
-                    sizes::map_entries::<String, Option<i64>>(1)?,
-                ])?)?;
-                symbol_kinds.insert(symbol.to_owned(), claim.envelope.raw["kind"].as_i64());
+                // Symbol informations that state different concrete kinds for one symbol prove
+                // none, so neither can make one of its definitions the only compatible target;
+                // an unspecified kind (`0`) beside a concrete one states nothing (#1602).
+                let kind = claim.envelope.raw["kind"].as_i64();
+                if let Some(stated) = symbol_kinds.get_mut(symbol) {
+                    *stated = super::coordinates::fold_kind(*stated, kind);
+                } else {
+                    reservation.grow(sizes::sum(&[
+                        symbol.len() as u64,
+                        sizes::map_entries::<String, Option<i64>>(1)?,
+                    ])?)?;
+                    symbol_kinds.insert(symbol.to_owned(), kind);
+                }
             }
             reservation.grow(sizes::sum(&[
                 claim.captured_proof_id.len() as u64,
@@ -1431,6 +1440,15 @@ impl<'a> JoinStore for StagedSide<'a> {
             return Err(ScipCaptureError::MissingProof.into());
         }
         Ok(Cow::Borrowed(claim))
+    }
+
+    fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
+        self.ctx.charge(1)?;
+        Ok(self
+            .ctx
+            .conn
+            .prepare_cached(crate::store::staging::SHARED_INFORMATION)?
+            .query_row([&claim.captured_proof_id], |row| row.get(0))?)
     }
 
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
@@ -2718,9 +2736,8 @@ impl StagedJoin<'_> {
             ),
         ] {
             if count(sql)? != 0 {
-                // A producer that gives one global symbol information in two documents of an
-                // artifact (rust-analyzer does across Cargo targets) is an invalid artifact,
-                // reported typed like any other, not an internal error.
+                // The join leaves out every key a producer shares (#1602), so this guards
+                // that invariant; it stays a typed artifact failure, never a partial result.
                 if message == DUPLICATE_SYMBOL_KEY {
                     return Err(ScipCaptureError::InvalidArtifact(message.into()).into());
                 }

@@ -182,6 +182,9 @@ impl JoinStore for Metered<'_, '_> {
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
         self.inner.symbol_kind(language, path, symbol)
     }
+    fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
+        self.inner.shared_symbol_information(claim)
+    }
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
