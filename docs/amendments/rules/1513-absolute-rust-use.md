@@ -3,7 +3,7 @@
 - **Issue:** [#1513](https://github.com/SquashMerge/trellis/issues/1513)
 - **Owner ruling:** read absolute `use` paths through the extern prelude, preserving the edition-2015 guard, as requested in [#1513](https://github.com/SquashMerge/trellis/issues/1513) and confirmed in the [review](https://github.com/SquashMerge/trellis/pull/1563#pullrequestreview-6243204641)
 - **Date:** 2026-12-08
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08): it extends #1270's ratified extern-prelude reading of leading `::` paths, with its edition-2015 guard, to `use` declarations. Text cleared by Prime2 at e298dd4b (PR #1563)
 - **Amends:** [Absolute use declarations in #1270](1270-path-selectors.md#absolute-use-declarations)
 
 This supersedes #1270's sentence that skips `use ::std::fs;` and cuts its scope. A leading
