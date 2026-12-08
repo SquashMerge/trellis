@@ -3426,8 +3426,10 @@ fn references_rust_absolute_globs_respect_the_edition_root() {
         ),
         (
             PACKAGE,
-            "mod alloc { pub mod core { pub fn item() {} } }",
-            "use ::alloc as a; use a::*;",
+            // The outer glob starts at the crate root in edition 2015, where `s`
+            // names the local module rather than the child's absolute alias.
+            "mod s { pub mod core { pub fn item() {} } }",
+            "use ::std as s; use s::*;",
             false,
         ),
         (EDITION_2021, "", "mod std {} use ::std::*;", true),

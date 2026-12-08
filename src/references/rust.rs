@@ -3141,6 +3141,13 @@ impl RustResolver<'_> {
                             Some(external::RustBinding::Package(_))
                         )
                     } else {
+                        // The outer `use` can start at the crate root in edition 2015.
+                        // Proving a lexical alias's own target doesn't settle that reading.
+                        if self.root(at) != Some(self.scopes[at].module)
+                            && self.root_reading(at, name, check)? == RootReading::Other
+                        {
+                            return Ok(true);
+                        }
                         let document = self.scopes[at].document;
                         let source_set = &docs[document].key.source_set_id;
                         let root = self.root(at).expect("proved root");
