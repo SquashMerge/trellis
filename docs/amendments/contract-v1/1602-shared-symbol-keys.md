@@ -1,9 +1,9 @@
 # Amendment (#1602): a symbol key the producer shares is left out, not the artifact
 
 - **Issue:** [#1602](https://github.com/SquashMerge/trellis/issues/1602)
-- **Owner ruling:** none yet. The issue asks that one duplicate key in a producer's output no longer reject the whole artifact, and that only the colliding symbols be rejected, with a typed per-document reason.
+- **Owner ruling:** owner, 2026-12-08: ratified as written, including `reasons.capturedDiagnostics` as the published per-document reason; follow-ups [#1610](https://github.com/SquashMerge/trellis/issues/1610) (why rust-analyzer gives these keys) and [#1611](https://github.com/SquashMerge/trellis/issues/1611) (restore a key once it becomes unique, by a full re-import if needed)
 - **Date:** 2026-12-08
-- **Ratification:** proposed, for the owner's ratification (changes a contract-v1 correctness rule and Decision 0002's #394 rule); not ratified
+- **Ratification:** Ratified by the owner on 2026-12-08. Text cleared by Prime2 at 25199533 (PR #1609). [#1611](https://github.com/SquashMerge/trellis/issues/1611) will amend the lifetime rule below
 - **Amends:** [Records and bindings](../../semantic-evidence/contract-v1.md#records-and-bindings), [Cargo target namespaces](../../semantic-evidence/contract-v1.md#cargo-target-namespaces), [Artifact validity and failure disposition](../../semantic-evidence/contract-v1.md#artifact-validity-and-failure-disposition), [Decision 0002: Cargo target symbol namespaces (#394)](../../semantic-evidence/decisions/0002-publication-rejoin.md#amendment-cargo-target-symbol-namespaces-394-owner-ruling-2026-10-30)
 
 This changes a contract-v1 correctness rule and the #394 owner ruling in Decision 0002, so it
