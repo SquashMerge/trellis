@@ -3417,31 +3417,46 @@ fn references_rust_wildcard_imported_local_std_module_precedes_standard_library(
 
 #[test]
 fn references_rust_absolute_globs_respect_the_edition_root() {
-    for (edition, local, imports, external_core) in [
+    for (edition, source, external_core) in [
         (
             PACKAGE,
-            "mod alloc { pub mod core { pub fn item() {} } }",
-            "use ::alloc::*;",
+            concat!(
+                "mod alloc { pub mod core { pub fn item() {} } } ",
+                "mod child { use ::alloc::*; fn f() { core::item(); } }",
+            ),
             false,
         ),
         (
             PACKAGE,
             // The outer glob starts at the crate root in edition 2015, where `s`
             // names the local module rather than the child's absolute alias.
-            "mod s { pub mod core { pub fn item() {} } }",
-            "use ::std as s; use s::*;",
+            concat!(
+                "mod s { pub mod core { pub fn item() {} } } ",
+                "mod child { use ::std as s; use s::*; fn f() { core::item(); } }",
+            ),
             false,
         ),
-        (EDITION_2021, "", "mod std {} use ::std::*;", true),
+        (
+            PACKAGE,
+            // The same root reading applies inside a lexical block in the root module.
+            concat!(
+                "mod s { pub mod core { pub fn local_only() {} } } ",
+                "pub fn run() { use ::std as s; use s::*; core::local_only(); }",
+            ),
+            false,
+        ),
         (
             EDITION_2021,
-            "",
-            "mod std {} use ::std as s; use s::*;",
+            "mod child { mod std {} use ::std::*; fn f() { core::item(); } }",
+            true,
+        ),
+        (
+            EDITION_2021,
+            "mod child { mod std {} use ::std as s; use s::*; fn f() { core::item(); } }",
             true,
         ),
     ] {
-        let source = format!("{local} mod child {{ {imports} fn f() {{ core::item(); }} }}");
-        let input = with_cargo_manifest(snapshot(&[("src/lib.rs", &source)]), edition);
+        let input = with_cargo_manifest(snapshot(&[("src/lib.rs", source)]), edition);
         let data = project_rust_source(&input, 20);
         let core_edge = data["production"].as_array().unwrap().iter().any(|edge| {
             edge["target"]["kind"] == "externalPackage" && edge["target"]["package"] == "core"

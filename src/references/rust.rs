@@ -3143,9 +3143,7 @@ impl RustResolver<'_> {
                     } else {
                         // The outer `use` can start at the crate root in edition 2015.
                         // Proving a lexical alias's own target doesn't settle that reading.
-                        if self.root(at) != Some(self.scopes[at].module)
-                            && self.root_reading(at, name, check)? == RootReading::Other
-                        {
+                        if self.root_reading(at, name, check)? == RootReading::Other {
                             return Ok(true);
                         }
                         let document = self.scopes[at].document;
