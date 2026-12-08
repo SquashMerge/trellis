@@ -221,6 +221,88 @@ async fn call_graph_callers_matches_fresh_incoming_sites_under_app_and_test_filt
     session.finish();
 }
 
+/// #1598: at the caller depth frontier, the `app` and `includeTests` filters reject stored
+/// candidates without reading them. Rejected sites count as `filtered`, with their hints;
+/// `depth` counts only the kept, unread candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_frontier_counts_filtered_and_kept_candidates() {
+    use crate::graph_fixtures::{self, bind};
+
+    let files = [
+        ("src/lib.rs", "fn root() {}\n"),
+        (
+            "web/a.rs",
+            "fn web_prod() { root(); }\n#[test]\nfn web_unit() { root(); }\n",
+        ),
+        ("admin/b.rs", "fn admin_prod() { root(); }\n"),
+    ];
+    let mut spec = graph_fixtures::Spec::new(&files);
+    spec.bindings = vec![
+        bind("web_prod", 0, "root"),
+        bind("web_unit", 0, "root"),
+        bind("admin_prod", 0, "root"),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(temp.path(), &files);
+    graph_fixtures::publish_in(temp.path(), &identity.root, &spec);
+    let checkout = Checkout::activate(
+        temp,
+        identity,
+        topology,
+        Some("version = 1\n[apps.web]\nroots = [\"web\"]\n[apps.admin]\nroots = [\"admin\"]\n"),
+        15985,
+    )
+    .await;
+    let mut session = checkout.session();
+    // One kept production candidate (web_prod), one test-role candidate (web_unit) and one
+    // outside the app (admin_prod), all at the depth-0 frontier.
+    for (tests, depth, filtered, hints) in [
+        (false, 1, 2, &["app", "includeTests"][..]),
+        (true, 2, 1, &["app"][..]),
+    ] {
+        let reply = session.ask(
+            "trellis_call_graph",
+            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::root","direction":"callers",
+                "depth":0,"app":"web","includeTests":tests}),
+            None,
+        );
+        let result = &reply["data"]["result"];
+        assert_eq!(result["nodes"].as_array().unwrap().len(), 1, "{reply}");
+        assert_eq!(result["edges"], json!([]));
+        assert_eq!(result["omitted"]["depth"], depth, "{reply}");
+        assert_eq!(result["omitted"]["filtered"], filtered, "{reply}");
+        assert_eq!(result["omitted"]["evidence"], 0);
+        let root = &result["nodes"][0]["declaration"]["syntaxId"];
+        let rows: Vec<_> = result["frontier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert_eq!(&row["nodeId"], root);
+                (
+                    row["reason"].as_str().unwrap(),
+                    row["omittedCalls"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("depth", depth), ("filtered", filtered)]);
+        let advertised: Vec<_> = result["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hint| hint.as_str().unwrap())
+            .collect();
+        for hint in ["app", "includeTests"] {
+            assert_eq!(
+                advertised.contains(&hint),
+                hints.contains(&hint),
+                "{hint}: {advertised:?}"
+            );
+        }
+    }
+    session.finish();
+}
+
 /// The rules file of the rules-check and authored-app tests: `[apps.console]` takes the admin
 /// directory from its manifest, and the server and web files each have their app's layer.
 const RULES: &str = "version = 1\n\

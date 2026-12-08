@@ -23,7 +23,9 @@ the reached caller's stored file, `includeTests` admits stored test callers
 (production only by default), and `includeExternal` cannot add an external
 caller. Both filters apply to each name match's stored caller path and role
 before its evidence is read, so `omitted.filtered` counts the candidate sites
-they remove, including a site whose binding would have placed it elsewhere.
+they remove, including a site whose binding would have placed it elsewhere,
+at every expanded node and at the depth frontier, with the usual `filtered`
+frontier row and `app` or `includeTests` hint.
 The selected root is always retained.
 
 Edges still point from the measured caller to the callee; depth is the shortest

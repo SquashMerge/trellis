@@ -856,8 +856,8 @@ impl Expansion {
         self.head += 1;
         let target = &node.declaration;
         let target_id = &target.syntax_id;
-        // (test, outside app) of each candidate site a filter removes.
-        let mut removed = Vec::new();
+        // Candidate sites the filters remove, counted by (test, outside app).
+        let mut removed = BTreeMap::<(bool, bool), u64>::new();
         let mut admit = |path: &str, role: native::DeclarationRole| {
             let test = role == native::DeclarationRole::Test;
             let outside_app = request
@@ -865,7 +865,7 @@ impl Expansion {
                 .as_ref()
                 .is_some_and(|files| !files.contains(path));
             if (test && !request.include_tests) || outside_app {
-                removed.push((test, outside_app));
+                *removed.entry((test, outside_app)).or_default() += 1;
                 return false;
             }
             true
@@ -873,6 +873,7 @@ impl Expansion {
         if node.depth == request.depth {
             // Like the callee frontier's unread calls, the caller frontier counts the
             // unexpanded candidate sites the filters keep, without proving their bindings.
+            // The sites the filters remove are counted as filtered, with their hints.
             let mut sites = 0;
             source.visit_incoming(
                 target,
@@ -884,6 +885,7 @@ impl Expansion {
                 },
                 &mut |_, _, _| Ok(()),
             )?;
+            self.filter_removed(request, target_id, removed);
             add_omission(&mut self.frontier, target_id, FrontierReason::Depth, sites);
             return Ok(());
         }
@@ -983,18 +985,28 @@ impl Expansion {
             );
             Ok(())
         })?;
-        for (test, outside_app) in removed {
-            let class = CallClass {
-                selected: None,
-                reason: BoundaryReason::None,
-                exact_target: None,
-                external: false,
-                test,
-                outside_app,
-            };
-            self.filtered(request, target_id, &class);
-        }
+        self.filter_removed(request, target_id, removed);
         Ok(())
+    }
+
+    /// Records the candidate caller sites that the `includeTests` and `app` filters removed
+    /// from `node_id`'s stored name matches, as `filtered` omissions with their hints.
+    fn filter_removed(
+        &mut self,
+        request: &GraphRequest,
+        node_id: &str,
+        removed: BTreeMap<(bool, bool), u64>,
+    ) {
+        for ((test, outside_app), count) in removed {
+            add_omission(&mut self.frontier, node_id, FrontierReason::Filtered, count);
+            let hints = self.filtered_hints.entry(node_id.to_string()).or_default();
+            if outside_app {
+                hints.insert("app".to_string());
+            }
+            if test && !request.include_tests {
+                hints.insert("includeTests".to_string());
+            }
+        }
     }
 
     fn cut_evidence(&mut self, node_id: &str, reason: BoundaryReason, count: u64) {
