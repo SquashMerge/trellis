@@ -185,14 +185,22 @@ pub(crate) fn classify(
     error: &anyhow::Error,
 ) -> (&'static str, &'static str) {
     use crate::store::StorageFull;
-    if let Some(typed) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<TypedFailure>())
-    {
+    // The join's own closure failure (#1603) is `index_failed` with its check; the join
+    // spells it without reaching this module.
+    if let Some((code, detail)) = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<TypedFailure>()
+            .map(|typed| (typed.code, typed.detail.as_str()))
+            .or_else(|| {
+                cause
+                    .downcast_ref::<crate::semantic_import::ClosureFailure>()
+                    .map(|closure| ("index_failed", closure.0))
+            })
+    }) {
         let reason = REASONS
-            .binary_search(&typed.detail.as_str())
+            .binary_search(&detail)
             .map_or(UNLISTED_REASON, |index| REASONS[index]);
-        return (typed.code, reason);
+        return (code, reason);
     }
     // `typed_storage_full` attaches `StorageFull` as context, which only the error itself
     // downcasts to; a chain element can also be a plain `StorageFull`.
@@ -312,7 +320,10 @@ mod tests {
     /// reason, never `internal error`; the document it names stays out of the row.
     #[test]
     fn closure_check_failure_keeps_its_check() {
-        let error = typed("index_failed", "duplicate relationship fact").context("staged closure");
+        let error = anyhow::Error::from(crate::semantic_import::ClosureFailure(
+            "duplicate relationship fact",
+        ))
+        .context("staged closure");
         assert_eq!(
             classify(RequestKind::SemanticImport, &error),
             ("index_failed", "duplicate relationship fact")

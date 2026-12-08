@@ -338,6 +338,21 @@ impl JoinCtx<'_> {
 /// Contract `Symbol.key`: a conflicting duplicate key in one producer artifact invalidates it.
 const DUPLICATE_SYMBOL_KEY: &str = "duplicate semantic symbol key";
 
+/// A failed publication closure check (#1603): the join's own typed error, holding only the
+/// closed check. The request classifier, outside the join, records it as `index_failed:
+/// <check>`; its `Display` is that same text, which a catch-up stores as its unavailable
+/// coverage diagnostic.
+#[derive(Debug)]
+pub(crate) struct ClosureFailure(pub(crate) &'static str);
+
+impl std::fmt::Display for ClosureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index_failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ClosureFailure {}
+
 /// A failed publication closure check (#1603): the join derived rows that publication forbids.
 /// The import fails typed, `index_failed: <check>`, never as an internal error. The error holds
 /// only the closed check, because a catch-up stores its text as a coverage diagnostic. `at`,
@@ -355,10 +370,7 @@ pub(super) fn closure_failure(check: &'static str, at: Option<String>) -> anyhow
     }
     #[cfg(feature = "test-support")]
     crate::semantic_batch::testing::note_closure_failure(line);
-    anyhow::Error::from(crate::store::requests::TypedFailure {
-        code: "index_failed",
-        detail: check.to_owned(),
-    })
+    ClosureFailure(check).into()
 }
 
 /// The offending fact a closure failure names, cut to a bounded length for the log line.
