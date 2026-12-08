@@ -92,7 +92,7 @@ test("the fifteen-tool order and unchanged schemas are explicit", () => {
     "trellis_rules_for",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 49);
+  assert.equal(describe.toolVersion.const, 50);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -236,6 +236,10 @@ test("call graph accepts only its closed, unclamped public input", () => {
   assert.ok(validate({ ...valid, depth: 0, maxNodes: 1, maxCalls: 0 }));
   assert.ok(validate({ ...valid, depth: 5, maxNodes: 150, maxCalls: 500, semanticProducerId: null }));
   assert.ok(validate({ ...valid, semanticProducerId: "scip-typescript" }));
+  assert.equal(graph.inputSchema.properties.direction.default, "callees");
+  for (const direction of ["callees", "callers"]) assert.ok(validate({ ...valid, direction }));
+  for (const direction of [null, "incoming", 1]) assert.equal(validate({ ...valid, direction }), false);
+  assert.match(graph.description, /which functions reach X within N calls\?/);
   for (const depth of [6, -1, 1.5, null, "2"]) assert.equal(validate({ ...valid, depth }), false, `depth ${depth}`);
   for (const maxNodes of [0, 151, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxNodes }), false, `maxNodes ${maxNodes}`);
   for (const maxCalls of [-1, 501, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxCalls }), false, `maxCalls ${maxCalls}`);

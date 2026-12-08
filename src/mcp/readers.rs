@@ -431,13 +431,18 @@ pub(super) fn call_graph_read<'a>(
         ..
     } = cx;
     let query = tools::call_graph_query(&serde_json::Value::Object(args.clone()));
+    let direction = if args.get("direction").and_then(|value| value.as_str()) == Some("callers") {
+        crate::graph_query::GraphDirection::Callers
+    } else {
+        crate::graph_query::GraphDirection::Callees
+    };
     let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
     let lookup_key = args.get("lookupKey").and_then(|value| value.as_str());
     let expected = validated_expected_basis(args);
     let app = args.get("app").and_then(|value| value.as_str());
     Some(Box::new(move |runtime, response, sampled, _query| {
         let mut query = query.clone();
-        // #851: calls into declarations outside the app's files are filtered.
+        // #851: the reached declarations must be within the app's files.
         let mut app_check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || runtime.mcp_clock_now() >= deadline
@@ -473,7 +478,7 @@ pub(super) fn call_graph_read<'a>(
             }
             Ok(())
         };
-        let mut answer = response.graph_query(&query, expected, &mut check)?;
+        let mut answer = response.graph_query_directed(&query, direction, expected, &mut check)?;
         if let Err(error) = &answer.outcome {
             return Ok(call_graph_failure(id, error));
         }

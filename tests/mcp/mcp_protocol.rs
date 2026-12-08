@@ -6657,7 +6657,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 49,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 50,
             "{reply}"
         );
     }
@@ -18948,6 +18948,15 @@ async fn call_graph_compact_and_basis_table_through_mcp() {
     let mut mcp = GraphMcp::start(666, &[spec], Default::default()).await;
     let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER});
     let full = mcp.graph(mcp.args("a", producer.clone()));
+    let mut explicit = mcp.graph(mcp.args(
+        "a",
+        json!({"semanticProducerId":graph_fixtures::PRODUCER,"direction":"callees"}),
+    ));
+    explicit["requestId"] = full["requestId"].clone();
+    assert_eq!(
+        serde_json::to_vec(&full).unwrap(),
+        serde_json::to_vec(&explicit).unwrap()
+    );
     let mut compact_args = producer.clone();
     compact_args["compact"] = json!(true);
     let compact = mcp.graph(mcp.args("a", compact_args));
@@ -18995,6 +19004,274 @@ async fn call_graph_compact_and_basis_table_through_mcp() {
         );
     }
     mcp.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_depth_three_keeps_cycles_and_convergent_edges() {
+    use graph_fixtures::bind;
+    let left = bind("left", 0, "root");
+    let spec = with_bindings(
+        &[(
+            "a.rs",
+            "fn root() { join(); }\nfn left() { root(); root(); }\nfn right() { root(); }\n\
+             fn join() { left(); right(); }\nfn entry() { join(); }\nfn beyond() { entry(); }\n",
+        )],
+        vec![
+            bind("root", 0, "join"),
+            left.clone(),
+            graph_fixtures::Bind { nth: 1, ..left },
+            bind("right", 0, "root"),
+            bind("join", 0, "left"),
+            bind("join", 1, "right"),
+            bind("entry", 0, "join"),
+            bind("beyond", 0, "entry"),
+        ],
+    );
+    let mut mcp = GraphMcp::start(15981, &[spec], Default::default()).await;
+    let call = |mcp: &mut GraphMcp, depth, max_nodes, max_calls| {
+        mcp.graph(mcp.args(
+            "root",
+            json!({"direction":"callers","depth":depth,"maxNodes":max_nodes,"maxCalls":max_calls}),
+        ))
+    };
+    let full = call(&mut mcp, 3, 8, 10);
+    assert_eq!(full["data"]["requested"]["direction"], "callers");
+    assert_eq!(
+        full["data"]["responseOmitted"],
+        json!({"nodes":0,"edges":0})
+    );
+    let result = &full["data"]["result"];
+    let mut nodes: Vec<_> = result["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                mcp.name(&node["declaration"]["syntaxId"]),
+                node["depth"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    nodes.sort();
+    // Hand-checked transitive key, with beyond at distance four.
+    assert_eq!(
+        nodes,
+        [
+            ("entry", 3),
+            ("join", 2),
+            ("left", 1),
+            ("right", 1),
+            ("root", 0)
+        ]
+        .map(|(name, depth)| (name.to_owned(), depth))
+    );
+    let mut edges: Vec<_> = result["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            assert_eq!(edge["call"]["ownerSyntaxId"], edge["from"]);
+            (
+                mcp.name(&edge["from"]),
+                mcp.name(&edge["to"]),
+                edge["callSiteCount"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    edges.sort();
+    assert_eq!(
+        edges,
+        [
+            ("entry", "join", 1),
+            ("join", "left", 1),
+            ("join", "right", 1),
+            ("left", "root", 2),
+            ("right", "root", 1),
+            ("root", "join", 1),
+        ]
+        .map(|(caller, callee, count)| (caller.to_owned(), callee.to_owned(), count))
+    );
+    assert_eq!(
+        result["omitted"],
+        json!({"callLimit":0,"depth":1,"evidence":0,"filtered":0,"responseBytes":0})
+    );
+    assert_eq!(full["truncationReason"], "limit");
+    for (depth, nodes, calls, omitted_depth, omitted_calls) in
+        [(0, 8, 10, 3, 0), (1, 8, 10, 2, 0), (3, 8, 0, 0, 3)]
+    {
+        let cut = call(&mut mcp, depth, nodes, calls);
+        assert_eq!(cut["data"]["result"]["omitted"]["depth"], omitted_depth);
+        assert_eq!(cut["data"]["result"]["omitted"]["callLimit"], omitted_calls);
+        assert_eq!(cut["truncationReason"], "limit");
+    }
+    let call_cut = call(&mut mcp, 1, 8, 1);
+    let result = &call_cut["data"]["result"];
+    let edges = result["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        edges[0]["callSiteCount"].as_u64().unwrap()
+            + result["omitted"]["callLimit"].as_u64().unwrap(),
+        3
+    );
+    let node_cut = call(&mut mcp, 3, 1, 10);
+    let result = &node_cut["data"]["result"];
+    assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
+    let edges = result["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    for edge in edges {
+        assert_eq!(edge["to"], mcp.id_of("root"));
+        assert_eq!(edge["boundaryReason"], "nodeLimit");
+        assert!(result["frontier"].as_array().unwrap().iter().any(|row| {
+            row["reason"] == "nodeLimit"
+                && row["targetId"] == edge["from"]
+                && row["nodeId"] == edge["to"]
+        }));
+    }
+    mcp.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_cuts_missing_and_stale_evidence_at_the_expanded_node() {
+    use graph_fixtures::bind;
+    let files = &[(
+        "a.rs",
+        "fn root() {}\nfn middle() { root(); }\nfn distant() { middle(); }\n",
+    )];
+    for (spec, node, reason) in [
+        (
+            with_bindings(files, vec![bind("middle", 0, "root")]),
+            "middle",
+            "missingEvidence",
+        ),
+        (
+            graph_fixtures::Spec::syntax_only(files),
+            "root",
+            "missingEvidence",
+        ),
+        (
+            graph_fixtures::Spec {
+                requested_version: "v2".into(),
+                ..with_bindings(files, vec![bind("middle", 0, "root")])
+            },
+            "root",
+            "stale",
+        ),
+    ] {
+        let mut mcp = GraphMcp::start(15982, &[spec], Default::default()).await;
+        let incoming = mcp.call_tool("trellis_incoming_calls", mcp.args(node, json!({})));
+        let calls = incoming["data"]["callers"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0]["bindingMatch"], "boundHere");
+        assert_eq!(calls[0]["boundaryReason"], reason);
+        let graph = mcp.graph(mcp.args("root", json!({"direction":"callers","compact":true})));
+        assert_eq!(graph["data"]["requested"]["maxNodes"], 50);
+        assert_eq!(graph["data"]["requested"]["maxCalls"], 60);
+        let result = &graph["data"]["result"];
+        assert_eq!(
+            result["nodes"].as_array().unwrap().len(),
+            if node == "root" { 1 } else { 2 }
+        );
+        assert_eq!(result["omitted"]["evidence"], 1);
+        assert_eq!(
+            result["frontier"],
+            json!([{
+                "reason":"evidence","boundaryReason":reason,"nodeId":mcp.id_of(node),
+                "callId":null,"targetId":null,"nextOrdinal":null,"omittedCalls":1
+            }])
+        );
+        assert_eq!(graph["partial"], true);
+        assert_eq!(graph["truncated"], false);
+        mcp.finish();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_byte_limit_keeps_an_ancestor_closed_prefix() {
+    let mut source = "fn root() {}\n".to_owned();
+    let mut bindings = Vec::new();
+    for number in 0..100 {
+        let name = format!("caller{number:03}");
+        source.push_str(&format!("fn {name}() {{ root(); }}\n"));
+        bindings.push(graph_fixtures::bind(&name, 0, "root"));
+    }
+    let spec = with_bindings(&[("a.rs", &source)], bindings);
+    let mut mcp = GraphMcp::start(15983, &[spec], Default::default()).await;
+    let graph = mcp.graph(mcp.args(
+        "root",
+        json!({"direction":"callers","depth":1,"maxNodes":150,"maxCalls":100}),
+    ));
+    assert_eq!(graph["truncationReason"], "response_bytes");
+    let result = &graph["data"]["result"];
+    let nodes = result["nodes"].as_array().unwrap();
+    let edges = result["edges"].as_array().unwrap();
+    assert!(!edges.is_empty() && edges.len() < 100);
+    assert_eq!(nodes.len(), edges.len() + 1);
+    assert_eq!(
+        graph["data"]["responseOmitted"],
+        json!({"nodes":101-nodes.len(),"edges":100-edges.len()})
+    );
+    assert_eq!(result["omitted"]["responseBytes"], 100 - edges.len());
+    for (edge, node) in edges.iter().zip(&nodes[1..]) {
+        assert_eq!(edge["from"], node["declaration"]["syntaxId"]);
+        assert_eq!(edge["to"], mcp.id_of("root"));
+        assert_eq!(node["depth"], 1);
+    }
+    mcp.finish();
+}
+
+#[test]
+#[ignore = "local benchmark corpus check"]
+fn benchmark_callers_1598() {
+    let root = Path::new("/var/lib/mimir-worklink/daemon/tmp/opencode/trellis-1598-corpus");
+    let topology = trellis::store::topology::TopologyRoots::production().unwrap();
+    let cache = topology.cache.parent().unwrap();
+    let data = topology.data.parent().unwrap();
+    let mut peer = Peer::start_with_phase_env(
+        Some(root),
+        None,
+        &[
+            ("XDG_CACHE_HOME", cache.as_os_str()),
+            ("XDG_DATA_HOME", data.as_os_str()),
+        ],
+    );
+    let described = peer.ask(describe_call(1));
+    tool(&described, None, true);
+    let basis = &described["result"]["structuredContent"]["evidenceBasis"];
+    let reply = peer.ask(call(
+        false,
+        json!(2),
+        "trellis_call_graph",
+        json!({
+            "schemaVersion":1,"lookupKey":"src/measured_parse.rs::install","direction":"callers",
+            "depth":3,"compact":true,"maxNodes":150,"maxCalls":500,"expectedBasis":basis
+        }),
+    ));
+    tool(&reply, None, true);
+    let envelope = &reply["result"]["structuredContent"];
+    let result = &envelope["data"]["result"];
+    let nodes = result["nodes"].as_array().unwrap();
+    let edges = result["edges"].as_array().unwrap();
+    let callers: std::collections::BTreeSet<_> = edges
+        .iter()
+        .map(|edge| edge["from"].as_str().unwrap())
+        .collect();
+    let files: std::collections::BTreeSet<_> = nodes
+        .iter()
+        .map(|node| &node["declaration"])
+        .filter(|decl| callers.contains(decl["syntaxId"].as_str().unwrap()))
+        .map(|decl| decl["document"]["path"].as_str().unwrap())
+        .collect();
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "files":files,"nodes":nodes.len(),"edges":edges.len(),"omitted":result["omitted"],
+            "responseOmitted":envelope["data"]["responseOmitted"],
+            "truncationReason":envelope["truncationReason"],
+            "frontier":result["frontier"]
+        }))
+        .unwrap()
+    );
+    assert!(!edges.is_empty(), "benchmark needs bound semantic calls");
 }
 
 /// #778: without semantic evidence every call is a boundary. Calls whose callee name

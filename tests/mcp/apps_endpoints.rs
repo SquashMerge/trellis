@@ -92,6 +92,16 @@ impl Checkout {
     async fn publish(files: &[(&str, &str)], rules: Option<&str>, session: u64) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let (identity, topology) = published_inactive_checkout(temp.path(), files);
+        Self::activate(temp, identity, topology, rules, session).await
+    }
+
+    async fn activate(
+        temp: tempfile::TempDir,
+        identity: trellis::store::topology::WorkspaceIdentity,
+        topology: trellis::store::topology::TopologyRoots,
+        rules: Option<&str>,
+        session: u64,
+    ) -> Self {
         if let Some(rules) = rules {
             fs::create_dir(identity.root.join(".trellis")).unwrap();
             fs::write(identity.root.join(".trellis/rules.toml"), rules).unwrap();
@@ -119,6 +129,97 @@ impl Checkout {
             next: 0,
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_matches_fresh_incoming_sites_under_app_and_test_filters() {
+    use crate::graph_fixtures::{self, bind};
+    use std::collections::BTreeSet;
+
+    let files = [
+        ("src/lib.rs", "fn root() {}\nfn elsewhere() {}\n"),
+        (
+            "web/a.rs",
+            "fn web_prod() { root(); }\n#[test]\nfn web_unit() { root(); }\n\
+             fn wrong_target() { root(); }\n",
+        ),
+        ("admin/b.rs", "fn admin_prod() { root(); }\n"),
+    ];
+    let mut spec = graph_fixtures::Spec::new(&files);
+    spec.bindings = vec![
+        bind("web_prod", 0, "root"),
+        bind("web_unit", 0, "root"),
+        bind("admin_prod", 0, "root"),
+        bind("wrong_target", 0, "elsewhere"),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(temp.path(), &files);
+    graph_fixtures::publish_in(temp.path(), &identity.root, &spec);
+    let checkout = Checkout::activate(
+        temp,
+        identity,
+        topology,
+        Some("version = 1\n[apps.web]\nroots = [\"web\"]\n[apps.admin]\nroots = [\"admin\"]\n"),
+        15984,
+    )
+    .await;
+    let mut session = checkout.session();
+    let incoming = session.ask(
+        "trellis_incoming_calls",
+        json!({"schemaVersion":1,"lookupKey":"src/lib.rs::root"}),
+        None,
+    );
+    assert_eq!(incoming["data"]["boundElsewhereOmitted"], 1);
+    let data = &incoming["data"];
+    let callers = data["callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 3);
+    for (app, tests, expected_count) in [
+        (None, false, 2),
+        (None, true, 3),
+        (Some("web"), false, 1),
+        (Some("web"), true, 2),
+        (Some("admin"), true, 1),
+    ] {
+        let mut arguments = json!({
+            "schemaVersion":1,"lookupKey":"src/lib.rs::root",
+            "direction":"callers","depth":1,"includeTests":tests
+        });
+        if let Some(app) = app {
+            arguments["app"] = json!(app);
+        }
+        // The standalone tool does not have these two flags: apply the same file and
+        // stored-role filters to its boundHere rows when comparing the two surfaces.
+        let expected: BTreeSet<_> = callers
+            .iter()
+            .filter(|caller| {
+                let document = &data["documents"][caller["doc"].as_u64().unwrap() as usize];
+                let path = document["document"]["path"].as_str().unwrap();
+                caller["bindingMatch"] == "boundHere"
+                    && (tests || caller["callerRole"] == "production")
+                    && app.is_none_or(|app| path.split('/').next() == Some(app))
+            })
+            .map(|caller| caller["callId"].as_str().unwrap())
+            .collect();
+        assert_eq!(expected.len(), expected_count);
+        let reply = session.ask("trellis_call_graph", arguments, None);
+        let result = &reply["data"]["result"];
+        let edges = result["edges"].as_array().unwrap();
+        let actual: BTreeSet<_> = edges
+            .iter()
+            .map(|edge| {
+                assert_eq!(edge["to"], data["symbolId"]);
+                assert_eq!(edge["effectiveFreshness"], "fresh");
+                edge["call"]["id"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            result["omitted"]["filtered"],
+            callers.len() - expected.len()
+        );
+        assert_eq!(result["omitted"]["evidence"], 0);
+    }
+    session.finish();
 }
 
 /// The rules file of the rules-check and authored-app tests: `[apps.console]` takes the admin

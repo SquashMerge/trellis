@@ -1,0 +1,6 @@
+[env]
+TMPDIR = { value = "/var/lib/mimir-worklink/daemon/tmp/opencode", force = true }
+
+[profile.dev.package.trellis]
+opt-level = 0
+debug = 0

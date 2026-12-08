@@ -905,7 +905,7 @@
                   "$ref": "#/$defs/SearchAvailability"
                 },
                 "toolVersion": {
-                  "const": 49
+                  "const": 50
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -8947,7 +8947,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Build a bounded rooted call graph from one declaration, expanding only fresh exact semantic bindings. Defaults: depth 2, maxNodes 8, maxCalls 10 with full proofs; `compact:true` keeps node and stable lookup keys, names, paths, edge kinds and resolutions, drops bindings, coverage and provenance, and defaults to maxNodes 50, maxCalls 60. Each distinct semantic basis appears once in `semanticBases`; `responseOmitted` counts nodes and edges cut to fit the response. Without imported evidence every edge stops at the root; use trellis_outgoing_calls instead. Unexpanded calls whose callee is named like a project declaration rank before other names (`Some`, `clone`); `omitted.callLimit` counts the cut. `app` stops at calls into declarations outside that app (`omitted.filtered`, hint `app`). `possiblyStale` and `stale` bindings are not expanded. With `app`, `building` (retryable) means the revision's architecture is still being computed: call again after `error.retryAfterMs`.",
+    "description": "Build a bounded rooted call graph from one declaration, expanding only exact semantic bindings. Defaults to callees. Callers mode (direction:\"callers\") at depth N answers \"which functions reach X within N calls?\" in one request, following fresh bindings and reporting unproven expansion in frontier and omitted.evidence. Defaults: depth 2, maxNodes 8, maxCalls 10 with full proofs; compact:true keeps node and stable lookup keys, names, paths, edge kinds and resolutions, drops bindings, coverage and provenance, and defaults to maxNodes 50, maxCalls 60. Each distinct semantic basis appears once in semanticBases; responseOmitted counts nodes and edges cut to fit the response. For syntax-only calls use trellis_outgoing_calls or trellis_incoming_calls. In callees mode, unexpanded calls whose callee is named like a project declaration rank first. omitted.callLimit counts sites cut by maxCalls. app filters the reached files (omitted.filtered); includeTests includes test declarations. With app, building means the revision's architecture is still being computed: retry after error.retryAfterMs.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -9015,6 +9015,14 @@
           "maximum": 5,
           "minimum": 0,
           "type": "integer"
+        },
+        "direction": {
+          "default": "callees",
+          "enum": [
+            "callees",
+            "callers"
+          ],
+          "type": "string"
         },
         "expectedBasis": {
           "$ref": "#/$defs/Basis",
@@ -9802,6 +9810,18 @@
         "Frontier": {
           "additionalProperties": false,
           "properties": {
+            "boundaryReason": {
+              "enum": [
+                "missingEvidence",
+                "stale",
+                "ambiguous",
+                "unresolved",
+                "external",
+                "dispatch",
+                "catchingUp",
+                "needsReimport"
+              ]
+            },
             "callId": {
               "anyOf": [
                 {
@@ -9834,7 +9854,8 @@
                 "nodeLimit",
                 "callLimit",
                 "filtered",
-                "responseBytes"
+                "responseBytes",
+                "evidence"
               ]
             },
             "targetId": {
@@ -9997,6 +10018,9 @@
               "minimum": 0,
               "type": "integer"
             },
+            "direction": {
+              "const": "callers"
+            },
             "includeExternal": {
               "type": "boolean"
             },
@@ -10088,6 +10112,9 @@
                   "$ref": "#/$defs/UInt"
                 },
                 "depth": {
+                  "$ref": "#/$defs/UInt"
+                },
+                "evidence": {
                   "$ref": "#/$defs/UInt"
                 },
                 "filtered": {

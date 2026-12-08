@@ -1,0 +1,43 @@
+# Amendment (#1598): bounded caller traversal
+
+- **Issue:** [#1598](https://github.com/SquashMerge/trellis/issues/1598)
+- **Owner ruling:** The [2026-12-08 ruling](https://github.com/SquashMerge/trellis/issues/1598#issue-6861035857) adds transitive caller graphs to `trellis_call_graph`.
+- **Date:** 2026-12-08
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40)
+
+`toolVersion` is **50** (previously 49, [#1590](1590-small-output-schemas.md)).
+`trellis_call_graph` adds the optional `direction: "callees" | "callers"` input.
+Omission and explicit `"callees"` return the existing response unchanged.
+`"callers"` is echoed in both `data.requested` and `data.result.request` and
+answers “which functions reach X within N calls?” with `depth:N`.
+
+Caller expansion walks the selected native name matches that
+`trellis_incoming_calls` labels `boundHere` on the same admitted snapshot:
+the selected producer has a fresh, exact, direct or constructor binding to
+the declaration being expanded. Name-only matches, stale evidence, and dispatch
+or other unproven bindings do not establish edges. A fresh binding to a
+different declaration is excluded, as in `trellis_incoming_calls`. The
+standalone tool and its name-match limitations are unchanged. `app` restricts
+the reached caller's stored file, `includeTests` admits stored test callers
+(production only by default), and `includeExternal` cannot add an external
+caller. The selected root is always retained.
+
+Edges still point from the measured caller to the callee; depth is the shortest
+distance from the root in the requested traversal direction. Each node is
+emitted once, including when reached through a cycle, and all admitted edge
+groups are retained. At `maxNodes`, an edge may report a caller ID without
+admitting the caller node, with a `nodeLimit` boundary and frontier entry
+anchored at the expanded callee. The existing bounds, grouping, compact
+defaults, ancestor-closed response prefix, `omitted` counts and
+`responseOmitted` node/edge counts still apply. In caller mode the `depth` count
+reports eligible, bound caller sites at the depth frontier.
+
+When evidence prevents expansion, a `frontier` row with `reason:"evidence"`
+identifies the node whose callers could not be fully established, gives the
+`boundaryReason`, and counts the known candidate sites cut in `omittedCalls`.
+Zero means the evidence gap does not have any counted site, not that the node
+has no callers. `omitted.evidence` sums those sites in caller mode. Evidence
+cuts set `partial`; `truncated` continues to report only bounds. The existing
+response-byte reduction retains frontier rows for retained nodes and reports
+its own omissions separately.

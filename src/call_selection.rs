@@ -157,6 +157,14 @@ pub struct HistoryFacts {
 
 /// Everything the evaluation reads. Errors are read failures, aborts or [`GraphIntegrity`].
 pub trait GraphSource {
+    /// Visits the same selected native name matches as the incoming-call list.
+    fn visit_incoming(
+        &mut self,
+        _target: &native::Declaration,
+        _visit: &mut IncomingVisitor<'_>,
+    ) -> Result<()> {
+        anyhow::bail!("store_unavailable: incoming graph source unavailable")
+    }
     fn snapshot(&self) -> &GraphSnapshot;
     /// `None` means the producer is not published for the revision.
     fn producer_languages(&mut self, producer_id: &str) -> Result<Option<BTreeSet<String>>>;
@@ -210,6 +218,9 @@ pub trait GraphSource {
         Ok(())
     }
 }
+
+pub(crate) type IncomingVisitor<'a> =
+    dyn FnMut(&mut dyn GraphSource, &native::Declaration, &native::Call) -> Result<()> + 'a;
 
 fn select_binding<'a>(
     semantic: Option<&'a SemanticDocument>,
@@ -304,6 +315,33 @@ pub(crate) struct CallDisposition<'a> {
     pub selected: Option<(&'a CallBinding, &'a sem::Provenance)>,
     pub boundary_reason: BoundaryReason,
     pub exact_target: Option<(&'a String, &'a DocumentKey)>,
+}
+
+/// The exact, currently fresh target behind an incoming call's `boundHere` or
+/// `boundElsewhere` classification. An older-basis overlay is not fresh evidence.
+pub(crate) fn fresh_direct_target(
+    reason: BoundaryReason,
+    freshness: Freshness,
+    target: Option<&str>,
+) -> Option<&str> {
+    if reason == BoundaryReason::None && freshness == Freshness::Fresh {
+        target
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn caller_traversal_requires_effectively_fresh_direct_evidence() {
+    let target = Some("target");
+    for (reason, freshness, expected) in [
+        (BoundaryReason::None, Freshness::Fresh, target),
+        (BoundaryReason::None, Freshness::PossiblyStale, None),
+        (BoundaryReason::Dispatch, Freshness::Fresh, None),
+    ] {
+        assert_eq!(fresh_direct_target(reason, freshness, target), expected);
+    }
 }
 
 pub(crate) fn call_disposition<'a>(

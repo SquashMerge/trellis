@@ -2192,25 +2192,7 @@ impl EvidenceResponse {
                 .map_or("", |(dir, _)| dir);
             // SQLite orders the indexed matches before returning only the
             // required prefix. A directory match must not include descendants.
-            let mut ranked = self.db.prepare(
-                "SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role
-                 FROM native_version_calls c
-                 JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
-                 JOIN document_versions v ON v.vid=c.vid
-                 JOIN native_source_sets s ON s.id=?2
-                 JOIN native_version_declarations d ON d.vid=c.vid AND d.syntax_id=c.owner_syntax_id
-                 WHERE c.language=?3 AND c.callee_lookup_key=?4
-                   AND m.language=c.language
-                   AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
-                 ORDER BY CASE d.role WHEN 'production' THEN 1 WHEN 'test' THEN 2 ELSE 0 END,
-                   CASE WHEN m.path=?5 THEN 0
-                     WHEN (?6='' AND instr(m.path,'/')=0)
-                       OR (?6<>'' AND substr(m.path,1,length(?6)+1)=?6||'/'
-                           AND instr(substr(m.path,length(?6)+2),'/')=0)
-                     THEN 1 ELSE 2 END,
-                   m.path COLLATE BINARY, c.start_byte, c.end_byte, c.id COLLATE BINARY
-                 LIMIT ?7",
-            )?;
+            let mut ranked = self.db.prepare(RANKED_INCOMING_CALLS)?;
             let mut rows = ranked.query(params![
                 selected.key,
                 selected_key.source_set_id,
@@ -2360,6 +2342,26 @@ impl EvidenceResponse {
         }))
     }
 }
+
+/// The selected same-name candidate relation shared by incoming calls and caller traversal.
+pub(crate) const RANKED_INCOMING_CALLS: &str = "
+    SELECT v.id,c.id,c.owner_syntax_id,m.path,d.role,c.ordinal
+    FROM native_version_calls c
+    JOIN revision_documents m ON m.vid=c.vid AND m.revision_id=?1
+    JOIN document_versions v ON v.vid=c.vid
+    JOIN native_source_sets s ON s.id=?2
+    JOIN native_version_declarations d ON d.vid=c.vid AND d.syntax_id=c.owner_syntax_id
+    WHERE c.language=?3 AND c.callee_lookup_key=?4
+      AND m.language=c.language
+      AND m.coverage_selected=1 AND m.coverage_state IN ('complete','partial')
+    ORDER BY CASE d.role WHEN 'production' THEN 1 WHEN 'test' THEN 2 ELSE 0 END,
+      CASE WHEN m.path=?5 THEN 0
+        WHEN (?6='' AND instr(m.path,'/')=0)
+          OR (?6<>'' AND substr(m.path,1,length(?6)+1)=?6||'/'
+              AND instr(substr(m.path,length(?6)+2),'/')=0)
+        THEN 1 ELSE 2 END,
+      m.path COLLATE BINARY, c.start_byte, c.end_byte, c.id COLLATE BINARY
+    LIMIT ?7";
 
 /// Hint rank by location relative to the calling document: the same document,
 /// then the same directory, then elsewhere (#167).
