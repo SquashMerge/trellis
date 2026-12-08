@@ -1,9 +1,9 @@
 # Amendment (#1601): a symlink is never a source
 
 - **Issue:** [#1601](https://github.com/SquashMerge/trellis/issues/1601)
-- **Owner ruling:** none yet; #1601 asks that an in-repository symlink be indexed or skipped per file, never fail the whole index (T00: untrusted repository content gets bounded handling)
+- **Owner ruling:** none; supervisor ruling on #1601 (2026-12-08): a symlink is skipped by the source walker with no diagnostic, as an ignored path is, which satisfies #1601's "indexed or skipped per file" (T00: untrusted repository content gets bounded handling)
 - **Date:** 2026-12-07
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08): it implements T05's existing "no symlink traversal" and T00's bounded handling of repository content. Skipping a link with no diagnostic, rather than a typed per-file reason, is ratified explicitly. Text reviewed with Prime2's wording correction at 843d16ee (PR #1606)
 - **Amends:** [#64 one-capture admission boundary](../../local-topology.md#64-one-capture-admission-boundary-intermediate-not-a-rebuild-lifecycle), [T05 — Watch, capture, reassembly and publication](../../local-topology.md#t05--watch-capture-reassembly-and-publication)
 
 The #64 boundary says that "nonregular eligible sources such as FIFOs refuse admission rather
@@ -23,10 +23,13 @@ it points to:
 | a file outside the checkout | skipped |
 | nothing (a dangling link) | skipped |
 
-A skipped link is never opened or followed, is not in the admitted inventory, and adds no
-diagnostic: the index is the same as for the checkout without the link. The rest of the
-checkout indexes. Adding or removing a link changes nothing that is published; the watcher may
-still reconcile on its events, as T05 says for any event it cannot classify.
+The source walker neither opens nor follows a skipped link. The link is not in the admitted
+inventory and contributes no source and no diagnostic, so the indexed sources are the same as
+for the checkout without the link, and the rest of the checkout indexes. The watcher may
+reconcile on link events, as T05 says for any event it cannot classify, and publish changed
+directory observations (a parent directory's stamp changes when a link is added or removed);
+the link itself does not change the indexed sources. The no-follow rule is the source
+walker's; the watcher may canonicalize event paths.
 
 This was already the walk's outcome for a symlinked directory without a source extension and
 for a symlinked `tsconfig.<name>.json`, and what [`java-python-support.md`](../../java-python-support.md)
