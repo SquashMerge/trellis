@@ -1444,10 +1444,25 @@ impl<'a> JoinStore for StagedSide<'a> {
 
     fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
         self.ctx.charge(1)?;
-        Ok(self
+        let shared: bool = self
             .ctx
             .conn
             .prepare_cached(crate::store::staging::SHARED_INFORMATION)?
+            .query_row([&claim.captured_proof_id], |row| row.get(0))?;
+        // A rejoin's destination decides over the claims of the documents it keeps unchanged
+        // (#1611), so a key its dropped documents shared can publish from one remaining claim.
+        // Dropping claims never shares a key, so only a shared one is re-decided.
+        let local = claim.envelope.raw["symbol"]
+            .as_str()
+            .is_some_and(|symbol| symbol.starts_with("local "));
+        if !shared || self.rev == 0 || local {
+            return Ok(shared);
+        }
+        self.ctx.charge(1)?;
+        Ok(self
+            .ctx
+            .conn
+            .prepare_cached(crate::store::staging::SHARED_AT_DESTINATION)?
             .query_row([&claim.captured_proof_id], |row| row.get(0))?)
     }
 

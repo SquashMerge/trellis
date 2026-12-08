@@ -763,6 +763,32 @@ pub(crate) const SHARED_INFORMATION: &str = "SELECT EXISTS(SELECT 1 FROM claims 
      OR EXISTS(SELECT 1 FROM claims c JOIN info_symbols s ON s.artifact=c.artifact AND s.symbol=c.symbol \
      WHERE c.proof_id=?1 AND s.global>0 AND s.total>1)";
 
+/// Whether the non-local symbol information claim with proof ID `?1`, which its artifact
+/// shares, still shares its key at a rejoin's destination (#1611): another claim of its key,
+/// or of its symbol when either is global, belongs to a document whose bytes the destination
+/// keeps (`nat_docs` revision 1 has it with revision 0's content hash). A local key's claims
+/// all belong to its own document, which the destination keeps whenever it joins the claim,
+/// so it is never re-decided. Each branch seeks the claims of one key or one symbol's global
+/// claims, so the work is the key's claims the destination dropped, plus one.
+pub(crate) const SHARED_AT_DESTINATION: &str = "SELECT EXISTS(SELECT 1 FROM claims m \
+     JOIN claims o ON o.symbol=m.symbol AND o.presence=2 AND o.target_root IS m.target_root \
+     WHERE m.proof_id=?1 AND o.artifact=m.artifact AND o.claim_id<>m.claim_id AND EXISTS(\
+     SELECT 1 FROM sources s JOIN nat_docs a ON a.rev=0 AND a.language=s.language AND a.path=s.path \
+     JOIN nat_docs b ON b.rev=1 AND b.language=s.language AND b.path=s.path \
+     WHERE s.ord=o.source_ord AND b.content_hash=a.content_hash)) \
+     OR EXISTS(SELECT 1 FROM claims m JOIN claims o ON o.symbol=m.symbol AND o.presence=2 \
+     AND o.target_root IS NULL WHERE m.proof_id=?1 AND m.target_root IS NOT NULL \
+     AND o.artifact=m.artifact AND EXISTS(\
+     SELECT 1 FROM sources s JOIN nat_docs a ON a.rev=0 AND a.language=s.language AND a.path=s.path \
+     JOIN nat_docs b ON b.rev=1 AND b.language=s.language AND b.path=s.path \
+     WHERE s.ord=o.source_ord AND b.content_hash=a.content_hash)) \
+     OR EXISTS(SELECT 1 FROM claims m JOIN claims o ON o.symbol=m.symbol AND o.presence=2 \
+     WHERE m.proof_id=?1 AND m.target_root IS NULL AND o.artifact=m.artifact \
+     AND o.claim_id<>m.claim_id AND EXISTS(\
+     SELECT 1 FROM sources s JOIN nat_docs a ON a.rev=0 AND a.language=s.language AND a.path=s.path \
+     JOIN nat_docs b ON b.rev=1 AND b.language=s.language AND b.path=s.path \
+     WHERE s.ord=o.source_ord AND b.content_hash=a.content_hash))";
+
 /// Counts the symbol information claim `?1` toward its key (#1602).
 const COUNT_INFORMATION_KEY: &str = "INSERT INTO info_keys(artifact,symbol,scope,claims) \
      SELECT c.artifact,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord \
@@ -776,9 +802,10 @@ const COUNT_INFORMATION_SYMBOL: &str = "INSERT INTO info_symbols(artifact,symbol
      ON CONFLICT(artifact,symbol) DO UPDATE SET global=global+excluded.global,total=total+1";
 
 #[cfg(feature = "test-support")]
-pub(crate) fn shared_information_sql() -> [&'static str; 3] {
+pub(crate) fn shared_information_sql() -> [&'static str; 4] {
     [
         SHARED_INFORMATION,
+        SHARED_AT_DESTINATION,
         COUNT_INFORMATION_KEY,
         COUNT_INFORMATION_SYMBOL,
     ]

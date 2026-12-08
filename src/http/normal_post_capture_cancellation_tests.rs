@@ -38,8 +38,8 @@ fn pair_snapshot(index: &std::path::Path) -> PairSnapshot {
             .unwrap();
     assert_eq!(
         tables.len(),
-        93,
-        "compare exact schema-51 derived evidence inventory"
+        94,
+        "compare exact schema-52 derived evidence inventory"
     );
     let expected = vec![
         "class_projections",
@@ -123,6 +123,7 @@ fn pair_snapshot(index: &std::path::Path) -> PairSnapshot {
         "semantic_raw_inherited",
         "semantic_raw_proof_documents",
         "semantic_raw_proofs",
+        "semantic_raw_shared_keys",
         "semantic_reference_candidates",
         "semantic_reference_roles",
         "semantic_references",
@@ -139,7 +140,7 @@ fn pair_snapshot(index: &std::path::Path) -> PairSnapshot {
     assert_eq!(
         tables.iter().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "exact schema-51 table names: complete paired native, semantic and search evidence"
+        "exact schema-52 table names: complete paired native, semantic and search evidence"
     );
     for required in [
         "document_versions",

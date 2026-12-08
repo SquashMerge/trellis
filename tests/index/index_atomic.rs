@@ -787,9 +787,9 @@ fn sqlite_snapshot(
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    // Check exact schema-51 names before comparing evidence and the logical
+    // Check exact schema-52 names before comparing evidence and the logical
     // search corpus. FTS shadow bytes depend on publication/merge history.
-    const REQUIRED_V40_TABLES: [&str; 93] = [
+    const REQUIRED_V40_TABLES: [&str; 94] = [
         "class_projections",
         "class_relations",
         "classes",
@@ -871,6 +871,7 @@ fn sqlite_snapshot(
         "semantic_raw_inherited",
         "semantic_raw_proof_documents",
         "semantic_raw_proofs",
+        "semantic_raw_shared_keys",
         "semantic_reference_candidates",
         "semantic_reference_roles",
         "semantic_references",
