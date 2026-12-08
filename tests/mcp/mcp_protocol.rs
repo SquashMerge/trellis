@@ -6296,41 +6296,83 @@ pub(crate) fn next_reply(reader: &mut BufReader<std::os::unix::net::UnixStream>)
     serde_json::from_str(&line).unwrap()
 }
 
-/// Decision 0009 §7: four admitted calls on a connection run at once; a fifth
-/// is refused at once, without queueing, in the pre-resolution shape.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn four_calls_run_concurrently_and_a_fifth_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
-    let gate = ReadGate::default();
-    runtime.set_mcp_read_gate_for_tests(gate.hook());
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 71, None);
-    for id in 1..=4 {
-        writeln!(client, "{}", describe_call(id)).unwrap();
-    }
-    let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(4))
-        .await
-        .unwrap();
-    writeln!(client, "{}", describe_call(5)).unwrap();
-    let refused = next_reply(&mut reader);
-    assert_eq!(refused["id"], 5, "{refused}");
-    let envelope = &refused["result"]["structuredContent"];
-    assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
-    assert_eq!(envelope["error"]["retryable"], true);
-    // #528: the refusal names the per-connection limit so an agent can adapt.
+/// Observe dispatch order at the coordinator, independently of worker scheduling.
+#[derive(Debug, PartialEq, Eq)]
+enum AdmissionEvent {
+    Started(i64),
+    Queued(i64),
+}
+
+fn admission_hooks(
+    runtime: &std::sync::Arc<trellis::daemon::registry::CheckoutRuntime>,
+) -> (
+    trellis::mcp::TransportHooksForTests,
+    std::sync::mpsc::Receiver<AdmissionEvent>,
+) {
+    let clock = runtime.clone();
+    let (send, events) = std::sync::mpsc::channel();
+    let queued = send.clone();
+    (
+        trellis::mcp::TransportHooksForTests {
+            paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+                clock.mcp_call_clock_now_for_tests()
+            })),
+            call_admitted: Some(std::sync::Arc::new(move |id| {
+                let _ = send.send(AdmissionEvent::Started(id.as_i64().unwrap()));
+            })),
+            call_queued: Some(std::sync::Arc::new(move |id| {
+                let _ = queued.send(AdmissionEvent::Queued(id.as_i64().unwrap()));
+            })),
+            ..Default::default()
+        },
+        events,
+    )
+}
+
+fn admission_event(events: &std::sync::mpsc::Receiver<AdmissionEvent>) -> AdmissionEvent {
+    events.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap()
+}
+
+fn admission_failure(reply: &Value, message: &str) {
+    let envelope = &reply["result"]["structuredContent"];
+    assert_eq!(envelope["error"]["code"], "too_many_requests", "{reply}");
+    assert_eq!(envelope["error"]["retryable"], true, "{reply}");
+    assert_eq!(envelope["error"]["message"], message, "{reply}");
     assert_eq!(
-        envelope["error"]["message"],
-        "Too many concurrent tool calls on this connection (limit 4); wait for one to finish"
-    );
-    assert_eq!(
-        refused["result"]["content"][0]["text"],
-        "trellis_workspace_describe failed: too_many_requests: Too many concurrent tool calls on this connection (limit 4); wait for one to finish"
+        reply["result"]["content"][0]["text"],
+        format!("trellis_workspace_describe failed: too_many_requests: {message}")
     );
     assert_eq!(envelope["error"]["attemptedWorkspace"]["kind"], "path");
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=8 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    for id in 5..=8 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(4);
+    assert_eq!(workers.live(), 4);
     gate.open();
-    let mut answered: Vec<i64> = (0..4)
+    for id in 5..=8 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    let mut answered: Vec<i64> = (0..8)
         .map(|_| {
             let reply = next_reply(&mut reader);
             tool(&reply, None, true);
@@ -6338,70 +6380,77 @@ async fn four_calls_run_concurrently_and_a_fifth_is_refused() {
         })
         .collect();
     answered.sort_unstable();
-    assert_eq!(answered, vec![1, 2, 3, 4]);
+    assert_eq!(answered, (1..=8).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
+    workers.await_idle();
 }
 
 /// Decision 0009 §7: a call worker keeps its permit until its thread exits,
-/// even after its call answered deadline_exceeded, across connections; the
-/// daemon-wide budget then refuses new calls until workers finish.
+/// even after its call answered deadline_exceeded. Releasing a worker wakes a
+/// waiting connection without another frame arriving there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn timed_out_workers_keep_their_permits_across_connections() {
+async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 72).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
     let gate = ReadGate::default();
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let workers = trellis::mcp::CallWorkersForTests::default();
     let mut connections = Vec::new();
     for connection in 0..4 {
-        let (mut client, mut reader, session) = budgeted_session(
+        let (hooks, events) = admission_hooks(&runtime);
+        let (mut client, reader, session) = served_session(
             &identity,
             &registry,
             72,
-            Some(Duration::from_millis(300)),
-            &workers,
+            None,
+            hooks,
+            workers.clone(),
         );
         for call in 0..4 {
             writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
+            assert_eq!(
+                admission_event(&events),
+                AdmissionEvent::Started(connection * 10 + call)
+            );
         }
+        connections.push((client, reader, session));
+    }
+    gate.await_held(16);
+    assert_eq!(workers.live(), 16);
+    runtime.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
+    for (client, reader, _) in &mut connections {
+        writeln!(client, "{}", modern(json!(80), "tools/list", json!({}))).unwrap();
         for _ in 0..4 {
-            let reply = next_reply(&mut reader);
+            let reply = next_reply(reader);
             assert_eq!(
                 reply["result"]["structuredContent"]["error"]["code"], "deadline_exceeded",
                 "{reply}"
             );
         }
-        connections.push((client, reader, session));
+        assert_eq!(next_reply(reader)["id"], 80);
     }
-    let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(16))
-        .await
-        .unwrap();
-    assert_eq!(workers.live(), 16);
     // A new connection: every permit is still held by a timed-out worker.
+    let (hooks, events) = admission_hooks(&runtime);
     let (mut client, mut reader, session) =
-        budgeted_session(&identity, &registry, 72, None, &workers);
+        served_session(&identity, &registry, 72, None, hooks, workers.clone());
     writeln!(client, "{}", describe_call(99)).unwrap();
-    let refused = next_reply(&mut reader);
-    assert_eq!(
-        refused["result"]["structuredContent"]["error"]["code"], "too_many_requests",
-        "{refused}"
-    );
-    assert_eq!(
-        refused["result"]["structuredContent"]["error"]["message"],
-        "Too many concurrent tool calls in the daemon (limit 16); retry shortly"
-    );
-    gate.open();
-    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
-        while workers.live() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed-out workers did not exit");
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(99));
+    assert_eq!(workers.live(), 16);
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     writeln!(client, "{}", describe_call(100)).unwrap();
+    let expired = next_reply(&mut reader);
+    assert_eq!(expired["id"], 99);
+    admission_failure(
+        &expired,
+        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    );
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(100));
+    assert_eq!(workers.live(), 16);
+    gate.open(); // The idle fifth connection receives no further input.
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(100));
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
     drop(client);
@@ -6411,6 +6460,264 @@ async fn timed_out_workers_keep_their_permits_across_connections() {
         drop(client);
         session.join().unwrap().unwrap();
     }
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_refuses_only_after_twelve_waiting_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=16 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+        let expected = if id <= 4 {
+            AdmissionEvent::Started(id)
+        } else {
+            AdmissionEvent::Queued(id)
+        };
+        assert_eq!(admission_event(&events), expected);
+    }
+    let invalid = modern(
+        json!(19),
+        "tools/call",
+        json!({"name":"trellis_workspace_describe","arguments":{}}),
+    );
+    writeln!(client, "{invalid}").unwrap();
+    writeln!(client, "{}", describe_call(17)).unwrap();
+    writeln!(client, "{}", modern(json!(20), "tools/list", json!({}))).unwrap();
+    let invalid = next_reply(&mut reader);
+    assert_eq!(invalid["id"], 19);
+    assert_eq!(
+        invalid["result"]["structuredContent"]["error"]["code"],
+        "invalid_request"
+    );
+    let refused = next_reply(&mut reader);
+    assert_eq!(refused["id"], 17);
+    admission_failure(
+        &refused,
+        "Too many queued tool calls on this connection (limit 12)",
+    );
+    assert_eq!(next_reply(&mut reader)["id"], 20);
+    assert!(events.try_recv().is_err());
+    // A cancelled queue entry makes room without waiting for any active call.
+    writeln!(client, "{}", cancel_frame(5)).unwrap();
+    writeln!(client, "{}", describe_call(18)).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(18));
+    gate.open();
+    let mut answered = Vec::new();
+    for _ in 0..16 {
+        let reply = next_reply(&mut reader);
+        tool(&reply, None, true);
+        answered.push(reply["id"].as_i64().unwrap());
+    }
+    answered.sort_unstable();
+    assert_eq!(
+        answered,
+        (1..=18).filter(|id| ![5, 17].contains(id)).collect::<Vec<_>>()
+    );
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=5 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
+    gate.await_held(4);
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
+    // Wake the controlled-clock coordinator. It frees active slots at the
+    // same turn as the queue expiry; a free slot must not win over expiry.
+    writeln!(client, "{}", modern(json!(7), "tools/list", json!({}))).unwrap();
+    for id in 1..=4 {
+        let reply = next_reply(&mut reader);
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "deadline_exceeded"
+        );
+    }
+    let expired = next_reply(&mut reader);
+    assert_eq!(expired["id"], 5);
+    admission_failure(
+        &expired,
+        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    );
+    assert_eq!(next_reply(&mut reader)["id"], 7);
+    writeln!(client, "{}", describe_call(6)).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
+    gate.open();
+    let reply = next_reply(&mut reader);
+    assert_eq!(reply["id"], 6);
+    tool(&reply, None, true);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_after_three_seconds_leaves_the_full_work_deadline() {
+    for work_ms in [4_999, 5_000] {
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+        runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+        let gate = ReadGate::default();
+        runtime.set_mcp_read_gate_for_tests(gate.hook());
+        let (hooks, events) = admission_hooks(&runtime);
+        let workers = trellis::mcp::CallWorkersForTests::default();
+        let (mut client, mut reader, session) =
+            served_session(&identity, &registry, 71, None, hooks, workers.clone());
+        for id in 1..=5 {
+            writeln!(client, "{}", describe_call(id)).unwrap();
+        }
+        for id in 1..=4 {
+            assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+        }
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
+        gate.await_held(4);
+        runtime.advance_mcp_clock_for_tests(Duration::from_secs(3));
+        writeln!(client, "{}", cancel_frame(1)).unwrap();
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(5));
+        gate.await_held(5);
+        runtime.advance_mcp_clock_for_tests(Duration::from_millis(work_ms));
+        gate.open();
+        let reply = (0..4)
+            .map(|_| next_reply(&mut reader))
+            .find(|reply| reply["id"] == 5)
+            .expect("queued call was not answered");
+        if work_ms == 4_999 {
+            tool(&reply, None, true);
+        } else {
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"],
+                "deadline_exceeded"
+            );
+        }
+        drop(reader);
+        drop(client);
+        session.join().unwrap().unwrap();
+        workers.await_idle();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_cancellation_after_grant_releases_both_permits_before_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (mut hooks, events) = admission_hooks(&runtime);
+    let (frame_read, read) = frames_read();
+    hooks.frame_read = Some(frame_read);
+    let (entered, granted) = std::sync::mpsc::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let release = std::sync::Mutex::new(release);
+    hooks.before_queued_start = Some(std::sync::Arc::new(move |id| {
+        if id == &json!(5) {
+            let _ = entered.send(());
+            let _ = release.lock().unwrap().recv();
+        }
+    }));
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    let backstop = trellis::testing::HANG_BACKSTOP;
+    for id in 1..=6 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+        read.recv_timeout(backstop).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    for id in 5..=6 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(4);
+    writeln!(client, "{}", cancel_frame(1)).unwrap();
+    read.recv_timeout(backstop).unwrap();
+    granted.recv_timeout(backstop).unwrap();
+    writeln!(client, "{}", cancel_frame(5)).unwrap();
+    read.recv_timeout(backstop).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
+    gate.await_held(5);
+    assert_eq!(workers.live(), 5, "the cancelled worker permit leaked");
+    gate.open();
+
+    let mut answered = Vec::new();
+    for _ in 0..4 {
+        let reply = next_reply(&mut reader);
+        tool(&reply, None, true);
+        answered.push(reply["id"].as_i64().unwrap());
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, vec![2, 3, 4, 6]);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=6 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    for id in 5..=6 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(4);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    assert!(events.try_recv().is_err(), "queued work started on disconnect");
+    gate.open();
+    workers.await_idle();
+
+    registry.lock().await.attach_launch(73, &identity).unwrap();
+    let (mut client, mut reader, session) =
+        budgeted_session(&identity, &registry, 73, None, &workers);
+    writeln!(client, "{}", describe_call(7)).unwrap();
+    tool(&next_reply(&mut reader), None, true);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
 }
 
 /// Decision 0009 §7: a cancelled call writes nothing and its worker exits.
@@ -6492,12 +6799,10 @@ fn frames_read() -> (
     (hook, read_rx)
 }
 
-/// Decision 0009 §7: a call's deadline starts when its frame is read, even if
-/// the coordinator is held deciding an earlier call; a call that expired
-/// meanwhile answers deadline_exceeded (pre-resolution shape), and the held
-/// call's own decision rechecks its deadline after the final check.
+/// Queue wait includes time spent behind a coordinator that is deciding
+/// another call; the held call also rechecks its own work deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_expires_from_its_read_while_the_coordinator_is_held() {
+async fn admission_wait_includes_time_behind_a_held_coordinator() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 81).await;
     let (send_decision, entered, release) = hold_send_decision(1);
@@ -6526,22 +6831,20 @@ async fn a_call_expires_from_its_read_while_the_coordinator_is_held() {
         .expect("call 1 did not reach its send decision");
     writeln!(client, "{}", describe_call(2)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
-    // Pass call 2's own deadline (measured from its read) while held.
-    runtime.advance_mcp_clock_for_tests(deadline);
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     release.send(()).unwrap();
-    for id in [1, 2] {
-        let reply = next_reply(&mut reader);
-        assert_eq!(reply["id"], id, "{reply}");
-        let envelope = &reply["result"]["structuredContent"];
-        assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
-        if id == 2 {
-            assert!(
-                envelope["error"]["attemptedWorkspace"].is_object(),
-                "{reply}"
-            );
-            assert!(envelope.get("workspace").is_none(), "{reply}");
-        }
-    }
+    let reply = next_reply(&mut reader);
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["error"]["code"],
+        "deadline_exceeded"
+    );
+    let reply = next_reply(&mut reader);
+    assert_eq!(reply["id"], 2, "{reply}");
+    admission_failure(
+        &reply,
+        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    );
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -6818,10 +7121,8 @@ async fn a_cancel_completed_before_the_decision_wins_even_if_unpublished() {
     session.join().unwrap().unwrap();
 }
 
-/// Decision 0009 §7: requests beyond the connection's bounds are refused at
-/// once, application validation first: an invalid call stays
-/// invalid_request; a fifth valid call gets too_many_requests; a 17th
-/// outstanding non-call request gets -32000 too_many_requests.
+/// Application validation precedes admission, and the 17th outstanding
+/// non-call request still gets -32000 too_many_requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn over_bound_requests_are_refused_after_validation() {
     let temp = tempfile::tempdir().unwrap();
@@ -6854,7 +7155,6 @@ async fn over_bound_requests_are_refused_after_validation() {
             json!({"name":"trellis_workspace_describe","arguments":{}})
         )
     ));
-    burst.push_str(&format!("{}\n", describe_call(7)));
     for id in 101..=117 {
         burst.push_str(&format!("{}\n", modern(json!(id), "tools/list", json!({}))));
     }
@@ -6866,7 +7166,7 @@ async fn over_bound_requests_are_refused_after_validation() {
     }
     release.send(()).unwrap();
     let mut seen = std::collections::BTreeMap::new();
-    while !(seen.contains_key("6") && seen.contains_key("7") && seen.contains_key("117")) {
+    while !(seen.contains_key("6") && seen.contains_key("117")) {
         let reply = next_reply(&mut reader);
         seen.insert(reply["id"].to_string(), reply);
     }
@@ -6876,8 +7176,6 @@ async fn over_bound_requests_are_refused_after_validation() {
         invalid["error"]["code"], "invalid_request",
         "validation lost to capacity: {invalid}"
     );
-    let fifth = &seen["7"]["result"]["structuredContent"];
-    assert_eq!(fifth["error"]["code"], "too_many_requests", "{fifth}");
     let seventeenth = &seen["117"];
     assert_eq!(seventeenth["error"]["code"], -32000, "{seventeenth}");
     assert_eq!(seventeenth["error"]["data"]["code"], "too_many_requests");
@@ -6979,66 +7277,6 @@ async fn a_fifth_call_after_a_cancellation_is_admitted() {
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
-}
-
-/// Decision 0009 §7: a capacity refusal still unsent at the call's deadline
-/// answers deadline_exceeded. Capacity here is the daemon-wide worker budget,
-/// which timed-out workers keep, so it stays full past the call's deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_capacity_refusal_unsent_at_the_deadline_expires() {
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, registry, runtime) = ready_registry(temp.path(), 87).await;
-    let gate = ReadGate::default();
-    runtime.set_mcp_read_gate_for_tests(gate.hook());
-    // Sixteen held workers on four other connections exhaust the budget.
-    let mut held = Vec::new();
-    for connection in 0..4 {
-        let (mut client, reader, session) = socket_session(&identity, &registry, 87, None);
-        for call in 0..4 {
-            writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
-        }
-        held.push((client, reader, session));
-    }
-    let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(16))
-        .await
-        .unwrap();
-    let deadline = Duration::from_millis(500);
-    let (frame_read, read) = frames_read();
-    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let hooks = trellis::mcp::TransportHooksForTests {
-        frame_read: Some(frame_read),
-        immediate_decision: Some(std::sync::Arc::new(move |_: &Value| {
-            let _ = entered_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
-        })),
-        ..Default::default()
-    };
-    let (mut client, mut reader, session) =
-        hooked_session(&identity, &registry, 87, Some(deadline), hooks);
-    writeln!(client, "{}", describe_call(99)).unwrap();
-    let accepted = read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
-    entered
-        .recv_timeout(trellis::testing::HANG_BACKSTOP)
-        .unwrap();
-    tokio::time::sleep_until((accepted + deadline).into()).await;
-    release_tx.send(()).unwrap();
-    let reply = next_reply(&mut reader);
-    assert_eq!(
-        reply["result"]["structuredContent"]["error"]["code"], "deadline_exceeded",
-        "a capacity refusal was sent past its deadline: {reply}"
-    );
-    gate.open();
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-    for (client, reader, session) in held {
-        drop(reader);
-        drop(client);
-        session.join().unwrap().unwrap();
-    }
 }
 
 /// Decision 0009 §7 / T00: a sustained stream of invalid calls is answered
