@@ -324,9 +324,14 @@ pub(crate) struct CargoTargetsContinuation {
     manifests: Vec<Manifest>,
     /// Each retained manifest by directory, for the workspace search.
     manifest_dirs: BTreeMap<String, usize>,
+    /// Each `[workspace]` root's membership, read once on first use.
+    workspaces: BTreeMap<String, WorkspaceIndex>,
     /// Workspace search units taken, so tests can see that a literal edition takes none.
     #[cfg(test)]
     workspace_steps: usize,
+    /// Membership entries read and member patterns tried, so tests can bound the work.
+    #[cfg(test)]
+    membership_work: usize,
     files: BTreeMap<String, FileModules>,
     package: usize,
     discovery: Option<TargetDiscovery>,
@@ -583,8 +588,11 @@ impl CargoTargetsContinuation {
             .collect();
         Self {
             manifest_dirs,
+            workspaces: BTreeMap::new(),
             #[cfg(test)]
             workspace_steps: 0,
+            #[cfg(test)]
+            membership_work: 0,
             manifests: builder.manifests,
             files: builder.files,
             package: 0,
@@ -651,7 +659,13 @@ impl CargoTargetsContinuation {
             {
                 self.workspace_steps += 1;
             }
-            if let Some(edition_2015) = search.step(&self.manifests, &self.manifest_dirs) {
+            if let Some(edition_2015) = search.step(
+                &self.manifests,
+                &self.manifest_dirs,
+                &mut self.workspaces,
+                #[cfg(test)]
+                &mut self.membership_work,
+            ) {
                 discovery.edition_2015 = edition_2015;
                 discovery.workspace = None;
             }
@@ -901,6 +915,8 @@ impl WorkspaceSearch {
         &mut self,
         manifests: &[Manifest],
         manifest_dirs: &BTreeMap<String, usize>,
+        workspaces: &mut BTreeMap<String, WorkspaceIndex>,
+        #[cfg(test)] work: &mut usize,
     ) -> Option<Option<bool>> {
         let Some(dir) = self.next.take() else {
             return Some(None);
@@ -911,11 +927,142 @@ impl WorkspaceSearch {
         let Some(table) = manifests[index].table.as_ref() else {
             return Some(None);
         };
-        match workspace_root(table, &dir, &self.member) {
+        let Some(workspace) = table.get("workspace") else {
+            // A member manifest naming its own root redirects Cargo's search.
+            let names_root = table
+                .get("package")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|package| package.contains_key("workspace"));
+            return names_root.then_some(None);
+        };
+        // Each root's `members` and `exclude` are read once, for all its members.
+        let workspace = workspaces.entry(dir.clone()).or_insert_with(|| {
+            WorkspaceIndex::new(
+                workspace,
+                &dir,
+                #[cfg(test)]
+                work,
+            )
+        });
+        match workspace.root_of(
+            &dir,
+            &self.member,
+            #[cfg(test)]
+            work,
+        ) {
             Root::Not => None,
             Root::Unproved => Some(None),
-            Root::Found(edition) => Some(known_edition(edition?)),
+            // A selected root without an edition proves none: Cargo rejects the member.
+            Root::Found(edition) => Some(edition.and_then(known_edition)),
         }
+    }
+}
+
+/// One `[workspace]` root's membership, normalized once: Cargo's `is_excluded` checks
+/// literal `exclude` and `members` paths as prefixes, so both are sets probed with each of
+/// the member's ancestors; a `members` glob is filed under its literal leading directory and
+/// its depth, so a member only tries the globs that could match it.
+struct WorkspaceIndex {
+    /// `members` or `exclude` couldn't be read exactly, or the edition isn't a string.
+    unproved: bool,
+    members: BTreeSet<String>,
+    exclude: BTreeSet<String>,
+    globs: BTreeMap<(String, usize), Vec<String>>,
+    edition: Option<String>,
+}
+
+impl WorkspaceIndex {
+    fn new(workspace: &toml::Value, dir: &str, #[cfg(test)] work: &mut usize) -> Self {
+        let mut index = Self {
+            unproved: false,
+            members: BTreeSet::new(),
+            exclude: BTreeSet::new(),
+            globs: BTreeMap::new(),
+            edition: None,
+        };
+        let Some(workspace) = workspace.as_table() else {
+            index.unproved = true;
+            return index;
+        };
+        let entries = |key: &str| -> Option<Vec<String>> {
+            match workspace.get(key) {
+                None => Some(vec![]),
+                Some(toml::Value::Array(values)) => values
+                    .iter()
+                    .map(|value| relative(dir, value.as_str()?))
+                    .collect(),
+                Some(_) => None,
+            }
+        };
+        let (Some(members), Some(exclude)) = (entries("members"), entries("exclude")) else {
+            index.unproved = true;
+            return index;
+        };
+        #[cfg(test)]
+        {
+            *work += members.len() + exclude.len();
+        }
+        // A member pattern with glob syntax is a glob; one this doesn't follow never matches.
+        for pattern in &members {
+            let segments: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
+            if let Some(wild) = segments
+                .iter()
+                .position(|segment| segment.contains(['*', '?', '[', ']', '{', '}']))
+            {
+                index
+                    .globs
+                    .entry((segments[..wild].join("/"), segments.len()))
+                    .or_default()
+                    .push(pattern.clone());
+            }
+        }
+        index.members = members.into_iter().collect();
+        index.exclude = exclude.into_iter().collect();
+        match workspace
+            .get("package")
+            .and_then(|package| package.get("edition"))
+        {
+            None => {}
+            Some(toml::Value::String(edition)) => index.edition = Some(edition.clone()),
+            Some(_) => index.unproved = true,
+        }
+        index
+    }
+
+    /// Whether this root at `dir` is the workspace root of the package at `member`.
+    fn root_of(&self, dir: &str, member: &str, #[cfg(test)] work: &mut usize) -> Root<'_> {
+        if self.unproved {
+            return Root::Unproved;
+        }
+        // `member` and each of its directories up to `dir`, nearest first.
+        let mut ancestors = vec![member];
+        while let Some(last) = ancestors.last().copied().filter(|last| *last != dir) {
+            ancestors.push(parent(last));
+        }
+        let under = |set: &BTreeSet<String>| ancestors.iter().any(|path| set.contains(*path));
+        if under(&self.exclude) && !under(&self.members) {
+            return Root::Not;
+        }
+        let depth = member.split('/').filter(|p| !p.is_empty()).count();
+        let listed = member == dir
+            || self.members.contains(member)
+            || ancestors.iter().any(|prefix| {
+                self.globs
+                    .get(&((*prefix).to_owned(), depth))
+                    .is_some_and(|patterns| {
+                        patterns.iter().any(|pattern| {
+                            #[cfg(test)]
+                            {
+                                *work += 1;
+                            }
+                            glob_matches(pattern, member) == Some(true)
+                        })
+                    })
+            });
+        if !listed {
+            return Root::Unproved;
+        }
+        Root::Found(self.edition.as_deref())
     }
 }
 
@@ -928,8 +1075,9 @@ enum Root<'t> {
     Found(Option<&'t str>),
 }
 
-/// Whether the manifest at `dir` is the workspace root of the package at `member` (at or
-/// below `dir`), by Cargo's rules.
+/// The test oracle's reading of whether the manifest at `dir` is the workspace root of the
+/// package at `member` (at or below `dir`), by Cargo's rules, without an index.
+#[cfg(test)]
 fn workspace_root<'t>(table: &'t toml::Table, dir: &str, member: &str) -> Root<'t> {
     let Some(workspace) = table.get("workspace") else {
         // A member manifest naming its own root redirects Cargo's search.
@@ -2128,5 +2276,92 @@ mod tests {
         // Many stars against a long non-match stays cheap.
         let pattern = format!("{}b", "*a".repeat(64));
         assert_eq!(glob_matches(&pattern, &"a".repeat(4096)), Some(false));
+    }
+
+    /// #1610 re-review: a selected root that states no edition ends the search. Cargo picks the
+    /// nearer workspace, which lists `a`, and rejects the missing edition; the outer 2024
+    /// workspace never applies, so the member has no targets (the oracle agrees).
+    #[test]
+    fn a_selected_root_without_an_edition_proves_none() {
+        let member = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+                      [[bench]]\nname = \"full\"\n";
+        let targets = targets(
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"nested/a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                ),
+                ("nested/Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+                ("nested/a/Cargo.toml", member),
+            ],
+            &[
+                ("nested/a/src/lib.rs", ""),
+                ("nested/a/benches/full.rs", ""),
+                ("nested/a/benches/auto.rs", ""),
+            ],
+        );
+        assert_eq!(of(&targets, "nested/a/src/lib.rs"), None);
+        assert_eq!(of(&targets, "nested/a/benches/full.rs"), None);
+        assert_eq!(of(&targets, "nested/a/benches/auto.rs"), None);
+    }
+
+    /// #1610 re-review: a root's `members` and `exclude` are read once for all its members, and
+    /// a member tries only the globs filed under its directories, so membership work grows
+    /// linearly with the number of inheriting members.
+    #[test]
+    fn workspace_membership_work_grows_linearly() {
+        let work = |members: usize, glob: bool| {
+            let listed: Vec<String> = (0..members).map(|i| format!("\"crates/m{i}\"")).collect();
+            let root = format!(
+                "[workspace]\nmembers = [{}]\nexclude = [\"other\"]\n\
+                 [workspace.package]\nedition = \"2024\"\n",
+                if glob {
+                    "\"crates/*\"".to_owned()
+                } else {
+                    listed.join(", ")
+                }
+            );
+            let packages: Vec<(String, String)> = (0..members)
+                .map(|i| {
+                    (
+                        format!("crates/m{i}/Cargo.toml"),
+                        format!(
+                            "[package]\nname = \"m{i}\"\nedition.workspace = true\n\
+                             [[bench]]\nname = \"full\"\n"
+                        ),
+                    )
+                })
+                .collect();
+            let config: Vec<Value> = std::iter::once(("Cargo.toml".to_owned(), root))
+                .chain(packages)
+                .map(|(path, text)| {
+                    json!({"path": path, "type": "present", "bytes": hex::encode(text)})
+                })
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for i in 0..members {
+                builder.add_document(&format!("crates/m{i}/src/lib.rs"), b"");
+                builder.add_document(&format!("crates/m{i}/benches/auto.rs"), b"");
+            }
+            let mut continuation = builder.into_continuation();
+            let targets = loop {
+                if let Some(targets) = continuation.advance() {
+                    break targets;
+                }
+            };
+            for i in 0..members {
+                assert_eq!(
+                    of(&targets, &format!("crates/m{i}/benches/auto.rs")),
+                    owned("bench", &format!("crates/m{i}/benches/auto.rs"))
+                );
+            }
+            continuation.membership_work
+        };
+        // Literal members: each entry read once (members plus one exclude), no glob tried.
+        assert_eq!(work(16, false), 17);
+        assert_eq!(work(32, false), 33);
+        // One glob: read once, tried once per member.
+        assert_eq!(work(16, true), 2 + 16);
+        assert_eq!(work(32, true), 2 + 32);
     }
 }
