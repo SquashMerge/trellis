@@ -208,10 +208,6 @@ pub(super) fn discover_join_claim<S: JoinStore, G: GlobalDiscoverySink>(
     if claim.envelope.record_kind == "symbolInformation" {
         if let Some(symbol) = claim.envelope.raw["symbol"].as_str() {
             global.symbol_presence(symbol, target.as_ref(), false, true)?;
-            global.symbol_information(
-                &claim.artifact_hash,
-                &defining_key(symbol, &doc, target.as_ref()),
-            )?;
         }
     } else if claim.envelope.record_kind == "occurrence" {
         let symbol = claim.envelope.raw["symbol"]
@@ -321,7 +317,7 @@ pub(super) fn emit_join_symbols<S: JoinStore, G: GlobalJoinReads, K: JoinSink>(
         let scoped = defining_key(key, &doc, claim_target(source_set_id, &claim).as_ref());
         // A key another symbol information of the artifact also defines names no one symbol
         // (#1602): its rows are left out, and the document reports why.
-        if index.shared_information_key(&claim, &scoped)? {
+        if store.shared_symbol_information(&claim)? {
             out.diagnostic(&doc, SHARED_SYMBOL_KEY)?;
             continue;
         }

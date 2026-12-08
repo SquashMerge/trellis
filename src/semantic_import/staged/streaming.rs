@@ -97,20 +97,6 @@ fn defining_targets_sql(filtered: bool) -> String {
     )
 }
 
-/// The symbol informations of claim `?1`'s artifact that give its symbol (`?2` is the
-/// information presence bit), counted in its own document, in its own Cargo target (or with
-/// none, like it), with no target, and in all (#1602).
-fn information_counts_sql(filtered: bool) -> String {
-    eligible(
-        "SELECT COALESCE(SUM(c.source_ord=m.source_ord),0), \
-         COALESCE(SUM(c.target_root IS m.target_root),0), COALESCE(SUM(c.target_root IS NULL),0), \
-         COUNT(*) FROM claims m JOIN claims c ON c.artifact=m.artifact AND c.symbol=m.symbol \
-         AND c.presence=?2 WHERE m.proof_id=?1",
-        "c.source_ord",
-        filtered,
-    )
-}
-
 /// Captured exact-definition membership of a raw symbol, in any document or scope.
 const CAPTURED_SYMBOL_SQL: &str = "SELECT 1 FROM g_definitions WHERE side=0 AND symbol=?1 LIMIT 1";
 
@@ -129,7 +115,6 @@ pub(super) fn cursor_sql() -> Vec<String> {
         queries.push(presence_sql(filtered));
         queries.push(target_presence_sql(filtered));
         queries.push(defining_targets_sql(filtered));
-        queries.push(information_counts_sql(filtered));
     }
     queries
 }
@@ -325,23 +310,6 @@ impl GlobalJoinReads for CompletedGlobal<'_> {
             }
         };
         Ok((probe(PRESENCE_DECLARED)?, probe(PRESENCE_INFORMATION)?))
-    }
-    fn shared_information_key(&self, claim: &CapturedClaim, key: &ScopedKey) -> Result<bool> {
-        self.ctx.charge(1)?;
-        let sql = information_counts_sql(self.filtered || self.side == 1);
-        let (document, namespace, global, all): (i64, i64, i64, i64) =
-            self.ctx.conn.prepare_cached(&sql)?.query_row(
-                params![
-                    claim.captured_proof_id,
-                    crate::store::staging::PRESENCE_INFORMATION
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
-        Ok(if key.0.starts_with("local ") {
-            document > 1
-        } else {
-            namespace > 1 || (global > 0 && all > 1)
-        })
     }
     fn defining_targets(&self, symbol: &str) -> Result<Vec<ClaimTarget>> {
         self.ctx.charge(1)?;
@@ -941,9 +909,6 @@ impl GlobalJoinReads for DocumentIndex<'_, '_> {
             reads.targets.insert(symbol.to_owned(), found.clone());
         }
         Ok(found)
-    }
-    fn shared_information_key(&self, claim: &CapturedClaim, key: &ScopedKey) -> Result<bool> {
-        self.global.shared_information_key(claim, key)
     }
     fn source_methods(
         &self,

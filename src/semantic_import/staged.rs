@@ -733,13 +733,21 @@ impl DocumentClaims {
             let claim = decode_reserved_claim(row, &side.ctx.live, &mut reservation)?;
             if claim.envelope.record_kind == "symbolInformation"
                 && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
-                && !symbol_kinds.contains_key(symbol)
             {
-                reservation.grow(sizes::sum(&[
-                    symbol.len() as u64,
-                    sizes::map_entries::<String, Option<i64>>(1)?,
-                ])?)?;
-                symbol_kinds.insert(symbol.to_owned(), claim.envelope.raw["kind"].as_i64());
+                // Symbol informations that state different kinds for one symbol prove none, so
+                // neither can make one of its definitions the only compatible target (#1602).
+                let kind = claim.envelope.raw["kind"].as_i64();
+                if let Some(stated) = symbol_kinds.get_mut(symbol) {
+                    if *stated != kind {
+                        *stated = None;
+                    }
+                } else {
+                    reservation.grow(sizes::sum(&[
+                        symbol.len() as u64,
+                        sizes::map_entries::<String, Option<i64>>(1)?,
+                    ])?)?;
+                    symbol_kinds.insert(symbol.to_owned(), kind);
+                }
             }
             reservation.grow(sizes::sum(&[
                 claim.captured_proof_id.len() as u64,
@@ -1385,6 +1393,15 @@ impl<'a> JoinStore for StagedSide<'a> {
             return Err(ScipCaptureError::MissingProof.into());
         }
         Ok(Cow::Borrowed(claim))
+    }
+
+    fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
+        self.ctx.charge(1)?;
+        Ok(self
+            .ctx
+            .conn
+            .prepare_cached(crate::store::staging::SHARED_INFORMATION)?
+            .query_row([&claim.captured_proof_id], |row| row.get(0))?)
     }
 
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {

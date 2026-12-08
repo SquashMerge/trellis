@@ -702,6 +702,12 @@ pub fn join_target_callable_sql() -> &'static str {
     crate::semantic_import::staged_target_callable_sql()
 }
 
+/// The shared-key statements (#1602): the per-claim decision and the two counts staging keeps,
+/// for query-plan tests.
+pub fn shared_information_sql() -> [&'static str; 3] {
+    crate::store::staging::shared_information_sql()
+}
+
 /// The #1416 equality harness's comparison: `producer`'s evidence at `delta`, whose selection
 /// names a delta, equals its evidence at `full`, whose selection names a full batch of the same
 /// capture N, document by document. Every field is compared except the ones the amendment

@@ -228,12 +228,67 @@ pub(super) struct InventoryIndex<'a> {
     pub(super) claims: &'a [CapturedClaim],
     proofs: BTreeMap<(String, String, String), &'a CapturedClaim>,
     pub(super) by_proof: BTreeMap<String, &'a CapturedClaim>,
-    pub(super) symbol_info: BTreeMap<(String, String, String), &'a CapturedClaim>,
+    /// The SCIP kind each document's symbol information states for a symbol; `None` when the
+    /// document's symbol informations for it state different kinds, which prove none (#1602).
+    pub(super) symbol_kinds: BTreeMap<(String, String, String), Option<i64>>,
     declared_symbols: BTreeSet<String>,
     information_symbols: BTreeSet<String>,
+    /// Proof IDs of the symbol information claims that define a key their artifact shares
+    /// (#1602): see `JoinStore::shared_symbol_information`.
+    pub(super) shared_information: BTreeSet<String>,
     /// Languages with a document admitted with no claims under
     /// `scip_raw::DOCUMENT_CAP_EXCEEDED` (#634).
     pub(super) excluded_languages: BTreeSet<String>,
+}
+
+/// The symbol information claims that define a key their artifact shares (#1602): more than
+/// one claim of the artifact defines the key in its namespace (a local symbol's document, a
+/// Cargo target's crate root, or none), or the artifact gives the symbol a global key and any
+/// other. Claims are distinct by content, so two of one key never repeat one fact.
+fn shared_information(claims: &[CapturedClaim]) -> BTreeSet<String> {
+    let information = || {
+        claims.iter().filter_map(|claim| {
+            let symbol = claim.envelope.raw["symbol"].as_str()?;
+            (claim.envelope.record_kind == "symbolInformation").then(|| {
+                // A local symbol's namespace is its document; local and other spellings never
+                // meet, so one path field serves both.
+                let namespace = if symbol.starts_with("local ") {
+                    Some(claim.envelope.relative_path.as_str())
+                } else {
+                    claim
+                        .envelope
+                        .cargo_target
+                        .as_ref()
+                        .map(|t| t.root.as_str())
+                };
+                (claim, symbol, namespace)
+            })
+        })
+    };
+    let mut keys = BTreeMap::<(&str, &str, Option<&str>), u64>::new();
+    let mut symbols = BTreeMap::<(&str, &str), (u64, u64)>::new();
+    for (claim, symbol, namespace) in information() {
+        *keys
+            .entry((claim.artifact_hash.as_str(), symbol, namespace))
+            .or_default() += 1;
+        if !symbol.starts_with("local ") {
+            let (global, all) = symbols
+                .entry((claim.artifact_hash.as_str(), symbol))
+                .or_default();
+            *global += u64::from(namespace.is_none());
+            *all += 1;
+        }
+    }
+    information()
+        .filter(|(claim, symbol, namespace)| {
+            let artifact = claim.artifact_hash.as_str();
+            keys[&(artifact, *symbol, *namespace)] > 1
+                || symbols
+                    .get(&(artifact, *symbol))
+                    .is_some_and(|(global, all)| *global > 0 && *all > 1)
+        })
+        .map(|(claim, _, _)| claim.captured_proof_id.clone())
+        .collect()
 }
 
 impl<'a> InventoryIndex<'a> {
@@ -242,7 +297,8 @@ impl<'a> InventoryIndex<'a> {
             claims: &inventory.claims,
             proofs: BTreeMap::new(),
             by_proof: BTreeMap::new(),
-            symbol_info: BTreeMap::new(),
+            symbol_kinds: BTreeMap::new(),
+            shared_information: shared_information(&inventory.claims),
             declared_symbols: BTreeSet::new(),
             information_symbols: BTreeSet::new(),
             excluded_languages: inventory
@@ -270,14 +326,20 @@ impl<'a> InventoryIndex<'a> {
             if let Some(symbol) = claim.envelope.raw["symbol"].as_str() {
                 if claim.envelope.record_kind == "symbolInformation" {
                     index.information_symbols.insert(symbol.to_owned());
+                    let kind = claim.envelope.raw["kind"].as_i64();
                     index
-                        .symbol_info
+                        .symbol_kinds
                         .entry((
                             claim.language.clone(),
                             claim.envelope.relative_path.clone(),
                             symbol.to_owned(),
                         ))
-                        .or_insert(claim);
+                        .and_modify(|stated| {
+                            if *stated != kind {
+                                *stated = None;
+                            }
+                        })
+                        .or_insert(kind);
                 } else if claim.envelope.record_kind == "occurrence"
                     && claim.envelope.raw["symbolRoles"]
                         .as_u64()

@@ -2227,6 +2227,176 @@ fn conflicting_symbol_informations_of_one_key_leave_out_only_that_key() {
     assert_eq!(target_reference(&staged).resolution, Resolution::Resolved);
 }
 
+/// #1602: symbol informations that state different kinds for one key in one document prove no
+/// kind, so neither can make one of the key's definitions its only compatible target. Here a
+/// class and its method share a key; whichever kind sorts first, the use names neither
+/// definition. With one kind (the control), the use resolves to the class.
+#[test]
+fn conflicting_symbol_kinds_never_choose_a_use_target() {
+    const SOURCE: &str = "class T { T() {} }\nnew T();\n";
+    let world = world(|root| write_files(root, &[("src/A.js", SOURCE)]));
+    let doc = |kinds: &[i32]| {
+        let mut doc = DocSpec::new("src/A.js")
+            .occurrence(&[0, 6, 7], &[], "pkg T#", 1)
+            .occurrence(&[0, 10, 11], &[], "pkg T#", 1)
+            .occurrence(&[1, 4, 5], &[], "pkg T#", 0);
+        for kind in kinds {
+            doc = doc.symbol("pkg T#", *kind, &[]);
+        }
+        doc
+    };
+    // Canonical claim order puts `26` (method) before `7` (class), and `11` (enum, a type
+    // kind) before `26`: before #1602 the first made the method the only target, the second
+    // the class. Each pair also runs in both raw orders.
+    for (case, kinds, resolved) in [
+        ("class only", vec![7], true),
+        ("class, method", vec![7, 26], false),
+        ("method, class", vec![26, 7], false),
+        ("enum, method", vec![11, 26], false),
+        ("method, enum", vec![26, 11], false),
+    ] {
+        let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![doc(&kinds)])]);
+        let staged =
+            rust_analyzer_publications(&world, &descriptor, &BatchLimits::PRODUCTION, case);
+        world
+            .full_validation(&descriptor, DestinationMutations::default(), &staged)
+            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        let uses: Vec<_> = staged
+            .references
+            .iter()
+            .filter(|r| {
+                r.spelling == "T" && r.site == trellis::semantic_evidence::ReferenceSite::Use
+            })
+            .collect();
+        assert!(!uses.is_empty(), "{case}");
+        for reference in uses {
+            assert_eq!(
+                reference.resolution == Resolution::Resolved,
+                resolved,
+                "{case}: {reference:?}"
+            );
+            assert_eq!(reference.declared_target.is_some(), resolved, "{case}");
+        }
+        if !resolved {
+            for call in &staged.call_bindings {
+                assert!(call.declared_target.is_none(), "{case}: {call:?}");
+            }
+        }
+        // The conflicting key itself is left out, and only then.
+        assert_eq!(
+            symbol_scopes(&staged, "pkg T#").len(),
+            usize::from(resolved),
+            "{case}"
+        );
+    }
+}
+
+/// The closure and the contract validator still reject any duplicate key that reaches them
+/// (#1602), typed and before anything publishes. The join never emits one, so each case injects
+/// the output row: a repeated row, and a global copy of a key a Cargo target has.
+#[test]
+fn a_duplicate_symbol_row_reaching_the_closure_or_the_validator_is_rejected_typed() {
+    let world = definitions_world();
+    let (a, b) = definitions_docs();
+    let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![a, b])]);
+    let (mut admitted, _, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    let mut staged = testing::staged_publication(&mut admitted).unwrap();
+    drop(admitted);
+    let repeated = staged.symbols[0].clone();
+    staged.symbols.push(repeated);
+    let invalid = world
+        .full_validation(&descriptor, DestinationMutations::default(), &staged)
+        .unwrap_err();
+    assert!(
+        format!("{invalid:#}").contains("duplicate semantic symbol key"),
+        "{invalid:#}"
+    );
+    let repeat = "INSERT INTO out_symbols(doc,provenance_id,body) SELECT doc,provenance_id,body \
+                  FROM out_symbols WHERE ord=(SELECT MIN(ord) FROM out_symbols)";
+    let targets = rust_targets_world();
+    let global = format!(
+        "UPDATE out_symbols SET body=json_set(body,'$.key.scope','global','$.key.document',json('null')) \
+         WHERE ord=(SELECT MIN(ord) FROM out_symbols WHERE json_extract(body,'$.key.symbol')='{RA_RUN}')"
+    );
+    for (world, descriptor, sql) in [
+        (&world, descriptor.clone(), repeat.to_owned()),
+        (&targets, rust_targets_batch(&targets, None), global),
+    ] {
+        let head = world.store.index_baseline().unwrap();
+        testing::before_join_closure(move |conn| {
+            assert_eq!(conn.execute(&sql, []).unwrap(), 1, "{sql}");
+        });
+        let error = world
+            .join_with(
+                &descriptor,
+                &BatchLimits::PRODUCTION,
+                DestinationMutations::default(),
+            )
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScipCaptureError>(),
+            Some(&ScipCaptureError::InvalidArtifact(
+                "duplicate semantic symbol key".into()
+            )),
+            "{error:#}"
+        );
+        assert_nothing_published(world, head);
+    }
+}
+
+/// #1602 under Decision 0002's "a rejoin mints no new key": a key two documents shared stays
+/// left out after an edit leaves only one of them eligible. The witnessed rejoin keeps the
+/// original rows and FULL decides over every captured claim, so they agree (the in-S FULL
+/// oracle compares them) and neither restores the key.
+#[test]
+fn a_shared_key_stays_left_out_when_a_rejoin_drops_its_other_document() {
+    let world = definitions_world();
+    let (a, b) = definitions_docs();
+    // B also gives A's `pkg run.`: the artifact shares that key.
+    let b = b.symbol("pkg run.", 17, &[]);
+    let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![a, b])]);
+    drop(world.publish(&descriptor).unwrap());
+    let published = |world: &World| {
+        world
+            .store
+            .semantic_at(world.store.index_baseline().unwrap())
+            .unwrap()
+    };
+    let before = published(&world);
+    assert!(
+        before
+            .symbols
+            .iter()
+            .all(|row| row.key.symbol != "pkg run.")
+    );
+    let counts = world._state.path().join("work-counts.json");
+    world.work_counts(&counts);
+    world.full_oracle(true);
+    // B's anchors move: B fails at the destination, so only A gives the key there.
+    let work = local_edit(&world, "src/B.js", &format!("\n{DEFINITIONS_B}"), &counts);
+    assert_eq!(work["witnessedRejoins"], 1, "{work}");
+    let after = published(&world);
+    assert!(after.symbols.iter().all(|row| row.key.symbol != "pkg run."));
+    let a = |publication: &trellis::semantic_records::SemanticSnapshot| {
+        publication
+            .coverage
+            .iter()
+            .find(|row| row.document_path == "src/A.js")
+            .unwrap()
+            .reasons
+            .clone()
+    };
+    assert!(a(&after).is_some_and(|reasons| reasons.captured_diagnostics));
+    assert_eq!(a(&after), a(&before));
+}
+
 #[test]
 fn forged_derived_from_is_rejected_before_publication() {
     let world = definitions_world();
@@ -2950,6 +3120,48 @@ fn join_cursor_plans_use_no_temp_btree() {
         )),
         "{sql}: {plan:?}"
     );
+}
+
+/// #1602: the shared-key decision is two keyed reads per symbol information, and staging keeps
+/// its counts with one keyed write per claim, so the work stays linear in the claims however
+/// many share a key (the per-claim aggregate it replaced was quadratic in a key's claims).
+#[test]
+fn shared_key_statements_are_keyed_searches() {
+    let world = definitions_world();
+    let (a, b) = definitions_docs();
+    let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![a, b])]);
+    let (mut admitted, _, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    let conn = admitted.stage_mut().conn().unwrap();
+    for sql in testing::shared_information_sql() {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let params = vec![rusqlite::types::Value::Null; statement.parameter_count()];
+        let plan: Vec<String> = statement
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN") || step == "SCAN CONSTANT ROW"),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH")),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{sql}: {plan:?}"
+        );
+    }
 }
 
 impl World {
@@ -13896,9 +14108,20 @@ fn assert_shared_key_left_out(
             "{case}: {coverage:?}"
         );
     }
-    world
+    let (pin, _, _) = world
         .publish(descriptor)
         .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+    // No shared key reaches the stored rows either.
+    let stored = world.store.semantic_at(pin).unwrap();
+    assert_eq!(
+        stored
+            .symbols
+            .iter()
+            .filter(|row| row.key.symbol == symbol)
+            .count(),
+        kept.len(),
+        "{case}"
+    );
     staged
 }
 
