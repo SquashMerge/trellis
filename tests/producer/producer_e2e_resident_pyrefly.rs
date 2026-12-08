@@ -467,7 +467,8 @@ struct Expected {
 /// pyrefly-org/pyrefly#5925): Pyrefly's SCIP gives these sites' callee occurrence one symbol,
 /// so each is admitted as one `resolved` binding to a target it names in `Expected::limit`.
 /// Each site must be either that single binding or correct; nothing else. The test prints
-/// `KNOWN-LIMIT-CORRECT` when one becomes correct, so the list can be trimmed.
+/// `KNOWN-LIMIT-CORRECT` when one becomes correct in both batch and delta mode, so the list
+/// can be trimmed, and `KNOWN-LIMIT-SPLIT` when it is correct in one mode only.
 const KNOWN_LIMIT: [&str; 3] = ["union", "inferred", "rebound"];
 
 /// The fixture's sites, before (`edited=false`) or after the test's edit.
@@ -646,11 +647,35 @@ fn check_sites(sites: &Value, expected: &[Expected]) -> Verdict {
     verdict
 }
 
-/// Prints each `KNOWN_LIMIT` site that is now correct, so the list can be trimmed.
-fn report_known_limit(mode: &str, verdict: &Verdict) {
-    for site in &verdict.correct {
-        println!("KNOWN-LIMIT-CORRECT {mode}: {site} is correct; trim it from KNOWN_LIMIT");
+/// The notices for `KNOWN_LIMIT` sites that are correct in batch or delta mode, for a run
+/// whose every assertion passed. The list is shared by both modes, so only a site correct in
+/// both may be trimmed; a site correct in one mode alone gets a split notice and no trim
+/// advice.
+fn known_limit_notices(batch: &Verdict, delta: &Verdict) -> Vec<String> {
+    let state = |verdict: &Verdict, site: &str| {
+        if verdict.correct.contains(&site) {
+            "correct"
+        } else if verdict.limited.contains(&site) {
+            "still limited"
+        } else {
+            "neither correct nor limited"
+        }
+    };
+    let mut notices = Vec::new();
+    for site in KNOWN_LIMIT {
+        match (batch.correct.contains(&site), delta.correct.contains(&site)) {
+            (true, true) => notices.push(format!(
+                "KNOWN-LIMIT-CORRECT {site}: correct in batch and delta; trim it from KNOWN_LIMIT"
+            )),
+            (true, false) | (false, true) => notices.push(format!(
+                "KNOWN-LIMIT-SPLIT {site}: {} in batch, {} in delta; keep it in KNOWN_LIMIT",
+                state(batch, site),
+                state(delta, site)
+            )),
+            (false, false) => {}
+        }
     }
+    notices
 }
 
 /// Pyrefly in batch mode (the CLI), then resident full and delta emissions after an edit that
@@ -703,7 +728,6 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
     let from_batch = admitted_sites(&checkout, AMBIGUOUS_CALLS);
     println!("AMBIGUOUS-CALLS batch={from_batch}");
     let in_batch = check_sites(&from_batch, &expected_sites(AMBIGUOUS_CALLS, false));
-    report_known_limit("batch", &in_batch);
     let mut found: Vec<_> = in_batch
         .violations
         .iter()
@@ -728,7 +752,6 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
     let from_delta = admitted_sites(&checkout, &changed);
     println!("AMBIGUOUS-CALLS delta={from_delta}");
     let in_delta = check_sites(&from_delta, &expected_sites(&changed, true));
-    report_known_limit("delta", &in_delta);
     found.extend(in_delta.violations.iter().map(|v| format!("delta: {v}")));
 
     // No automatic run takes the head the manual run imports.
@@ -744,6 +767,9 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
         "admitted call bindings claim more than the source proves:\n{}",
         found.join("\n")
     );
+    for notice in known_limit_notices(&in_batch, &in_delta) {
+        println!("{notice}");
+    }
     let line = format!(
         "E2E-EVIDENCE producer=pyrefly ambiguousCalls=batch,delta unexpectedResolvedAmbiguous=0 \
          knownLimit={} knownLimitBatch={} knownLimitDelta={} control=direct \
@@ -929,4 +955,39 @@ fn the_ambiguous_call_oracle_rejects_two_bindings_at_a_limited_site() {
     sites["union"].as_array_mut().unwrap().push(extra);
     let verdict = unedited(&sites);
     assert!(violated(&verdict, "union"), "{verdict:?}");
+}
+
+/// Batch correct and delta still limited, or the reverse: a split notice, no trim advice.
+#[test]
+fn the_ambiguous_call_oracle_does_not_trim_a_site_correct_in_one_mode_only() {
+    let both = json!(["function Left.method@5", "function Right.method@10"]);
+    let correct = unedited(&mutated("union", "ambiguous", "unknown", Value::Null, both));
+    let limited = unedited(&observed_batch());
+    assert_eq!(correct.correct, ["union"]);
+    assert_eq!(
+        known_limit_notices(&correct, &limited),
+        [
+            "KNOWN-LIMIT-SPLIT union: correct in batch, still limited in delta; keep it in \
+          KNOWN_LIMIT"
+        ]
+    );
+    assert_eq!(
+        known_limit_notices(&limited, &correct),
+        [
+            "KNOWN-LIMIT-SPLIT union: still limited in batch, correct in delta; keep it in \
+          KNOWN_LIMIT"
+        ]
+    );
+    assert!(known_limit_notices(&limited, &limited).is_empty());
+}
+
+/// Correct in both modes: the trim notice.
+#[test]
+fn the_ambiguous_call_oracle_trims_a_site_correct_in_both_modes() {
+    let first = json!("function first@26");
+    let correct = unedited(&mutated("rebound", "resolved", "direct", first, json!([])));
+    assert_eq!(
+        known_limit_notices(&correct, &correct),
+        ["KNOWN-LIMIT-CORRECT rebound: correct in batch and delta; trim it from KNOWN_LIMIT"]
+    );
 }

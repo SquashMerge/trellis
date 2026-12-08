@@ -54,13 +54,18 @@ a newly wrongly resolved site fails the test.
 
 A known-limit site is correct when it has bindings, all of them pass the rule above, and none is
 `unresolved` or an `unknown` boundary: `ambiguous` over `Left.method` and `Right.method` for the
-union sites, and resolved to `first`, `direct`, for `rebound`. The test then prints
-`KNOWN-LIMIT-CORRECT <mode>: <site> ...`; remove the site from the list.
+union sites, and resolved to `first`, `direct`, for `rebound`. The list is shared by batch and
+delta mode, so after every assertion has passed the test prints
+`KNOWN-LIMIT-CORRECT <site>: correct in batch and delta; trim it from KNOWN_LIMIT` only when
+the site is correct in both; remove it from the list then. When it is correct in one mode only,
+it prints `KNOWN-LIMIT-SPLIT <site>: <batch state> in batch, <delta state> in delta; keep it in
+KNOWN_LIMIT`, with no trim advice.
 
 The oracle has its own tests over JSON, with no producer: the observed bindings, and mutations
 of them that must fail (a local of another function, an `unknown` binding to the `def later`, a
 wrong dispatch, a second binding) or retire a site (`first` for `rebound`, both methods for a
-union site).
+union site), and the notices: a split one when one mode alone is correct, the trim one when
+both are.
 
 The test adds an unrelated `other.py`, so that the edit to `calls.py` alone is a resident delta
 rather than a full emission of every document.
