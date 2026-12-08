@@ -1401,9 +1401,8 @@ impl<W: std::io::Write> Relay<'_, W> {
             deadline,
             bound: deadline.unwrap_or_else(|| Instant::now() + RELAY_REPLY_BOUND),
             relay,
-            trace: deadline.and_then(|deadline| {
-                mcp_call_trace(value, deadline.checked_sub(self.call_bound)?)
-            }),
+            trace: deadline
+                .and_then(|deadline| mcp_call_trace(value, deadline.checked_sub(self.call_bound)?)),
         }
     }
 

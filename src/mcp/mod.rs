@@ -2084,7 +2084,8 @@ type Finished = (
 
 /// One connection's coordinator state (Decision 0009 §7). `coordinate` runs its phases in
 /// order, once per turn: `wait_idle`, `settle_completed`, `settle_checked`,
-/// `restart_due_checks`, `fence_decisions`, `send_finished`, `expire`, `admit`.
+/// `restart_due_checks`, `fence_decisions`, `send_finished`, `expire`,
+/// `start_queued`, `admit`, `deliver_events`.
 ///
 /// The fields are declared in the order they are dropped when the connection ends: a
 /// dropped `InFlight` cancels its worker, and the dropped inbox ends the reader.
@@ -2738,7 +2739,11 @@ impl<W: std::io::Write> Connection<W> {
         Ok(())
     }
 
-    fn refuse_call(&mut self, call: &QueuedCall, failure: admission::Failure) -> std::io::Result<()> {
+    fn refuse_call(
+        &mut self,
+        call: &QueuedCall,
+        failure: admission::Failure,
+    ) -> std::io::Result<()> {
         let envelope = tools::admission_failure(&call.id, failure, &call.attempted);
         let result = tools::result(&call.name, envelope, call.modern);
         let response = architecture::response(&call.id, result);
@@ -2814,7 +2819,9 @@ impl<W: std::io::Write> Connection<W> {
         // A read held out by a spilled publication answers typed
         // `rebuild_in_progress` before the call's deadline (#905).
         let answer_by = self.workspace.helper_deadline(deadline);
-        let answer_by = answer_by.checked_sub(SPILL_ANSWER_TIME).unwrap_or(answer_by);
+        let answer_by = answer_by
+            .checked_sub(SPILL_ANSWER_TIME)
+            .unwrap_or(answer_by);
         let spawned = std::thread::Builder::new()
             .name("mcp-call".into())
             .spawn(move || {
@@ -2881,30 +2888,30 @@ impl<W: std::io::Write> Connection<W> {
                     {
                         // Invalid calls never enter the FIFO. Their immediate
                         // outcome retains the original acceptance deadline.
-                        let result =
-                            if self.workspace.clock_now() >= accepted + self.workspace.call_deadline
-                            {
-                                let attempted =
-                                    attempted_workspace(arguments.as_ref(), &self.workspace);
-                                tools::result(
-                                    name,
-                                    tools::admission_failure(
-                                        &admission.id,
-                                        admission::Failure::Deadline,
-                                        &attempted,
-                                    ),
-                                    modern,
-                                )
-                            } else {
-                                tools::prepare(
-                                    name,
-                                    arguments.as_ref(),
+                        let result = if self.workspace.clock_now()
+                            >= accepted + self.workspace.call_deadline
+                        {
+                            let attempted =
+                                attempted_workspace(arguments.as_ref(), &self.workspace);
+                            tools::result(
+                                name,
+                                tools::admission_failure(
                                     &admission.id,
-                                    modern,
-                                    &self.workspace,
-                                )
-                                .response
-                            };
+                                    admission::Failure::Deadline,
+                                    &attempted,
+                                ),
+                                modern,
+                            )
+                        } else {
+                            tools::prepare(
+                                name,
+                                arguments.as_ref(),
+                                &admission.id,
+                                modern,
+                                &self.workspace,
+                            )
+                            .response
+                        };
                         Some(result)
                     } else {
                         self.queue_call(QueuedCall {
@@ -3187,7 +3194,7 @@ fn receive(
             session::Event::Error(error) => {
                 outcomes.push_back(impl_receive::Outcome::Error(error, relay))
             }
-            // The call's deadline starts at protocol acceptance (Decision 0009 §7).
+            // A call's queue wait is measured from receipt of the complete frame.
             session::Event::Admitted(admission) => {
                 outcomes.push_back(impl_receive::Outcome::Request(admission, accepted, relay))
             }

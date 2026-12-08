@@ -91,7 +91,12 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.owner.state.lock().unwrap().connections.remove(&self.id);
+        self.owner
+            .state
+            .lock()
+            .unwrap()
+            .connections
+            .remove(&self.id);
     }
 }
 
@@ -141,7 +146,11 @@ impl Drop for Wait {
     fn drop(&mut self) {
         if self.registered {
             let mut state = self.connection.owner.state.lock().unwrap();
-            state.connections.get_mut(&self.connection.id).unwrap().waiting = None;
+            state
+                .connections
+                .get_mut(&self.connection.id)
+                .unwrap()
+                .waiting = None;
         }
     }
 }

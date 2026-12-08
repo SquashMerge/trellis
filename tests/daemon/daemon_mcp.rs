@@ -2612,7 +2612,12 @@ fn relay_admission_suppresses_a_cancelled_fifth_call() {
             "_meta":describe_frame(json!(0))["params"]["_meta"]}})
     )
     .unwrap();
-    assert_eq!(peer.lines.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap()["id"], 6);
+    assert_eq!(
+        peer.lines
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap()["id"],
+        6
+    );
     finish_peer(peer, daemon, &phase_path);
 }
 

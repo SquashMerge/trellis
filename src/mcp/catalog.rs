@@ -609,7 +609,10 @@ mod tests {
             (all, invalid_workspace),
             (all, failure(&id, "invalid_request")),
             (all, failure(&id, "range_too_large")),
-            (all, admission_failure(&id, Failure::QueueFull, &json!("/w"))),
+            (
+                all,
+                admission_failure(&id, Failure::QueueFull, &json!("/w")),
+            ),
             (all, admission_failure(&id, Failure::Deadline, &json!(null))),
             // #1321: the message names the bound and the observed total.
             (

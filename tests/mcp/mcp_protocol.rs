@@ -6330,7 +6330,9 @@ fn admission_hooks(
 }
 
 fn admission_event(events: &std::sync::mpsc::Receiver<AdmissionEvent>) -> AdmissionEvent {
-    events.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap()
+    events
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap()
 }
 
 fn admission_failure(reply: &Value, message: &str) {
@@ -6401,14 +6403,8 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     let mut connections = Vec::new();
     for connection in 0..4 {
         let (hooks, events) = admission_hooks(&runtime);
-        let (mut client, reader, session) = served_session(
-            &identity,
-            &registry,
-            72,
-            None,
-            hooks,
-            workers.clone(),
-        );
+        let (mut client, reader, session) =
+            served_session(&identity, &registry, 72, None, hooks, workers.clone());
         for call in 0..4 {
             writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
             assert_eq!(
@@ -6519,7 +6515,9 @@ async fn admission_refuses_only_after_twelve_waiting_calls() {
     answered.sort_unstable();
     assert_eq!(
         answered,
-        (1..=18).filter(|id| ![5, 17].contains(id)).collect::<Vec<_>>()
+        (1..=18)
+            .filter(|id| ![5, 17].contains(id))
+            .collect::<Vec<_>>()
     );
     drop(reader);
     drop(client);
@@ -6705,7 +6703,10 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
-    assert!(events.try_recv().is_err(), "queued work started on disconnect");
+    assert!(
+        events.try_recv().is_err(),
+        "queued work started on disconnect"
+    );
     gate.open();
     workers.await_idle();
 

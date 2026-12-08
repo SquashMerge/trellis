@@ -955,7 +955,7 @@ and not proof of absence.
 
 The five-second admission-to-decision deadline and cancellation/root checks apply,
 including query inference and cold-load handling. Optional vector work has one absolute
-3,000ms sub-budget from acceptance, leaving 2,000ms for cleanup and mandatory lexical work.
+3,000ms sub-budget from call admission, leaving 2,000ms for cleanup and mandatory lexical work.
 It covers model admission, verification/read, loading, embedding, cache access and scoring;
 it never resets on retry. Verified model weights are reused by the single owner with the
 [ten-minute idle timeout](semantic-evidence/decisions/0018-semantic-symbol-retrieval.md#model-identity-and-runtime),
