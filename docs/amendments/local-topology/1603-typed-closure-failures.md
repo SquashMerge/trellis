@@ -1,9 +1,9 @@
 # Amendment (#1603): a failed closure check is typed, and a classified failure's cause is always logged
 
 - **Issue:** [#1603](https://github.com/SquashMerge/trellis/issues/1603)
-- **Owner ruling:** none yet. #1603 asks that a semantic import failure be typed and logged with its cause, never `index_failed: internal error` with nothing in the log.
+- **Owner ruling:** none; supervisor ruling on #1603 (2026-12-08). #1603 asks that a semantic import failure be typed and logged with its cause, never `index_failed: internal error` with nothing in the log.
 - **Date:** 2026-12-08
-- **Ratification:** proposed
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08): it applies T00's existing rule that failures are typed, never partial, to the closure checks and to request failure logging. Text signed off by Prime at 231f2284 and unchanged at 2171cc4d (PR #1608)
 - **Amends:** [T04 — One native queue and explicit requests](../../local-topology.md#t04--one-native-queue-and-explicit-requests) (**Failure causes (#445)**, **Diagnostics** and **Diagnostics classes**)
 
 **Closure checks are typed.** Before a semantic import publishes, its staged join runs closure
