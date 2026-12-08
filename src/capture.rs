@@ -512,6 +512,12 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         let entry = entry.context("workspace walk failed")?;
         let path = entry.path();
         let kind = entry.file_type().context("missing entry type")?;
+        // A symlink is never a source, nor a directory to walk, whatever it points to: a
+        // file in or out of the checkout, a directory or nothing. It is skipped like an
+        // ignored path and never opened or followed (#1601).
+        if kind.is_symlink() {
+            continue;
+        }
         if kind.is_dir() || source(path) {
             let item = metadata(path)?.context("walk entry disappeared")?;
             if kind.is_dir() {
