@@ -298,11 +298,21 @@ mod tests {
             }
         }
     }
+    /// #1597: no tool of the default catalog points agents at the opt-in range reader.
+    #[test]
+    fn default_catalog_text_never_names_the_range_reader() {
+        for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
+            for entry in advertised(schemas, ToolSet::Default) {
+                let text = serde_json::to_string(&entry).unwrap();
+                assert!(!text.contains("trellis_read_source"), "{}", entry["name"]);
+            }
+        }
+    }
     /// `tools/list` must fit its own catalog cap with room to spare (#165): a
     /// new tool or schema change that eats the headroom fails here, not on the wire.
     /// #1376 (owner ruling 2026-12-03): the budget is 253,952 bytes, 8 KiB under the cap;
-    /// it was the 16,384-byte named headroom (#1455). It bounds the larger catalog, the full
-    /// schemas that `--full-output-schemas` advertises (#1590).
+    /// it was the 16,384-byte named headroom (#1455). It bounds the largest catalog, the full
+    /// schemas that `--tools all --full-output-schemas` advertises (#1590, #1597).
     #[test]
     fn catalog_frame_keeps_named_headroom() {
         const HEADROOM: usize = 8_192;
