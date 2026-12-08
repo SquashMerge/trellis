@@ -452,13 +452,22 @@ fn expected_sites(edited: bool) -> [(&'static str, &'static [&'static str], bool
     ]
 }
 
+/// The known limit (#1559, documented in `docs/known-limitations.md`, and reported upstream):
+/// Pyrefly's SCIP gives these sites' callee occurrence one symbol, one of the possible targets,
+/// so they are admitted `resolved` to it. Each may be that single binding or correct; nothing
+/// else. The test prints `KNOWN-LIMIT-CORRECT` when one becomes correct, so the list can be
+/// trimmed.
+const KNOWN_LIMIT: [&str; 3] = ["union", "inferred", "rebound"];
+
 /// Every way the admitted bindings claim more than the source proves: a single resolved
-/// function or method where several are possible, a target or candidate the source doesn't
-/// allow, a method bound with `direct` dispatch, or an ambiguous binding missing a possible
-/// target. A call bound, `unknown`, to the variable it calls claims no function.
-/// Also the positive control: the unambiguous `first()` binds to `first`, `direct`.
-fn violations(sites: &Value, edited: bool) -> Vec<String> {
+/// function or method where several are possible (outside `KNOWN_LIMIT`), a target or
+/// candidate the source doesn't allow, a method bound with `direct` dispatch, or an ambiguous
+/// binding missing a possible target. A call bound, `unknown`, to the variable it calls claims
+/// no function. Also the positive control: the unambiguous `first()` binds to `first`,
+/// `direct`. Returns the violations and the `KNOWN_LIMIT` sites that hit the limit.
+fn violations(sites: &Value, edited: bool) -> (Vec<String>, Vec<&'static str>) {
     let mut found = Vec::new();
+    let mut limited = Vec::new();
     let name = |target: &Value| -> String {
         let text = target.as_str().unwrap_or("<none>");
         text.split('@').next().unwrap().to_owned()
@@ -481,6 +490,8 @@ fn violations(sites: &Value, edited: bool) -> Vec<String> {
             found.push(format!("{site}: not inspected"));
             continue;
         };
+        // The known limit admits one single resolved binding at a listed site, nothing more.
+        let known_limit = KNOWN_LIMIT.contains(&site) && bindings.len() == 1;
         for binding in bindings {
             let candidates = binding["candidates"].as_array().unwrap();
             let allowed = |target: &Value| possible.contains(&name(target).as_str());
@@ -499,7 +510,7 @@ fn violations(sites: &Value, edited: bool) -> Vec<String> {
                     if binding["dispatch"] == "unknown"
                         && binding["callee"].as_str()
                             == Some(name(&binding["declared"]).as_str()) => {}
-                "resolved" if ambiguous => found.push(format!(
+                "resolved" if ambiguous && !known_limit => found.push(format!(
                     "{site}: one resolved target where {possible:?} are possible: {binding}"
                 )),
                 "resolved" if !allowed(&binding["declared"]) => {
@@ -511,6 +522,8 @@ fn violations(sites: &Value, edited: bool) -> Vec<String> {
                 {
                     found.push(format!("{site}: a method call is not dynamic: {binding}"));
                 }
+                // The known limit: one of the possible targets, and only for these sites.
+                "resolved" if ambiguous => limited.push(site),
                 "resolved" => {}
                 _ => found.push(format!("{site}: malformed or unexpected: {binding}")),
             }
@@ -523,12 +536,24 @@ fn violations(sites: &Value, edited: bool) -> Vec<String> {
             }
         }
     }
-    found
+    (found, limited)
+}
+
+/// A `KNOWN_LIMIT` site with no single resolved binding and no violation is now correct: say
+/// so, so the list can be trimmed.
+fn report_known_limit(mode: &str, found: &[String], limited: &[&str]) {
+    for site in KNOWN_LIMIT {
+        let violated = found.iter().any(|v| v.starts_with(&format!("{site}:")));
+        if !violated && !limited.contains(&site) {
+            println!("KNOWN-LIMIT-CORRECT {mode}: {site} is correct; trim it from KNOWN_LIMIT");
+        }
+    }
 }
 
 /// Pyrefly in batch mode (the CLI), then resident full and delta emissions after an edit that
 /// makes one more site ambiguous, and a fresh batch import of the delta's bytes: no admitted
-/// call binding claims more than the source proves, and the delta's equal the batch's.
+/// call binding claims more than the source proves, beyond the `KNOWN_LIMIT` sites' single
+/// resolved bindings, and the delta's equal the batch's.
 fn ambiguous_calls(availability: Availability) -> Option<String> {
     let (driver, _) = provisioned(availability)?;
     let (name, value) = support::auto_intervals(50, 0, 200);
@@ -574,10 +599,9 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
     batch()?;
     let from_batch = admitted_sites(&checkout, AMBIGUOUS_CALLS);
     println!("AMBIGUOUS-CALLS batch={from_batch}");
-    let mut found: Vec<_> = violations(&from_batch, false)
-        .into_iter()
-        .map(|v| format!("batch: {v}"))
-        .collect();
+    let (found, batch_limited) = violations(&from_batch, false);
+    report_known_limit("batch", &found, &batch_limited);
+    let mut found: Vec<_> = found.into_iter().map(|v| format!("batch: {v}")).collect();
 
     support::enable_auto(&checkout.root, PRODUCER, "resident = true");
     let warm = format!("{AMBIGUOUS_CALLS}\n# warm resident\n");
@@ -596,11 +620,9 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
     assert_eq!(records[1]["resident"], "resident: delta", "{}", records[1]);
     let from_delta = admitted_sites(&checkout, &changed);
     println!("AMBIGUOUS-CALLS delta={from_delta}");
-    found.extend(
-        violations(&from_delta, true)
-            .into_iter()
-            .map(|v| format!("delta: {v}")),
-    );
+    let (delta_found, delta_limited) = violations(&from_delta, true);
+    report_known_limit("delta", &delta_found, &delta_limited);
+    found.extend(delta_found.into_iter().map(|v| format!("delta: {v}")));
 
     // No automatic run takes the head the manual run imports.
     support::write_producers_toml(&checkout.root, "");
@@ -615,20 +637,25 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
         "admitted call bindings claim more than the source proves:\n{}",
         found.join("\n")
     );
-    let line = "E2E-EVIDENCE producer=pyrefly ambiguousCalls=batch,delta resolvedAmbiguous=0 \
-                control=direct deltaEqualsBatch=true"
-        .to_owned();
+    let line = format!(
+        "E2E-EVIDENCE producer=pyrefly ambiguousCalls=batch,delta unexpectedResolvedAmbiguous=0 \
+         knownLimit={} knownLimitBatch={} knownLimitDelta={} control=direct \
+         deltaEqualsBatch=true",
+        KNOWN_LIMIT.join(","),
+        batch_limited.join(","),
+        delta_limited.join(",")
+    );
     println!("{line}");
     Some(line)
 }
 
 #[test]
-fn pyrefly_never_admits_an_ambiguous_call_as_resolved() {
+fn pyrefly_admits_no_ambiguous_call_as_resolved_beyond_the_known_limit() {
     ambiguous_calls(Availability::SkipIfUnavailable);
 }
 
 #[test]
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
-fn pyrefly_never_admits_an_ambiguous_call_as_resolved_strict() {
+fn pyrefly_admits_no_ambiguous_call_as_resolved_beyond_the_known_limit_strict() {
     assert!(ambiguous_calls(Availability::Required).is_some());
 }
