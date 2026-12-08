@@ -58,6 +58,7 @@ const REASONS: &[&str] = &[
     "coverage completion",
     "coverage count differs from the requested-language source count",
     "coverage disposition",
+    "coverage on an unselected document",
     "decoder context",
     "delta base",
     "derived provenance without staged claim",
@@ -311,8 +312,7 @@ mod tests {
     /// reason, never `internal error`; the document it names stays out of the row.
     #[test]
     fn closure_check_failure_keeps_its_check() {
-        let error = typed("index_failed", "duplicate relationship fact")
-            .context("python document tests/test_binding.py: {\"kind\":\"extends\"}");
+        let error = typed("index_failed", "duplicate relationship fact").context("staged closure");
         assert_eq!(
             classify(RequestKind::SemanticImport, &error),
             ("index_failed", "duplicate relationship fact")

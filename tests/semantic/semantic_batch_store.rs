@@ -4526,21 +4526,20 @@ fn python_class_redefined_in_one_scope_extends_its_base_once() {
     assert_published_matches_staged(&published, &staged);
 }
 
+/// Duplicates the first staged type relationship, as a join that emitted one fact twice would.
+const DUPLICATE_RELATIONSHIP: &str = "INSERT INTO out_type_relationships SELECT \
+     (SELECT MAX(ord)+1 FROM out_type_relationships), doc, provenance_id, body \
+     FROM out_type_relationships WHERE ord=(SELECT MIN(ord) FROM out_type_relationships)";
+
 /// #1603: a publication closure check that fails is typed, `index_failed: <check>`, never an
-/// internal error, and its cause names the offending document and fact for the daemon's log.
+/// internal error. The error holds only the closed check; the offending document and fact go
+/// to the `closure_failure` log line.
 #[test]
 fn duplicate_relationship_fact_fails_closure_typed_naming_its_document() {
     let (world, descriptor) = redefined_class_world();
+    testing::take_closure_failure_lines();
     testing::before_join_closure(|conn| {
-        let inserted = conn
-            .execute(
-                "INSERT INTO out_type_relationships SELECT \
-                 (SELECT MAX(ord)+1 FROM out_type_relationships), doc, provenance_id, body \
-                 FROM out_type_relationships WHERE ord=(SELECT MIN(ord) FROM out_type_relationships)",
-                [],
-            )
-            .unwrap();
-        assert_eq!(inserted, 1);
+        assert_eq!(conn.execute(DUPLICATE_RELATIONSHIP, []).unwrap(), 1);
     });
     let error = world
         .join_with(
@@ -4555,10 +4554,83 @@ fn duplicate_relationship_fact_fails_closure_typed_naming_its_document() {
         "index_failed: duplicate relationship fact"
     );
     let cause = format!("{error:#}");
+    assert!(!cause.contains("app/main.py"), "{cause}");
+    let lines = testing::take_closure_failure_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        cause.contains("python document app/main.py: {") && cause.contains("extends"),
-        "{cause}"
+        lines[0].starts_with(
+            "index-phase closure_failure=duplicate relationship fact at=python document app/main.py: {"
+        ) && lines[0].contains("\"extends\""),
+        "{lines:?}"
     );
+}
+
+/// #1603: the catch-up continuation's closure is typed too, and what it settles stores only
+/// the closed check. A failed continuation leaves the producer's coverage `failed` with an
+/// unavailable diagnostic; that diagnostic holds `index_failed: <check>` and never the document
+/// or fact, which only the log line names.
+#[test]
+fn continuation_closure_failures_are_typed_and_store_no_document() {
+    for (edit, check, at) in [
+        (
+            DUPLICATE_RELATIONSHIP,
+            "duplicate relationship fact",
+            "python document app/main.py: {",
+        ),
+        (
+            "INSERT INTO out_coverage SELECT (SELECT MAX(ord)+1 FROM out_coverage), language, path, \
+             body, NULL FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
+            "duplicate coverage row",
+            "python document app/",
+        ),
+        (
+            "INSERT INTO out_coverage SELECT (SELECT MAX(ord)+1 FROM out_coverage), language, \
+             'app/unselected.py', body, NULL FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
+            "coverage on an unselected document",
+            "python document app/unselected.py",
+        ),
+    ] {
+        let (world, descriptor) = redefined_class_world();
+        world.publish(&descriptor).unwrap();
+        write_files(&world.root, &[("app/other.py", "def other():\n    pass\n")]);
+        testing::take_closure_failure_lines();
+        // The FULL rejoin runs the continuation's closure over every document; a witnessed
+        // one copies the unchanged `app/main.py` without it.
+        world
+            .store
+            .update_semantic_test_hooks_for_tests(|hooks| hooks.force_full_rejoin = true);
+        testing::before_join_closure(move |conn| {
+            assert_eq!(conn.execute(edit, []).unwrap(), 1, "{edit}");
+        });
+        world.republish_with_rejoin();
+        let diagnostics: Vec<String> = world
+            .db()
+            .prepare(
+                "SELECT diagnostic FROM semantic_coverage WHERE revision_id=?1 \
+                 AND diagnostic IS NOT NULL",
+            )
+            .unwrap()
+            .query_map([world.head_key()], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!diagnostics.is_empty(), "{check}");
+        for diagnostic in &diagnostics {
+            assert_eq!(
+                diagnostic,
+                &format!("selected raw capture unavailable: index_failed: {check}"),
+                "{check}"
+            );
+        }
+        let lines = testing::take_closure_failure_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .starts_with(&format!("index-phase closure_failure={check} at={at}"))),
+            "{check}: {lines:?}"
+        );
+    }
 }
 
 /// Anchors `doc` with an occurrence of `len` bytes at `delta` into the first `anchor` in `source`.

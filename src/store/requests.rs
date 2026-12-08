@@ -548,8 +548,10 @@ impl CompletionOutcome {
             }
             Err(error) => {
                 // A terminal row retains only a typed code and a reason from a closed set.
-                // The full cause always reaches the process's log (#1603), without letting a
-                // broken stderr change the terminal outcome.
+                // The full cause of a classified failure always reaches the process's log
+                // (#1603), without letting a broken stderr change the terminal outcome. A
+                // revision conflict (above) and the bulk `root_changed` and
+                // `recovery_blocked` settlements carry no further cause and write no line.
                 {
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr(), "index-phase request_failure={error:#}");

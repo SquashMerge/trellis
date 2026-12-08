@@ -664,22 +664,21 @@ impl JoinContinuation {
             })
             .optional()?;
         if let Some((ord, language, path)) = next {
-            anyhow::ensure!(
-                exists(
-                    conn,
-                    "SELECT 1 FROM continuation_closure_documents WHERE language=?1 AND path=?2",
-                    &[&language, &path]
-                )?,
-                "coverage on an unselected document"
-            );
-            anyhow::ensure!(
-                !exists(
-                    conn,
-                    "SELECT 1 FROM out_coverage WHERE language=?1 AND path=?2 AND ord<>?3 LIMIT 1",
-                    &[&language, &path, &ord]
-                )?,
-                "duplicate coverage row"
-            );
+            let at = || Some(format!("{language} document {path}"));
+            if !exists(
+                conn,
+                "SELECT 1 FROM continuation_closure_documents WHERE language=?1 AND path=?2",
+                &[&language, &path],
+            )? {
+                return Err(closure_failure("coverage on an unselected document", at()));
+            }
+            if exists(
+                conn,
+                "SELECT 1 FROM out_coverage WHERE language=?1 AND path=?2 AND ord<>?3 LIMIT 1",
+                &[&language, &path, &ord],
+            )? {
+                return Err(closure_failure("duplicate coverage row", at()));
+            }
             self.last = ord;
         } else {
             self.transition(Phase::OutputRows);
@@ -841,31 +840,44 @@ impl JoinContinuation {
                 document,
             )?;
         }
-        for table in ["out_declaration_bindings", "out_call_bindings"] {
-            closure_check(
-                !exists(
-                    conn,
-                    &format!(
-                        "SELECT 1 FROM {table} WHERE doc=?1 GROUP BY provenance_id, \
-                 json_extract(body,'$.join.anchor') HAVING COUNT(*)>1 LIMIT 1"
-                    ),
-                    &[&doc],
-                )?,
+        // One fact per claim and identity: the first duplicate's fact goes to the log line.
+        for (table, identity, check) in [
+            (
+                "out_declaration_bindings",
+                "json_extract(body,'$.join.anchor')",
                 "duplicate binding fact",
-                document,
-            )?;
+            ),
+            (
+                "out_call_bindings",
+                "json_extract(body,'$.join.anchor')",
+                "duplicate binding fact",
+            ),
+            (
+                "out_type_relationships",
+                "json_extract(body,'$.kind'),json_extract(body,'$.source'),\
+                 json_extract(body,'$.target')",
+                "duplicate relationship fact",
+            ),
+        ] {
+            let duplicate: Option<String> = conn
+                .prepare_cached(&format!(
+                    "SELECT MIN(body) FROM {table} WHERE doc=?1 GROUP BY provenance_id, \
+                     {identity} HAVING COUNT(*)>1 LIMIT 1"
+                ))?
+                .query_row([&doc], |row| row.get(0))
+                .optional()?;
+            if let Some(fact) = duplicate {
+                return Err(closure_failure(
+                    check,
+                    Some(format!(
+                        "{} document {}: {}",
+                        document.language,
+                        document.path,
+                        closure_fact(&fact)
+                    )),
+                ));
+            }
         }
-        closure_check(
-            !exists(
-                conn,
-                "SELECT 1 FROM out_type_relationships WHERE doc=?1 GROUP BY provenance_id, \
-             json_extract(body,'$.kind'),json_extract(body,'$.source'),json_extract(body,'$.target') \
-             HAVING COUNT(*)>1 LIMIT 1",
-                &[&doc],
-            )?,
-            "duplicate relationship fact",
-            document,
-        )?;
         let mut symbols = conn.prepare_cached(
             "SELECT c.artifact,json_extract(s.body,'$.key'),json_extract(s.body,'$.key.symbol'), \
              json_extract(s.body,'$.key.scope') FROM out_symbols s JOIN out_provenance p \

@@ -139,6 +139,20 @@ pub(crate) fn edit_row<T: serde::Serialize + serde::de::DeserializeOwned>(
     })
 }
 
+thread_local! {
+    static CLOSURE_FAILURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records a closure failure's log line on this thread (#1603).
+pub(crate) fn note_closure_failure(line: String) {
+    CLOSURE_FAILURES.with(|lines| lines.borrow_mut().push(line));
+}
+
+/// The `index-phase closure_failure` lines this thread wrote since the last call (#1603).
+pub fn take_closure_failure_lines() -> Vec<String> {
+    CLOSURE_FAILURES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
 /// The terminal error a semantic import request that failed with `error` records (#445).
 pub fn semantic_import_stored_failure(error: &anyhow::Error) -> String {
     crate::store::requests::stored_failure(

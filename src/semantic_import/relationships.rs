@@ -277,6 +277,9 @@ fn java_base_ranges<S: JoinStore>(
     Ok(java_bases)
 }
 
+/// The relationship kinds a document emitted per target symbol, for one source symbol.
+type EmittedTargets = BTreeMap<String, BTreeSet<semantic::RelationshipKind>>;
+
 /// Extends and implements: one relationship per claim between a direct base's two exact
 /// endpoints. Two direct bases can name one endpoint pair: Pyrefly gives a class redefined in
 /// one scope a single symbol, so each definition's base is the same claim's (#1603). The claim
@@ -289,7 +292,7 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     bases: Vec<DirectBase>,
 ) -> Result<()> {
     let mut emitted_operation = store.operation()?;
-    let mut emitted = BTreeSet::new();
+    let mut emitted: BTreeMap<String, EmittedTargets> = BTreeMap::new();
     for (owner_range, base_range, kind) in bases {
         let mut operation = store.operation()?;
         store.reserve_operation(&mut operation, || {
@@ -335,16 +338,29 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             }
             continue;
         };
-        store.reserve_operation(&mut emitted_operation, || {
-            staged::sizes::sum(&[
-                staged::sizes::map_entries::<(String, String, semantic::RelationshipKind), ()>(1)?,
-                source_symbol.len() as u64,
-                target_symbol.len() as u64,
-            ])
-        })?;
-        if !emitted.insert((source_symbol.clone(), target_symbol.clone(), kind)) {
+        // Looked up by borrowed symbols, so a repeated pair allocates and charges nothing.
+        if emitted
+            .get(source_symbol.as_str())
+            .and_then(|targets| targets.get(target_symbol.as_str()))
+            .is_some_and(|kinds| kinds.contains(&kind))
+        {
             continue;
         }
+        store.reserve_operation(&mut emitted_operation, || {
+            staged::sizes::sum(&[
+                staged::sizes::map_entries::<String, EmittedTargets>(1)?,
+                source_symbol.len() as u64,
+                staged::sizes::map_entries::<String, BTreeSet<semantic::RelationshipKind>>(1)?,
+                target_symbol.len() as u64,
+                staged::sizes::map_entries::<semantic::RelationshipKind, ()>(1)?,
+            ])
+        })?;
+        emitted
+            .entry(source_symbol.clone())
+            .or_default()
+            .entry(target_symbol.clone())
+            .or_default()
+            .insert(kind);
         store.reserve_operation(&mut operation, || {
             index.relationship_endpoints_clone_bytes(
                 &doc.language,

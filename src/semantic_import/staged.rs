@@ -339,21 +339,30 @@ impl JoinCtx<'_> {
 const DUPLICATE_SYMBOL_KEY: &str = "duplicate semantic symbol key";
 
 /// A failed publication closure check (#1603): the join derived rows that publication forbids.
-/// The import fails typed, `index_failed: <check>`, never as an internal error. `at` names the
-/// first offending document and fact; it reaches the daemon's failure line, never the row.
+/// The import fails typed, `index_failed: <check>`, never as an internal error. The error holds
+/// only the closed check, because a catch-up stores its text as a coverage diagnostic. `at`,
+/// the offending document and, for a duplicate fact, the fact, goes to one best-effort
+/// `index-phase closure_failure` line on stderr instead, written whether or not diagnostics
+/// are on.
 pub(super) fn closure_failure(check: &'static str, at: Option<String>) -> anyhow::Error {
-    let error = anyhow::Error::from(crate::store::requests::TypedFailure {
+    let line = match &at {
+        Some(at) => format!("index-phase closure_failure={check} at={at}"),
+        None => format!("index-phase closure_failure={check}"),
+    };
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+    #[cfg(feature = "test-support")]
+    crate::semantic_batch::testing::note_closure_failure(line);
+    anyhow::Error::from(crate::store::requests::TypedFailure {
         code: "index_failed",
         detail: check.to_owned(),
-    });
-    match at {
-        Some(at) => error.context(at),
-        None => error,
-    }
+    })
 }
 
 /// The offending fact a closure failure names, cut to a bounded length for the log line.
-fn closure_fact(text: &str) -> &str {
+pub(super) fn closure_fact(text: &str) -> &str {
     const MAX: usize = 512;
     if text.len() <= MAX {
         return text;
