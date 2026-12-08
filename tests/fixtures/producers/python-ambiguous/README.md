@@ -1,33 +1,35 @@
-# Python call-target regression
+# Python calls with more than one possible target (#1559)
 
-`calls.py` is copied into an isolated checkout by
-`producer_e2e_resident_pyrefly::pyrefly_ambiguous_calls_are_admitted_in_batch_and_delta`.
-The strict variant requires the pinned Pyrefly CLI and resident driver; it must
-not be counted as successful producer validation if it skips.
+`calls.py` is the fixture of
+`producer_e2e_resident_pyrefly::pyrefly_never_admits_an_ambiguous_call_as_resolved`. The test
+copies it into an isolated checkout, imports it with the pinned Pyrefly CLI (batch), then with
+the resident driver (a full emission, then a delta after an edit), and reads the admitted call
+bindings of each `# site:` call. It skips with `SKIP producer_unavailable` when the driver
+(`TRELLIS_PYREFLY_DRIVER_BIN`) or `pyrefly` is missing; its strict `#[ignore]` variant fails
+instead, and a skip is not producer validation.
 
-Source expectations (semantic declarations, not exhaustive runtime dispatch):
+What each site's source proves (declarations, not an exhaustive set of runtime bodies):
 
-| Site | Source-proven target(s) | Reason |
+| Site | Possible target(s) | Why |
 | --- | --- | --- |
-| union | `Left.method`, `Right.method` | Neither disjoint receiver type is narrowed. |
-| overload | `overloaded` | One callable identity; overload signatures are not distinct runtime callables. The integer signature applies. |
-| protocol | `Runner.method` | The protocol declares the statically selected member. Its implementations are runtime dispatch, not competing declaration bindings. |
-| reassigned | `second` | The unconditional second assignment replaces `first` before the call. |
-| dynamic | `first`, `second` | An unconstrained Boolean selects either callable. |
-| edited, original | `first` | Unconditional assignment. |
-| edited, changed | `first`, `second` | The test replaces the assignment with a Boolean conditional. |
+| direct | `first` | The control: a plain call to a free function. It must resolve, `direct`. |
+| union | `Left.method`, `Right.method` | The parameter's union type isn't narrowed. |
+| inferred | `Left.method`, `Right.method` | The same union, inferred from a conditional. |
+| narrowed | `Right.method` | `isinstance` narrows the union to `Right`. |
+| overload | `overloaded` | One callable; its `@overload` signatures aren't separate runtime callables. |
+| protocol | `Runner.method` | The protocol declares the member called. Its implementations are runtime dispatch (`dynamic`), not competing declarations. |
+| reassigned | `second` | The local's second, unconditional assignment replaces `first`. |
+| dynamic | `first`, `second` | A Boolean chooses the callable. |
+| rebound | `first`, `later` | The module rebinds `later` to `first` after its `def`; which one the call reaches depends on when it runs. |
+| edited, before | `first` | An unconditional assignment. |
+| edited, after | `first`, `second` | The test's edit makes it a Boolean conditional (the delta). |
 
-Under the call-binding contract, genuinely ambiguous sites may have no admitted
-binding, an unresolved binding with no declared target/candidates, or an
-ambiguous binding retaining both targets. They must never resolve to one
-alternative. A uniquely justified declaration target is not a claim about an
-exhaustive runtime implementation set.
+A site with more than one possible target may have no admitted binding, an `unresolved` one,
+or an `ambiguous` one that carries every possible target as a candidate. It must never be
+`resolved` to one of them. A resolved method target must be `dynamic`, never `direct`. A call
+bound to the variable it calls (`target()` bound to its `target` assignment) is allowed: its
+dispatch is `unknown`, a boundary that names the variable and claims no function (owner ruling
+2026-11-13, #977).
 
-The regression reads the current revision's selected `semantic_coverage`
-payload and its `semantic_call_bindings`/`semantic_call_candidates`, identifying
-each site by its exact callee byte range. The overload is also a positive
-control that the admitted-binding query finds evidence. The test checks
-candidate completeness and excludes unsupported candidates. It runs a real
-batch import, warms a resident full emission, changes the edited site's target
-ambiguity, requires a resident delta import, and compares the admitted bindings
-with a fresh CLI batch import of those same changed bytes.
+The test adds an unrelated `other.py`, so that the edit to `calls.py` alone is a resident delta
+rather than a full emission of every document.

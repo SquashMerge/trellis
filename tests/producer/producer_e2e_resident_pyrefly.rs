@@ -284,10 +284,13 @@ fn automatic_runs_use_the_resident_pyrefly_driver_strict() {
     assert!(resident_runs(Availability::Required).is_some());
 }
 
+/// #1559: calls with more than one possible target (`tests/fixtures/producers/python-ambiguous`).
 const AMBIGUOUS_CALLS: &str = include_str!("../fixtures/producers/python-ambiguous/calls.py");
 
-/// Read only the head's selected, admitted payload, never a retained producer artifact.
-/// Target names come from the bound declaration in the same native revision.
+/// Each `# site:` call's admitted bindings in the head's selected Pyrefly payload for
+/// `calls.py`, never a retained producer artifact: resolution, dispatch, declared target and
+/// candidates. A site is found by its measured callee byte range, and a target is named
+/// `Owner.name@line` from its native declaration in the same revision.
 fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
     fn find(dir: &std::path::Path) -> Option<PathBuf> {
         for entry in fs::read_dir(dir).ok()?.flatten() {
@@ -307,64 +310,94 @@ fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let revision = support::producer_status(checkout)["head"]["sourceRevision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let payload: i64 = db
+    // The published head's revision, as `semantic_coverage` and `revision_documents` key it.
+    let revision: String = db
         .query_row(
-            "SELECT payload_id FROM semantic_coverage WHERE revision_id=?1 \
-             AND producer_id='pyrefly' AND path='calls.py' AND selected=1 AND state='complete'",
-            [&revision],
+            "SELECT n.id FROM index_metadata m JOIN native_revisions n \
+             ON n.id='pin:v1:'||m.index_generation||':'||m.index_revision WHERE m.singleton=1",
+            [],
             |row| row.get(0),
         )
         .unwrap();
-    let target_names = |id: Vec<u8>| -> Vec<String> {
-        let mut query = db
-            .prepare(
+    let coverage: Vec<(String, Option<i64>)> = db
+        .prepare(
+            "SELECT state,payload_id FROM semantic_coverage WHERE revision_id=?1 \
+             AND producer_id='pyrefly' AND path='calls.py' AND selected=1",
+        )
+        .unwrap()
+        .query_map([&revision], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let payload = match coverage.as_slice() {
+        [(state, Some(payload))] if state == "complete" => *payload,
+        other => panic!("calls.py's selected Pyrefly coverage at {revision}: {other:?}"),
+    };
+    let line_of = |offset: usize| source[..offset].matches('\n').count() + 1;
+    let target = |id: Option<Vec<u8>>| -> Value {
+        let Some(id) = id else {
+            return json!("<external>");
+        };
+        let (name, start): (String, i64) = db
+            .query_row(
                 "SELECT CASE WHEN parent.kind='type' THEN parent.name || '.' || d.name \
-             ELSE d.name END FROM revision_documents r \
-             JOIN native_version_declarations d ON d.vid=r.vid \
-             LEFT JOIN native_version_declarations parent \
-             ON parent.vid=d.vid AND parent.syntax_id=d.owner_syntax_id \
-             WHERE r.revision_id=?1 AND r.path='calls.py' AND d.syntax_id=?2 ORDER BY 1",
+                 ELSE d.name END, COALESCE(d.name_start, d.start_byte) \
+                 FROM revision_documents r \
+                 JOIN native_version_declarations d ON d.vid=r.vid \
+                 LEFT JOIN native_version_declarations parent \
+                 ON parent.vid=d.vid AND parent.syntax_id=d.owner_syntax_id \
+                 WHERE r.revision_id=?1 AND r.path='calls.py' AND d.syntax_id=?2",
+                rusqlite::params![revision, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .unwrap();
-        query
-            .query_map(rusqlite::params![revision, id], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+            .expect("a bound target is a native declaration of calls.py");
+        json!(format!("{name}@{}", line_of(start as usize)))
     };
     let mut result = serde_json::Map::new();
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
-        if let Some((_, site)) = line.split_once("# site: ") {
-            let end = offset + line.find('(').unwrap();
-            let prefix = &line[..end - offset];
-            let start = offset
-                + prefix.rfind('.').map_or_else(
-                    || line.find("return ").unwrap() + "return ".len(),
-                    |dot| dot + 1,
-                );
+        if let Some((code, site)) = line.split_once("# site: ") {
+            let end = code.find('(').unwrap();
+            let start = code[..end].rfind('.').map_or_else(
+                || code.find("return ").unwrap() + "return ".len(),
+                |dot| dot + 1,
+            );
             let call: Vec<u8> = db
                 .query_row(
                     "SELECT c.id FROM native_version_calls c \
                      JOIN revision_documents r ON r.vid=c.vid \
                      WHERE r.revision_id=?1 AND r.path='calls.py' \
                      AND c.callee_start=?2 AND c.callee_end=?3",
-                    rusqlite::params![revision, start as i64, end as i64],
+                    rusqlite::params![revision, (offset + start) as i64, (offset + end) as i64],
                     |row| row.get(0),
                 )
-                .expect("fixture site has a measured native call");
+                .unwrap_or_else(|error| {
+                    let calls: Vec<(Option<i64>, Option<i64>, Option<String>)> = db
+                        .prepare(
+                            "SELECT c.callee_start,c.callee_end,c.spelling \
+                             FROM native_version_calls c JOIN revision_documents r \
+                             ON r.vid=c.vid WHERE r.revision_id=?1 AND r.path='calls.py' \
+                             ORDER BY c.start_byte",
+                        )
+                        .unwrap()
+                        .query_map([&revision], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    panic!(
+                        "{site}: no measured call at {}..{} ({error}): {calls:?}",
+                        offset + start,
+                        offset + end
+                    )
+                });
             let mut query = db
                 .prepare(
-                    "SELECT binding_id,resolution,declared_internal_syntax_id,declared_kind \
-                 FROM semantic_call_bindings WHERE payload_id=?1 AND call_id=?2 \
-                 AND join_status='exact'",
+                    "SELECT binding_id,resolution,dispatch,declared_internal_syntax_id \
+                     FROM semantic_call_bindings WHERE payload_id=?1 AND call_id=?2 \
+                     AND join_status='exact' ORDER BY ordinal",
                 )
                 .unwrap();
-            let rows: Vec<(i64, String, Option<Vec<u8>>, Option<String>)> = query
+            let rows: Vec<(i64, String, String, Option<Vec<u8>>)> = query
                 .query_map(rusqlite::params![payload, call], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })
@@ -372,31 +405,23 @@ fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             let mut bindings = Vec::new();
-            for (id, resolution, declared, kind) in rows {
-                let mut candidates = db
+            for (id, resolution, dispatch, declared) in rows {
+                let candidates: Vec<Option<Vec<u8>>> = db
                     .prepare(
                         "SELECT internal_syntax_id FROM semantic_call_candidates \
-                     WHERE binding_id=?1 ORDER BY ordinal",
+                         WHERE binding_id=?1 ORDER BY ordinal",
                     )
-                    .unwrap();
-                let candidates: Vec<Option<Vec<u8>>> = candidates
+                    .unwrap()
                     .query_map([id], |r| r.get(0))
                     .unwrap()
                     .collect::<rusqlite::Result<_>>()
                     .unwrap();
-                assert!(
-                    candidates.iter().all(Option::is_some),
-                    "unexpected external candidate"
-                );
-                let candidates: Vec<_> = candidates
-                    .into_iter()
-                    .map(|id| target_names(id.unwrap()))
-                    .collect();
                 bindings.push(json!({
+                    "callee": &code[start..end],
                     "resolution": resolution,
-                    "kind": kind,
-                    "declared": declared.map(&target_names),
-                    "candidates": candidates,
+                    "dispatch": dispatch,
+                    "declared": declared.map(|id| target(Some(id))),
+                    "candidates": candidates.into_iter().map(&target).collect::<Vec<_>>(),
                 }));
             }
             result.insert(site.trim().to_owned(), json!(bindings));
@@ -406,81 +431,105 @@ fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
     Value::Object(result)
 }
 
-fn check_sites(sites: &Value, edited: bool) {
-    assert!(
-        !sites["overload"].as_array().unwrap().is_empty(),
-        "positive control: admitted overload binding must be present: {sites}"
-    );
-    for (site, possible, ambiguous) in [
-        ("union", &["Left.method", "Right.method"][..], true),
-        ("overload", &["overloaded"][..], false),
-        ("protocol", &["Runner.method"][..], false),
-        ("reassigned", &["second"][..], false),
-        ("dynamic", &["first", "second"][..], true),
-        (
-            "edited",
-            if edited {
-                &["first", "second"][..]
-            } else {
-                &["first"][..]
-            },
-            edited,
-        ),
-    ] {
-        let bindings = sites[site].as_array().expect("every fixture site inspected");
+/// What each site's source proves: the declarations the call may reach, and whether more than
+/// one is possible. `README.md` beside the fixture gives the reasons.
+fn expected_sites(edited: bool) -> [(&'static str, &'static [&'static str], bool); 10] {
+    [
+        ("direct", &["first"], false),
+        ("union", &["Left.method", "Right.method"], true),
+        ("inferred", &["Left.method", "Right.method"], true),
+        ("narrowed", &["Right.method"], false),
+        ("overload", &["overloaded"], false),
+        ("protocol", &["Runner.method"], false),
+        ("reassigned", &["second"], false),
+        ("dynamic", &["first", "second"], true),
+        ("rebound", &["first", "later"], true),
+        if edited {
+            ("edited", &["first", "second"], true)
+        } else {
+            ("edited", &["first"], false)
+        },
+    ]
+}
+
+/// Every way the admitted bindings claim more than the source proves: a single resolved
+/// function or method where several are possible, a target or candidate the source doesn't
+/// allow, a method bound with `direct` dispatch, or an ambiguous binding missing a possible
+/// target. A call bound, `unknown`, to the variable it calls claims no function.
+/// Also the positive control: the unambiguous `first()` binds to `first`, `direct`.
+fn violations(sites: &Value, edited: bool) -> Vec<String> {
+    let mut found = Vec::new();
+    let name = |target: &Value| -> String {
+        let text = target.as_str().unwrap_or("<none>");
+        text.split('@').next().unwrap().to_owned()
+    };
+    let control = &sites["direct"];
+    if !control.as_array().is_some_and(|bindings| {
+        !bindings.is_empty()
+            && bindings.iter().all(|b| {
+                b["resolution"] == "resolved"
+                    && b["dispatch"] == "direct"
+                    && name(&b["declared"]) == "first"
+            })
+    }) {
+        found.push(format!(
+            "direct: the control does not resolve to first: {control}"
+        ));
+    }
+    for (site, possible, ambiguous) in expected_sites(edited) {
+        let Some(bindings) = sites[site].as_array() else {
+            found.push(format!("{site}: not inspected"));
+            continue;
+        };
         for binding in bindings {
             let candidates = binding["candidates"].as_array().unwrap();
+            let allowed = |target: &Value| possible.contains(&name(target).as_str());
             match binding["resolution"].as_str().unwrap() {
-                "unresolved" => {
-                    assert!(binding["declared"].is_null(), "{site}: {binding}");
-                    assert!(binding["kind"].is_null(), "{site}: {binding}");
-                    assert!(candidates.is_empty(), "{site}: {binding}");
-                }
-                "ambiguous" => {
-                    assert!(binding["declared"].is_null(), "{site}: {binding}");
-                    assert!(binding["kind"].is_null(), "{site}: {binding}");
-                    assert!(candidates.len() >= 2, "{site}: {binding}");
+                "unresolved" if binding["declared"].is_null() && candidates.is_empty() => {}
+                "ambiguous" if binding["declared"].is_null() && candidates.len() >= 2 => {
                     for target in possible {
-                        assert!(
-                            candidates.iter().any(|names| names
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .any(|name| name.as_str().unwrap() == *target)),
-                            "{site}: missing {target}: {binding}"
-                        );
+                        if !candidates.iter().any(|c| name(c) == *target) {
+                            found.push(format!("{site}: candidates miss {target}: {binding}"));
+                        }
                     }
                 }
-                "resolved" => {
-                    assert!(!ambiguous, "{site}: unsupported singleton: {binding}");
-                    assert_eq!(binding["kind"], "internal", "{site}: {binding}");
-                    assert!(candidates.is_empty(), "{site}: {binding}");
-                    let names = binding["declared"].as_array().unwrap();
-                    assert!(!names.is_empty(), "{site}: unnamed target: {binding}");
-                    assert!(
-                        names.iter().all(|name| possible
-                            .iter()
-                            .any(|target| name.as_str().unwrap() == *target)),
-                        "{site}: unsupported target: {binding}"
-                    );
+                // A call bound to the variable it calls names that variable, not a body: its
+                // dispatch is `unknown`, a boundary (owner ruling 2026-11-13, #977).
+                "resolved"
+                    if binding["dispatch"] == "unknown"
+                        && binding["callee"].as_str()
+                            == Some(name(&binding["declared"]).as_str()) => {}
+                "resolved" if ambiguous => found.push(format!(
+                    "{site}: one resolved target where {possible:?} are possible: {binding}"
+                )),
+                "resolved" if !allowed(&binding["declared"]) => {
+                    found.push(format!("{site}: unsupported target: {binding}"));
                 }
-                other => panic!("{site}: unexpected {other}: {binding}"),
+                "resolved"
+                    if name(&binding["declared"]).contains('.')
+                        && binding["dispatch"] != "dynamic" =>
+                {
+                    found.push(format!("{site}: a method call is not dynamic: {binding}"));
+                }
+                "resolved" => {}
+                _ => found.push(format!("{site}: malformed or unexpected: {binding}")),
             }
-            for names in candidates {
-                let names = names.as_array().unwrap();
-                assert!(!names.is_empty(), "{site}: unnamed candidate: {binding}");
-                assert!(
-                    names.iter().all(|name| possible
-                        .iter()
-                        .any(|target| name.as_str().unwrap() == *target)),
-                    "{site}: unsupported candidate: {binding}"
-                );
+            for candidate in candidates {
+                if !allowed(candidate) {
+                    found.push(format!(
+                        "{site}: unsupported candidate {candidate}: {binding}"
+                    ));
+                }
             }
         }
     }
+    found
 }
 
-fn ambiguous_calls(availability: Availability) -> Option<()> {
+/// Pyrefly in batch mode (the CLI), then resident full and delta emissions after an edit that
+/// makes one more site ambiguous, and a fresh batch import of the delta's bytes: no admitted
+/// call binding claims more than the source proves, and the delta's equal the batch's.
+fn ambiguous_calls(availability: Availability) -> Option<String> {
     let (driver, _) = provisioned(availability)?;
     let (name, value) = support::auto_intervals(50, 0, 200);
     let mut env = real::real_producer_env();
@@ -495,6 +544,9 @@ fn ambiguous_calls(availability: Availability) -> Option<()> {
     let checkout = start_checkout(
         |root| {
             fs::write(root.join("calls.py"), AMBIGUOUS_CALLS).unwrap();
+            // A second document, so that an edit to `calls.py` alone is a delta, not a full
+            // emission of everything affected.
+            fs::write(root.join("other.py"), "def other() -> int:\n    return 0\n").unwrap();
             fs::create_dir(root.join(".git")).unwrap();
         },
         &env,
@@ -520,9 +572,13 @@ fn ambiguous_calls(availability: Availability) -> Option<()> {
         Some(())
     };
     batch()?;
-    let initial = admitted_sites(&checkout, AMBIGUOUS_CALLS);
-    println!("AMBIGUOUS-CALLS batch={initial}");
-    check_sites(&initial, false);
+    let from_batch = admitted_sites(&checkout, AMBIGUOUS_CALLS);
+    println!("AMBIGUOUS-CALLS batch={from_batch}");
+    let mut found: Vec<_> = violations(&from_batch, false)
+        .into_iter()
+        .map(|v| format!("batch: {v}"))
+        .collect();
+
     support::enable_auto(&checkout.root, PRODUCER, "resident = true");
     let warm = format!("{AMBIGUOUS_CALLS}\n# warm resident\n");
     edit(&checkout, "calls.py", &warm);
@@ -533,27 +589,46 @@ fn ambiguous_calls(availability: Availability) -> Option<()> {
         "target = first  # edit: make ambiguous",
         "target = first if flag else second  # edit: make ambiguous",
     );
+    assert_ne!(changed, warm);
     edit(&checkout, "calls.py", &changed);
     let records = ended(&checkout, 2);
     assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
-    assert_eq!(records[1]["resident"], "resident: delta");
-    let delta = admitted_sites(&checkout, &changed);
-    println!("AMBIGUOUS-CALLS delta={delta}");
-    check_sites(&delta, true);
+    assert_eq!(records[1]["resident"], "resident: delta", "{}", records[1]);
+    let from_delta = admitted_sites(&checkout, &changed);
+    println!("AMBIGUOUS-CALLS delta={from_delta}");
+    found.extend(
+        violations(&from_delta, true)
+            .into_iter()
+            .map(|v| format!("delta: {v}")),
+    );
+
+    // No automatic run takes the head the manual run imports.
     support::write_producers_toml(&checkout.root, "");
     batch()?;
     let fresh = admitted_sites(&checkout, &changed);
-    assert_eq!(delta, fresh);
-    Some(())
+    assert_eq!(
+        from_delta, fresh,
+        "the delta's bindings equal a fresh batch's"
+    );
+    assert!(
+        found.is_empty(),
+        "admitted call bindings claim more than the source proves:\n{}",
+        found.join("\n")
+    );
+    let line = "E2E-EVIDENCE producer=pyrefly ambiguousCalls=batch,delta resolvedAmbiguous=0 \
+                control=direct deltaEqualsBatch=true"
+        .to_owned();
+    println!("{line}");
+    Some(line)
 }
 
 #[test]
-fn pyrefly_ambiguous_calls_are_admitted_in_batch_and_delta() {
+fn pyrefly_never_admits_an_ambiguous_call_as_resolved() {
     ambiguous_calls(Availability::SkipIfUnavailable);
 }
 
 #[test]
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
-fn pyrefly_ambiguous_calls_are_admitted_in_batch_and_delta_strict() {
+fn pyrefly_never_admits_an_ambiguous_call_as_resolved_strict() {
     assert!(ambiguous_calls(Availability::Required).is_some());
 }
