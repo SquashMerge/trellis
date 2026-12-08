@@ -36,11 +36,25 @@ class Pinned(unittest.TestCase):
                 "sha256": sha,
             })
 
+    def test_each_release_target_names_its_qualified_driver(self):
+        # Each release target's binary passed the full harness on that target (A4, #1533): the
+        # macOS one locally, the Linux ones in rust-analyzer-driver-qualify.yml. Each record is
+        # checked in beside this file, for the hash the pin names.
+        for target, record in (
+                ("aarch64-apple-darwin", "qualification-ra-driver-e47e1971f1b3.json"),
+                ("aarch64-unknown-linux-gnu", "qualification-ra-driver-e47e1971f1b3-aarch64-unknown-linux-gnu.json"),
+                ("x86_64-unknown-linux-gnu", "qualification-ra-driver-e47e1971f1b3-x86_64-unknown-linux-gnu.json")):
+            found = build.pinned(target)
+            self.assertIsNotNone(found, target)
+            self.assertEqual(found["tag"], "ra-driver-e47e1971f1b3")
+            self.assertEqual(found["asset"], "trellis-rust-analyzer-driver-" + target)
+            qualified = json.loads((Path(build.__file__).parent / record).read_text())
+            self.assertEqual(qualified["result"], "passed", target)
+            self.assertEqual(found["sha256"], qualified["driverSha256"], target)
+
     def test_a_target_the_pin_does_not_qualify_names_nothing(self):
-        # The Linux release binaries passed only the fixture harness, not the full one on the
-        # Trellis checkout (A4), so they are not pinned yet and keep `rust-analyzer scip`.
-        for target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin"):
-            self.assertIsNone(build.pinned(target), target)
+        # No harness ran on Intel macOS, so it is not pinned and keeps `rust-analyzer scip`.
+        self.assertIsNone(build.pinned("x86_64-apple-darwin"))
 
 
 if __name__ == "__main__":

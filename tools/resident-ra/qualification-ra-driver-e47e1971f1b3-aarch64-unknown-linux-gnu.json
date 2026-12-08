@@ -1,0 +1,811 @@
+{
+ "harnessVersion": 3,
+ "rustAnalyzerVersion": "1.99.1 (58cf8f9 2026-10-13)",
+ "driverSha256": "10b47525ce042f2db315204f9ea82840d8a5b2b4f482fb3ea7c3994133d06b95",
+ "recordedOn": "2026-12-07",
+ "target": "aarch64-unknown-linux-gnu",
+ "shards": 8,
+ "corpora": [
+  "targets",
+  "packages",
+  "dispatch",
+  "inheritance",
+  "build-inputs",
+  "scip-rust-analyzer",
+  "partial-calls",
+  "producers-rust",
+  "trellis"
+ ],
+ "steps": 49,
+ "result": "passed",
+ "failures": [],
+ "details": [
+  {
+   "corpus": "targets",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 7,
+    "aloneEscalated": 0,
+    "aloneReloaded": 1,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": 0,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.019,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 1,
+     "kind": "duplet",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.01,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 2,
+     "kind": "two",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.232,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 3,
+     "kind": "closure",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.225,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 4,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.019,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 5,
+     "kind": "ctor",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.01,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 6,
+     "kind": "ctor",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.009,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 7,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.017,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 8,
+     "kind": "signature",
+     "mode": "full",
+     "reason": "shape changed",
+     "secs": 0.009
+    },
+    {
+     "id": 9,
+     "kind": "add function",
+     "mode": "full",
+     "reason": "shape changed",
+     "secs": 0.011
+    },
+    {
+     "id": 10,
+     "kind": "block-local impl",
+     "mode": "full",
+     "reason": "shape changed",
+     "secs": 0.008
+    },
+    {
+     "id": 11,
+     "kind": "local macro_rules",
+     "mode": "full",
+     "reason": "shape changed",
+     "secs": 0.013
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "3da8746a5df477c8bae882479677b55a23530a81d0c54b0adab788a0a7766927",
+   "planSha256": "48e1d1e23dd32790c21daf26653c6356ed8dedce08c4336a0d8130897ad34d3d",
+   "warmupSecs": 3.73,
+   "rssAfterLoadMiB": 509,
+   "cliSecs": 2.71,
+   "firstFullSecs": 0.02,
+   "documents": 8,
+   "warmFullSecs": 0.01,
+   "rssAfterFullMiB": 512,
+   "delta": {
+    "n": 8,
+    "p50": 0.018,
+    "p95": 0.23,
+    "max": 0.232,
+    "mean": 0.068
+   },
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.001
+     }
+    ],
+    "secs": 0.001
+   },
+   "peakRssMiB": 561
+  },
+  {
+   "corpus": "packages",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 3,
+    "aloneEscalated": 0,
+    "aloneReloaded": 0,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": 0,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.018,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 1,
+     "kind": "two",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.555,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 2,
+     "kind": "duplet",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.01,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 3,
+     "kind": "closure",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.436,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 4,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.018,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 5,
+     "kind": "ctor",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "4363e350a5f7dba97849434be79ce5464723a8fc164719ef3beeabddfd37d032",
+   "planSha256": "5ddd0368d03fd6a4f0035f753ba90f913eaf31b4b5fdd2825c32875f6949751e",
+   "warmupSecs": 2.56,
+   "rssAfterLoadMiB": 511,
+   "cliSecs": 2.73,
+   "firstFullSecs": 0.01,
+   "documents": 3,
+   "warmFullSecs": 0.0,
+   "rssAfterFullMiB": 513,
+   "delta": {
+    "n": 6,
+    "p50": 0.018,
+    "p95": 0.525,
+    "max": 0.555,
+    "mean": 0.174
+   },
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.001
+     }
+    ],
+    "secs": 0.001
+   },
+   "peakRssMiB": 561
+  },
+  {
+   "corpus": "dispatch",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 2,
+    "aloneEscalated": 0,
+    "aloneReloaded": 0,
+    "finalFullBytesEqual": true
+   },
+   "steps": [],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "a59d939fd0bf6b602844faf7a2c114d6d6e9bacc82ab82a3bd3eb44b1508570d",
+   "planSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "warmupSecs": 2.75,
+   "rssAfterLoadMiB": 509,
+   "cliSecs": 2.65,
+   "firstFullSecs": 0.03,
+   "documents": 2,
+   "warmFullSecs": 0.0,
+   "rssAfterFullMiB": 513,
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.008
+     }
+    ],
+    "secs": 0.008
+   },
+   "peakRssMiB": 513
+  },
+  {
+   "corpus": "inheritance",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 7,
+    "aloneEscalated": 0,
+    "aloneReloaded": 0,
+    "finalFullBytesEqual": true
+   },
+   "steps": [],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "22adca20b5c4514017c1fc3f6c70138a8a67471746250d9f9cbf1de37f72e052",
+   "planSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "warmupSecs": 2.49,
+   "rssAfterLoadMiB": 509,
+   "cliSecs": 2.71,
+   "firstFullSecs": 0.02,
+   "documents": 7,
+   "warmFullSecs": 0.0,
+   "rssAfterFullMiB": 512,
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.008
+     }
+    ],
+    "secs": 0.008
+   },
+   "peakRssMiB": 514
+  },
+  {
+   "corpus": "build-inputs",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 3,
+    "aloneEscalated": 0,
+    "aloneReloaded": 3,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": 0,
+     "kind": "build-script input (names.txt)",
+     "mode": "reload",
+     "reason": "build input gen/names.txt",
+     "secs": 2.573
+    },
+    {
+     "id": 1,
+     "kind": "build script",
+     "mode": "reload",
+     "reason": "build input gen/build.rs",
+     "secs": 2.702
+    },
+    {
+     "id": 2,
+     "kind": "proc macro",
+     "mode": "reload",
+     "reason": "build input pm/src/lib.rs",
+     "secs": 2.661
+    },
+    {
+     "id": 3,
+     "kind": "ordinary body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.01,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 4,
+     "kind": "build script added",
+     "mode": "reload",
+     "reason": "target added or removed app/build.rs",
+     "secs": 2.667
+    },
+    {
+     "id": 5,
+     "kind": "build script removed",
+     "mode": "reload",
+     "reason": "build input gen/build.rs",
+     "secs": 2.443
+    },
+    {
+     "id": 6,
+     "kind": "explicit build script removed",
+     "mode": "reload",
+     "reason": "build input conf/tools/configure.rs",
+     "secs": 2.506
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "c6f227f5a4469055271a0b14f9118840d4bf525abda39bde0641affe9c32e61b",
+   "planSha256": "23e2d2f4abe35efba075a9183a94cb2150afb62626386e7e0a170887285afded",
+   "warmupSecs": 2.66,
+   "rssAfterLoadMiB": 570,
+   "cliSecs": 2.72,
+   "firstFullSecs": 0.04,
+   "documents": 6,
+   "warmFullSecs": 0.01,
+   "rssAfterFullMiB": 579,
+   "delta": {
+    "n": 1,
+    "p50": 0.01,
+    "p95": 0.01,
+    "max": 0.01,
+    "mean": 0.01
+   },
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.008
+     }
+    ],
+    "secs": 0.008
+   },
+   "peakRssMiB": 602
+  },
+  {
+   "corpus": "scip-rust-analyzer",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 2,
+    "aloneEscalated": 0,
+    "aloneReloaded": 0,
+    "finalFullBytesEqual": true
+   },
+   "steps": [],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "29d111fd3d595eca120c52194ec4068829e6e42a274278df1d51c4516c1a3984",
+   "planSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "warmupSecs": 2.53,
+   "rssAfterLoadMiB": 509,
+   "cliSecs": 2.77,
+   "firstFullSecs": 0.03,
+   "documents": 2,
+   "warmFullSecs": 0.0,
+   "rssAfterFullMiB": 511,
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.008
+     }
+    ],
+    "secs": 0.008
+   },
+   "peakRssMiB": 513
+  },
+  {
+   "corpus": "partial-calls",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 0,
+    "aloneEscalated": 1,
+    "aloneReloaded": 0,
+    "finalFullBytesEqual": true
+   },
+   "steps": [],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "7587ab147dd0e26249ac883d66a62329f8cfe5e5a056b64844553a10ca604948",
+   "planSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "warmupSecs": 2.51,
+   "rssAfterLoadMiB": 510,
+   "cliSecs": 2.71,
+   "firstFullSecs": 0.01,
+   "documents": 1,
+   "warmFullSecs": 0.0,
+   "rssAfterFullMiB": 511,
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.008
+     }
+    ],
+    "secs": 0.008
+   },
+   "peakRssMiB": 511
+  },
+  {
+   "corpus": "producers-rust",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 2,
+    "aloneEscalated": 0,
+    "aloneReloaded": 0,
+    "finalFullBytesEqual": true
+   },
+   "steps": [],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "29d111fd3d595eca120c52194ec4068829e6e42a274278df1d51c4516c1a3984",
+   "planSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "warmupSecs": 2.53,
+   "rssAfterLoadMiB": 509,
+   "cliSecs": 2.68,
+   "firstFullSecs": 0.0,
+   "documents": 2,
+   "warmFullSecs": 0.0,
+   "rssAfterFullMiB": 510,
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.008
+     }
+    ],
+    "secs": 0.008
+   },
+   "peakRssMiB": 511
+  },
+  {
+   "corpus": "trellis",
+   "checks": {
+    "fullBytesEqual": true,
+    "aloneEqual": 443,
+    "aloneEscalated": 0,
+    "aloneReloaded": 93,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": 0,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 10.462,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 1,
+     "kind": "inrepo",
+     "mode": "delta",
+     "reason": null,
+     "secs": 1.46,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 2,
+     "kind": "ext",
+     "mode": "reload",
+     "reason": "build input src/semantic_import/staged.rs",
+     "secs": 170.212
+    },
+    {
+     "id": 3,
+     "kind": "closure",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.969,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 4,
+     "kind": "inrepo",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.79,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 5,
+     "kind": "ctor",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.408,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 6,
+     "kind": "macro",
+     "mode": "reload",
+     "reason": "build input src/scip_raw/cargo_targets.rs",
+     "secs": 160.726
+    },
+    {
+     "id": 7,
+     "kind": "ext",
+     "mode": "reload",
+     "reason": "build input src/graph_projection.rs",
+     "secs": 196.606
+    },
+    {
+     "id": 8,
+     "kind": "inrepo",
+     "mode": "reload",
+     "reason": "build input src/native_evidence.rs",
+     "secs": 180.427
+    },
+    {
+     "id": 9,
+     "kind": "ext",
+     "mode": "reload",
+     "reason": "build input src/classes.rs",
+     "secs": 169.085
+    },
+    {
+     "id": 10,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.381,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 11,
+     "kind": "inrepo",
+     "mode": "delta",
+     "reason": null,
+     "secs": 1.074,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 12,
+     "kind": "two",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.424,
+     "bytesEqual": 3,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 3,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 13,
+     "kind": "closure",
+     "mode": "reload",
+     "reason": "build input src/store/native_first.rs",
+     "secs": 162.677
+    },
+    {
+     "id": 14,
+     "kind": "two",
+     "mode": "delta",
+     "reason": null,
+     "secs": 1.047,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 15,
+     "kind": "ctor",
+     "mode": "delta",
+     "reason": null,
+     "secs": 1.226,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 16,
+     "kind": "macro",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.507,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 17,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.479,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 18,
+     "kind": "inrepo",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.595,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 19,
+     "kind": "two",
+     "mode": "reload",
+     "reason": "build input src/semantic_import/join_store.rs",
+     "secs": 172.322
+    },
+    {
+     "id": 20,
+     "kind": "ext",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.131,
+     "bytesEqual": 4,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 4,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 21,
+     "kind": "closure",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.361,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": 22,
+     "kind": "duplet",
+     "mode": "full",
+     "reason": "macro expansion too deep",
+     "secs": 80.807
+    },
+    {
+     "id": 23,
+     "kind": "closure",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.214,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "manifestSha256": "cc14526aa0141f3b44f6097a3d5b9131e2445c47c52846525797ae06778e2569",
+   "planSha256": "8f549470aa50eee0b766a0c6146d13529f7797b8f4bc30dd242061f735b20523",
+   "warmupSecs": 130.22,
+   "rssAfterLoadMiB": 3003,
+   "cliSecs": 168.19,
+   "firstFullSecs": 155.31,
+   "documents": 536,
+   "warmFullSecs": 92.94,
+   "rssAfterFullMiB": 6373,
+   "delta": {
+    "n": 16,
+    "p50": 0.551,
+    "p95": 3.71,
+    "max": 10.462,
+    "mean": 1.283
+   },
+   "cancel": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.624
+     }
+    ],
+    "secs": 0.624
+   },
+   "peakRssMiB": 6523
+  }
+ ]
+}
