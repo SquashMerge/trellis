@@ -172,7 +172,8 @@ impl CargoTargetsBuilder {
                 poisoned.insert(package);
                 continue;
             };
-            match package_targets(&manifest.dir, table, &documents) {
+            let workspace = workspace_edition(&self.manifests, &manifest.dir);
+            match package_targets(&manifest.dir, table, &documents, workspace) {
                 Some(found) => targets.extend(found.into_iter().map(|t| (package, t))),
                 None => {
                     poisoned.insert(package);
@@ -374,7 +375,11 @@ const DISCOVERY_KINDS: [(&str, &str, &str, &str); 4] = [
 ];
 
 impl TargetDiscovery {
-    fn new(manifest: &Manifest, files: &BTreeMap<String, FileModules>) -> Option<Self> {
+    fn new(
+        manifest: &Manifest,
+        files: &BTreeMap<String, FileModules>,
+        workspace_edition: Option<&str>,
+    ) -> Option<Self> {
         let table = manifest.table.as_ref()?;
         let package = table.get("package")?.as_table()?;
         let name = package.get("name")?.as_str()?.to_owned();
@@ -382,11 +387,7 @@ impl TargetDiscovery {
             .get("version")
             .and_then(toml::Value::as_str)
             .map(str::to_owned);
-        let edition_2015 = match package.get("edition") {
-            None => Some(true),
-            Some(toml::Value::String(edition)) => Some(edition == "2015"),
-            _ => None,
-        };
+        let edition_2015 = edition_2015(package, workspace_edition);
         let mut found = vec![];
         let mut push = |kind: &str, root: String| {
             found.push(CargoTarget {
@@ -620,8 +621,10 @@ impl CargoTargetsContinuation {
                 self.package += 1;
                 return None;
             }
-            self.discovery = TargetDiscovery::new(manifest, &self.files);
+            let workspace = workspace_edition(&self.manifests, &manifest.dir);
+            self.discovery = TargetDiscovery::new(manifest, &self.files, workspace);
             if self.discovery.is_none() {
+                probe(|| format!("poison {:?}: manifest header", manifest.dir));
                 self.poisoned.insert(self.package);
                 self.package += 1;
             }
@@ -635,6 +638,12 @@ impl CargoTargetsContinuation {
                 // Drain one target per subsequent unit, before the next manifest.
             }
             None => {
+                probe(|| {
+                    format!(
+                        "poison {:?}: target discovery (kind index {})",
+                        manifest.dir, discovery.kind
+                    )
+                });
                 self.poisoned.insert(self.package);
                 self.discovery = None;
                 self.package += 1;
@@ -681,6 +690,12 @@ impl CargoTargetsContinuation {
         };
         if preflight {
             if !matches!(module, ModRef::Include(_)) {
+                probe(|| {
+                    format!(
+                        "poison target {}: included {file} declares modules",
+                        self.targets[self.target].1.root
+                    )
+                });
                 self.poisoned.insert(self.targets[self.target].0);
             } else {
                 self.edge = Some((file, mod_rs, included, index + 1, true));
@@ -733,6 +748,12 @@ impl CargoTargetsContinuation {
                 child_included,
             )),
             _ => {
+                probe(|| {
+                    format!(
+                        "poison target {}: {file} module {module:?} found {found:?}",
+                        self.targets[self.target].1.root
+                    )
+                });
                 self.poisoned.insert(self.targets[self.target].0);
             }
         }
@@ -752,6 +773,12 @@ impl CargoTargetsContinuation {
                 return Some(CargoTargets::default());
             }
             if modules.uncertain {
+                probe(|| {
+                    format!(
+                        "poison target {}: uncertain {file}",
+                        self.targets[self.target].1.root
+                    )
+                });
                 self.poisoned.insert(self.targets[self.target].0);
             } else {
                 self.edge = Some((file, mod_rs, included, 0, included));
@@ -811,6 +838,55 @@ impl CargoTargetsContinuation {
     }
 }
 
+/// Whether a package is edition 2015, `None` when that can't be read exactly. An
+/// `edition.workspace = true` takes the workspace's `[workspace.package] edition` (#1610).
+fn edition_2015(package: &toml::Table, workspace_edition: Option<&str>) -> Option<bool> {
+    match package.get("edition") {
+        None => Some(true),
+        Some(toml::Value::String(edition)) => Some(edition == "2015"),
+        Some(toml::Value::Table(inherit))
+            if inherit.len() == 1
+                && inherit.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+        {
+            workspace_edition.map(|edition| edition == "2015")
+        }
+        Some(_) => None,
+    }
+}
+
+/// The `[workspace.package] edition` of the workspace a package at `dir` inherits from: the
+/// nearest manifest at or above `dir` with a `[workspace]` table, as Cargo finds it. `None`
+/// when the package names its workspace with `package.workspace`, when that manifest isn't
+/// readable, or when it states no edition.
+fn workspace_edition<'m>(manifests: &'m [Manifest], dir: &str) -> Option<&'m str> {
+    let own = manifests.iter().find(|manifest| manifest.dir == dir)?;
+    let package = own.table.as_ref()?.get("package")?.as_table()?;
+    if package.contains_key("workspace") {
+        return None;
+    }
+    let mut at = Some(dir);
+    while let Some(current) = at {
+        if let Some(manifest) = manifests.iter().find(|manifest| manifest.dir == current) {
+            let table = manifest.table.as_ref()?;
+            if let Some(workspace) = table.get("workspace") {
+                return workspace.get("package")?.get("edition")?.as_str();
+            }
+        }
+        at = (!current.is_empty()).then(|| parent(current));
+    }
+    None
+}
+
+/// #1610 probe: why a package lost its targets.
+fn probe(message: impl FnOnce() -> String) {
+    if std::env::var_os("TRELLIS_1610_PROBE").is_some() {
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("{}\n", message()).as_bytes(),
+        );
+    }
+}
+
 /// `dir/path`, normalized; `None` when it leaves the workspace or is not a document path.
 fn join(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') {
@@ -850,6 +926,7 @@ fn package_targets(
     dir: &str,
     manifest: &toml::Table,
     documents: &BTreeSet<&str>,
+    workspace_edition: Option<&str>,
 ) -> Option<Vec<CargoTarget>> {
     let Some(package) = manifest.get("package") else {
         // A virtual (workspace-only) manifest declares no target.
@@ -861,12 +938,7 @@ fn package_targets(
         .get("version")
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
-    let edition_2015 = match package.get("edition") {
-        None => Some(true),
-        Some(toml::Value::String(edition)) => Some(edition == "2015"),
-        // Inherited from the workspace: unknown here.
-        Some(_) => None,
-    };
+    let edition_2015 = edition_2015(package, workspace_edition);
     let exists = |path: &str| documents.contains(path);
     let at = |relative: &str| join(dir, relative);
     // One entry per Cargo target, never deduplicated: two targets on one crate root (Cargo
@@ -1023,7 +1095,7 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                                 modules.uncertain = true;
                             }
                             let mut nested = inline.clone();
-                            nested.push(name.to_owned());
+                            nested.push(name.strip_prefix("r#").unwrap_or(name).to_owned());
                             pending.push((body, Some(nested)));
                         }
                         (Some(body), None) => pending.push((body, None)),
@@ -1032,9 +1104,10 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                                 inline: inline.clone(),
                                 path,
                             },
+                            // rustc looks `mod r#name;` up as `name.rs` (#1610).
                             None => ModRef::Conventional {
                                 inline: inline.clone(),
-                                name: name.to_owned(),
+                                name: name.strip_prefix("r#").unwrap_or(name).to_owned(),
                             },
                         }),
                         // A file module declared in a block.
@@ -1052,16 +1125,80 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                         if let Some(path) = include_path(child, &text) {
                             modules.refs.push(ModRef::Include(path));
                         }
+                    } else if let (Some(inline), Some(names)) = (
+                        inline.as_ref().filter(|_| {
+                            std::env::var_os("TRELLIS_1610_CFG_IF").is_some()
+                                && child
+                                    .child_by_field_name("macro")
+                                    .and_then(text)
+                                    .is_some_and(|name| matches!(name, "cfg_if" | "cfg_if::cfg_if"))
+                        }),
+                        cfg_if_modules(child, &text),
+                    ) {
+                        // #1610 prototype: `cfg_if!` expands to its items under `#[cfg]`, so
+                        // each `mod name;` in any branch is a module of this file.
+                        modules
+                            .refs
+                            .extend(names.into_iter().map(|name| ModRef::Conventional {
+                                inline: inline.clone(),
+                                name,
+                            }));
                     } else if declares_file_module(child, &text) {
                         // `mod name;` inside a macro (`cfg_if!`) is invisible to the tree.
                         modules.uncertain = true;
                     }
+                }
+                // #1610 prototype: an item-level `cfg_if!( ... );` parses as an expression
+                // statement; it stays at module level.
+                "expression_statement" if std::env::var_os("TRELLIS_1610_CFG_IF").is_some() => {
+                    pending.push((child, inline.clone()))
                 }
                 _ => pending.push((child, None)),
             }
         }
     }
     Some(modules)
+}
+
+/// #1610 prototype: the `mod <name>;` names in a `cfg_if!`, or `None` when it holds a
+/// `#[path]` or an inline module, which this prototype doesn't follow.
+fn cfg_if_modules<'s>(
+    invocation: tree_sitter::Node<'_>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> Option<Vec<String>> {
+    let mut leaves = Vec::new();
+    let mut pending = vec![invocation];
+    while let Some(node) = pending.pop() {
+        if matches!(
+            node.kind(),
+            "string_literal" | "raw_string_literal" | "char_literal"
+        ) || node.kind().ends_with("comment")
+        {
+            continue;
+        }
+        if node.child_count() == 0 {
+            leaves.push(text(node).unwrap_or_default());
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev());
+    }
+    let mut names = vec![];
+    for (index, leaf) in leaves.iter().enumerate() {
+        if *leaf == "path" {
+            return None;
+        }
+        if *leaf == "mod" {
+            match (leaves.get(index + 1), leaves.get(index + 2)) {
+                (Some(name), Some(&";")) => {
+                    names.push(name.strip_prefix("r#").unwrap_or(name).to_owned())
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(names)
 }
 
 /// Whether a macro invocation's tokens, string literals aside, hold `mod <name>;`.
@@ -1597,5 +1734,81 @@ mod tests {
             owned("test", "crates/a/tests/t.rs")
         );
         assert_eq!(of(&targets, "src/lib.rs"), None);
+    }
+
+    /// #1610: rustc looks `mod r#name;` up as `name.rs`, so a raw identifier keeps the target.
+    #[test]
+    fn a_raw_identifier_module_is_found_without_its_prefix() {
+        let targets = targets(
+            &[("Cargo.toml", PACKAGE)],
+            &[
+                (
+                    "src/lib.rs",
+                    "mod r#await;
+mod r#if { mod r#try; }
+",
+                ),
+                ("src/await.rs", ""),
+                ("src/if/try.rs", ""),
+                ("tests/t.rs", ""),
+            ],
+        );
+        assert_eq!(of(&targets, "src/await.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "src/if/try.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "tests/t.rs"), owned("test", "tests/t.rs"));
+    }
+
+    /// #1610: `edition.workspace = true` takes the workspace's edition, so an explicit
+    /// `[[bench]]` keeps auto-discovered tests and benches from edition 2018 on, and stops
+    /// them on 2015. A package naming its workspace by path, or a workspace without an
+    /// edition, stays unknown.
+    #[test]
+    fn an_inherited_edition_is_read_from_the_workspace() {
+        let member = "[package]\nname = \"a\"\nedition.workspace = true\n\
+                      [[bench]]\nname = \"full\"\nharness = false\n";
+        let files = [
+            ("crates/a/src/lib.rs", ""),
+            ("crates/a/benches/full.rs", ""),
+            ("crates/a/benches/auto.rs", ""),
+            ("crates/a/tests/t.rs", ""),
+        ];
+        for (edition, auto) in [
+            ("2024", owned("bench", "crates/a/benches/auto.rs")),
+            ("2015", None),
+        ] {
+            let root = format!(
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"{edition}\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("crates/a/Cargo.toml", member)],
+                &files,
+            );
+            assert_eq!(
+                of(&targets, "crates/a/src/lib.rs"),
+                owned("lib", "crates/a/src/lib.rs")
+            );
+            assert_eq!(
+                of(&targets, "crates/a/benches/full.rs"),
+                owned("bench", "crates/a/benches/full.rs")
+            );
+            assert_eq!(of(&targets, "crates/a/benches/auto.rs"), auto);
+        }
+        let by_path = member.replace(
+            "edition.workspace",
+            "workspace = \"../..\"\nedition.workspace",
+        );
+        for (root, member) in [
+            ("[workspace]\nmembers = [\"crates/a\"]\n", member.to_owned()),
+            (
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                by_path,
+            ),
+        ] {
+            let targets = targets(
+                &[("Cargo.toml", root), ("crates/a/Cargo.toml", &member)],
+                &files,
+            );
+            assert_eq!(of(&targets, "crates/a/src/lib.rs"), None);
+        }
     }
 }
