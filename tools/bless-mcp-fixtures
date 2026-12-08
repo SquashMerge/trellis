@@ -1,10 +1,11 @@
 #!/bin/sh
-# Rewrite tests/fixtures/mcp/catalog.json from the MCP catalog in src/mcp/catalog.rs
-# (`entries()`), then review the diff. Use it after a catalog change, or to settle a merge
-# conflict in the fixture: take either side, run this, and commit the result.
+# Rewrite tests/fixtures/mcp/catalog.json (the full schemas, `entries()`) and
+# tests/fixtures/mcp/catalog-envelope.json (the default advertised catalog, #1590) from the MCP
+# catalog in src/mcp/catalog.rs, then review the diff. Use it after a catalog change, or to
+# settle a merge conflict in a fixture: take either side, run this, and commit the result.
 #
 # It runs exactly one test, `exact_full_catalog_and_bounds`, with TRELLIS_BLESS_MCP_CATALOG=1.
-# The test writes the fixture (pretty-printed, keys sorted, trailing newline) and still checks
+# The test writes both fixtures (pretty-printed, keys sorted, trailing newline) and still checks
 # the catalog's names and frame bounds. tests/fixtures/mcp/protocol.json is hand-maintained
 # (request inputs and expected responses with placeholders), so it is not blessed here.
 set -eu

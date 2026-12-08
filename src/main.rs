@@ -73,7 +73,7 @@ enum Command {
     /// Run the user-level socket service, or stop the existing daemon.
     Daemon(DaemonArgs),
     /// Serve one read-only MCP connection on line-framed stdin/stdout.
-    Mcp(WorkspaceArgs),
+    Mcp(McpArgs),
     /// Serve the authenticated loopback API and browser inspector. Indexing starts on first use; the watcher then keeps the index current.
     Serve(Box<ServeArgs>),
     /// Print the current published index status.
@@ -432,6 +432,16 @@ struct WorkspaceArgs {
     workspace: Option<PathBuf>,
 }
 #[derive(Args, Clone)]
+struct McpArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// Advertise each tool's full, closed output schema in `tools/list`, for clients that
+    /// validate or generate code from it. By default each tool advertises a small, open
+    /// envelope, because code-mode clients put output schemas in model context.
+    #[arg(long)]
+    full_output_schemas: bool,
+}
+#[derive(Args, Clone)]
 struct IndexArgs {
     #[command(flatten)]
     workspace: WorkspaceArgs,
@@ -773,12 +783,17 @@ async fn main() -> Result<()> {
         #[cfg(feature = "test-support")]
         command @ Command::TestSettled(_) => dispatch_cli(&command)?,
         Command::Mcp(args) => {
-            let (_, identity) = args.resolve_unattached()?;
+            let (_, identity) = args.workspace.resolve_unattached()?;
+            let schemas = if args.full_output_schemas {
+                trellis::mcp::catalog::OutputSchemas::Full
+            } else {
+                trellis::mcp::catalog::OutputSchemas::Envelope
+            };
             let socket = socket_path()?;
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
             let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Mcp);
-            let relayed = client::relay_stdio(stream, &identity, |deadline| {
+            let relayed = client::relay_stdio(stream, &identity, schemas, |deadline| {
                 client::connect_or_start_until(&socket, start_daemon, deadline)
             });
             #[cfg(feature = "test-support")]

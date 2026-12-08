@@ -253,6 +253,12 @@ fn open_mcp_workspace(
     runtime: &tokio::runtime::Handle,
 ) -> Result<mcp::OpenedWorkspace> {
     protocol::check_mcp_identity(request.payload.get("mcpIdentity"))?;
+    // `trellis mcp --full-output-schemas` (#1590); absent means the default envelopes.
+    let schemas = match request.payload.get("fullOutputSchemas") {
+        None | Some(serde_json::Value::Bool(false)) => mcp::catalog::OutputSchemas::Envelope,
+        Some(serde_json::Value::Bool(true)) => mcp::catalog::OutputSchemas::Full,
+        Some(_) => anyhow::bail!("invalid MCP attach: fullOutputSchemas is not a boolean"),
+    };
     let root: PathBuf = serde_json::from_value(
         request
             .payload
@@ -324,7 +330,7 @@ fn open_mcp_workspace(
         }
         Ok::<_, anyhow::Error>(())
     })?;
-    Ok(mcp::OpenedWorkspace::new(identity))
+    Ok(mcp::OpenedWorkspace::new(identity).with_output_schemas(schemas))
 }
 
 /// Phase D: the `trellis api` request, answered by the browser route's handler.

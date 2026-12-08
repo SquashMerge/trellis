@@ -22,6 +22,35 @@ test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
 });
 
 
+// #1590: by default tools/list advertises each tool's small, open output envelope; the full
+// schemas above are what `trellis mcp --full-output-schemas` advertises.
+const envelopes = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog-envelope.json", import.meta.url)));
+
+test("the default envelope catalog is a valid tools/list result for the MCP SDK", () => {
+  for (const result of [{ tools: envelopes }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: envelopes }]) {
+    const parsed = ListToolsResultSchema.safeParse(result);
+    assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  }
+  assert.deepEqual(envelopes.map(tool => tool.name), tools.map(tool => tool.name));
+  envelopes.forEach((envelope, index) => {
+    const { outputSchema, ...rest } = envelope;
+    const { outputSchema: full, ...same } = tools[index];
+    assert.deepEqual(rest, same, envelope.name);
+    assert.equal(outputSchema.type, "object", envelope.name);
+    const text = JSON.stringify(outputSchema);
+    for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
+      assert.ok(!text.includes(`"${keyword}"`), `${envelope.name}: ${keyword}`);
+    }
+    assert.ok(Object.keys(outputSchema.properties.data.properties).length > 0, envelope.name);
+    // The shared envelope fields every tool answers with are named.
+    const named = Object.keys(outputSchema.properties);
+    for (const field of ["schemaVersion", "requestId", "data", "error"]) {
+      assert.ok(named.includes(field), `${envelope.name}: ${field}`);
+    }
+    assert.ok(full.oneOf.length > 1, envelope.name);
+  });
+});
+
 test("find and declaration schemas require closed declaration roles", () => {
   for (const [toolName, definitionName] of [
     ["trellis_find_symbols", "Symbol"],
@@ -63,7 +92,7 @@ test("the fifteen-tool order and unchanged schemas are explicit", () => {
     "trellis_rules_for",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 48);
+  assert.equal(describe.toolVersion.const, 49);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);

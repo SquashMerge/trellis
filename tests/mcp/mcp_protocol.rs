@@ -258,6 +258,18 @@ impl Peer {
             &[],
         )
     }
+    /// `trellis mcp` with these extra arguments.
+    fn start_with_args(workspace: Option<&Path>, args: &[&str]) -> Self {
+        Self::start_with_fixture_home_args(
+            tempfile::tempdir().unwrap(),
+            workspace,
+            None,
+            None,
+            None,
+            &[],
+            args,
+        )
+    }
     fn start_with_phase_env(
         workspace: Option<&Path>,
         phase: Option<(&str, &Path)>,
@@ -295,10 +307,22 @@ impl Peer {
         causal_socket: Option<&Path>,
         env: &[(&str, &std::ffi::OsStr)],
     ) -> Self {
+        Self::start_with_fixture_home_args(home, workspace, cwd, phase, causal_socket, env, &[])
+    }
+    fn start_with_fixture_home_args(
+        home: tempfile::TempDir,
+        workspace: Option<&Path>,
+        cwd: Option<&Path>,
+        phase: Option<(&str, &Path)>,
+        causal_socket: Option<&Path>,
+        env: &[(&str, &std::ffi::OsStr)],
+        args: &[&str],
+    ) -> Self {
         let stderr_path = home.path().join("mcp-stderr.log");
         let stderr = fs::File::create(&stderr_path).unwrap();
         let mut cmd = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
         cmd.arg("mcp")
+            .args(args)
             .current_dir(cwd.unwrap_or(home.path()))
             .env("HOME", home.path())
             .env("XDG_CACHE_HOME", home.path().join("cache"))
@@ -722,7 +746,8 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
     assert_eq!(text, expected);
     assert_eq!(v["result"]["content"].as_array().unwrap().len(), 1);
 }
-/// Validate actual tool envelopes, not the summary string, with each catalog JSON Schema.
+/// Validate actual tool envelopes, not the summary string, with each catalog JSON Schema:
+/// the full schema and the small envelope `tools/list` advertises by default (#1590).
 pub(crate) fn validate_structured_content(pairs: &[Value]) {
     let script = r#"
 const {createRequire} = require('node:module');
@@ -731,12 +756,16 @@ const requireFromTests = createRequire(process.cwd() + '/tests/mcp/package.json'
 const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
+const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
 const inputs = JSON.parse(readFileSync(0, 'utf8'));
 for (const {name, structuredContent} of inputs) {
     const schema = catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
     const validate = ajv.compile(schema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)}`);
+    const envelope = ajv.compile(envelopes.find(tool => tool.name === name).outputSchema);
+    if (!envelope(structuredContent))
+        throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
     if (structuredContent.error?.code === 'invalid_request' && !('workspace' in structuredContent)) {
         if ('attemptedWorkspace' in structuredContent.error || 'catchingUp' in structuredContent)
             throw Error(`${name}: unexpected pre-resolution field`);
@@ -1166,8 +1195,9 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
             modern(json!("catalog"), "tools/list", json!({}))
         };
         let response = peer.ask(list);
+        // #1590: by default each tool advertises its small output envelope.
         let catalog: Value =
-            serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
+            serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
         assert_eq!(catalog.as_array().unwrap().len(), 15);
         let expected_list = |id: Value| {
             let result = if legacy {
@@ -1314,6 +1344,42 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
         };
         error(&peer.ask(opposite), -32600, json!(42));
         peer.assert_success("trellis mcp");
+    }
+}
+/// #1590: `trellis mcp --full-output-schemas` advertises the full, closed schemas; without
+/// it, `tools/list` advertises the small envelopes. Nothing else in the catalog differs.
+#[test]
+fn full_output_schemas_flag_advertises_the_full_catalog() {
+    let full: Value = serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
+    let envelope: Value =
+        serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
+    assert_ne!(full, envelope);
+    for (args, expected) in [
+        (&["--full-output-schemas"][..], &full),
+        (&[][..], &envelope),
+    ] {
+        for legacy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = checkout(tmp.path());
+            let mut peer = Peer::start_with_args(Some(&root), args);
+            let reply = if legacy {
+                peer.ask(request(
+                    json!(1),
+                    "initialize",
+                    fixture()["legacyInitialize"].clone(),
+                ));
+                peer.send_raw(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+                peer.ask(request(json!(2), "tools/list", json!({})))
+            } else {
+                peer.ask(modern(json!(1), "server/discover", json!({})));
+                peer.ask(modern(json!(2), "tools/list", json!({})))
+            };
+            assert_eq!(
+                &reply["result"]["tools"], expected,
+                "{args:?} legacy={legacy}"
+            );
+            peer.assert_success("trellis mcp");
+        }
     }
 }
 #[test]
@@ -6030,7 +6096,7 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
     let envelope = &expired["result"]["structuredContent"];
     assert!(envelope.get("data").is_none());
     assert_eq!(envelope["error"]["retryable"], true);
-    let codes = trellis::mcp::catalog::list(true)["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]["properties"]["code"]["enum"].as_array().unwrap().clone();
+    let codes = trellis::mcp::catalog::list(true, trellis::mcp::catalog::OutputSchemas::Full)["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]["properties"]["code"]["enum"].as_array().unwrap().clone();
     assert!(codes.contains(&envelope["error"]["code"]));
     runtime.mcp_busy_reads_for_tests(0).unwrap();
     drop(client);
@@ -6591,7 +6657,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 48,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 49,
             "{reply}"
         );
     }

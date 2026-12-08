@@ -20,6 +20,7 @@ mod graph_query_store;
 mod graph_query_store_filters;
 mod mcp_protocol;
 mod navigation_resolved;
+mod output_envelopes;
 mod rules_diff;
 mod rules_for;
 mod sequence_callbacks;
