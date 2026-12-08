@@ -225,6 +225,8 @@ The native source walker uses the established `ignore`-crate exclusions: no syml
 
 *Amended by [#1565: the walker's extensions include TypeScript](amendments/local-topology/1565-walker-typescript-extensions.md).*
 
+*Amended by [#1601: a symlink is never a source](amendments/local-topology/1601-source-symlinks-skipped.md).*
+
 The checkout worker watches creates, edits, removals and renames (both ends), debounces/coalesces events, and performs periodic full stat reconciliation. Overflow, watch failure, wake, bulk change and relevant config/ignore change require full reconciliation. If watching cannot work, expose degraded status and continue periodic full scans. Every full scan must re-enumerate sources and visited ignore rules and check even previously absent or unchanged-stat tracked config/manifest inputs; silently missed events must eventually be detectable. Watcher events are hints, not proof of a complete filesystem snapshot. Stat comparisons can avoid hashing unchanged sources, but racy timestamps, uncertain precision or clock behavior require conservative hashing. A preserved-mtime edit should be noticed by ctime where the platform supplies it. Unreadable or unstable required inputs cause failure, not a falsely complete publish.
 
 Build evidence from captured bytes and recheck pending changes and root identity before publication. If a watched path changes mid-job, reread or promote to full reconciliation before committing; events after the final cutoff stay pending. Publish graph, source bytes, input inventory, dependency observations and generation/revision atomically. Search-only native card facts, card hashes and the head-only ranking FTS table join this same atomic publication; the background vector-cache job is not part of publication. Failed extraction, unstable inputs, cancellation or a failed commit leaves a compatible, validated prior head available for reads; an incompatible or invalid head stays unavailable until the worker rebuilds or reconciles it. Internal work/resource limits may yield explicit failure, never a silently truncated successful snapshot. No instantaneous freshness or guaranteed timer-to-publication deadline is promised.
@@ -438,6 +440,8 @@ and Git-info ignore files do not participate in admission. Only present ignore f
 revision's native config, and so its config hash (owner ruling 2026-11-25, #1327). An absent one is
 still admitted and observed, but a new directory without an ignore file changes neither the config
 hash nor any producer's freshness. Adding, editing or removing an ignore file still changes the hash.
+
+*Amended by [#1601: a symlink is never a source](amendments/local-topology/1601-source-symlinks-skipped.md).*
 
 *Amended by [#1508: Pyrefly's resident row runs the released driver](amendments/local-topology/1508-pyrefly-resident.md): eight more root project inputs, the configs Pyrefly reads once.*
 

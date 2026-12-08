@@ -531,19 +531,12 @@ fn java_python_discovery_respects_ignored_environments_and_source_symlinks() {
         write(p, &format!("{dir}/Ignored.java"), "class Ignored {}");
         write(p, &format!("{dir}/ignored.py"), "def ignored(): pass");
     }
+    // A symlinked source is skipped, as an ignored one is (#1601).
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(p.join("example.py"), p.join("link.py")).unwrap();
         std::os::unix::fs::symlink(p.join("Example.java"), p.join("Link.java")).unwrap();
     }
-    assert!(
-        index_workspace(&IndexOptions::new(p.to_owned()), &cancel(), |_| {})
-            .unwrap_err()
-            .to_string()
-            .contains("unsafe source")
-    );
-    fs::remove_file(p.join("link.py")).unwrap();
-    fs::remove_file(p.join("Link.java")).unwrap();
     let g = run(&IndexOptions::new(p.to_owned()));
     assert_eq!(
         g.files
@@ -552,6 +545,54 @@ fn java_python_discovery_respects_ignored_environments_and_source_symlinks() {
             .collect::<Vec<_>>(),
         [("Example.java", "java"), ("example.py", "python")]
     );
+}
+
+/// #1601: a symlink is never a source, whatever it points to. The walk skips each one as it
+/// skips an ignored path, and the checkout indexes exactly as it does without the links: a
+/// link to a file in the checkout (as in Effect-TS/effect), to a directory (named like a
+/// source, or not), to a file outside the checkout, and to nothing.
+#[cfg(unix)]
+#[test]
+fn source_symlinks_are_skipped_and_the_rest_of_the_checkout_indexes() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for dir in ["sql/test", "cluster/test/fixtures"] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+    }
+    write(
+        p,
+        "sql/test/utils.ts",
+        "export function utils() { return helper(); }\n",
+    );
+    write(p, "sql/test/helper.py", "def helper():\n    pass\n");
+    write(
+        outside.path(),
+        "escaped.ts",
+        "export function escaped() {}\n",
+    );
+    let options = IndexOptions::new(p.to_owned());
+    let without_links = run(&options);
+    symlink(
+        "../../../sql/test/utils.ts",
+        p.join("cluster/test/fixtures/utils.ts"),
+    )
+    .unwrap();
+    symlink("sql", p.join("linked-dir")).unwrap();
+    symlink("sql", p.join("linked-dir.ts")).unwrap();
+    symlink(outside.path().join("escaped.ts"), p.join("escaped.ts")).unwrap();
+    symlink("missing.py", p.join("dangling.py")).unwrap();
+    let with_links = run(&options);
+    assert_eq!(
+        with_links
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        ["sql/test/helper.py", "sql/test/utils.ts"]
+    );
+    assert_eq!(with_links, without_links);
 }
 
 #[test]

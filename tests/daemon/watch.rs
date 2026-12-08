@@ -107,6 +107,74 @@ fn watcher_skips_an_unreadable_source_and_recovers_when_it_changes_back() {
     }
 }
 
+/// #1601: a symlink is never a source, whatever it points to: a file in the checkout, a
+/// directory, a file outside the checkout or nothing. The first index publishes with such links
+/// present, and adding or removing them later never fails a watcher reconciliation.
+#[cfg(unix)]
+#[test]
+fn watcher_skips_source_symlinks_as_they_come_and_go() {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = workspace.path().to_owned();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/a.ts"), "export function a() {}\n").unwrap();
+    let edited = root.join("b.ts");
+    fs::write(&edited, "export function b() {}\n").unwrap();
+    let escaped = outside.path().join("o.ts");
+    fs::write(&escaped, "export function o() {}\n").unwrap();
+    let links = [
+        ("file.ts", root.join("src/a.ts")),
+        ("dir.ts", root.join("src")),
+        ("out.ts", escaped),
+        ("gone.ts", root.join("missing.ts")),
+    ];
+    let add = || {
+        for (link, target) in &links {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+    };
+    let only_regular_sources = |store: &Store| {
+        let status = store.status().unwrap();
+        assert_eq!(status.stats.files, 2);
+        assert!(status.diagnostics.is_empty(), "{:?}", status.diagnostics);
+        for (link, _) in &links {
+            assert!(store.source_at(link, None).unwrap().is_none(), "{link}");
+        }
+        assert!(store.source_at("src/a.ts", None).unwrap().is_some());
+    };
+    add();
+    let store = Store::open_for_tests(state.path(), workspace.path()).unwrap();
+    let options = IndexOptions::new(workspace.path().to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let session =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    only_regular_sources(&store);
+    let mut work = WatcherWork::new(&store, &session, &options).unwrap();
+    // Each step also edits a regular source, so the step ends with a publication whose
+    // capture walked after the links changed.
+    let mut publish = |text: &str| {
+        let before = store.status().unwrap().revision;
+        fs::write(&edited, text).unwrap();
+        let until = Instant::now() + trellis::testing::HANG_BACKSTOP;
+        while store.status().unwrap().revision == before {
+            assert!(Instant::now() < until, "the watcher did not publish");
+            work.reconcile_due(&store, &session, &options, &cancel, false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(store.source_at("b.ts", None).unwrap().unwrap().1.text, text);
+    };
+    for (link, _) in &links {
+        fs::remove_file(root.join(link)).unwrap();
+    }
+    publish("export function removed() {}\n");
+    only_regular_sources(&store);
+    add();
+    publish("export function added() {}\n");
+    only_regular_sources(&store);
+}
+
 #[test]
 fn delayed_snapshot_does_not_publish_after_pre_cutoff_edit() {
     use notify::{Event, EventKind, event::ModifyKind};
