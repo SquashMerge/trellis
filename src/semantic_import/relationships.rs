@@ -280,6 +280,104 @@ fn java_base_ranges<S: JoinStore>(
 /// The relationship kinds a document emitted per target symbol, for one source symbol.
 type EmittedTargets = BTreeMap<String, BTreeSet<semantic::RelationshipKind>>;
 
+/// The endpoint pairs and kinds one document's base relationships emitted (#1603). Each
+/// level is charged when it is created, before its allocation, and only then: what is charged
+/// is what is retained (T07).
+#[derive(Default)]
+struct EmittedBases {
+    sources: BTreeMap<String, EmittedTargets>,
+    #[cfg(test)]
+    charged: u64,
+}
+
+impl EmittedBases {
+    fn source_bytes(source: &str) -> Result<u64> {
+        staged::sizes::sum(&[
+            staged::sizes::map_entries::<String, EmittedTargets>(1)?,
+            source.len() as u64,
+        ])
+    }
+
+    fn target_bytes(target: &str) -> Result<u64> {
+        staged::sizes::sum(&[
+            staged::sizes::map_entries::<String, BTreeSet<semantic::RelationshipKind>>(1)?,
+            target.len() as u64,
+        ])
+    }
+
+    fn kind_bytes() -> Result<u64> {
+        staged::sizes::map_entries::<semantic::RelationshipKind, ()>(1)
+    }
+
+    /// Records `(source, target, kind)`, or returns `false` with nothing charged or allocated
+    /// when it is already recorded. `reserve` admits each new entry's bytes before it exists.
+    fn insert(
+        &mut self,
+        source: &str,
+        target: &str,
+        kind: semantic::RelationshipKind,
+        mut reserve: impl FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
+        if self
+            .sources
+            .get(source)
+            .and_then(|targets| targets.get(target))
+            .is_some_and(|kinds| kinds.contains(&kind))
+        {
+            return Ok(false);
+        }
+        let mut charge = |bytes: u64| -> Result<()> {
+            reserve(bytes)?;
+            #[cfg(test)]
+            {
+                self.charged += bytes;
+            }
+            Ok(())
+        };
+        let mut new_source = None;
+        let mut new_target = false;
+        let targets = self.sources.get(source);
+        if targets.is_none() {
+            charge(Self::source_bytes(source)?)?;
+            new_source = Some(source.to_owned());
+        }
+        if targets.is_none_or(|targets| !targets.contains_key(target)) {
+            charge(Self::target_bytes(target)?)?;
+            new_target = true;
+        }
+        charge(Self::kind_bytes()?)?;
+        let targets = match new_source {
+            Some(source) => self.sources.entry(source).or_default(),
+            None => self
+                .sources
+                .get_mut(source)
+                .context("missing emitted base source")?,
+        };
+        let kinds = if new_target {
+            targets.entry(target.to_owned()).or_default()
+        } else {
+            targets
+                .get_mut(target)
+                .context("missing emitted base target")?
+        };
+        Ok(kinds.insert(kind))
+    }
+
+    /// The bytes the recorded entries retain, by the same sizing as their charges.
+    #[cfg(test)]
+    fn retained_bytes(&self) -> Result<u64> {
+        let mut total = 0;
+        for (source, targets) in &self.sources {
+            total += Self::source_bytes(source)?;
+            for (target, kinds) in targets {
+                total += Self::target_bytes(target)?;
+                total += Self::kind_bytes()? * kinds.len() as u64;
+            }
+        }
+        Ok(total)
+    }
+}
+
 /// Extends and implements: one relationship per claim between a direct base's two exact
 /// endpoints. Two direct bases can name one endpoint pair: Pyrefly gives a class redefined in
 /// one scope a single symbol, so each definition's base is the same claim's (#1603). The claim
@@ -292,7 +390,7 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     bases: Vec<DirectBase>,
 ) -> Result<()> {
     let mut emitted_operation = store.operation()?;
-    let mut emitted: BTreeMap<String, EmittedTargets> = BTreeMap::new();
+    let mut emitted = EmittedBases::default();
     for (owner_range, base_range, kind) in bases {
         let mut operation = store.operation()?;
         store.reserve_operation(&mut operation, || {
@@ -338,29 +436,12 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             }
             continue;
         };
-        // Looked up by borrowed symbols, so a repeated pair allocates and charges nothing.
-        if emitted
-            .get(source_symbol.as_str())
-            .and_then(|targets| targets.get(target_symbol.as_str()))
-            .is_some_and(|kinds| kinds.contains(&kind))
-        {
+        // A repeated pair allocates and charges nothing.
+        if !emitted.insert(source_symbol, target_symbol, kind, |bytes| {
+            store.reserve_operation(&mut emitted_operation, || Ok(bytes))
+        })? {
             continue;
         }
-        store.reserve_operation(&mut emitted_operation, || {
-            staged::sizes::sum(&[
-                staged::sizes::map_entries::<String, EmittedTargets>(1)?,
-                source_symbol.len() as u64,
-                staged::sizes::map_entries::<String, BTreeSet<semantic::RelationshipKind>>(1)?,
-                target_symbol.len() as u64,
-                staged::sizes::map_entries::<semantic::RelationshipKind, ()>(1)?,
-            ])
-        })?;
-        emitted
-            .entry(source_symbol.clone())
-            .or_default()
-            .entry(target_symbol.clone())
-            .or_default()
-            .insert(kind);
         store.reserve_operation(&mut operation, || {
             index.relationship_endpoints_clone_bytes(
                 &doc.language,
@@ -650,4 +731,59 @@ fn emit_java_enum_extends<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod emitted_tests {
+    use super::*;
+    use crate::semantic_evidence::RelationshipKind::{Extends, Implements};
+
+    /// Inserts each triple, then checks the charge is exactly what the entries retain.
+    fn charged(triples: &[(&str, &str, semantic::RelationshipKind)]) -> (EmittedBases, Vec<bool>) {
+        let mut emitted = EmittedBases::default();
+        let mut reserved = 0;
+        let inserted = triples
+            .iter()
+            .map(|(source, target, kind)| {
+                emitted
+                    .insert(source, target, *kind, |bytes| {
+                        reserved += bytes;
+                        Ok(())
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(reserved, emitted.charged);
+        assert_eq!(emitted.charged, emitted.retained_bytes().unwrap());
+        (emitted, inserted)
+    }
+
+    /// #1603 review: two distinct bases of one source charge its source entry once.
+    #[test]
+    fn two_bases_of_one_source_charge_the_source_once() {
+        let (emitted, inserted) =
+            charged(&[("pkg A#", "pkg B#", Extends), ("pkg A#", "pkg C#", Extends)]);
+        assert_eq!(inserted, [true, true]);
+        let expected = EmittedBases::source_bytes("pkg A#").unwrap()
+            + EmittedBases::target_bytes("pkg B#").unwrap()
+            + EmittedBases::target_bytes("pkg C#").unwrap()
+            + 2 * EmittedBases::kind_bytes().unwrap();
+        assert_eq!(emitted.charged, expected);
+    }
+
+    /// A repeated source and pair: the repeat charges nothing, and a new kind of an existing
+    /// pair charges only its kind entry.
+    #[test]
+    fn a_repeated_source_charges_only_what_it_adds() {
+        let (emitted, inserted) = charged(&[
+            ("pkg A#", "pkg B#", Extends),
+            ("pkg A#", "pkg B#", Extends),
+            ("pkg A#", "pkg B#", Implements),
+        ]);
+        assert_eq!(inserted, [true, false, true]);
+        let expected = EmittedBases::source_bytes("pkg A#").unwrap()
+            + EmittedBases::target_bytes("pkg B#").unwrap()
+            + 2 * EmittedBases::kind_bytes().unwrap();
+        assert_eq!(emitted.charged, expected);
+    }
 }
