@@ -2189,6 +2189,12 @@
           "$ref": "#/$defs/Basis",
           "type": "object"
         },
+        "groupBy": {
+          "description": "Group complete evidence by indexed declaration. With grouping, offset pages groups; limit also caps groups (default 20, max 20).",
+          "enum": [
+            "declaration"
+          ]
+        },
         "limit": {
           "default": 5,
           "description": "Evidence entries kept per rule instance; omittedEvidence counts the rest.",
@@ -2242,6 +2248,9 @@
                 "type": "object"
               },
               "type": "array"
+            },
+            "groupBy": {
+              "type": "string"
             },
             "indexGeneration": {
               "type": "string"
