@@ -5,6 +5,7 @@ pub mod event_prompt;
 pub mod events;
 #[cfg(test)]
 mod find_trigram_tests;
+mod output_envelope;
 mod projection;
 mod readers;
 pub mod search;
@@ -26,6 +27,8 @@ pub struct OpenedWorkspace {
     label: String,
     /// CALL_DEADLINE, or a shorter test-support deadline for this connection.
     call_deadline: std::time::Duration,
+    /// What this connection's `tools/list` advertises (#1590).
+    output_schemas: catalog::OutputSchemas,
     #[cfg(feature = "test-support")]
     hooks: TransportHooksForTests,
     /// A fixture's call-worker budget, in place of the process-wide one.
@@ -111,11 +114,18 @@ impl OpenedWorkspace {
             identity,
             label,
             call_deadline: CALL_DEADLINE,
+            output_schemas: catalog::OutputSchemas::default(),
             #[cfg(feature = "test-support")]
             hooks: TransportHooksForTests::default(),
             #[cfg(feature = "test-support")]
             call_workers: None,
         }
+    }
+    /// Advertise these output schemas in `tools/list`: the full ones for
+    /// `trellis mcp --full-output-schemas`, else the small envelopes (#1590).
+    pub fn with_output_schemas(mut self, schemas: catalog::OutputSchemas) -> Self {
+        self.output_schemas = schemas;
+        self
     }
     /// Count this connection's call workers against `budget`, which only the
     /// fixture's own connections share, in place of the process-wide budget
@@ -2876,7 +2886,7 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::PromptList => architecture::list(modern),
                         session::Action::EventsList => events::list(),
                         session::Action::Skills(method) => skills::answer(*method),
-                        _ => catalog::list(modern),
+                        _ => catalog::list(modern, self.workspace.output_schemas),
                     })
                 }
             };
@@ -3118,7 +3128,7 @@ mod w1_error_tests {
         let error = anyhow::Error::new(crate::store::topology::StorageBusy);
         let code = super::mcp_read_error(&error);
         assert_eq!(code, "deadline_exceeded");
-        let catalog = super::catalog::list(true);
+        let catalog = super::catalog::list(true, super::catalog::OutputSchemas::Full);
         let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
             ["properties"]["code"]["enum"]
             .as_array()
@@ -3138,7 +3148,7 @@ mod w1_error_tests {
         let error = anyhow::Error::new(rebuild).context("selected read");
         let code = super::mcp_read_error(&error);
         assert_eq!(code, "rebuild_in_progress");
-        let catalog = super::catalog::list(true);
+        let catalog = super::catalog::list(true, super::catalog::OutputSchemas::Full);
         let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
             ["properties"]["code"]["enum"]
             .as_array()
