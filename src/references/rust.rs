@@ -4807,11 +4807,16 @@ fn imports(
         };
         match node.kind() {
             "scoped_use_list" => {
-                let path = node
-                    .child_by_field_name("path")
-                    .map(|n| text(doc, n))
-                    .unwrap_or("");
-                let Some((path, global)) = combine(path) else {
+                let combined = match node.child_by_field_name("path") {
+                    Some(path) => combine(text(doc, path)),
+                    // In `::{...}`, the separator belongs to the list node; there is
+                    // no path field. Carry the root to the leaves, not an empty import.
+                    None if text(doc, node).trim_start().starts_with("::") => {
+                        (prefix.is_empty() && !global).then_some((Vec::new(), true))
+                    }
+                    None => combine(""),
+                };
+                let Some((path, global)) = combined else {
                     cut = true;
                     continue;
                 };

@@ -3424,6 +3424,10 @@ fn references_rust_absolute_imports_never_fall_back_to_local_modules() {
         (EDITION_2021, "use std as s;", true),
         (EDITION_2021, "use ::std as s;", false),
         (PACKAGE, "use ::std as s;", false),
+        (EDITION_2021, "use ::{std::fs};", false),
+        (PACKAGE, "use ::{std::fs};", false),
+        (EDITION_2021, "use ::{std as s};", false),
+        (PACKAGE, "use ::{std as s};", false),
     ] {
         let site = if import.contains(" as ") {
             "s::fs::read()"
