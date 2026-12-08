@@ -290,7 +290,9 @@ const AMBIGUOUS_CALLS: &str = include_str!("../fixtures/producers/python-ambiguo
 /// Each `# site:` call's admitted bindings in the head's selected Pyrefly payload for
 /// `calls.py`, never a retained producer artifact: resolution, dispatch, declared target and
 /// candidates. A site is found by its measured callee byte range, and a target is named
-/// `Owner.name@line` from its native declaration in the same revision.
+/// `kind Owner.name@line` from its native declaration in the same revision (`Owner.` when the
+/// declaration is a class's or a function's: `function Left.method@5`,
+/// `variable dynamic_site.target@53`, `function first@26`).
 fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
     fn find(dir: &std::path::Path) -> Option<PathBuf> {
         for entry in fs::read_dir(dir).ok()?.flatten() {
@@ -340,8 +342,9 @@ fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
         };
         let (name, start): (String, i64) = db
             .query_row(
-                "SELECT CASE WHEN parent.kind='type' THEN parent.name || '.' || d.name \
-                 ELSE d.name END, COALESCE(d.name_start, d.start_byte) \
+                "SELECT d.kind || ' ' || CASE WHEN parent.kind IN ('type','function') \
+                 THEN parent.name || '.' || d.name ELSE d.name END, \
+                 COALESCE(d.name_start, d.start_byte) \
                  FROM revision_documents r \
                  JOIN native_version_declarations d ON d.vid=r.vid \
                  LEFT JOIN native_version_declarations parent \
@@ -431,122 +434,222 @@ fn admitted_sites(checkout: &support::Checkout, source: &str) -> Value {
     Value::Object(result)
 }
 
-/// What each site's source proves: the declarations the call may reach, and whether more than
-/// one is possible. `README.md` beside the fixture gives the reasons.
-fn expected_sites(edited: bool) -> [(&'static str, &'static [&'static str], bool); 10] {
-    [
-        ("direct", &["first"], false),
-        ("union", &["Left.method", "Right.method"], true),
-        ("inferred", &["Left.method", "Right.method"], true),
-        ("narrowed", &["Right.method"], false),
-        ("overload", &["overloaded"], false),
-        ("protocol", &["Runner.method"], false),
-        ("reassigned", &["second"], false),
-        ("dynamic", &["first", "second"], true),
-        ("rebound", &["first", "later"], true),
+/// The exact identity of the fixture declaration that `needles` find, each searched after the
+/// previous one, named as `admitted_sites` names a target: `kind Owner.name@line`.
+fn declaration(source: &str, kind: &str, name: &str, needles: &[&str]) -> String {
+    let (mut from, mut line) = (0, 0);
+    for needle in needles {
+        let at = from
+            + source[from..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("the fixture has {needle:?} after byte {from}"));
+        line = source[..at].matches('\n').count() + 1;
+        from = at + needle.len();
+    }
+    format!("{kind} {name}@{line}")
+}
+
+/// What a site's source proves, as exact declaration identities. `README.md` beside the
+/// fixture gives the reasons.
+struct Expected {
+    site: &'static str,
+    /// Every declaration the call may reach, with the dispatch a binding to it must have.
+    possible: Vec<(String, &'static str)>,
+    /// The variable the call is made through, at its first assignment in the site's own
+    /// function: a binding may name it with `unknown` dispatch, a boundary that claims no
+    /// function (owner ruling 2026-11-13, #977).
+    variable: Option<String>,
+    /// The known limit (#1559): the single wrong resolved bindings tolerated at this site.
+    limit: Vec<(String, &'static str)>,
+}
+
+/// The known limit (#1559, documented in `docs/known-limitations.md`, reported upstream as
+/// pyrefly-org/pyrefly#5925): Pyrefly's SCIP gives these sites' callee occurrence one symbol,
+/// so each is admitted as one `resolved` binding to a target it names in `Expected::limit`.
+/// Each site must be either that single binding or correct; nothing else. The test prints
+/// `KNOWN-LIMIT-CORRECT` when one becomes correct, so the list can be trimmed.
+const KNOWN_LIMIT: [&str; 3] = ["union", "inferred", "rebound"];
+
+/// The fixture's sites, before (`edited=false`) or after the test's edit.
+fn expected_sites(source: &str, edited: bool) -> Vec<Expected> {
+    let function = |name: &str| declaration(source, "function", name, &[&format!("def {name}(")]);
+    let method = |class: &str| {
+        let needles = [&format!("class {class}"), "def method("];
+        declaration(source, "function", &format!("{class}.method"), &needles)
+    };
+    let variable = |owner: &str| {
+        let needles = [&format!("def {owner}("), "    target"];
+        Some(declaration(
+            source,
+            "variable",
+            &format!("{owner}.target"),
+            &needles,
+        ))
+    };
+    let (first, second) = (
+        (function("first"), "direct"),
+        (function("second"), "direct"),
+    );
+    let (left, right) = ((method("Left"), "dynamic"), (method("Right"), "dynamic"));
+    let site = |site, possible: Vec<(String, &'static str)>, variable| Expected {
+        site,
+        possible,
+        variable,
+        limit: Vec::new(),
+    };
+    vec![
+        site("direct", vec![first.clone()], None),
+        Expected {
+            limit: vec![left.clone(), right.clone()],
+            ..site("union", vec![left.clone(), right.clone()], None)
+        },
+        Expected {
+            limit: vec![left.clone(), right.clone()],
+            ..site("inferred", vec![left, right.clone()], None)
+        },
+        site("narrowed", vec![right], None),
+        site("overload", vec![(function("overloaded"), "direct")], None),
+        site("protocol", vec![(method("Runner"), "dynamic")], None),
+        site(
+            "reassigned",
+            vec![second.clone()],
+            variable("reassigned_site"),
+        ),
+        site(
+            "dynamic",
+            vec![first.clone(), second.clone()],
+            variable("dynamic_site"),
+        ),
+        // Nothing calls `rebound_site` before the module's last line rebinds `later` to
+        // `first`, so the call reaches `first` only; Pyrefly names the `def later` instead.
+        Expected {
+            limit: vec![(function("later"), "direct")],
+            ..site("rebound", vec![first.clone()], None)
+        },
         if edited {
-            ("edited", &["first", "second"], true)
+            site("edited", vec![first, second], variable("edited_site"))
         } else {
-            ("edited", &["first"], false)
+            site("edited", vec![first], variable("edited_site"))
         },
     ]
 }
 
-/// The known limit (#1559, documented in `docs/known-limitations.md`, and reported upstream):
-/// Pyrefly's SCIP gives these sites' callee occurrence one symbol, one of the possible targets,
-/// so they are admitted `resolved` to it. Each may be that single binding or correct; nothing
-/// else. The test prints `KNOWN-LIMIT-CORRECT` when one becomes correct, so the list can be
-/// trimmed.
-const KNOWN_LIMIT: [&str; 3] = ["union", "inferred", "rebound"];
+/// What the oracle found in one mode's admitted bindings.
+#[derive(Debug, Default)]
+struct Verdict {
+    /// Every way the bindings claim more than the source proves.
+    violations: Vec<String>,
+    /// The `KNOWN_LIMIT` sites admitted as their known single wrong binding.
+    limited: Vec<&'static str>,
+    /// The `KNOWN_LIMIT` sites whose bindings are now exactly right.
+    correct: Vec<&'static str>,
+}
 
-/// Every way the admitted bindings claim more than the source proves: a single resolved
-/// function or method where several are possible (outside `KNOWN_LIMIT`), a target or
-/// candidate the source doesn't allow, a method bound with `direct` dispatch, or an ambiguous
-/// binding missing a possible target. A call bound, `unknown`, to the variable it calls claims
-/// no function. Also the positive control: the unambiguous `first()` binds to `first`,
-/// `direct`. Returns the violations and the `KNOWN_LIMIT` sites that hit the limit.
-fn violations(sites: &Value, edited: bool) -> (Vec<String>, Vec<&'static str>) {
-    let mut found = Vec::new();
-    let mut limited = Vec::new();
-    let name = |target: &Value| -> String {
-        let text = target.as_str().unwrap_or("<none>");
-        text.split('@').next().unwrap().to_owned()
-    };
+/// Checks each site's admitted bindings against `expected`. A violation is a single resolved
+/// target where several are possible (outside the known limit), a resolved target or dispatch
+/// the source doesn't prove, an `unknown` binding to anything but the site's own variable, an
+/// ambiguous binding missing a possible target, or a candidate the source doesn't allow. The
+/// positive control: the unambiguous `first()` binds to `first`, `direct`. A `KNOWN_LIMIT`
+/// site is correct when it has bindings, no violation, and each binding is resolved to its one
+/// possible target or ambiguous over every possible target.
+fn check_sites(sites: &Value, expected: &[Expected]) -> Verdict {
+    let mut verdict = Verdict::default();
+    let text = |value: &Value| value.as_str().unwrap_or("<none>").to_owned();
+    let first = &expected[0].possible[0];
     let control = &sites["direct"];
     if !control.as_array().is_some_and(|bindings| {
         !bindings.is_empty()
             && bindings.iter().all(|b| {
                 b["resolution"] == "resolved"
-                    && b["dispatch"] == "direct"
-                    && name(&b["declared"]) == "first"
+                    && b["dispatch"] == first.1
+                    && text(&b["declared"]) == first.0
             })
     }) {
-        found.push(format!(
-            "direct: the control does not resolve to first: {control}"
-        ));
+        let violation = format!("direct: the control does not resolve to {first:?}: {control}");
+        verdict.violations.push(violation);
     }
-    for (site, possible, ambiguous) in expected_sites(edited) {
+    for Expected {
+        site,
+        possible,
+        variable,
+        limit,
+    } in expected
+    {
+        let site = *site;
         let Some(bindings) = sites[site].as_array() else {
-            found.push(format!("{site}: not inspected"));
+            verdict.violations.push(format!("{site}: not inspected"));
             continue;
         };
-        // The known limit admits one single resolved binding at a listed site, nothing more.
-        let known_limit = KNOWN_LIMIT.contains(&site) && bindings.len() == 1;
+        let ambiguous = possible.len() > 1;
+        let names: Vec<&str> = possible.iter().map(|(name, _)| name.as_str()).collect();
+        let before = verdict.violations.len();
+        let mut exact = !bindings.is_empty();
+        let mut limited = false;
         for binding in bindings {
-            let candidates = binding["candidates"].as_array().unwrap();
-            let allowed = |target: &Value| possible.contains(&name(target).as_str());
-            match binding["resolution"].as_str().unwrap() {
-                "unresolved" if binding["declared"].is_null() && candidates.is_empty() => {}
+            let declared = text(&binding["declared"]);
+            let dispatch = binding["dispatch"].as_str().unwrap_or("<none>");
+            let candidates: Vec<String> = binding["candidates"]
+                .as_array()
+                .map(|c| c.iter().map(text).collect())
+                .unwrap_or_default();
+            let found = &mut verdict.violations;
+            match binding["resolution"].as_str().unwrap_or("<none>") {
+                "unresolved" if binding["declared"].is_null() && candidates.is_empty() => {
+                    exact = false;
+                }
                 "ambiguous" if binding["declared"].is_null() && candidates.len() >= 2 => {
-                    for target in possible {
-                        if !candidates.iter().any(|c| name(c) == *target) {
-                            found.push(format!("{site}: candidates miss {target}: {binding}"));
+                    for name in &names {
+                        if !candidates.iter().any(|c| c == name) {
+                            found.push(format!("{site}: candidates miss {name}: {binding}"));
                         }
                     }
                 }
-                // A call bound to the variable it calls names that variable, not a body: its
-                // dispatch is `unknown`, a boundary (owner ruling 2026-11-13, #977).
-                "resolved"
-                    if binding["dispatch"] == "unknown"
-                        && binding["callee"].as_str()
-                            == Some(name(&binding["declared"]).as_str()) => {}
-                "resolved" if ambiguous && !known_limit => found.push(format!(
-                    "{site}: one resolved target where {possible:?} are possible: {binding}"
-                )),
-                "resolved" if !allowed(&binding["declared"]) => {
-                    found.push(format!("{site}: unsupported target: {binding}"));
+                "resolved" if dispatch == "unknown" && variable.as_ref() == Some(&declared) => {
+                    exact = false;
                 }
                 "resolved"
-                    if name(&binding["declared"]).contains('.')
-                        && binding["dispatch"] != "dynamic" =>
+                    if bindings.len() == 1
+                        && limit.iter().any(|(n, d)| *n == declared && *d == dispatch) =>
                 {
-                    found.push(format!("{site}: a method call is not dynamic: {binding}"));
+                    limited = true;
                 }
-                // The known limit: one of the possible targets, and only for these sites.
-                "resolved" if ambiguous => limited.push(site),
-                "resolved" => {}
+                "resolved" if ambiguous => found.push(format!(
+                    "{site}: one resolved target where {names:?} are possible: {binding}"
+                )),
+                "resolved"
+                    if possible
+                        .iter()
+                        .any(|(n, d)| *n == declared && *d == dispatch) => {}
+                "resolved" => found.push(format!(
+                    "{site}: a target or dispatch the source doesn't prove ({possible:?}): \
+                     {binding}"
+                )),
                 _ => found.push(format!("{site}: malformed or unexpected: {binding}")),
             }
-            for candidate in candidates {
-                if !allowed(candidate) {
+            for candidate in &candidates {
+                if !names.contains(&candidate.as_str()) {
                     found.push(format!(
                         "{site}: unsupported candidate {candidate}: {binding}"
                     ));
                 }
             }
         }
+        let clean = verdict.violations.len() == before;
+        if KNOWN_LIMIT.contains(&site) {
+            if clean && limited {
+                verdict.limited.push(site);
+            } else if clean && exact {
+                verdict.correct.push(site);
+            }
+        }
     }
-    (found, limited)
+    verdict
 }
 
-/// A `KNOWN_LIMIT` site with no single resolved binding and no violation is now correct: say
-/// so, so the list can be trimmed.
-fn report_known_limit(mode: &str, found: &[String], limited: &[&str]) {
-    for site in KNOWN_LIMIT {
-        let violated = found.iter().any(|v| v.starts_with(&format!("{site}:")));
-        if !violated && !limited.contains(&site) {
-            println!("KNOWN-LIMIT-CORRECT {mode}: {site} is correct; trim it from KNOWN_LIMIT");
-        }
+/// Prints each `KNOWN_LIMIT` site that is now correct, so the list can be trimmed.
+fn report_known_limit(mode: &str, verdict: &Verdict) {
+    for site in &verdict.correct {
+        println!("KNOWN-LIMIT-CORRECT {mode}: {site} is correct; trim it from KNOWN_LIMIT");
     }
 }
 
@@ -599,9 +702,13 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
     batch()?;
     let from_batch = admitted_sites(&checkout, AMBIGUOUS_CALLS);
     println!("AMBIGUOUS-CALLS batch={from_batch}");
-    let (found, batch_limited) = violations(&from_batch, false);
-    report_known_limit("batch", &found, &batch_limited);
-    let mut found: Vec<_> = found.into_iter().map(|v| format!("batch: {v}")).collect();
+    let in_batch = check_sites(&from_batch, &expected_sites(AMBIGUOUS_CALLS, false));
+    report_known_limit("batch", &in_batch);
+    let mut found: Vec<_> = in_batch
+        .violations
+        .iter()
+        .map(|v| format!("batch: {v}"))
+        .collect();
 
     support::enable_auto(&checkout.root, PRODUCER, "resident = true");
     let warm = format!("{AMBIGUOUS_CALLS}\n# warm resident\n");
@@ -620,9 +727,9 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
     assert_eq!(records[1]["resident"], "resident: delta", "{}", records[1]);
     let from_delta = admitted_sites(&checkout, &changed);
     println!("AMBIGUOUS-CALLS delta={from_delta}");
-    let (delta_found, delta_limited) = violations(&from_delta, true);
-    report_known_limit("delta", &delta_found, &delta_limited);
-    found.extend(delta_found.into_iter().map(|v| format!("delta: {v}")));
+    let in_delta = check_sites(&from_delta, &expected_sites(&changed, true));
+    report_known_limit("delta", &in_delta);
+    found.extend(in_delta.violations.iter().map(|v| format!("delta: {v}")));
 
     // No automatic run takes the head the manual run imports.
     support::write_producers_toml(&checkout.root, "");
@@ -642,8 +749,8 @@ fn ambiguous_calls(availability: Availability) -> Option<String> {
          knownLimit={} knownLimitBatch={} knownLimitDelta={} control=direct \
          deltaEqualsBatch=true",
         KNOWN_LIMIT.join(","),
-        batch_limited.join(","),
-        delta_limited.join(",")
+        in_batch.limited.join(","),
+        in_delta.limited.join(",")
     );
     println!("{line}");
     Some(line)
@@ -658,4 +765,168 @@ fn pyrefly_admits_no_ambiguous_call_as_resolved_beyond_the_known_limit() {
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
 fn pyrefly_admits_no_ambiguous_call_as_resolved_beyond_the_known_limit_strict() {
     assert!(ambiguous_calls(Availability::Required).is_some());
+}
+
+/// The admitted bindings the pinned Pyrefly gives the unedited fixture in batch mode (the
+/// strict run's `AMBIGUOUS-CALLS batch=` line), for the oracle's own tests.
+fn observed_batch() -> Value {
+    let resolved = |callee: &str, dispatch: &str, declared: &str| {
+        json!([{"callee": callee, "candidates": [], "declared": declared,
+            "dispatch": dispatch, "resolution": "resolved"}])
+    };
+    json!({
+        "direct": resolved("first", "direct", "function first@26"),
+        "dynamic": resolved("target", "unknown", "variable dynamic_site.target@53"),
+        "edited": resolved("target", "unknown", "variable edited_site.target@58"),
+        "inferred": resolved("method", "dynamic", "function Left.method@5"),
+        "narrowed": resolved("method", "dynamic", "function Right.method@10"),
+        "overload": resolved("overloaded", "direct", "function overloaded@19"),
+        "protocol": resolved("method", "dynamic", "function Runner.method@15"),
+        "reassigned": resolved("target", "unknown", "variable reassigned_site.target@47"),
+        "rebound": resolved("later", "direct", "function later@62"),
+        "union": resolved("method", "dynamic", "function Left.method@5"),
+    })
+}
+
+/// `observed_batch` with one site's single binding changed.
+fn mutated(
+    site: &str,
+    resolution: &str,
+    dispatch: &str,
+    declared: Value,
+    candidates: Value,
+) -> Value {
+    let mut sites = observed_batch();
+    let binding = &mut sites[site][0];
+    binding["resolution"] = json!(resolution);
+    binding["dispatch"] = json!(dispatch);
+    binding["declared"] = declared;
+    binding["candidates"] = candidates;
+    sites
+}
+
+fn unedited(sites: &Value) -> Verdict {
+    check_sites(sites, &expected_sites(AMBIGUOUS_CALLS, false))
+}
+
+fn violated(verdict: &Verdict, site: &str) -> bool {
+    verdict
+        .violations
+        .iter()
+        .any(|v| v.starts_with(&format!("{site}:")))
+}
+
+#[test]
+fn the_ambiguous_call_oracle_names_the_fixtures_declarations_exactly() {
+    let expected = expected_sites(AMBIGUOUS_CALLS, false);
+    let site = |name: &str| expected.iter().find(|e| e.site == name).unwrap();
+    assert_eq!(
+        site("dynamic").variable.as_deref(),
+        Some("variable dynamic_site.target@53")
+    );
+    assert_eq!(
+        site("reassigned").variable.as_deref(),
+        Some("variable reassigned_site.target@47")
+    );
+    assert_eq!(
+        site("rebound").possible,
+        [("function first@26".into(), "direct")]
+    );
+    assert_eq!(
+        site("rebound").limit,
+        [("function later@62".into(), "direct")]
+    );
+    let limited: Vec<_> = expected
+        .iter()
+        .filter(|e| !e.limit.is_empty())
+        .map(|e| e.site)
+        .collect();
+    assert_eq!(limited, KNOWN_LIMIT);
+}
+
+#[test]
+fn the_ambiguous_call_oracle_admits_the_observed_bindings_only_as_the_known_limit() {
+    let verdict = unedited(&observed_batch());
+    assert!(verdict.violations.is_empty(), "{verdict:?}");
+    assert_eq!(verdict.limited, KNOWN_LIMIT);
+    assert!(verdict.correct.is_empty(), "{verdict:?}");
+}
+
+/// Prime's first mutation: `dynamic`'s variable boundary names another function's `target`.
+#[test]
+fn the_ambiguous_call_oracle_rejects_a_boundary_to_another_functions_variable() {
+    let other = json!("variable reassigned_site.target@47");
+    let verdict = unedited(&mutated("dynamic", "resolved", "unknown", other, json!([])));
+    assert!(violated(&verdict, "dynamic"), "{verdict:?}");
+    // The variable's later assignment in its own function is not its declaration either.
+    let later = json!("variable reassigned_site.target@48");
+    let verdict = unedited(&mutated(
+        "reassigned",
+        "resolved",
+        "unknown",
+        later,
+        json!([]),
+    ));
+    assert!(violated(&verdict, "reassigned"), "{verdict:?}");
+}
+
+/// Prime's second mutation: `rebound` bound, `unknown`, to the `def later` is no boundary to a
+/// variable, so it fails and is not reported correct.
+#[test]
+fn the_ambiguous_call_oracle_rejects_an_unknown_binding_to_the_rebound_function() {
+    let def = json!("function later@62");
+    let verdict = unedited(&mutated("rebound", "resolved", "unknown", def, json!([])));
+    assert!(violated(&verdict, "rebound"), "{verdict:?}");
+    assert!(!verdict.correct.contains(&"rebound"), "{verdict:?}");
+    assert!(!verdict.limited.contains(&"rebound"), "{verdict:?}");
+}
+
+/// The rebound call reaches `first`: that, `direct`, retires the site; the module variable
+/// `later` (line 85) resolved as a function does not.
+#[test]
+fn the_ambiguous_call_oracle_retires_rebound_only_on_first() {
+    let first = json!("function first@26");
+    let verdict = unedited(&mutated("rebound", "resolved", "direct", first, json!([])));
+    assert!(verdict.violations.is_empty(), "{verdict:?}");
+    assert_eq!(verdict.correct, ["rebound"]);
+    assert_eq!(verdict.limited, ["union", "inferred"]);
+    let variable = json!("variable later@85");
+    let verdict = unedited(&mutated(
+        "rebound",
+        "resolved",
+        "direct",
+        variable,
+        json!([]),
+    ));
+    assert!(violated(&verdict, "rebound"), "{verdict:?}");
+    assert!(verdict.correct.is_empty(), "{verdict:?}");
+}
+
+/// A union site retires only when ambiguous over both methods; the known limit keeps the
+/// method's `dynamic` dispatch, and a site outside the list gets no limit.
+#[test]
+fn the_ambiguous_call_oracle_retires_a_union_only_when_ambiguous_over_both() {
+    let both = json!(["function Left.method@5", "function Right.method@10"]);
+    let verdict = unedited(&mutated("union", "ambiguous", "unknown", Value::Null, both));
+    assert!(verdict.violations.is_empty(), "{verdict:?}");
+    assert_eq!(verdict.correct, ["union"]);
+    let one = json!(["function Left.method@5", "function Runner.method@15"]);
+    let verdict = unedited(&mutated("union", "ambiguous", "unknown", Value::Null, one));
+    assert!(violated(&verdict, "union"), "{verdict:?}");
+    let direct = json!("function Left.method@5");
+    let verdict = unedited(&mutated("union", "resolved", "direct", direct, json!([])));
+    assert!(violated(&verdict, "union"), "{verdict:?}");
+    let first = json!("function first@26");
+    let verdict = unedited(&mutated("dynamic", "resolved", "direct", first, json!([])));
+    assert!(violated(&verdict, "dynamic"), "{verdict:?}");
+}
+
+/// A limited site with a second binding is outside the limit.
+#[test]
+fn the_ambiguous_call_oracle_rejects_two_bindings_at_a_limited_site() {
+    let mut sites = observed_batch();
+    let extra = sites["union"][0].clone();
+    sites["union"].as_array_mut().unwrap().push(extra);
+    let verdict = unedited(&sites);
+    assert!(violated(&verdict, "union"), "{verdict:?}");
 }

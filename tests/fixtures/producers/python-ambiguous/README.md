@@ -20,32 +20,47 @@ What each site's source proves (declarations, not an exhaustive set of runtime b
 | protocol | `Runner.method` | The protocol declares the member called. Its implementations are runtime dispatch (`dynamic`), not competing declarations. |
 | reassigned | `second` | The local's second, unconditional assignment replaces `first`. |
 | dynamic | `first`, `second` | A Boolean chooses the callable. |
-| rebound | `first`, `later` | The module rebinds `later` to `first` after its `def`; which one the call reaches depends on when it runs. |
+| rebound | `first` | The module's last line rebinds `later` to `first`, and nothing calls `rebound_site` before it runs, so the call reaches `first`, never the `def later`. |
 | edited, before | `first` | An unconditional assignment. |
 | edited, after | `first`, `second` | The test's edit makes it a Boolean conditional (the delta). |
 
-A site with more than one possible target may have no admitted binding, an `unresolved` one,
-or an `ambiguous` one that carries every possible target as a candidate. It must never be
-`resolved` to one of them, except at a known-limit site below. A resolved method target must
-be `dynamic`, never `direct`. A call bound to the variable it calls (`target()` bound to its
-`target` assignment) is allowed: its dispatch is `unknown`, a boundary that names the variable
-and claims no function (owner ruling 2026-11-13, #977).
+The test names each target by its exact native declaration, `kind Owner.name@line`:
+`function first@26`, `function Left.method@5`, `variable dynamic_site.target@53`. It derives
+these from `calls.py`, so the identities follow the fixture.
+
+Every site may have no admitted binding or an `unresolved` one. A site with one possible target
+may be `resolved` to exactly that declaration: `direct` for a function, `dynamic` for a method.
+A site with more than one may instead be `ambiguous` with every possible target as a candidate
+and no other. It must never be `resolved` to one of them, except at a known-limit site below.
+A call made through a local (`target()`) may be bound, `unknown`, to that local's declaration
+at its first assignment in the site's own function, and to nothing else: a boundary that names
+the variable and claims no function (owner ruling 2026-11-13, #977).
 
 ## Known limit
 
 `union`, `inferred` and `rebound` are the test's `KNOWN_LIMIT` list (owner ruling 2026-12-08:
-a documented limit, reported upstream; see
+a documented limit, reported upstream as
+[pyrefly-org/pyrefly#5925](https://github.com/pyrefly-org/pyrefly/issues/5925); see
 [known limitations](../../../../docs/known-limitations.md#python-calls-with-more-than-one-target)).
-Pyrefly's SCIP index gives each of these callee occurrences exactly one symbol, one of the
-possible targets: `Left#method().` for `union` and `inferred`, and `later().` for `rebound`.
+Pyrefly's SCIP index gives each of these callee occurrences exactly one symbol:
+`Left#method().` for `union` and `inferred`, and `later().` (the `def later`) for `rebound`.
 Trellis drops nothing; there is no second symbol to import. So each is admitted as a single
-`resolved` binding: `Left.method` (`dynamic`) and `later` (`direct`).
+`resolved` binding: `function Left.method@5` (`dynamic`) and `function later@62` (`direct`).
 
-At a known-limit site the test accepts either a correct binding, as above, or exactly one
-`resolved` binding to one of the site's possible targets, with a method still `dynamic`.
-Anything else fails, and every other site keeps the strict rule, so a newly wrongly resolved
-site fails the test. When a known-limit site becomes correct in batch or delta mode, the test
-prints `KNOWN-LIMIT-CORRECT <mode>: <site> ...`; remove it from the list then.
+At a known-limit site the test accepts exactly one `resolved` binding to the limit's targets:
+`Left.method` or `Right.method`, `dynamic`, for the union sites, and the `def later`, `direct`,
+for `rebound`. Anything else must pass the rule above, and every other site keeps that rule, so
+a newly wrongly resolved site fails the test.
+
+A known-limit site is correct when it has bindings, all of them pass the rule above, and none is
+`unresolved` or an `unknown` boundary: `ambiguous` over `Left.method` and `Right.method` for the
+union sites, and resolved to `first`, `direct`, for `rebound`. The test then prints
+`KNOWN-LIMIT-CORRECT <mode>: <site> ...`; remove the site from the list.
+
+The oracle has its own tests over JSON, with no producer: the observed bindings, and mutations
+of them that must fail (a local of another function, an `unknown` binding to the `def later`, a
+wrong dispatch, a second binding) or retire a site (`first` for `rebound`, both methods for a
+union site).
 
 The test adds an unrelated `other.py`, so that the edit to `calls.py` alone is a resident delta
 rather than a full emission of every document.
