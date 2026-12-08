@@ -432,9 +432,11 @@ mod fold_kind_tests {
     #[test]
     fn an_unspecified_kind_is_neutral_and_a_concrete_conflict_sticks() {
         let fold = |kinds: &[i64]| {
-            kinds[1..].iter().fold(Some(kinds[0]), |stated, kind| {
-                fold_kind(stated, Some(*kind))
-            })
+            let mut stated = Some(kinds[0]);
+            for kind in &kinds[1..] {
+                stated = fold_kind(stated, Some(*kind));
+            }
+            stated
         };
         assert_eq!(fold(&[0, 0]), Some(0));
         assert_eq!(fold(&[0, 7]), Some(7));
