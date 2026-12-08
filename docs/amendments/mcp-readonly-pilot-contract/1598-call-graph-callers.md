@@ -6,11 +6,11 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40)
 
-`toolVersion` is **50** (previously 49, [#1590](1590-small-output-schemas.md)).
+`toolVersion` is **51** (previously 49, [#1590](1590-small-output-schemas.md); #1597 takes 50).
 `trellis_call_graph` adds the optional `direction: "callees" | "callers"` input.
 Omission and explicit `"callees"` return the existing response unchanged.
 `"callers"` is echoed in both `data.requested` and `data.result.request` and
-answers “which functions reach X within N calls?” with `depth:N`.
+answers the impact question, “which functions reach X within N calls?”, in one call with `depth:N`.
 
 Caller expansion walks the selected native name matches that
 `trellis_incoming_calls` labels `boundHere` on the same admitted snapshot:

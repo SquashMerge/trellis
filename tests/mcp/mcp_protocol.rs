@@ -6657,7 +6657,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 50,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 51,
             "{reply}"
         );
     }
@@ -19217,61 +19217,6 @@ async fn call_graph_callers_byte_limit_keeps_an_ancestor_closed_prefix() {
         assert_eq!(node["depth"], 1);
     }
     mcp.finish();
-}
-
-#[test]
-#[ignore = "local benchmark corpus check"]
-fn benchmark_callers_1598() {
-    let root = Path::new("/var/lib/mimir-worklink/daemon/tmp/opencode/trellis-1598-corpus");
-    let topology = trellis::store::topology::TopologyRoots::production().unwrap();
-    let cache = topology.cache.parent().unwrap();
-    let data = topology.data.parent().unwrap();
-    let mut peer = Peer::start_with_phase_env(
-        Some(root),
-        None,
-        &[
-            ("XDG_CACHE_HOME", cache.as_os_str()),
-            ("XDG_DATA_HOME", data.as_os_str()),
-        ],
-    );
-    let described = peer.ask(describe_call(1));
-    tool(&described, None, true);
-    let basis = &described["result"]["structuredContent"]["evidenceBasis"];
-    let reply = peer.ask(call(
-        false,
-        json!(2),
-        "trellis_call_graph",
-        json!({
-            "schemaVersion":1,"lookupKey":"src/measured_parse.rs::install","direction":"callers",
-            "depth":3,"compact":true,"maxNodes":150,"maxCalls":500,"expectedBasis":basis
-        }),
-    ));
-    tool(&reply, None, true);
-    let envelope = &reply["result"]["structuredContent"];
-    let result = &envelope["data"]["result"];
-    let nodes = result["nodes"].as_array().unwrap();
-    let edges = result["edges"].as_array().unwrap();
-    let callers: std::collections::BTreeSet<_> = edges
-        .iter()
-        .map(|edge| edge["from"].as_str().unwrap())
-        .collect();
-    let files: std::collections::BTreeSet<_> = nodes
-        .iter()
-        .map(|node| &node["declaration"])
-        .filter(|decl| callers.contains(decl["syntaxId"].as_str().unwrap()))
-        .map(|decl| decl["document"]["path"].as_str().unwrap())
-        .collect();
-    eprintln!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "files":files,"nodes":nodes.len(),"edges":edges.len(),"omitted":result["omitted"],
-            "responseOmitted":envelope["data"]["responseOmitted"],
-            "truncationReason":envelope["truncationReason"],
-            "frontier":result["frontier"]
-        }))
-        .unwrap()
-    );
-    assert!(!edges.is_empty(), "benchmark needs bound semantic calls");
 }
 
 /// #778: without semantic evidence every call is a boundary. Calls whose callee name
