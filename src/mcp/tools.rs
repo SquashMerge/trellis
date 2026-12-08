@@ -549,6 +549,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "includeExternal") => "`includeExternal` must be true or false",
         (_, "includeTests") => "`includeTests` must be true or false",
+        (_, "includeBody") => "`includeBody` must be true or false",
         (_, "depth") => "`depth` must be an integer from 0 to 5",
         (_, "maxNodes") => "`maxNodes` must be an integer from 1 to 150",
         (_, "maxCalls") => "`maxCalls` must be an integer from 0 to 500",

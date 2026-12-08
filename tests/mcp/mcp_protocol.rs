@@ -14359,7 +14359,8 @@ fn invalid_tool_arguments_name_the_failing_field_and_its_shape() {
 fn object_valued_input_refs_declare_type_object() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
-    let mut peer = Peer::start(Some(&root));
+    // Every tool's schema, including the opt-in range reader (#1597).
+    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
     let list = peer.ask(modern(json!(1), "tools/list", json!({})));
     let mut checked = Vec::new();
     for tool in list["result"]["tools"].as_array().unwrap() {
