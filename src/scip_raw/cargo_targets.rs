@@ -1005,19 +1005,34 @@ fn workspace_entries(
 /// with more leaves its members' inherited editions unknown.
 const MAX_WORKSPACE_ENTRIES: usize = 256;
 
+/// The most bytes a root's `members` plus `exclude` entries may total and still prove
+/// membership, for the same reason: normalizing them is one unit's work, and one long entry
+/// can be as costly as many short ones. 64 KiB keeps that unit well under a millisecond.
+const MAX_WORKSPACE_ENTRY_BYTES: usize = 64 * 1024;
+
 /// A root's `members` and `exclude` entries, or `None` when its membership can't be proved:
-/// over `MAX_WORKSPACE_ENTRIES` entries, or an entry `workspace_entries` doesn't accept.
+/// over `MAX_WORKSPACE_ENTRIES` entries or `MAX_WORKSPACE_ENTRY_BYTES` bytes of entries, or
+/// an entry `workspace_entries` doesn't accept.
 fn workspace_membership(
     workspace: &toml::Table,
     dir: &str,
 ) -> Option<(Vec<WorkspaceEntry>, Vec<WorkspaceEntry>)> {
-    let count = |key: &str| {
+    let values = |key: &str| {
         workspace
             .get(key)
             .and_then(toml::Value::as_array)
-            .map_or(0, Vec::len)
+            .map_or(&[][..], Vec::as_slice)
     };
-    if count("members") + count("exclude") > MAX_WORKSPACE_ENTRIES {
+    let (members, exclude) = (values("members"), values("exclude"));
+    if members.len() + exclude.len() > MAX_WORKSPACE_ENTRIES {
+        return None;
+    }
+    let bytes: usize = members
+        .iter()
+        .chain(exclude)
+        .map(|value| value.as_str().map_or(0, str::len))
+        .sum();
+    if bytes > MAX_WORKSPACE_ENTRY_BYTES {
         return None;
     }
     Some((
@@ -2516,5 +2531,55 @@ mod tests {
         ] {
             assert_eq!(auto(absolute), None, "{absolute}");
         }
+    }
+
+    /// #1610 re-review: a root whose entries total more than `MAX_WORKSPACE_ENTRY_BYTES`
+    /// proves no membership and reads nothing; at the cap, the one unit that reads the root
+    /// reads only its two entries.
+    #[test]
+    fn a_root_over_the_entry_byte_cap_proves_no_membership() {
+        let run = |exclude_bytes: usize| {
+            // `crates/a` (8 bytes) plus an exclude of `x/x/...` making up the rest.
+            let exclude = "x/".repeat(exclude_bytes / 2);
+            let root = format!(
+                "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"{exclude}\"]\n\
+                 [workspace.package]\nedition = \"2024\"\n"
+            );
+            let member =
+                "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+            let manifests = [
+                ("Cargo.toml", root.as_str()),
+                ("crates/a/Cargo.toml", member),
+            ];
+            let files = [
+                ("crates/a/src/lib.rs", ""),
+                ("crates/a/benches/auto.rs", ""),
+            ];
+            let config: Vec<Value> = manifests
+                .iter()
+                .map(|(path, text)| json!({"path": path, "type": "present", "bytes": hex::encode(text)}))
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for (path, source) in files {
+                builder.add_document(path, source.as_bytes());
+            }
+            let mut continuation = builder.into_continuation();
+            let mut most = 0;
+            let found = loop {
+                let before = continuation.membership_work;
+                let done = continuation.advance();
+                most = most.max(continuation.membership_work - before);
+                if let Some(found) = done {
+                    break found;
+                }
+            };
+            // The oracle shares the cap.
+            let oracle = targets(&manifests, &files);
+            assert_eq!(found.owners, oracle.owners);
+            (of(&found, "crates/a/benches/auto.rs"), most)
+        };
+        let under = MAX_WORKSPACE_ENTRY_BYTES - 8;
+        assert_eq!(run(under), (owned("bench", "crates/a/benches/auto.rs"), 2));
+        assert_eq!(run(under + 2), (None, 0));
     }
 }
