@@ -522,6 +522,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         (_, "semanticProducerId") => {
             "`semanticProducerId` must be a producer ID string of 1 to 512 bytes"
         }
+        (_, "direction") => "`direction` must be \"callees\" or \"callers\"",
         (_, "compact") => "`compact` must be true or false",
         (_, "coverageDocuments") => {
             "`coverageDocuments` must be an object with optional `language` (a language name), \
