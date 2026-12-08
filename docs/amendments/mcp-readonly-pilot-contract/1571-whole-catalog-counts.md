@@ -1,9 +1,9 @@
 # Amendment (#1571): whole-catalog wording follows `tools/list`
 
 - **Issue:** [#1571](https://github.com/SquashMerge/trellis/issues/1571)
-- **Owner ruling:** [#1571](https://github.com/SquashMerge/trellis/issues/1571) directs that whole-catalog counts refer to the catalog `tools/list` returns, with pointers at the affected rules and historical measurements preserved.
+- **Owner ruling:** none; supervisor ruling on [#1571](https://github.com/SquashMerge/trellis/issues/1571#issuecomment-7503911104) (2026-12-08): pointer-only backlinks, and whole-catalog statements read as the catalog `tools/list` returns
 - **Date:** 2026-12-08
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-08 under the owner's amendment-ratification delegation (2026-11-08): a wording correction to the contract that changes no behaviour, per the supervisor's #1571 ruling. Text reviewed at 803f5490 (PR #1604)
 - **Amends:** [Opening cached-index evidence rule](../../mcp-readonly-pilot-contract.md#mcp-read-only-pilot-first-release-wire-contract), [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [Shared schema and limits](../../mcp-readonly-pilot-contract.md#shared-schema-and-limits), [Hand-reviewed contract checks](../../mcp-readonly-pilot-contract.md#hand-reviewed-contract-checks-not-executed-tests)
 
 ## Whole-catalog scope
