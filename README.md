@@ -145,7 +145,10 @@ fifteen tools, in this order: `trellis_workspace_describe`, `trellis_find_symbol
 `trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`,
 `trellis_read_source`, `trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
 `trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
-`trellis_rules_for`. The daemon serves evidence from one selected,
+`trellis_rules_for`. By default each tool advertises a small, open output schema, because
+code-mode clients turn output schemas into types the model reads;
+`trellis mcp --full-output-schemas` advertises the full, closed schemas instead (#1590). The
+daemon serves evidence from one selected,
 validated cached snapshot; before a valid head is ready, evidence tools return typed
 `index_not_ready`, while describe can report not-ready status. Declaration, outgoing calls,
 incoming calls and the call graph name their symbol by `symbolId` or by `lookupKey`. Declaration

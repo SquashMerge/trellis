@@ -621,6 +621,7 @@ fn read_reply_capped(
 fn attach_mcp(
     mut stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
+    schemas: crate::mcp::catalog::OutputSchemas,
     attachments: &[protocol::McpAttachment],
     deadline: Instant,
 ) -> io::Result<UnixStream> {
@@ -635,6 +636,8 @@ fn attach_mcp(
             "relay": true,
             "mcpIdentity": protocol::mcp_identity(),
             "attachments": attachments,
+            // `trellis mcp --full-output-schemas` (#1590).
+            "fullOutputSchemas": schemas == crate::mcp::catalog::OutputSchemas::Full,
         }),
     };
     // One absolute deadline for the request and its reply (#1293).
@@ -2087,6 +2090,7 @@ impl<W: std::io::Write> Relay<'_, W> {
 pub fn relay_stdio(
     stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
+    schemas: crate::mcp::catalog::OutputSchemas,
     mut reconnect: impl FnMut(Instant) -> io::Result<UnixStream>,
 ) -> io::Result<()> {
     let doorbell = std::sync::Arc::new(Doorbell::default());
@@ -2099,7 +2103,7 @@ pub fn relay_stdio(
               attachments: &[protocol::McpAttachment],
               deadline: Instant|
               -> io::Result<DaemonConnection> {
-            let stream = attach_mcp(stream?, workspace, attachments, deadline)?;
+            let stream = attach_mcp(stream?, workspace, schemas, attachments, deadline)?;
             stream.set_read_timeout(None)?;
             spawn_reply_reader(&stream, generation, reply_sender.clone(), doorbell.clone())?;
             Ok(DaemonConnection { stream, generation })
@@ -2718,6 +2722,7 @@ mod reply_gate_tests {
             let server = std::thread::spawn(move || {
                 let request: Request = protocol::read_frame(&mut daemon).unwrap();
                 assert_eq!(request.payload["mcpIdentity"], protocol::mcp_identity());
+                assert_eq!(request.payload["fullOutputSchemas"], false);
                 let mut payload = json!({"result":true});
                 if let Some(identity) = identity {
                     payload["mcpIdentity"] = identity;
@@ -2737,6 +2742,7 @@ mod reply_gate_tests {
             let result = attach_mcp(
                 client,
                 &fixture.workspace,
+                crate::mcp::catalog::OutputSchemas::Envelope,
                 &[],
                 Instant::now() + ATTACH_TIMEOUT,
             );
