@@ -7822,8 +7822,9 @@ impl McpSession {
         let reply = self.reply();
         assert_eq!(reply["id"], self.next_id);
         let catalog = reply["result"]["tools"].clone();
+        // #1590: by default `tools/list` advertises each tool's small output envelope.
         let expected: Value =
-            serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
+            serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
         assert_eq!(
             catalog, expected,
             "advertised catalog differs from validated schemas"
@@ -7838,7 +7839,8 @@ impl McpSession {
         envelope
     }
 
-    /// Validates every envelope against the published catalog schemas, then stops.
+    /// Validates every envelope against the full catalog schemas and the advertised envelopes
+    /// (#1590), then stops.
     fn finish(mut self) {
         use std::io::Write;
         let script = r#"
@@ -7848,9 +7850,12 @@ const requireFromTests = createRequire(process.cwd() + '/tests/mcp/package.json'
 const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
+const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
 for (const {name, structuredContent} of JSON.parse(readFileSync(0, 'utf8'))) {
     const validate = ajv.compile(catalog.find(tool => tool.name === name).outputSchema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)} structuredContent=${JSON.stringify(structuredContent)}`);
+    const envelope = ajv.compile(envelopes.find(tool => tool.name === name).outputSchema);
+    if (!envelope(structuredContent)) throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
     const missingVersion = {...structuredContent};
     delete missingVersion.schemaVersion;
     if (validate(missingVersion)) throw Error(`${name}: validator accepted missing schemaVersion`);
