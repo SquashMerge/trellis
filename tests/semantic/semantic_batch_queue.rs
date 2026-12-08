@@ -803,7 +803,8 @@ fn queued_version_one_row_at_startup_settles_invalid_request_and_later_request_c
         fixture.artifact(language, docs);
     }
     let (descriptor, sha) = world.write_unwatched(&fixture);
-    let _daemon = LoggedDaemon::start(&world.home, &log, &[]);
+    // Without opt-in diagnostics: a failed request's cause still reaches the log (#1603).
+    let _daemon = LoggedDaemon::start(&world.home, &log, &[("TRELLIS_INDEX_DIAGNOSTICS", "0")]);
     // The new daemon reads the FIFO head at startup without decoding it, claims it, fails it
     // typed, and only then reaches the later request.
     let imported = succeeded(&world.import(&descriptor, &sha));

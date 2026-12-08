@@ -338,6 +338,54 @@ impl JoinCtx<'_> {
 /// Contract `Symbol.key`: a conflicting duplicate key in one producer artifact invalidates it.
 const DUPLICATE_SYMBOL_KEY: &str = "duplicate semantic symbol key";
 
+/// A failed publication closure check (#1603): the join's own typed error, holding only the
+/// closed check. The request classifier, outside the join, records it as `index_failed:
+/// <check>`; its `Display` is that same text, which a catch-up stores as its unavailable
+/// coverage diagnostic.
+#[derive(Debug)]
+pub(crate) struct ClosureFailure(pub(crate) &'static str);
+
+impl std::fmt::Display for ClosureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index_failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ClosureFailure {}
+
+/// A failed publication closure check (#1603): the join derived rows that publication forbids.
+/// The import fails typed, `index_failed: <check>`, never as an internal error. The error holds
+/// only the closed check, because a catch-up stores its text as a coverage diagnostic. `at`,
+/// the offending document and, for a duplicate fact, the fact, goes to one best-effort
+/// `index-phase closure_failure` line on stderr instead, written whether or not diagnostics
+/// are on.
+pub(super) fn closure_failure(check: &'static str, at: Option<String>) -> anyhow::Error {
+    let line = match &at {
+        Some(at) => format!("index-phase closure_failure={check} at={at}"),
+        None => format!("index-phase closure_failure={check}"),
+    };
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+    #[cfg(feature = "test-support")]
+    crate::semantic_batch::testing::note_closure_failure(line);
+    ClosureFailure(check).into()
+}
+
+/// The offending fact a closure failure names, cut to a bounded length for the log line.
+pub(super) fn closure_fact(text: &str) -> &str {
+    const MAX: usize = 512;
+    if text.len() <= MAX {
+        return text;
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Rows between output-bytes checks.
 const OUTPUT_CHECK_ROWS: u64 = 10_000;
 
@@ -2570,40 +2618,74 @@ impl StagedJoin<'_> {
             "out_call_bindings",
             "out_type_relationships",
         ] {
-            anyhow::ensure!(
-                count(&format!(
-                    "SELECT COUNT(*) FROM {table} o WHERE NOT EXISTS \
-                     (SELECT 1 FROM out_provenance p WHERE p.id=o.provenance_id AND p.doc=o.doc)"
-                ))? == 0,
-                "semantic row without provenance"
-            );
+            if count(&format!(
+                "SELECT COUNT(*) FROM {table} o WHERE NOT EXISTS \
+                 (SELECT 1 FROM out_provenance p WHERE p.id=o.provenance_id AND p.doc=o.doc)"
+            ))? != 0
+            {
+                return Err(closure_failure("semantic row without provenance", None));
+            }
         }
         // A provenance row derives from a staged claim of its own coverage document.
-        anyhow::ensure!(
-            count(
-                "SELECT COUNT(*) FROM out_provenance o LEFT JOIN claims c ON c.claim_id=o.claim_id \
-                 LEFT JOIN sources s ON s.ord=c.source_ord LEFT JOIN out_coverage v ON v.ord=o.doc \
-                 WHERE s.ord IS NULL OR v.ord IS NULL OR s.language<>v.language OR s.path<>v.path \
-                 OR o.kind NOT IN (0,1,2,3)"
-            )? == 0,
-            "derived provenance without staged claim"
-        );
-        for (sql, message) in [
+        if count(
+            "SELECT COUNT(*) FROM out_provenance o LEFT JOIN claims c ON c.claim_id=o.claim_id \
+             LEFT JOIN sources s ON s.ord=c.source_ord LEFT JOIN out_coverage v ON v.ord=o.doc \
+             WHERE s.ord IS NULL OR v.ord IS NULL OR s.language<>v.language OR s.path<>v.path \
+             OR o.kind NOT IN (0,1,2,3)",
+        )? != 0
+        {
+            return Err(closure_failure(
+                "derived provenance without staged claim",
+                None,
+            ));
+        }
+        // One fact per claim and identity: the first duplicate names its document and fact.
+        for (table, identity, message) in [
             (
-                "SELECT COUNT(*) FROM (SELECT 1 FROM out_declaration_bindings \
-                 GROUP BY provenance_id, json_extract(body,'$.join.anchor') HAVING COUNT(*)>1)",
+                "out_declaration_bindings",
+                "json_extract(o.body,'$.join.anchor')",
                 "duplicate declaration binding fact",
             ),
             (
-                "SELECT COUNT(*) FROM (SELECT 1 FROM out_call_bindings \
-                 GROUP BY provenance_id, json_extract(body,'$.join.anchor') HAVING COUNT(*)>1)",
+                "out_call_bindings",
+                "json_extract(o.body,'$.join.anchor')",
                 "duplicate call binding fact",
             ),
             (
-                "SELECT COUNT(*) FROM (SELECT 1 FROM out_type_relationships GROUP BY provenance_id, \
-                 json_extract(body,'$.kind'), json_extract(body,'$.source'), json_extract(body,'$.target') HAVING COUNT(*)>1)",
+                "out_type_relationships",
+                "json_extract(o.body,'$.kind'), json_extract(o.body,'$.source'), \
+                 json_extract(o.body,'$.target')",
                 "duplicate relationship fact",
             ),
+        ] {
+            let duplicate = conn
+                .query_row(
+                    &format!(
+                        "SELECT c.language, c.path, MIN(o.body) FROM {table} o \
+                         LEFT JOIN out_coverage c ON c.ord=o.doc \
+                         GROUP BY o.provenance_id, {identity} HAVING COUNT(*)>1 LIMIT 1"
+                    ),
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((language, path, fact)) = duplicate {
+                let at = format!(
+                    "{} document {}: {}",
+                    language.as_deref().unwrap_or("unknown"),
+                    path.as_deref().unwrap_or("unknown"),
+                    closure_fact(&fact)
+                );
+                return Err(closure_failure(message, Some(at)));
+            }
+        }
+        for (sql, message) in [
             (
                 "SELECT COUNT(*) FROM (SELECT 1 FROM out_symbols s JOIN out_provenance p \
                  ON p.id=s.provenance_id JOIN claims c ON c.claim_id=p.claim_id \
@@ -2642,7 +2724,7 @@ impl StagedJoin<'_> {
                 if message == DUPLICATE_SYMBOL_KEY {
                     return Err(ScipCaptureError::InvalidArtifact(message.into()).into());
                 }
-                anyhow::bail!(message);
+                return Err(closure_failure(message, None));
             }
         }
         let languages = self
@@ -2667,16 +2749,18 @@ impl StagedJoin<'_> {
             }
             total
         };
-        anyhow::ensure!(
-            count("SELECT COUNT(*) FROM out_coverage")? == requested,
-            "coverage count differs from the requested-language source count"
-        );
-        anyhow::ensure!(
-            count(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM out_coverage GROUP BY language, path HAVING COUNT(*)>1)"
-            )? == 0,
-            "duplicate coverage row"
-        );
+        if count("SELECT COUNT(*) FROM out_coverage")? != requested {
+            return Err(closure_failure(
+                "coverage count differs from the requested-language source count",
+                None,
+            ));
+        }
+        if count(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM out_coverage GROUP BY language, path HAVING COUNT(*)>1)",
+        )? != 0
+        {
+            return Err(closure_failure("duplicate coverage row", None));
+        }
         Ok(())
     }
 

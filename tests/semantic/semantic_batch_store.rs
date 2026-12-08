@@ -4456,6 +4456,183 @@ fn python_whole_document_module_definition_binds_nothing() {
     assert!(!join.targets.contains(&join.root));
 }
 
+/// #1603: a Python class redefined in one scope is one symbol in Pyrefly's output, its later
+/// definition a plain occurrence (textual's `tests/test_binding.py` defines `BrokenApp(App)`
+/// twice in one function). Both definitions name the same direct base, so the relationship
+/// claim `Broken# -> Base#` is the endpoint pair of two syntactic bases.
+fn redefined_class_world() -> (World, (PathBuf, String)) {
+    let source = "class Base:\n    pass\n\n\ndef test_redefined():\n    class Broken(Base):\n        pass\n\n    class Broken(Base):\n        pass\n";
+    let world =
+        world(|root| write_files(root, &[("app/__init__.py", ""), ("app/main.py", source)]));
+    let symbol = |name: &str| format!("scip-python python app 0 `app.main`/{name}");
+    let (base, test, broken) = (
+        symbol("Base#"),
+        symbol("test_redefined()."),
+        symbol("test_redefined().Broken#"),
+    );
+    let mut doc = DocSpec::new("app/main.py");
+    for (needle, nth, symbol, roles) in [
+        ("Base", 0, &base, 1),
+        ("test_redefined", 0, &test, 1),
+        ("Broken", 0, &broken, 1),
+        ("Base", 1, &base, 0),
+        // Pyrefly's redefinition: the same symbol, without the definition role.
+        ("Broken", 1, &broken, 0),
+        ("Base", 2, &base, 0),
+    ] {
+        doc = occ_at(doc, source, (needle, nth), None, symbol, roles);
+    }
+    let doc = doc
+        .symbol(&base, 7, &[])
+        .symbol(&test, 17, &[])
+        .symbol(&broken, 7, &[base.as_str()]);
+    let mut fixture = world.fixture().reference("pyrefly");
+    fixture.artifact("python", vec![doc]);
+    let descriptor = world.write(&fixture);
+    (world, descriptor)
+}
+
+/// #1603: the redefined class's relationship claim is one fact. The staged join, the memory
+/// rejoin and publication each derive exactly one `Extends` row, rather than failing closure
+/// with a duplicate relationship fact.
+#[test]
+fn python_class_redefined_in_one_scope_extends_its_base_once() {
+    use trellis::semantic_evidence::{RelationshipKind, TypeRelationship};
+    let (world, descriptor) = redefined_class_world();
+    let extends = |relationships: &[TypeRelationship]| {
+        relationships
+            .iter()
+            .filter(|r| r.kind == RelationshipKind::Extends)
+            .count()
+    };
+    let (mut admitted, _, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    let staged = testing::staged_publication(&mut admitted).unwrap();
+    assert_eq!(extends(&staged.type_relationships), 1);
+    drop(admitted);
+    let memory = world
+        .memory_rejoin(&descriptor, DestinationMutations::default())
+        .unwrap()
+        .publication;
+    assert_eq!(extends(&memory.type_relationships), 1);
+    let (pin, admitted, _) = world.publish(&descriptor).unwrap();
+    drop(admitted);
+    let published = world.store.semantic_at(pin).unwrap();
+    assert_published_matches_staged(&published, &staged);
+}
+
+/// Duplicates the first staged type relationship, as a join that emitted one fact twice would.
+const DUPLICATE_RELATIONSHIP: &str = "INSERT INTO out_type_relationships SELECT \
+     (SELECT MAX(ord)+1 FROM out_type_relationships), doc, provenance_id, body \
+     FROM out_type_relationships WHERE ord=(SELECT MIN(ord) FROM out_type_relationships)";
+
+/// #1603: a publication closure check that fails is typed, `index_failed: <check>`, never an
+/// internal error. The error holds only the closed check; the offending document and fact go
+/// to the `closure_failure` log line.
+#[test]
+fn duplicate_relationship_fact_fails_closure_typed_naming_its_document() {
+    let (world, descriptor) = redefined_class_world();
+    testing::take_closure_failure_lines();
+    testing::before_join_closure(|conn| {
+        assert_eq!(conn.execute(DUPLICATE_RELATIONSHIP, []).unwrap(), 1);
+    });
+    let error = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(
+        testing::semantic_import_stored_failure(&error),
+        "index_failed: duplicate relationship fact"
+    );
+    let cause = format!("{error:#}");
+    assert!(!cause.contains("app/main.py"), "{cause}");
+    let lines = testing::take_closure_failure_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "index-phase closure_failure=duplicate relationship fact at=python document app/main.py: {"
+        ) && lines[0].contains("\"extends\""),
+        "{lines:?}"
+    );
+}
+
+/// #1603: the catch-up continuation's closure is typed too, and what it settles stores only
+/// the closed check. A failed continuation leaves the producer's coverage `failed` with an
+/// unavailable diagnostic; that diagnostic holds `index_failed: <check>` and never the document
+/// or fact, which only the log line names.
+#[test]
+fn continuation_closure_failures_are_typed_and_store_no_document() {
+    for (edit, check, at) in [
+        (
+            DUPLICATE_RELATIONSHIP,
+            "duplicate relationship fact",
+            "python document app/main.py: {",
+        ),
+        (
+            "INSERT INTO out_coverage SELECT (SELECT MAX(ord)+1 FROM out_coverage), language, path, \
+             body, NULL FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
+            "duplicate coverage row",
+            "python document app/",
+        ),
+        (
+            "INSERT INTO out_coverage SELECT (SELECT MAX(ord)+1 FROM out_coverage), language, \
+             'app/unselected.py', body, NULL FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
+            "coverage on an unselected document",
+            "python document app/unselected.py",
+        ),
+    ] {
+        let (world, descriptor) = redefined_class_world();
+        world.publish(&descriptor).unwrap();
+        write_files(&world.root, &[("app/other.py", "def other():\n    pass\n")]);
+        testing::take_closure_failure_lines();
+        // The FULL rejoin runs the continuation's closure over every document; a witnessed
+        // one copies the unchanged `app/main.py` without it.
+        world
+            .store
+            .update_semantic_test_hooks_for_tests(|hooks| hooks.force_full_rejoin = true);
+        testing::before_join_closure(move |conn| {
+            assert_eq!(conn.execute(edit, []).unwrap(), 1, "{edit}");
+        });
+        world.republish_with_rejoin();
+        let diagnostics: Vec<String> = world
+            .db()
+            .prepare(
+                "SELECT diagnostic FROM semantic_coverage WHERE revision_id=?1 \
+                 AND diagnostic IS NOT NULL",
+            )
+            .unwrap()
+            .query_map([world.head_key()], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!diagnostics.is_empty(), "{check}");
+        for diagnostic in &diagnostics {
+            assert_eq!(
+                diagnostic,
+                &format!("selected raw capture unavailable: index_failed: {check}"),
+                "{check}"
+            );
+        }
+        let lines = testing::take_closure_failure_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .starts_with(&format!("index-phase closure_failure={check} at={at}"))),
+            "{check}: {lines:?}"
+        );
+    }
+}
+
 /// Anchors `doc` with an occurrence of `len` bytes at `delta` into the first `anchor` in `source`.
 fn occ_in(
     doc: DocSpec,
