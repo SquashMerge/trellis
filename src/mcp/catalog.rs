@@ -1,9 +1,11 @@
 //! Closed, ordered protocol-only MCP catalog. No store-derived schemas or remote references.
 //!
-//! `tests/fixtures/mcp/catalog.json` is the reviewed golden of `entries()`. After a catalog
-//! change, or to settle a merge conflict in it, run `tools/bless-mcp-fixtures`: it sets
-//! `TRELLIS_BLESS_MCP_CATALOG=1` for `exact_full_catalog_and_bounds`, which rewrites the
-//! fixture from `entries()` (pretty-printed, keys sorted, trailing newline). Review the diff.
+//! `tests/fixtures/mcp/catalog.json` is the reviewed golden of `entries()`, the full schemas,
+//! and `tests/fixtures/mcp/catalog-envelope.json` of the default advertised catalog (#1590).
+//! After a catalog change, or to settle a merge conflict in them, run
+//! `tools/bless-mcp-fixtures`: it sets `TRELLIS_BLESS_MCP_CATALOG=1` for
+//! `exact_full_catalog_and_bounds`, which rewrites both fixtures (pretty-printed, keys sorted,
+//! trailing newline). Review the diff.
 use serde_json::{Value, json};
 
 /// Keep the full catalog in this module; the separately reviewed fixture checks the exact value.
@@ -53,11 +55,32 @@ pub fn initialize() -> Value {
     json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},
         "serverInfo":{"name":"trellis","version":VERSION}})
 }
-pub fn list(modern: bool) -> Value {
+/// Which output schemas `tools/list` advertises (#1590, owner ruling 2026-12-07).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputSchemas {
+    /// Each tool's small, open envelope (`output_envelope`), the default: code-mode clients
+    /// turn output schemas into types the model reads.
+    #[default]
+    Envelope,
+    /// The full, closed schemas of `entries()`: `trellis mcp --full-output-schemas`.
+    Full,
+}
+/// The catalog as `tools/list` advertises it. Only `outputSchema` differs between the two.
+pub fn advertised(schemas: OutputSchemas) -> Vec<Value> {
+    let mut entries = entries();
+    if schemas == OutputSchemas::Envelope {
+        for entry in &mut entries {
+            entry["outputSchema"] = super::output_envelope::envelope(&entry["outputSchema"]);
+        }
+    }
+    entries
+}
+pub fn list(modern: bool, schemas: OutputSchemas) -> Value {
+    let tools = advertised(schemas);
     if modern {
-        json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":entries()})
+        json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
     } else {
-        json!({"tools":entries()})
+        json!({"tools":tools})
     }
 }
 #[cfg(test)]
@@ -160,19 +183,28 @@ mod tests {
 
     #[test]
     fn exact_full_catalog_and_bounds() {
-        let golden: Value = if std::env::var_os("TRELLIS_BLESS_MCP_CATALOG").is_some() {
+        let bless = std::env::var_os("TRELLIS_BLESS_MCP_CATALOG").is_some();
+        let golden = |schemas: OutputSchemas, file: &str, fixture: &str| -> Value {
+            if !bless {
+                return serde_json::from_str(fixture).unwrap();
+            }
             // serde_json's map keeps keys sorted, so the blessed bytes are deterministic.
-            let golden = Value::Array(entries());
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/mcp/catalog.json"
-            );
+            let golden = Value::Array(advertised(schemas));
+            let path = format!("{}/tests/fixtures/mcp/{file}", env!("CARGO_MANIFEST_DIR"));
             std::fs::write(path, serde_json::to_string_pretty(&golden).unwrap() + "\n").unwrap();
             golden
-        } else {
-            serde_json::from_str(include_str!("../../tests/fixtures/mcp/catalog.json")).unwrap()
         };
-        assert_eq!(entries(), golden.as_array().unwrap().to_vec());
+        let full = golden(
+            OutputSchemas::Full,
+            "catalog.json",
+            include_str!("../../tests/fixtures/mcp/catalog.json"),
+        );
+        let envelope = golden(
+            OutputSchemas::Envelope,
+            "catalog-envelope.json",
+            include_str!("../../tests/fixtures/mcp/catalog-envelope.json"),
+        );
+        assert_eq!(entries(), full.as_array().unwrap().to_vec());
         assert_eq!(
             NAMES.map(str::to_owned).to_vec(),
             entries()
@@ -180,25 +212,41 @@ mod tests {
                 .map(|e| e["name"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         );
-        for modern in [false, true] {
-            let result = list(modern);
-            assert_eq!(result["tools"], golden);
-            assert_eq!(result.get("resultType").is_some(), modern);
-            for id in [
-                json!("\u{0000}".repeat(42) + "aa"),
-                json!(9007199254740991_i64),
-                json!(-9007199254740991_i64),
-            ] {
-                let mut wire = Vec::new();
-                write_relayed_capped(
-                    &mut wire,
-                    None,
-                    &json!({"jsonrpc":"2.0","id":id,"result":result}),
-                    CATALOG_BYTES,
-                )
-                .unwrap();
-                assert!(wire.len() <= CATALOG_BYTES);
-                assert_eq!(wire.last(), Some(&b'\n'));
+        // #1590: the default catalog differs from the full one only in each `outputSchema`.
+        for (full, envelope) in full
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(envelope.as_array().unwrap())
+        {
+            let mut same = envelope.clone();
+            same["outputSchema"] = full["outputSchema"].clone();
+            assert_eq!(&same, full);
+        }
+        for (schemas, golden) in [
+            (OutputSchemas::Envelope, &envelope),
+            (OutputSchemas::Full, &full),
+        ] {
+            for modern in [false, true] {
+                let result = list(modern, schemas);
+                assert_eq!(&result["tools"], golden);
+                assert_eq!(result.get("resultType").is_some(), modern);
+                for id in [
+                    json!("\u{0000}".repeat(42) + "aa"),
+                    json!(9007199254740991_i64),
+                    json!(-9007199254740991_i64),
+                ] {
+                    let mut wire = Vec::new();
+                    write_relayed_capped(
+                        &mut wire,
+                        None,
+                        &json!({"jsonrpc":"2.0","id":id,"result":result}),
+                        CATALOG_BYTES,
+                    )
+                    .unwrap();
+                    assert!(wire.len() <= CATALOG_BYTES);
+                    assert_eq!(wire.last(), Some(&b'\n'));
+                }
             }
         }
         // #1437: the version is the package's, and only modern discovery declares the
@@ -228,21 +276,13 @@ mod tests {
     /// `tools/list` must fit its own catalog cap with room to spare (#165): a
     /// new tool or schema change that eats the headroom fails here, not on the wire.
     /// #1376 (owner ruling 2026-12-03): the budget is 253,952 bytes, 8 KiB under the cap;
-    /// it was the 16,384-byte named headroom (#1455).
+    /// it was the 16,384-byte named headroom (#1455). It bounds the larger catalog, the full
+    /// schemas that `--full-output-schemas` advertises (#1590).
     #[test]
     fn catalog_frame_keeps_named_headroom() {
         const HEADROOM: usize = 8_192;
-        // The largest admitted string ID is 256 bytes as a JSON token.
-        let id = json!("\u{0000}".repeat(42) + "aa");
         for modern in [false, true] {
-            let mut wire = Vec::new();
-            write_relayed_capped(
-                &mut wire,
-                None,
-                &json!({"jsonrpc":"2.0","id":id,"result":list(modern)}),
-                CATALOG_BYTES,
-            )
-            .unwrap();
+            let wire = largest_frame(modern, OutputSchemas::Full);
             assert!(
                 wire.len() <= CATALOG_BYTES - HEADROOM,
                 "tools/list frame is {} bytes; the catalog budget is {} (catalog cap {} minus {HEADROOM} headroom)",
@@ -252,10 +292,56 @@ mod tests {
             );
         }
     }
+    /// `tools/list` with the largest admitted string ID, 256 bytes as a JSON token.
+    fn largest_frame(modern: bool, schemas: OutputSchemas) -> Vec<u8> {
+        let id = json!("\u{0000}".repeat(42) + "aa");
+        let mut wire = Vec::new();
+        write_relayed_capped(
+            &mut wire,
+            None,
+            &json!({"jsonrpc":"2.0","id":id,"result":list(modern, schemas)}),
+            CATALOG_BYTES,
+        )
+        .unwrap();
+        wire
+    }
+    /// #1590 (owner ruling 2026-12-07): code-mode clients put each advertised entry in model
+    /// context, output schema included. Each default entry (name, description, annotations,
+    /// input schema and envelope) is at most 4 KiB. `trellis_rules_explain` gets 6 KiB: its
+    /// input schema, which #1590 leaves unchanged, is 3,966 bytes on its own. The default
+    /// frame is at most 64 KiB, a quarter of the unchanged 262,144-byte `CATALOG_BYTES`.
+    #[test]
+    fn advertised_entries_keep_the_per_entry_budget() {
+        const ENTRY: usize = 4_096;
+        const RULES_EXPLAIN: usize = 6_144;
+        const FRAME: usize = 65_536;
+        for entry in advertised(OutputSchemas::Envelope) {
+            let bytes = serde_json::to_vec(&entry).unwrap().len();
+            let budget = if entry["name"] == "trellis_rules_explain" {
+                RULES_EXPLAIN
+            } else {
+                ENTRY
+            };
+            assert!(
+                bytes <= budget,
+                "{} is {bytes} bytes; its entry budget is {budget}",
+                entry["name"]
+            );
+        }
+        for modern in [false, true] {
+            let wire = largest_frame(modern, OutputSchemas::Envelope);
+            assert!(
+                wire.len() <= FRAME,
+                "default tools/list frame is {} bytes; its budget is {FRAME}",
+                wire.len()
+            );
+        }
+        assert_eq!(CATALOG_BYTES, 262_144);
+    }
     /// The catalog's frame budget is the headroom above (#1455 and #1376, owner rulings
-    /// 2026-12-01 and 2026-12-03, which retired the tighter #836 and #851 limits): models see
-    /// each tool's name, description and input schema, not its output schema, so output bytes
-    /// are bounded as transport only. Every schema stays self-contained.
+    /// 2026-12-01 and 2026-12-03, which retired the tighter #836 and #851 limits). #1590
+    /// keeps the full schemas out of model context by default; they're bounded here as
+    /// transport. Every schema stays self-contained.
     #[test]
     fn catalog_schemas_stay_self_contained() {
         // Every schema is self-contained: MCP clients compile each tool's schema on its
@@ -674,15 +760,18 @@ mod tests {
             .collect();
         assert_eq!(actual, golden, "failure bytes changed");
         let mut rows = Vec::new();
-        for tool in entries() {
+        // #1590: each failure validates against the full schema and the advertised envelope.
+        for (tool, advertised) in entries().iter().zip(advertised(OutputSchemas::Envelope)) {
             let name = tool["name"].as_str().unwrap();
             for (tools, envelope) in &samples {
                 if tools.contains(&name) {
-                    rows.push(json!({"name":name,"schema":tool["outputSchema"],"value":envelope}));
+                    for schema in [&tool["outputSchema"], &advertised["outputSchema"]] {
+                        rows.push(json!({"name":name,"schema":schema,"value":envelope}));
+                    }
                 }
             }
         }
-        assert!(rows.len() > 13 * 11);
+        assert!(rows.len() > 2 * 13 * 11);
         let script = r#"const {createRequire} = require('node:module');
           const req = createRequire(process.cwd() + '/tests/mcp/package.json');
           const {AjvJsonSchemaValidator} = req('@modelcontextprotocol/sdk/validation/ajv');
