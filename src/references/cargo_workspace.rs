@@ -1356,7 +1356,12 @@ impl Workspace {
 
     /// New cross-workspace names with multiple independently proved library targets.
     /// Slice-1 bindings, including a binary's own library, keep precedence.
-    pub(super) fn extern_conflicts(&self, source_set: &str, from: &CrateRoot) -> BTreeSet<String> {
+    pub(super) fn extern_conflicts(
+        &self,
+        source_set: &str,
+        from: &CrateRoot,
+        declared_external: impl Fn(&str) -> bool,
+    ) -> BTreeSet<String> {
         let Some(set) = self.sets.get(source_set) else {
             return BTreeSet::new();
         };
@@ -1367,6 +1372,7 @@ impl Workspace {
             .filter_map(|(name, targets)| {
                 if member.bindings.contains_key(name)
                     || (!from.library && name == &member.crate_name)
+                    || declared_external(name)
                 {
                     return None;
                 }
@@ -1394,6 +1400,7 @@ impl Workspace {
         &self,
         source_set: &str,
         from: &CrateRoot,
+        declared_external: impl Fn(&str) -> bool,
     ) -> Vec<(String, Option<&str>)> {
         let Some(set) = self.sets.get(source_set) else {
             return Vec::new();
@@ -1416,10 +1423,10 @@ impl Workspace {
             externs.push((member.crate_name.clone(), library(from.member)));
         }
         // Select new names only after independent slice-1 bindings (including a
-        // binary's own library) are fixed. Newly admitted entries never create
+        // binary's own library) and declared external bindings are fixed. New entries never create
         // placeholders that can suppress another candidate in this group.
         for (name, targets) in &member.cross_bindings {
-            if externs.iter().any(|(existing, _)| existing == name) {
+            if externs.iter().any(|(existing, _)| existing == name) || declared_external(name) {
                 continue;
             }
             let proved_library =
@@ -1632,7 +1639,7 @@ mod tests {
             .unwrap()
             .clone();
         assert!(!app.library);
-        let externs: BTreeMap<_, _> = ws.externs("s", &app).into_iter().collect();
+        let externs: BTreeMap<_, _> = ws.externs("s", &app, |_| false).into_iter().collect();
         assert_eq!(
             externs,
             BTreeMap::from([
@@ -1663,7 +1670,7 @@ mod tests {
         ]);
         let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
         assert_eq!(
-            ws.externs("s", &app),
+            ws.externs("s", &app, |_| false),
             vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"))]
         );
         // `workspace = false`, which Cargo rejects, and an entry that itself says
@@ -1681,7 +1688,7 @@ mod tests {
         ]);
         let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
         assert_eq!(
-            ws.externs("s", &app),
+            ws.externs("s", &app, |_| false),
             vec![("nested".to_owned(), None), ("off".to_owned(), None)]
         );
     }
@@ -1718,11 +1725,11 @@ mod tests {
         let main = ws.crate_root("s", "src/main.rs").unwrap().clone();
         assert!(!main.library);
         assert_eq!(
-            ws.externs("s", &main),
+            ws.externs("s", &main, |_| false),
             vec![("my_tool".to_owned(), Some("src/lib.rs"))]
         );
         let lib = ws.crate_root("s", "src/lib.rs").unwrap().clone();
-        assert!(ws.externs("s", &lib).is_empty());
+        assert!(ws.externs("s", &lib, |_| false).is_empty());
         let ws = workspace(&[(
             "Cargo.toml",
             "[package]\nname = 'my-tool'\nautobins = false\n[[bin]]\nname = 'stub'\npath = 'src/bin/stub.rs'\n",
@@ -1786,7 +1793,10 @@ mod tests {
             ("d/Cargo.toml", "[package]\nname = 'd'\n"),
         ]);
         let a = ws.crate_root("s", "a/src/lib.rs").unwrap().clone();
-        assert_eq!(ws.externs("s", &a), vec![("dup".to_owned(), None)]);
+        assert_eq!(
+            ws.externs("s", &a, |_| false),
+            vec![("dup".to_owned(), None)]
+        );
         assert!(ws.crate_root("s", "d/src/lib.rs").is_none());
     }
 

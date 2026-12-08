@@ -56,7 +56,12 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
             continue;
         };
         let externs: Vec<String> = workspace
-            .externs(&source_set, root)
+            .externs(&source_set, root, |name| {
+                matches!(
+                    packages.binding(&source_set, path, name),
+                    Some(external::RustBinding::Package(package)) if !package.identity.standard_library
+                )
+            })
             .into_iter()
             .map(|(name, library)| format!("{name}={}", library.unwrap_or("?")))
             .collect();
@@ -306,6 +311,52 @@ fn new_cross_workspace_names_are_grouped_by_crate_name() {
             assert_eq!(lines, previous);
         }
         previous = Some(lines);
+    }
+}
+
+#[test]
+fn declared_external_name_survives_cross_workspace_candidates() {
+    let a = package("local-a", "2021", "[workspace]\n[lib]\nname = \"serde\"\n");
+    let b = package("local-b", "2021", "[workspace]\n[lib]\nname = \"serde\"\n");
+    for external in [
+        "serde = \"1\"",
+        "serde = { git = \"https://example.com/serde\" }",
+    ] {
+        for second in ["", "local-b = { path = \"b\" }\n"] {
+            let outer = package(
+                "outer",
+                "2021",
+                &format!("[dependencies]\n{external}\nlocal-a = {{ path = \"a\" }}\n{second}"),
+            );
+            let lines = describe(&[
+                ("Cargo.toml", &outer),
+                ("src/lib.rs", "use serde::Serialize;\n"),
+                ("a/Cargo.toml", &a),
+                ("a/src/lib.rs", "pub trait Serialize {}\n"),
+                ("b/Cargo.toml", &b),
+                ("b/src/lib.rs", "pub trait Serialize {}\n"),
+            ]);
+            for expected in [
+                "root src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+                "edge src/lib.rs -> package serde [serde::Serialize]",
+                "edge src/lib.rs -> a/src/lib.rs [local-a]",
+            ] {
+                assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
+            }
+            assert_eq!(
+                lines
+                    .iter()
+                    .any(|line| line == "edge src/lib.rs -> b/src/lib.rs [local-b]"),
+                !second.is_empty(),
+                "{lines:#?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("unknown src/lib.rs [serde::Serialize]")),
+                "{lines:#?}"
+            );
+        }
     }
 }
 

@@ -522,7 +522,7 @@ impl RustResolver<'_> {
     ) -> Result<()> {
         self.link_module_edges(docs, documents, edges, check)?;
         self.assign_parents(edges, check)?;
-        self.mark_roots(docs, documents, workspace, edges, check)?;
+        self.mark_roots(docs, documents, workspace, packages, edges, check)?;
         self.keep_lost_owners_unknown(docs, has_error, edges, check)?;
         self.prove_known_macros(docs, packages, check)?;
         self.build_scope_indexes(check)
@@ -645,6 +645,7 @@ impl RustResolver<'_> {
         docs: &[&DocumentInput],
         documents: &BTreeMap<DocumentKey, usize>,
         workspace: &super::cargo_workspace::Workspace,
+        packages: &external::RustPackages,
         edges: &[ModuleEdge],
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
@@ -656,7 +657,7 @@ impl RustResolver<'_> {
             if crate_root(workspace, docs[document]).is_none() {
                 continue;
             }
-            self.bind_externs(documents, workspace, key, scope, check)?;
+            self.bind_externs(documents, workspace, packages, key, scope, check)?;
             self.reach_from_root(scope, edges, check)?;
         }
         Ok(())
@@ -666,13 +667,22 @@ impl RustResolver<'_> {
         &mut self,
         documents: &BTreeMap<DocumentKey, usize>,
         workspace: &super::cargo_workspace::Workspace,
+        packages: &external::RustPackages,
         key: &DocumentKey,
         scope: usize,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         if let Some(root) = workspace.crate_root(&key.source_set_id, &key.path) {
+            // #1265 declarations predate these cross-workspace bindings. The
+            // implicit standard library fallback is not a declaration.
+            let declared_external = |name: &str| {
+                matches!(
+                    packages.binding(&key.source_set_id, &key.path, name),
+                    Some(external::RustBinding::Package(package)) if !package.identity.standard_library
+                )
+            };
             let mut externs = BTreeMap::new();
-            for (name, library) in workspace.externs(&key.source_set_id, root) {
+            for (name, library) in workspace.externs(&key.source_set_id, root, declared_external) {
                 self.step(check)?;
                 let library = library.and_then(|path| {
                     let document = documents.get(&DocumentKey {
@@ -685,8 +695,10 @@ impl RustResolver<'_> {
                 externs.insert(name, library);
             }
             self.externs.insert(scope, externs);
-            self.extern_conflicts
-                .insert(scope, workspace.extern_conflicts(&key.source_set_id, root));
+            self.extern_conflicts.insert(
+                scope,
+                workspace.extern_conflicts(&key.source_set_id, root, declared_external),
+            );
             if workspace.uniform_paths(&key.source_set_id, &key.path) {
                 self.uniform.insert(scope);
             }
