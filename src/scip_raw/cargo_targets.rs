@@ -172,7 +172,8 @@ impl CargoTargetsBuilder {
                 poisoned.insert(package);
                 continue;
             };
-            match package_targets(&manifest.dir, table, &documents) {
+            let workspace = workspace_edition(&self.manifests, &manifest.dir);
+            match package_targets(&manifest.dir, table, &documents, workspace) {
                 Some(found) => targets.extend(found.into_iter().map(|t| (package, t))),
                 None => {
                     poisoned.insert(package);
@@ -374,7 +375,11 @@ const DISCOVERY_KINDS: [(&str, &str, &str, &str); 4] = [
 ];
 
 impl TargetDiscovery {
-    fn new(manifest: &Manifest, files: &BTreeMap<String, FileModules>) -> Option<Self> {
+    fn new(
+        manifest: &Manifest,
+        files: &BTreeMap<String, FileModules>,
+        workspace_edition: Option<&str>,
+    ) -> Option<Self> {
         let table = manifest.table.as_ref()?;
         let package = table.get("package")?.as_table()?;
         let name = package.get("name")?.as_str()?.to_owned();
@@ -382,11 +387,7 @@ impl TargetDiscovery {
             .get("version")
             .and_then(toml::Value::as_str)
             .map(str::to_owned);
-        let edition_2015 = match package.get("edition") {
-            None => Some(true),
-            Some(toml::Value::String(edition)) => Some(edition == "2015"),
-            _ => None,
-        };
+        let edition_2015 = edition_2015(package, workspace_edition);
         let mut found = vec![];
         let mut push = |kind: &str, root: String| {
             found.push(CargoTarget {
@@ -620,7 +621,8 @@ impl CargoTargetsContinuation {
                 self.package += 1;
                 return None;
             }
-            self.discovery = TargetDiscovery::new(manifest, &self.files);
+            let workspace = workspace_edition(&self.manifests, &manifest.dir);
+            self.discovery = TargetDiscovery::new(manifest, &self.files, workspace);
             if self.discovery.is_none() {
                 self.poisoned.insert(self.package);
                 self.package += 1;
@@ -811,6 +813,45 @@ impl CargoTargetsContinuation {
     }
 }
 
+/// Whether a package is edition 2015, `None` when that can't be read exactly. An
+/// `edition.workspace = true` takes the workspace's `[workspace.package] edition` (#1610).
+fn edition_2015(package: &toml::Table, workspace_edition: Option<&str>) -> Option<bool> {
+    match package.get("edition") {
+        None => Some(true),
+        Some(toml::Value::String(edition)) => Some(edition == "2015"),
+        Some(toml::Value::Table(inherit))
+            if inherit.len() == 1
+                && inherit.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+        {
+            workspace_edition.map(|edition| edition == "2015")
+        }
+        Some(_) => None,
+    }
+}
+
+/// The `[workspace.package] edition` a package at `dir` inherits: that of the nearest
+/// retained manifest at or above `dir` with a `[workspace]` table, as Cargo finds its
+/// workspace root. `None` when the package names its workspace with `package.workspace`,
+/// when that manifest isn't readable, or when it states no edition.
+fn workspace_edition<'m>(manifests: &'m [Manifest], dir: &str) -> Option<&'m str> {
+    let own = manifests.iter().find(|manifest| manifest.dir == dir)?;
+    let package = own.table.as_ref()?.get("package")?.as_table()?;
+    if package.contains_key("workspace") {
+        return None;
+    }
+    let mut at = Some(dir);
+    while let Some(current) = at {
+        if let Some(manifest) = manifests.iter().find(|manifest| manifest.dir == current) {
+            let table = manifest.table.as_ref()?;
+            if let Some(workspace) = table.get("workspace") {
+                return workspace.get("package")?.get("edition")?.as_str();
+            }
+        }
+        at = (!current.is_empty()).then(|| parent(current));
+    }
+    None
+}
+
 /// `dir/path`, normalized; `None` when it leaves the workspace or is not a document path.
 fn join(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') {
@@ -850,6 +891,7 @@ fn package_targets(
     dir: &str,
     manifest: &toml::Table,
     documents: &BTreeSet<&str>,
+    workspace_edition: Option<&str>,
 ) -> Option<Vec<CargoTarget>> {
     let Some(package) = manifest.get("package") else {
         // A virtual (workspace-only) manifest declares no target.
@@ -861,12 +903,7 @@ fn package_targets(
         .get("version")
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
-    let edition_2015 = match package.get("edition") {
-        None => Some(true),
-        Some(toml::Value::String(edition)) => Some(edition == "2015"),
-        // Inherited from the workspace: unknown here.
-        Some(_) => None,
-    };
+    let edition_2015 = edition_2015(package, workspace_edition);
     let exists = |path: &str| documents.contains(path);
     let at = |relative: &str| join(dir, relative);
     // One entry per Cargo target, never deduplicated: two targets on one crate root (Cargo
@@ -1023,7 +1060,7 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                                 modules.uncertain = true;
                             }
                             let mut nested = inline.clone();
-                            nested.push(name.to_owned());
+                            nested.push(unraw(name).to_owned());
                             pending.push((body, Some(nested)));
                         }
                         (Some(body), None) => pending.push((body, None)),
@@ -1032,9 +1069,10 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                                 inline: inline.clone(),
                                 path,
                             },
+                            // rustc looks `mod r#name;` up as `name.rs` (#1610).
                             None => ModRef::Conventional {
                                 inline: inline.clone(),
-                                name: name.to_owned(),
+                                name: unraw(name).to_owned(),
                             },
                         }),
                         // A file module declared in a block.
@@ -1062,6 +1100,11 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
         }
     }
     Some(modules)
+}
+
+/// A module name as rustc looks its file up: a raw identifier without its `r#`.
+fn unraw(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
 }
 
 /// Whether a macro invocation's tokens, string literals aside, hold `mod <name>;`.
@@ -1597,5 +1640,117 @@ mod tests {
             owned("test", "crates/a/tests/t.rs")
         );
         assert_eq!(of(&targets, "src/lib.rs"), None);
+    }
+
+    /// #1610: rustc looks `mod r#name;` up as `name.rs`, so a raw identifier keeps the target.
+    #[test]
+    fn a_raw_identifier_module_is_found_without_its_prefix() {
+        let targets = targets(
+            &[("Cargo.toml", PACKAGE)],
+            &[
+                ("src/lib.rs", "mod r#await;\nmod r#if { mod r#try; }\n"),
+                ("src/await.rs", ""),
+                ("src/if/try.rs", ""),
+                ("tests/t.rs", ""),
+            ],
+        );
+        assert_eq!(of(&targets, "src/lib.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "src/await.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "src/if/try.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "tests/t.rs"), owned("test", "tests/t.rs"));
+    }
+
+    /// #1610: `edition.workspace = true` takes the workspace's edition, so an explicit
+    /// `[[bench]]` keeps auto-discovered benches from edition 2018 on and stops them on 2015.
+    /// A package naming its workspace by path, or a workspace without an edition, stays
+    /// unknown, so the package has no targets.
+    #[test]
+    fn an_inherited_edition_is_read_from_the_workspace() {
+        let member = "[package]\nname = \"a\"\nedition.workspace = true\n\
+                      [[bench]]\nname = \"full\"\nharness = false\n";
+        let files = [
+            ("crates/a/src/lib.rs", ""),
+            ("crates/a/benches/full.rs", ""),
+            ("crates/a/benches/auto.rs", ""),
+            ("crates/a/tests/t.rs", ""),
+        ];
+        for (edition, auto) in [
+            ("2024", owned("bench", "crates/a/benches/auto.rs")),
+            ("2015", None),
+        ] {
+            let root = format!(
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"{edition}\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("crates/a/Cargo.toml", member)],
+                &files,
+            );
+            assert_eq!(
+                of(&targets, "crates/a/src/lib.rs"),
+                owned("lib", "crates/a/src/lib.rs")
+            );
+            assert_eq!(
+                of(&targets, "crates/a/benches/full.rs"),
+                owned("bench", "crates/a/benches/full.rs")
+            );
+            assert_eq!(of(&targets, "crates/a/benches/auto.rs"), auto);
+            assert_eq!(
+                of(&targets, "crates/a/tests/t.rs"),
+                owned("test", "crates/a/tests/t.rs")
+            );
+        }
+        let by_path = member.replace(
+            "edition.workspace",
+            "workspace = \"../..\"\nedition.workspace",
+        );
+        for (root, member) in [
+            ("[workspace]\nmembers = [\"crates/a\"]\n", member.to_owned()),
+            (
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                by_path,
+            ),
+        ] {
+            let targets = targets(
+                &[("Cargo.toml", root), ("crates/a/Cargo.toml", &member)],
+                &files,
+            );
+            assert_eq!(of(&targets, "crates/a/src/lib.rs"), None);
+        }
+    }
+
+    /// #1610, the shape that left boa's `crate/` keys shared: a workspace member inheriting
+    /// its edition, with an explicit `[[bench]]` and a raw-identifier module, gets a target
+    /// for its library, module, integration test and bench, each with its own crate root.
+    #[test]
+    fn a_bench_package_with_an_inherited_edition_and_a_raw_module_gets_its_targets() {
+        let root = "[workspace]\nmembers = [\"core/engine\"]\n\
+                    [workspace.package]\nedition = \"2024\"\nversion = \"1.0.0-dev\"\n";
+        let engine = "[package]\nname = \"engine\"\nversion.workspace = true\n\
+                      edition.workspace = true\n[[bench]]\nname = \"full\"\nharness = false\n";
+        let targets = targets(
+            &[("Cargo.toml", root), ("core/engine/Cargo.toml", engine)],
+            &[
+                ("core/engine/src/lib.rs", "pub mod r#await;\n"),
+                ("core/engine/src/await.rs", "pub fn f() {}\n"),
+                ("core/engine/tests/module.rs", "#[test]\nfn t() {}\n"),
+                ("core/engine/benches/full.rs", "fn main() {}\n"),
+            ],
+        );
+        let lib = owned("lib", "core/engine/src/lib.rs");
+        assert_eq!(of(&targets, "core/engine/src/lib.rs"), lib);
+        assert_eq!(of(&targets, "core/engine/src/await.rs"), lib);
+        assert_eq!(
+            of(&targets, "core/engine/tests/module.rs"),
+            owned("test", "core/engine/tests/module.rs")
+        );
+        assert_eq!(
+            of(&targets, "core/engine/benches/full.rs"),
+            owned("bench", "core/engine/benches/full.rs")
+        );
+        let target = targets.target_of("core/engine/src/lib.rs").unwrap();
+        assert_eq!(
+            (target.package.as_str(), target.version.as_deref()),
+            ("engine", None)
+        );
     }
 }
