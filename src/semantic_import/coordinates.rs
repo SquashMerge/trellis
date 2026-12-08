@@ -241,6 +241,18 @@ pub(super) struct InventoryIndex<'a> {
     pub(super) excluded_languages: BTreeSet<String>,
 }
 
+/// Folds one more stated SCIP kind of a document's symbol into the kind stated so far (#1602).
+/// `0` (unspecified) states nothing, so a concrete kind beside it stands; two different
+/// concrete kinds prove none (`None`), and that conflict stays whatever follows.
+pub(super) fn fold_kind(stated: Option<i64>, kind: Option<i64>) -> Option<i64> {
+    match (stated, kind) {
+        (Some(0), kind) => kind,
+        (Some(stated), Some(0)) => Some(stated),
+        (Some(stated), Some(kind)) if stated == kind => Some(stated),
+        _ => None,
+    }
+}
+
 /// The symbol information claims that define a key their artifact shares (#1602): more than
 /// one claim of the artifact defines the key in its namespace (a local symbol's document, a
 /// Cargo target's crate root, or none), or the artifact gives the symbol a global key and any
@@ -334,11 +346,7 @@ impl<'a> InventoryIndex<'a> {
                             claim.envelope.relative_path.clone(),
                             symbol.to_owned(),
                         ))
-                        .and_modify(|stated| {
-                            if *stated != kind {
-                                *stated = None;
-                            }
-                        })
+                        .and_modify(|stated| *stated = fold_kind(*stated, kind))
                         .or_insert(kind);
                 } else if claim.envelope.record_kind == "occurrence"
                     && claim.envelope.raw["symbolRoles"]
@@ -413,4 +421,28 @@ pub(super) fn document_coordinates<'c>(
         );
     }
     Ok(maps)
+}
+
+#[cfg(test)]
+mod fold_kind_tests {
+    use super::fold_kind;
+
+    /// #1602: `0` is unspecified, so it never conflicts and a concrete kind beside it stands;
+    /// two different concrete kinds conflict, and a conflict stays one.
+    #[test]
+    fn an_unspecified_kind_is_neutral_and_a_concrete_conflict_sticks() {
+        let fold = |kinds: &[i64]| {
+            kinds[1..].iter().fold(Some(kinds[0]), |stated, kind| {
+                fold_kind(stated, Some(*kind))
+            })
+        };
+        assert_eq!(fold(&[0, 0]), Some(0));
+        assert_eq!(fold(&[0, 7]), Some(7));
+        assert_eq!(fold(&[7, 0]), Some(7));
+        assert_eq!(fold(&[7, 0, 7]), Some(7));
+        assert_eq!(fold(&[7, 26]), None);
+        assert_eq!(fold(&[7, 26, 7]), None);
+        assert_eq!(fold(&[7, 26, 0]), None);
+        assert_eq!(fold(&[0, 7, 26]), None);
+    }
 }

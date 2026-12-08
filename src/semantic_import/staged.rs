@@ -734,13 +734,12 @@ impl DocumentClaims {
             if claim.envelope.record_kind == "symbolInformation"
                 && let Some(symbol) = claim.envelope.raw["symbol"].as_str()
             {
-                // Symbol informations that state different kinds for one symbol prove none, so
-                // neither can make one of its definitions the only compatible target (#1602).
+                // Symbol informations that state different concrete kinds for one symbol prove
+                // none, so neither can make one of its definitions the only compatible target;
+                // an unspecified kind (`0`) beside a concrete one states nothing (#1602).
                 let kind = claim.envelope.raw["kind"].as_i64();
                 if let Some(stated) = symbol_kinds.get_mut(symbol) {
-                    if *stated != kind {
-                        *stated = None;
-                    }
+                    *stated = super::coordinates::fold_kind(*stated, kind);
                 } else {
                     reservation.grow(sizes::sum(&[
                         symbol.len() as u64,

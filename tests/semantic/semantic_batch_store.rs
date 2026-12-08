@@ -2229,10 +2229,13 @@ fn conflicting_symbol_informations_of_one_key_leave_out_only_that_key() {
     assert!(reference.declared_target.is_none());
 }
 
-/// #1602: symbol informations that state different kinds for one key in one document prove no
-/// kind, so neither can make one of the key's definitions its only compatible target. Here a
-/// class and its method share a key; whichever kind sorts first, the use names neither
-/// definition. With one kind (the control), the use resolves to the class.
+/// #1602: symbol informations that state different concrete kinds for one key in one document
+/// prove no kind, so neither can make one of the key's definitions its only compatible target.
+/// Here a class and its method share a key; whichever kind sorts first, the use names neither
+/// definition. An unspecified kind (`0`) beside a concrete one states nothing: the concrete
+/// kind stands, and the use keeps its one compatible target, the class. With only `0`, native
+/// evidence decides as before, and both definitions stay candidates. Whenever two claims give
+/// the key, its `Symbol` row is left out.
 #[test]
 fn conflicting_symbol_kinds_never_choose_a_use_target() {
     const SOURCE: &str = "class T { T() {} }\nnew T();\n";
@@ -2249,13 +2252,20 @@ fn conflicting_symbol_kinds_never_choose_a_use_target() {
     };
     // Canonical claim order puts `26` (method) before `7` (class), and `11` (enum, a type
     // kind) before `26`: before #1602 the first made the method the only target, the second
-    // the class. Each pair also runs in both raw orders.
-    for (case, kinds, resolved) in [
-        ("class only", vec![7], true),
-        ("class, method", vec![7, 26], false),
-        ("method, class", vec![26, 7], false),
-        ("enum, method", vec![11, 26], false),
-        ("method, enum", vec![26, 11], false),
+    // the class. `0` sorts first of all. Each set also runs in both raw orders, and
+    // `11, 26, 7` shows a conflict stays one when a later kind matches an earlier one.
+    use Resolution::{Ambiguous, Resolved, Unresolved};
+    for (case, kinds, expected) in [
+        ("class only", vec![7], Resolved),
+        ("unspecified only", vec![0], Ambiguous),
+        ("unspecified, class", vec![0, 7], Resolved),
+        ("class, unspecified", vec![7, 0], Resolved),
+        ("class, method", vec![7, 26], Unresolved),
+        ("method, class", vec![26, 7], Unresolved),
+        ("enum, method", vec![11, 26], Unresolved),
+        ("method, enum", vec![26, 11], Unresolved),
+        ("enum, method, class", vec![11, 26, 7], Unresolved),
+        ("unspecified, class, method", vec![0, 7, 26], Unresolved),
     ] {
         let descriptor = one_artifact_per_language(&world, vec![("javascript", vec![doc(&kinds)])]);
         let staged =
@@ -2272,25 +2282,53 @@ fn conflicting_symbol_kinds_never_choose_a_use_target() {
             .collect();
         assert!(!uses.is_empty(), "{case}");
         for reference in uses {
+            assert_eq!(reference.resolution, expected, "{case}: {reference:?}");
             assert_eq!(
-                reference.resolution == Resolution::Resolved,
-                resolved,
-                "{case}: {reference:?}"
+                reference.declared_target.is_some(),
+                expected == Resolved,
+                "{case}"
             );
-            assert_eq!(reference.declared_target.is_some(), resolved, "{case}");
+            if expected == Resolved {
+                assert!(
+                    matches!(
+                        &reference.declared_target,
+                        Some(trellis::semantic_evidence::Target::Internal { syntax_id, .. })
+                            if syntax_id == &class_syntax_id(&world)
+                    ),
+                    "{case}: {reference:?}"
+                );
+            }
         }
-        if !resolved {
+        if expected == Unresolved {
             for call in &staged.call_bindings {
                 assert!(call.declared_target.is_none(), "{case}: {call:?}");
             }
         }
-        // The conflicting key itself is left out, and only then.
+        // The key's row is left out whenever two claims give it.
         assert_eq!(
             symbol_scopes(&staged, "pkg T#").len(),
-            usize::from(resolved),
+            usize::from(kinds.len() == 1),
             "{case}"
         );
     }
+}
+
+/// The syntax ID of the class `T` (not its method `T`) in the conflicting-kinds fixture.
+fn class_syntax_id(world: &World) -> String {
+    let (_, native, _) = index_workspace_bundle(
+        &IndexOptions::new(world.root.clone()),
+        world.store.root_id(),
+        &world.cancel,
+        |_| {},
+    )
+    .unwrap();
+    let found: Vec<_> = native
+        .declarations
+        .iter()
+        .filter(|d| d.name.as_deref() == Some("T") && d.kind == "type")
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found[0].syntax_id.clone()
 }
 
 /// The closure and the contract validator still reject any duplicate key that reaches them
