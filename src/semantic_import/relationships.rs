@@ -309,21 +309,27 @@ impl EmittedBases {
         staged::sizes::map_entries::<semantic::RelationshipKind, ()>(1)
     }
 
-    /// Records `(source, target, kind)`, or returns `false` with nothing charged or allocated
-    /// when it is already recorded. `reserve` admits each new entry's bytes before it exists.
-    fn insert(
+    /// Whether `(source, target, kind)` is recorded, looked up without allocating.
+    fn contains(&self, source: &str, target: &str, kind: semantic::RelationshipKind) -> bool {
+        self.sources
+            .get(source)
+            .and_then(|targets| targets.get(target))
+            .is_some_and(|kinds| kinds.contains(&kind))
+    }
+
+    /// Records `(source, target, kind)` once the pair has `claims` to emit. A pair with no
+    /// claim emits nothing and so is not kept (#1603 review): it returns `false` with nothing
+    /// charged or allocated, as does a pair already recorded. `reserve` admits each new
+    /// entry's bytes before it exists.
+    fn record<T>(
         &mut self,
         source: &str,
         target: &str,
         kind: semantic::RelationshipKind,
+        claims: &[T],
         mut reserve: impl FnMut(u64) -> Result<()>,
     ) -> Result<bool> {
-        if self
-            .sources
-            .get(source)
-            .and_then(|targets| targets.get(target))
-            .is_some_and(|kinds| kinds.contains(&kind))
-        {
+        if claims.is_empty() || self.contains(source, target, kind) {
             return Ok(false);
         }
         let mut charge = |bytes: u64| -> Result<()> {
@@ -437,9 +443,7 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             continue;
         };
         // A repeated pair allocates and charges nothing.
-        if !emitted.insert(source_symbol, target_symbol, kind, |bytes| {
-            store.reserve_operation(&mut emitted_operation, || Ok(bytes))
-        })? {
+        if emitted.contains(source_symbol, target_symbol, kind) {
             continue;
         }
         store.reserve_operation(&mut operation, || {
@@ -450,9 +454,16 @@ fn emit_base_relationships<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
                 target_symbol,
             )
         })?;
-        for claim in
-            index.relationship_endpoints(&doc.language, &doc.path, source_symbol, target_symbol)?
-        {
+        let claims =
+            index.relationship_endpoints(&doc.language, &doc.path, source_symbol, target_symbol)?;
+        // Kept for the rest of the document only when it emits: a resolvable pair with no
+        // producer relationship claim is charged nothing.
+        if !emitted.record(source_symbol, target_symbol, kind, &claims, |bytes| {
+            store.reserve_operation(&mut emitted_operation, || Ok(bytes))
+        })? {
+            continue;
+        }
+        for claim in claims {
             let mut output_operation = store.operation()?;
             store.reserve_operation(&mut output_operation, || {
                 staged::sizes::sum(&[
@@ -746,7 +757,7 @@ mod emitted_tests {
             .iter()
             .map(|(source, target, kind)| {
                 emitted
-                    .insert(source, target, *kind, |bytes| {
+                    .record(source, target, *kind, &[()], |bytes| {
                         reserved += bytes;
                         Ok(())
                     })
@@ -785,5 +796,32 @@ mod emitted_tests {
             + EmittedBases::target_bytes("pkg B#").unwrap()
             + 2 * EmittedBases::kind_bytes().unwrap();
         assert_eq!(emitted.charged, expected);
+    }
+
+    /// #1603 review: a pair with no claim to emit is not kept, so it retains and is charged
+    /// nothing; once it has a claim it is recorded and charged what it retains.
+    #[test]
+    fn a_pair_without_claims_is_charged_nothing() {
+        let mut emitted = EmittedBases::default();
+        let mut reserved = 0;
+        let no_claims: &[()] = &[];
+        let kept = emitted
+            .record("pkg A#", "pkg B#", Extends, no_claims, |bytes| {
+                reserved += bytes;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!kept);
+        assert!(!emitted.contains("pkg A#", "pkg B#", Extends));
+        assert_eq!((reserved, emitted.charged), (0, 0));
+        assert_eq!(emitted.retained_bytes().unwrap(), 0);
+        let kept = emitted
+            .record("pkg A#", "pkg B#", Extends, &[()], |bytes| {
+                reserved += bytes;
+                Ok(())
+            })
+            .unwrap();
+        assert!(kept);
+        assert_eq!(reserved, emitted.retained_bytes().unwrap());
     }
 }
