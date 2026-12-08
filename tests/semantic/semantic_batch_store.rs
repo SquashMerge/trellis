@@ -13920,6 +13920,110 @@ fn real_rust_analyzer_duplicate_keys_within_a_target_or_against_a_global_key_rej
     }
 }
 
+// Real rust-analyzer 1.99.1 output for `tests/fixtures/scip-rust-analyzer-shared-keys/workspace`,
+// Metadata unit dropped (#1602). Its library declares `mod inner;` inside a macro invocation,
+// so Trellis determines no Cargo target for the package (#394's conservative limit) and every
+// document keeps global keys. rust-analyzer gives `crate/` in the library and in both test
+// crates, as it did for boa_engine (`cfg_if!` modules, four test crates and a bench).
+const RUST_ANALYZER_SHARED_KEYS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/scip-rust-analyzer-shared-keys"
+);
+const SHARED_CRATE: &str = "rust-analyzer cargo fixture 0.1.0 crate/";
+
+fn rust_shared_keys_batch(world: &World) -> (PathBuf, String) {
+    let artifact = rust_analyzer_artifact_reporting(
+        world,
+        RUST_ANALYZER_SHARED_KEYS,
+        &rust_analyzer_version(),
+    );
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    let docs = fixture.paths("rust");
+    assert_eq!(docs.len(), 4);
+    let ordinal = fixture.artifact("rust", docs);
+    fixture.override_artifact_raw(ordinal, artifact);
+    world.write(&fixture)
+}
+
+/// #1602: a key that several documents of one artifact give in one namespace names no one
+/// symbol. Only those symbol rows are left out, each document giving the key is `partial`
+/// with a captured diagnostic, and the rest of the artifact imports: the batch join, the
+/// in-memory oracle and publication agree.
+#[test]
+fn real_rust_analyzer_key_shared_by_documents_without_a_target_imports_the_rest() {
+    use trellis::semantic_evidence::CoverageState;
+    let world = world(|root| {
+        copy_tree(
+            &Path::new(RUST_ANALYZER_SHARED_KEYS).join("workspace"),
+            root,
+        )
+    });
+    let descriptor = rust_shared_keys_batch(&world);
+    let staged =
+        rust_analyzer_publications(&world, &descriptor, &BatchLimits::PRODUCTION, "shared");
+    world
+        .full_validation(&descriptor, DestinationMutations::default(), &staged)
+        .unwrap();
+    assert!(symbol_scopes(&staged, SHARED_CRATE).is_empty());
+    let global = [("Global".to_owned(), None)];
+    assert_eq!(
+        symbol_scopes(&staged, "rust-analyzer cargo fixture 0.1.0 run()."),
+        global
+    );
+    assert_eq!(
+        symbol_scopes(&staged, "rust-analyzer cargo fixture 0.1.0 inner/value()."),
+        global
+    );
+    for path in ["src/lib.rs", "tests/first.rs", "tests/second.rs"] {
+        let coverage = coverage_of(&staged, path);
+        assert_eq!(coverage.state, CoverageState::Partial, "{path}");
+        assert!(
+            coverage
+                .reasons
+                .as_ref()
+                .is_some_and(|reasons| reasons.captured_diagnostics),
+            "{path}: {coverage:?}"
+        );
+    }
+    let inner = coverage_of(&staged, "src/inner.rs");
+    assert!(
+        inner
+            .reasons
+            .as_ref()
+            .is_none_or(|reasons| !reasons.captured_diagnostics),
+        "{inner:?}"
+    );
+    // Uses still resolve through the definitions: the test crates' `fixture::run()` calls.
+    for path in ["tests/first.rs", "tests/second.rs"] {
+        assert_eq!(
+            use_resolution(&staged, path, "run"),
+            (Resolution::Resolved, Some("src/lib.rs".to_owned()))
+        );
+    }
+    let (pin, _, _) = world.publish(&descriptor).unwrap();
+    let published = world.store.semantic_at(pin).unwrap();
+    assert!(
+        published
+            .symbols
+            .iter()
+            .all(|row| row.key.symbol != SHARED_CRATE)
+    );
+    assert!(
+        published
+            .symbols
+            .iter()
+            .any(|row| row.key.symbol == "rust-analyzer cargo fixture 0.1.0 run().")
+    );
+    assert_eq!(
+        published
+            .coverage
+            .iter()
+            .filter(|row| row.state == CoverageState::Partial)
+            .count(),
+        3
+    );
+}
+
 // Real rust-analyzer 1.98.1 output for the two-package workspace in
 // `tests/fixtures/scip-rust-analyzer-packages/workspace`, Metadata unit dropped: libraries
 // `alpha 0.1.0` and `beta 0.2.0` each define `run()`, and beta's test crate calls both.
