@@ -143,6 +143,11 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
 
 #[test]
 fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
+    assert_declaration_group_package_parity(false);
+    assert_declaration_group_package_parity(true);
+}
+
+fn assert_declaration_group_package_parity(compact: bool) {
     use crate::mcp::architecture::{self, Paging};
     use serde_json::json;
 
@@ -192,7 +197,7 @@ fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
     // package descriptor alongside the rule instance. The source still has >20 groups.
     const PAGE_SIZE: usize = 5;
     let mut args = json!({"rule":"$external", "target":instance["target"],
-        "destination":instance["destination"], "limit":PAGE_SIZE});
+        "destination":instance["destination"], "limit":PAGE_SIZE, "compact":compact});
     let explain = |args: &serde_json::Value| {
         let store_args = architecture::store_arguments("trellis_rules_explain", args);
         let mut payload = response
@@ -223,10 +228,13 @@ fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
         .and_then(|package| package["evidence"].as_array())
         .unwrap_or_else(|| panic!("default explain omitted the package descriptor: {default}"));
     for path in ["a/Cargo.toml", "b/Cargo.toml"] {
-        assert!(
-            witnesses.iter().any(|row| row["path"] == path),
-            "{witnesses:?}"
-        );
+        let witness = witnesses
+            .iter()
+            .find(|row| row["path"] == path)
+            .unwrap_or_else(|| panic!("missing {path} in {witnesses:?}"));
+        for field in ["contentHash", "dependencyHash", "nativeRevisionId"] {
+            assert_eq!(witness.get(field).is_some(), !compact, "{path}: {field}");
+        }
     }
     args["groupBy"] = json!("declaration");
     args["expectedBasis"] = default["evidenceBasis"].clone();
@@ -257,7 +265,7 @@ fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
             names.push(group["declaration"]["name"].as_str().unwrap().to_owned());
             count += group["referenceCount"].as_u64().unwrap();
         }
-        assert_eq!(page, default);
+        assert_eq!(page, default, "compact={compact}, offset={offset}");
     }
     assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
     assert_eq!(

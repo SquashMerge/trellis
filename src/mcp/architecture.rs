@@ -1135,17 +1135,21 @@ pub fn capped(
             // descriptors. Keep this page together, including the usual evidence basis table.
             let mut envelope = envelope;
             let data = &mut envelope["data"];
+            if paging.compact {
+                for field in paged_fields(name) {
+                    if let Some(rows) = data.get_mut(*field) {
+                        crate::rules::output::compact_evidence(rows);
+                    }
+                }
+            }
             let mut items = Vec::new();
             for field in ["instances", "testOnly"] {
-                for mut item in data[field]
+                for item in data[field]
                     .as_array_mut()
                     .map(std::mem::take)
                     .into_iter()
                     .flatten()
                 {
-                    if paging.compact {
-                        crate::rules::output::compact_evidence(&mut item);
-                    }
                     items.push((field, item));
                 }
             }
