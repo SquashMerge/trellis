@@ -378,7 +378,7 @@ fn same_key_cross_workspace_path_preserves_registry_binding_and_declaration_site
             "root src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
             "edge src/lib.rs -> package serde [serde::Serialize]",
             "site src/lib.rs serde (test) -> a/src/lib.rs",
-            "edge src/lib.rs -> a/src/lib.rs [serde]",
+            "edge src/lib.rs -> a/src/lib.rs [serde] (test)",
         ] {
             assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
         }
