@@ -3766,7 +3766,7 @@ mod enriched_read_tests {
                 .iter()
                 .all(|c| c.call.document.path == "src/in.js")
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testing::HANG_BACKSTOP;
         let outgoing = read
             .mcp_native_outgoing(&caller, Some(pin), Some(&sources), deadline, &mut || Ok(()))
             .unwrap()
@@ -3989,7 +3989,7 @@ mod enriched_read_tests {
                 &owner.syntax_id,
                 Some(pin),
                 Some(&empty),
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
                 &mut || Ok(()),
             )
             .unwrap()
