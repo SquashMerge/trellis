@@ -286,7 +286,7 @@ fn rust_lookup_keys_reuse_the_checked_source_for_sid_answers() {
         store
             .evidence_response()
             .unwrap()
-            .mcp_declaration_with_lines(&target.syntax_id, Some(pin))
+            .mcp_declaration_with_lines(&target.syntax_id, Some(pin), false)
             .unwrap()
             .unwrap()
     });
@@ -295,6 +295,7 @@ fn rust_lookup_keys_reuse_the_checked_source_for_sid_answers() {
         declaration.source.stable_lookup_key.as_deref(),
         Some("store.rs::Store::save")
     );
+    assert!(declaration.body.is_none());
     let (incoming, counts) = whole_request(|| {
         store
             .evidence_response()

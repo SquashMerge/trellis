@@ -315,6 +315,16 @@ fn find_and_inspect_boundaries() {
         }
     }
     let n = "trellis_declaration";
+    for (include_body, expected) in [
+        (json!(true), Ok(())),
+        (json!(false), Ok(())),
+        (Value::Null, Err("invalid_request")),
+        (json!("true"), Err("invalid_request")),
+    ] {
+        let mut args = good(n);
+        args["includeBody"] = include_body;
+        assert_eq!(validate(n, Some(&args)), expected);
+    }
     for view in [
         "incoming_calls",
         "call_paths",

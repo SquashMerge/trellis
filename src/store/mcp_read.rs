@@ -209,6 +209,9 @@ struct McpSelectedLines {
     checkpoints: Vec<(usize, u64)>,
 }
 
+pub(crate) const SOURCE_LINES: u64 = 200;
+pub(crate) const SOURCE_BYTES: usize = 16 * 1024;
+
 impl McpSelectedLines {
     fn new(bytes: Vec<u8>) -> Self {
         let mut checkpoints = vec![(0, 1)];
@@ -258,6 +261,41 @@ impl McpSelectedLines {
             }),
         }))
     }
+
+    fn declaration_body(
+        &self,
+        start_byte: usize,
+        lines: Option<McpLines>,
+    ) -> Result<McpDeclarationBody> {
+        let Some(lines) = lines else {
+            return Ok(McpDeclarationBody {
+                text: String::new(),
+                omitted_lines: 0,
+            });
+        };
+        let total = lines.end - lines.start + 1;
+        // Use the same EOF convention as `range`, then back up to the start of its line.
+        let start_byte = start_byte.min(self.bytes.len() - 1);
+        let from = self.bytes[..start_byte]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        // Read at most one byte past the limit, so an unfinished line cannot look complete.
+        let bytes = &self.bytes[from..self.bytes.len().min(from + SOURCE_BYTES + 1)];
+        let mut end = 0;
+        let mut shown = 0;
+        for (_, next) in mcp_lf_lines(bytes).take(total.min(SOURCE_LINES) as usize) {
+            if next > SOURCE_BYTES {
+                break;
+            }
+            end = next;
+            shown += 1;
+        }
+        Ok(McpDeclarationBody {
+            text: mcp_source_text(&bytes[..end])?,
+            omitted_lines: total - shown,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -299,7 +337,7 @@ fn mcp_lf_range(bytes: &[u8], start: u64, end: u64) -> Result<(usize, usize)> {
         start > 0 && end >= start,
         "invalid_request: reversed source range"
     );
-    ensure!(end - start < 200, SourceRangeRejected::LineCap);
+    ensure!(end - start < SOURCE_LINES, SourceRangeRejected::LineCap);
     let first = usize::try_from(start - 1)
         .ok()
         .and_then(|index| mcp_lf_lines(bytes).nth(index));
@@ -310,8 +348,14 @@ fn mcp_lf_range(bytes: &[u8], start: u64, end: u64) -> Result<(usize, usize)> {
         .map(|(from, _)| from)
         .zip(last.map(|(_, to)| to))
         .ok_or(SourceRangeRejected::LineAbsent)?;
-    ensure!(to - from <= 16384, SourceRangeRejected::ByteCap);
+    ensure!(to - from <= SOURCE_BYTES, SourceRangeRejected::ByteCap);
     Ok((from, to))
+}
+
+fn mcp_source_text(bytes: &[u8]) -> Result<String> {
+    Ok(std::str::from_utf8(bytes)
+        .map_err(|_| SourceRangeRejected::NotUtf8)?
+        .to_owned())
 }
 
 /// #1376: each asked path's stored `(language, file-module role)`, or `None` when the
@@ -387,9 +431,7 @@ impl EvidenceResponse {
             "revision conflict: expected content hash differs from selected source"
         );
         let (byte_start, byte_end) = mcp_lf_range(&bytes, start_line, end_line)?;
-        let text = std::str::from_utf8(&bytes[byte_start..byte_end])
-            .map_err(|_| SourceRangeRejected::NotUtf8)?
-            .to_owned();
+        let text = mcp_source_text(&bytes[byte_start..byte_end])?;
         Ok(Some(McpSource {
             path: path.to_owned(),
             content_hash,
@@ -1221,6 +1263,12 @@ impl EvidenceResponse {
 pub struct McpDeclarationWithLines {
     pub selected: McpDeclaration,
     pub source: McpItemSource,
+    pub body: Option<McpDeclarationBody>,
+}
+
+pub struct McpDeclarationBody {
+    pub text: String,
+    pub omitted_lines: u64,
 }
 
 impl EvidenceResponse {
@@ -1228,6 +1276,7 @@ impl EvidenceResponse {
         &self,
         symbol_id: &str,
         expected: Option<IndexPin>,
+        include_body: bool,
     ) -> Result<Option<McpDeclarationWithLines>> {
         let Some(declaration) = self.mcp_declaration(symbol_id, expected)? else {
             return Ok(None);
@@ -1249,9 +1298,17 @@ impl EvidenceResponse {
         let mut source = checked.item(&declaration.declaration.range)?;
         source.stable_lookup_key =
             self.mcp_checked_lookup_key(&selected, &declaration.declaration, &checked)?;
+        let body = include_body
+            .then(|| {
+                checked
+                    .lines
+                    .declaration_body(declaration.declaration.range.start, source.lines)
+            })
+            .transpose()?;
         Ok(Some(McpDeclarationWithLines {
             selected: declaration,
             source,
+            body,
         }))
     }
 }
@@ -1946,6 +2003,7 @@ impl EvidenceResponse {
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(McpOutgoingWithLines {
             owner: McpDeclarationWithLines {
+                body: None,
                 selected: outgoing.owner,
                 source: owner_source,
             },
@@ -2331,6 +2389,7 @@ impl EvidenceResponse {
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
+                body: None,
                 selected: owner,
                 source: owner_lines,
             },
@@ -2788,7 +2847,7 @@ mod enriched_read_tests {
             );
             let owner = &ids["Owner"];
             assert!(
-                read.mcp_declaration_with_lines(owner, Some(rebuilt))
+                read.mcp_declaration_with_lines(owner, Some(rebuilt), false)
                     .unwrap()
                     .is_some(),
                 "{fault}"
@@ -3098,7 +3157,7 @@ mod enriched_read_tests {
         );
         assert_eq!(document.content_hash, candidate.provenance.content_hash);
         let target = read
-            .mcp_declaration_with_lines(&candidate.declaration.syntax_id, Some(pin))
+            .mcp_declaration_with_lines(&candidate.declaration.syntax_id, Some(pin), false)
             .unwrap()
             .unwrap();
         assert_eq!(*document, target.source.document);
@@ -3270,7 +3329,7 @@ mod enriched_read_tests {
                 && fetched.byte_end >= symbol.symbol.declaration.range.end
         );
         let declaration = read
-            .mcp_declaration_with_lines(&id, Some(pin))
+            .mcp_declaration_with_lines(&id, Some(pin), false)
             .unwrap()
             .unwrap();
         assert_eq!(declaration.source.document, symbol.source.document);
@@ -3452,7 +3511,7 @@ mod enriched_read_tests {
         // Each hit's grouped result equals its independently read declaration.
         for symbol in &found.symbols {
             let declaration = read
-                .mcp_declaration_with_lines(&symbol.symbol.declaration.syntax_id, Some(pin))
+                .mcp_declaration_with_lines(&symbol.symbol.declaration.syntax_id, Some(pin), false)
                 .unwrap()
                 .unwrap();
             assert_eq!(declaration.source.document, symbol.source.document);
@@ -3669,7 +3728,9 @@ mod enriched_read_tests {
 
 #[cfg(test)]
 mod source_range_tests {
-    use super::{McpLines, mcp_lf_range, mcp_lines_for_range};
+    use super::{
+        McpLines, McpSelectedLines, SOURCE_BYTES, SOURCE_LINES, mcp_lf_range, mcp_lines_for_range,
+    };
     use crate::native_records::Range;
 
     #[test]
@@ -3733,6 +3794,37 @@ mod source_range_tests {
         assert!(mcp_lf_range(two_hundred.as_bytes(), 1, 201).is_err());
         assert!(mcp_lf_range(b"x", 2, 1).is_err());
         assert!(mcp_lf_range(b"x", 0, 1).is_err());
+    }
+
+    #[test]
+    fn declaration_body_uses_exact_byte_cap_and_preserves_lf_lines() {
+        let prefix = format!("{}\r\n", "é".repeat((SOURCE_BYTES - 2) / 2));
+        let source = format!("earlier\n{prefix}omitted\nlast");
+        let select = |start, end| {
+            let cached = McpSelectedLines::new(source.as_bytes().to_vec());
+            let span = cached.range(&Range { start, end }).unwrap();
+            cached.declaration_body(start, span).unwrap()
+        };
+        // Begin in the middle of a line and keep the entire selected prefix.
+        let body = select("earlier\né".len(), source.len());
+        assert_eq!(body.text, prefix);
+        assert_eq!(body.omitted_lines, 2);
+        let last = select(source.len() - 1, source.len());
+        assert_eq!(last.text, "last");
+        assert_eq!(last.omitted_lines, 0);
+    }
+
+    #[test]
+    fn declaration_body_uses_exact_line_cap() {
+        let prefix = "x\n".repeat(SOURCE_LINES as usize);
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.extend_from_slice(b"extra\n");
+        let end = bytes.len();
+        let cached = McpSelectedLines::new(bytes);
+        let lines = cached.range(&Range { start: 0, end }).unwrap();
+        let body = cached.declaration_body(0, lines).unwrap();
+        assert_eq!(body.text, prefix);
+        assert_eq!(body.omitted_lines, 1);
     }
 }
 

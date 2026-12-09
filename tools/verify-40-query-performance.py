@@ -403,7 +403,8 @@ def check_bound(kind, counts):
 class Mcp:
     def __init__(self, binary, workspace, home, log):
         self.log = log.open("wb")
-        self.proc = subprocess.Popen([str(binary), "mcp", "--workspace", str(workspace)], cwd=REPO,
+        self.proc = subprocess.Popen([str(binary), "mcp", "--workspace", str(workspace),
+                                      "--tools", "all"], cwd=REPO,
                                      env=V67.env_for(home), stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self.log, bufsize=0)
         self.buffer = b""
@@ -728,7 +729,7 @@ def build_report(host, manifest_sha, semantic, sizes, policy):
         report_sizes[size] = entry
     limitations = " ".join([LIMITATION_IDENTICAL, LIMITATION_SEMANTIC if semantic else LIMITATION_SYNTAX])
     return {"host": host, "manifestSha256": manifest_sha,
-            "method": "trellis mcp --workspace over stdio on the release binary; 20 warm-up then 200 "
+            "method": "trellis mcp --workspace --tools all over stdio on the release binary; 20 warm-up then 200 "
                       "sequential timed calls per kind, request write to complete response line; "
                       "nearest-rank p95/p99 after the facts floor; isolated HOME/XDG",
             "evidence": "semantic" if semantic else "syntax-only",

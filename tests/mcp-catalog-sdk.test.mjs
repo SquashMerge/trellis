@@ -22,8 +22,8 @@ test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
 });
 
 
-// #1590: by default tools/list advertises each tool's small, open output envelope; the full
-// schemas above are what `trellis mcp --full-output-schemas` advertises.
+// These are the default small envelopes; the full catalog above is
+// `trellis mcp --tools all --full-output-schemas`.
 const envelopes = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog-envelope.json", import.meta.url)));
 
 test("the default envelope catalog is a valid tools/list result for the MCP SDK", () => {
@@ -31,10 +31,12 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
     const parsed = ListToolsResultSchema.safeParse(result);
     assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
   }
-  assert.deepEqual(envelopes.map(tool => tool.name), tools.map(tool => tool.name));
+  const defaults = tools.filter(tool => tool.name !== "trellis_read_source");
+  assert.equal(envelopes.length, 14);
+  assert.deepEqual(envelopes.map(tool => tool.name), defaults.map(tool => tool.name));
   envelopes.forEach((envelope, index) => {
     const { outputSchema, ...rest } = envelope;
-    const { outputSchema: full, ...same } = tools[index];
+    const { outputSchema: full, ...same } = defaults[index];
     assert.deepEqual(rest, same, envelope.name);
     assert.equal(outputSchema.type, "object", envelope.name);
     const text = JSON.stringify(outputSchema);
@@ -83,7 +85,7 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the fifteen-tool order and unchanged schemas are explicit", () => {
+test("the opt-in fifteen-tool order and describe version are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
@@ -101,6 +103,23 @@ test("the fifteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(symbolFields, findSymbol.properties);
   assert.deepEqual(search.outputSchema.$defs.SearchHit.required,
     [...findSymbol.required, "rank", "matchedBy"]);
+});
+
+test("declaration advertises a boolean body opt-in and has a closed body schema", () => {
+  const declaration = tools.find(tool => tool.name === "trellis_declaration");
+  const compact = envelopes.find(tool => tool.name === declaration.name);
+  const args = ajv.compile(declaration.inputSchema);
+  const base = {schemaVersion: 1, lookupKey: "src/lib.rs::run"};
+  assert.ok(args(base));
+  assert.ok(args({...base, includeBody: true}));
+  assert.ok(args({...base, includeBody: false}));
+  assert.equal(args({...base, includeBody: "true"}), false);
+  assert.deepEqual(compact.outputSchema.properties.data.properties.body, {type: "object"});
+  const full = declaration.outputSchema;
+  const body = ajv.compile({...full.oneOf[0].properties.data.properties.body, $defs: full.$defs});
+  assert.ok(body({text: "", truncated: true, omittedLines: 1}));
+  assert.equal(body({text: "", truncated: true}), false);
+  assert.equal(body({text: "", truncated: true, omittedLines: 1, extra: true}), false);
 });
 
 test("describe configuration is optional, closed, and separate from query readiness", () => {
