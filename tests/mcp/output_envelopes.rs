@@ -138,6 +138,7 @@ async fn answers_fit_both_schemas(name: &str, session_id: u64) {
         "trellis_endpoints" => vec![one(json!({}))],
         "trellis_rules_diff" => vec![one(json!({"patch":PATCH}))],
         "trellis_rules_for" => vec![one(json!({"paths":["src/low.rs","src/new.rs"]}))],
+        "trellis_metrics" => vec![one(json!({"metric":"cognitive"}))],
         other => panic!("no recipe for {other}"),
     };
     let mut structured = Vec::new();
@@ -176,6 +177,7 @@ per_tool! {
     endpoints_answers_fit_envelope_and_full_schema: "trellis_endpoints", 15912;
     rules_diff_answers_fit_envelope_and_full_schema: "trellis_rules_diff", 15913;
     rules_for_answers_fit_envelope_and_full_schema: "trellis_rules_for", 15914;
+    metrics_answers_fit_envelope_and_full_schema: "trellis_metrics", 15915;
 }
 
 /// Every catalog tool has its own test above.

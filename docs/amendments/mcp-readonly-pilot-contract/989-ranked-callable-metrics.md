@@ -13,7 +13,7 @@ response or catalog caps, scoring, topology, or CI failure policy.
 ## Query and population
 
 Append `trellis_metrics` after `trellis_rules_for`, making
-sixteen tools and `toolVersion:46` (after main's catalog reached version 45; the earlier integration used 41). It is read-only,
+sixteen tools and `toolVersion:53`. It is read-only,
 nondestructive, idempotent and closed-world. Its entry follows the #1455 exact
 cleanups, and its description says that, with `app`, `building` (retryable) means
 the architecture is still being computed: call again after `error.retryAfterMs`.
@@ -122,9 +122,9 @@ crossing rows or an empty terminal page. Fixed metadata over the target but
 under the hard cap may succeed empty or with a fitting single row.
 
 Request 16,384, response 65,536 and catalog transport 262,146-byte caps
-are unchanged. The catalog test budget is 253,952 bytes after #1376 (#1526), following #1455 (#1472),
-not the historical 235,520-byte compacted-frame gate. The complete modern and
-legacy tools/list frames must fit that budget.
+are unchanged.
+
+**Catalog budget addendum (Ratification: proposed).** In the [Budget bullet of #1590](1590-small-output-schemas.md), the #1376 253,952-byte budget no longer applies to the opt-in full catalog (`--tools all --full-output-schemas`), per the owner (2026-12-09, #1478); the unchanged 262,144-byte `CATALOG_BYTES` bounds it in modern and legacy mode. The default catalog and per-entry budgets are unchanged.
 
 CLI uses `trellis metrics --rank-by cognitive|cyclomatic|loc|parameters`, with
 optional --min/--limit/--offset/--app and existing --pin/--role/--json. Ranked-only
