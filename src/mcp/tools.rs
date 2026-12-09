@@ -284,6 +284,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "symbolId",
             "lookupKey",
             "semanticProducerId",
+            "direction",
             "depth",
             "maxNodes",
             "maxCalls",
@@ -601,6 +602,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         (_, "semanticProducerId") => {
             "`semanticProducerId` must be a producer ID string of 1 to 512 bytes"
         }
+        (_, "direction") => "`direction` must be \"callees\" or \"callers\"",
         (_, "compact") => "`compact` must be true or false",
         (_, "coverageDocuments") => {
             "`coverageDocuments` must be an object with optional `language` (a language name), \
@@ -1025,6 +1027,11 @@ fn workspace_field(o: &serde_json::Map<String, Value>) -> Result<(), &'static st
 /// failing field.
 fn call_graph_arguments(o: &serde_json::Map<String, Value>) -> Result<(), &'static str> {
     use crate::graph_query::{MAX_CALLS, MAX_DEPTH, MAX_NODES};
+    if o.get("direction")
+        .is_some_and(|value| !matches!(value.as_str(), Some("callees" | "callers")))
+    {
+        return Err("direction");
+    }
     let in_range = |field: &'static str, range: std::ops::RangeInclusive<u64>| match o.get(field) {
         None => Ok(()),
         Some(value) if wire::uint(value).is_some_and(|n| range.contains(&n)) => Ok(()),
@@ -1052,7 +1059,7 @@ fn call_graph_arguments(o: &serde_json::Map<String, Value>) -> Result<(), &'stat
 pub const GRAPH_DEFAULT_LIMITS: (u64, u64) = (8, 10);
 pub const GRAPH_COMPACT_DEFAULT_LIMITS: (u64, u64) = (50, 60);
 
-/// The validated request with defaults materialized; the server fills in the snapshot IDs.
+/// The validated graph bounds and selector; the reader picks direction and the snapshot.
 pub fn call_graph_query(args: &Value) -> crate::graph_query::GraphQuery {
     use crate::graph_query::DEFAULT_DEPTH;
     let number = |field: &str, default: u64| {
@@ -1224,19 +1231,16 @@ pub fn selection_failure(id: &Value, error: SelectionError, value: &Value) -> Va
     envelope["error"]["attemptedWorkspace"] = attempted(value);
     envelope
 }
-/// A `too_many_requests` or `deadline_exceeded` decided before read admission
-/// sampled `catchingUp` (Decision 0009 §7): no answering workspace, only the
-/// bounded attempted one (the selection, or the launch workspace path).
-/// A `too_many_requests` refusal names the per-connection call limit (#528), whether
-/// the relay or the daemon session refuses; the daemon-wide worker limit overrides it.
-pub fn admission_failure(id: &Value, code: &str, attempted_workspace: &Value) -> Value {
-    debug_assert!(matches!(code, "too_many_requests" | "deadline_exceeded"));
-    let mut envelope = failure(id, code);
-    if code == "too_many_requests" {
-        envelope["error"]["message"] = json!(format!(
-            "Too many concurrent tool calls on this connection (limit {}); wait for one to finish",
-            super::MAX_CONNECTION_CALLS
-        ));
+/// An admission failure has no answering workspace, only the bounded attempted
+/// one (the selection or the launch workspace path).
+pub(crate) fn admission_failure(
+    id: &Value,
+    reason: super::admission::Failure,
+    attempted_workspace: &Value,
+) -> Value {
+    let mut envelope = failure(id, reason.code());
+    if let Some(message) = reason.message() {
+        envelope["error"]["message"] = json!(message);
     }
     envelope["error"]["attemptedWorkspace"] = attempted(attempted_workspace);
     envelope

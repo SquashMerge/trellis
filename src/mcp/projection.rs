@@ -224,7 +224,7 @@ pub fn describe(
       "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":crate::store::mcp_read::SOURCE_BYTES,
         "sourceLines":crate::store::mcp_read::SOURCE_LINES,"defaultLimit":20,"callDefaultLimit":super::CALL_DEFAULT_LIMIT,
         "maxLimit":50,"pageBytes":super::architecture::PAGE_BYTES,"calleeTextBytes":CALLEE_TEXT_BYTES,
-        "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::MAX_CONNECTION_CALLS}},
+        "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::admission::MAX_ACTIVE}},
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
 }
 
@@ -1378,6 +1378,11 @@ pub fn call_graph(
             };
             let mut projected = serde_json::to_value(result)
                 .map_err(|_| "store_unavailable: call graph projection")?;
+            let mut requested = json!(requested);
+            if result.request.direction == crate::graph_query::GraphDirection::Callers {
+                requested["direction"] = json!("callers");
+                projected["request"]["direction"] = json!("callers");
+            }
             let Value::Array(rows) = projected["provenance"].take() else {
                 return Err("store_unavailable: call graph provenance projection");
             };
@@ -1604,10 +1609,7 @@ fn project_incoming(
     fn binding_match(bound: Option<&crate::store::CallSemantic>, selected: &str) -> usize {
         use crate::semantic_records::Target;
         let Some(bound) = bound else { return 3 };
-        if bound.boundary_reason == crate::graph_query::BoundaryReason::None
-            && bound.effective_freshness == crate::semantic_evidence::Freshness::Fresh
-            && bound.target_id.as_deref() == Some(selected)
-        {
+        if bound.fresh_direct_target() == Some(selected) {
             return 0;
         }
         match &bound.binding.declared_target {

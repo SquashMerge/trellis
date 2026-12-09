@@ -151,6 +151,7 @@ fn answer(calls: u64, padding: usize) -> GraphAnswer {
         max_calls: 500,
         include_external: false,
         include_tests: false,
+        direction: Default::default(),
         app_paths: None,
     };
     let outcome = evaluate(&requested, &mut facts).unwrap();

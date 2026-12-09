@@ -13,8 +13,9 @@ use crate::store::{
 };
 use crate::{
     graph_query::{
-        DefaultProducers, DocumentFacts, GraphAnswer, GraphFacts, GraphIntegrity, GraphQuery,
-        GraphRequest, GraphSnapshot, GraphSource, HistoryFacts, SemanticDocument, evaluate,
+        DefaultProducers, DocumentFacts, GraphAnswer, GraphDirection, GraphFacts, GraphIntegrity,
+        GraphQuery, GraphRequest, GraphSnapshot, GraphSource, HistoryFacts, SemanticDocument,
+        evaluate,
     },
     native_records::DocumentKey,
     semantic_records as sem,
@@ -195,6 +196,71 @@ impl SnapshotGraphSource<'_> {
 }
 
 impl GraphSource for SnapshotGraphSource<'_> {
+    fn visit_incoming(
+        &mut self,
+        target: &crate::native_records::Declaration,
+        admit: &mut crate::call_selection::IncomingFilter<'_>,
+        visit: &mut crate::call_selection::IncomingVisitor<'_>,
+    ) -> Result<()> {
+        let Some(lookup) = &target.lookup_key else {
+            return Ok(());
+        };
+        let key = &target.document;
+        let directory = key.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let mut ranked = self
+            .db
+            .prepare_cached(crate::store::mcp_read::RANKED_INCOMING_CALLS)?;
+        let mut rows = ranked.query(params![
+            self.selected.key,
+            key.source_set_id,
+            key.language,
+            lookup,
+            key.path,
+            directory,
+            -1,
+            Option::<String>::None,
+        ])?;
+        loop {
+            self.check_work()?;
+            let Some(row) = rows.next()? else {
+                return Ok(());
+            };
+            let caller_key = DocumentKey {
+                source_set_id: key.source_set_id.clone(),
+                language: key.language.clone(),
+                path: row.get(3)?,
+            };
+            let role =
+                crate::native_records::DeclarationRole::from_stored(&row.get::<_, String>(4)?)
+                    .map_err(|error| SelectedIntegrity(error.to_string()))?;
+            if !admit(&caller_key.path, role) {
+                continue;
+            }
+            let scope = self.scope(&caller_key)?;
+            let version: String = row.get(0)?;
+            let call_id = id_codec::decode_occ(&row.get::<_, Vec<u8>>(1)?)?;
+            let caller_id = id_codec::decode_sid(&row.get::<_, Vec<u8>>(2)?)?;
+            let ordinal = usize::try_from(row.get::<_, i64>(5)?)
+                .map_err(|error| SelectedIntegrity(error.to_string()))?;
+            let document = self.document(&caller_key)?;
+            let caller = document.declarations.get(&caller_id);
+            let call = document
+                .calls
+                .get(&caller_id)
+                .and_then(|calls| calls.get(ordinal));
+            let (Some(caller), Some(call)) = (caller, call) else {
+                return Err(
+                    SelectedIntegrity("incoming graph call or caller absent".into()).into(),
+                );
+            };
+            ensure!(
+                version == scope.version_id && caller.role == role && call.id == call_id,
+                SelectedIntegrity("incoming graph call or caller proof mismatch".into())
+            );
+            visit(self, caller, call)?;
+        }
+    }
+
     fn snapshot(&self) -> &GraphSnapshot {
         &self.snapshot
     }
@@ -848,6 +914,7 @@ pub(super) fn sequence_calls(
         max_calls: 200,
         include_external: true,
         include_tests: true,
+        direction: GraphDirection::Callees,
         app_paths: None,
     };
     for document in source.facts.documents.values() {
@@ -1500,6 +1567,16 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<GraphAnswer> {
+        self.graph_query_directed(query, GraphDirection::Callees, expected, check)
+    }
+
+    pub(crate) fn graph_query_directed(
+        &self,
+        query: &GraphQuery,
+        direction: GraphDirection,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<GraphAnswer> {
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -1524,6 +1601,7 @@ impl EvidenceResponse {
             max_calls: query.max_calls,
             include_external: query.include_external,
             include_tests: query.include_tests,
+            direction,
             app_paths: query.app_paths.clone(),
         };
         let snapshot = GraphSnapshot {
