@@ -39,10 +39,14 @@ const WEB = {
 };
 
 // Data read from the web app's own files at build time, so the mod can't drift from them:
-// the `--sm-*` colour tokens of style.css, and the Architecture toolbar's Color by and
+// the palette tokens of style.css, and the Architecture toolbar's Color by and
 // Aggregation choices from index.html.
 const DATA = {
-  tokens: { file: "style.css", read: (text) => Object.fromEntries([...text.matchAll(/--(sm-[a-z-]+):\s*(#[0-9A-Fa-f]{6})\b/g)].map((m) => [m[1], m[2].toUpperCase()])) },
+  tokens: { file: "style.css", read: (text) => {
+    const tokens = Object.fromEntries([...text.matchAll(/--(sm-[a-z-]+):\s*(#[0-9A-Fa-f]{6})\b/g)].map((m) => [m[1], m[2].toUpperCase()]));
+    for (const [, name, target] of text.matchAll(/--(heat-[0-3]|node|card):\s*var\(--(sm-[a-z-]+)\)/g)) tokens[name] = tokens[target];
+    return tokens;
+  } },
   controls: { file: "index.html", read: (text) => {
     const options = (id) => {
       const select = new RegExp(`<select id="${id}">([\\s\\S]*?)</select>`).exec(text)?.[1];

@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WEB_MODULE_NAMES, webModule } from "../web-scripts.mjs";
-import { draw, hit, measure, segments, summarize } from "../src/diagram.js";
+import { draw, hit, measure, segments, summarize, TOKENS } from "../src/diagram.js";
 import { drawSequence } from "../src/sequence.js";
 import { TrellisError, architecturePayload, createClient, detailPage, indexLabel, jobCause, pinLabel, pinOf, samePin } from "../src/client.js";
 import makeIndexPin from "trellis-web:index-pin";
@@ -235,7 +235,7 @@ test("#1060 a superseded Architecture render stops at the same checkpoints and l
     const summary = summarize(view()), container = hostDocument.createElement("div"), before = hostDocument.createElement("p");
     container.append(before);
     let trail = "", asked = 0;
-    const options = { ...summary.options(summary.plan.parts[0], summary.plan.scale, { width: 900 }), onToggleLayer() {},
+    const options = { ...summary.options(summary.plan.parts[0], summary.plan.scale, { width: 900 }), onToggleLayer() {}, readColor: token => TOKENS[token.slice(2)],
       isCurrent: () => { trail += "c"; return ++asked < staleAt; }, ...(yielding ? { pause: async () => { trail += "p"; } } : {}) };
     const outcome = adapter.render(container, summary.plan.payload, options);
     return { outcome, container, before, trail: () => trail };
