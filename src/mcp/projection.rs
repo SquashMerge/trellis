@@ -222,7 +222,7 @@ pub fn describe(
       "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":crate::store::mcp_read::SOURCE_BYTES,
         "sourceLines":crate::store::mcp_read::SOURCE_LINES,"defaultLimit":20,"callDefaultLimit":super::CALL_DEFAULT_LIMIT,
         "maxLimit":50,"pageBytes":super::architecture::PAGE_BYTES,"calleeTextBytes":CALLEE_TEXT_BYTES,
-        "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::MAX_CONNECTION_CALLS}},
+        "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::admission::MAX_ACTIVE}},
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
 }
 

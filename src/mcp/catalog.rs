@@ -653,6 +653,7 @@ mod tests {
     #[test]
     fn real_failures_keep_their_bytes_and_validate_against_the_slim_schemas() {
         use crate::daemon::registry::SelectionError;
+        use crate::mcp::admission::Failure;
         use crate::mcp::tools::{admission_failure, attempted, attributed_root, failure};
         let id = json!(7);
         let root = std::path::Path::new("/w");
@@ -731,12 +732,9 @@ mod tests {
             (all, failure(&id, "range_too_large")),
             (
                 all,
-                admission_failure(&id, "too_many_requests", &json!("/w")),
+                admission_failure(&id, Failure::QueueFull, &json!("/w")),
             ),
-            (
-                all,
-                admission_failure(&id, "deadline_exceeded", &json!(null)),
-            ),
+            (all, admission_failure(&id, Failure::Deadline, &json!(null))),
             // #1321: the message names the bound and the observed total.
             (
                 &bounded,
