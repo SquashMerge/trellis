@@ -562,8 +562,10 @@ impl Config {
         for path in files {
             check()?;
             builder.add(
+                // `escape` leaves a backslash alone, so it must not escape either.
                 globset::GlobBuilder::new(&globset::escape(path))
                     .literal_separator(true)
+                    .backslash_escape(false)
                     .build()?,
             );
         }

@@ -210,12 +210,10 @@ impl ArchitectureContext {
         {
             return Err(Self::building(configuration.pin, config));
         }
-        // Unlike the standalone helper, this is never allowed to compute an app part.
-        let part = core
-            .app_part(config)
-            .ok_or_else(|| Self::building(core.pin, config))??;
-        let assignment =
-            crate::rules::AppAssignment::of(config, part.apps.clone(), part.layers.clone());
+        // The owner normally keeps the app part with the core. When it could not (#1562: a
+        // failure it does not keep), compute it from the published core as ordinary reads
+        // do; answering `building` instead would retry until the deadline.
+        let (assignment, part) = EvidenceResponse::app_assignment_at(config, &core, &mut *check)?;
         let apps = EvidenceResponse::app_inventory(&assignment, &part, &mut *check)?;
         let layers: Vec<_> = config
             .map(|config| config.architecture_layers(&part.apps))

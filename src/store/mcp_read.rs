@@ -1011,10 +1011,15 @@ impl EvidenceResponse {
         let scope = self.mcp_find_scope(&selected, check)?;
         let mut hits = BTreeSet::new();
         let mut statement = self.db.prepare(
-            "SELECT v.id,d.syntax_id FROM native_version_declarations d
+            // One indexed lookup per selector form; an OR across them scans the table.
+            "SELECT v.id,d.syntax_id FROM (
+                 SELECT vid,syntax_id FROM native_version_declarations WHERE name=?2
+                 UNION SELECT vid,syntax_id FROM native_version_declarations WHERE lookup_key=?2
+                 UNION SELECT d.vid,d.syntax_id FROM revision_documents r
+                     JOIN native_version_declarations d ON d.vid=r.vid AND d.syntax_id=?3
+                     WHERE r.revision_id=?1) d
              JOIN revision_documents m ON m.vid=d.vid AND m.revision_id=?1
-             JOIN document_versions v ON v.vid=d.vid
-             WHERE d.name=?2 OR d.lookup_key=?2 OR d.syntax_id=?3",
+             JOIN document_versions v ON v.vid=d.vid",
         )?;
         let mut rows = statement.query(params![
             selected.key,

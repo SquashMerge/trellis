@@ -39,11 +39,7 @@ mod lifecycle;
 mod probes;
 mod registration;
 mod runtime_architecture;
-pub use crate::architecture_read::{
-    ArchitectureConfiguration, ArchitectureContext, ArchitectureDependency, ArchitectureEndpoint,
-    ArchitectureEndpointInventory, ArchitectureEndpointSite, ArchitectureGovernance,
-    ArchitectureLayer, ArchitectureMembership,
-};
+use crate::architecture_read::{ArchitectureConfiguration, ArchitectureContext};
 pub use runtime_architecture::BaseRulesSide;
 mod runtime_cli;
 mod runtime_events;

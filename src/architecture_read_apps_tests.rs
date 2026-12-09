@@ -218,27 +218,28 @@ fn explore_context_capture_absence_and_admission_are_frozen() {
     );
 }
 
+/// A published core whose owner kept no app part (#1562: a failure it does not keep) gets
+/// the part computed at first use, as ordinary reads do, and keeps it. Answering
+/// `building` instead would only retry until the call's deadline.
 #[test]
-fn explore_context_core_requires_published_assignment_without_fallback() {
+fn explore_context_computes_a_missing_app_part_once() {
     let (_state, _root, store) = published(false);
     let response = store.evidence_response().unwrap();
     let capture = response.capture_architecture_configuration(true).unwrap();
     let core = Arc::new(core(&store).unwrap());
+    assert!(core.app_part(None).is_none());
     #[cfg(feature = "test-support")]
     let handle = ArchitectureCore::test_handle(core.clone());
     #[cfg(feature = "test-support")]
     let before = handle.whole_projections();
-    let error = ArchitectureContext::from_published(capture, core.clone(), &mut || Ok(()))
-        .err()
-        .expect("a read never prepares its own app part");
-    assert!(
-        error
-            .downcast_ref::<crate::http::ArchitectureBuilding>()
-            .is_some()
-    );
+    let context =
+        ArchitectureContext::from_published(capture, core.clone(), &mut || Ok(())).unwrap();
+    assert!(core.app_part(None).is_some());
+    let again = response.capture_architecture_configuration(true).unwrap();
+    ArchitectureContext::from_published(again, core.clone(), &mut || Ok(())).unwrap();
     #[cfg(feature = "test-support")]
-    assert_eq!(handle.whole_projections(), before);
-    assert!(core.app_part(None).is_none());
+    assert_eq!(handle.whole_projections(), before + 1);
+    assert!(!context.memberships().is_empty());
 }
 
 #[test]
