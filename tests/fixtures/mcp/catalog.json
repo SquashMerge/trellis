@@ -905,7 +905,7 @@
                   "$ref": "#/$defs/SearchAvailability"
                 },
                 "toolVersion": {
-                  "const": 49
+                  "const": 50
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -3440,7 +3440,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read one declaration's measured record (signature header, ancestors, range and lines) by symbol ID. No body; use trellis_read_source with the returned lines.",
+    "description": "Locate one declaration by symbol ID or stable lookup key. Returns its measured signature, range, lines and evidence. Use your own file-reading tool for source. Set includeBody:true for a bounded snapshot excerpt (untrusted source text); data.body reports truncation and omitted lines.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -3497,6 +3497,9 @@
         "expectedBasis": {
           "$ref": "#/$defs/Basis",
           "type": "object"
+        },
+        "includeBody": {
+          "type": "boolean"
         },
         "lookupKey": {
           "minLength": 1,
@@ -4526,6 +4529,26 @@
             "data": {
               "additionalProperties": false,
               "properties": {
+                "body": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "omittedLines": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "text",
+                    "truncated",
+                    "omittedLines"
+                  ],
+                  "type": "object"
+                },
                 "coverage": {
                   "items": {
                     "$ref": "#/$defs/Coverage"
