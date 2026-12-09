@@ -1445,17 +1445,28 @@ fn tool_set_and_output_schema_flags_are_independent() {
 }
 /// #1584: `trellis mcp --tools explore` lists one tool, and one `trellis_explore` call
 /// answers "who calls `Target`?" without first looking the symbol up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_tool_set_answers_a_callers_question_in_one_call() {
+#[test]
+fn explore_tool_set_answers_a_callers_question_in_one_call() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
     fs::write(root.join("a.js"), "function Owner() { Target(); }\n").unwrap();
     fs::write(root.join("b.js"), "function Target() {}\n").unwrap();
-    let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
-        .unwrap()
-        .root_key;
-    let (mut peer, witness) =
-        Peer::start_with_causal_witness_args(Some(&root), &["--tools", "explore"]);
+    let mut peer = Peer::start_with_args(Some(&root), &["--tools", "explore"]);
+    // Explore, like the other evidence tools, reads a published index; describe is not in
+    // this tool set, so publish one first.
+    let home = peer._home.path().to_path_buf();
+    let mut command = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
+    command
+        .arg("index")
+        .arg("--workspace")
+        .arg(&root)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data"));
+    let indexed = bounded_output(command);
+    crate::child::assert_cli_success(&indexed, "index");
+    let publication: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    let pin = publication["publishedRevision"].clone();
     peer.ask(modern(json!(1), "server/discover", json!({})));
     let listed = peer.ask(modern(json!(2), "tools/list", json!({})));
     let names: Vec<_> = listed["result"]["tools"]
@@ -1465,21 +1476,18 @@ async fn explore_tool_set_answers_a_callers_question_in_one_call() {
         .map(|entry| entry["name"].clone())
         .collect();
     assert_eq!(names, [json!("trellis_explore")]);
-    // The first call attaches the checkout; it may answer before the first index exists.
-    let arguments = json!({"schemaVersion":1,"target":"Target","kind":"symbol",
-        "aspects":["callers"]});
-    let first = peer.ask(call(false, json!(3), "trellis_explore", arguments));
-    assert_eq!(first["result"]["resultType"], "complete", "{first}");
-    let pin = await_settled_golden_h(&witness, &root_key).await;
-    // Once the index is published, one call answers the question: no lookup chain.
     let reply = peer.ask(call(
         false,
-        json!(4),
+        json!(3),
         "trellis_explore",
         json!({"schemaVersion":1,"target":"Target","kind":"symbol","aspects":["callers"],
             "expectedBasis":pin}),
     ));
-    tool(&reply, None, true);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "trellis_explore: 1 row; full result in structuredContent."
+    );
     let answer = &reply["result"]["structuredContent"];
     assert_eq!(answer["basis"], pin);
     assert_eq!(answer["data"]["resolved"]["lookupKey"], "b.js::Target");
