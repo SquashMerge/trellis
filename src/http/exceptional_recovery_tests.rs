@@ -1,6 +1,13 @@
 use super::*;
 use crate::store::topology::{TopologyRoots, WorkspaceIdentity};
 
+/// A named pipe where a source belongs. A nonregular source still fails capture: #576 skips
+/// only unreadable text, and #1601 skips only symlinks.
+fn nonregular_source(path: &std::path::Path) {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum StoredRoot {
     Unchanged,
@@ -2114,8 +2121,7 @@ fn failed_nonurgent_full_gate_is_spent_then_next_row_covers_it() {
     let incoming = options.workspace_root.join("new.js");
     let watch = state.clone();
     state.test_queue_after_startup_drain.set(move || {
-        // A source that isn't a regular file still fails capture (#576 skips only unreadable text).
-        std::os::unix::fs::symlink("missing", &incoming).unwrap();
+        nonregular_source(&incoming);
         watch
             .watcher_work
             .lock()
@@ -2195,8 +2201,7 @@ fn deferred_full_gate_clears_only_matching_explicit_registration() {
     watcher.set_waker(state.watch_waker.clone());
     *state.watcher_work.lock().unwrap() = Some((Arc::downgrade(&owner), watcher));
     let invalid = options.workspace_root.join("invalid.js");
-    // A source that isn't a regular file still fails capture (#576 skips only unreadable text).
-    std::os::unix::fs::symlink("missing", &invalid).unwrap();
+    nonregular_source(&invalid);
     state
         .watcher_work
         .lock()
@@ -2449,8 +2454,7 @@ fn empty_fifo_deferred_retry_emits_exact_causal_ack() {
     *state.causal_witness.lock().unwrap() = Some(reporter.clone());
     let owner = state.retained_serving_session().unwrap();
     let invalid = options.workspace_root.join("invalid.js");
-    // A source that isn't a regular file still fails capture (#576 skips only unreadable text).
-    std::os::unix::fs::symlink("missing", &invalid).unwrap();
+    nonregular_source(&invalid);
     {
         let mut guard = state.watcher_work.lock().unwrap();
         let work = &mut guard.as_mut().unwrap().1;

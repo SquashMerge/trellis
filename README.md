@@ -145,7 +145,10 @@ fifteen tools, in this order: `trellis_workspace_describe`, `trellis_find_symbol
 `trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`,
 `trellis_read_source`, `trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
 `trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
-`trellis_rules_for`. The daemon serves evidence from one selected,
+`trellis_rules_for`. By default each tool advertises a small, open output schema, because
+code-mode clients turn output schemas into types the model reads;
+`trellis mcp --full-output-schemas` advertises the full, closed schemas instead (#1590). The
+daemon serves evidence from one selected,
 validated cached snapshot; before a valid head is ready, evidence tools return typed
 `index_not_ready`, while describe can report not-ready status. Declaration, outgoing calls,
 incoming calls and the call graph name their symbol by `symbolId` or by `lookupKey`. Declaration
@@ -206,6 +209,9 @@ above; the [MCP contract](docs/mcp-readonly-pilot-contract.md) describes each to
 Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.
+
+Rules check and explain support opt-in [compact evidence output](docs/rules-compact-output.md):
+use MCP `"compact": true` or CLI check `--format compact`; full JSON remains the default.
 
 The daemon watches and refreshes native evidence. Semantic evidence for all five languages comes
 from pinned producers run through `trellis producer`; a checkout can opt in to approved automatic

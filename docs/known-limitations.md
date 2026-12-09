@@ -46,6 +46,12 @@ Sequence still treats **every** Rust macro as a boundary, including the allowlis
 
 Classes shows declarations, fields and methods. It draws no inheritance or implementation edges, in any language, and says `No proven class relationships`. `extends`, `implements` and derives are kept only as unverified syntax, and type names stay as hints. Drawing edges from proven semantic relationships is [open work (#512)](https://github.com/SquashMerge/trellis/issues/512), not a 0.1 capability.
 
+### Python calls with more than one target
+
+With Pyrefly, a call on an un-narrowed union receiver, or through a module name rebound after its definition, may be imported as resolved to only one of its possible targets. For `def f(x: A | B): x.method()`, Pyrefly's SCIP index gives the `method` occurrence the single symbol `A#method().`, so Trellis shows the call resolved to `A.method` only; `B.method` is missing. For a module that defines `def g()` and later runs `g = f`, a call to `g()` inside a function resolves to the `def g`, although once the module has loaded it runs `f`. Trellis imports what the index says; the index carries no second target to import (#1559).
+
+A method call resolved this way is still a `dynamic` dispatch boundary: Sequence shows the one target but doesn't expand through it. A call through a rebound name is `direct`, so Sequence does follow it into the `def`. An `isinstance`-narrowed receiver is resolved correctly. By owner ruling (2026-12-08) this is a documented limit rather than worked around, reported upstream as [pyrefly-org/pyrefly#5925](https://github.com/pyrefly-org/pyrefly/issues/5925). It is pinned by the [ambiguous-call fixture](../tests/fixtures/producers/python-ambiguous/README.md), which fails if any other kind of call is resolved to one of several targets.
+
 ### Syntax only until imported
 
 Every language has syntax evidence only until you [import semantic evidence](quickstart.md#5-add-semantic-evidence). For Java and Python this matters most, because many of their calls go through objects whose type syntax alone can't determine. A call without a verified target stays labelled and isn't followed.
