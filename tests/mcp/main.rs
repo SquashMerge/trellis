@@ -15,6 +15,11 @@ mod semantic_batch_support;
 
 mod apps_endpoints;
 mod declaration_rules;
+mod explore_catalog;
+mod explore_oracle;
+mod explore_paging;
+mod explore_parity;
+mod explore_resolution;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;

@@ -1,0 +1,626 @@
+//! Page-local projection and frame fitting. Nothing here opens a read or loads configuration.
+use super::{ASPECTS, NAME};
+use crate::mcp::{architecture, projection, tools, wire};
+use crate::store::mcp_read::{McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(super) fn labels() -> Value {
+    json!({"warnings":[],"semanticStatus":[],"partial":false,
+        "truncated":false,"truncationReason":null})
+}
+
+pub(super) fn meta() -> Value {
+    json!({"labels":labels(),"native":null,"references":null,
+        "rules":null,"endpoints":null,"source":null})
+}
+
+pub(super) fn tagged(tag: &str, row: Value) -> Value {
+    json!({"type":tag,"row":row})
+}
+
+pub(super) fn header(payload: &Value, omitted: &[&str]) -> Value {
+    Value::Object(
+        payload
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !omitted.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+pub(super) enum Rows {
+    Values(Vec<Value>),
+    References(Vec<Value>),
+    Source(Option<crate::store::mcp_read::McpSourceLines>),
+    Declarations {
+        rows: Vec<Value>,
+        declarations: Vec<McpDeclarationWithLines>,
+        /// A declaration's index for each row; membership and handler rows have none.
+        indices: Vec<Option<usize>>,
+        scope: Option<[[u64; 5]; 5]>,
+    },
+    Incoming {
+        facts: Box<McpNativeIncoming>,
+        semantic: crate::store::McpSemantic,
+    },
+    Outgoing {
+        facts: Box<McpOutgoingWithLines>,
+        semantic: crate::store::McpSemantic,
+    },
+    Check {
+        rows: Vec<Value>,
+        payload: Value,
+        arguments: serde_json::Map<String, Value>,
+    },
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Values(rows)
+            | Self::References(rows)
+            | Self::Declarations { rows, .. }
+            | Self::Check { rows, .. } => rows.len(),
+            Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
+            Self::Incoming { facts, .. } => facts.relation.calls.len(),
+            Self::Outgoing { facts, .. } => facts.calls.len(),
+        }
+    }
+}
+
+pub(super) struct Section {
+    pub aspect: &'static str,
+    pub rows: Rows,
+    pub meta: Value,
+    pub offset: usize,
+    pub limit: usize,
+    pub architecture: bool,
+}
+
+pub(super) fn structural_labels(semantic: bool) -> Value {
+    let envelope = architecture::envelope_with(&Value::Null, Value::Null, semantic);
+    let mut labels = header(
+        &envelope,
+        &["schemaVersion", "requestId", "evidenceBasis", "data"],
+    );
+    labels["semanticStatus"] = json!([]);
+    labels
+}
+
+fn native_meta(data: &Value, incoming: bool) -> Value {
+    let mut direction = if incoming {
+        json!({"match":data["match"],"scopeCoverage":data["scopeCoverage"],
+            "bindingMatches":data["bindingMatches"]})
+    } else {
+        json!({})
+    };
+    let optional = if incoming {
+        "boundElsewhereOmitted"
+    } else {
+        "externalOmitted"
+    };
+    if let Some(value) = data.get(optional) {
+        direction[optional] = value.clone();
+    }
+    json!({"kind":"calls","root":{"document":null,"symbolId":data["symbolId"],
+        "displayKey":data["displayKey"],"stableLookupKey":data["stableLookupKey"]},
+        "documents":data["documents"],"coverage":data["coverage"],
+        "provenance":data["provenance"],"semanticBases":data["semanticBases"],
+        "semanticDocuments":data["semanticDocuments"],
+        "incoming":if incoming {direction.clone()}else{Value::Null},
+        "outgoing":if incoming {Value::Null}else{direction}})
+}
+
+impl Section {
+    pub fn total(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn project(&self, count: usize, tiers: &projection::Tiers, hints: usize) -> Result<Value> {
+        self.project_range(self.offset..self.offset + count, tiers, hints)
+    }
+
+    fn project_range(
+        &self,
+        range: std::ops::Range<usize>,
+        tiers: &projection::Tiers,
+        mut hints: usize,
+    ) -> Result<Value> {
+        ensure!(
+            range.end <= self.total(),
+            "range_too_large: explore section offset"
+        );
+        let mut meta = self.meta.clone();
+        let rows = match &self.rows {
+            Rows::Values(rows) => rows[range.clone()].to_vec(),
+            Rows::References(rows) => {
+                let rows = rows[range.clone()].to_vec();
+                let semantic = rows.iter().any(|row| {
+                    matches!(
+                        row["type"].as_str(),
+                        Some("reference_production" | "reference_test")
+                    ) && row["row"]["value"]["semanticSites"]
+                        .as_u64()
+                        .is_some_and(|count| count > 0)
+                });
+                meta["labels"] = structural_labels(semantic);
+                rows
+            }
+            Rows::Source(source) => {
+                if let Some(source) = source {
+                    range
+                        .clone()
+                        .map(|index| {
+                            source.line(index).map(|line| {
+                                tagged("source_line", projection::native::source_value(&line))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                }
+            }
+            Rows::Declarations {
+                rows,
+                declarations,
+                indices,
+                scope,
+            } => {
+                let selected: Vec<_> = indices[range.clone()]
+                    .iter()
+                    .filter_map(|index| index.map(|index| &declarations[index]))
+                    .collect();
+                let projected =
+                    projection::native::declaration_rows(&selected, tiers, scope.as_ref())
+                        .map_err(anyhow::Error::msg)?;
+                if meta["endpoints"].is_null() || !meta["native"].is_null() {
+                    meta["native"] = json!({"kind":"declaration",
+                        "documents":projected.data["documents"],"coverage":projected.data["coverage"],
+                        "provenance":projected.data["provenance"]});
+                }
+                meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
+                let mut values = projected.data["declarations"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter();
+                rows[range.clone()]
+                    .iter()
+                    .zip(&indices[range.clone()])
+                    .map(|(row, index)| {
+                        if index.is_some() {
+                            tagged(
+                                "declaration",
+                                json!({"document":row["row"]["document"],
+                            "value":values.next().expect("one projected value per declaration")}),
+                            )
+                        } else {
+                            row.clone()
+                        }
+                    })
+                    .collect()
+            }
+            Rows::Incoming { facts, semantic } => {
+                let projected = projection::native::incoming_rows(
+                    &facts.relation,
+                    semantic,
+                    tiers,
+                    projection::native::RetainedRows {
+                        range: range.clone(),
+                        compact: false,
+                        local_closure: true,
+                    },
+                    facts.bound_elsewhere_omitted(range.start, self.limit),
+                )
+                .map_err(anyhow::Error::msg)?;
+                meta["native"] = native_meta(&projected.data, true);
+                meta["native"]["root"]["document"] =
+                    json!(facts.relation.selected.selected.declaration.document);
+                meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
+                projected.data["callers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(|row| tagged("incoming_call", row))
+                    .collect()
+            }
+            Rows::Outgoing { facts, semantic } => {
+                let shown: Vec<_> = facts.calls[range.clone()]
+                    .iter()
+                    .map(|call| {
+                        let shown = hints.min(call.selected.candidates.len());
+                        hints -= shown;
+                        shown
+                    })
+                    .collect();
+                let projected = projection::native::outgoing_rows(
+                    facts,
+                    semantic,
+                    tiers,
+                    projection::native::RetainedRows {
+                        range: range.clone(),
+                        compact: false,
+                        local_closure: true,
+                    },
+                    &shown,
+                )
+                .map_err(anyhow::Error::msg)?;
+                meta["native"] = native_meta(&projected.data, false);
+                meta["native"]["root"]["document"] =
+                    json!(facts.owner.selected.declaration.document);
+                meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
+                projected.data["calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .map(|row| tagged("outgoing_call", row))
+                    .collect()
+            }
+            Rows::Check {
+                rows,
+                payload,
+                arguments,
+            } => {
+                let fields = |tag: &str| match tag {
+                    "rule_instance" => Some("instances"),
+                    "rule_test_only" => Some("testOnly"),
+                    "rule_unassigned" => Some("unassigned"),
+                    "rule_external_package" => Some("externalPackages"),
+                    _ => None,
+                };
+                let retained: Vec<_> = rows[range.clone()]
+                    .iter()
+                    .filter_map(|row| {
+                        fields(row["type"].as_str()?).map(|field| (field, row["row"].clone()))
+                    })
+                    .collect();
+                let mut projected = architecture::retained_check(payload, &retained);
+                architecture::next_call_context(&mut projected, arguments);
+                meta["rules"]["semanticBases"] = projected["semanticBases"].clone();
+                let semantic = architecture::retained_semantic_evidence(&retained)
+                    || rows[range.clone()].iter().any(|row| {
+                        row["type"] == "observed_user"
+                            && row["row"]["value"]["semanticSites"]
+                                .as_u64()
+                                .is_some_and(|count| count > 0)
+                    });
+                meta["labels"] = label_union(&meta["labels"], &structural_labels(semantic))?;
+                let mut positions = BTreeMap::<&str, usize>::new();
+                rows[range.clone()]
+                    .iter()
+                    .map(|row| {
+                        if let Some(field) = row["type"].as_str().and_then(fields) {
+                            let position = positions.entry(field).or_default();
+                            let value = projected[field][*position].clone();
+                            *position += 1;
+                            tagged(row["type"].as_str().expect("closed row tag"), value)
+                        } else {
+                            row.clone()
+                        }
+                    })
+                    .collect()
+            }
+        };
+        let next = (range.end < self.total()).then_some(range.end);
+        if next.is_some() && !self.architecture {
+            meta["labels"]["partial"] = json!(true);
+            meta["labels"]["truncated"] = json!(true);
+            meta["labels"]["truncationReason"] = json!("limit");
+        }
+        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
+            "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
+    }
+
+    fn allows(&self, count: usize) -> bool {
+        if self.offset + count >= self.total() {
+            return false;
+        }
+        if self.aspect == "rules" {
+            let Rows::Check { rows, .. } = &self.rows else {
+                return true;
+            };
+            let instances = rows[self.offset..self.offset + count]
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row["type"].as_str(),
+                        Some("rule_instance" | "rule_test_only")
+                    )
+                })
+                .count();
+            !matches!(
+                rows[self.offset + count]["type"].as_str(),
+                Some("rule_instance" | "rule_test_only")
+            ) || instances < self.limit
+        } else if self.aspect == "references" {
+            true
+        } else {
+            count
+                < self.limit.min(if self.aspect == "source" {
+                    200
+                } else {
+                    usize::MAX
+                })
+        }
+    }
+
+    fn page_limited(&self, count: usize, tiers: &projection::Tiers) -> Result<bool> {
+        if !self.allows(count) {
+            return Ok(false);
+        }
+        let trial = self.project(count + 1, tiers, 0)?;
+        if self.aspect == "source" {
+            let bytes: usize = trial["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| row["row"]["text"].as_str().unwrap_or_default().len())
+                .sum();
+            return Ok(bytes > 16384);
+        }
+        Ok(self.architecture
+            && count > 0
+            && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+    }
+}
+
+pub(super) fn label_union(first: &Value, second: &Value) -> Result<Value> {
+    merge_labels(&[
+        json!({"meta":{"labels":first}}),
+        json!({"meta":{"labels":second}}),
+    ])
+}
+
+fn merge_labels(sections: &[Value]) -> Result<Value> {
+    let mut combined = labels();
+    let mut warnings: BTreeMap<(usize, Option<String>), (Value, Vec<String>)> = BTreeMap::new();
+    let mut statuses: BTreeMap<String, Value> = BTreeMap::new();
+    for section in sections {
+        let label = &section["meta"]["labels"];
+        for warning in label["warnings"].as_array().into_iter().flatten() {
+            let rank = [
+                "coverageIncomplete",
+                "staleEvidence",
+                "staleTarget",
+                "bindingAmbiguous",
+                "syntaxOnly",
+            ]
+            .iter()
+            .position(|code| Some(*code) == warning["code"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("store_unavailable: invalid explore warning"))?;
+            let key = (rank, warning["provenanceId"].as_str().map(str::to_owned));
+            let message = warning["message"].as_str().unwrap_or_default().to_owned();
+            if let Some((previous, messages)) = warnings.get_mut(&key) {
+                if !messages.contains(&message) {
+                    messages.push(message);
+                    previous["message"] = json!(messages.join("; "));
+                }
+            } else {
+                warnings.insert(key, (warning.clone(), vec![message]));
+            }
+        }
+        for status in label["semanticStatus"].as_array().into_iter().flatten() {
+            let language = status["language"].as_str().unwrap_or_default().to_owned();
+            if let Some(old) = statuses.insert(language, status.clone()) {
+                ensure!(
+                    old == *status,
+                    "store_unavailable: conflicting explore semantic status"
+                );
+            }
+        }
+        for field in ["partial", "truncated"] {
+            if label[field] == true {
+                combined[field] = json!(true);
+            }
+        }
+        let priority = |value: &Value| match value.as_str() {
+            Some("response_bytes") => 3,
+            Some("limit") => 2,
+            Some("callee_text") => 1,
+            _ => 0,
+        };
+        if priority(&label["truncationReason"]) > priority(&combined["truncationReason"]) {
+            combined["truncationReason"] = label["truncationReason"].clone();
+        }
+    }
+    combined["warnings"] = warnings.into_values().map(|(warning, _)| warning).collect();
+    combined["semanticStatus"] = crate::semantic_records::LANGUAGE_ORDER
+        .iter()
+        .filter_map(|language| statuses.remove(*language))
+        .collect();
+    Ok(combined)
+}
+
+pub(super) struct Frame<'a> {
+    pub id: &'a Value,
+    pub root: &'a std::path::Path,
+    pub sampled: bool,
+    pub pin: crate::model::IndexPin,
+    pub modern: bool,
+    pub tiers: &'a projection::Tiers,
+}
+
+impl Frame<'_> {
+    fn envelope(&self, data: Value, sections: &[Value]) -> Result<Value> {
+        let mut envelope = merge_labels(sections)?;
+        envelope["schemaVersion"] = json!(1);
+        envelope["requestId"] = self.id.clone();
+        envelope["workspace"] = json!(self.root);
+        envelope["catchingUp"] = json!(self.sampled);
+        envelope["basis"] = json!({"indexGeneration":self.pin.index_generation.to_string(),
+            "indexRevision":self.pin.index_revision});
+        envelope["data"] = data;
+        Ok(envelope)
+    }
+
+    fn fits(&self, envelope: &Value) -> bool {
+        let result = tools::result(NAME, envelope.clone(), self.modern);
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))
+            .is_ok_and(|bytes| bytes.len() < wire::RESPONSE_BYTES)
+    }
+
+    pub fn candidates(&self, candidates: &[Value], offset: usize, limit: usize) -> Result<Value> {
+        ensure!(
+            offset <= candidates.len(),
+            "range_too_large: candidate offset"
+        );
+        let mut count = 0;
+        let build = |count| -> Result<Value> {
+            let mut envelope=self.envelope(json!({"resolved":null,
+                "candidates":candidates[offset..offset+count],"sections":[],"omitted":[],
+                "page":{"offset":offset,"nextOffset":(offset+count<candidates.len()).then_some(offset+count),
+                    "total":candidates.len()}}),&[])?;
+            if offset + count < candidates.len() {
+                envelope["partial"] = json!(true);
+                envelope["truncated"] = json!(true);
+                envelope["truncationReason"] = json!(if count < limit {
+                    "response_bytes"
+                } else {
+                    "limit"
+                });
+            }
+            Ok(envelope)
+        };
+        while count < limit && offset + count < candidates.len() {
+            if !self.fits(&build(count + 1)?) {
+                break;
+            }
+            count += 1;
+        }
+        ensure!(
+            count > 0 || offset == candidates.len(),
+            "range_too_large: candidate exceeds frame"
+        );
+        let envelope = build(count)?;
+        ensure!(self.fits(&envelope), "range_too_large: candidate frame");
+        Ok(envelope)
+    }
+
+    pub fn sections(
+        &self,
+        resolved: &Value,
+        sections: &[Section],
+        omitted: &[Value],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        for section in sections {
+            ensure!(
+                section.offset <= section.total(),
+                "range_too_large: section offset"
+            );
+        }
+        let mut counts = vec![0; sections.len()];
+        let mut hints = vec![0; sections.len()];
+        let build = |counts: &[usize], blocked: &[bool], hints: &[usize]| -> Result<Value> {
+            let mut projected = Vec::new();
+            let mut omissions = omitted.to_vec();
+            for (index, section) in sections.iter().enumerate() {
+                let mut page = section.project(counts[index], self.tiers, hints[index])?;
+                if blocked[index]
+                    || (section.allows(counts[index])
+                        && !section.page_limited(counts[index], self.tiers)?)
+                {
+                    let next = section.offset + counts[index];
+                    page["meta"]["labels"]["partial"] = json!(true);
+                    page["meta"]["labels"]["truncated"] = json!(true);
+                    page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
+                    omissions.push(
+                        json!({"aspect":section.aspect,"reason":"over_budget","offset":next,
+                        "count":section.total()-next}),
+                    );
+                }
+                projected.push(page);
+            }
+            omissions.sort_by_key(|omission| {
+                ASPECTS
+                    .iter()
+                    .position(|aspect| Some(*aspect) == omission["aspect"].as_str())
+                    .unwrap_or(ASPECTS.len())
+            });
+            self.envelope(
+                json!({"resolved":resolved,"candidates":[],"sections":projected,
+                "omitted":omissions,"page":{"offset":0,"nextOffset":null,"total":sections.len()}}),
+                &projected,
+            )
+        };
+        let mut blocked = vec![false; sections.len()];
+        ensure!(
+            self.fits(&build(&counts, &blocked, &hints)?),
+            "range_too_large: section descriptors exceed frame"
+        );
+        loop {
+            let mut advanced = false;
+            for (index, section) in sections.iter().enumerate() {
+                check()?;
+                if blocked[index]
+                    || !section.allows(counts[index])
+                    || section.page_limited(counts[index], self.tiers)?
+                {
+                    continue;
+                }
+                counts[index] += 1;
+                if self.fits(&build(&counts, &blocked, &hints)?) {
+                    advanced = true;
+                    continue;
+                }
+                counts[index] -= 1;
+                // Test the blocked prefix on its own, with the same page-local closure.
+                let row = section.project_range(
+                    section.offset + counts[index]..section.offset + counts[index] + 1,
+                    self.tiers,
+                    0,
+                )?;
+                let alone_omitted: Vec<_> = ASPECTS
+                    .iter()
+                    .filter(|aspect| **aspect != section.aspect)
+                    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                    .collect();
+                let envelope = self.envelope(
+                    json!({"resolved":resolved,"candidates":[],"sections":[row],
+                    "omitted":alone_omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                    std::slice::from_ref(&row),
+                )?;
+                ensure!(
+                    self.fits(&envelope),
+                    "range_too_large: required explore row exceeds frame"
+                );
+                blocked[index] = true;
+            }
+            if !advanced {
+                break;
+            }
+        }
+        for (index, section) in sections.iter().enumerate() {
+            let Rows::Outgoing { facts, .. } = &section.rows else {
+                continue;
+            };
+            let maximum: usize = facts.calls[section.offset..section.offset + counts[index]]
+                .iter()
+                .map(|call| call.selected.candidates.len())
+                .sum();
+            while hints[index] < maximum {
+                check()?;
+                hints[index] += 1;
+                let trial = build(&counts, &blocked, &hints)?;
+                let result = tools::result(NAME, trial.clone(), self.modern);
+                let bytes =
+                    serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))?
+                        .len()
+                        + 1;
+                if bytes > architecture::PAGE_BYTES || !self.fits(&trial) {
+                    hints[index] -= 1;
+                    break;
+                }
+            }
+        }
+        let envelope = build(&counts, &blocked, &hints)?;
+        ensure!(self.fits(&envelope), "range_too_large: explore frame");
+        Ok(envelope)
+    }
+}

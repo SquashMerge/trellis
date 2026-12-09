@@ -505,7 +505,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":50,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":54,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -1256,5 +1256,79 @@ fn bounded_work_names_its_bound() {
     assert_eq!(
         failure_for(&json!(7), "store_unavailable", &error)["error"]["message"],
         "Store is unavailable"
+    );
+}
+#[test]
+fn explore_tool_set_lists_and_accepts_only_explore() {
+    use super::super::catalog::{self, OutputSchemas, ToolSet};
+
+    for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
+        let names: Vec<_> = catalog::advertised(schemas, ToolSet::Explore)
+            .iter()
+            .map(|entry| entry["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("trellis_explore")]);
+        for set in [ToolSet::Default, ToolSet::All] {
+            assert!(
+                !catalog::advertised(schemas, set)
+                    .iter()
+                    .any(|entry| entry["name"] == "trellis_explore")
+            );
+        }
+    }
+    assert!(ToolSet::Explore.allows("trellis_explore"));
+    assert!(!ToolSet::Default.allows("trellis_explore"));
+    assert!(!ToolSet::All.allows("trellis_explore"));
+    for name in catalog::NAMES {
+        assert!(!ToolSet::Explore.allows(name), "{name}");
+    }
+    // Every implemented tool is known to the relay; each connection accepts only its set.
+    let implemented: Vec<_> = SPECS
+        .iter()
+        .chain([&EXPLORE_SPEC])
+        .map(|spec| spec.name)
+        .collect();
+    assert!(implemented.iter().all(|name| catalog::known(name)));
+    assert_eq!(implemented.len(), catalog::NAMES.len() + 1);
+}
+
+/// #1584: the single-tool catalog is a small fraction of the default one. The advertised
+/// entry (name, description, annotations, input schema and envelope) is at most 3 KiB, and
+/// names the envelope the issue asks for with each section typed loosely.
+#[test]
+fn explore_entry_stays_within_its_budget() {
+    use super::super::catalog::{self, OutputSchemas, ToolSet};
+    let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
+    let advertised = catalog::advertised(OutputSchemas::Envelope, ToolSet::Explore);
+    let full = catalog::advertised(OutputSchemas::Full, ToolSet::Explore);
+    let default = catalog::advertised(OutputSchemas::Envelope, ToolSet::Default);
+    eprintln!(
+        "explore advertised {} full {} default catalog {}",
+        size(&advertised[0]),
+        size(&full[0]),
+        size(&json!(default))
+    );
+    assert!(size(&advertised[0]) <= 3072, "{}", size(&advertised[0]));
+    assert!(size(&full[0]) <= 4096, "{}", size(&full[0]));
+    assert!(size(&advertised[0]) * 10 <= size(&json!(default)));
+    let output = &advertised[0]["outputSchema"];
+    let text = output.to_string();
+    assert!(!text.contains("$ref") && !text.contains("$defs"), "{text}");
+    for field in ["schemaVersion", "catchingUp", "basis", "data", "error"] {
+        assert!(output["properties"].get(field).is_some(), "{field}: {text}");
+    }
+    let data: Vec<_> = output["properties"]["data"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        data,
+        ["candidates", "omitted", "page", "resolved", "sections"]
+    );
+    assert_eq!(
+        output["properties"]["data"]["properties"]["sections"],
+        json!({"type":"array","items":{"type":"object"}})
     );
 }

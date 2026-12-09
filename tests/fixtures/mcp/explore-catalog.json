@@ -1,0 +1,163 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Resolve one literal indexed target, then read sections without lookup chaining. No prose or ranking. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs; metadata retains proof, freshness, counts and limitations. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. See the explore wire contract for tagged rows, applicability and omissions.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "offset"
+        ]
+      },
+      "properties": {
+        "aspects": {
+          "items": {
+            "enum": [
+              "declaration",
+              "callers",
+              "callees",
+              "references",
+              "rules",
+              "endpoints",
+              "source"
+            ]
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "expectedBasis": {
+          "additionalProperties": false,
+          "properties": {
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "indexGeneration",
+            "indexRevision"
+          ],
+          "type": "object"
+        },
+        "kind": {
+          "enum": [
+            "symbol",
+            "file",
+            "directory",
+            "endpoint",
+            "layer",
+            "app"
+          ]
+        },
+        "limit": {
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "target": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "target"
+      ],
+      "then": {
+        "properties": {
+          "aspects": {
+            "maxItems": 1
+          }
+        },
+        "required": [
+          "aspects"
+        ]
+      },
+      "type": "object"
+    },
+    "name": "trellis_explore",
+    "outputSchema": {
+      "properties": {
+        "basis": {
+          "type": "object"
+        },
+        "catchingUp": {
+          "type": "boolean"
+        },
+        "data": {
+          "properties": {
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "omitted": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            },
+            "resolved": {
+              "type": [
+                "null",
+                "object"
+              ]
+            },
+            "sections": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "requestId": {},
+        "schemaVersion": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  }
+]

@@ -1392,6 +1392,16 @@ fn tool_set_and_output_schema_flags_are_independent() {
             true,
         ),
         (&["--tools", "all", "--full-output-schemas"][..], full, true),
+        (
+            &["--tools", "explore"][..],
+            json!(advertised(OutputSchemas::Envelope, ToolSet::Explore)),
+            false,
+        ),
+        (
+            &["--tools", "explore", "--full-output-schemas"][..],
+            json!(advertised(OutputSchemas::Full, ToolSet::Explore)),
+            false,
+        ),
     ] {
         for legacy in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1432,6 +1442,53 @@ fn tool_set_and_output_schema_flags_are_independent() {
             peer.assert_success("trellis mcp");
         }
     }
+}
+/// #1584: `trellis mcp --tools explore` lists one tool, and one `trellis_explore` call
+/// answers "who calls `Target`?" without first looking the symbol up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_tool_set_answers_a_callers_question_in_one_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    fs::write(root.join("a.js"), "function Owner() { Target(); }\n").unwrap();
+    fs::write(root.join("b.js"), "function Target() {}\n").unwrap();
+    let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .root_key;
+    let (mut peer, witness) =
+        Peer::start_with_causal_witness_args(Some(&root), &["--tools", "explore"]);
+    peer.ask(modern(json!(1), "server/discover", json!({})));
+    let listed = peer.ask(modern(json!(2), "tools/list", json!({})));
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("trellis_explore")]);
+    // The first call attaches the checkout; it may answer before the first index exists.
+    let arguments = json!({"schemaVersion":1,"target":"Target","kind":"symbol",
+        "aspects":["callers"]});
+    let first = peer.ask(call(false, json!(3), "trellis_explore", arguments));
+    assert_eq!(first["result"]["resultType"], "complete", "{first}");
+    let pin = await_settled_golden_h(&witness, &root_key).await;
+    // Once the index is published, one call answers the question: no lookup chain.
+    let reply = peer.ask(call(
+        false,
+        json!(4),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"Target","kind":"symbol","aspects":["callers"],
+            "expectedBasis":pin}),
+    ));
+    tool(&reply, None, true);
+    let answer = &reply["result"]["structuredContent"];
+    assert_eq!(answer["basis"], pin);
+    assert_eq!(answer["data"]["resolved"]["lookupKey"], "b.js::Target");
+    let section = &answer["data"]["sections"][0];
+    assert_eq!(section["aspect"], "callers");
+    assert_eq!(section["rows"][0]["type"], "incoming_call");
+    assert_eq!(section["rows"][0]["row"]["callerDisplayKey"], "a.js#Owner");
+    assert_eq!(section["page"]["total"], 1);
+    peer.assert_success("trellis mcp");
 }
 #[test]
 fn framing_ids_negotiation_and_application_validation() {
@@ -6756,7 +6813,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 50,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 54,
             "{reply}"
         );
     }
