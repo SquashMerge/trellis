@@ -4,7 +4,7 @@
 use super::OpenedWorkspace;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,12 @@ struct Slots {
 }
 
 impl Owner {
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn connect(self: &Arc<Self>) -> Arc<Connection> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let id = state.next_connection;
         state.next_connection += 1;
         state.connections.insert(id, Slots::default());
@@ -48,19 +52,17 @@ impl Owner {
 
     #[cfg(feature = "test-support")]
     pub(super) fn live(&self) -> usize {
-        self.state.lock().unwrap().live
+        self.lock_state().live
     }
 
     #[cfg(feature = "test-support")]
     pub(super) fn await_idle(&self) {
         let (state, _) = self
             .workers_changed
-            .wait_timeout_while(
-                self.state.lock().unwrap(),
-                crate::testing::HANG_BACKSTOP,
-                |state| state.live != 0,
-            )
-            .unwrap();
+            .wait_timeout_while(self.lock_state(), crate::testing::HANG_BACKSTOP, |state| {
+                state.live != 0
+            })
+            .unwrap_or_else(PoisonError::into_inner);
         assert_eq!(state.live, 0, "call workers did not exit");
         assert!(
             state.connections.is_empty(),
@@ -77,12 +79,13 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn wait(
         self: &Arc<Self>,
-        workspace: &Arc<OpenedWorkspace>,
+        _workspace: &Arc<OpenedWorkspace>,
         accepted: Instant,
     ) -> Wait {
         Wait {
             connection: self.clone(),
-            workspace: workspace.clone(),
+            #[cfg(feature = "test-support")]
+            workspace: _workspace.clone(),
             until: accepted + QUEUE_WAIT,
             registered: false,
         }
@@ -91,12 +94,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.owner
-            .state
-            .lock()
-            .unwrap()
-            .connections
-            .remove(&self.id);
+        self.owner.lock_state().connections.remove(&self.id);
     }
 }
 
@@ -104,6 +102,7 @@ impl Drop for Connection {
 /// a cancelled or disconnected call, removes it before the next head can poll.
 pub(super) struct Wait {
     connection: Arc<Connection>,
+    #[cfg(feature = "test-support")]
     workspace: Arc<OpenedWorkspace>,
     pub(super) until: Instant,
     registered: bool,
@@ -113,13 +112,26 @@ impl Future for Wait {
     type Output = Option<Admitted>;
 
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Test clock callbacks must not execute under the process-wide lock.
+        #[cfg(feature = "test-support")]
+        let injected_now = self
+            .workspace
+            .hooks
+            .paused_clock_for_tests
+            .as_ref()
+            .map(|clock| clock());
         let connection = self.connection.clone();
-        let mut state = connection.owner.state.lock().unwrap();
+        let mut state = connection.owner.lock_state();
         let State {
             live, connections, ..
         } = &mut *state;
         let slots = connections.get_mut(&connection.id).unwrap();
-        let now = self.workspace.clock_now();
+        // Sample the real clock at the grant to exclude time waiting for the lock
+        // from the work budget and never grant on a stale queue-deadline check.
+        #[cfg(feature = "test-support")]
+        let now = injected_now.unwrap_or_else(Instant::now);
+        #[cfg(not(feature = "test-support"))]
+        let now = Instant::now();
         if now >= self.until {
             slots.waiting = None;
             self.registered = false;
@@ -145,7 +157,7 @@ impl Future for Wait {
 impl Drop for Wait {
     fn drop(&mut self) {
         if self.registered {
-            let mut state = self.connection.owner.state.lock().unwrap();
+            let mut state = self.connection.owner.lock_state();
             state
                 .connections
                 .get_mut(&self.connection.id)
@@ -167,7 +179,7 @@ pub(super) struct ActiveSlot(Arc<Connection>);
 impl Drop for ActiveSlot {
     fn drop(&mut self) {
         let wake = {
-            let mut state = self.0.owner.state.lock().unwrap();
+            let mut state = self.0.owner.lock_state();
             let has_worker = state.live < MAX_WORKERS;
             let slots = state.connections.get_mut(&self.0.id).unwrap();
             slots.active -= 1;
@@ -189,7 +201,7 @@ pub(super) struct WorkerPermit(Arc<Owner>);
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
         let ready: Vec<_> = {
-            let mut state = self.0.state.lock().unwrap();
+            let mut state = self.0.lock_state();
             state.live -= 1;
             #[cfg(feature = "test-support")]
             self.0.workers_changed.notify_all();
@@ -209,6 +221,7 @@ impl Drop for WorkerPermit {
 #[derive(Clone, Copy)]
 pub(crate) enum Failure {
     QueueFull,
+    RelayOutstandingLimit,
     WaitExpired,
     WorkerStart,
     Deadline,
@@ -226,6 +239,9 @@ impl Failure {
         match self {
             Self::QueueFull => Some(format!(
                 "Too many queued tool calls on this connection (limit {MAX_WAITING})"
+            )),
+            Self::RelayOutstandingLimit => Some(format!(
+                "Too many outstanding tool calls on this connection (limit {MAX_OUTSTANDING})"
             )),
             Self::WaitExpired => Some(format!(
                 "Tool call exceeded the admission queue wait (limit {} seconds)",
@@ -251,6 +267,35 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn admission_releases_permits_after_state_lock_is_poisoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity =
+            crate::store::topology::WorkspaceIdentity::discover(Some(dir.path()), dir.path())
+                .unwrap();
+        let workspace = Arc::new(OpenedWorkspace::new(identity));
+        let owner = Arc::new(Owner::default());
+        let connection = owner.connect();
+        let waker = Waker::from(Arc::new(WakeCount::default()));
+        let mut cx = Context::from_waker(&waker);
+        let Poll::Ready(Some(grant)) =
+            Pin::new(&mut connection.wait(&workspace, Instant::now())).poll(&mut cx)
+        else {
+            panic!("capacity should be available");
+        };
+
+        let panic = std::panic::catch_unwind(|| {
+            let _state = owner.lock_state();
+            panic!("poison the lock without modifying its state");
+        });
+        assert!(panic.is_err() && owner.state.is_poisoned());
+        drop(grant);
+        drop(connection);
+        let state = owner.lock_state();
+        assert_eq!(state.live, 0);
+        assert!(state.connections.is_empty());
     }
 
     #[test]
@@ -295,7 +340,7 @@ mod tests {
         drop(next);
         drop(grants);
         drop(connection);
-        let state = owner.state.lock().unwrap();
+        let state = owner.lock_state();
         assert_eq!(state.live, 0);
         assert!(state.connections.is_empty());
     }

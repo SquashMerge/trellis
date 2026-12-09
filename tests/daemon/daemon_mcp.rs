@@ -1150,7 +1150,7 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 assert_eq!(envelope["error"]["retryable"], true);
                 assert_eq!(
                     envelope["error"]["message"],
-                    "Too many queued tool calls on this connection (limit 12)"
+                    "Too many outstanding tool calls on this connection (limit 16)"
                 );
                 assert_eq!(
                     envelope["error"]["attemptedWorkspace"]["value"],

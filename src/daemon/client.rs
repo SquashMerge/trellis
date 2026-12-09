@@ -1620,8 +1620,11 @@ impl<W: std::io::Write> Relay<'_, W> {
             if call && calls >= admission::MAX_OUTSTANDING {
                 // Bound the relay's outstanding requests as well. Only the
                 // daemon decides which forwarded calls can start work.
-                let response =
-                    relay_admission_failure(&value, admission::Failure::QueueFull, self.workspace);
+                let response = relay_admission_failure(
+                    &value,
+                    admission::Failure::RelayOutstandingLimit,
+                    self.workspace,
+                );
                 self.due_response(value, response, deadline);
                 return Ok(());
             }
@@ -3739,7 +3742,10 @@ mod relay_failure_tests {
                 "io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}});
             }
-            for reason in [admission::Failure::Deadline, admission::Failure::QueueFull] {
+            for reason in [
+                admission::Failure::Deadline,
+                admission::Failure::RelayOutstandingLimit,
+            ] {
                 let reply = relay_admission_failure(&value, reason, &workspace);
                 assert_eq!(reply["error"]["code"], -32603);
                 assert_eq!(reply["error"]["data"]["code"], reason.code());
