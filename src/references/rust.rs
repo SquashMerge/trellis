@@ -673,14 +673,8 @@ impl RustResolver<'_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         if let Some(root) = workspace.crate_root(&key.source_set_id, &key.path) {
-            // #1265 declarations predate these cross-workspace bindings. The
-            // implicit standard library fallback is not a declaration.
-            let declared_external = |name: &str| {
-                matches!(
-                    packages.binding(&key.source_set_id, &key.path, name),
-                    Some(external::RustBinding::Package(package)) if !package.identity.standard_library
-                )
-            };
+            let declared_external =
+                |name: &str| packages.has_declared_binding(&key.source_set_id, &key.path, name);
             let mut externs = BTreeMap::new();
             for (name, library) in workspace.externs(&key.source_set_id, root, declared_external) {
                 self.step(check)?;

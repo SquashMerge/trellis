@@ -1195,6 +1195,12 @@ impl RustPackages {
             for (section, dependencies) in super::cargo_workspace::dependency_tables(member.table) {
                 for (key, value) in dependencies {
                     super::owner_step(work, check)?;
+                    // Slice 2 selects these paths separately by effective extern name.
+                    // Do not let them erase an independent package or manufacture a
+                    // #1265 conflict merely because they reuse a manifest key.
+                    if member.admitted_cross_path(&section, key) {
+                        continue;
+                    }
                     let name = key.replace('-', "_");
                     if !identifier(&name) {
                         continue;
@@ -1236,6 +1242,19 @@ impl RustPackages {
     ) -> Result<Self> {
         let workspace = super::cargo_workspace::Workspace::new(manifests, work, check)?;
         Self::new(manifests, &workspace, work, check)
+    }
+    /// Whether #1265 already decides this name (an explicit package or conflict).
+    /// The implicit standard library fallback is not a manifest binding.
+    pub(super) fn has_declared_binding(
+        &self,
+        source_set_id: &str,
+        root_path: &str,
+        name: &str,
+    ) -> bool {
+        self.roots
+            .get(&(source_set_id.to_owned(), root_path.to_owned()))
+            .and_then(|&index| self.bindings[index].get(name))
+            .is_some_and(Option::is_some)
     }
     /// What `import_root` binds in the crate rooted at `root_path`. The Rust module resolver,
     /// not this manifest parser, proves the root; call only after applying the language's

@@ -57,10 +57,7 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
         };
         let externs: Vec<String> = workspace
             .externs(&source_set, root, |name| {
-                matches!(
-                    packages.binding(&source_set, path, name),
-                    Some(external::RustBinding::Package(package)) if !package.identity.standard_library
-                )
+                packages.has_declared_binding(&source_set, path, name)
             })
             .into_iter()
             .map(|(name, library)| format!("{name}={}", library.unwrap_or("?")))
@@ -357,6 +354,67 @@ fn declared_external_name_survives_cross_workspace_candidates() {
                 "{lines:#?}"
             );
         }
+    }
+}
+
+#[test]
+fn same_key_cross_workspace_path_preserves_registry_binding_and_declaration_site() {
+    let a = package("local-a", "2021", "[workspace]\n");
+    for table in ["dev-dependencies", "target.'cfg(unix)'.dev-dependencies"] {
+        let outer = package(
+            "outer",
+            "2021",
+            &format!(
+                "[dependencies]\nserde = \"1\"\n[{table}]\nserde = {{ path = \"a\", package = \"local-a\" }}\n"
+            ),
+        );
+        let lines = describe(&[
+            ("Cargo.toml", &outer),
+            ("src/lib.rs", "use serde::Serialize;\n"),
+            ("a/Cargo.toml", &a),
+            ("a/src/lib.rs", "pub trait Serialize {}\n"),
+        ]);
+        for expected in [
+            "root src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+            "edge src/lib.rs -> package serde [serde::Serialize]",
+            "site src/lib.rs serde (test) -> a/src/lib.rs",
+            "edge src/lib.rs -> a/src/lib.rs [serde]",
+        ] {
+            assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("unknown src/lib.rs [serde::Serialize]")),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn preexisting_package_conflict_is_not_replaced_by_a_cross_workspace_path() {
+    let a = package("local-a", "2021", "[workspace]\n");
+    let outer = package(
+        "outer",
+        "2021",
+        concat!(
+            "[dependencies]\nserde = \"1\"\n",
+            "[dev-dependencies]\nserde = { version = \"1\", package = \"other-serde\" }\n",
+            "[target.'cfg(unix)'.dependencies]\nserde = { path = \"a\", package = \"local-a\" }\n",
+        ),
+    );
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "use serde::Serialize;\n"),
+        ("a/Cargo.toml", &a),
+        ("a/src/lib.rs", "pub trait Serialize {}\n"),
+    ]);
+    for expected in [
+        "root src/lib.rs lib uniform=true externs=[] packages=[serde=conflict]",
+        "unknown src/lib.rs [serde::Serialize] rust_dependency_conflict",
+        "edge src/lib.rs -> a/src/lib.rs [serde]",
+    ] {
+        assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
     }
 }
 

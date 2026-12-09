@@ -57,6 +57,8 @@ struct Member {
     bindings: BTreeMap<String, Option<usize>>,
     /// Newly admitted candidates, grouped before per-crate selection.
     cross_bindings: BTreeMap<String, BTreeSet<usize>>,
+    /// Exact Cargo entries, keyed by section and key, that name cross-workspace targets.
+    cross_declarations: BTreeMap<String, BTreeMap<String, usize>>,
     /// The member's parsed manifest, which also supplies its external packages (#1265).
     table: toml::Table,
     /// Its workspace root, an index into its source set's `workspaces`.
@@ -107,6 +109,21 @@ struct SourceSet {
     refused: BTreeSet<String>,
 }
 
+impl SourceSet {
+    fn library(&self, target: usize) -> Option<&str> {
+        let path = self.members[target].library.as_deref()?;
+        self.roots
+            .get(path)
+            .is_some_and(|root| root.member == target && root.library)
+            .then_some(path)
+    }
+
+    fn proved_library(&self, target: usize) -> Option<&str> {
+        self.library(target)
+            .filter(|path| !self.shared.contains(*path))
+    }
+}
+
 /// A proved member that owns crate roots alone, as [`Workspace::crate_manifests`] lists it.
 pub(super) struct CrateManifest<'a> {
     pub source_set: &'a str,
@@ -124,6 +141,19 @@ pub(super) struct CrateManifest<'a> {
     pub roots: Vec<&'a str>,
     /// Its library crate root, when it owns that alone.
     pub library: Option<&'a str>,
+    set: &'a SourceSet,
+    cross_declarations: &'a BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl CrateManifest<'_> {
+    /// Only newly admitted paths are withheld from the independent #1265 fold.
+    /// A path whose target library is not proved still follows #1265.
+    pub(super) fn admitted_cross_path(&self, section: &str, key: &str) -> bool {
+        self.cross_declarations
+            .get(section)
+            .and_then(|entries| entries.get(key))
+            .is_some_and(|&target| self.set.proved_library(target).is_some())
+    }
 }
 
 /// The proved Cargo workspace members of each source set.
@@ -555,6 +585,7 @@ fn member(dir: &str, table: &toml::Table, root: &toml::Table) -> Option<Member> 
         uniform_paths: false,
         bindings: BTreeMap::new(),
         cross_bindings: BTreeMap::new(),
+        cross_declarations: BTreeMap::new(),
         table: toml::Table::new(),
         workspace: 0,
     })
@@ -1176,7 +1207,8 @@ impl Workspace {
             for (member, table) in &tables {
                 let mut bound: BTreeMap<String, BTreeSet<Option<usize>>> = BTreeMap::new();
                 let mut cross: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-                for (_, deps) in dependency_tables(table) {
+                let mut cross_declarations = BTreeMap::<String, BTreeMap<String, usize>>::new();
+                for (section, deps) in dependency_tables(table) {
                     for (key, declaration) in deps {
                         super::owner_step(work, check)?;
                         let Some(declaration) = declaration.as_table() else {
@@ -1196,6 +1228,10 @@ impl Workspace {
                                 };
                                 if tables[index].0.workspace != member.workspace {
                                     cross.entry(name).or_default().insert(index);
+                                    cross_declarations
+                                        .entry(section.clone())
+                                        .or_default()
+                                        .insert(key.clone(), index);
                                 } else {
                                     bound.entry(name).or_default().insert(Some(index));
                                 }
@@ -1218,6 +1254,7 @@ impl Workspace {
                         })
                         .collect::<BTreeMap<_, _>>(),
                     cross,
+                    cross_declarations,
                 ));
             }
             let mut set = SourceSet {
@@ -1232,11 +1269,12 @@ impl Workspace {
                 ..SourceSet::default()
             };
             let mut claimed: BTreeMap<String, Vec<CrateRoot>> = BTreeMap::new();
-            for (index, ((mut member, table), (bindings, cross_bindings))) in
+            for (index, ((mut member, table), (bindings, cross_bindings, cross_declarations))) in
                 tables.into_iter().zip(bindings).enumerate()
             {
                 member.bindings = bindings;
                 member.cross_bindings = cross_bindings;
+                member.cross_declarations = cross_declarations;
                 member.table = table.clone();
                 if let Some(library) = &member.library {
                     claimed.entry(library.clone()).or_default().push(CrateRoot {
@@ -1298,6 +1336,8 @@ impl Workspace {
                     inherited: set.workspaces[member.workspace].inherited.as_ref(),
                     roots,
                     library,
+                    set,
+                    cross_declarations: &member.cross_declarations,
                 });
             }
         }
@@ -1378,14 +1418,7 @@ impl Workspace {
                 }
                 let proved: BTreeSet<&str> = targets
                     .iter()
-                    .filter_map(|&target| {
-                        let path = set.members[target].library.as_deref()?;
-                        (set.roots
-                            .get(path)
-                            .is_some_and(|root| root.member == target && root.library)
-                            && !set.shared.contains(path))
-                        .then_some(path)
-                    })
+                    .filter_map(|&target| set.proved_library(target))
                     .collect();
                 (proved.len() > 1).then(|| name.clone())
             })
@@ -1405,22 +1438,14 @@ impl Workspace {
         let Some(set) = self.sets.get(source_set) else {
             return Vec::new();
         };
-        let library = |target: usize| {
-            let library = set.members[target].library.as_deref()?;
-            // Another member claiming the same root file leaves it unproved.
-            set.roots
-                .get(library)
-                .is_some_and(|root| root.member == target && root.library)
-                .then_some(library)
-        };
         let member = &set.members[from.member];
         let mut externs: Vec<(String, Option<&str>)> = member
             .bindings
             .iter()
-            .map(|(name, target)| (name.clone(), target.and_then(library)))
+            .map(|(name, target)| (name.clone(), target.and_then(|target| set.library(target))))
             .collect();
         if !from.library && !member.bindings.contains_key(&member.crate_name) {
-            externs.push((member.crate_name.clone(), library(from.member)));
+            externs.push((member.crate_name.clone(), set.library(from.member)));
         }
         // Select new names only after independent slice-1 bindings (including a
         // binary's own library) and declared external bindings are fixed. New entries never create
@@ -1429,16 +1454,14 @@ impl Workspace {
             if externs.iter().any(|(existing, _)| existing == name) || declared_external(name) {
                 continue;
             }
-            let proved_library =
-                |target| library(target).filter(|path| !set.shared.contains(*path));
             let proved: BTreeSet<&str> = targets
                 .iter()
-                .filter_map(|&target| proved_library(target))
+                .filter_map(|&target| set.proved_library(target))
                 .collect();
             let target = if proved.len() == 1
                 && targets
                     .iter()
-                    .all(|&target| proved_library(target).is_some())
+                    .all(|&target| set.proved_library(target).is_some())
             {
                 proved.first().copied()
             } else {
