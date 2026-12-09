@@ -5,8 +5,8 @@ pub mod event_prompt;
 pub mod events;
 #[cfg(test)]
 mod find_trigram_tests;
-mod output_envelope;
 mod metrics;
+mod output_envelope;
 mod projection;
 mod readers;
 pub mod search;
