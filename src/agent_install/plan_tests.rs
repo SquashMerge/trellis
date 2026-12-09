@@ -494,8 +494,8 @@ fn the_usage_block_names_only_catalog_tools_and_stays_small() {
         for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if word.starts_with("trellis_") {
                 assert!(
-                    crate::mcp::catalog::known(word),
-                    "{word} is not a catalog tool"
+                    crate::mcp::catalog::ToolSet::Default.allows(word),
+                    "{word} is not in the default catalog"
                 );
             }
         }

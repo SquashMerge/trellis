@@ -221,6 +221,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "schemaVersion",
             "symbolId",
             "lookupKey",
+            "includeBody",
             "expectedBasis",
             "workspace",
         ],
@@ -550,6 +551,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "includeExternal") => "`includeExternal` must be true or false",
         (_, "includeTests") => "`includeTests` must be true or false",
+        (_, "includeBody") => "`includeBody` must be true or false",
         (_, "depth") => "`depth` must be an integer from 0 to 5",
         (_, "maxNodes") => "`maxNodes` must be an integer from 1 to 150",
         (_, "maxCalls") => "`maxCalls` must be an integer from 0 to 500",
@@ -857,6 +859,11 @@ fn one_selector(o: &Args, r: &Reject) -> Result<(), Rejection> {
     selector(o).map_err(|field| r.bad(field))
 }
 fn declaration_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if o.get("includeBody")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(r.bad("includeBody"));
+    }
     one_selector(o, r)
 }
 /// `trellis_outgoing_calls` and `trellis_incoming_calls`.
@@ -897,7 +904,7 @@ fn source_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if start == 0 || end == 0 || end < start {
         return Err(r.bad("endLine"));
     }
-    if end - start >= 200 {
+    if end - start >= crate::store::mcp_read::SOURCE_LINES {
         return Err(Rejection {
             code: "range_too_large",
             message: None,

@@ -206,6 +206,7 @@ pub(super) fn declaration_read<'a>(
     let symbol_id = args.get("symbolId").and_then(|value| value.as_str());
     let lookup_key = args.get("lookupKey").and_then(|value| value.as_str());
     let expected = validated_expected_basis(args);
+    let include_body = args.get("includeBody").and_then(|value| value.as_bool()) == Some(true);
     Some(Box::new(move |_, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
@@ -227,7 +228,7 @@ pub(super) fn declaration_read<'a>(
             symbol_id.expect("validated symbol ID")
         };
         Ok(
-            match response.mcp_declaration_with_lines(symbol_id, expected)? {
+            match response.mcp_declaration_with_lines(symbol_id, expected, include_body)? {
                 Some(found) => projection::declaration(
                     id,
                     found,
