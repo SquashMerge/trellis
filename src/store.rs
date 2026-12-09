@@ -7983,13 +7983,14 @@ const RAW_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_documents SE
 /// staged claim belongs to a staged document. These rows are kept apart from the document
 /// accelerators above, whose absence stays recoverable by FULL.
 const RAW_PROOF_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_proof_documents(capture_id,language,path) SELECT m.capture_id,s.language,s.path FROM stage.documents d CROSS JOIN stage.sources s ON s.ord=d.source_ord CROSS JOIN capture_ids m ON m.ordinal=d.artifact ORDER BY d.source_ord";
-/// The symbol information claims of each capture that define a key their artifact shares
-/// (#1602), one row per claim: its symbol, its namespace (`''` for a local symbol, whose
+/// The symbol information claims with `?1 < claim_id <= ?2` that define a key their artifact
+/// shares (#1602), one row per claim: its symbol, its namespace (`''` for a local symbol, whose
 /// namespace is its document, and for a global key; else the Cargo target's crate root), its
 /// document and its fact digest. A witnessed rejoin reads them to find a key its destination
-/// would restore (#1611). The partial symbol index drives the read, so it touches only claims
-/// that define a symbol, and the staged counts decide each one with two keyed reads.
-const RAW_SHARED_KEYS_SQL: &str = "INSERT INTO semantic_raw_shared_keys SELECT m.capture_id,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest FROM stage.claims c INDEXED BY claims_symbol CROSS JOIN stage.sources s ON s.ord=c.source_ord CROSS JOIN capture_ids m ON m.ordinal=c.artifact LEFT JOIN stage.sources r ON r.ord=c.target_root WHERE c.symbol IS NOT NULL AND c.presence=2 AND (EXISTS(SELECT 1 FROM stage.info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM stage.info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ON CONFLICT DO NOTHING";
+/// would restore (#1611). It runs over the raw proofs' claim ranges, in their pre-write
+/// transactions (#995): the claim key drives it, and the staged counts decide each claim with
+/// two keyed reads.
+const RAW_SHARED_KEYS_SQL: &str = "INSERT INTO semantic_raw_shared_keys SELECT m.capture_id,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest FROM stage.claims c CROSS JOIN stage.sources s ON s.ord=c.source_ord CROSS JOIN capture_ids m ON m.ordinal=c.artifact LEFT JOIN stage.sources r ON r.ord=c.target_root WHERE c.claim_id>?1 AND c.claim_id<=?2 AND c.symbol IS NOT NULL AND c.presence=2 AND (EXISTS(SELECT 1 FROM stage.info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM stage.info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ON CONFLICT DO NOTHING";
 const RAW_EXCLUSIONS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_exclusions SELECT ?1,s.language,s.path,c.exclusion FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.exclusion IS NOT NULL AND c.inherited=0 ORDER BY c.source_ord";
 /// A delta's inherited documents (#1416), which keep their base dispositions.
 const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SELECT ?1,s.language,s.path FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.inherited=1 ORDER BY c.source_ord";
@@ -8257,9 +8258,9 @@ fn prewrite_raw_rows(
     db.execute(RAW_INHERITED_SQL, [batch_id])?;
     gate()?;
     db.execute(&with_capture_ids(&values, RAW_PROOF_DOCUMENTS_SQL), [])?;
-    db.execute(&with_capture_ids(&values, RAW_SHARED_KEYS_SQL), [])?;
     prewrite.next()?;
-    // Proofs in claim ranges of one pre-write transaction each.
+    // Proofs, and the claims of shared keys (#1611), in claim ranges of one pre-write
+    // transaction each.
     let (first, last): (Option<i64>, Option<i64>) = db.query_row(
         "SELECT min(claim_id),max(claim_id) FROM stage.claims",
         [],
@@ -8271,6 +8272,7 @@ fn prewrite_raw_rows(
         while low < last {
             let high = low.saturating_add(step).min(last);
             write_raw_proofs_range(db, &values, low, high)?;
+            db.execute(&with_capture_ids(&values, RAW_SHARED_KEYS_SQL), [low, high])?;
             prewrite.check();
             gate()?;
             prewrite.next()?;

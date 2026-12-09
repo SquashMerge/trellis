@@ -2395,6 +2395,20 @@ fn a_duplicate_symbol_row_reaching_the_closure_or_the_validator_is_rejected_type
 /// is also given by C and by each document of `extra`, so the artifact shares that key.
 /// `b_kinds` are the SCIP kinds B's own informations state for it (two kinds give B two claims).
 fn shared_target_world(extra: &[&str], b_kinds: &[i32]) -> World {
+    let (world, descriptor) = shared_target_batch(extra, b_kinds);
+    drop(world.publish(&descriptor).unwrap());
+    assert!(target_symbol(&world, world.store.index_baseline().unwrap()).is_none());
+    // The import retains one row per claim of the shared key, for the witness's restore check.
+    assert_eq!(
+        world.count("SELECT COUNT(*) FROM semantic_raw_shared_keys WHERE symbol='pkg target.'"),
+        (1 + extra.len() + b_kinds.len()) as i64
+    );
+    world.full_oracle(true);
+    world
+}
+
+/// The world and the unpublished batch of [`shared_target_world`].
+fn shared_target_batch(extra: &[&str], b_kinds: &[i32]) -> (World, (PathBuf, String)) {
     let mut files = vec![
         ("src/A.js", DEFINITIONS_A),
         ("src/B.js", DEFINITIONS_B),
@@ -2426,15 +2440,7 @@ fn shared_target_world(extra: &[&str], b_kinds: &[i32]) -> World {
     let mut fixture = world.fixture().reference("scip-typescript");
     fixture.artifact("javascript", docs);
     let descriptor = world.write(&fixture);
-    drop(world.publish(&descriptor).unwrap());
-    assert!(target_symbol(&world, world.store.index_baseline().unwrap()).is_none());
-    // The import retains one row per claim of the shared key, for the witness's restore check.
-    assert_eq!(
-        world.count("SELECT COUNT(*) FROM semantic_raw_shared_keys WHERE symbol='pkg target.'"),
-        (1 + extra.len() + b_kinds.len()) as i64
-    );
-    world.full_oracle(true);
-    world
+    (world, descriptor)
 }
 
 /// The `pkg target.` symbol row published at `pin`, if any.
@@ -7343,6 +7349,60 @@ fn a_read_during_the_prewrite_answers_the_prior_head() {
     }
     assert_eq!(pin.index_revision, head.index_revision + 1);
     assert_eq!(world.store.status().unwrap().revision, pin);
+}
+
+/// #995 for #1611's retained shared claims: they are written in the raw proofs' claim ranges,
+/// one pre-write transaction each, so at a one-row chunk size the rows land across several
+/// commits (the hook runs between them, after the gate) and end equal to a one-chunk import's.
+#[test]
+fn shared_key_claims_are_prewritten_in_claim_ranges() {
+    use std::sync::Mutex;
+    use trellis::store::BatchPrewriteStage;
+    let rows = |world: &World| -> Vec<(String, String, String, String, String)> {
+        let db = world.db();
+        let mut statement = db
+            .prepare("SELECT symbol,scope,language,path,fact_digest FROM semantic_raw_shared_keys ORDER BY 1,2,3,4,5")
+            .unwrap();
+        statement
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let extra = ["src/D.js", "src/E.js"];
+    let (whole, descriptor) = shared_target_batch(&extra, &[17]);
+    drop(whole.publish(&descriptor).unwrap());
+    let expected = rows(&whole);
+    assert_eq!(expected.len(), 4);
+
+    let (world, descriptor) = shared_target_batch(&extra, &[17]);
+    world.store.set_prewrite_chunk_rows_for_tests(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (index_db, counts) = (world.index_db.clone(), seen.clone());
+    world.store.set_batch_prewrite_hook_for_tests(move |stage| {
+        if stage == BatchPrewriteStage::BetweenChunks {
+            let db = rusqlite::Connection::open_with_flags(
+                &index_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM semantic_raw_shared_keys", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            counts.lock().unwrap().push(count);
+        }
+        Ok(())
+    });
+    drop(world.publish(&descriptor).unwrap());
+    assert_eq!(rows(&world), expected);
+    let counts = seen.lock().unwrap();
+    // Committed between chunks: some chunk saw part of them, and none went backwards.
+    assert!(counts.iter().any(|&n| n > 0 && n < 4), "{counts:?}");
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
 }
 
 /// #995: the publishing transaction names what the pre-write wrote and writes none of it. Every
