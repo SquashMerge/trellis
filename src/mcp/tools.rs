@@ -421,14 +421,109 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
     },
 ];
 fn spec(name: &str) -> Option<&'static ToolSpec> {
-    SPECS.iter().find(|spec| spec.name == name)
+    SPECS
+        .iter()
+        .chain([&EXPLORE_SPEC])
+        .find(|spec| spec.name == name)
+}
+const EXPLORE_SPEC: ToolSpec = ToolSpec {
+    name: super::explore::NAME,
+    fields: &[
+        "schemaVersion",
+        "workspace",
+        "target",
+        "kind",
+        "aspects",
+        "paths",
+        "limit",
+        "offset",
+        "expectedBasis",
+    ],
+    required: &["schemaVersion", "target"],
+    validate: explore_args,
+    summary: Summary::Custom(explore_count, "rows"),
+};
+fn explore_count(envelope: &Value) -> usize {
+    envelope["data"]["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|section| section["rows"].as_array().map_or(0, Vec::len))
+        .sum()
+}
+fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if !o
+        .get("target")
+        .and_then(Value::as_str)
+        .is_some_and(|target| !target.is_empty())
+    {
+        return Err(r.bad("target"));
+    }
+    if !o.get("kind").is_none_or(|kind| {
+        kind.as_str()
+            .is_some_and(|kind| super::explore::KINDS.contains(&kind))
+    }) {
+        return Err(r.bad("kind"));
+    }
+    if !o.get("aspects").is_none_or(|value| {
+        value.as_array().is_some_and(|aspects| {
+            !aspects.is_empty()
+                && aspects.iter().enumerate().all(|(index, aspect)| {
+                    aspect
+                        .as_str()
+                        .is_some_and(|aspect| super::explore::ASPECTS.contains(&aspect))
+                        && !aspects[..index].contains(aspect)
+                })
+        })
+    }) {
+        return Err(r.bad("aspects"));
+    }
+    if o.contains_key("offset")
+        && o.get("aspects").and_then(Value::as_array).map(Vec::len) != Some(1)
+    {
+        return Err(r.bad("offset"));
+    }
+    if !o.get("paths").is_none_or(|paths| {
+        paths.as_array().is_some_and(|paths| {
+            paths.iter().all(|path| {
+                path.as_str()
+                    .is_some_and(crate::references::valid_path_glob)
+            })
+        })
+    }) {
+        return Err(r.bad("paths"));
+    }
+    page(o, r)
+}
+/// Recognition for locally synthesized session failures. The supported union is not authority.
+pub fn known_name_selected(
+    selection: super::catalog::CatalogSelection,
+    name: &str,
+) -> Option<&'static str> {
+    selection
+        .known(name)
+        .then(|| spec(name).map(|spec| spec.name))
+        .flatten()
+}
+/// A relay can synthesize a failure only for a name authorized by its immutable selection.
+pub fn failure_selected(
+    selection: super::catalog::CatalogSelection,
+    name: &str,
+    id: &Value,
+    code: &str,
+    modern: bool,
+) -> Option<Value> {
+    known_name_selected(selection, name).map(|name| result(name, failure(id, code), modern))
 }
 /// The catalog's own spelling of a tool or prompt `name`, for a label that must never echo
 /// a caller's text (#1442).
 pub fn known_name(name: &str) -> Option<&'static str> {
-    spec(name).map(|spec| spec.name).or_else(|| {
-        (name == super::architecture::PROMPT_NAME).then_some(super::architecture::PROMPT_NAME)
-    })
+    spec(name)
+        .filter(|spec| super::catalog::known(spec.name))
+        .map(|spec| spec.name)
+        .or_else(|| {
+            (name == super::architecture::PROMPT_NAME).then_some(super::architecture::PROMPT_NAME)
+        })
 }
 /// The accepted and required argument fields of a known tool.
 #[cfg(test)]
@@ -451,6 +546,13 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "limit") => "`limit` must be an integer from 1 to 50",
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
+        ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
+        ("trellis_explore", "kind") => {
+            "`kind` must be symbol, file, directory, endpoint, layer or app"
+        }
+        ("trellis_explore", "aspects") => {
+            "`aspects` must be a nonempty array of distinct exploration aspects"
+        }
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
              or `?`, no empty, `.` or `..` segment, each at most 4096 bytes"
@@ -1192,7 +1294,10 @@ pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
                 .expect("sanitized failure message")
         )
     } else {
-        let (count, items) = if let Some(candidates) = envelope["data"]["candidates"].as_array() {
+        let (count, items) = if let Some(candidates) = envelope["data"]["candidates"]
+            .as_array()
+            .filter(|candidates| name != super::explore::NAME || !candidates.is_empty())
+        {
             (candidates.len(), "candidates")
         } else {
             spec(name)
@@ -1255,7 +1360,29 @@ pub fn prepare(
     modern: bool,
     workspace: &OpenedWorkspace,
 ) -> PreparedTool {
-    let validation = if name == super::architecture::PROMPT_NAME {
+    prepare_selected(
+        super::catalog::CatalogSelection::Default,
+        name,
+        args,
+        id,
+        modern,
+        workspace,
+    )
+}
+pub fn prepare_selected(
+    selection: super::catalog::CatalogSelection,
+    name: &str,
+    args: Option<&Value>,
+    id: &Value,
+    modern: bool,
+    workspace: &OpenedWorkspace,
+) -> PreparedTool {
+    let validation = if name != super::architecture::PROMPT_NAME && !selection.known(name) {
+        Err(Rejection {
+            code: "invalid_request",
+            message: None,
+        })
+    } else if name == super::architecture::PROMPT_NAME {
         Ok(())
     } else {
         check(name, args)

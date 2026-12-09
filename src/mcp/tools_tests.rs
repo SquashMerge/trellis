@@ -1246,3 +1246,26 @@ fn bounded_work_names_its_bound() {
         "Store is unavailable"
     );
 }
+#[test]
+fn explore_catalog_inventory() {
+    use super::super::catalog::{self, CatalogSelection};
+
+    let explore = CatalogSelection::Explore;
+    assert_eq!(explore.names(), ["trellis_explore"]);
+    assert!(explore.known("trellis_explore"));
+    assert!(!explore.known("trellis_incoming_calls"));
+    assert!(!CatalogSelection::Default.known("trellis_explore"));
+    let implemented = SPECS.iter().chain([&EXPLORE_SPEC]).map(|spec| spec.name);
+    assert!(catalog::supported_names().eq(implemented));
+}
+
+#[test]
+fn explore_schema_budget() {
+    let entry = super::super::explore::entry();
+    let bytes = serde_json::to_vec(&entry).unwrap().len();
+    let default_bytes = serde_json::to_vec(&super::super::catalog::entries())
+        .unwrap()
+        .len();
+    assert!(bytes <= 3072, "explore entry is {bytes} bytes");
+    assert!(bytes * 50 < default_bytes, "explore entry is not below 2%");
+}

@@ -29,6 +29,42 @@ pub const NAMES: [&str; 15] = [
 pub fn known(name: &str) -> bool {
     NAMES.contains(&name)
 }
+/// Immutable session advertisement and authorization, separate from implementation support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSelection {
+    #[default]
+    Default,
+    Explore,
+}
+impl CatalogSelection {
+    pub fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Default => &NAMES,
+            Self::Explore => &[super::explore::NAME],
+        }
+    }
+    pub fn known(self, name: &str) -> bool {
+        self.names().contains(&name)
+    }
+    pub fn entries(self) -> Vec<Value> {
+        match self {
+            Self::Default => entries(),
+            Self::Explore => vec![super::explore::entry()],
+        }
+    }
+    pub fn list(self, modern: bool) -> Value {
+        if modern {
+            json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":self.entries()})
+        } else {
+            json!({"tools":self.entries()})
+        }
+    }
+}
+/// The union is for compatibility identity and implementation inventories, not admission.
+pub fn supported_names() -> impl Iterator<Item = &'static str> {
+    NAMES.into_iter().chain([super::explore::NAME])
+}
 pub fn entries() -> Vec<Value> {
     let mut entries: Vec<Value> = serde_json::from_str(CATALOG).expect("static catalog must parse");
     entries.extend(super::architecture::entries());

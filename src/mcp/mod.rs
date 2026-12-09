@@ -3,6 +3,7 @@ pub mod architecture;
 pub mod catalog;
 pub mod event_prompt;
 pub mod events;
+pub mod explore;
 #[cfg(test)]
 mod find_trigram_tests;
 mod projection;
@@ -26,6 +27,7 @@ pub struct OpenedWorkspace {
     label: String,
     /// CALL_DEADLINE, or a shorter test-support deadline for this connection.
     call_deadline: std::time::Duration,
+    catalog: catalog::CatalogSelection,
     #[cfg(feature = "test-support")]
     hooks: TransportHooksForTests,
     /// A fixture's call-worker budget, in place of the process-wide one.
@@ -71,6 +73,8 @@ pub struct TransportHooksForTests {
     pub worker_done: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Opt-in diagnostic for a selected read/finish error. Never enters MCP output.
     pub evidence_error: Option<EvidenceErrorHook>,
+    /// Attempt-local boundaries after capture/resolution/materialization, before fitting.
+    pub explore: Option<explore::TestHook>,
     /// On the coordinator, at a finished call's send decision after its final
     /// root check, before the last input pass; given the call's ID.
     pub send_decision: Option<CallHookForTests>,
@@ -111,11 +115,20 @@ impl OpenedWorkspace {
             identity,
             label,
             call_deadline: CALL_DEADLINE,
+            catalog: catalog::CatalogSelection::Default,
             #[cfg(feature = "test-support")]
             hooks: TransportHooksForTests::default(),
             #[cfg(feature = "test-support")]
             call_workers: None,
         }
+    }
+    /// Select once before creating a session; reconnecting transports retain this value.
+    pub fn with_catalog(mut self, catalog: catalog::CatalogSelection) -> Self {
+        self.catalog = catalog;
+        self
+    }
+    pub fn catalog(&self) -> catalog::CatalogSelection {
+        self.catalog
     }
     /// Count this connection's call workers against `budget`, which only the
     /// fixture's own connections share, in place of the process-wide budget
@@ -607,6 +620,7 @@ fn evidence_read(
     #[cfg(feature = "test-support")] evidence_error: Option<&EvidenceErrorHook>,
     query: Option<&str>,
     architecture: bool,
+    published_only: bool,
     read: &EvidenceToolReadFn<'_>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let _profile = query.map(|_| crate::search_model::SearchPhaseTimer::start("search_total"));
@@ -767,10 +781,15 @@ fn evidence_read(
         let basis = building.pin;
         let mut waiting = building;
         let still = loop {
-            let still = runtime.architecture_still_building(&waiting, left(), &mut || {
+            let mut check = || {
                 anyhow::ensure!(!cancelled(), "cancelled");
                 Ok(())
-            });
+            };
+            let still = if published_only {
+                runtime.explore_architecture_still_building(&waiting, left(), &mut check)
+            } else {
+                runtime.architecture_still_building(&waiting, left(), &mut check)
+            };
             match still {
                 // #1329: the owner passed the pin (the head moved) and builds the new head.
                 // Wait for that one while time remains: a read admitted now would only find
@@ -1398,7 +1417,14 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 Ok(selected_workspace) => selected_workspace,
             };
             let answering = selected_workspace.as_ref().unwrap_or(&workspace);
-            let mut tool = tools::prepare(&name, arguments.as_ref(), &id, modern, answering);
+            let mut tool = tools::prepare_selected(
+                workspace.catalog,
+                &name,
+                arguments.as_ref(),
+                &id,
+                modern,
+                answering,
+            );
             let mut sampled_catching_up = catching_up;
             let mut envelope = tool.response["structuredContent"].clone();
             let mut pending_coverage = None;
@@ -1465,6 +1491,12 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 ("trellis_call_graph", Some(args)) => readers::call_graph_read(cx, args),
                 (show::NAME, Some(args)) => readers::show_read(cx, args),
                 ("trellis_read_source", Some(args)) => readers::source_read(cx, args),
+                (explore::NAME, Some(args)) => explore::reader(
+                    cx,
+                    args,
+                    #[cfg(feature = "test-support")]
+                    workspace.hooks.explore.as_ref(),
+                ),
                 _ => None,
             };
             if let Some(tool_read) = tool_read
@@ -1474,6 +1506,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 // second for the `building` answer. A find, search or call graph `app` filter
                 // reads the head's core too (#851), and answers alike (#1278).
                 let architecture_read = architecture::is_tool(&name)
+                    || name == explore::NAME
                     || name == architecture::PROMPT_NAME
                     || args.is_some_and(|args| args.contains_key("app"));
                 let publish = |sampled: bool| {
@@ -1497,6 +1530,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                             .expect("validated search query")
                     }),
                     architecture_read,
+                    name == explore::NAME,
                     &*tool_read,
                 ) {
                     Ok((found, sampled)) => {
@@ -2219,7 +2253,7 @@ impl<W: std::io::Write> Connection<W> {
             #[cfg(feature = "test-support")]
             waiting_hook: workspace.hooks.settle_waiting.clone(),
         };
-        let session = session::Session::new();
+        let session = session::Session::selected(workspace.catalog);
         let completed: VecDeque<(u64, std::io::Result<CallOutcome>)> = VecDeque::new();
         let in_flight: HashMap<u64, InFlight> = HashMap::new();
         let writer = output;
@@ -2876,7 +2910,7 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::PromptList => architecture::list(modern),
                         session::Action::EventsList => events::list(),
                         session::Action::Skills(method) => skills::answer(*method),
-                        _ => catalog::list(modern),
+                        _ => self.workspace.catalog.list(modern),
                     })
                 }
             };
@@ -3089,7 +3123,7 @@ fn receive(
             session.eof();
             return true;
         }
-        Ok(Some(request)) => match session.accept(request, catalog::known) {
+        Ok(Some(request)) => match session.accept_selected(request) {
             session::Event::Error(error) => {
                 outcomes.push_back(impl_receive::Outcome::Error(error, relay))
             }

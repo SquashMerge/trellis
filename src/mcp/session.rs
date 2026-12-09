@@ -48,6 +48,7 @@ pub enum Event {
 }
 pub struct Session {
     mode: Mode,
+    catalog: super::catalog::CatalogSelection,
     next_token: u64,
     pending: HashMap<IdKey, Admission>,
 }
@@ -58,11 +59,22 @@ impl Default for Session {
 }
 impl Session {
     pub fn new() -> Self {
+        Self::selected(super::catalog::CatalogSelection::Default)
+    }
+    pub fn selected(catalog: super::catalog::CatalogSelection) -> Self {
         Self {
             mode: Mode::Unselected,
+            catalog,
             next_token: 0,
             pending: HashMap::new(),
         }
+    }
+    pub fn catalog(&self) -> super::catalog::CatalogSelection {
+        self.catalog
+    }
+    pub fn accept_selected(&mut self, request: Request) -> Event {
+        let catalog = self.catalog;
+        self.accept(request, |name| catalog.known(name))
     }
     pub fn mode(&self) -> Mode {
         self.mode
