@@ -114,9 +114,16 @@ async function published(callback, extra = new Map()) {
     page.on("pageerror", error => errors.push(error.message));
     page.on("console", message => { if (message.type() === "error" && /Content Security Policy|CSP/i.test(message.text())) errors.push(message.text()); });
     page.on("request", request => { const url = new URL(request.url()); if (url.pathname.startsWith("/api/")) requests.push({url, method:request.method()}); });
+    // The checkout's full status and head digest answers, in arrival order: each one's
+    // published `catchingUp`, or undefined for a 304 or a failed read.
+    const catchingUp = [];
+    page.on("response", response => {
+      if (!/^\/api\/checkouts\/[0-9a-f]+\/status(?:\/head)?$/.test(new URL(response.url()).pathname)) return;
+      catchingUp.push(response.status() === 200 ? response.json().then(body => body?.catchingUp, () => undefined) : undefined);
+    });
     await H.connect(page, server, paths.token);
     await page.locator("#view-treemap").click(); await ready(page);
-    await callback({page, paths, server, pin, requests});
+    await callback({page, paths, server, pin, requests, catchingUp});
     assert.deepEqual(errors, [], "production assets and repository labels obey strict CSP");
     assert.deepEqual(await page.evaluate(() => window.treemapCspViolations), []);
     assert.equal(requests.some(row => row.method === "POST" && row.url.pathname.endsWith("/index")), false, "browsing never indexes");
@@ -676,15 +683,25 @@ test("Treemap keeps to its panel's width, grows only downward, and keeps its sum
 
 // #527: startup reads the full status once and polls only its small head digest, reads the
 // library catalog only on demand, and reads architecture and metrics once per revision.
+// #906 reads the full status again whenever the head digest's `catchingUp` differs from the
+// status the page holds. A daemon still catching up when the page loads (a loaded machine,
+// #1623) therefore earns later reads, at most one per change of its published `catchingUp`.
 test("Startup load: one full status, head digests, no eager library catalog, and per-revision architecture and metrics", {timeout:240000}, async () => published(async selected => {
   const {page, requests} = selected;
   const route = row => row.url.pathname.replace(/^\/api\/checkouts\/[0-9a-f]+\//, "");
   const count = name => requests.filter(row => route(row) === name).length;
+  const fullStatusReads = async (expected, message) => {
+    const published = (await Promise.all(selected.catchingUp)).filter(value => typeof value === "boolean");
+    const changes = published.filter((value, index) => index > 0 && value !== published[index - 1]).length;
+    const reads = count("status");
+    assert.ok(reads >= expected && reads <= expected + changes,
+      `${message}: ${reads} full status reads, expected ${expected} and at most ${changes} more for the published catchingUp ${JSON.stringify(published)}`);
+  };
   const treemapReads = () => requests.filter(row => route(row) === "metrics" && row.url.searchParams.get("scope") === "revision" && !row.url.searchParams.has("topCognitive")).length;
   await page.locator("#view-architecture").click();
   await page.waitForFunction(() => document.querySelector("#architecture-state")?.dataset.state === "ready" && document.querySelector("#architecture-diagram svg"));
   await page.waitForTimeout(300);
-  assert.equal(count("status"), 1, "the full status is read once at startup");
+  await fullStatusReads(1, "the full status is read once at startup");
   assert.ok(count("status/head") >= 1, "pinned reads compare the shown revision with the head digest");
   assert.equal(count("dependencies"), 0, "the library catalog is not read until an in-context entry needs it");
   const digest = await page.evaluate(async () => (await api("/api/status/head")));
@@ -698,12 +715,12 @@ test("Startup load: one full status, head digests, no eager library catalog, and
   }
   assert.equal(count("architecture"), architectureReads, "returning to Architecture reuses this revision's read");
   assert.equal(treemapReads(), metricsReads, "returning to Treemap reuses this revision's read");
-  assert.equal(count("status"), 1);
+  await fullStatusReads(1, "switching views reads no full status");
   // Refresh drops the cached reads and reads the current view again.
   await H.reveal(page, "#refresh"); await page.locator("#refresh").click();
   for (const deadline = Date.now() + 120000; count("architecture") === architectureReads; await page.waitForTimeout(50)) assert.ok(Date.now() < deadline, "Refresh reads Architecture again");
   await page.waitForFunction(() => document.querySelector("#architecture-state")?.dataset.state === "ready" && document.querySelector("#architecture-diagram svg"));
   assert.equal(count("architecture"), architectureReads + 1);
-  assert.equal(count("status"), 2, "an explicit Refresh reads the full status");
+  await fullStatusReads(2, "an explicit Refresh reads the full status");
   assert.equal(count("dependencies"), 0);
 }));
