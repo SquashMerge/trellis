@@ -754,6 +754,12 @@ fn metrics_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             "invalid metrics path" | "path" => "path",
             "source set ID" => "sourceSetId",
             "invalid app" => "app",
+            message if message.starts_with("invalid continuation:") => {
+                return Rejection {
+                    code: "invalid_request",
+                    message: Some("A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."),
+                };
+            }
             _ => "scope",
         };
         r.bad(field)

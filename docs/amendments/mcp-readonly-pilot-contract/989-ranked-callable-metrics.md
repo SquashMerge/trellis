@@ -4,7 +4,7 @@
 - **Owner ruling:** [2026-11-29 product scope](https://github.com/SquashMerge/trellis/issues/989): rank existing measured callables across revision, app and directory, with inclusive thresholds, counts and pagination, through CLI and MCP; no new scoring or CI enforcement.
 - **Date:** 2026-11-29
 - **Ratification:** Ratified by the supervisor on 2026-12-03 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-11-29 scope ruling on #989 (confirmed 2026-12-02: all four metrics) and the supervisor's review rulings (pinned continuation, rules-input restart semantics).
-- **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [Shared schema and limits](../../mcp-readonly-pilot-contract.md#shared-schema-and-limits), [Apps and app filters](../../mcp-readonly-pilot-contract.md#amendment-851-apps-in-describe-an-app-filter-and-trellis_endpoints), [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [Aggregation and unavailability](../../metrics.md#aggregation-and-unavailability), [Rows shared with Architecture](../../metrics.md#rows-shared-with-architecture-556)
+- **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [Shared schema and limits](../../mcp-readonly-pilot-contract.md#shared-schema-and-limits), [Apps and app filters](../../mcp-readonly-pilot-contract.md#amendment-851-apps-in-describe-an-app-filter-and-trellis_endpoints), [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [Aggregation and unavailability](../../metrics.md#aggregation-and-unavailability), [Rows shared with Architecture](../../metrics.md#rows-shared-with-architecture-556), [#1590 catalog budget](1590-small-output-schemas.md#amendment-1590-small-advertised-output-schemas)
 
 This ratified amendment records the additive wire contract.
 The owner ruling settles product scope; it does not approve a change to the existing
@@ -121,7 +121,7 @@ full partialFiles are never clipped: fixed metadata overflow fails even with no
 crossing rows or an empty terminal page. Fixed metadata over the target but
 under the hard cap may succeed empty or with a fitting single row.
 
-Request 16,384, response 65,536 and catalog transport 262,146-byte caps
+Request 16,384, response 65,536 and catalog transport 262,144-byte caps
 are unchanged.
 
 **Catalog budget addendum (Ratification: proposed).** In the [Budget bullet of #1590](1590-small-output-schemas.md), the #1376 253,952-byte budget no longer applies to the opt-in full catalog (`--tools all --full-output-schemas`), per the owner (2026-12-09, #1478); the unchanged 262,144-byte `CATALOG_BYTES` bounds it in modern and legacy mode. The default catalog and per-entry budgets are unchanged.

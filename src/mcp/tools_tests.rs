@@ -135,6 +135,14 @@ fn metrics_ranked_validation() {
         let mut args = good(name);
         args["offset"] = json!(offset);
         assert_eq!(validate(name, Some(&args)), expected, "{args}");
+        if offset != 0 {
+            assert_eq!(
+                super::check(name, Some(&args)).unwrap_err().message,
+                Some(
+                    "A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."
+                )
+            );
+        }
     }
     let mut app_directory = directory.clone();
     app_directory["app"] = json!("web");

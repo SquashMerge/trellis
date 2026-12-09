@@ -49,6 +49,7 @@ unchanged.
   `tools/list` frame, with the largest admitted request ID, is at most 65,536 bytes. The
   #1376 253,952-byte frame budget still bounds the full catalog, and the 262,144-byte
   `CATALOG_BYTES` cap is unchanged.
+  *Amended by [#989: ranked callable metrics](989-ranked-callable-metrics.md): the opt-in full catalog is bounded by `CATALOG_BYTES`, not the 253,952-byte budget; default budgets are unchanged.*
 - **Sizes.** The default catalog is 43,317 bytes, against 245,607 for the full one (compact
   JSON); its output schemas are 12,130 bytes against 214,420. The modern `tools/list` frame
   with the largest request ID is 43,690 bytes by default (legacy 43,633), and 245,980 (legacy
