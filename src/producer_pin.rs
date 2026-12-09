@@ -930,6 +930,30 @@ mod tests {
         assert_eq!(other.target_hash("x86_64-apple-darwin"), None);
         assert_eq!(other.version, row.version);
         assert_eq!(other.executable_hash, row.executable_hash);
+        // The resident driver is pinned per target too (#1531, #1533): each release target's
+        // own binary, each qualified by the full harness on that target (A4), so each target
+        // selects its own driver hash and may submit deltas. A target no harness ran on selects
+        // none and keeps `rust-analyzer scip` (#1558).
+        let pin = pinned_producer_by_id("rust-analyzer").unwrap();
+        let mode = native_delta_mode_of(&pin).expect("rust-analyzer records a delta mode");
+        let driver = |target: &str| {
+            qualified_driver(&mode.driver_sha256, &mode.qualification, target).map(str::to_owned)
+        };
+        let drivers = [
+            "aarch64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ]
+        .map(|target| {
+            assert!(delta_qualified_on(&pin, target), "{target}");
+            driver(target).unwrap_or_else(|| panic!("no qualified driver for {target}"))
+        });
+        assert!(drivers.iter().all(|hash| hexhash(hash)));
+        assert_ne!(drivers[0], drivers[1]);
+        assert_ne!(drivers[0], drivers[2]);
+        assert_ne!(drivers[1], drivers[2]);
+        assert_eq!(driver("x86_64-apple-darwin"), None);
+        assert!(!delta_qualified_on(&pin, "x86_64-apple-darwin"));
     }
 
     /// #1498: each target's pin carries the version its binary reports, as recorded from

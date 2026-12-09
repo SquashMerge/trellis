@@ -228,7 +228,7 @@ a mutable global “current project.” Future registry enumeration must itself 
 
 ## Proposed agent tools
 
-**Phase 1 exposes exactly five MCP tools**, with portable ASCII underscore wire names in this order:
+**The original Phase 1 plan** used five MCP tools with portable ASCII underscore wire names:
 
 | Tool | Phase 1 purpose |
 | --- | --- |
@@ -241,9 +241,10 @@ a mutable global “current project.” Future registry enumeration must itself 
 Every read comes from one snapshot and reports its basis. Pins are optional: a client may send a
 complete `expectedBasis`, or `expectedContentHash` for a source read, and a stale one always conflicts.
 Find, declaration and outgoing results use `doc` references into their per-result `documents` table;
-symbols, declaration data and calls include 1-based inclusive source `lines` where selectable. Read
-source with the referenced path, lines, same `expectedBasis` and document `contentHash`, subject to
-source caps. Every tool's deterministic `content[0].text` summary is at most 512 UTF-8 bytes; the
+symbols, declaration data and calls include 1-based inclusive source `lines` where selectable.
+Use Trellis for navigation and evidence, and your own file reader to open those paths and lines.
+The explicit cached range reader is available with `trellis mcp --tools all`. Every tool's
+deterministic `content[0].text` summary is at most 512 UTF-8 bytes; the
 full schema-valid result is `structuredContent`. These tools serve syntax-tier evidence; any
 future semantic extension needs its own ratified contract. Incoming calls and richer navigation
 remain future tools. See the [MCP contract](mcp-readonly-pilot-contract.md) for exact limits and schemas.
@@ -362,8 +363,8 @@ rotate store generation; manifest/hash validation also guards accidental revisio
 
 The implemented [local topology](local-topology.md) has per-checkout index caches, the shared fact
 cache and native refresh/delta publication owned by the per-user daemon's checkout worker.
-`trellis mcp` exposes describe -> find_symbols -> declaration -> outgoing_calls -> read_source
-through that daemon. Incoming calls remain future work. The
+The initial describe, symbol search, declaration and outgoing-call tools were delivered through
+that daemon; the default catalog has since expanded. The
 [MCP contract](mcp-readonly-pilot-contract.md) is the current wire/acceptance contract; MCP
 protocol fixtures test it without Herdr, Mimir, a model or a provider.
 Historically, [#8](https://github.com/SquashMerge/trellis/issues/8) sequenced storage/publication

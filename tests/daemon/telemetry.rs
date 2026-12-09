@@ -77,6 +77,7 @@ impl Fixture {
         let mut child = self
             .command(env)
             .arg("mcp")
+            .args(["--tools", "all"])
             .arg("--workspace")
             .arg(&self.root)
             .process_group(0)

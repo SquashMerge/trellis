@@ -70,12 +70,51 @@ fn version(path: &str, file: usize) -> McpDocumentVersion {
     }
 }
 
+#[test]
+fn declaration_body_keeps_the_longest_prefix_that_fits_the_frame() {
+    let (incoming, _) = incoming(0);
+    let mut selected = incoming.selected;
+    let line = "\0".repeat(1023) + "\n";
+    let text = line.repeat(16);
+    selected.body = Some(crate::store::mcp_read::McpDeclarationBody {
+        text: text.clone(),
+        omitted_lines: 2,
+    });
+    let id = json!(1);
+    let mut envelope = super::declaration(
+        &id,
+        selected,
+        &Tiers::default(),
+        std::path::Path::new("/root"),
+        false,
+        true,
+    )
+    .unwrap();
+    let frame_fits = |envelope: &Value| {
+        let result = crate::mcp::tools::result("trellis_declaration", envelope.clone(), true);
+        let frame = json!({"jsonrpc":"2.0","id":id,"result":result});
+        serde_json::to_vec(&frame).unwrap().len() < crate::mcp::wire::RESPONSE_BYTES
+    };
+    assert!(frame_fits(&envelope));
+    let body = &envelope["data"]["body"];
+    let shown = body["text"].as_str().unwrap();
+    let shown_lines = shown.lines().count();
+    assert!(shown_lines > 0 && shown_lines < 16);
+    assert_eq!(shown, &text[..shown_lines * line.len()]);
+    assert_eq!(body["omittedLines"], 18 - shown_lines);
+    assert_eq!(body["truncated"], true);
+    envelope["data"]["body"]["text"] = json!(&text[..(shown_lines + 1) * line.len()]);
+    envelope["data"]["body"]["omittedLines"] = json!(17 - shown_lines);
+    assert!(!frame_fits(&envelope));
+}
+
 /// `callers` name-matched sites, two per test file, each with a resolved
 /// rust-analyzer binding and its own proof, as `index_workspace`'s callers have.
 fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic) {
     let owner_path = "src/indexer.rs";
     let owner = declaration(owner_path, 0, "index_workspace", 100);
     let selected = McpDeclarationWithLines {
+        body: None,
         selected: McpDeclaration {
             declaration: owner.clone(),
             content_hash: hex(7, 64),
@@ -1730,6 +1769,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
     let owner_path = "src/mcp/projection.rs";
     let owner = declaration(owner_path, 0, "run_call", 100);
     let selected = McpDeclarationWithLines {
+        body: None,
         selected: McpDeclaration {
             declaration: owner.clone(),
             content_hash: hex(7, 64),

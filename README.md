@@ -141,12 +141,16 @@ ACP sessions and embedded terminals are **not implemented yet**. The authenticat
 `serve` daemon remains separate.
 
 Run `trellis mcp --workspace <path>` for the local, read-only stdio daemon client. Its catalog has
-fifteen tools, in this order: `trellis_workspace_describe`, `trellis_find_symbols`,
+fourteen tools by default, in this order: `trellis_workspace_describe`, `trellis_find_symbols`,
 `trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`,
-`trellis_read_source`, `trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
+`trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
 `trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
-`trellis_rules_for`. The daemon serves evidence from one selected,
-validated cached snapshot; before a valid head is ready, evidence tools return typed
+`trellis_rules_for`. By default each tool advertises a small, open output schema, because
+code-mode clients turn output schemas into types the model reads;
+`trellis mcp --full-output-schemas` advertises the full, closed schemas instead (#1590).
+Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
+The two flags can be used together. The daemon serves evidence from one selected, validated
+cached snapshot; before a valid head is ready, evidence tools return typed
 `index_not_ready`, while describe can report not-ready status. Declaration, outgoing calls,
 incoming calls and the call graph name their symbol by `symbolId` or by `lookupKey`. Declaration
 has no `limit` or `view`; outgoing calls has an optional `limit` and no `view`.
@@ -158,8 +162,12 @@ graph, `trellis query` (`--semantic-producer-id`), `trellis symbols`, `trellis s
 language) and the browser apply the same per-language policy (owner ruling 2026-10-30, #483).
 Find, declaration and outgoing results use compact `doc` references into their `documents` table.
 Symbols, declaration data and calls include inclusive 1-based `lines` beside byte ranges when the
-source is selectable; `NativeCandidate` has no `lines`. Use the returned `evidenceBasis` and
-referenced document `contentHash` to pin a bounded `trellis_read_source` by path and lines.
+source is selectable; `NativeCandidate` has no `lines`. Use Trellis for navigation and evidence,
+and your own file-reading tools to open the returned paths and lines. When you need the exact
+snapshot, `trellis_declaration` with `includeBody:true` returns `data.body`: a prefix of the
+declaration's whole lines (up to 200 lines and 16 KiB), with `truncated` and `omittedLines`.
+Clients using `--tools all` can also pin an explicit cached range with `evidenceBasis` and the
+referenced document's `contentHash`.
 Each tool's `content[0].text` is a deterministic summary of at most 512 UTF-8 bytes; the full,
 schema-valid result is in `structuredContent`. MCP does not execute repository code, enroll
 grants, expose an HTTP listener or accept authenticated MCP intake, and no tool requests an index
@@ -206,6 +214,9 @@ above; the [MCP contract](docs/mcp-readonly-pilot-contract.md) describes each to
 Code evidence remains pinned and cached; only the fixed `.trellis/rules.toml` is
 read as current configuration with its own digest. Proposals are diffs for human
 review, never server-applied changes.
+
+Rules check and explain support opt-in [compact evidence output](docs/rules-compact-output.md):
+use MCP `"compact": true` or CLI check `--format compact`; full JSON remains the default.
 
 The daemon watches and refreshes native evidence. Semantic evidence for all five languages comes
 from pinned producers run through `trellis producer`; a checkout can opt in to approved automatic

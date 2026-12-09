@@ -2403,6 +2403,92 @@ async fn a_transient_file_under_git_does_not_make_reads_catch_up() {
     assert!(!runtime.catching_up());
 }
 
+/// Build tools can remove an entire temporary subtree before the callback runs.
+/// Hold the worker at ingress, as in the `.git/index.lock` regression above:
+/// no debounce or inventory can hide a falsely accepted hint from these reads.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn transient_build_output_does_not_make_reads_catch_up_or_hide_source() {
+    use notify::{
+        Event, EventKind,
+        event::{CreateKind, ModifyKind, RemoveKind},
+    };
+    let base = tempfile::tempdir().unwrap();
+    let checkout = base.path().canonicalize().unwrap().join("work");
+    let id = init_selection_checkout(&checkout, "function before() {}\n");
+    for dir in ["target", "dist", "build"] {
+        fs::create_dir(checkout.join(dir)).unwrap();
+        fs::write(
+            checkout.join(dir).join("ignored.js"),
+            "function ignoredOutput() {}\n",
+        )
+        .unwrap();
+    }
+    // Even explicit negations do not override inventory's layout exclusions.
+    fs::write(checkout.join(".gitignore"), "!target/\n!dist/\n!build/\n").unwrap();
+    fs::write(checkout.join("target/.ignore"), "!*.js\n").unwrap();
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    let runtime = idle_detached(&mut registry, &id).await;
+    let held = runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for dir in ["target", "dist", "build"] {
+            let temporary = checkout.join(dir).join("temporary");
+            fs::create_dir(&temporary).unwrap();
+            let path = temporary.join("gone.js");
+            fs::write(&path, "function transient() {}\n").unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(&temporary).unwrap();
+            for kind in [
+                EventKind::Create(CreateKind::File),
+                EventKind::Remove(RemoveKind::File),
+            ] {
+                assert!(held.hold_worker_with_watch_hint_for_tests(
+                    Ok(Event::new(kind).add_path(path.clone())),
+                    || {
+                        assert!(!held.catching_up(), "{dir}: {kind:?}");
+                        assert_eq!(held.cli_symbols("before", 10).unwrap()["catchingUp"], false);
+                    },
+                ));
+            }
+        }
+        // A source edit amid the same output activity must retain its intent.
+        fs::write(checkout.join("a.js"), "function after() {}\n").unwrap();
+        assert!(held.hold_worker_with_watch_hint_for_tests(
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(checkout.join("a.js"))),
+            || {
+                assert!(held.catching_up());
+                assert_eq!(held.cli_symbols("before", 10).unwrap()["catchingUp"], true);
+            },
+        ));
+        for dir in ["target", "dist"] {
+            let path = checkout.join(dir).join("gone-again.js");
+            fs::write(&path, "function transient() {}\n").unwrap();
+            fs::remove_file(&path).unwrap();
+            assert!(held.hold_worker_with_watch_hint_for_tests(
+                Ok(Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)),
+                || {},
+            ));
+        }
+    })
+    .await
+    .unwrap();
+    ready(&runtime).await;
+    assert!(!runtime.catching_up());
+    assert_eq!(
+        runtime.cli_symbols("after", 10).unwrap()["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        runtime.cli_symbols("ignoredOutput", 10).unwrap()["data"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// #1567: filtering `.git` leaves a branch switch to what has always noticed it, the
 /// working-tree files Git rewrites. Real Git and real OS watcher delivery.
 #[cfg(feature = "test-support")]
@@ -2453,16 +2539,35 @@ async fn a_branch_switch_is_still_picked_up_with_git_noise_filtered() {
             .unwrap()
             .delay_timed_work_for_tests()
     );
+    // One switch is not enough (#1619): on a loaded macOS host, FSEvents can
+    // drop the event for Git's rewrite of a.js with no rescan notice, and with
+    // periodic inventory off nothing else would find it. So while the
+    // checkout is at rest on the wrong branch, switch away and back about
+    // every two seconds; each round trip is a new Git rewrite and leaves the
+    // tree on `first`. A round trip can itself be captured at `second` and
+    // then lose its last event, so the test ends only when the checkout is
+    // at rest (settled and not catching up, which also outlasts late OS
+    // events) and the index then shows `first`. A stuck `catchingUp` or a
+    // switch never picked up hangs here, at the one backstop.
     git(&["checkout", "--quiet", "first"]);
     tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
-        while (found("onFirst"), found("onSecond")) != (1, 0) {
+        let mut polls = 0;
+        loop {
+            ready(&runtime).await;
+            let at_rest = !runtime.catching_up();
+            if at_rest && (found("onFirst"), found("onSecond")) == (1, 0) {
+                break;
+            }
+            polls += 1;
+            if at_rest && polls % 80 == 0 {
+                git(&["checkout", "--quiet", "second"]);
+                git(&["checkout", "--quiet", "first"]);
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("the watcher did not pick up the branch switch");
-    ready(&runtime).await;
-    assert!(!runtime.catching_up());
+    .expect("the checkout did not come to rest on the first branch");
 }
 
 /// Wait for a test hook on the worker thread without blocking the runtime.

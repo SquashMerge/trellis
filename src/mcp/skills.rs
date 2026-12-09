@@ -314,6 +314,26 @@ mod tests {
         }
     }
 
+    /// #1597: a skill names only tools of the default catalog, or the proposal prompt.
+    #[test]
+    fn skills_name_only_default_catalog_tools() {
+        for skill in &SKILLS {
+            for (path, text) in skill.files {
+                for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if word.starts_with("trellis_")
+                        && word != super::super::architecture::PROMPT_NAME
+                    {
+                        assert!(
+                            super::super::catalog::ToolSet::Default.allows(word),
+                            "{}/{path}: {word} is not in the default catalog",
+                            skill.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Each read fits the ordinary response cap with room to spare.
     #[test]
     fn every_read_fits_the_response_cap() {

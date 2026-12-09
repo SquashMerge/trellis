@@ -620,6 +620,8 @@ fn read_reply_capped(
 fn attach_mcp(
     mut stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
+    schemas: crate::mcp::catalog::OutputSchemas,
+    tool_set: crate::mcp::catalog::ToolSet,
     attachments: &[protocol::McpAttachment],
     deadline: Instant,
 ) -> io::Result<UnixStream> {
@@ -634,6 +636,9 @@ fn attach_mcp(
             "relay": true,
             "mcpIdentity": protocol::mcp_identity(),
             "attachments": attachments,
+            // `trellis mcp --full-output-schemas` (#1590).
+            "fullOutputSchemas": schemas == crate::mcp::catalog::OutputSchemas::Full,
+            "toolSet": tool_set,
         }),
     };
     // One absolute deadline for the request and its reply (#1293).
@@ -757,10 +762,12 @@ fn mcp_failure(
 fn protocol_event(
     request: crate::mcp::wire::Request,
     mode: crate::mcp::session::Mode,
+    tool_set: crate::mcp::catalog::ToolSet,
 ) -> (crate::mcp::session::Event, crate::mcp::session::Mode) {
-    use crate::mcp::{catalog, session, wire};
+    use crate::mcp::{session, wire};
     use serde_json::json;
     let mut session = session::Session::new();
+    let allows = |name: &str| tool_set.allows(name);
     let bootstrap = match mode {
         session::Mode::Unselected => None,
         session::Mode::Modern => Some((
@@ -783,7 +790,7 @@ fn protocol_event(
             method: method.into(),
             params: Some(params),
         };
-        let session::Event::Admitted(admission) = session.accept(seed, catalog::known) else {
+        let session::Event::Admitted(admission) = session.accept(seed, allows) else {
             unreachable!("fixed relay bootstrap must be valid")
         };
         let prepared = session
@@ -797,10 +804,10 @@ fn protocol_event(
                 method: "notifications/initialized".into(),
                 params: None,
             };
-            let _ = session.accept(notification, catalog::known);
+            let _ = session.accept(notification, allows);
         }
     }
-    let event = session.accept(request, catalog::known);
+    let event = session.accept(request, allows);
     (event, session.mode())
 }
 
@@ -1324,6 +1331,7 @@ const MAX_DUE: usize = 2048;
 /// each outcome: cancelled -> its original deadline -> written.
 struct Relay<'a, W: std::io::Write> {
     workspace: &'a crate::store::topology::WorkspaceIdentity,
+    tool_set: crate::mcp::catalog::ToolSet,
     receiver: &'a FrameReceiver,
     stdin: std::sync::Arc<StdinFence>,
     /// The first frame read past the last fence; it is handled next.
@@ -1563,7 +1571,7 @@ impl<W: std::io::Write> Relay<'_, W> {
             self.due_response(value, response, None);
             return Ok(());
         }
-        let (event, mode) = protocol_event(request, self.mode);
+        let (event, mode) = protocol_event(request, self.mode, self.tool_set);
         self.mode = mode;
         match event {
             session::Event::Error(error) => {
@@ -2084,6 +2092,8 @@ impl<W: std::io::Write> Relay<'_, W> {
 pub fn relay_stdio(
     stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
+    schemas: crate::mcp::catalog::OutputSchemas,
+    tool_set: crate::mcp::catalog::ToolSet,
     mut reconnect: impl FnMut(Instant) -> io::Result<UnixStream>,
 ) -> io::Result<()> {
     let doorbell = std::sync::Arc::new(Doorbell::default());
@@ -2096,7 +2106,7 @@ pub fn relay_stdio(
               attachments: &[protocol::McpAttachment],
               deadline: Instant|
               -> io::Result<DaemonConnection> {
-            let stream = attach_mcp(stream?, workspace, attachments, deadline)?;
+            let stream = attach_mcp(stream?, workspace, schemas, tool_set, attachments, deadline)?;
             stream.set_read_timeout(None)?;
             spawn_reply_reader(&stream, generation, reply_sender.clone(), doorbell.clone())?;
             Ok(DaemonConnection { stream, generation })
@@ -2154,6 +2164,7 @@ pub fn relay_stdio(
     };
     let mut relay = Relay {
         workspace,
+        tool_set,
         receiver: &receiver,
         stdin,
         held: None,
@@ -2536,6 +2547,7 @@ mod reply_gate_tests {
         fn relay_on<'a>(&'a self, frames: &'a FrameReceiver) -> Relay<'a, Vec<u8>> {
             Relay {
                 workspace: &self.workspace,
+                tool_set: Default::default(),
                 receiver: frames,
                 stdin: self.fence.clone(),
                 held: None,
@@ -2715,6 +2727,8 @@ mod reply_gate_tests {
             let server = std::thread::spawn(move || {
                 let request: Request = protocol::read_frame(&mut daemon).unwrap();
                 assert_eq!(request.payload["mcpIdentity"], protocol::mcp_identity());
+                assert_eq!(request.payload["fullOutputSchemas"], false);
+                assert_eq!(request.payload["toolSet"], "default");
                 let mut payload = json!({"result":true});
                 if let Some(identity) = identity {
                     payload["mcpIdentity"] = identity;
@@ -2734,6 +2748,8 @@ mod reply_gate_tests {
             let result = attach_mcp(
                 client,
                 &fixture.workspace,
+                crate::mcp::catalog::OutputSchemas::Envelope,
+                Default::default(),
                 &[],
                 Instant::now() + ATTACH_TIMEOUT,
             );

@@ -107,6 +107,75 @@ fn watcher_skips_an_unreadable_source_and_recovers_when_it_changes_back() {
     }
 }
 
+/// #1601: a symlink is never a source, whatever it points to: a file in the checkout, a
+/// directory, a file outside the checkout or nothing. The first index publishes with such links
+/// present, and adding or removing them later never fails a watcher reconciliation.
+#[cfg(unix)]
+#[test]
+fn watcher_skips_source_symlinks_as_they_come_and_go() {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = workspace.path().to_owned();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/a.ts"), "export function a() {}\n").unwrap();
+    let edited = root.join("b.ts");
+    fs::write(&edited, "export function b() {}\n").unwrap();
+    let escaped = outside.path().join("o.ts");
+    fs::write(&escaped, "export function o() {}\n").unwrap();
+    let links = [
+        ("file.ts", root.join("src/a.ts")),
+        ("dir.ts", root.join("src")),
+        ("out.ts", escaped),
+        ("gone.ts", root.join("missing.ts")),
+    ];
+    let add = || {
+        for (link, target) in &links {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+    };
+    let only_regular_sources = |store: &Store| {
+        let status = store.status().unwrap();
+        assert_eq!(status.stats.files, 2);
+        assert!(status.diagnostics.is_empty(), "{:?}", status.diagnostics);
+        for (link, _) in &links {
+            assert!(store.source_at(link, None).unwrap().is_none(), "{link}");
+        }
+        assert!(store.source_at("src/a.ts", None).unwrap().is_some());
+    };
+    add();
+    let store =
+        trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), workspace.path()));
+    let options = IndexOptions::new(workspace.path().to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let session =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    only_regular_sources(&store);
+    let mut work = WatcherWork::new(&store, &session, &options).unwrap();
+    // Each step also edits a regular source, so the step ends with a publication whose
+    // capture walked after the links changed.
+    let mut publish = |text: &str| {
+        let before = store.status().unwrap().revision;
+        fs::write(&edited, text).unwrap();
+        let until = Instant::now() + trellis::testing::HANG_BACKSTOP;
+        while store.status().unwrap().revision == before {
+            assert!(Instant::now() < until, "the watcher did not publish");
+            work.reconcile_due(&store, &session, &options, &cancel, false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(store.source_at("b.ts", None).unwrap().unwrap().1.text, text);
+    };
+    for (link, _) in &links {
+        fs::remove_file(root.join(link)).unwrap();
+    }
+    publish("export function removed() {}\n");
+    only_regular_sources(&store);
+    add();
+    publish("export function added() {}\n");
+    only_regular_sources(&store);
+}
+
 #[test]
 fn delayed_snapshot_does_not_publish_after_pre_cutoff_edit() {
     use notify::{Event, EventKind, event::ModifyKind};
@@ -1043,6 +1112,152 @@ fn ingress_filters_only_certain_excluded_noise_before_debounce() {
     .add_path(root.join("missing.js"))));
     assert!(watch.accepted_unacked());
     assert!(watch.drain().full);
+}
+
+#[test]
+fn transient_build_output_during_capture_does_not_hide_concurrent_source() {
+    use notify::{
+        Event, EventKind,
+        event::{CreateKind, ModifyKind, RemoveKind},
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    for dir in ["target", "dist"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("ignored.js"), "function ignored() {}\n").unwrap();
+    }
+    let source = root.join("a.js");
+    fs::write(&source, "function before() {}\n").unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    let before = store.status().unwrap().revision;
+    let published = work
+        .reconcile_due_observed(&store, &owner, &options, &cancel, true, |capture, watch| {
+            assert_eq!(capture.files.len(), 1);
+            for dir in ["target", "dist"] {
+                let path = root.join(dir).join("gone.js");
+                fs::write(&path, "function transient() {}\n").unwrap();
+                fs::remove_file(&path).unwrap();
+                for kind in [
+                    EventKind::Create(CreateKind::File),
+                    EventKind::Remove(RemoveKind::File),
+                ] {
+                    watch.submit_event(Ok(Event::new(kind).add_path(path.clone())));
+                }
+            }
+            assert!(!watch.accepted_unacked(), "output raised inventory intent");
+            fs::write(&source, "function after() {}\n").unwrap();
+            watch.submit_event(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(source.clone())
+            ));
+            assert!(watch.accepted_unacked(), "source intent was lost");
+        })
+        .unwrap();
+    assert!(
+        !published,
+        "the concurrent source must invalidate the capture"
+    );
+    assert_eq!(store.status().unwrap().revision, before);
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert_eq!(
+        store.source_at("a.js", None).unwrap().unwrap().1.text,
+        "function after() {}\n"
+    );
+    assert!(
+        store
+            .source_at("target/ignored.js", None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.source_at("dist/ignored.js", None).unwrap().is_none());
+}
+
+#[test]
+fn build_output_filter_preserves_ignore_changes_and_source_renames() {
+    use notify::{
+        Event, EventKind,
+        event::{ModifyKind, RenameMode},
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    for dir in [
+        "target",
+        "dist",
+        "src/main/java/target",
+        "src/test/java/dist",
+        "src/testFixtures/java/build",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("Example.java"), "class Example {}\n").unwrap();
+    }
+    fs::write(root.join(".gitignore"), "!target/\n!dist/\n").unwrap();
+    // Nested rules and negations apply in the Java exception, unlike root output.
+    fs::write(root.join("src/.gitignore"), "*.java\n").unwrap();
+    let nested_ignore = root.join("src/main/java/.gitignore");
+    fs::write(&nested_ignore, "!target/\n!target/Example.java\n").unwrap();
+    let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root));
+    let options = IndexOptions::new(root.to_owned());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let owner =
+        index_coordinator::establish_serving_session(&store, Some(&options), &cancel).unwrap();
+    let mut work = WatcherWork::new(&store, &owner, &options).unwrap();
+    work.disable_native_watcher_for_tests();
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    let included = |path: &str| store.source_at(path, None).unwrap().is_some();
+    assert!(!included("target/Example.java"));
+    assert!(!included("dist/Example.java"));
+    assert!(included("src/main/java/target/Example.java"));
+    assert!(!included("src/test/java/dist/Example.java"));
+    assert!(!included("src/testFixtures/java/build/Example.java"));
+
+    fs::write(&nested_ignore, "").unwrap();
+    work.submit_watch_event_for_tests(Ok(
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(nested_ignore.clone())
+    ));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(!included("src/main/java/target/Example.java"));
+    fs::write(&nested_ignore, "!target/\n!target/Example.java\n").unwrap();
+    work.submit_watch_event_for_tests(Ok(
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(nested_ignore)
+    ));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(included("src/main/java/target/Example.java"));
+
+    // Moves in either direction must re-inventory both the admitted source
+    // endpoint and the excluded endpoint, including the one that vanished.
+    let source = root.join("moved.java");
+    let output = root.join("target/Example.java");
+    fs::rename(&output, &source).unwrap();
+    let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+    work.submit_watch_event_for_tests(Ok(Event::new(renamed)
+        .add_path(output.clone())
+        .add_path(source.clone())));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(included("moved.java"));
+    fs::rename(&source, &output).unwrap();
+    work.submit_watch_event_for_tests(Ok(Event::new(renamed).add_path(source).add_path(output)));
+    assert!(work.accepted_watch_intent(&options));
+    work.reconcile_due(&store, &owner, &options, &cancel, true)
+        .unwrap();
+    assert!(!included("moved.java"));
+    assert!(!included("target/Example.java"));
 }
 
 #[test]

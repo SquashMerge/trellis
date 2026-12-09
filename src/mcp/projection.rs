@@ -217,12 +217,12 @@ pub fn describe(
     let deadline_ms = u64::try_from(super::CALL_DEADLINE.as_millis()).unwrap_or(u64::MAX);
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,
       "data":{"workspaceLabel":label,"indexState":state,"progress":progress,
-      "watcherDegraded":degraded,"languages":languages,"toolVersion":45,"schemaVersion":1,
+      "watcherDegraded":degraded,"languages":languages,"toolVersion":50,"schemaVersion":1,
       "searchIndex":crate::search_model::SearchAvailability::default(),
       // #851: the head's apps, when its architecture is read; the call fills them in.
       "apps":{"state":"unavailable","items":[],"noApp":null},
-      "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,
-        "sourceLines":200,"defaultLimit":20,"callDefaultLimit":super::CALL_DEFAULT_LIMIT,
+      "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":crate::store::mcp_read::SOURCE_BYTES,
+        "sourceLines":crate::store::mcp_read::SOURCE_LINES,"defaultLimit":20,"callDefaultLimit":super::CALL_DEFAULT_LIMIT,
         "maxLimit":50,"pageBytes":super::architecture::PAGE_BYTES,"calleeTextBytes":CALLEE_TEXT_BYTES,
         "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::MAX_CONNECTION_CALLS}},
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
@@ -299,7 +299,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-/// A declaration cannot be shortened: its measured record and closure fit together or fail.
+/// The measured record and closure fit together or fail; only the optional body can shrink.
 pub fn declaration(
     id: &Value,
     result: crate::store::mcp_read::McpDeclarationWithLines,
@@ -308,17 +308,74 @@ pub fn declaration(
     catching_up: bool,
     modern: bool,
 ) -> Option<Value> {
-    let mut envelope = native::declaration_rows(&[&result], tiers, None)
-        .ok()?
-        .envelope(id, result.selected.pin, root, catching_up);
-    let row = envelope["data"]["declarations"].as_array_mut()?.pop()?;
-    envelope["data"].as_object_mut()?.remove("declarations");
-    envelope["data"]
-        .as_object_mut()?
-        .extend(row.as_object()?.clone());
-    let frame = json!({"jsonrpc":"2.0","id":id,
-        "result":super::tools::result("trellis_declaration", envelope.clone(), modern)});
-    (serde_json::to_vec(&frame).ok()?.len() < super::wire::RESPONSE_BYTES).then_some(envelope)
+    let (documents, refs) = document_table([&result.source.document]).ok()?;
+    let doc = document_ref(&refs, &result.source.document)?;
+    let mut data = declaration_value(&result, doc)?;
+    let crate::store::mcp_read::McpDeclarationWithLines {
+        selected: result,
+        body,
+        ..
+    } = result;
+    data["documents"] = json!(documents);
+    data["coverage"] = json!(result.coverage);
+    data["provenance"] = json!(result.provenance);
+    let syntax: Vec<&str> = result
+        .coverage
+        .iter()
+        .filter(|c| c.selected && c.state != "complete")
+        .map(|c| c.language.as_str())
+        .collect();
+    let incomplete = !syntax.is_empty();
+    let mut warnings: Vec<Value> = coverage_incomplete(&syntax, &[]).into_iter().collect();
+    warnings.extend(syntax_only(
+        tiers,
+        [result.declaration.document.language.as_str()],
+    ));
+    let basis = json!({"indexGeneration":result.pin.index_generation.to_string(),
+        "indexRevision":result.pin.index_revision});
+    let mut envelope = json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
+        "evidenceBasis":basis,"data":data,
+        "warnings":warnings,"partial":incomplete,"truncated":false,"truncationReason":null,
+        "semanticStatus":semantic_status(tiers, [result.declaration.document.language.as_str()])});
+    let fits = |envelope: &Value| {
+        let frame = json!({"jsonrpc":"2.0","id":id,
+             "result":super::tools::result("trellis_declaration", envelope.clone(), modern)});
+        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
+    };
+    if let Some(body) = body {
+        let write_body = |envelope: &mut Value, text: &str, omitted: u64| {
+            envelope["data"]["body"] =
+                json!({"text":text,"truncated":omitted > 0,"omittedLines":omitted});
+            fits(envelope)
+        };
+        if !write_body(&mut envelope, &body.text, body.omitted_lines) {
+            // Escape expansion or accompanying evidence can exhaust the frame before the
+            // raw source limits. Count the additional omissions at whole LF boundaries.
+            let ends: Vec<usize> = std::iter::once(0)
+                .chain(body.text.split_inclusive('\n').scan(0, |end, line| {
+                    *end += line.len();
+                    Some(*end)
+                }))
+                .collect();
+            let omitted = |shown: usize| body.omitted_lines + (ends.len() - 1 - shown) as u64;
+            let mut low = 0;
+            let mut high = ends.len() - 1;
+            while low + 1 < high {
+                let shown = (low + high) / 2;
+                if write_body(&mut envelope, &body.text[..ends[shown]], omitted(shown)) {
+                    low = shown;
+                } else {
+                    high = shown;
+                }
+            }
+            if !write_body(&mut envelope, &body.text[..ends[low]], omitted(low)) {
+                return None;
+            }
+        }
+        Some(envelope)
+    } else {
+        fits(&envelope).then_some(envelope)
+    }
 }
 
 fn declaration_value(
