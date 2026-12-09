@@ -3,7 +3,7 @@
 - **Issue:** [#990](https://github.com/SquashMerge/trellis/issues/990)
 - **Owner ruling:** none; proposed
 - **Date:** 2026-12-05
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-09 under the owner's amendment-ratification delegation (2026-11-08), as with #991 (#1568): the owner approved building #990 when assigning it to trellisbot (2026-12-06). Text cleared by Prime at bd33777a (PR #1543). Follow-ups, not blockers: [#1621](https://github.com/SquashMerge/trellis/issues/1621) (nearest-owner attribution), [#1622](https://github.com/SquashMerge/trellis/issues/1622) (full `tools/call` schema test), [#1593](https://github.com/SquashMerge/trellis/issues/1593) (deadline)
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129); [Amendment (#985): explain's `limit` reaches the pair's sites](../../mcp-readonly-pilot-contract.md#amendment-985-explains-limit-reaches-the-pairs-sites)
 
 Review requirements (not an owner ruling): [declaration grouping review](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803).
@@ -117,13 +117,14 @@ projection, never a valid partial or zero answer and not proof of index damage.
 Existing typed request, stale-pin, deadline, response-size and `bounded_work`
 failures remain in force. Unsupported `groupBy` values fail `invalid_request`.
 
-## Ratification blockers
+## Follow-ups
 
-This proposed amendment records the current implementation, not clearance of
-review. Count/position/identity ordering and reachable group pages are implemented.
+Count/position/identity ordering and reachable group pages are implemented.
 The desired attribution is the nearest enclosing
 callable/type/item rather than parameter/local/field owners. The current range
-rule above still describes implementation behavior until that change lands.
+rule above still describes implementation behavior until that change lands
+([#1621](https://github.com/SquashMerge/trellis/issues/1621)).
 The core-tally/deadline improvement is deferred to [#1593](https://github.com/SquashMerge/trellis/issues/1593)
 and is not a ratification blocker here: very large files may return typed
-`deadline_exceeded`. Full MCP tools/call schema coverage remains outstanding.
+`deadline_exceeded`. Full MCP tools/call schema coverage is tracked in
+[#1622](https://github.com/SquashMerge/trellis/issues/1622).
