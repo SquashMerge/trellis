@@ -284,6 +284,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "symbolId",
             "lookupKey",
             "semanticProducerId",
+            "direction",
             "depth",
             "maxNodes",
             "maxCalls",
@@ -522,6 +523,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         (_, "semanticProducerId") => {
             "`semanticProducerId` must be a producer ID string of 1 to 512 bytes"
         }
+        (_, "direction") => "`direction` must be \"callees\" or \"callers\"",
         (_, "compact") => "`compact` must be true or false",
         (_, "coverageDocuments") => {
             "`coverageDocuments` must be an object with optional `language` (a language name), \
@@ -946,6 +948,11 @@ fn workspace_field(o: &serde_json::Map<String, Value>) -> Result<(), &'static st
 /// failing field.
 fn call_graph_arguments(o: &serde_json::Map<String, Value>) -> Result<(), &'static str> {
     use crate::graph_query::{MAX_CALLS, MAX_DEPTH, MAX_NODES};
+    if o.get("direction")
+        .is_some_and(|value| !matches!(value.as_str(), Some("callees" | "callers")))
+    {
+        return Err("direction");
+    }
     let in_range = |field: &'static str, range: std::ops::RangeInclusive<u64>| match o.get(field) {
         None => Ok(()),
         Some(value) if wire::uint(value).is_some_and(|n| range.contains(&n)) => Ok(()),
@@ -973,7 +980,7 @@ fn call_graph_arguments(o: &serde_json::Map<String, Value>) -> Result<(), &'stat
 pub const GRAPH_DEFAULT_LIMITS: (u64, u64) = (8, 10);
 pub const GRAPH_COMPACT_DEFAULT_LIMITS: (u64, u64) = (50, 60);
 
-/// The validated request with defaults materialized; the server fills in the snapshot IDs.
+/// The validated graph bounds and selector; the reader picks direction and the snapshot.
 pub fn call_graph_query(args: &Value) -> crate::graph_query::GraphQuery {
     use crate::graph_query::DEFAULT_DEPTH;
     let number = |field: &str, default: u64| {

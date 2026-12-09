@@ -505,7 +505,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":50,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":51,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -713,6 +713,16 @@ fn call_graph_bounds_are_exact_and_unclamped() {
         let mut v = good(name);
         v["semanticProducerId"] = producer;
         assert_eq!(validate(name, Some(&v)), Ok(()));
+    }
+    for direction in [json!("callees"), json!("callers")] {
+        let mut v = good(name);
+        v["direction"] = direction;
+        assert_eq!(validate(name, Some(&v)), Ok(()));
+    }
+    for direction in [json!(null), json!("incoming"), json!(true)] {
+        let mut v = good(name);
+        v["direction"] = direction;
+        check(name, &v, "invalid_request");
     }
     for field in ["view", "limit", "revisionId", "sourceSetId"] {
         let mut v = good(name);

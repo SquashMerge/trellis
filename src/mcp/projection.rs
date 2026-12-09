@@ -215,7 +215,7 @@ pub fn describe(
     let deadline_ms = u64::try_from(super::CALL_DEADLINE.as_millis()).unwrap_or(u64::MAX);
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,
       "data":{"workspaceLabel":label,"indexState":state,"progress":progress,
-      "watcherDegraded":degraded,"languages":languages,"toolVersion":50,"schemaVersion":1,
+      "watcherDegraded":degraded,"languages":languages,"toolVersion":51,"schemaVersion":1,
       "searchIndex":crate::search_model::SearchAvailability::default(),
       // #851: the head's apps, when its architecture is read; the call fills them in.
       "apps":{"state":"unavailable","items":[],"noApp":null},
@@ -1343,6 +1343,11 @@ pub fn call_graph(
             };
             let mut projected = serde_json::to_value(result)
                 .map_err(|_| "store_unavailable: call graph projection")?;
+            let mut requested = json!(requested);
+            if result.request.direction == crate::graph_query::GraphDirection::Callers {
+                requested["direction"] = json!("callers");
+                projected["request"]["direction"] = json!("callers");
+            }
             let Value::Array(rows) = projected["provenance"].take() else {
                 return Err("store_unavailable: call graph provenance projection");
             };
@@ -1529,10 +1534,7 @@ pub fn incoming(
     fn binding_match(bound: Option<&crate::store::CallSemantic>, selected: &str) -> usize {
         use crate::semantic_records::Target;
         let Some(bound) = bound else { return 3 };
-        if bound.boundary_reason == crate::graph_query::BoundaryReason::None
-            && bound.effective_freshness == crate::semantic_evidence::Freshness::Fresh
-            && bound.target_id.as_deref() == Some(selected)
-        {
+        if bound.fresh_direct_target() == Some(selected) {
             return 0;
         }
         match &bound.binding.declared_target {

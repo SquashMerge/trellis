@@ -678,6 +678,7 @@ fn graph(fanout: usize, max_nodes: u64, max_calls: u64) -> crate::graph_query::G
         max_calls,
         include_external: false,
         include_tests: false,
+        direction: Default::default(),
         app_paths: None,
     };
     let outcome = evaluate(&requested, &mut facts).unwrap();
