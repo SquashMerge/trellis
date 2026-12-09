@@ -335,7 +335,9 @@ fn explore_context_policy_uses_checker_predicate_and_full_membership() {
             .unwrap()
             .ordinal
     };
-    let dependencies = context.dependencies(&mut || Ok(())).unwrap();
+    let dependencies = context
+        .dependencies(None, None, usize::MAX, &mut || Ok(()))
+        .unwrap();
     assert!(dependencies.windows(2).all(|pair| {
         let key = |dependency: &ArchitectureDependency| {
             (
@@ -388,7 +390,47 @@ fn explore_context_policy_uses_checker_predicate_and_full_membership() {
     assert_eq!(empty["unassignedFileCount"], check["unassignedFileCount"]);
     assert_eq!(empty["unassignedFileCount"], 1);
     assert_eq!(context.memberships().len(), 5);
-    assert_eq!(context.dependencies(&mut || Ok(())).unwrap(), dependencies);
+    assert_eq!(
+        context
+            .dependencies(None, None, usize::MAX, &mut || Ok(()))
+            .unwrap(),
+        dependencies
+    );
+    // A source layer or app selects its rows before they are enumerated and charged.
+    let shared = layer("shared");
+    let from_shared = context
+        .dependencies(Some(shared), None, usize::MAX, &mut || Ok(()))
+        .unwrap();
+    let expected: Vec<_> = dependencies
+        .iter()
+        .filter(|pair| pair.source == shared)
+        .cloned()
+        .collect();
+    assert_eq!(from_shared, expected);
+    let front = context.layers()[layer("ui")].apps[0];
+    let from_front = context
+        .dependencies(None, Some(front), usize::MAX, &mut || Ok(()))
+        .unwrap();
+    let expected: Vec<_> = dependencies
+        .iter()
+        .filter(|pair| pair.source_app == Some(front))
+        .cloned()
+        .collect();
+    assert_eq!(from_front, expected);
+    // Past the row bound the read fails typed, never with part of the relation.
+    let error = context
+        .dependencies(Some(shared), None, from_shared.len() - 1, &mut || Ok(()))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "bounded_work: configured dependency rows"
+    );
+    assert_eq!(
+        context
+            .dependencies(Some(shared), None, from_shared.len(), &mut || Ok(()))
+            .unwrap(),
+        from_shared
+    );
     let response = store.evidence_response().unwrap();
     let governance = context
         .governance(

@@ -774,8 +774,8 @@ const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
 const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
 const inputs = JSON.parse(readFileSync(0, 'utf8'));
-for (const {name, structuredContent, advertisedSchema} of inputs) {
-    const schema = catalog.find(tool => tool.name === name)?.outputSchema;
+for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
+    const schema = fullSchema ?? catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
     const validate = ajv.compile(schema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)}`);

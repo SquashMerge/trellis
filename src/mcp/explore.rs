@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 
 pub const NAME: &str = "trellis_explore";
 pub const KINDS: [&str; 6] = ["symbol", "file", "directory", "endpoint", "layer", "app"];
+/// Configured dependency rows one rules section may enumerate before it fails
+/// `bounded_work`. Each layer with apps contributes one context per app, so a pair of
+/// shared layers yields a product.
+pub const DEPENDENCY_ROWS: usize = 100_000;
 pub const ASPECTS: [&str; 7] = [
     "declaration",
     "callers",
@@ -69,13 +73,7 @@ pub(super) fn reader<'a>(
                 let failure = super::architecture::failure(cx.id, &error);
                 if matches!(
                     failure["error"]["code"].as_str(),
-                    Some(
-                        "invalid_rules"
-                            | "rules_not_found"
-                            | "bounded_work"
-                            | "missing_layer"
-                            | "missing_app"
-                    )
+                    Some("invalid_rules" | "rules_not_found" | "bounded_work")
                 ) {
                     failure
                 } else {
@@ -146,7 +144,7 @@ pub fn entry() -> Value {
     );
     let success = object(
         json!({"schemaVersion":{"const":1},"requestId":{},"workspace":{"type":"string"},
-            "catchingUp":{"type":"boolean"},"basis":basis,"data":data,
+            "catchingUp":{"type":"boolean"},"basis":{"$ref":"#/$defs/Basis"},"data":data,
             "warnings":{"type":"array"},"semanticStatus":{"type":"array"},
             "partial":{"type":"boolean"},"truncated":{"type":"boolean"},
             "truncationReason":{"type":["string","null"]}}),
@@ -164,20 +162,33 @@ pub fn entry() -> Value {
             "truncationReason",
         ],
     );
-    let error = json!({
-        "type":"object","required":["code","message","retryable"],
-        "properties":{"code":{"type":"string"},"message":{"type":"string"},
-            "retryable":{"type":"boolean"},"currentBasis":basis,
-            "currentContentHash":{"type":"string"}}
-    });
-    let failure = object(
-        json!({"schemaVersion":{"const":1},"requestId":{},"workspace":{"type":"string"},
-            "catchingUp":{"type":"boolean"},"error":error}),
-        &["schemaVersion", "requestId", "error"],
-    );
+    // Failures are the architecture tools' typed failures: reuse `trellis_rules_check`'s
+    // shared Failure definition and what it references, so nullable basis and hash fields,
+    // attempted-workspace rules and the code set match the other tools exactly.
+    let rules_check = super::architecture::entries()
+        .into_iter()
+        .find(|entry| entry["name"] == "trellis_rules_check")
+        .expect("rules check entry");
+    let defs = &rules_check["outputSchema"]["$defs"];
+    let mut closure = serde_json::Map::new();
+    let mut pending = vec!["Failure".to_owned()];
+    while let Some(name) = pending.pop() {
+        if closure.contains_key(&name) {
+            continue;
+        }
+        let definition = defs[&name].clone();
+        let text = definition.to_string();
+        pending.extend(
+            text.match_indices("#/$defs/")
+                .map(|(at, prefix)| &text[at + prefix.len()..])
+                .map(|rest| rest[..rest.find('"').unwrap_or(rest.len())].to_owned()),
+        );
+        closure.insert(name, definition);
+    }
     json!({"name":NAME,
         "description":"Resolve one literal indexed target, then read sections without lookup chaining. No prose or ranking. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs; metadata retains proof, freshness, counts and limitations. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. See the explore wire contract for tagged rows, applicability and omissions.",
-        "inputSchema":input,"outputSchema":{"type":"object","oneOf":[success,failure]},
+        "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
+            "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,
             "openWorldHint":false,"readOnlyHint":true}})
 }

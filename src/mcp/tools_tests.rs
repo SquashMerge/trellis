@@ -1309,7 +1309,8 @@ fn explore_entry_stays_within_its_budget() {
         size(&json!(default))
     );
     assert!(size(&advertised[0]) <= 3072, "{}", size(&advertised[0]));
-    assert!(size(&full[0]) <= 4096, "{}", size(&full[0]));
+    // The full schema carries the shared Failure definition, as every full entry does.
+    assert!(size(&full[0]) <= 8192, "{}", size(&full[0]));
     assert!(size(&advertised[0]) * 10 <= size(&json!(default)));
     let output = &advertised[0]["outputSchema"];
     let text = output.to_string();

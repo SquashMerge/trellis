@@ -163,3 +163,76 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
     }
     assert_eq!(seen, total);
 }
+
+/// A shared layer serving many apps allows one row per app pair. The rows are compact,
+/// page by bytes like the rest of the rules section, and concatenate to the whole relation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_shared_layer_policy_rows_page_compactly() {
+    const APPS: usize = 24;
+    let mut rules = String::from("version=1\n[layer_policy]\nshared_outbound='allow'\n");
+    let mut files: Vec<(String, String)> = Vec::new();
+    for app in 0..APPS {
+        rules.push_str(&format!("[apps.a{app:02}]\nroots=['a{app:02}']\n"));
+        files.push((
+            format!("a{app:02}/lib.js"),
+            format!("export function f{app}() {{}}\n"),
+        ));
+    }
+    let names: Vec<_> = (0..APPS).map(|app| format!("'a{app:02}'")).collect();
+    rules.push_str(&format!(
+        "[layers.shared]\nshared=true\napps=[{}]\npaths=['shared/**']\n",
+        names.join(",")
+    ));
+    files.push((
+        "shared/util.js".into(),
+        "export function util() {}\n".into(),
+    ));
+    files.push((".trellis/rules.toml".into(), rules));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let target = json!({"schemaVersion":1,"target":"shared","kind":"layer","aspects":["rules"]});
+    let first = session.explore(target.clone());
+    success(&first);
+    let rules = section(&first, "rules");
+    let total = rules["page"]["total"].as_u64().unwrap();
+    let mut rows = rules["rows"].as_array().unwrap().clone();
+    let mut next = rules["page"]["nextOffset"].as_u64();
+    assert!(next.is_some(), "{APPS}² policy rows fit one page");
+    while let Some(offset) = next {
+        let mut arguments = target.clone();
+        arguments["offset"] = json!(offset);
+        let page = session.explore(arguments);
+        success(&page);
+        let rules = section(&page, "rules");
+        assert_eq!(rules["page"]["total"], total);
+        rows.extend(rules["rows"].as_array().unwrap().iter().cloned());
+        next = rules["page"]["nextOffset"].as_u64();
+    }
+    assert_eq!(rows.len() as u64, total);
+    let dependencies: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] == "configured_dependency")
+        .map(|row| &row["row"])
+        .collect();
+    assert_eq!(dependencies.len(), APPS * APPS);
+    let pairs: std::collections::BTreeSet<_> = dependencies
+        .iter()
+        .map(|row| {
+            (
+                row["sourceApp"]["ordinal"].as_u64().unwrap(),
+                row["destinationApp"]["ordinal"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs.len(), APPS * APPS);
+    for row in dependencies {
+        assert_eq!(row["source"]["name"], "shared");
+        // A layer is named by identity and name; its app list is not copied into each row.
+        assert!(row["source"].get("apps").is_none(), "{row}");
+        assert!(row["destination"].get("apps").is_none(), "{row}");
+    }
+}

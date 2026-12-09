@@ -83,7 +83,9 @@ Expand once after resolution. Explicit calls on nonfunctions retain native reade
 Success spells its evidence basis `basis`, not `evidenceBasis`, with no duplicate:
 `{schemaVersion,requestId,workspace,catchingUp,basis,data,warnings,semanticStatus,
 partial,truncated,truncationReason}`. Failure retains existing typed attribution,
-sanitization and retryability, and has no success data.
+sanitization and retryability, and has no success data. Its schema is the shared
+`Failure` of the architecture tools (as `trellis_rules_check` advertises it), with
+nullable `currentBasis` and `currentContentHash`.
 
 `Page={offset:UInt,nextOffset:UInt|null,total:UInt}`.
 `data={resolved:Candidate|null,candidates:Candidate[],sections:Section[],
@@ -104,7 +106,9 @@ ProductionEdge/TestEdge/Unresolved, RuleInstance/TestOnly/Unassigned/ExternalPac
 complete GovernanceData, Endpoint/Handler/Site, and SourceValue from their original tools.
 
 `AppRef={identity:AppIdentity,app:App}` (the complete workspace-describe App).
-`LayerRef={identity:LayerIdentity,name:string,apps:AppIdentity[]}` (full served-app inventory).
+`LayerRef={identity:LayerIdentity,name:string}`. A layer's served apps are not copied into
+each row that names it: a shared layer can serve many apps. They appear as the
+`sourceApp`/`destinationApp` contexts of its `configured_dependency` rows.
 `Membership={document:DocumentKey,app:AppRef|null,layer:LayerRef|null}`.
 `MemberRef={kind:"layer",layer:LayerRef}|{kind:"app",app:AppRef}`.
 `Root={document:DocumentKey,symbolId:SyntaxId,displayKey:string,stableLookupKey:string|null}`.
@@ -139,6 +143,10 @@ Rules order is governance by document key, configured dependencies, production u
 test users, checker instances/testOnly/unassigned/externalPackages. Dependencies enumerate
 finite full effective layer/app contexts using the actual checker policy predicate,
 positive allowed facts only, ordered source layer/app then destination layer/app, null first.
+Only rows whose source is the target layer (or whose source app is the target app) are
+enumerated. Each enumerated row is charged against a bound of 100,000 rows; past it the
+call fails `bounded_work`, never with part of the relation. Rows stay compact tuples until
+a page projects them, so only the returned page's rows become JSON.
 Users are observed incoming edges, never permitted consumers inferred as users.
 
 ## Exact metadata and closure
@@ -248,14 +256,15 @@ summary ≤512 UTF-8 bytes. Ordinary architecture continuation alone is not trun
 Unrequested/not-applicable are not failed partial reads.
 
 The advertised entry follows [#1590](1590-small-output-schemas.md). Its full output schema
-(`--full-output-schemas`) is deliberately shallow: the outer success and failure objects
-are closed, and `data`'s `resolved`, `candidates`, `sections`, `omitted` and `page` are typed
-loosely, with no row schemas. By default the shared envelope rule applies to it; that rule
+(`--full-output-schemas`) is deliberately shallow on success: the outer object is closed,
+and `data`'s `resolved`, `candidates`, `sections`, `omitted` and `page` are typed loosely,
+with no row schemas. Its failure branch is the shared `Failure` definition, with the
+definitions it references. By default the shared envelope rule applies to it; that rule
 now also names a top-level `basis` when the full schema has one (no other tool's schema
 does, so their envelopes are unchanged). The rows and metadata above are the contract, and
 tests check them against the single-purpose tools. The advertised entry, including
 annotations, is at most 3,072 UTF-8 bytes and at most a tenth of the default advertised
-catalog; with `--full-output-schemas` it is at most 4,096 bytes.
+catalog; with `--full-output-schemas` it is at most 8,192 bytes (6,166 at this writing; the shared `Failure` definition is most of it).
 
 A published core whose owner kept no app part (#1562: a failure the owner does not
 keep) gets its app part computed at first use from that core, as ordinary reads do, rather

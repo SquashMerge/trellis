@@ -32,10 +32,11 @@ fn app_ref(context: &ArchitectureContext, ordinal: usize) -> Value {
         "app":context.apps()["items"][ordinal]})
 }
 
+/// A layer by identity and name. Its app contexts are not copied into every row that
+/// names it: a shared layer can serve many apps.
 fn layer_ref(context: &ArchitectureContext, ordinal: usize) -> Value {
     let layer = &context.layers()[ordinal];
-    json!({"identity":identity(ordinal,&context.configuration().descriptor()),"name":layer.name,
-        "apps":layer.apps.iter().map(|app|identity(*app,&context.configuration().descriptor())).collect::<Vec<_>>()})
+    json!({"identity":identity(ordinal,&context.configuration().descriptor()),"name":layer.name})
 }
 
 fn membership(context: &ArchitectureContext, document: &DocumentKey) -> Value {
@@ -713,20 +714,16 @@ pub(super) fn attempt(
                     let context = context
                         .as_ref()
                         .context("store_unavailable: checker context absent")?;
+                    let mut dependencies = Vec::new();
+                    let at = rows.len();
                     if matches!(kind, "layer" | "app") {
-                        for dependency in context.dependencies(check)? {
-                            let selected = if kind == "layer" {
-                                Some(dependency.source) == target.ordinal
-                            } else {
-                                dependency.source_app == target.ordinal
-                            };
-                            if selected {
-                                rows.push(tagged("configured_dependency",json!({
-                                    "source":layer_ref(context,dependency.source),"destination":layer_ref(context,dependency.destination),
-                                    "sourceApp":dependency.source_app.map(|app|identity(app,&descriptor)),
-                                    "destinationApp":dependency.destination_app.map(|app|identity(app,&descriptor))})));
-                            }
-                        }
+                        let (layer, app) = if kind == "layer" {
+                            (target.ordinal, None)
+                        } else {
+                            (None, target.ordinal)
+                        };
+                        dependencies =
+                            context.dependencies(layer, app, super::DEPENDENCY_ROWS, check)?;
                         let (_, users) = context.references(
                             &source_paths,
                             &member_paths,
@@ -792,7 +789,15 @@ pub(super) fn attempt(
                         ));
                     }
                     Rows::Check {
-                        rows,
+                        rows: project::CheckRows {
+                            rows,
+                            at,
+                            dependencies,
+                            layers: (0..context.layers().len())
+                                .map(|ordinal| layer_ref(context, ordinal))
+                                .collect(),
+                            configuration: descriptor.clone(),
+                        },
                         payload,
                         arguments: args.clone(),
                     }

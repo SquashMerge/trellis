@@ -261,3 +261,56 @@ async fn explore_catalog_one_call_answers_a_callers_question() {
         .collect();
     assert_eq!(roles, ["production".to_owned(), "test".to_owned()].into());
 }
+
+/// Real explore answers validate against both advertised schemas: the full one
+/// (`--full-output-schemas`) and the default envelope. That includes failures before
+/// admission and after it, whose `currentBasis` and `currentContentHash` may be null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    let full = advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"].clone();
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut pairs = Vec::new();
+    let mut codes = Vec::new();
+    for arguments in [
+        // Rejected before admission.
+        json!({"schemaVersion":1,"target":""}),
+        json!({"schemaVersion":1,"target":"target","offset":0}),
+        // Failed after admission.
+        json!({"schemaVersion":1,"target":"no_such_thing"}),
+        json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":99}),
+        json!({"schemaVersion":1,"target":"target","expectedBasis":
+            {"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1}}),
+        // Answers.
+        json!({"schemaVersion":1,"target":"web"}),
+        json!({"schemaVersion":1,"target":"src/lib.rs::target"}),
+        json!({"schemaVersion":1,"target":"srv","aspects":["rules","references"]}),
+    ] {
+        let answer = session.explore(arguments);
+        codes.push(answer["error"]["code"].clone());
+        pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+            "fullSchema":full,"advertisedSchema":envelope}));
+    }
+    assert_eq!(
+        codes,
+        [
+            json!("invalid_request"),
+            json!("invalid_request"),
+            json!("not_found"),
+            json!("range_too_large"),
+            json!("revision_conflict"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]
+    );
+    // Both null and present basis fields occur among these failures.
+    let bases: Vec<_> = pairs[..5]
+        .iter()
+        .map(|pair| pair["structuredContent"]["error"]["currentBasis"].is_null())
+        .collect();
+    assert!(bases.contains(&true) && bases.contains(&false), "{bases:?}");
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}

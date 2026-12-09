@@ -52,19 +52,76 @@ pub(super) enum Rows {
         semantic: crate::store::McpSemantic,
     },
     Check {
-        rows: Vec<Value>,
+        rows: CheckRows,
         payload: Value,
         arguments: serde_json::Map<String, Value>,
     },
 }
 
+/// A rules section's rows: governance, then configured dependencies, then observed users
+/// and checker rows. Dependency rows are kept as compact tuples and become JSON only when
+/// a page projects them, since a pair of shared layers yields one row per app pair.
+pub(super) struct CheckRows {
+    pub rows: Vec<Value>,
+    /// The index in `rows` the dependency rows come before.
+    pub at: usize,
+    pub dependencies: Vec<crate::architecture_read::ArchitectureDependency>,
+    /// `{identity,name}` for each layer ordinal.
+    pub layers: Vec<Value>,
+    pub configuration: Option<Value>,
+}
+
+impl CheckRows {
+    pub fn len(&self) -> usize {
+        self.rows.len() + self.dependencies.len()
+    }
+
+    pub fn tag(&self, index: usize) -> &str {
+        match index.checked_sub(self.at) {
+            Some(offset) if offset < self.dependencies.len() => "configured_dependency",
+            _ => self.rows[self.raw(index)]["type"]
+                .as_str()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn raw(&self, index: usize) -> usize {
+        if index < self.at {
+            index
+        } else {
+            index - self.dependencies.len()
+        }
+    }
+
+    pub fn row(&self, index: usize) -> Value {
+        match index.checked_sub(self.at) {
+            Some(offset) if offset < self.dependencies.len() => {
+                let dependency = &self.dependencies[offset];
+                let app = |ordinal: Option<usize>| {
+                    ordinal.map(
+                        |ordinal| json!({"ordinal":ordinal,"configuration":self.configuration}),
+                    )
+                };
+                tagged(
+                    "configured_dependency",
+                    json!({"source":self.layers[dependency.source],
+                        "destination":self.layers[dependency.destination],
+                        "sourceApp":app(dependency.source_app),
+                        "destinationApp":app(dependency.destination_app)}),
+                )
+            }
+            _ => self.rows[self.raw(index)].clone(),
+        }
+    }
+}
+
 impl Rows {
     fn len(&self) -> usize {
         match self {
-            Self::Values(rows)
-            | Self::References(rows)
-            | Self::Declarations { rows, .. }
-            | Self::Check { rows, .. } => rows.len(),
+            Self::Values(rows) | Self::References(rows) | Self::Declarations { rows, .. } => {
+                rows.len()
+            }
+            Self::Check { rows, .. } => rows.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
             Self::Incoming { facts, .. } => facts.relation.calls.len(),
             Self::Outgoing { facts, .. } => facts.calls.len(),
@@ -267,6 +324,8 @@ impl Section {
                 payload,
                 arguments,
             } => {
+                // Only the page's rows become JSON.
+                let rows: Vec<Value> = range.clone().map(|index| rows.row(index)).collect();
                 let fields = |tag: &str| match tag {
                     "rule_instance" => Some("instances"),
                     "rule_test_only" => Some("testOnly"),
@@ -274,7 +333,7 @@ impl Section {
                     "rule_external_package" => Some("externalPackages"),
                     _ => None,
                 };
-                let retained: Vec<_> = rows[range.clone()]
+                let retained: Vec<_> = rows
                     .iter()
                     .filter_map(|row| {
                         fields(row["type"].as_str()?).map(|field| (field, row["row"].clone()))
@@ -284,7 +343,7 @@ impl Section {
                 architecture::next_call_context(&mut projected, arguments);
                 meta["rules"]["semanticBases"] = projected["semanticBases"].clone();
                 let semantic = architecture::retained_semantic_evidence(&retained)
-                    || rows[range.clone()].iter().any(|row| {
+                    || rows.iter().any(|row| {
                         row["type"] == "observed_user"
                             && row["row"]["value"]["semanticSites"]
                                 .as_u64()
@@ -292,8 +351,7 @@ impl Section {
                     });
                 meta["labels"] = label_union(&meta["labels"], &structural_labels(semantic))?;
                 let mut positions = BTreeMap::<&str, usize>::new();
-                rows[range.clone()]
-                    .iter()
+                rows.iter()
                     .map(|row| {
                         if let Some(field) = row["type"].as_str().and_then(fields) {
                             let position = positions.entry(field).or_default();
@@ -325,19 +383,11 @@ impl Section {
             let Rows::Check { rows, .. } = &self.rows else {
                 return true;
             };
-            let instances = rows[self.offset..self.offset + count]
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row["type"].as_str(),
-                        Some("rule_instance" | "rule_test_only")
-                    )
-                })
+            let instance = |index| matches!(rows.tag(index), "rule_instance" | "rule_test_only");
+            let instances = (self.offset..self.offset + count)
+                .filter(|index| instance(*index))
                 .count();
-            !matches!(
-                rows[self.offset + count]["type"].as_str(),
-                Some("rule_instance" | "rule_test_only")
-            ) || instances < self.limit
+            !instance(self.offset + count) || instances < self.limit
         } else if self.aspect == "references" {
             true
         } else {

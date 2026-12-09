@@ -251,28 +251,42 @@ impl ArchitectureContext {
         })
     }
 
-    /// Full policy facts, independent of source scope. Materialize once, then fit the
-    /// returned rows; unrelated reads need not enumerate this relation.
+    /// The positively allowed layer and app contexts, independent of source scope, whose
+    /// source is `layer` or whose source app is `app` when given. Each layer with apps
+    /// contributes one context per app, so a pair of shared layers yields a product; each
+    /// enumerated row is charged against `limit`, and past it the read fails typed
+    /// `bounded_work`, never with a partial relation.
     pub fn dependencies(
         &self,
+        layer: Option<usize>,
+        app: Option<usize>,
+        limit: usize,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<ArchitectureDependency>> {
         let config = self.configuration.config.as_ref();
         let layers = &self.layers;
         let part = &self.part;
+        let mut work = crate::references::work::Work::new(limit);
         let mut dependencies = Vec::new();
         if let Some(config) = config {
+            let contexts = |layer: usize| -> Vec<Option<usize>> {
+                if layers[layer].apps.is_empty() {
+                    vec![None]
+                } else {
+                    layers[layer].apps.iter().copied().map(Some).collect()
+                }
+            };
             for (source, destination) in config.architecture_dependencies(&part.apps, check)? {
-                let contexts = |layer: usize| -> Vec<Option<usize>> {
-                    if layers[layer].apps.is_empty() {
-                        vec![None]
-                    } else {
-                        layers[layer].apps.iter().copied().map(Some).collect()
-                    }
-                };
+                if layer.is_some_and(|layer| layer != source) {
+                    continue;
+                }
                 for source_app in contexts(source) {
+                    if app.is_some_and(|app| Some(app) != source_app) {
+                        continue;
+                    }
                     for destination_app in contexts(destination) {
                         check()?;
+                        ensure!(work.charge(1), "bounded_work: configured dependency rows");
                         dependencies.push(ArchitectureDependency {
                             source,
                             destination,
