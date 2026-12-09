@@ -98,9 +98,12 @@ async fn answers_fit_both_schemas(name: &str, session_id: u64) {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["name"] == name)
-        .unwrap();
-    assert_eq!(&advertised, golden);
+        .find(|entry| entry["name"] == name);
+    if let Some(golden) = golden {
+        assert_eq!(&advertised, golden);
+    } else {
+        assert_eq!(name, "trellis_read_source");
+    }
     assert!(advertised["outputSchema"].get("$defs").is_none());
 
     let one = |extra: Value| {
@@ -120,7 +123,13 @@ async fn answers_fit_both_schemas(name: &str, session_id: u64) {
             one(json!({"query":"target"})),
             one(json!({"query":"run","compact":true})),
         ],
-        "trellis_declaration" => vec![one(json!({"symbolId":session.symbol("target")}))],
+        "trellis_declaration" => {
+            let id = session.symbol("target");
+            vec![
+                one(json!({"symbolId":id})),
+                one(json!({"symbolId":id,"includeBody":true})),
+            ]
+        }
         "trellis_outgoing_calls" => vec![one(json!({"symbolId":session.symbol("run")}))],
         "trellis_incoming_calls" => vec![one(json!({"symbolId":session.symbol("target")}))],
         "trellis_read_source" => vec![one(json!({"path":"src/low.rs","startLine":1,"endLine":1}))],
@@ -145,7 +154,8 @@ async fn answers_fit_both_schemas(name: &str, session_id: u64) {
     for arguments in calls {
         let envelope = session.call(name, arguments);
         assert!(envelope.get("data").is_some(), "{name}: {envelope}");
-        structured.push(json!({"name":name,"structuredContent":envelope}));
+        structured.push(json!({"name":name,"structuredContent":envelope,
+            "advertisedSchema":advertised["outputSchema"]}));
     }
     validate_structured_content(&structured);
     drop(session);

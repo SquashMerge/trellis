@@ -332,7 +332,7 @@ export async function main(args) {
   const client = new deps.Client({name: 'trellis-installed-smoke', version: '1.0.0'}, {capabilities: {}});
   const transport = new deps.StdioClientTransport({
     // #1590: validate answers against the full, closed schemas, not the default envelopes.
-    command: options.binary, args: ['mcp', '--workspace', options.workspace, '--full-output-schemas'],
+    command: options.binary, args: ['mcp', '--workspace', options.workspace, '--tools', 'all', '--full-output-schemas'],
     cwd: options.workspace, env: {...process.env}, stderr: 'ignore',
   });
   let report;

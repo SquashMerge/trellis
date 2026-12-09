@@ -91,7 +91,11 @@ glob over that dependency where a first segment's package is attributed: like th
 aliases, it does not keep another path's first segment from the extern prelude. Only that one
 named import is read.
 
+<a id="absolute-use-declarations"></a>
+
 `use ::std::fs;` is still not read: such an import is skipped and its scope cut, as before.
+
+*Amended by [#1513: absolute Rust use declarations](1513-absolute-rust-use.md).*
 
 **Named reasons.** A path that may reach a package but is not proved to stays unknown with
 one of these reasons, in the references read's `unresolved` rows and the `$layers` unknown

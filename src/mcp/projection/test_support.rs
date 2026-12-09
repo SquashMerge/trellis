@@ -171,6 +171,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
         .collect();
     McpOutgoingWithLines {
         owner: McpDeclarationWithLines {
+            body: None,
             selected: result.owner,
             source: McpItemSource {
                 stable_lookup_key: None,

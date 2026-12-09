@@ -3416,6 +3416,92 @@ fn references_rust_wildcard_imported_local_std_module_precedes_standard_library(
 }
 
 #[test]
+fn references_rust_absolute_globs_respect_the_edition_root() {
+    for (edition, source, external_core) in [
+        (
+            PACKAGE,
+            concat!(
+                "mod alloc { pub mod core { pub fn item() {} } } ",
+                "mod child { use ::alloc::*; fn f() { core::item(); } }",
+            ),
+            false,
+        ),
+        (
+            PACKAGE,
+            // The outer glob starts at the crate root in edition 2015, where `s`
+            // names the local module rather than the child's absolute alias.
+            concat!(
+                "mod s { pub mod core { pub fn item() {} } } ",
+                "mod child { use ::std as s; use s::*; fn f() { core::item(); } }",
+            ),
+            false,
+        ),
+        (
+            PACKAGE,
+            // The same root reading applies inside a lexical block in the root module.
+            concat!(
+                "mod s { pub mod core { pub fn local_only() {} } } ",
+                "pub fn run() { use ::std as s; use s::*; core::local_only(); }",
+            ),
+            false,
+        ),
+        (
+            EDITION_2021,
+            "mod child { mod std {} use ::std::*; fn f() { core::item(); } }",
+            true,
+        ),
+        (
+            EDITION_2021,
+            "mod child { mod std {} use ::std as s; use s::*; fn f() { core::item(); } }",
+            true,
+        ),
+    ] {
+        let input = with_cargo_manifest(snapshot(&[("src/lib.rs", source)]), edition);
+        let data = project_rust_source(&input, 20);
+        let core_edge = data["production"].as_array().unwrap().iter().any(|edge| {
+            edge["target"]["kind"] == "externalPackage" && edge["target"]["package"] == "core"
+        });
+        assert_eq!(core_edge, external_core, "{edition}: {source}\n{data}");
+    }
+}
+
+#[test]
+fn references_rust_absolute_imports_never_fall_back_to_local_modules() {
+    for (edition, import, local) in [
+        (EDITION_2021, "use std::fs;", true),
+        (EDITION_2021, "use ::std::fs;", false),
+        (PACKAGE, "use ::std::fs;", false),
+        (EDITION_2021, "use std as s;", true),
+        (EDITION_2021, "use ::std as s;", false),
+        (PACKAGE, "use ::std as s;", false),
+        (EDITION_2021, "use ::{std::fs};", false),
+        (PACKAGE, "use ::{std::fs};", false),
+        (EDITION_2021, "use ::{std as s};", false),
+        (PACKAGE, "use ::{std as s};", false),
+    ] {
+        let site = if import.contains(" as ") {
+            "s::fs::read()"
+        } else {
+            "fs::read()"
+        };
+        let source = format!("mod std; {import} fn f() {{ {site}; }}");
+        let input = with_cargo_manifest(
+            snapshot(&[
+                ("src/lib.rs", &source),
+                ("src/std.rs", "pub mod fs { pub fn read() {} }"),
+            ]),
+            edition,
+        );
+        let data = project_rust_source(&input, 20);
+        assert_eq!(
+            has_edge(&data, "src/lib.rs", "src/std.rs"),
+            local,
+            "{edition}: {source}\n{data}"
+        );
+    }
+}
+
+#[test]
 fn references_rust_extern_crate_alias_blocks_standard_library_spelling_fallback() {
     let input = snapshot(&[("src/lib.rs", "extern crate serde as std; use std::Item;")]);
     let data = project_rust_source(&input, 20);
