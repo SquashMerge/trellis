@@ -2391,53 +2391,278 @@ fn a_duplicate_symbol_row_reaching_the_closure_or_the_validator_is_rejected_type
     }
 }
 
-/// #1602 under Decision 0002's "a rejoin mints no new key": a key two documents shared stays
-/// left out after an edit leaves only one of them eligible. The witnessed rejoin keeps the
-/// original rows and FULL decides over every captured claim, so they agree (the in-S FULL
-/// oracle compares them) and neither restores the key.
-#[test]
-fn a_shared_key_stays_left_out_when_a_rejoin_drops_its_other_document() {
-    let world = definitions_world();
-    let (a, b) = definitions_docs();
-    // B also gives A's `pkg run.`: the artifact shares that key.
-    let b = b.symbol("pkg run.", 17, &[]);
+/// The #1611 fixture: A uses `pkg target.`, B defines it, and the symbol information for it
+/// is also given by C and by each document of `extra`, so the artifact shares that key.
+/// `b_kinds` are the SCIP kinds B's own informations state for it (two kinds give B two claims).
+fn shared_target_world(extra: &[&str], b_kinds: &[i32]) -> World {
+    let (world, descriptor) = shared_target_batch(extra, b_kinds);
+    drop(world.publish(&descriptor).unwrap());
+    assert!(target_symbol(&world, world.store.index_baseline().unwrap()).is_none());
+    // The import retains one row per claim of the shared key, for the witness's restore check.
+    assert_eq!(
+        world.count("SELECT COUNT(*) FROM semantic_raw_shared_keys WHERE symbol='pkg target.'"),
+        (1 + extra.len() + b_kinds.len()) as i64
+    );
+    world.full_oracle(true);
+    world
+}
+
+/// The world and the unpublished batch of [`shared_target_world`].
+fn shared_target_batch(extra: &[&str], b_kinds: &[i32]) -> (World, (PathBuf, String)) {
+    let mut files = vec![
+        ("src/A.js", DEFINITIONS_A),
+        ("src/B.js", DEFINITIONS_B),
+        ("src/C.js", "function other(){ }\n"),
+    ];
+    for path in extra {
+        files.push((path, "function more(){ }\n"));
+    }
+    let world = world(|root| write_files(root, &files));
+    let (a, _) = definitions_docs();
+    let mut b = DocSpec::new("src/B.js").occurrence(&[0, 9, 15], &[], "pkg target.", 1);
+    for kind in b_kinds {
+        b = b.symbol("pkg target.", *kind, &[]);
+    }
+    let c = DocSpec::new("src/C.js")
+        .occurrence(&[0, 9, 14], &[], "pkg other.", 1)
+        .symbol("pkg other.", 17, &[])
+        .symbol("pkg target.", 17, &[]);
+    let mut docs = vec![a, b, c];
+    for path in extra {
+        docs.push(
+            DocSpec::new(path)
+                .occurrence(&[0, 9, 13], &[], &format!("pkg {path}."), 1)
+                .symbol(&format!("pkg {path}."), 17, &[])
+                .symbol("pkg target.", 17, &[]),
+        );
+    }
     // A real producer's batch: the synthetic one never takes the witnessed route.
     let mut fixture = world.fixture().reference("scip-typescript");
-    fixture.artifact("javascript", vec![a, b]);
+    fixture.artifact("javascript", docs);
     let descriptor = world.write(&fixture);
-    drop(world.publish(&descriptor).unwrap());
-    let published = |world: &World| {
-        world
-            .store
-            .semantic_at(world.store.index_baseline().unwrap())
-            .unwrap()
-    };
-    let before = published(&world);
-    assert!(
-        before
-            .symbols
-            .iter()
-            .all(|row| row.key.symbol != "pkg run.")
-    );
+    (world, descriptor)
+}
+
+/// The `pkg target.` symbol row published at `pin`, if any.
+fn target_symbol(world: &World, pin: IndexPin) -> Option<trellis::semantic_records::Symbol> {
+    world
+        .store
+        .semantic_at(pin)
+        .unwrap()
+        .symbols
+        .into_iter()
+        .find(|row| row.key.symbol == "pkg target.")
+}
+
+/// Publishes native N after `change`, checks that the key is still left out while S is
+/// pending, then runs S and returns its work counts and the published pin.
+fn change_then_catch_up(world: &World, change: impl FnOnce(&Path)) -> (Value, IndexPin) {
+    catch_up_after(world, change, true)
+}
+
+/// [`change_then_catch_up`], checking B's pending evidence only when `pending_left_out`.
+fn catch_up_after(
+    world: &World,
+    change: impl FnOnce(&Path),
+    pending_left_out: bool,
+) -> (Value, IndexPin) {
     let counts = world._state.path().join("work-counts.json");
+    let _ = fs::remove_file(&counts);
     world.work_counts(&counts);
-    world.full_oracle(true);
-    // B's anchors move: B fails at the destination, so only A gives the key there.
-    let work = local_edit(&world, "src/B.js", &format!("\n{DEFINITIONS_B}"), &counts);
+    let before = world
+        .store
+        .semantic_at(world.store.index_baseline().unwrap())
+        .unwrap();
+    let producer = before.producers[0].id.clone();
+    let b = before
+        .references
+        .iter()
+        .find(|row| row.document.path == "src/B.js")
+        .map(|row| row.document.clone())
+        .unwrap();
+    change(&world.root);
+    let options = IndexOptions::new(world.root.clone());
+    let capture = trellis::capture::Capture::admit(&options, &world.cancel, &|_| {}).unwrap();
+    let leader = world.store.publication_for_tests().unwrap();
+    let native = world
+        .store
+        .publish_local_for_tests(&options, &capture, &leader, &world.cancel)
+        .unwrap();
+    drop(leader);
+    // Nothing early (#1611): until S publishes, B's projected evidence still leaves it out.
+    if pending_left_out {
+        let (_, pending) = world
+            .store
+            .projected_semantic_document_at(native, &producer, &b)
+            .unwrap()
+            .unwrap();
+        let pending = pending.unwrap();
+        assert!(!pending.coverage.is_empty());
+        assert!(
+            pending
+                .symbols
+                .iter()
+                .all(|row| row.key.symbol != "pkg target.")
+        );
+    }
+    let semantic = world
+        .store
+        .catch_up_semantic_for_tests(&world.cancel)
+        .unwrap();
+    let work: Value = serde_json::from_slice(&fs::read(&counts).unwrap()).unwrap();
+    assert_eq!(work["indexPin"], json!(semantic), "{work}");
+    (work, semantic)
+}
+
+/// #1611: once a deletion or an edit leaves a shared key with one claim, the next publication
+/// imports it as an ordinary key from the survivor. The witness declines with
+/// `shared_key_restorable` and FULL publishes it (the in-S oracle compares FULL with the
+/// in-memory rejoin); B loses the captured diagnostic and A's use still resolves to B.
+#[test]
+fn a_shared_key_is_restored_once_a_deletion_or_an_edit_leaves_one_claim() {
+    for delete in [true, false] {
+        let world = shared_target_world(&[], &[17]);
+        let b_reasons = |world: &World, pin| {
+            world
+                .store
+                .semantic_at(pin)
+                .unwrap()
+                .coverage
+                .into_iter()
+                .find(|row| row.document_path == "src/B.js")
+                .unwrap()
+                .reasons
+        };
+        let before = world.store.index_baseline().unwrap();
+        assert!(b_reasons(&world, before).is_some_and(|reasons| reasons.captured_diagnostics));
+        let (work, pin) = change_then_catch_up(&world, |root| {
+            if delete {
+                fs::remove_file(root.join("src/C.js")).unwrap();
+            } else {
+                // The edit drops C's duplicate: the retained capture no longer speaks for C.
+                fs::write(root.join("src/C.js"), "function other(){ return 1; }\n").unwrap();
+            }
+        });
+        assert_eq!(work["witnessedRejoins"], 0, "{work}");
+        assert_eq!(
+            work["fallbackReasons"],
+            json!(["shared_key_restorable"]),
+            "{work}"
+        );
+        let symbol = target_symbol(&world, pin).expect("the restored key");
+        let on_b = |target: &trellis::semantic_evidence::Target| {
+            matches!(target, trellis::semantic_evidence::Target::Internal { document, .. }
+                if document.path == "src/B.js")
+        };
+        assert!(
+            !symbol.declarations.is_empty() && symbol.declarations.iter().all(on_b),
+            "{symbol:?}"
+        );
+        assert!(b_reasons(&world, pin).is_none_or(|reasons| !reasons.captured_diagnostics));
+        let snapshot = world.store.semantic_at(pin).unwrap();
+        let reference = snapshot
+            .references
+            .iter()
+            .find(|row| row.document.path == "src/A.js" && row.spelling == "target")
+            .unwrap();
+        assert_eq!(reference.resolution, Resolution::Resolved, "{reference:?}");
+        assert!(reference.declared_target.as_ref().is_some_and(on_b));
+        let provenance = snapshot
+            .provenance
+            .iter()
+            .find(|row| row.id == symbol.provenance_id)
+            .unwrap();
+        // Original evidence at a destination whose producer documents changed (rule 2).
+        assert_eq!(provenance.freshness, Freshness::PossiblyStale);
+    }
+}
+
+/// #1611: once C returns byte for byte, the key is shared again. The witness no longer declines,
+/// and B's restored payload from the previous S is not copied: B settles from the original,
+/// so it keeps its original captured diagnostic and leaves the key out, as FULL does (the in-S
+/// oracle compares them).
+#[test]
+fn a_restored_key_is_left_out_again_once_its_other_claim_returns() {
+    let world = shared_target_world(&[], &[17]);
+    let original = fs::read(world.root.join("src/C.js")).unwrap();
+    let (_, restored) = change_then_catch_up(&world, |root| {
+        fs::remove_file(root.join("src/C.js")).unwrap();
+    });
+    assert!(target_symbol(&world, restored).is_some());
+    // B's labelled older basis is the restoring S until this S publishes.
+    let (work, pin) = catch_up_after(
+        &world,
+        |root| fs::write(root.join("src/C.js"), &original).unwrap(),
+        false,
+    );
     assert_eq!(work["witnessedRejoins"], 1, "{work}");
-    let after = published(&world);
-    assert!(after.symbols.iter().all(|row| row.key.symbol != "pkg run."));
-    let a = |publication: &trellis::semantic_records::SemanticSnapshot| {
-        publication
+    assert_eq!(work["fallbackReasons"], json!([]), "{work}");
+    let copied: Vec<_> = work["copiedDocuments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|document| document["path"].as_str().unwrap())
+        .collect();
+    assert!(!copied.contains(&"src/B.js"), "{work}");
+    assert!(target_symbol(&world, pin).is_none());
+    let snapshot = world.store.semantic_at(pin).unwrap();
+    for path in ["src/B.js", "src/C.js"] {
+        let row = snapshot
             .coverage
             .iter()
-            .find(|row| row.document_path == "src/A.js")
-            .unwrap()
-            .reasons
-            .clone()
-    };
-    assert!(a(&after).is_some_and(|reasons| reasons.captured_diagnostics));
-    assert_eq!(a(&after), a(&before));
+            .find(|row| row.document_path == path)
+            .unwrap();
+        assert!(
+            row.reasons.as_ref().is_some_and(|r| r.captured_diagnostics),
+            "{row:?}"
+        );
+    }
+}
+
+/// #1611 under #620's bounded units: the witness reads at most a bounded number of one shared
+/// symbol's claims in one step. A key with more claims declines to FULL with
+/// `shared_key_check_bound`, which decides it (here it stays shared).
+#[test]
+fn a_shared_key_with_too_many_claims_for_one_step_declines_to_full() {
+    let extra: Vec<String> = (0..65).map(|n| format!("src/D{n}.js")).collect();
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let world = shared_target_world(&extra, &[17]);
+    let (work, pin) = change_then_catch_up(&world, |root| {
+        fs::remove_file(root.join("src/C.js")).unwrap();
+    });
+    assert_eq!(work["witnessedRejoins"], 0, "{work}");
+    assert_eq!(
+        work["fallbackReasons"],
+        json!(["shared_key_check_bound"]),
+        "{work}"
+    );
+    assert!(target_symbol(&world, pin).is_none());
+}
+
+/// #1611: a key still shared at the destination stays left out, and the witnessed route keeps
+/// it (no fallback): with two other claims, one remains after a deletion; and when B itself
+/// states two kinds for it, B's two claims still share it, and its kind stays unproven, so
+/// A's use names no target (#1602's `fold_kind`).
+#[test]
+fn a_shared_key_with_two_remaining_claims_stays_left_out_and_witnessed() {
+    for (extra, b_kinds) in [(&["src/D.js"][..], &[17][..]), (&[][..], &[17, 12][..])] {
+        let world = shared_target_world(extra, b_kinds);
+        let (work, pin) = change_then_catch_up(&world, |root| {
+            fs::remove_file(root.join("src/C.js")).unwrap();
+        });
+        assert_eq!(work["witnessedRejoins"], 1, "{work}");
+        assert_eq!(work["fallbackReasons"], json!([]), "{work}");
+        assert!(target_symbol(&world, pin).is_none());
+        if b_kinds.len() == 2 {
+            let snapshot = world.store.semantic_at(pin).unwrap();
+            let reference = snapshot
+                .references
+                .iter()
+                .find(|row| row.document.path == "src/A.js" && row.spelling == "target")
+                .unwrap();
+            assert!(reference.declared_target.is_none(), "{reference:?}");
+        }
+    }
 }
 
 #[test]
@@ -7124,6 +7349,60 @@ fn a_read_during_the_prewrite_answers_the_prior_head() {
     }
     assert_eq!(pin.index_revision, head.index_revision + 1);
     assert_eq!(world.store.status().unwrap().revision, pin);
+}
+
+/// #995 for #1611's retained shared claims: they are written in the raw proofs' claim ranges,
+/// one pre-write transaction each, so at a one-row chunk size the rows land across several
+/// commits (the hook runs between them, after the gate) and end equal to a one-chunk import's.
+#[test]
+fn shared_key_claims_are_prewritten_in_claim_ranges() {
+    use std::sync::Mutex;
+    use trellis::store::BatchPrewriteStage;
+    let rows = |world: &World| -> Vec<(String, String, String, String, String)> {
+        let db = world.db();
+        let mut statement = db
+            .prepare("SELECT symbol,scope,language,path,fact_digest FROM semantic_raw_shared_keys ORDER BY 1,2,3,4,5")
+            .unwrap();
+        statement
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let extra = ["src/D.js", "src/E.js"];
+    let (whole, descriptor) = shared_target_batch(&extra, &[17]);
+    drop(whole.publish(&descriptor).unwrap());
+    let expected = rows(&whole);
+    assert_eq!(expected.len(), 4);
+
+    let (world, descriptor) = shared_target_batch(&extra, &[17]);
+    world.store.set_prewrite_chunk_rows_for_tests(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (index_db, counts) = (world.index_db.clone(), seen.clone());
+    world.store.set_batch_prewrite_hook_for_tests(move |stage| {
+        if stage == BatchPrewriteStage::BetweenChunks {
+            let db = rusqlite::Connection::open_with_flags(
+                &index_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM semantic_raw_shared_keys", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            counts.lock().unwrap().push(count);
+        }
+        Ok(())
+    });
+    drop(world.publish(&descriptor).unwrap());
+    assert_eq!(rows(&world), expected);
+    let counts = seen.lock().unwrap();
+    // Committed between chunks: some chunk saw part of them, and none went backwards.
+    assert!(counts.iter().any(|&n| n > 0 && n < 4), "{counts:?}");
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
 }
 
 /// #995: the publishing transaction names what the pre-write wrote and writes none of it. Every
