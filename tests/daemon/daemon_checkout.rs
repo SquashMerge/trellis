@@ -2453,16 +2453,42 @@ async fn a_branch_switch_is_still_picked_up_with_git_noise_filtered() {
             .unwrap()
             .delay_timed_work_for_tests()
     );
+    // One switch is not enough (#1619): on a loaded macOS host, FSEvents can
+    // drop the event for Git's rewrite of a.js with no rescan notice, and with
+    // periodic inventory off nothing else would find it. So while the index
+    // still shows the second branch and the checkout is not catching up,
+    // switch away and back about every two seconds. Each round trip is a new
+    // Git rewrite and ends on `first`. This is a retry, not a completion
+    // proof: the test still waits for the indexed result, bounded by the hang
+    // backstop.
     git(&["checkout", "--quiet", "first"]);
     tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
+        let mut polls = 0;
         while (found("onFirst"), found("onSecond")) != (1, 0) {
+            polls += 1;
+            if polls % 80 == 0 && !runtime.catching_up() {
+                git(&["checkout", "--quiet", "second"]);
+                git(&["checkout", "--quiet", "first"]);
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .expect("the watcher did not pick up the branch switch");
-    ready(&runtime).await;
-    assert!(!runtime.catching_up());
+    // A late OS event, such as one from a retried switch, can make the
+    // checkout busy again after it settles (src/testing.rs). It must still
+    // come to rest: a stuck `catchingUp` hangs here.
+    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
+        loop {
+            ready(&runtime).await;
+            if !runtime.catching_up() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the checkout did not come to rest after the branch switch");
 }
 
 /// Wait for a test hook on the worker thread without blocking the runtime.
