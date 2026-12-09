@@ -29,10 +29,20 @@ Each import retains the claims of its shared keys (symbol, namespace and documen
 `semantic_raw_shared_keys`). After the source manifest check, the witness authority counts,
 for each shared symbol, the claims whose document keeps its captured bytes at the destination.
 When a key would have exactly one, the witness takes FULL, counted as a fallback with the
-reason `shared_key_restorable`. Otherwise both routes keep the same set and stay equivalent.
+reason `shared_key_restorable`. A shared symbol with more retained claims than one bounded step reads
+(64) also takes FULL, with the reason `shared_key_check_bound`, so the check never holds a
+catch-up unit for a batch-wide symbol (#620). Otherwise both routes keep the same set and stay equivalent.
 FULL validates the whole combined output, so the restored key's uniqueness is checked again
 before anything publishes. A document's stored payload is reused only for the same restored keys: they are
 part of its payload key, so a payload written without the key never stands in for one with it.
+A delta's inherited document takes them from its base's retained claims, whichever batch keys
+its payload.
+
+**When the key is shared again.** Once a deleted or edited claim's document returns to its
+captured bytes, the key is shared again and the witnessed route applies. A witnessed S does not
+copy a payload that restored a key the original shared: that document settles from the original
+import instead, which leaves the key out and keeps its original captured-diagnostics flag, as
+FULL does.
 
 **Until it publishes.** Before the catch-up S publishes, the documents keep their previous
 evidence under the older-basis projection, which leaves the key out. S publishes atomically.
