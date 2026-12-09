@@ -60,7 +60,7 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
                 packages.has_declared_binding(&source_set, path, name)
             })
             .into_iter()
-            .map(|(name, library)| format!("{name}={}", library.unwrap_or("?")))
+            .map(|(name, library, _)| format!("{name}={}", library.unwrap_or("?")))
             .collect();
         let bound: Vec<String> = NAMES
             .iter()
@@ -388,6 +388,56 @@ fn same_key_cross_workspace_path_preserves_registry_binding_and_declaration_site
                 .any(|line| line.starts_with("unknown src/lib.rs [serde::Serialize]")),
             "{lines:#?}"
         );
+    }
+}
+
+#[test]
+fn elected_cross_workspace_names_shadow_only_their_implicit_stdlib_bindings() {
+    for (name, item) in [("core", "fmt::Debug"), ("alloc", "vec::Vec")] {
+        let nested = package(name, "2021", "[workspace]\n");
+        let declarations = format!("[dependencies]\n{name} = {{ path = \"nested\" }}\n");
+        let outer = package("outer", "2021", &declarations);
+        let source = format!(
+            "use {name}::{item}; use std::fmt::Display; fn run() {{ {name}::workspace_marker(); }}\n"
+        );
+        let library = "pub mod fmt { pub trait Debug {} } pub mod vec { pub struct Vec; } pub fn workspace_marker() {}\n";
+        let lines = describe(&[
+            ("Cargo.toml", &outer),
+            ("src/lib.rs", &source),
+            ("nested/Cargo.toml", &nested),
+            ("nested/src/lib.rs", library),
+        ]);
+        for expected in [
+            format!("site src/lib.rs {name} -> nested/src/lib.rs"),
+            format!(
+                "edge src/lib.rs -> nested/src/lib.rs [{name} | {name}::{item} | {name}::workspace_marker]"
+            ),
+            "edge src/lib.rs -> package std [std::fmt::Display]".to_owned(),
+        ] {
+            assert!(lines.contains(&expected), "{lines:#?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with(&format!("edge src/lib.rs -> package {name} "))),
+            "{lines:#?}"
+        );
+    }
+
+    let outer = package("outer", "2021", "");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        (
+            "src/lib.rs",
+            "use alloc::vec::Vec; use core::fmt::Debug; use std::fmt::Display;\n",
+        ),
+    ]);
+    for expected in [
+        "edge src/lib.rs -> package alloc [alloc::vec::Vec]",
+        "edge src/lib.rs -> package core [core::fmt::Debug]",
+        "edge src/lib.rs -> package std [std::fmt::Display]",
+    ] {
+        assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
     }
 }
 

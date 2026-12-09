@@ -1256,6 +1256,9 @@ impl RustPackages {
             .and_then(|&index| self.bindings[index].get(name))
             .is_some_and(Option::is_some)
     }
+    pub(super) fn is_implicit_stdlib(name: &str) -> bool {
+        matches!(name, "std" | "core" | "alloc")
+    }
     /// What `import_root` binds in the crate rooted at `root_path`. The Rust module resolver,
     /// not this manifest parser, proves the root; call only after applying the language's
     /// local binding precedence. A crate root no proved member owns binds only `std`, `core`
@@ -1273,7 +1276,7 @@ impl RustPackages {
         {
             return binding.clone();
         }
-        if !matches!(import_root, "std" | "core" | "alloc") {
+        if !Self::is_implicit_stdlib(import_root) {
             return None;
         }
         Some(RustBinding::Package(ExternalPackage {
@@ -1292,6 +1295,7 @@ impl RustPackages {
         }))
     }
     /// The package `import_root` binds in the crate rooted at `root_path`, as `binding`.
+    #[cfg(test)]
     pub fn resolve(
         &self,
         source_set_id: &str,

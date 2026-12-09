@@ -216,6 +216,8 @@ pub(super) struct Catalog {
     /// libraries (#772): the library root's file scope, or `None` when bound but unproved.
     externs: BTreeMap<usize, BTreeMap<String, Option<usize>>>,
     extern_conflicts: BTreeMap<usize, BTreeSet<String>>,
+    /// Implicit standard-library names shadowed by newly elected cross-workspace libraries.
+    shadowed_stdlib: BTreeMap<usize, BTreeSet<String>>,
     /// The crate root scopes whose crate is proved to be of edition 2018 or later, where a
     /// `use` path starts in its own module (#1162). Any other crate may be edition 2015.
     uniform: BTreeSet<usize>,
@@ -480,6 +482,7 @@ impl Catalog {
             ambiguous: BTreeSet::new(),
             externs: BTreeMap::new(),
             extern_conflicts: BTreeMap::new(),
+            shadowed_stdlib: BTreeMap::new(),
             uniform: BTreeSet::new(),
             refused: BTreeSet::new(),
             proofs: Vec::new(),
@@ -676,8 +679,16 @@ impl RustResolver<'_> {
             let declared_external =
                 |name: &str| packages.has_declared_binding(&key.source_set_id, &key.path, name);
             let mut externs = BTreeMap::new();
-            for (name, library) in workspace.externs(&key.source_set_id, root, declared_external) {
+            for (name, library, elected_cross) in
+                workspace.externs(&key.source_set_id, root, declared_external)
+            {
                 self.step(check)?;
+                if elected_cross && external::RustPackages::is_implicit_stdlib(&name) {
+                    self.shadowed_stdlib
+                        .entry(scope)
+                        .or_default()
+                        .insert(name.clone());
+                }
                 let library = library.and_then(|path| {
                     let document = documents.get(&DocumentKey {
                         source_set_id: key.source_set_id.clone(),
@@ -3122,16 +3133,15 @@ impl RustResolver<'_> {
                     if strict {
                         return Ok(true);
                     }
-                    let document = self.scopes[at].document;
-                    let source_set = &docs[document].key.source_set_id;
-                    let root = self.root(at).expect("proved root");
-                    let root_path = &docs[self.scopes[root].document].key.path;
                     // #1270: a glob over a crate-root alias of a dependency (`use std as s;
                     // pub use s::*;`) is a glob over that dependency: one named import of the
                     // scope, read no further.
                     let package = |name: &String| {
                         !self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
-                            && packages.resolve(source_set, root_path, name).is_some()
+                            && matches!(
+                                self.prelude_binding(at, name, packages, docs),
+                                Some(external::RustBinding::Package(_))
+                            )
                     };
                     let declared_external = !import.uncertain
                         && import.path.first().is_some_and(|name| {
@@ -3428,7 +3438,10 @@ impl RustResolver<'_> {
         }
         let root_path = &docs[self.scopes[root].document].key.path;
         let source_set = &docs[self.scopes[scope].document].key.source_set_id;
-        packages.binding(source_set, root_path, first)
+        packages.binding(source_set, root_path, first).filter(|binding| {
+            !matches!(binding, external::RustBinding::Package(package) if package.identity.standard_library)
+                || !self.shadowed_stdlib.get(&root).is_some_and(|names| names.contains(first))
+        })
     }
     /// What `path`, read from `scope`, reaches in an external package (#1270): directly
     /// through its first segment, as `external_binding` reads it, or through the one named
@@ -5200,6 +5213,7 @@ mod cache_tests {
                 ambiguous: BTreeSet::new(),
                 externs: BTreeMap::new(),
                 extern_conflicts: BTreeMap::new(),
+                shadowed_stdlib: BTreeMap::new(),
                 uniform: BTreeSet::new(),
                 refused: BTreeSet::new(),
                 proofs: Vec::new(),

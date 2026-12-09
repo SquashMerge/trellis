@@ -1428,30 +1428,36 @@ impl Workspace {
     /// The extern crate names the crate `from` binds to member libraries: each dependency on
     /// another member, and a binary's own library, with the library root file, or `None`
     /// when the name is bound but unproved (to two crates, or to a crate with no proved
-    /// library root).
+    /// library root). The third value marks a newly elected cross-workspace library.
     pub(super) fn externs(
         &self,
         source_set: &str,
         from: &CrateRoot,
         declared_external: impl Fn(&str) -> bool,
-    ) -> Vec<(String, Option<&str>)> {
+    ) -> Vec<(String, Option<&str>, bool)> {
         let Some(set) = self.sets.get(source_set) else {
             return Vec::new();
         };
         let member = &set.members[from.member];
-        let mut externs: Vec<(String, Option<&str>)> = member
+        let mut externs: Vec<_> = member
             .bindings
             .iter()
-            .map(|(name, target)| (name.clone(), target.and_then(|target| set.library(target))))
+            .map(|(name, target)| {
+                (
+                    name.clone(),
+                    target.and_then(|target| set.library(target)),
+                    false,
+                )
+            })
             .collect();
         if !from.library && !member.bindings.contains_key(&member.crate_name) {
-            externs.push((member.crate_name.clone(), set.library(from.member)));
+            externs.push((member.crate_name.clone(), set.library(from.member), false));
         }
         // Select new names only after independent slice-1 bindings (including a
         // binary's own library) and declared external bindings are fixed. New entries never create
         // placeholders that can suppress another candidate in this group.
         for (name, targets) in &member.cross_bindings {
-            if externs.iter().any(|(existing, _)| existing == name) || declared_external(name) {
+            if externs.iter().any(|(existing, _, _)| existing == name) || declared_external(name) {
                 continue;
             }
             let proved: BTreeSet<&str> = targets
@@ -1467,7 +1473,7 @@ impl Workspace {
             } else {
                 None
             };
-            externs.push((name.clone(), target));
+            externs.push((name.clone(), target, target.is_some()));
         }
         externs
     }
@@ -1662,7 +1668,11 @@ mod tests {
             .unwrap()
             .clone();
         assert!(!app.library);
-        let externs: BTreeMap<_, _> = ws.externs("s", &app, |_| false).into_iter().collect();
+        let externs: BTreeMap<_, _> = ws
+            .externs("s", &app, |_| false)
+            .into_iter()
+            .map(|(name, target, _)| (name, target))
+            .collect();
         assert_eq!(
             externs,
             BTreeMap::from([
@@ -1694,7 +1704,7 @@ mod tests {
         let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
         assert_eq!(
             ws.externs("s", &app, |_| false),
-            vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"))]
+            vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"), false)]
         );
         // `workspace = false`, which Cargo rejects, and an entry that itself says
         // `workspace` prove nothing, whatever path they name.
@@ -1712,7 +1722,10 @@ mod tests {
         let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
         assert_eq!(
             ws.externs("s", &app, |_| false),
-            vec![("nested".to_owned(), None), ("off".to_owned(), None)]
+            vec![
+                ("nested".to_owned(), None, false),
+                ("off".to_owned(), None, false)
+            ]
         );
     }
 
@@ -1749,7 +1762,7 @@ mod tests {
         assert!(!main.library);
         assert_eq!(
             ws.externs("s", &main, |_| false),
-            vec![("my_tool".to_owned(), Some("src/lib.rs"))]
+            vec![("my_tool".to_owned(), Some("src/lib.rs"), false)]
         );
         let lib = ws.crate_root("s", "src/lib.rs").unwrap().clone();
         assert!(ws.externs("s", &lib, |_| false).is_empty());
@@ -1818,7 +1831,7 @@ mod tests {
         let a = ws.crate_root("s", "a/src/lib.rs").unwrap().clone();
         assert_eq!(
             ws.externs("s", &a, |_| false),
-            vec![("dup".to_owned(), None)]
+            vec![("dup".to_owned(), None, false)]
         );
         assert!(ws.crate_root("s", "d/src/lib.rs").is_none());
     }

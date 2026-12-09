@@ -195,6 +195,7 @@ impl Encoder {
             ambiguous,
             externs,
             extern_conflicts,
+            shadowed_stdlib,
             uniform,
             refused,
             proofs,
@@ -249,6 +250,14 @@ impl Encoder {
         }
         self.word(extern_conflicts.len());
         for (root, names) in extern_conflicts {
+            self.word(*root);
+            self.word(names.len());
+            for name in names {
+                self.text(name);
+            }
+        }
+        self.word(shadowed_stdlib.len());
+        for (root, names) in shadowed_stdlib {
             self.word(*root);
             self.word(names.len());
             for name in names {
@@ -558,6 +567,7 @@ mod tests {
             ambiguous: BTreeSet::from([0]),
             externs: BTreeMap::from([(0, BTreeMap::from([("dep".into(), Some(0))]))]),
             extern_conflicts: BTreeMap::from([(0, BTreeSet::from(["conflict".into()]))]),
+            shadowed_stdlib: BTreeMap::from([(0, BTreeSet::from(["core".into()]))]),
             uniform: BTreeSet::from([0]),
             refused: BTreeSet::new(),
             proofs: vec![MacroProof {
@@ -711,6 +721,13 @@ mod tests {
                     .get_mut(&0)
                     .unwrap()
                     .insert("other".into());
+            },
+            |c| c.shadowed_stdlib.clear(),
+            |c| {
+                c.shadowed_stdlib
+                    .get_mut(&0)
+                    .unwrap()
+                    .insert("alloc".into());
             },
             |c| c.uniform.clear(),
             |c| {
