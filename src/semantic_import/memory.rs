@@ -312,9 +312,17 @@ impl<'a> JoinStore for MemoryJoinStore<'a> {
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>> {
         Ok(self
             .raw
-            .symbol_info
+            .symbol_kinds
             .get(&(language.to_owned(), path.to_owned(), symbol.to_owned()))
-            .and_then(|claim| claim.envelope.raw["kind"].as_i64()))
+            .copied()
+            .flatten())
+    }
+
+    fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool> {
+        Ok(self
+            .raw
+            .shared_information
+            .contains(&claim.captured_proof_id))
     }
 
     fn occurrence_range(
@@ -352,8 +360,12 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
     where
         Self: 'i;
     fn restrict<'i>(&'i self, claims: &'i CapturedScipInventory) -> Result<MemoryJoinStore<'i>> {
+        // A restriction keeps the whole artifact's shared keys (#1602): a key shared by the
+        // captured claims stays suppressed whatever documents a destination leaves out.
+        let mut raw = InventoryIndex::new(claims)?;
+        raw.shared_information = self.raw.shared_information.clone();
         Ok(MemoryJoinStore {
-            raw: RawIndex::Owned(InventoryIndex::new(claims)?),
+            raw: RawIndex::Owned(raw),
             coordinates: self.coordinates,
             measured: self.measured,
             sources: self.sources,

@@ -59,6 +59,7 @@ use role_sites::{
     source_role_sites_reserved,
 };
 use role_sites::{RoleSites, source_role_sites, source_role_sites_parsed};
+pub(crate) use staged::ClosureFailure;
 pub(crate) use staged::JoinContinuation;
 #[cfg(feature = "test-support")]
 pub(crate) use staged::cursor_sql as staged_cursor_sql;

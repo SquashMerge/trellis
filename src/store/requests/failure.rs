@@ -30,7 +30,8 @@ pub(crate) const NO_REASON: &str = "";
 const STORAGE_FULL_REASON: &str = "database or disk is full";
 
 /// Every detail Trellis's SCIP capture, admission and import spell for `invalid_request`,
-/// `invalid_artifact` and `limit_exceeded` (limit names included), and the areas a
+/// `invalid_artifact` and `limit_exceeded` (limit names included), the publication closure
+/// checks a semantic import's `index_failed` names (#1603), and the areas a
 /// `producer_state_corrupt` failure names. It also maps the detail of any text-spelled code
 /// in [`PREFIXED_CODES`]. Byte-sorted for lookup.
 const REASONS: &[&str] = &[
@@ -46,6 +47,7 @@ const REASONS: &[&str] = &[
     "artifacts",
     "base batch changed",
     "candidate facts",
+    "captured proof document hash mismatch",
     "captured revision not retained",
     "captured source hash",
     "checked-in producer profile",
@@ -54,9 +56,12 @@ const REASONS: &[&str] = &[
     "competing range tags",
     "coverage artifact",
     "coverage completion",
+    "coverage count differs from the requested-language source count",
     "coverage disposition",
+    "coverage on an unselected document",
     "decoder context",
     "delta base",
+    "derived provenance without staged claim",
     "descriptor bytes",
     "descriptor decoder version",
     "descriptor digest",
@@ -65,8 +70,12 @@ const REASONS: &[&str] = &[
     "document entries",
     "document source binding",
     "duplicate artifact",
+    "duplicate binding fact",
+    "duplicate call binding fact",
     "duplicate coverage row",
+    "duplicate declaration binding fact",
     "duplicate document path",
+    "duplicate relationship fact",
     "duplicate semantic symbol key",
     "duplicate source path",
     "empty or reversed SCIP range",
@@ -108,6 +117,7 @@ const REASONS: &[&str] = &[
     "position encoding",
     "producer not pinned",
     "producer profile pin",
+    "proof on non-fact-bearing coverage",
     "protobuf parse",
     "range column outside source",
     "range components",
@@ -129,6 +139,8 @@ const REASONS: &[&str] = &[
     "selected role absent",
     "selected role is not absolute",
     "semantic import options",
+    "semantic row without coverage",
+    "semantic row without provenance",
     "signature occurrences",
     "signature position encoding",
     "signature relative path",
@@ -173,14 +185,22 @@ pub(crate) fn classify(
     error: &anyhow::Error,
 ) -> (&'static str, &'static str) {
     use crate::store::StorageFull;
-    if let Some(typed) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<TypedFailure>())
-    {
+    // The join's own closure failure (#1603) is `index_failed` with its check; the join
+    // spells it without reaching this module.
+    if let Some((code, detail)) = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<TypedFailure>()
+            .map(|typed| (typed.code, typed.detail.as_str()))
+            .or_else(|| {
+                cause
+                    .downcast_ref::<crate::semantic_import::ClosureFailure>()
+                    .map(|closure| ("index_failed", closure.0))
+            })
+    }) {
         let reason = REASONS
-            .binary_search(&typed.detail.as_str())
+            .binary_search(&detail)
             .map_or(UNLISTED_REASON, |index| REASONS[index]);
-        return (typed.code, reason);
+        return (code, reason);
     }
     // `typed_storage_full` attaches `StorageFull` as context, which only the error itself
     // downcasts to; a chain element can also be a plain `StorageFull`.
@@ -293,6 +313,20 @@ mod tests {
                 &typed("invalid_request", "producer not pinned")
             ),
             ("invalid_request", "producer not pinned")
+        );
+    }
+
+    /// #1603: a failed publication closure check is `index_failed` with the check as its
+    /// reason, never `internal error`; the document it names stays out of the row.
+    #[test]
+    fn closure_check_failure_keeps_its_check() {
+        let error = anyhow::Error::from(crate::semantic_import::ClosureFailure(
+            "duplicate relationship fact",
+        ))
+        .context("staged closure");
+        assert_eq!(
+            classify(RequestKind::SemanticImport, &error),
+            ("index_failed", "duplicate relationship fact")
         );
     }
 

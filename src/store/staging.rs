@@ -38,6 +38,12 @@ const STAGE_DB: &str = "stage.db";
 /// (`NULL` without one), `target_lib` is 1 when that target is a library, and
 /// `target_package`/`target_version` are its package's manifest name and version (#394).
 ///
+/// `info_keys` counts each artifact's symbol information claims by key: the symbol and its
+/// namespace `scope` (a local symbol's `sources.ord`, a Cargo target's crate-root
+/// `target_root`, or `-1` for a global key). `info_symbols` counts, per artifact and non-local
+/// symbol, its global claims and all of them. Staging maintains both as it admits each distinct
+/// claim, so a join decides a shared key (#1602) with two keyed reads.
+///
 /// Compact join tables. Documents are integers: `sources.ord` for `g_*` owners and local
 /// symbol scopes (`-1` for none), `nat_docs.ord` for native declarations, and the document's
 /// `out_coverage.ord` (`doc`) for every output row. Native syntax IDs and 64-hex provenance IDs
@@ -67,6 +73,8 @@ CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, sou
 CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
 CREATE UNIQUE INDEX claims_proof ON claims(proof_id);
 CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;
+CREATE TABLE info_keys(artifact INTEGER NOT NULL, symbol TEXT NOT NULL, scope INTEGER NOT NULL, claims INTEGER NOT NULL, PRIMARY KEY(artifact, symbol, scope)) WITHOUT ROWID;
+CREATE TABLE info_symbols(artifact INTEGER NOT NULL, symbol TEXT NOT NULL, global INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(artifact, symbol)) WITHOUT ROWID;
 CREATE TABLE witness_proofs(identity_id INTEGER PRIMARY KEY CHECK(identity_id<0), artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL UNIQUE, capture_id INTEGER NOT NULL, UNIQUE(artifact,fact_digest));
 CREATE INDEX witness_proofs_source ON witness_proofs(source_ord, record_kind);
 CREATE VIEW proof_identities AS SELECT claim_id AS identity_id, claim_id, artifact, source_ord, record_kind, fact_digest, proof_id, NULL AS capture_id FROM claims c UNION ALL SELECT identity_id, identity_id AS claim_id, artifact, source_ord, record_kind, fact_digest, proof_id, capture_id FROM witness_proofs w;
@@ -746,6 +754,36 @@ pub const PRESENCE_INFORMATION: i64 = 2;
 /// The symbol presence a claim contributes, as the join's discovery records it: the symbol of
 /// a symbol-information claim, and of an occurrence whose roles include the definition bit. A
 /// claim the join would reject (no symbol, invalid roles) contributes none; the join fails it.
+/// Whether the symbol information claim with proof ID `?1` defines a key its artifact shares
+/// (#1602): its key has another claim, or its non-local symbol has a global claim and another.
+/// Two keyed reads, whatever the number of claims.
+pub(crate) const SHARED_INFORMATION: &str = "SELECT EXISTS(SELECT 1 FROM claims c JOIN info_keys k \
+     ON k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' \
+     THEN c.source_ord ELSE COALESCE(c.target_root,-1) END WHERE c.proof_id=?1 AND k.claims>1) \
+     OR EXISTS(SELECT 1 FROM claims c JOIN info_symbols s ON s.artifact=c.artifact AND s.symbol=c.symbol \
+     WHERE c.proof_id=?1 AND s.global>0 AND s.total>1)";
+
+/// Counts the symbol information claim `?1` toward its key (#1602).
+const COUNT_INFORMATION_KEY: &str = "INSERT INTO info_keys(artifact,symbol,scope,claims) \
+     SELECT c.artifact,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord \
+     ELSE COALESCE(c.target_root,-1) END,1 FROM claims c WHERE c.claim_id=?1 \
+     ON CONFLICT(artifact,symbol,scope) DO UPDATE SET claims=claims+1";
+
+/// Counts the non-local symbol information claim `?1` toward its symbol (#1602).
+const COUNT_INFORMATION_SYMBOL: &str = "INSERT INTO info_symbols(artifact,symbol,global,total) \
+     SELECT c.artifact,c.symbol,c.target_root IS NULL,1 FROM claims c \
+     WHERE c.claim_id=?1 AND substr(c.symbol,1,6)<>'local ' \
+     ON CONFLICT(artifact,symbol) DO UPDATE SET global=global+excluded.global,total=total+1";
+
+#[cfg(feature = "test-support")]
+pub(crate) fn shared_information_sql() -> [&'static str; 3] {
+    [
+        SHARED_INFORMATION,
+        COUNT_INFORMATION_KEY,
+        COUNT_INFORMATION_SYMBOL,
+    ]
+}
+
 pub fn claim_presence(claim: &CapturedClaim) -> (Option<&str>, i64) {
     let raw = &claim.envelope.raw;
     match claim.envelope.record_kind.as_str() {
@@ -1053,6 +1091,20 @@ impl ClaimSink for StageClaimSink<'_> {
         } else {
             self.totals.claims += 1;
             self.rows_since_check += 1;
+            if presence == PRESENCE_INFORMATION {
+                // Each distinct symbol information counts once toward its key (#1602).
+                let id = self.conn.last_insert_rowid();
+                let counted = self
+                    .conn
+                    .prepare_cached(COUNT_INFORMATION_KEY)
+                    .and_then(|mut statement| statement.execute([id]))
+                    .and_then(|_| {
+                        self.conn
+                            .prepare_cached(COUNT_INFORMATION_SYMBOL)
+                            .and_then(|mut statement| statement.execute([id]))
+                    });
+                self.record(counted)?;
+            }
         }
         Ok(())
     }

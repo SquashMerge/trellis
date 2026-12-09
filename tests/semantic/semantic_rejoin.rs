@@ -308,6 +308,23 @@ fn producer() -> semantic::Producer {
 }
 /// The `index`th coverage row of a join by (language, path): the per-document state the report
 /// no longer carries.
+/// The state of document 0 (A) when the fixture gives Base's symbol information in A and B:
+/// `partial`, from only the captured diagnostic of the shared key (#1602).
+fn shared_base_row(publication: &semantic::SemanticPublication) -> serde_json::Value {
+    let a = publication
+        .coverage
+        .iter()
+        .find(|row| row.document_path.starts_with("src/A."))
+        .unwrap();
+    let reasons = a.reasons.as_ref().unwrap();
+    assert!(
+        reasons.captured_diagnostics && reasons.native_gaps() == 0,
+        "{a:?}"
+    );
+    assert!(!reasons.capped && !reasons.omitted, "{a:?}");
+    "partial".into()
+}
+
 fn document_row(publication: &semantic::SemanticPublication, index: usize) -> serde_json::Value {
     let mut rows: Vec<_> = publication.coverage.iter().collect();
     rows.sort_by(|a, b| {
@@ -1696,7 +1713,12 @@ fn java_changed_base_body_does_not_invent_a_filtered_join_diagnostic() {
         2,
     )
     .unwrap();
-    assert_eq!(document_row(&baseline.publication, 0)["state"], "complete");
+    // The fixture gives Base's symbol information in A and B, a key the artifact shares (#1602):
+    // A reports that captured diagnostic, and the filtered join must add nothing to it.
+    assert_eq!(
+        document_row(&baseline.publication, 0)["state"],
+        shared_base_row(&baseline.publication)
+    );
     assert_eq!(baseline.publication.type_relationships.len(), 1);
     let physical = fs::canonicalize(root.path()).unwrap();
     fs::write(
@@ -1735,8 +1757,10 @@ fn java_changed_base_body_does_not_invent_a_filtered_join_diagnostic() {
     )
     .unwrap();
     assert_eq!(result.publication.type_relationships.len(), 1);
-    assert_eq!(document_row(&result.publication, 0)["state"], "complete");
-    assert!(document_row(&result.publication, 0)["diagnostic"].is_null());
+    assert_eq!(
+        document_row(&result.publication, 0),
+        document_row(&baseline.publication, 0)
+    );
     assert_eq!(document_row(&result.publication, 1)["state"], "failed");
     let base = captured
         .declarations
@@ -1893,7 +1917,18 @@ fn changed_base_body_preserves_captured_relationship_with_unique_r2_endpoints() 
             proof.basis.as_ref().unwrap().revision_id,
             captured.revision.id
         );
-        assert_eq!(document_row(&result.publication, 0)["state"], "complete");
+        // With Base's symbol information in A as well, the artifact shares `pkg Base#` between
+        // A and B (#1602): A reports it in the baseline and keeps exactly that row.
+        let expected = if base_info_in_a {
+            shared_base_row(&baseline.publication)
+        } else {
+            "complete".into()
+        };
+        assert_eq!(document_row(&result.publication, 0)["state"], expected);
+        assert_eq!(
+            document_row(&result.publication, 0),
+            document_row(&baseline.publication, 0)
+        );
         assert_eq!(result.report["languages"][0]["matched"], 3);
         assert_eq!(document_row(&result.publication, 1)["state"], "failed");
         assert!(
