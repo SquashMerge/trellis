@@ -38,11 +38,17 @@ const STUB: &str = "trellis-synthetic-scip";
 const SETTINGS: &str = "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
 
 /// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
-/// method) defines `pkg NAME.`, and each other `NAME(` uses it. Output depends only on the
-/// document's own text, so an unchanged document has the same output in every run.
+/// method) defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
+/// only symbol information for `pkg NAME.`, as a producer claiming another document's key does
+/// (#1611). Output depends only on the document's own text, so an unchanged document has the
+/// same output in every run.
 fn doc_spec(path: &str, text: &str) -> DocSpec {
     let mut doc = DocSpec::new(path);
     for (line, content) in text.lines().enumerate() {
+        if let Some(name) = content.strip_prefix("// shares ") {
+            doc = doc.symbol(&format!("pkg {name}."), 17, &[]);
+            continue;
+        }
         let line = line as i32;
         let bytes = content.as_bytes();
         let trimmed = content.trim_start();
@@ -563,8 +569,8 @@ fn inherited_documents_reuse_base_payloads_by_key() {
     assert_eq!(world.payload(pin, "src/b.js").1, selected.batch_id);
 }
 
-/// #1611 over an inherited document: x.js and y.js both define `dup`, a key the base artifact
-/// shares. Renaming `beta` misses x.js's base payload, so the delta keys x.js's payload, which
+/// #1611 over an inherited document: x.js defines `dup` and y.js also gives its symbol
+/// information, so the base artifact shares the key; x.js has no dependency on y.js. Renaming `beta` misses x.js's base payload, so the delta keys x.js's payload, which
 /// leaves `dup` out. Deleting y.js then restores `dup` in x.js through S's FULL over the
 /// effective batch: the base's retained shared claims decide x.js's restored keys for either
 /// candidate batch, so the delta's earlier payload is not reused (the in-S oracle checks hits).
@@ -574,7 +580,7 @@ fn an_inherited_document_restores_a_shared_key_without_reusing_its_suppressed_pa
         &[
             ("src/b.js", "function beta(){ }\n"),
             ("src/x.js", "function dup(){ beta(); }\n"),
-            ("src/y.js", "function dup(){ }\n"),
+            ("src/y.js", "// shares dup\nfunction other(){ }\n"),
         ],
         "javascript",
     );
