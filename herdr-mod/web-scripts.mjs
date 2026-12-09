@@ -38,15 +38,36 @@ const WEB = {
   "sequence-pele": { file: "sequence-pele.js", params: "window, document, DOMParser, TextEncoder", result: "window.TrellisPeleSequence" },
 };
 
+// The mod uses the base :root palette, not selector-specific overrides or CSS fallbacks.
+// Keep this list in sync with the tokens consumed by src/diagram.js and Architecture Pele.
+const REQUIRED_PALETTE = ["sm-ink", "sm-white", "sm-muted", "sm-control", "sm-surface", "sm-raised",
+  "sm-line", "sm-error", "sm-gold", "node", "card", "heat-0", "heat-1", "heat-2", "heat-3"];
+const MAX_ALIAS_DEPTH = 16;
+
+export function resolvePalette(text) {
+  const root = text.replace(/\/\*[\s\S]*?\*\//g, "").match(/(?:^|})\s*:root\s*\{([^{}]*)\}/)?.[1] ?? "";
+  const declarations = new Map([...root.matchAll(/(?:^|;)\s*--([\w-]+)\s*:\s*([^;]*)/g)]
+    .map(([, name, value]) => [name, value.trim()]));
+  function resolveColor(name, chain = []) {
+    const trace = [...chain, name].map(token => `--${token}`).join(" -> ");
+    const fail = reason => { throw new Error(`Herdr palette in web/style.css: ${reason} (${trace})`); };
+    if (chain.includes(name)) fail("CSS token alias cycle");
+    if (chain.length > MAX_ALIAS_DEPTH) fail(`CSS token alias depth exceeds ${MAX_ALIAS_DEPTH}`);
+    const value = declarations.get(name);
+    if (value === undefined) fail("missing required CSS token");
+    if (/^#[0-9a-f]{6}$/i.test(value)) return value.toUpperCase();
+    const alias = /^var\(\s*--([\w-]+)\s*\)$/.exec(value);
+    if (!alias) fail(`unsupported CSS palette value ${JSON.stringify(value)}; expected #RRGGBB or var(--token)`);
+    return resolveColor(alias[1], [...chain, name]);
+  }
+  return Object.fromEntries(REQUIRED_PALETTE.map(name => [name, resolveColor(name)]));
+}
+
 // Data read from the web app's own files at build time, so the mod can't drift from them:
 // the palette tokens of style.css, and the Architecture toolbar's Color by and
 // Aggregation choices from index.html.
 const DATA = {
-  tokens: { file: "style.css", read: (text) => {
-    const tokens = Object.fromEntries([...text.matchAll(/--(sm-[a-z-]+):\s*(#[0-9A-Fa-f]{6})\b/g)].map((m) => [m[1], m[2].toUpperCase()]));
-    for (const [, name, target] of text.matchAll(/--(heat-[0-3]|node|card):\s*var\(--(sm-[a-z-]+)\)/g)) tokens[name] = tokens[target];
-    return tokens;
-  } },
+  tokens: { file: "style.css", read: resolvePalette },
   controls: { file: "index.html", read: (text) => {
     const options = (id) => {
       const select = new RegExp(`<select id="${id}">([\\s\\S]*?)</select>`).exec(text)?.[1];

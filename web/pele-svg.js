@@ -61,7 +61,15 @@
   function colorReader() {
     // The palette lives on :root; Architecture can render into a detached app column.
     const style = window.getComputedStyle(document.documentElement);
-    return token => style.getPropertyValue(token).trim();
+    return token => {
+      const color = style.getPropertyValue(token).trim();
+      if (!color) {
+        const error = new Error(`Missing CSS palette token ${token}`);
+        error.code = "missing_palette_token";
+        throw error;
+      }
+      return color;
+    };
   }
   const heatColors = color => [0, 1, 2, 3].map(band => color(`--heat-${band}`));
   // A text-width function over one 2D canvas context, or null where the host has none.

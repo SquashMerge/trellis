@@ -11,7 +11,7 @@ import makeArchitecturePele from "trellis-web:architecture-pele";
 import { readFileSync } from "node:fs";
 import { relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WEB_MODULE_NAMES, webModule } from "../web-scripts.mjs";
+import { WEB_MODULE_NAMES, resolvePalette, webModule } from "../web-scripts.mjs";
 import { draw, hit, measure, segments, summarize, TOKENS } from "../src/diagram.js";
 import { drawSequence } from "../src/sequence.js";
 import { TrellisError, architecturePayload, createClient, detailPage, indexLabel, jobCause, pinLabel, pinOf, samePin } from "../src/client.js";
@@ -64,6 +64,38 @@ test("the diagram is the browser adapter's drawing, themed, with a box per contr
   const arrow = out.boxes.find((b) => b.kind === "E");
   assert.equal(hit(out.boxes, arrow.x + 1, arrow.y + 1).id, arrow.id, "the smallest box under the pointer wins");
   assert.equal(hit(out.boxes, -5, -5), null);
+});
+
+test("Herdr Architecture SVG resolves a nested CSS palette alias", async () => {
+  const aliased = css.replace("--heat-1: var(--sm-gold);", "--heat-1: var( --heat-2 );");
+  assert.notEqual(aliased, css);
+  const tokens = resolvePalette(aliased);
+  const env = { pele };
+  makePeleSvg(env, hostDocument, DOMParser, TextEncoder);
+  makeArchitectureRouting(env);
+  const adapter = makeArchitecturePele(env, hostDocument, DOMParser, TextEncoder);
+  const summary = summarize(view(), { open: new Map([["UI", true]]) });
+  const container = hostDocument.createElement("div");
+  const outcome = await adapter.render(container, summary.plan.payload, {
+    ...summary.options(summary.plan.parts[0], summary.plan.scale, { width: 900 }),
+    moduleBand: () => 1, readColor: name => tokens[name.slice(2)],
+  });
+  assert.equal(outcome.status, "ready", outcome.error?.message);
+  const chip = [...outcome.projection.nodes.values()].find(item => item.kind === "M" && item.band === 1);
+  assert.ok(chip, "fixture emits a band-one module");
+  const svg = container.children[0];
+  assert.equal(svg.querySelector(`[data-id="${chip.id}"]`).querySelector("rect").getAttribute("fill"), token("sm-amber"));
+  assert.doesNotMatch(serialize(svg), /fill="undefined"/);
+});
+
+test("invalid Herdr palette input fails with the required token and reason", () => {
+  const withHeat = value => css.replace("--heat-1: var(--sm-gold);", `--heat-1: ${value};`);
+  assert.throws(() => resolvePalette(css.replace("--heat-1: var(--sm-gold);", "")), /missing required CSS token \(--heat-1\)/);
+  assert.throws(() => resolvePalette(withHeat("var(--absent)")), /missing required CSS token \(--heat-1 -> --absent\)/);
+  assert.throws(() => resolvePalette(withHeat("var(--heat-1)")), /alias cycle \(--heat-1 -> --heat-1\)/);
+  assert.throws(() => resolvePalette(withHeat("orange")), /unsupported CSS palette value "orange".*--heat-1/);
+  const chain = Array.from({ length: 18 }, (_, i) => `--step-${i}: var(--step-${i + 1});`).join(" ");
+  assert.throws(() => resolvePalette(withHeat(`var(--step-0); ${chain}`)), /alias depth exceeds 16.*--heat-1/);
 });
 
 // #939: the owner couldn't click the deviation arrows. Only an arrow's count label had a box,

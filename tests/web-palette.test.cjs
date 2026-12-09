@@ -7,7 +7,8 @@ const test = require("node:test");
 const web = path.resolve(__dirname, "../web");
 const vendor = readFileSync(path.join(web, "vendor/pele-1.10.0-trellis.2.js"), "utf8");
 // The one exception is Pele's exact, byte-pinned root theme signature, stripped on admission.
-const vendorTheme = vendor.match(/"--_bg:var\(--pele-bg,[^"]+;color:var\(--_fg\)"/)[0];
+const vendorTheme = vendor.match(/"--_bg:var\(--pele-bg,[^"]+;color:var\(--_fg\)"/)?.[0];
+assert.ok(vendorTheme, "Pele vendor theme signature missing; review the palette guard exemption");
 const signature = `const THEME = ${vendorTheme};`;
 const hexColor = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![\w-])/gi;
 

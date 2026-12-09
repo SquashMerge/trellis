@@ -26,7 +26,7 @@ test("Architecture and Treemap palette snapshots and CSS token overrides", async
       return route.fulfill({contentType:"text/html; charset=utf-8", body:html});
     });
     await page.goto(origin);
-    const draw = () => page.evaluate(async () => {
+    const draw = (expectMissing = false) => page.evaluate(async expectMissing => {
       const architectureCanvas = document.querySelector("#architecture");
       const treemapCanvas = document.querySelector("#treemap");
       const bands = [0, 1, 2, 3, "production", "mixed", "test", "none"];
@@ -44,6 +44,11 @@ test("Architecture and Treemap palette snapshots and CSS token overrides", async
           entries:(name, rows) => rows.map(module => ({type:"module", module, name:module.identity.path})), edge:() => true},
       });
       const treemap = await window.TrellisTreemapPele.render(treemapCanvas, files, {fileBand:bandOf});
+      if (expectMissing) {
+        return [[architecture, architectureCanvas], [treemap, treemapCanvas]].map(([outcome, canvas]) => ({
+          status: outcome.status, code: outcome.error?.code, message: canvas.textContent, hasSvg: Boolean(canvas.querySelector("svg")),
+        }));
+      }
       if (architecture.status !== "ready" || treemap.status !== "ready") {
         throw Error(architecture.error?.message || treemap.error?.message);
       }
@@ -68,7 +73,7 @@ test("Architecture and Treemap palette snapshots and CSS token overrides", async
         },
         geometry:[geometry(architectureCanvas), geometry(treemapCanvas)],
       };
-    });
+    }, expectMissing);
 
     const initial = await draw();
     assert.deepEqual(initial.architecture, {
@@ -99,6 +104,15 @@ test("Architecture and Treemap palette snapshots and CSS token overrides", async
     assert.equal(changed.treemap.leaves[4][0], "#6789AB");
     assert.equal(changed.treemap.leaves[7][0], initial.treemap.leaves[7][0]);
     assert.deepEqual(changed.geometry, initial.geometry);
+
+    await page.evaluate(() => {
+      const sheet = document.styleSheets[0];
+      sheet.insertRule(":root { --heat-1: initial; }", sheet.cssRules.length);
+    });
+    const missing = await draw(true);
+    assert.deepEqual(missing, ["Architecture diagram unavailable", "Treemap unavailable"].map(prefix => ({
+      status: "error", code: "missing_palette_token", message: `${prefix}: Missing CSS palette token --heat-1`, hasSvg: false,
+    })));
   } finally {
     await browser.close();
   }
