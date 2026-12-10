@@ -166,8 +166,18 @@ pub(crate) fn rules_for(
         work.charge(paths.len().saturating_mul(patterns)),
         "bounded_work: layer assignment pattern budget"
     );
-    let mut apps = named_apps(config);
-    apps.extend(nested_apps(config, manifests, check)?);
+    // #1569: the active nested apps are real apps, so a `may_use` that names one resolves to
+    // it; every other app the file names stands for itself.
+    let nested = nested_apps(config, manifests, check)?;
+    let mut apps: Vec<crate::apps::App> = named_apps(config)
+        .into_iter()
+        .filter(|named| !nested.iter().any(|app| app.name == named.name))
+        .collect();
+    apps.extend(nested);
+    let implicit: Vec<&str> = apps
+        .iter()
+        .filter_map(crate::apps::App::nested_root)
+        .collect();
     // #1569: a root layer named like an implicit layer fails here as it fails the check.
     validate_implicit_layers(config, &apps)?;
     let scope = AppScope::new(config, &apps);
@@ -199,30 +209,36 @@ pub(crate) fn rules_for(
                     "allow"
                 })
             }
-            (Some(name), None) if scope.nested_layer(name) => {
-                // #1569: a nested app's one implicit layer, ordered, compared with itself only.
-                let app = scope
-                    .layer(name)
-                    .into_iter()
-                    .next()
-                    .and_then(|index| scope.name(index));
-                answer["layer"] = json!({"name":name,"order":1,"app":app,"apps":null,
-                    "production":true});
-                answer["references"] =
-                    json!([{"status":"conforms","key":"same_layer","layers":[name]}]);
-            }
             (Some(name), None) => {
-                let own = &config.layers[name];
-                answer["layer"] = json!({"name":name,"order":own.order,
-                    "app":own.app.as_ref().map(|(app, _)| app),
-                    "apps":own.apps.as_ref().map(|apps| apps.iter().map(|(app, _)| app).collect::<Vec<_>>()),
-                    "production":own.production});
+                answer["layer"] = if scope.nested_layer(name) {
+                    // #1569: a nested app's one implicit layer, ordered, of that app.
+                    let app = scope
+                        .layer(name)
+                        .into_iter()
+                        .next()
+                        .and_then(|index| scope.name(index));
+                    json!({"name":name,"order":1,"app":app,"apps":null,"production":true})
+                } else {
+                    let own = &config.layers[name];
+                    json!({"name":name,"order":own.order,
+                        "app":own.app.as_ref().map(|(app, _)| app),
+                        "apps":own.apps.as_ref().map(|apps| apps.iter().map(|(app, _)| app).collect::<Vec<_>>()),
+                        "production":own.production})
+                };
+                // Every layer a reference can reach, the rules file's and each active nested
+                // app's implicit one (#1569), with the verdict `rules check` gives: across
+                // scopes, `cross_app` unless the source's app declares `may_use`.
                 ensure!(
-                    work.charge(config.layers.len()),
+                    work.charge(config.layers.len() + implicit.len()),
                     "bounded_work: rules_for layer table budget"
                 );
                 let mut groups: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
-                for other in config.layers.keys() {
+                for other in config
+                    .layers
+                    .keys()
+                    .map(String::as_str)
+                    .chain(implicit.iter().copied())
+                {
                     check()?;
                     groups
                         .entry(layer_verdict(config, &scope, name, other))

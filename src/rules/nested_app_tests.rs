@@ -305,12 +305,53 @@ fn a_reference_into_a_nested_app_is_cross_app_unless_may_use() {
         (&json!("unknown"), &json!(["cross_app"]), &json!("inner"))
     );
     assert_eq!(data["counts"]["deviates"], 0);
+    // `rules for` previews the same verdicts, in both directions, with the nested app's
+    // real identity.
+    let manifests = shot.manifests.clone();
+    let preview = |text: &str, path: &str| -> Value {
+        let facts = [PathFacts {
+            path: path.into(),
+            stored: None,
+        }];
+        rules_for(&parse(text).unwrap(), &facts, &manifests, &mut || Ok(())).unwrap()["paths"][0]
+            .clone()
+    };
+    let root = preview(ALL, "src/lib.rs");
+    assert_eq!(
+        root["references"],
+        json!([{"status":"conforms","key":"same_layer","layers":["all"]},
+            {"status":"unknown","key":"cross_app","layers":["inner"]}])
+    );
+    let nested = preview(ALL, "inner/src/lib.rs");
+    assert_eq!(
+        (&nested["layer"]["name"], &nested["layer"]["app"]),
+        (&json!("inner"), &json!("inner"))
+    );
+    assert_eq!(
+        nested["references"],
+        json!([{"status":"conforms","key":"same_layer","layers":["inner"]},
+            {"status":"unknown","key":"cross_app","layers":["all"]}])
+    );
     let declared = "version = 1\n[apps.core]\nroots = [\"src\"]\nmay_use = { inner = [\"inner\"] }\n[layers.all]\napp = \"core\"\norder = 1\npaths = [\"src/**\"]\n";
     let (data, _) = evaluated(declared, &shot);
     let row = super::access_tests::row(&data, "$layers", "src/lib.rs", "inner/src/lib.rs");
     assert_eq!(
         (&row["status"], &row["unresolved"]),
         (&json!("conforms"), &json!([]))
+    );
+    let root = preview(declared, "src/lib.rs");
+    assert_eq!(
+        root["references"],
+        json!([{"status":"conforms","key":"may_use","layers":["inner"]},
+            {"status":"conforms","key":"same_layer","layers":["all"]}])
+    );
+    // A nested app declares no `may_use` without a rules file of its own: the reverse stays
+    // `cross_app`.
+    let nested = preview(declared, "inner/src/lib.rs");
+    assert_eq!(
+        nested["references"],
+        json!([{"status":"conforms","key":"same_layer","layers":["inner"]},
+            {"status":"unknown","key":"cross_app","layers":["all"]}])
     );
 }
 
@@ -580,7 +621,8 @@ fn rules_for_a_nested_path() {
     assert_eq!(path["layer"]["app"], "inner");
     assert_eq!(
         path["references"],
-        json!([{"status":"conforms","key":"same_layer","layers":["inner"]}])
+        json!([{"status":"conforms","key":"same_layer","layers":["inner"]},
+            {"status":"unknown","key":"cross_app","layers":["all"]}])
     );
     let absorbed =
         format!("{ALL}[layers.tooling]\norder = 2\ndisplay = \"hidden\"\npaths = [\"inner/**\"]\n");
