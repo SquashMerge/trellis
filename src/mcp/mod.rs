@@ -7,6 +7,7 @@ pub mod events;
 pub mod explore;
 #[cfg(test)]
 mod find_trigram_tests;
+mod metrics;
 mod output_envelope;
 mod projection;
 mod readers;
@@ -16,6 +17,7 @@ pub mod show;
 pub mod skills;
 pub mod tools;
 pub mod wire;
+pub use wire::uint;
 
 use crate::daemon::registry::SelectionError;
 use crate::store::topology::WorkspaceIdentity;
@@ -1496,6 +1498,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 }
                 (architecture::RULES_FOR, Some(args)) => readers::rules_for_read(cx, args),
                 ("trellis_search_symbols", Some(args)) => search::search_read(cx, args),
+                (metrics::NAME, Some(args)) => readers::metrics_read(cx, args),
                 ("trellis_find_symbols", Some(args)) => readers::find_read(cx, args),
                 ("trellis_declaration", Some(args)) => readers::declaration_read(cx, args),
                 ("trellis_outgoing_calls", Some(args)) => readers::outgoing_read(cx, args),
@@ -1665,8 +1668,10 @@ fn finish_envelope(
     {
         envelope = tools::response_too_large(id, &envelope);
     }
+    if name == metrics::NAME {
+        metrics::capped(id, envelope, modern)
     // #1376: a rules_for answer is whole: it fits the response cap or fails typed.
-    if architecture::is_tool(name)
+    } else if architecture::is_tool(name)
         || name == architecture::PROMPT_NAME
         || name == architecture::RULES_FOR
     {

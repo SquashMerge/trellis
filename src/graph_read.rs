@@ -7,9 +7,8 @@ use crate::model::*;
 use crate::store::{
     AutoRunLabels, EvidenceResponse, ReadRevision, SelectedDocument, SelectedIntegrity, Store,
     V8NativeScope, id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
-    read_native_declarations_v8, read_semantic_history, read_semantic_tuple,
-    read_semantic_tuple_for_call, semantic_display, semantic_payload, semantic_pin_key,
-    v8_native_scope_for, v8_owner_scope_for,
+    read_native_declarations_v8, read_semantic_history, read_semantic_tuple_for_call,
+    semantic_display, semantic_payload, semantic_pin_key, v8_native_scope_for, v8_owner_scope_for,
 };
 use crate::{
     graph_query::{
@@ -151,8 +150,48 @@ impl SnapshotGraphSource<'_> {
         })
     }
 
+    /// One call's site evidence, as [`Self::read_document`] reads its document's projection and
+    /// semantic evidence, with only that call's bindings and their proofs (#1617).
+    fn call_semantic(
+        &mut self,
+        key: &DocumentKey,
+        call_id: &str,
+    ) -> Result<(
+        Option<crate::model::SemanticProjection>,
+        Option<SemanticDocument>,
+    )> {
+        let Some(producer) = self.producer_for(&key.language)? else {
+            return Ok((None, None));
+        };
+        let call = id_codec::encode_occ(call_id)
+            .context(SelectedIntegrity("invalid selected call ID".into()))?;
+        let semantic = self.read_semantic_for(&producer, key, Some(&call))?;
+        let projection = match &semantic {
+            Some(semantic) => semantic.projection.clone(),
+            None => native_first::semantic_projection_for(
+                self.db,
+                self.selected.pin,
+                &producer,
+                &key.language,
+                &key.path,
+            )?,
+        };
+        Ok((projection, semantic))
+    }
+
     /// `None` when the producer has no coverage row for the document; the engine reports it.
     fn read_semantic(&self, producer: &str, key: &DocumentKey) -> Result<Option<SemanticDocument>> {
+        self.read_semantic_for(producer, key, None)
+    }
+
+    /// [`Self::read_semantic`], restricted to one call's bindings and their proofs when `call`
+    /// names one.
+    fn read_semantic_for(
+        &self,
+        producer: &str,
+        key: &DocumentKey,
+        call: Option<&[u8]>,
+    ) -> Result<Option<SemanticDocument>> {
         let projection = native_first::semantic_projection_for(
             self.db,
             self.selected.pin,
@@ -175,7 +214,8 @@ impl SnapshotGraphSource<'_> {
             params![basis_key, producer, key.language, key.path], |r| r.get(0),
         ).optional()?;
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
-        let snapshot = read_semantic_tuple(self.db, &basis_key, Some(tuple), None, true)?;
+        let snapshot =
+            read_semantic_tuple_for_call(self.db, &basis_key, Some(tuple), None, true, call)?;
         let [coverage] = <[_; 1]>::try_from(snapshot.coverage).map_err(|_| {
             SelectedIntegrity("incompatible_index: corrupt selected semantic coverage".into())
         })?;
@@ -238,26 +278,27 @@ impl GraphSource for SnapshotGraphSource<'_> {
             }
             let scope = self.scope(&caller_key)?;
             let version: String = row.get(0)?;
+            ensure!(
+                version == scope.version_id,
+                SelectedIntegrity("incoming graph call proof mismatch".into())
+            );
             let call_id = id_codec::decode_occ(&row.get::<_, Vec<u8>>(1)?)?;
             let caller_id = id_codec::decode_sid(&row.get::<_, Vec<u8>>(2)?)?;
             let ordinal = usize::try_from(row.get::<_, i64>(5)?)
                 .map_err(|error| SelectedIntegrity(error.to_string()))?;
-            let document = self.document(&caller_key)?;
-            let caller = document.declarations.get(&caller_id);
-            let call = document
-                .calls
-                .get(&caller_id)
-                .and_then(|calls| calls.get(ordinal));
-            let (Some(caller), Some(call)) = (caller, call) else {
-                return Err(
-                    SelectedIntegrity("incoming graph call or caller absent".into()).into(),
-                );
+            // #1617: only this call's evidence; the engine reads the whole document of a
+            // proven caller alone.
+            let (projection, semantic) = self.call_semantic(&caller_key, &call_id)?;
+            let site = crate::call_selection::IncomingSite {
+                document: caller_key,
+                caller_id,
+                role,
+                call_id,
+                ordinal,
+                projection,
+                semantic,
             };
-            ensure!(
-                version == scope.version_id && caller.role == role && call.id == call_id,
-                SelectedIntegrity("incoming graph call or caller proof mismatch".into())
-            );
-            visit(self, caller, call)?;
+            visit(self, &site)?;
         }
     }
 
@@ -1570,7 +1611,7 @@ impl EvidenceResponse {
         self.graph_query_directed(query, GraphDirection::Callees, expected, check)
     }
 
-    pub(crate) fn graph_query_directed(
+    pub fn graph_query_directed(
         &self,
         query: &GraphQuery,
         direction: GraphDirection,

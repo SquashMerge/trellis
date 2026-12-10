@@ -17,6 +17,7 @@ fn sid() -> String {
 }
 fn good(name: &str) -> Value {
     match name {
+        "trellis_metrics" => json!({"schemaVersion":1,"metric":"cognitive"}),
         "trellis_workspace_describe" => json!({"schemaVersion":1}),
         "trellis_find_symbols" | "trellis_search_symbols" => {
             json!({"schemaVersion":1,"query":"a"})
@@ -38,6 +39,123 @@ fn good(name: &str) -> Value {
         "trellis_rules_for" => json!({"schemaVersion":1,"paths":["src/a.rs"]}),
         _ => json!({"schemaVersion":1,"path":"src/a.rs","startLine":1,"endLine":1}),
     }
+}
+
+#[test]
+fn metrics_ranked_validation() {
+    let name = "trellis_metrics";
+    let source = format!("source-set:v1:path-{}", "a".repeat(64));
+    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+        assert_eq!(
+            validate(name, Some(&json!({"schemaVersion":1,"metric":metric}))),
+            Ok(())
+        );
+    }
+    let directory = json!({"schemaVersion":1,"metric":"loc","scope":"directory","sourceSetId":source,"path":""});
+    for path in ["", "src", ".hidden/lib"] {
+        let mut args = directory.clone();
+        args["path"] = json!(path);
+        assert_eq!(validate(name, Some(&args)), Ok(()), "{args}");
+    }
+    for path in [
+        "/src",
+        "../src",
+        "src/../lib",
+        "src/",
+        "src//lib",
+        "a\\b",
+        "a:b",
+        "a\0b",
+    ] {
+        let mut args = directory.clone();
+        args["path"] = json!(path);
+        check(name, &args, "invalid_request");
+        assert_eq!(
+            super::check(name, Some(&args)).unwrap_err().message,
+            Some(field_message(name, "path"))
+        );
+    }
+    for (field, bad) in [
+        ("metric", json!("sloc")),
+        ("scope", json!("file")),
+        ("role", json!("any")),
+        ("sourceSetId", json!("app")),
+        ("path", json!("src")),
+        ("app", json!("")),
+        ("min", json!(-1)),
+        ("min", json!(0.1)),
+        ("min", json!(9007199254740992_u64)),
+        ("offset", json!(-1)),
+        ("limit", json!(1.5)),
+        ("aggregate", json!("sum")),
+    ] {
+        let mut args = good(name);
+        args[field] = bad;
+        check(name, &args, "invalid_request");
+    }
+    for (field, _) in good(name).as_object().unwrap() {
+        let mut args = good(name);
+        args[field] = Value::Null;
+        check(name, &args, "invalid_request");
+    }
+    for field in [
+        "workspace",
+        "expectedBasis",
+        "scope",
+        "app",
+        "sourceSetId",
+        "path",
+        "role",
+        "min",
+        "limit",
+        "offset",
+    ] {
+        let mut args = good(name);
+        args[field] = Value::Null;
+        check(name, &args, "invalid_request");
+    }
+    for limit in [0, 51, 9007199254740991_u64] {
+        let mut args = good(name);
+        args["limit"] = json!(limit);
+        check(name, &args, "range_too_large");
+    }
+    for spelling in ["1.0", "1e0", "0", "9007199254740991"] {
+        let mut args = good(name);
+        args["min"] = serde_json::from_str(spelling).unwrap();
+        args["offset"] = args["min"].clone();
+        args["expectedBasis"] = pin();
+        assert_eq!(validate(name, Some(&args)), Ok(()));
+    }
+    // The first page may be unpinned; every nonzero continuation needs a basis.
+    for (offset, expected) in [
+        (0, Ok(())),
+        (1, Err("invalid_request")),
+        (9007199254740991_u64, Err("invalid_request")),
+    ] {
+        let mut args = good(name);
+        args["offset"] = json!(offset);
+        assert_eq!(validate(name, Some(&args)), expected, "{args}");
+        if offset != 0 {
+            assert_eq!(
+                super::check(name, Some(&args)).unwrap_err().message,
+                Some(
+                    "A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."
+                )
+            );
+        }
+    }
+    let mut app_directory = directory.clone();
+    app_directory["app"] = json!("web");
+    check(name, &app_directory, "invalid_request");
+    for field in ["sourceSetId", "path"] {
+        let mut missing = directory.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        check(name, &missing, "invalid_request");
+    }
+    let mut args = good(name);
+    args["app"] = json!("web/package.json");
+    args["expectedBasis"] = pin();
+    assert_eq!(validate(name, Some(&args)), Ok(()));
 }
 fn check(name: &str, v: &Value, code: &str) {
     assert_eq!(validate(name, Some(v)), Err(code), "{name} {v}");
