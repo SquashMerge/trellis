@@ -1563,20 +1563,38 @@ fn cfg_if_refs(
     let arguments = invocation
         .children(&mut cursor)
         .find(|node| node.kind() == "token_tree")?;
+    if inline_bytes(inline) > MAX_CFG_IF_INLINE_BYTES {
+        return None;
+    }
     let mut refs = Vec::new();
     // (token group, inline module path, a `cfg_if!` body rather than a list of items)
-    let mut pending = vec![(arguments, inline.to_vec(), true)];
+    let mut pending = vec![(arguments, copy_path(inline), true)];
     while let Some((group, inline, conditional)) = pending.pop() {
         let tokens = group_tokens(group);
         if conditional {
             for body in cfg_if_bodies(&tokens, &text)? {
-                pending.push((body, inline.clone(), false));
+                pending.push((body, copy_path(&inline), false));
             }
         } else {
             branch_items(&tokens, &inline, &text, &mut refs, &mut pending)?;
         }
     }
     Some(refs)
+}
+
+/// The most bytes an inline module path may hold where a `cfg_if!` is read (its names, one
+/// separator each). A deeper path is not followed, so each pending group and module reference
+/// copies a bounded path and the reader's work stays linear in the parse.
+const MAX_CFG_IF_INLINE_BYTES: usize = 256;
+
+fn inline_bytes(inline: &[String]) -> usize {
+    inline.iter().map(|name| name.len() + 1).sum()
+}
+
+/// A copy of an inline module path, charged to the reader's work by its size.
+fn copy_path(inline: &[String]) -> Vec<String> {
+    cfg_if_work(inline_bytes(inline));
+    inline.to_vec()
 }
 
 /// A token group's tokens, without its delimiters and comments.
@@ -1650,9 +1668,11 @@ fn is_cfg_condition<'s>(
     }
 }
 
-/// Reads one `cfg_if!` branch's items (or an inline module's, inside one): `mod name;` is a
-/// module reference, `mod name { .. }` and a nested `cfg_if!` are queued, and `None` when an
-/// item names a `path` attribute or another token group holds a `mod name;`.
+/// Reads one `cfg_if!` branch's items (or an inline module's, inside one), item by item:
+/// outer attributes, an optional visibility, then a `mod`, a macro invocation, or another item
+/// up to its `;` or braced body. `mod name;` is a module reference; `mod name { .. }` and a
+/// nested `cfg_if!` are queued. `None` when a token doesn't start a known item, an item has no
+/// end, a `mod` names a `path` attribute, or another token group holds a `mod name;`.
 fn branch_items<'t, 's>(
     tokens: &[tree_sitter::Node<'t>],
     inline: &[String],
@@ -1660,89 +1680,178 @@ fn branch_items<'t, 's>(
     refs: &mut Vec<ModRef>,
     pending: &mut Vec<(tree_sitter::Node<'t>, Vec<String>, bool)>,
 ) -> Option<()> {
-    let group = |node: tree_sitter::Node<'_>, open: &str| {
-        node.kind() == "token_tree" && node.child(0).and_then(text) == Some(open)
+    let leaf = |at: usize, want: &str| {
+        tokens
+            .get(at)
+            .is_some_and(|node| node.kind() != "token_tree" && text(*node) == Some(want))
     };
-    let attribute = |at: usize| {
-        at >= 1 && matches!(text(tokens[at - 1]), Some("#" | "#!")) && group(tokens[at], "[")
+    let group = |at: usize, open: &str| {
+        tokens.get(at).is_some_and(|node| {
+            node.kind() == "token_tree" && node.child(0).and_then(text) == Some(open)
+        })
     };
     let mut at = 0;
-    while let Some(&token) = tokens.get(at) {
-        if token.kind() != "token_tree" && text(token) == Some("mod") {
-            // The attributes and visibility the item opens with, read back from `mod`.
-            let mut start = at;
-            loop {
-                cfg_if_work(1);
-                if start >= 2 && attribute(start - 1) {
-                    if names_path(tokens[start - 1], text) {
-                        return None;
-                    }
-                    start -= 2;
-                } else if start >= 2
-                    && group(tokens[start - 1], "(")
-                    && text(tokens[start - 2]) == Some("pub")
-                {
-                    start -= 2;
-                } else if start >= 1 && text(tokens[start - 1]) == Some("pub") {
-                    start -= 1;
-                } else {
-                    break;
+    while at < tokens.len() {
+        cfg_if_work(1);
+        // Outer (or, in an inline module, inner) attributes.
+        let mut path_attribute = false;
+        loop {
+            let open = if leaf(at, "#") && leaf(at + 1, "!") {
+                at + 2
+            } else if leaf(at, "#") || leaf(at, "#!") {
+                at + 1
+            } else {
+                break;
+            };
+            if !group(open, "[") {
+                break;
+            }
+            path_attribute |= names_path(tokens[open], text);
+            at = open + 1;
+        }
+        if leaf(at, "pub") {
+            at += 1;
+            if group(at, "(") {
+                if declares_file_module(tokens[at], text) {
+                    return None;
                 }
+                at += 1;
+            }
+        }
+        let head = *tokens.get(at)?;
+        if leaf(at, "mod") {
+            if path_attribute {
+                return None;
             }
             let name = tokens
                 .get(at + 1)
                 .filter(|node| node.kind() == "identifier")
                 .and_then(|node| text(*node))?;
-            let next = *tokens.get(at + 2)?;
-            if text(next) == Some(";") {
+            if leaf(at + 2, ";") {
                 refs.push(ModRef::Conventional {
-                    inline: inline.to_vec(),
+                    inline: copy_path(inline),
                     name: unraw(name).to_owned(),
                 });
-            } else if group(next, "{") {
-                let mut nested = inline.to_vec();
+            } else if group(at + 2, "{") {
+                let mut nested = copy_path(inline);
                 nested.push(unraw(name).to_owned());
-                pending.push((next, nested, false));
+                if inline_bytes(&nested) > MAX_CFG_IF_INLINE_BYTES {
+                    return None;
+                }
+                pending.push((tokens[at + 2], nested, false));
             } else {
                 return None;
             }
             at += 3;
             continue;
         }
-        if token.kind() == "token_tree" && !attribute(at) {
-            if invokes_cfg_if(tokens, at, text) {
-                pending.push((token, inline.to_vec(), true));
-            } else if declares_file_module(token, text) {
-                // A body, or another macro's arguments: not followed.
+        // A macro invocation: a path, `!`, then its arguments; `macro_rules!` names its macro
+        // first. Braced arguments may take a `;`, others need one.
+        let run = tokens[at..]
+            .iter()
+            .take_while(|node| node.kind() == "identifier" || text(**node) == Some("::"))
+            .count();
+        if run > 0 && leaf(at + run, "!") {
+            let path: String = tokens[at..at + run]
+                .iter()
+                .map(|node| text(*node).unwrap_or_default())
+                .collect();
+            let mut arguments = at + run + 1;
+            if path == "macro_rules" {
+                tokens
+                    .get(arguments)
+                    .filter(|node| node.kind() == "identifier")?;
+                arguments += 1;
+            }
+            let node = *tokens
+                .get(arguments)
+                .filter(|node| node.kind() == "token_tree")?;
+            if CFG_IF_PATHS.contains(&path.as_str()) {
+                pending.push((node, copy_path(inline), true));
+            } else if declares_file_module(node, text) {
+                return None;
+            }
+            at = arguments + 1;
+            if group(arguments, "{") {
+                if leaf(at, ";") {
+                    at += 1;
+                }
+            } else if leaf(at, ";") {
+                at += 1;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        // Any other item: what ends it, from its keyword after any qualifiers.
+        let (semicolon, body) = match text(head) {
+            Some("use" | "type" | "static") => (true, false),
+            Some("extern") if leaf(at + 1, "crate") => (true, false),
+            Some("const")
+                if !["fn", "unsafe", "async", "extern"]
+                    .iter()
+                    .any(|next| leaf(at + 1, next)) =>
+            {
+                (true, false)
+            }
+            _ => {
+                let mut keyword = at;
+                let mut external = false;
+                loop {
+                    if ["const", "async", "unsafe", "auto"]
+                        .iter()
+                        .any(|qualifier| leaf(keyword, qualifier))
+                    {
+                        keyword += 1;
+                    } else if leaf(keyword, "extern") {
+                        external = true;
+                        keyword += 1;
+                        if tokens.get(keyword).is_some_and(|node| is_literal(*node)) {
+                            keyword += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if ["fn", "struct", "union"].iter().any(|kw| leaf(keyword, kw)) {
+                    (true, true)
+                } else if ["impl", "trait", "enum"].iter().any(|kw| leaf(keyword, kw))
+                    || external && group(keyword, "{")
+                {
+                    (false, true)
+                } else {
+                    return None;
+                }
+            }
+        };
+        at += 1;
+        loop {
+            cfg_if_work(1);
+            let token = *tokens.get(at)?;
+            at += 1;
+            if token.kind() == "token_tree" {
+                if declares_file_module(token, text) {
+                    return None;
+                }
+                if body && group(at - 1, "{") {
+                    break;
+                }
+            } else if semicolon && text(token) == Some(";") {
+                break;
+            } else if matches!(text(token), Some(";" | "mod")) {
                 return None;
             }
         }
-        at += 1;
     }
     Some(())
 }
 
-/// Whether the token group at `at` is the arguments of `cfg_if!`: `!` before it, and a macro
-/// path in [`CFG_IF_PATHS`] made of all the identifier and `::` tokens before that.
-fn invokes_cfg_if<'s>(
-    tokens: &[tree_sitter::Node<'_>],
-    at: usize,
-    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
-) -> bool {
-    if at < 1 || text(tokens[at - 1]) != Some("!") {
-        return false;
-    }
-    // The longest accepted path has 4 tokens; a 5th makes it longer than any.
-    let mut path = Vec::new();
-    for &token in tokens[..at - 1].iter().rev().take(5) {
-        cfg_if_work(1);
-        if token.kind() != "identifier" && text(token) != Some("::") {
-            break;
-        }
-        path.push(text(token).unwrap_or_default());
-    }
-    path.reverse();
-    CFG_IF_PATHS.contains(&path.concat().as_str()) && path.len() < 5
+/// Whether a token is a literal, which no token scan reads into.
+fn is_literal(node: tree_sitter::Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "string_literal" | "raw_string_literal" | "char_literal"
+    )
 }
 
 /// Whether an attribute's tokens, string literals aside, hold the identifier `path`: a
@@ -1757,10 +1866,7 @@ fn names_path<'s>(
         if node.kind() == "identifier" && text(node) == Some("path") {
             return true;
         }
-        if !matches!(
-            node.kind(),
-            "string_literal" | "raw_string_literal" | "char_literal"
-        ) {
+        if !is_literal(node) {
             let mut cursor = node.walk();
             pending.extend(node.children(&mut cursor));
         }
@@ -1940,7 +2046,9 @@ mod oracle_cfg_if {
         source: &[u8],
         inline: &[String],
     ) -> Option<Vec<ModRef>> {
-        if invocation.has_error() {
+        if invocation.has_error()
+            || !inline.is_empty() && inline.join("/").len() + 1 > super::MAX_CFG_IF_INLINE_BYTES
+        {
             return None;
         }
         let mut cursor = invocation.walk();
@@ -1980,104 +2088,200 @@ mod oracle_cfg_if {
 
     fn items(tokens: &[Tok], inline: &[String], refs: &mut Vec<ModRef>) -> Option<()> {
         let mut rest = tokens;
-        let mut path_attribute = false;
         while !rest.is_empty() {
-            match rest {
-                [hash, attribute @ Tok::Group { .. }, tail @ ..]
+            rest = item(rest, inline, refs)?;
+        }
+        Some(())
+    }
+
+    fn is_group(token: Option<&Tok>, open: &str) -> bool {
+        token.is_some_and(|token| group(token, open).is_some())
+    }
+
+    /// One item at the start of `tokens`, and the tokens after it.
+    fn item<'t>(tokens: &'t [Tok], inline: &[String], refs: &mut Vec<ModRef>) -> Option<&'t [Tok]> {
+        let mut rest = tokens;
+        let mut path_attribute = false;
+        loop {
+            rest = match rest {
+                [hash, bang, attribute, tail @ ..]
+                    if is(hash, "#") && is(bang, "!") && group(attribute, "[").is_some() =>
+                {
+                    path_attribute |= names_path(attribute);
+                    tail
+                }
+                [hash, attribute, tail @ ..]
                     if (is(hash, "#") || is(hash, "#!")) && group(attribute, "[").is_some() =>
                 {
                     path_attribute |= names_path(attribute);
-                    rest = tail;
-                    continue;
+                    tail
                 }
-                [visibility, scope, tail @ ..]
-                    if is(visibility, "pub") && group(scope, "(").is_some() =>
-                {
-                    if holds_file_module(scope) {
+                _ => break,
+            };
+        }
+        rest = match rest {
+            [visibility, scope, tail @ ..]
+                if is(visibility, "pub") && group(scope, "(").is_some() =>
+            {
+                if holds_file_module(scope) {
+                    return None;
+                }
+                tail
+            }
+            [visibility, tail @ ..] if is(visibility, "pub") => tail,
+            _ => rest,
+        };
+        match rest {
+            [] => return None,
+            [
+                keyword,
+                Tok::Leaf {
+                    text: name,
+                    identifier: true,
+                    ..
+                },
+                end,
+                tail @ ..,
+            ] if is(keyword, "mod") => {
+                if path_attribute {
+                    return None;
+                }
+                if is(end, ";") {
+                    refs.push(ModRef::Conventional {
+                        inline: inline.to_vec(),
+                        name: unraw(name).to_owned(),
+                    });
+                } else {
+                    let body = group(end, "{")?;
+                    let nested: Vec<String> = inline
+                        .iter()
+                        .cloned()
+                        .chain([unraw(name).to_owned()])
+                        .collect();
+                    if nested.join("/").len() + 1 > super::MAX_CFG_IF_INLINE_BYTES {
                         return None;
                     }
-                    rest = tail;
-                    continue;
+                    items(body, &nested, refs)?;
                 }
-                [visibility, tail @ ..] if is(visibility, "pub") => {
-                    rest = tail;
-                    continue;
-                }
-                [
-                    keyword,
+                return Some(tail);
+            }
+            [keyword, ..] if is(keyword, "mod") => return None,
+            _ => {}
+        }
+        let path = rest
+            .iter()
+            .take_while(|token| {
+                matches!(
+                    token,
                     Tok::Leaf {
-                        text: name,
                         identifier: true,
                         ..
+                    }
+                ) || is(token, "::")
+            })
+            .count();
+        if path > 0 && rest.get(path).is_some_and(|bang| is(bang, "!")) {
+            let name: String = rest[..path]
+                .iter()
+                .map(|token| match token {
+                    Tok::Leaf { text, .. } => text.as_str(),
+                    Tok::Group { .. } => "",
+                })
+                .collect();
+            let after = &rest[path + 1..];
+            let after = match after {
+                [
+                    Tok::Leaf {
+                        identifier: true, ..
                     },
-                    end,
                     tail @ ..,
-                ] if is(keyword, "mod") && (is(end, ";") || group(end, "{").is_some()) => {
-                    if path_attribute {
-                        return None;
-                    }
-                    match group(end, "{") {
-                        Some(body) => {
-                            let mut nested = inline.to_vec();
-                            nested.push(unraw(name).to_owned());
-                            items(body, &nested, refs)?;
-                        }
-                        None => refs.push(ModRef::Conventional {
-                            inline: inline.to_vec(),
-                            name: unraw(name).to_owned(),
-                        }),
-                    }
-                    rest = tail;
-                }
-                [keyword, ..] if is(keyword, "mod") => return None,
-                _ => {
-                    let path = rest
-                        .iter()
-                        .take_while(|token| {
-                            matches!(
-                                token,
-                                Tok::Leaf {
-                                    identifier: true,
-                                    ..
-                                }
-                            ) || is(token, "::")
-                        })
-                        .count();
-                    match &rest[path..] {
-                        [bang, arguments @ Tok::Group { .. }, tail @ ..]
-                            if path > 0 && is(bang, "!") =>
-                        {
-                            let name: String = rest[..path]
-                                .iter()
-                                .map(|token| match token {
-                                    Tok::Leaf { text, .. } => text.as_str(),
-                                    Tok::Group { .. } => "",
-                                })
-                                .collect();
-                            if CFG_IF_PATHS.contains(&name.as_str()) {
-                                let Tok::Group { inner, .. } = arguments else {
-                                    return None;
-                                };
-                                conditional(inner, inline, refs)?;
-                            } else if holds_file_module(arguments) {
-                                return None;
-                            }
-                            rest = tail;
-                        }
-                        _ if path > 0 => rest = &rest[path..],
-                        [first, tail @ ..] => {
-                            if matches!(first, Tok::Group { .. }) && holds_file_module(first) {
-                                return None;
-                            }
-                            rest = tail;
-                        }
-                        [] => {}
-                    }
-                }
+                ] if name == "macro_rules" => tail,
+                _ if name == "macro_rules" => return None,
+                _ => after,
+            };
+            let [arguments @ Tok::Group { open, inner, .. }, tail @ ..] = after else {
+                return None;
+            };
+            if CFG_IF_PATHS.contains(&name.as_str()) {
+                conditional(inner, inline, refs)?;
+            } else if holds_file_module(arguments) {
+                return None;
             }
-            path_attribute = false;
+            return match tail {
+                [semicolon, tail @ ..] if is(semicolon, ";") => Some(tail),
+                _ if open == "{" => Some(tail),
+                _ => None,
+            };
         }
-        Some(())
+        // The item's keyword after its qualifiers decides what ends it.
+        let qualifiers = |tokens: &'t [Tok]| -> (&'t [Tok], bool) {
+            let mut rest = tokens;
+            let mut external = false;
+            loop {
+                rest = match rest {
+                    [extern_, Tok::Leaf { literal: true, .. }, tail @ ..]
+                        if is(extern_, "extern") =>
+                    {
+                        external = true;
+                        tail
+                    }
+                    [extern_, tail @ ..] if is(extern_, "extern") => {
+                        external = true;
+                        tail
+                    }
+                    [qualifier, tail @ ..]
+                        if ["const", "async", "unsafe", "auto"]
+                            .iter()
+                            .any(|q| is(qualifier, q)) =>
+                    {
+                        tail
+                    }
+                    _ => return (rest, external),
+                };
+            }
+        };
+        let ends_at_semicolon_only = match rest {
+            [use_, ..] if ["use", "type", "static"].iter().any(|k| is(use_, k)) => true,
+            [extern_, crate_, ..] if is(extern_, "extern") && is(crate_, "crate") => true,
+            [const_, next, ..] if is(const_, "const") => !["fn", "unsafe", "async", "extern"]
+                .iter()
+                .any(|k| is(next, k)),
+            [const_] if is(const_, "const") => true,
+            _ => false,
+        };
+        let (semicolon, body) = if ends_at_semicolon_only {
+            (true, false)
+        } else {
+            let (after, external) = qualifiers(rest);
+            match after.first() {
+                Some(keyword) if ["fn", "struct", "union"].iter().any(|k| is(keyword, k)) => {
+                    (true, true)
+                }
+                Some(keyword) if ["impl", "trait", "enum"].iter().any(|k| is(keyword, k)) => {
+                    (false, true)
+                }
+                first if external && is_group(first, "{") => (false, true),
+                _ => return None,
+            }
+        };
+        let tail = &rest[1..];
+        let end = tail.iter().position(|token| match token {
+            Tok::Group { open, .. } => body && open == "{",
+            Tok::Leaf { .. } => semicolon && is(token, ";"),
+        })?;
+        for token in &tail[..=end] {
+            match token {
+                Tok::Group { .. } if holds_file_module(token) => return None,
+                Tok::Leaf { .. } if token_is_stray(token, end, tail) => return None,
+                _ => {}
+            }
+        }
+        Some(&tail[end + 1..])
+    }
+
+    /// A `;` or `mod` leaf before the item's end: the item has no end this reader proves.
+    fn token_is_stray(token: &Tok, end: usize, tail: &[Tok]) -> bool {
+        !std::ptr::eq(token, &tail[end]) && (is(token, ";") || is(token, "mod"))
     }
 
     fn names_path(token: &Tok) -> bool {
@@ -2289,6 +2493,17 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "foo::cfg_if! { if #[cfg(unix)] { mod a; } }",
             "cfg_if::cfg_if::cfg_if! { if #[cfg(unix)] { mod a; } }",
             "#[path = \"x\"] mod m { cfg_if! { if #[cfg(unix)] { mod a; } } }",
+            // A branch must be Rust items: anything else isn't the cfg-if form (#1632 review).
+            "cfg_if! { if #[cfg(unix)] { let x = 0; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { x; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { ; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { { } mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { impl X; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { use x mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { other!(x) mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { mod a; #[cfg(x)] } }",
+            "cfg_if! { if #[cfg(unix)] { pub mod a; pub } }",
+            "cfg_if! { if #[cfg(unix)] { unsafe mod a; } }",
         ] {
             let found = cfg_if_targets(lib, &["src/a.rs", "src/m/a.rs", "src/x/a.rs"]);
             assert_eq!(of(&found, "src/lib.rs"), None, "{lib}");
@@ -2306,6 +2521,46 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
                 "{lib}"
             );
         }
+    }
+
+    /// #1614 review: a branch is read item by item, so every kind of item may stand before a
+    /// module and the module is still followed.
+    #[test]
+    fn a_module_after_any_kind_of_item_in_a_branch_is_followed() {
+        let lib = "cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        extern crate alloc;
+        use std::fmt::{self, Debug};
+        pub(crate) use self::a::*;
+        const N: usize = { 3 };
+        const fn f() -> [u8; 2] { [0; 2] }
+        static S: &str = \"mod x;\";
+        type T = u8;
+        struct Unit;
+        struct Tuple(u8);
+        pub struct Named<T> where T: Debug { field: T }
+        union U { a: u8 }
+        enum E { A, B = 2 }
+        unsafe impl Send for Unit {}
+        impl<T> Named<T> { fn g(&self) {} }
+        pub trait Tr { fn h(); }
+        auto trait Marker {}
+        extern \"C\" { fn c(); }
+        unsafe extern \"C\" fn d() {}
+        async fn e() {}
+        macro_rules! m { () => {}; }
+        m!();
+        thread_local! { static X: u8 = 0; }
+        mod a;
+        mod inner { #![allow(dead_code)] mod b; }
+    }
+}
+";
+        let found = cfg_if_targets(lib, &["src/a.rs", "src/inner/b.rs"]);
+        for path in ["src/lib.rs", "src/a.rs", "src/inner/b.rs"] {
+            assert_eq!(of(&found, path), owned("lib", "src/lib.rs"), "{path}");
+        }
+        assert_eq!(of(&found, "tests/t.rs"), owned("test", "tests/t.rs"));
     }
 
     /// #1614: a `cfg_if!` nested in a branch, or in an inline module of one, is read the same
@@ -2384,6 +2639,23 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
                 assert!(modules.refs.len() >= n, "{n}");
                 assert!(used <= 3 * nodes, "{n}: {used} units over {nodes} nodes");
             }
+        }
+        // Inline modules nested in a branch: each pending group copies a path of at most
+        // `MAX_CFG_IF_INLINE_BYTES`, and a deeper path is not followed (#1632 review).
+        for (n, name) in [(8, "m"), (64, "m"), (512, "m"), (2, &*"m".repeat(200))] {
+            let source = format!(
+                "cfg_if! {{ if #[cfg(a)] {{ {}mod leaf; {} }} }}",
+                format!("mod {name} {{ ").repeat(n),
+                "} ".repeat(n)
+            );
+            let (modules, used, nodes) = work(&source);
+            let followed = n * (name.len() + 1) <= MAX_CFG_IF_INLINE_BYTES;
+            assert_eq!(!modules.uncertain, followed, "{n} x {}", name.len());
+            assert_eq!(modules.refs.len(), usize::from(followed));
+            assert!(
+                used <= (3 + MAX_CFG_IF_INLINE_BYTES) * nodes,
+                "{n}: {used} units over {nodes} nodes"
+            );
         }
         // The continuation reaches each `cfg_if!` module in its own vertex unit.
         let config =
