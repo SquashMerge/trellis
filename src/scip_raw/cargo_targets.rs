@@ -1494,9 +1494,11 @@ fn item_refs(
     let depth = branch.map(|(depth, _)| depth);
     let mut modules = FileModules::default();
     let start = branch.map_or_else(Vec::new, |(_, inline)| inline.to_vec());
-    // (node, inline module path when the node is an item list of the file's module tree)
-    let mut pending = vec![(root, Some(start))];
-    while let Some((node, inline)) = pending.pop() {
+    // (node, inline module path when the node is an item list of the file's module tree,
+    // whether no enclosing inline module's attributes name `path`, so a `cfg_if!` there may
+    // be followed (#1614))
+    let mut pending = vec![(root, Some(start), true)];
+    while let Some((node, inline, proved)) = pending.pop() {
         if depth.is_some()
             && inline.is_some()
             && node.kind() != "expression_statement"
@@ -1540,9 +1542,10 @@ fn item_refs(
                                     continue;
                                 }
                             }
-                            pending.push((body, Some(nested)));
+                            let proved = proved && !attributes_name_path(child, &text);
+                            pending.push((body, Some(nested), proved));
                         }
-                        (Some(body), None) => pending.push((body, None)),
+                        (Some(body), None) => pending.push((body, None, false)),
                         (None, Some(inline)) => modules.refs.push(match path {
                             Some(path) => ModRef::Path {
                                 inline: inline.clone(),
@@ -1566,16 +1569,20 @@ fn item_refs(
                             matches!(name, "include" | "std::include" | "core::include")
                         });
                     let module_level_cfg_if = inline.is_some() && names_cfg_if(child, &text);
+                    // Under an inline module whose `path` may be overridden, the conservative
+                    // limit stands (#1614).
+                    let followed_cfg_if = module_level_cfg_if && proved;
                     if is_include {
                         if let Some(path) = include_path(child, &text) {
                             modules.refs.push(ModRef::Include(path));
                         }
-                    } else if let Some(refs) = inline
-                        .as_ref()
-                        .filter(|_| module_level_cfg_if)
-                        .and_then(|inline| {
-                            cfg_if(child, source, inline, depth.map_or(0, |depth| depth + 1))
-                        })
+                    } else if let Some(refs) =
+                        inline
+                            .as_ref()
+                            .filter(|_| followed_cfg_if)
+                            .and_then(|inline| {
+                                cfg_if(child, source, inline, depth.map_or(0, |depth| depth + 1))
+                            })
                     {
                         // A module-level `cfg_if!` declares its branches' modules here (#1614).
                         modules.refs.extend(refs);
@@ -1590,9 +1597,9 @@ fn item_refs(
                 }
                 // An item `cfg_if!( ... );` parses as an expression statement (#1614).
                 "expression_statement" if inline.is_some() && is_macro_statement(child) => {
-                    pending.push((child, inline.clone()))
+                    pending.push((child, inline.clone(), proved))
                 }
-                _ => pending.push((child, None)),
+                _ => pending.push((child, None, false)),
             }
         }
     }
@@ -2548,6 +2555,34 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             assert_eq!(of(&found, path), owned("lib", "src/lib.rs"), "{path}");
         }
         assert_eq!(of(&found, "tests/t.rs"), owned("test", "tests/t.rs"));
+    }
+
+    /// #1632 review: a `cfg_if!` inside an inline module whose attributes name `path`, however
+    /// spelled, isn't followed, so neither candidate file of its modules gets a target.
+    #[test]
+    fn a_cfg_if_under_a_path_overridden_inline_module_stays_the_limit() {
+        for outer in [
+            "#[path /* note */ = \"alternate\"]",
+            "#[path = \"alternate\"]",
+            "#[cfg_attr(unix, path = \"alternate\")]",
+        ] {
+            let lib = format!("{outer} mod outer {{ cfg_if! {{ if #[cfg(unix)] {{ mod a; }} }} }}");
+            let found = cfg_if_targets(&lib, &["src/outer/a.rs", "src/alternate/a.rs"]);
+            for path in [
+                "src/lib.rs",
+                "src/outer/a.rs",
+                "src/alternate/a.rs",
+                "tests/t.rs",
+            ] {
+                assert_eq!(of(&found, path), None, "{lib}: {path}");
+            }
+        }
+        // Without the attribute, the conditional's module is followed.
+        let found = cfg_if_targets(
+            "mod outer { cfg_if! { if #[cfg(unix)] { mod a; } } }",
+            &["src/outer/a.rs"],
+        );
+        assert_eq!(of(&found, "src/outer/a.rs"), owned("lib", "src/lib.rs"));
     }
 
     /// #1614: a `cfg_if!` nested in a branch, or in an inline module of one, is read the same

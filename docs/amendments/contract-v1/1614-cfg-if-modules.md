@@ -34,7 +34,8 @@ module of it, and not in a block) is read in the `cfg-if` crate's form:
   more, so the depth bounds the work at a fixed multiple of the document. An inline module path
   longer than 256 bytes (its names, one separator each) where a `cfg_if!` is read is not
   followed either, which bounds what each module reference copies.
-- **Not followed.** An invocation that does not have that exact form; a branch that is not a
+- **Not followed.** An invocation that does not have that exact form; an invocation inside an
+  inline module whose attributes hold the identifier `path`, comments aside; a branch that is not a
   list of items; a `mod` in a branch whose attributes hold the identifier `path` anywhere in
   their tokens, comments and string literals aside (a `#[path]`, or a `cfg_attr` that could
   set one); a `mod name;` in a block, or in the arguments of another macro, inside a branch;
