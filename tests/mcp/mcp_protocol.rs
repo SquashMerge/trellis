@@ -13592,13 +13592,23 @@ async fn explore_wait_readmits_when_the_head_moves(pinned: bool, elapsed: Durati
         .revision;
     let basis = json!({"indexGeneration":before.index_generation.to_string(),
         "indexRevision":before.index_revision});
+    // The call and transport clocks are frozen, so only the test's advances move them:
+    // no real time decides the call's deadline under load.
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let clock = runtime.clone();
+    let hooks = trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+            clock.mcp_call_clock_now_for_tests()
+        })),
+        ..Default::default()
+    };
     let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
     let (mut client, mut reader, session) = served_tool_set(
         &identity,
         &registry,
         1584,
         Some(Duration::from_secs(60)),
-        Default::default(),
+        hooks,
         Default::default(),
         trellis::mcp::catalog::ToolSet::Explore,
     );
