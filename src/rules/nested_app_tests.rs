@@ -191,8 +191,16 @@ fn a_nested_workspace_is_one_app_with_its_own_layer() {
 #[test]
 fn a_nested_root_that_is_not_proved_is_no_app() {
     let shot = checkout(REFUSED, "", "");
-    let (data, layers) = evaluated(ALL, &shot);
-    assert_eq!(apps(&data), [app("outer", "Cargo.toml")]);
+    // As on main, the npm package under it is an app of its own.
+    let text = "version = 1\n[layers.all]\napp = \"outer\"\norder = 1\npaths = [\"**\"]\n";
+    let (data, layers) = evaluated(text, &shot);
+    assert_eq!(
+        apps(&data),
+        [
+            app("outer", "Cargo.toml"),
+            app("web", "inner/web/package.json")
+        ]
+    );
     assert_eq!(layer(&layers, "inner/src/lib.rs"), Some("all"));
     assert_eq!(layer(&layers, "inner/web/app.js"), Some("all"));
 }

@@ -183,7 +183,14 @@ pub(crate) fn candidates(
     let mut java = maven_outcomes(&listed, work, check)?;
     java.extend(gradle_outcomes(&listed, work, check)?);
     // #1569: the nested workspace roots, from the model the resolver proves them with.
-    let nested_roots = crate::references::nested_workspace_roots(manifests, work, check)?;
+    let nested_roots = if listed
+        .iter()
+        .any(|manifest| manifest.path != "Cargo.toml" && file_name(&manifest.path) == "Cargo.toml")
+    {
+        crate::references::nested_workspace_roots(manifests, work, check)?
+    } else {
+        Default::default()
+    };
     let by_path: BTreeMap<&str, &ManifestInput> = listed
         .iter()
         .map(|manifest| (manifest.path.as_str(), *manifest))
@@ -374,14 +381,14 @@ pub(crate) fn detect(
     let mut detected = Detected::default();
     for (at, (path, outcome)) in candidates.manifests.iter().enumerate() {
         check()?;
-        let within = candidates.within.get(at).copied().flatten();
-        if within.is_some_and(|outer| active[outer]) {
-            continue;
-        }
         if let Some(&candidate) = owner.get(&at)
             && active[candidate]
         {
             detected.apps.push(candidates.nested[candidate].app.clone());
+            continue;
+        }
+        let within = candidates.within.get(at).copied().flatten();
+        if within.is_some_and(|outer| active[outer]) {
             continue;
         }
         if hidden.contains(path) {
