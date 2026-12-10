@@ -242,6 +242,73 @@ fn explore_context_computes_a_missing_app_part_once() {
     assert!(!context.memberships().is_empty());
 }
 
+/// Only the selected source layer is evaluated against every destination: among many
+/// unrelated layers its work is one candidate per layer, not the whole layer matrix.
+/// Candidate pairs are charged whether or not the policy allows them.
+#[test]
+fn explore_context_dependencies_evaluate_only_the_selected_source() {
+    const LAYERS: usize = 40;
+    let mut rules = String::from("version=1\n");
+    let mut files = Vec::new();
+    for layer in 0..LAYERS {
+        rules.push_str(&format!(
+            "[layers.l{layer:02}]\norder={}\npaths=['l{layer:02}.js']\n",
+            layer + 1
+        ));
+        files.push((
+            format!("l{layer:02}.js"),
+            format!("export function f{layer}() {{}}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let (_state, _root, store) = explore_fixture(&files, Some(&rules));
+    let context = captured_context(&store);
+    assert_eq!(context.layers().len(), LAYERS);
+    let source = context
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "l20")
+        .unwrap()
+        .ordinal;
+    let all = context
+        .dependencies(None, None, usize::MAX, &mut || Ok(()))
+        .unwrap();
+    let expected: Vec<_> = all
+        .iter()
+        .filter(|pair| pair.source == source)
+        .cloned()
+        .collect();
+    assert!(!expected.is_empty());
+    // The selected source needs LAYERS candidates plus its rows; the whole matrix needs
+    // LAYERS² candidates, so the same bound fails it.
+    let work = LAYERS + expected.len();
+    assert_eq!(
+        context
+            .dependencies(Some(source), None, work, &mut || Ok(()))
+            .unwrap(),
+        expected
+    );
+    let whole = context
+        .dependencies(None, None, work, &mut || Ok(()))
+        .unwrap_err();
+    assert_eq!(
+        whole.to_string(),
+        "bounded_work: configured dependency rows"
+    );
+    // Rejected candidates are charged too: a bound below the candidate count fails before
+    // any row is emitted.
+    let error = context
+        .dependencies(Some(source), None, LAYERS - 1, &mut || Ok(()))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "bounded_work: configured dependency rows"
+    );
+}
+
 #[test]
 fn explore_context_source_direction_uses_complete_destination_map_and_roles() {
     let (_state, _root, store) = explore_fixture(
@@ -417,9 +484,11 @@ fn explore_context_policy_uses_checker_predicate_and_full_membership() {
         .cloned()
         .collect();
     assert_eq!(from_front, expected);
-    // Past the row bound the read fails typed, never with part of the relation.
+    // One source layer's candidate pairs (one per destination layer) and its rows are
+    // charged; one unit less fails typed, never with part of the relation.
+    let work = context.layers().len() + from_shared.len();
     let error = context
-        .dependencies(Some(shared), None, from_shared.len() - 1, &mut || Ok(()))
+        .dependencies(Some(shared), None, work - 1, &mut || Ok(()))
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -427,7 +496,7 @@ fn explore_context_policy_uses_checker_predicate_and_full_membership() {
     );
     assert_eq!(
         context
-            .dependencies(Some(shared), None, from_shared.len(), &mut || Ok(()))
+            .dependencies(Some(shared), None, work, &mut || Ok(()))
             .unwrap(),
         from_shared
     );

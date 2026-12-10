@@ -835,6 +835,24 @@ fn status_rank(instance: &Value) -> u8 {
     }
 }
 
+/// Remove the evaluator's private fields from an architecture payload's `data`, as every
+/// MCP answer does; returns the store's file apps for the caller's aggregation.
+pub(crate) fn public_data(data: &mut Value) -> Option<Value> {
+    let data = data.as_object_mut()?;
+    // The store's file apps (#837) serve the aggregation only; they are never answered.
+    let path_apps = data.remove(crate::rules::PATH_APPS);
+    // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
+    // tools answer only the limitation's total.
+    // #1269: so are the manifests whose declarations were not judged.
+    data.remove(crate::rules::UNJUDGED_CALLS);
+    data.remove(crate::rules::UNPROVED_MANIFESTS);
+    // #1569: and the nested workspace roots those comparisons read.
+    data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
+    // #1273: and each source's unresolved endpoint calls.
+    data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
+    path_apps
+}
+
 /// Fit one page of a successful result into the page target. The paged arrays
 /// form one ordered sequence; this page holds the items from `offset` that fit,
 /// and `page.nextOffset` continues it. Counts always describe the whole result.
@@ -854,21 +872,7 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
         compact,
     } = paging;
     let rules = matches!(name, "trellis_rules_check" | "trellis_rules_explain");
-    // The store's file apps (#837) serve the aggregation only; they are never answered.
-    let path_apps = envelope["data"]
-        .as_object_mut()
-        .and_then(|data| data.remove(crate::rules::PATH_APPS));
-    // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
-    // tools answer only the limitation's total.
-    // #1269: so are the manifests whose declarations were not judged.
-    if let Some(data) = envelope["data"].as_object_mut() {
-        data.remove(crate::rules::UNJUDGED_CALLS);
-        data.remove(crate::rules::UNPROVED_MANIFESTS);
-        // #1569: and the nested workspace roots those comparisons read.
-        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
-        // #1273: and each source's unresolved endpoint calls.
-        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
-    }
+    let path_apps = public_data(&mut envelope["data"]);
     if name == "trellis_references" {
         envelope["data"]["groupBy"] = json!(match &group {
             None => "file",

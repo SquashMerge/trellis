@@ -160,18 +160,20 @@ async fn explore_parity_references() {
         assert_eq!(view("in", tag), expected, "{field}");
     }
     assert!(!view("in", "reference_production").is_empty());
-    let header = &section["meta"]["references"]["out"];
+    // The whole header is the standalone answer's public data without its paged rows.
+    let mut expected = out["data"].clone();
     for field in [
-        "counts",
-        "evidenceTier",
-        "limitations",
-        "partial",
-        "semanticComplete",
-        "semanticDocumentStatus",
-        "semanticProducers",
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+        "groups",
+        "page",
     ] {
-        assert_eq!(header[field], out["data"][field], "{field}");
+        expected.as_object_mut().unwrap().remove(field);
     }
+    assert_eq!(section["meta"]["references"]["out"], expected);
     assert_eq!(section["meta"]["labels"]["warnings"], out["warnings"]);
     assert_eq!(section["meta"]["labels"]["partial"], out["partial"]);
 }
@@ -224,10 +226,20 @@ async fn explore_parity_rules() {
         );
     }
     assert!(!rows(rules, "rule_instance").is_empty());
-    let header = &rules["meta"]["rules"]["check"];
-    for field in ["counts", "apps", "limitations", "partial"] {
-        assert_eq!(header[field], check["data"][field], "{field}");
+    // The whole header is the standalone answer's public data without its paged rows.
+    let mut expected = check["data"].clone();
+    for field in [
+        "instances",
+        "testOnly",
+        "unassigned",
+        "externalPackages",
+        "semanticBases",
+        "rulesFile",
+        "page",
+    ] {
+        expected.as_object_mut().unwrap().remove(field);
     }
+    assert_eq!(rules["meta"]["rules"]["check"], expected);
     assert_eq!(
         rules["meta"]["rules"]["rulesFile"],
         check["data"]["rulesFile"]

@@ -436,17 +436,25 @@ impl Config {
             .collect()
     }
 
-    /// Only positively allowed pairs, using the authoritative `$layers` predicate.
+    /// Only positively allowed pairs whose source layer ordinal `sources` admits, using the
+    /// authoritative `$layers` predicate. Each candidate pair, allowed or not, is charged to
+    /// `work`; past its limit the call fails `bounded_work`.
     pub(crate) fn architecture_dependencies(
         &self,
         apps: &[crate::apps::App],
+        sources: impl Fn(usize) -> bool,
+        work: &mut crate::references::work::Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<(usize, usize)>> {
         let scope = AppScope::new(self, apps);
         let mut pairs = Vec::new();
         for (source, name) in self.layers.keys().enumerate() {
+            if !sources(source) {
+                continue;
+            }
             for (destination, other) in self.layers.keys().enumerate() {
                 check()?;
+                anyhow::ensure!(work.charge(1), "bounded_work: configured dependency rows");
                 if super::evaluate::layer_verdict(self, &scope, name, other).0 == "conforms" {
                     pairs.push((source, destination));
                 }

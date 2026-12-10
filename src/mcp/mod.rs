@@ -807,6 +807,13 @@ fn evidence_read(
                 runtime.architecture_still_building(&waiting, left(), &mut check)
             };
             match still {
+                // #1584: explore answers only from a published core matching its admitted
+                // read, so a moved head is admitted again: a call pinned to the old basis
+                // then fails `revision_conflict`, and an unpinned one waits for the new
+                // head with its own basis.
+                Some(moved) if published_only && moved.pin != waiting.pin && !left().is_zero() => {
+                    break None;
+                }
                 // #1329: the owner passed the pin (the head moved) and builds the new head.
                 // Wait for that one while time remains: a read admitted now would only find
                 // it building too.
@@ -819,6 +826,8 @@ fn evidence_read(
             // admitted read could outlast the deadline on a loaded host or behind a
             // publication's COMMIT, also once the head moved during the wait (#1329).
             (Some(still), true) => {
+                // Explore's basis is the building state's own, so progress and basis agree.
+                let basis = if published_only { still.pin } else { basis };
                 let mut envelope = architecture::failure(id, &anyhow::Error::new(still));
                 envelope["error"]["currentBasis"] = serde_json::json!({
                     "indexGeneration": basis.index_generation.to_string(),

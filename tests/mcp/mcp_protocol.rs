@@ -13522,6 +13522,159 @@ async fn a_read_waits_again_when_the_head_moves_during_its_wait() {
     session.join().unwrap().unwrap();
 }
 
+/// #1584: explore answers only from a published core matching its admitted read. When the
+/// head moves from A to B while explore waits for A's core, it is admitted again at B rather
+/// than following B's build with A's basis. Pinned to A, it then fails `revision_conflict`;
+/// unpinned, it answers B's `building` with B's basis.
+async fn explore_wait_readmits_when_the_head_moves(pinned: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use trellis::daemon::registry::CheckoutRegistry;
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(
+        temp.path(),
+        &[
+            ("a.js", "import './b.js';\n"),
+            ("b.js", "export const b = 1;\n"),
+        ],
+    );
+    fs::create_dir(identity.root.join(".trellis")).unwrap();
+    fs::write(
+        identity.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.app]\norder = 1\npaths = [\"*.js\"]\n",
+    )
+    .unwrap();
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(1584, &identity).unwrap();
+    let runtime = registry.activate(&identity.root_key).unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    runtime.await_architecture_for_tests();
+    let (waiting, explore_waits) = std::sync::mpsc::channel();
+    let (entered, reached) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let armed = AtomicBool::new(false);
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| match point {
+        "architecture_published_waiting" => {
+            let _ = waiting.send(());
+        }
+        "architecture_build_started" => armed.store(true, Ordering::Release),
+        // Each build holds once, mid-way and past its read, until the test releases it.
+        "resolving" if armed.swap(false, Ordering::AcqRel) => {
+            let _ = entered.send(());
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+        _ => {}
+    }));
+    // A rules edit starts a build at A that explore below waits for.
+    fs::write(
+        identity.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.other]\norder = 1\npaths = [\"*.js\"]\n",
+    )
+    .unwrap();
+    scheduler.architecture_hint();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let admissions = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = admissions.clone();
+    runtime.set_mcp_admitted_gate_for_tests(std::sync::Arc::new(move || {
+        counted.fetch_add(1, Ordering::AcqRel);
+    }));
+    let before = runtime
+        .evidence_response()
+        .unwrap()
+        .0
+        .status()
+        .unwrap()
+        .revision;
+    let basis = json!({"indexGeneration":before.index_generation.to_string(),
+        "indexRevision":before.index_revision});
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    let (mut client, mut reader, session) = served_tool_set(
+        &identity,
+        &registry,
+        1584,
+        Some(Duration::from_secs(60)),
+        Default::default(),
+        Default::default(),
+        trellis::mcp::catalog::ToolSet::Explore,
+    );
+    let mut arguments = json!({"schemaVersion":1,"target":"a.js"});
+    if pinned {
+        arguments["expectedBasis"] = basis.clone();
+    }
+    writeln!(
+        client,
+        "{}",
+        modern(
+            json!(1),
+            "tools/call",
+            json!({"name":"trellis_explore","arguments":arguments})
+        )
+    )
+    .unwrap();
+    // The read admitted at A found its core building and ended; the call waits on the owner.
+    explore_waits
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    // Five seconds of the call's clock are left when the head moves to B.
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(55));
+    fs::write(identity.root.join("c.js"), "export const c = 2;\n").unwrap();
+    let indexing = runtime.clone();
+    let root = identity.root.clone();
+    tokio::task::spawn_blocking(move || {
+        indexing.cli_index(&trellis::indexer::IndexOptions::new(root))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let after = runtime
+        .evidence_response()
+        .unwrap()
+        .0
+        .status()
+        .unwrap()
+        .revision;
+    assert_ne!(after.index_revision, before.index_revision);
+    scheduler.architecture_hint();
+    // A's held build gives way to B, whose build holds in turn: B stays unpublished.
+    release.send(()).unwrap();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let reply = next_reply(&mut reader);
+    let error = &reply["result"]["structuredContent"]["error"];
+    let current = json!({"indexGeneration":after.index_generation.to_string(),
+        "indexRevision":after.index_revision});
+    if pinned {
+        assert_eq!(error["code"], "revision_conflict", "{reply}");
+    } else {
+        assert_eq!(error["code"], "building", "{reply}");
+        assert_eq!(error["retryable"], true, "{reply}");
+    }
+    // The basis is B's, the head the answering read was admitted at.
+    assert_eq!(error["currentBasis"], current, "{reply}");
+    // The call was admitted again at B instead of following B's build with A's basis.
+    assert_eq!(admissions.load(Ordering::Acquire), 2);
+    drop(release);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_pinned_to_a_passed_head_fails_revision_conflict() {
+    explore_wait_readmits_when_the_head_moves(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_unpinned_wait_answers_the_new_heads_building_with_its_basis() {
+    explore_wait_readmits_when_the_head_moves(false).await;
+}
+
 /// #1329: outside catch-up, an ordinary head move during a rules check's wait for the owner
 /// passes the read's revision. The read waits for the owner's build of the new head instead
 /// of admitting another read that would only find it building too, and answers `building`

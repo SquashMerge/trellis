@@ -252,9 +252,10 @@ impl ArchitectureContext {
     }
 
     /// The positively allowed layer and app contexts, independent of source scope, whose
-    /// source is `layer` or whose source app is `app` when given. Each layer with apps
-    /// contributes one context per app, so a pair of shared layers yields a product; each
-    /// enumerated row is charged against `limit`, and past it the read fails typed
+    /// source is `layer` or whose source app is `app` when given. Only eligible source
+    /// layers are evaluated. Each candidate layer pair, allowed or not, and each emitted
+    /// row (a layer with apps contributes one context per app, so a pair of shared layers
+    /// yields a product) is charged against `limit`; past it the read fails typed
     /// `bounded_work`, never with a partial relation.
     pub fn dependencies(
         &self,
@@ -276,10 +277,13 @@ impl ArchitectureContext {
                     layers[layer].apps.iter().copied().map(Some).collect()
                 }
             };
-            for (source, destination) in config.architecture_dependencies(&part.apps, check)? {
-                if layer.is_some_and(|layer| layer != source) {
-                    continue;
-                }
+            let eligible = |source: usize| {
+                layer.is_none_or(|layer| layer == source)
+                    && app.is_none_or(|app| layers[source].apps.contains(&app))
+            };
+            for (source, destination) in
+                config.architecture_dependencies(&part.apps, eligible, &mut work, check)?
+            {
                 for source_app in contexts(source) {
                     if app.is_some_and(|app| Some(app) != source_app) {
                         continue;

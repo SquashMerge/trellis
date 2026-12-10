@@ -659,8 +659,10 @@ pub(super) fn attempt(
                 let context = context
                     .as_ref()
                     .context("store_unavailable: references context absent")?;
-                let (out, incoming) =
+                let (mut out, mut incoming) =
                     context.references(&source_paths, &member_paths, limit.unwrap_or(5), check)?;
+                architecture::public_data(&mut out);
+                architecture::public_data(&mut incoming);
                 let removed = [
                     "modules",
                     "externalPackages",
@@ -724,12 +726,13 @@ pub(super) fn attempt(
                         };
                         dependencies =
                             context.dependencies(layer, app, super::DEPENDENCY_ROWS, check)?;
-                        let (_, users) = context.references(
+                        let (_, mut users) = context.references(
                             &source_paths,
                             &member_paths,
                             limit.unwrap_or(5),
                             check,
                         )?;
+                        architecture::public_data(&mut users);
                         meta["references"] = json!({"out":null,"in":null,"users":project::header(&users,
                             &["modules","externalPackages","production","tests","unresolved","groups","page"])});
                         let member = if kind == "layer" {
@@ -762,6 +765,9 @@ pub(super) fn attempt(
                     } else {
                         context.rules(&included_paths, check)?
                     };
+                    // The checker's public projection, as standalone rules check answers it.
+                    let mut payload = payload;
+                    architecture::public_data(&mut payload);
                     meta["rules"]["check"] = project::header(
                         &payload,
                         &[

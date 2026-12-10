@@ -143,9 +143,10 @@ Rules order is governance by document key, configured dependencies, production u
 test users, checker instances/testOnly/unassigned/externalPackages. Dependencies enumerate
 finite full effective layer/app contexts using the actual checker policy predicate,
 positive allowed facts only, ordered source layer/app then destination layer/app, null first.
-Only rows whose source is the target layer (or whose source app is the target app) are
-enumerated. Each enumerated row is charged against a bound of 100,000 rows; past it the
-call fails `bounded_work`, never with part of the relation. Rows stay compact tuples until
+Only source layers that are the target layer (or serve the target app) are evaluated,
+each against every destination layer. Each candidate layer pair, allowed or not, and each
+emitted row is charged against a bound of 100,000 units; past it the call fails
+`bounded_work`, never with part of the relation. Rows stay compact tuples until
 a page projects them, so only the returned page's rows become JSON.
 Users are observed incoming edges, never permitted consumers inferred as users.
 
@@ -265,6 +266,11 @@ does, so their envelopes are unchanged). The rows and metadata above are the con
 tests check them against the single-purpose tools. The advertised entry, including
 annotations, is at most 3,072 UTF-8 bytes and at most a tenth of the default advertised
 catalog; with `--full-output-schemas` it is at most 8,192 bytes (6,166 at this writing; the shared `Failure` definition is most of it).
+
+While a call waits for the owner's core, a head that moves past its admitted read is
+admitted again rather than followed: a call pinned by `expectedBasis` to the old head then
+fails `revision_conflict`, and an unpinned call's `building` carries the basis of the head
+it was admitted at.
 
 A published core whose owner kept no app part (#1562: a failure the owner does not
 keep) gets its app part computed at first use from that core, as ordinary reads do, rather
