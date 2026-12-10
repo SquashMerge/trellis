@@ -18,7 +18,7 @@ their answers are unchanged, except that describe's `toolVersion` is the constan
   live `.trellis/rules.toml` and the paths alone. It lists the reference access rules that
   apply. Declaration placement (#1269) is left to `trellis_rules_check`, as a limitation
   says.
-  *Amended by [#1569: a nested Cargo workspace is an app](../rules/1569-nested-workspace-apps.md#output): verdicts come from the rules file, the paths and the head's `Cargo.toml` files, which say which nested workspaces are apps; the description and the first limitation say so. No shape or `toolVersion` change.*
+  *Amended by [#1569: a nested Cargo workspace is an app](../rules/1569-nested-workspace-apps.md#output): verdicts come from the rules file, the paths and the head's `Cargo.toml` files, which say which nested workspaces are apps; the description and the first limitation say so; `toolVersion` 55, with no schema change.*
 - **Input**, closed: `{schemaVersion:1,workspace?:string,paths:string[]}`. `paths` holds 1 to 20
   distinct checkout-relative file paths of at most 4,096 bytes each: no glob (`*`, `?`), no
   empty, `.` or `..` segment, no leading `/`, backslash or NUL. Any other value is

@@ -113,4 +113,7 @@ error. Only the nested app candidates' manifests are judged there, so an ordinar
 elsewhere cannot change a path's answer. For a nested path, `references` lists only its
 implicit layer, the one layer of its scope, and `access` lists only the root rules that
 protect a layer. The tool description and the first limitation say that verdicts come from
-the rules file, the paths and the head's `Cargo.toml` files. `toolVersion` is unchanged.
+the rules file, the paths and the head's `Cargo.toml` files. That description is catalog
+text, so `toolVersion` becomes **55**, as [#1455](../mcp-readonly-pilot-contract/1455-catalog-budget.md)
+requires of any catalog change; `rulesForVersion` (`rules-for:v1`) and every schema are
+unchanged.
