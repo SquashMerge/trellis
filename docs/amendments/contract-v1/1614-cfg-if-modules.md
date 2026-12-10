@@ -46,7 +46,9 @@ macro's name is trusted; Trellis does not resolve which macro it names.
   reads the document again through the same length- and hash-checked source read and reparses
   one branch per advance. The document is read and authenticated once for all its branches, in an
   advance of its own (one document, the unit a Sources step reads), and held only while they
-  are read. A branch longer than 8 KiB, an invocation with more than 16
+  are read. A branch's reparse is stopped once tree-sitter's allocator calls pass 6
+  per byte plus 4,096 (clean Rust needs about 3 per byte; only error recovery goes past it),
+  and the invocation is then not followed. A branch longer than 8 KiB, an invocation with more than 16
   branches (nested invocations' branches included), or a document with more than 16
   module-level invocations, is not followed, so no advance reparses more than 8 KiB and a
   document takes at most 256 branch advances (Decision 0009's slice). The queued branches hold

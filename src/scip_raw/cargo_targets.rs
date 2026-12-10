@@ -2054,6 +2054,20 @@ fn cfg_if_work(_units: usize) {
     CFG_IF_WORK.with(|work| work.set(work.get() + _units));
 }
 
+/// The allocator calls a branch reparse may make before it is stopped and its invocation keeps
+/// the limit (#1614): [`BRANCH_PARSE_CALLS_PER_BYTE`] per byte plus
+/// [`BRANCH_PARSE_BASE_CALLS`]. `measured_parse` counts tree-sitter's allocator calls, which
+/// track its work on clean input and in error recovery alike; clean Rust makes at most about 3
+/// calls per byte (a dense array at the 8 KiB cap uses under half this budget), so this admits
+/// every clean branch with a 2x margin while bounding recovery to a small, deterministic
+/// multiple of a clean parse (Decision 0009). The general per-source budget is
+/// far looser (16 per byte plus a million), so it can't bound one advance.
+fn branch_parse_limit(bytes: usize) -> u64 {
+    BRANCH_PARSE_CALLS_PER_BYTE * bytes as u64 + BRANCH_PARSE_BASE_CALLS
+}
+const BRANCH_PARSE_CALLS_PER_BYTE: u64 = 6;
+const BRANCH_PARSE_BASE_CALLS: u64 = 4096;
+
 /// The most bytes one `cfg_if!` branch may hold to be read (#1614). Its reparse and walk take
 /// one Cargo continuation advance, so this bounds that advance's new work (Decision 0009's
 /// 50 ms slice). Parse time depends on density: a dense `const` array branch measured in a
@@ -2141,8 +2155,10 @@ fn read_branch(source: &[u8], branch: &CfgIfBranch) -> Option<(Vec<ModRef>, Vec<
     CFG_IF_REPARSES.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
     CFG_IF_REPARSED_BYTES.with(|count| count.set(count.get() + text.len()));
-    let crate::measured_parse::Parse::Tree(tree) = crate::measured_parse::parse(text, None).ok()?
+    let crate::measured_parse::Parse::Tree(tree) =
+        crate::measured_parse::parse_within(text, branch_parse_limit(text.len()), None).ok()?
     else {
+        // Past the branch's parse budget: tree-sitter's error recovery, never clean Rust.
         return None;
     };
     let branch_text =
@@ -3691,6 +3707,95 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             assert!(builder.queued_bytes() <= builder.queue_cap);
             assert!(builder.queued_bytes() >= builder.measured_queue_heap());
         }
+        // Ownership at the cap, end to end (the oracle reads at once, so equivalence covers
+        // uncapped fixtures only): a document declined by a full queue is uncertain and leaves
+        // its package untargeted; with room, both documents' modules are followed.
+        let module = "cfg_if! { if #[cfg(unix)] { mod a; } }";
+        let files = [
+            ("src/lib.rs", "mod m0; mod m1;"),
+            ("src/m0.rs", module),
+            ("src/m1.rs", module),
+            ("src/m0/a.rs", ""),
+            ("src/m1/a.rs", ""),
+        ];
+        let mut sizes = CargoTargetsBuilder::from_native_config(&config);
+        sizes.add_document("src/m0.rs", module.as_bytes());
+        let per_document = sizes.queued_bytes();
+        for (cap, followed) in [(per_document, false), (2 * per_document, true)] {
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            builder.queue_cap = cap;
+            for (path, text) in files {
+                builder.add_document(path, text.as_bytes());
+            }
+            let targets = builder
+                .finish(&mut |path: &str| {
+                    Ok(files
+                        .iter()
+                        .find(|(file, _)| *file == path)
+                        .expect("a queued document")
+                        .1
+                        .as_bytes()
+                        .to_vec())
+                })
+                .unwrap();
+            let expected = followed.then(|| ("lib".to_owned(), "src/lib.rs".to_owned()));
+            for path in ["src/lib.rs", "src/m0/a.rs", "src/m1/a.rs"] {
+                assert_eq!(of(&targets, path), expected, "cap {cap}: {path}");
+            }
+        }
+    }
+
+    /// #1632 hold: Prime's malformed branches, which pass the outer macro parser, are reparsed
+    /// within the branch's deterministic allocator budget and keep the limit; the operator run
+    /// is stopped by that budget rather than recovered to its end, and a clean dense branch at
+    /// the byte cap stays well inside it.
+    #[test]
+    fn branch_reparses_stop_at_their_deterministic_budget() {
+        let fill = |pattern: &str| {
+            let mut body = "mod a;\n".to_owned();
+            body.push_str(&pattern.repeat((MAX_CFG_IF_BRANCH_BYTES - body.len()) / pattern.len()));
+            body
+        };
+        for (name, pattern) in [
+            ("balanced recovery A", "[ ( { } = ) + ] * "),
+            ("balanced recovery B", "{ } = ( ) + [ ] * "),
+            ("operators", "= + * & / => -> @ % "),
+            ("incomplete fn", "fn f ( ) { let = + * } "),
+            ("incomplete const", "const X: T = + * ; "),
+            ("expression chain", "a = b + c * "),
+            ("incomplete path", "a::<T> + * b::<T> "),
+            ("incomplete array", "[ 0 0 0 - + * ] "),
+            ("dense attributes", "#[a]"),
+            ("angle runs", "< T > = + * "),
+        ] {
+            let lib = format!("cfg_if! {{ if #[cfg(unix)] {{{}}} }}", fill(pattern));
+            let found = cfg_if_targets(&lib, &["src/a.rs"]);
+            assert_eq!(of(&found, "src/a.rs"), None, "{name}");
+            assert_eq!(of(&found, "tests/t.rs"), None, "{name}");
+        }
+        let operators = fill("= + * & / => -> @ % ");
+        assert!(matches!(
+            crate::measured_parse::parse_within(
+                &operators,
+                branch_parse_limit(operators.len()),
+                None
+            )
+            .unwrap(),
+            crate::measured_parse::Parse::Beyond
+        ));
+        let elements = (MAX_CFG_IF_BRANCH_BYTES - 48) / 2;
+        let dense = format!(
+            " mod a; const A: [u8; {elements}] = [{}];",
+            "0,".repeat(elements)
+        );
+        // A clean branch at the cap parses with half the budget to spare.
+        let crate::measured_parse::Parse::Tree(tree) =
+            crate::measured_parse::parse_within(&dense, branch_parse_limit(dense.len()) / 2, None)
+                .unwrap()
+        else {
+            panic!("a clean branch at the cap is within half the branch budget");
+        };
+        assert!(!tree.root_node().has_error());
     }
 
     /// #1632 hold: a cfg value is checked as rustc reads a `str` literal. The two readers
