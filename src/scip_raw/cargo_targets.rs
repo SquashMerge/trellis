@@ -1608,6 +1608,13 @@ fn item_refs(
                         modules.uncertain = true;
                     }
                 }
+                // A macro defined in a branch can declare a module wherever it's invoked, so
+                // its `mod name;` stays the limit (#1614).
+                "macro_definition" if depth.is_some() => {
+                    if declares_file_module(child, &text) {
+                        modules.uncertain = true;
+                    }
+                }
                 _ => pending.push((child, None, false, 0)),
             }
         }
@@ -1794,10 +1801,72 @@ fn is_cfg_condition<'s>(
             text(name) == Some("cfg")
                 && predicate.kind() == "token_tree"
                 && predicate.child(0).and_then(text) == Some("(")
-                && !group_tokens(predicate).is_empty()
+                && is_cfg_predicate(predicate, text)
         }
         _ => false,
     }
+}
+
+/// Whether a `cfg( .. )` group holds exactly one configuration predicate (#1614): an option
+/// `name` or `name = "value"`, `all( .. )` or `any( .. )` of a comma list, or `not( .. )` of
+/// one. Anything else isn't proved to be the `meta` the cfg-if macro matches, so the
+/// invocation is declined.
+fn is_cfg_predicate<'s>(
+    group: tree_sitter::Node<'_>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> bool {
+    let paren = |node: tree_sitter::Node<'_>| {
+        node.kind() == "token_tree" && node.child(0).and_then(text) == Some("(")
+    };
+    // (group, whether it holds a comma list rather than exactly one predicate)
+    let mut pending = vec![(group, false)];
+    while let Some((group, list)) = pending.pop() {
+        let tokens = group_tokens(group);
+        let (mut at, mut count) = (0, 0);
+        while at < tokens.len() {
+            if count > 0 {
+                if text(tokens[at]) != Some(",") {
+                    return false;
+                }
+                at += 1;
+                if at == tokens.len() {
+                    if list {
+                        break;
+                    }
+                    return false;
+                }
+            }
+            let name = tokens[at];
+            if name.kind() != "identifier" {
+                return false;
+            }
+            let next = tokens.get(at + 1).copied();
+            match (text(name), next) {
+                (_, Some(eq)) if text(eq) == Some("=") => {
+                    if !tokens.get(at + 2).is_some_and(|value| {
+                        matches!(value.kind(), "string_literal" | "raw_string_literal")
+                    }) {
+                        return false;
+                    }
+                    at += 3;
+                }
+                (Some("all" | "any"), Some(inner)) if paren(inner) => {
+                    pending.push((inner, true));
+                    at += 2;
+                }
+                (Some("not"), Some(inner)) if paren(inner) => {
+                    pending.push((inner, false));
+                    at += 2;
+                }
+                _ => at += 1,
+            }
+            count += 1;
+        }
+        if !list && count != 1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The leaf tokens under `node` in source order, string and char literals and comments
@@ -1967,6 +2036,8 @@ mod oracle_cfg_if {
         Leaf {
             text: String,
             literal: bool,
+            identifier: bool,
+            string: bool,
         },
         Group {
             open: String,
@@ -2002,6 +2073,8 @@ mod oracle_cfg_if {
                     node.kind(),
                     "string_literal" | "raw_string_literal" | "char_literal"
                 ),
+                identifier: node.kind() == "identifier",
+                string: matches!(node.kind(), "string_literal" | "raw_string_literal"),
             };
         }
         let mut cursor = node.walk();
@@ -2087,7 +2160,65 @@ mod oracle_cfg_if {
 
     fn cfg(condition: &[Tok]) -> bool {
         matches!(condition, [name, predicate] if is(name, "cfg")
-            && group(predicate, "(").is_some_and(|(inner, _)| !inner.is_empty()))
+            && group(predicate, "(").is_some_and(|(inner, _)| predicates(inner, false)))
+    }
+
+    fn identifier(token: &Tok) -> bool {
+        matches!(
+            token,
+            Tok::Leaf {
+                identifier: true,
+                ..
+            }
+        )
+    }
+
+    /// A comma list of configuration predicates (`list`), or exactly one.
+    fn predicates(tokens: &[Tok], list: bool) -> bool {
+        let mut rest = tokens;
+        let mut count = 0;
+        while !rest.is_empty() {
+            if count > 0 {
+                let [comma, tail @ ..] = rest else {
+                    return false;
+                };
+                if !is(comma, ",") {
+                    return false;
+                }
+                rest = tail;
+                if rest.is_empty() {
+                    return list;
+                }
+            }
+            rest = match rest {
+                [name, eq, value, tail @ ..]
+                    if identifier(name)
+                        && is(eq, "=")
+                        && matches!(value, Tok::Leaf { string: true, .. }) =>
+                {
+                    tail
+                }
+                [name, eq, ..] if identifier(name) && is(eq, "=") => return false,
+                [name, inner, tail @ ..]
+                    if (is(name, "all") || is(name, "any")) && group(inner, "(").is_some() =>
+                {
+                    if !predicates(group(inner, "(").unwrap().0, true) {
+                        return false;
+                    }
+                    tail
+                }
+                [name, inner, tail @ ..] if is(name, "not") && group(inner, "(").is_some() => {
+                    if !predicates(group(inner, "(").unwrap().0, false) {
+                        return false;
+                    }
+                    tail
+                }
+                [name, tail @ ..] if identifier(name) => tail,
+                _ => return false,
+            };
+            count += 1;
+        }
+        list || count == 1
     }
 
     /// Items other than modules and macro invocations.
@@ -2177,6 +2308,7 @@ mod oracle_cfg_if {
                     invoke(invocation, source, inline, depth, refs)?;
                 }
                 "impl_item" if item.child_by_field_name("body").is_none() => return None,
+                "macro_definition" if declares(&leaves(item, source)) => return None,
                 kind if OTHER_ITEMS.contains(&kind) => {
                     if hides_module(item, source) {
                         return None;
@@ -2238,6 +2370,7 @@ mod oracle_cfg_if {
                         .is_none_or(|body| hides_module(body, source))
             }
             "macro_invocation" => include(child, source) || holds_file_module(child, source),
+            "macro_definition" => declares(&leaves(child, source)),
             _ => hides_module(child, source),
         })
     }
@@ -2258,6 +2391,13 @@ mod oracle_cfg_if {
             .filter_map(|index| node.child(index))
             .flat_map(|child| leaves(child, source))
             .collect()
+    }
+
+    /// `mod <name> ;` among leaf tokens.
+    fn declares(leaves: &[String]) -> bool {
+        leaves
+            .windows(3)
+            .any(|w| w[0] == "mod" && w[2] == ";" && w[1] != ";")
     }
 
     /// Whether the attributes before an item name `path` anywhere in their tokens.
@@ -2417,7 +2557,7 @@ mod tests {
         fn f() {}
     }
 }
-cfg_if!(if #[cfg(all(unix, feature = \"x\"))] { mod paren; });
+cfg_if!(if #[cfg(all(unix, feature = \"x\", not(any(test, doc)), any(), all(),))] { mod paren; });
 ::cfg_if::cfg_if! { if #[cfg(unix)] { mod rooted; } }
 mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
 ";
@@ -2500,6 +2640,17 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "cfg_if! { if #[cfg(unix)] { macro_rules! m { () => { include!(\"x.rs\"); } } mod a; } }",
             "cfg_if! { if #[cfg(unix)] { fn f() { std::include!(\"x.rs\"); } mod a; } }",
             "cfg_if! { if #[cfg(unix)] { cfg_if! { if #[cfg(unix)] { fn f() {} } else } mod a; } }",
+            // #1632 review: the predicate must be one cfg predicate, and a module a branch's
+            // `macro_rules!` declares stays the limit.
+            "cfg_if! { if #[cfg(unix windows)] { mod a; } }",
+            "cfg_if! { if #[cfg(unix,)] { mod a; } }",
+            "cfg_if! { if #[cfg(not())] { mod a; } }",
+            "cfg_if! { if #[cfg(not(unix, windows))] { mod a; } }",
+            "cfg_if! { if #[cfg(feature = x)] { mod a; } }",
+            "cfg_if! { if #[cfg(foo(bar))] { mod a; } }",
+            "cfg_if! { if #[cfg(all(unix windows))] { mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { macro_rules! declare { () => { mod a; } } declare!(); } }",
+            "cfg_if! { if #[cfg(unix)] { fn f() { macro_rules! m { () => { mod a; } } } } }",
             "cfg_if! { if #[cfg(unix)] { x; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { ; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { { } mod a; } }",

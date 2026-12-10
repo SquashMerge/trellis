@@ -14,7 +14,9 @@ without targets") for one macro form. Every other rule of that paragraph stands.
 written where an item goes in the file's module tree (at the file's top level, or in an inline
 module of it, and not in a block) is read in the `cfg-if` crate's form:
 `if #[cfg(...)] { ... }`, then any number of `else if #[cfg(...)] { ... }`, then an optional
-`else { ... }`. The macro's name is trusted; Trellis does not resolve which macro it names.
+`else { ... }`, where each predicate is one configuration predicate: `name`,
+`name = "value"`, `all( .. )` or `any( .. )` of a comma list, or `not( .. )` of one. The
+macro's name is trusted; Trellis does not resolve which macro it names.
 
 - **Items.** Each branch body is parsed on its own as Rust source, with the parser and the
   per-file parse-work bound Trellis already uses. It must parse without an error, and each of
@@ -38,7 +40,8 @@ module of it, and not in a block) is read in the `cfg-if` crate's form:
   inline module whose attributes hold the identifier `path`, comments aside; a branch that is not a
   list of items; a `mod` in a branch whose attributes hold the identifier `path` anywhere in
   their tokens, comments and string literals aside (a `#[path]`, or a `cfg_attr` that could
-  set one); a `mod name;` in a block, or in the arguments of another macro, inside a branch;
+  set one); a `mod name;` in a block, in the arguments of another macro, or in a
+  `macro_rules!` body, inside a branch;
   an `include!` anywhere in a branch, in a nested `cfg_if!`, a block or a macro body
   included; and a `cfg_if!` deeper than the bounds above. A nested `cfg_if!` that isn't
   followed leaves the branch that holds it not followed. Each leaves the outermost invocation
