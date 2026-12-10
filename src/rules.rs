@@ -19,12 +19,14 @@ mod declarations;
 mod dependency_declarations;
 mod diff;
 mod evaluate;
+mod explanation_groups;
 mod glob_language;
 mod inheritance;
 pub mod output;
 mod parse;
 mod patch;
 mod rules_for;
+pub(crate) use explanation_groups::{attach_declaration_groups, group_declarations};
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,

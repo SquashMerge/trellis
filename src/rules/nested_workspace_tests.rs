@@ -44,6 +44,67 @@ fn package(name: &str, tables: &str) -> String {
 const PROVED: &str = "[workspace]\n";
 const REFUSED: &str = "[workspace]\nmembers = [\"../srv\"]\n";
 
+#[test]
+fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
+    // Slice 2 adds the call beside the retained declaration import.
+    let binds = true;
+    let outer = package("outer", "[dependencies]\nservice = { path = \"inner\" }\n");
+    let service = package("service", PROVED);
+    let shot = snapshot(&[
+        ("Cargo.toml", &outer),
+        ("src/main.rs", "fn main() { service::work(); }\n"),
+        ("inner/Cargo.toml", &service),
+        ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    // An app authored at `.` absorbs the nested workspace (#1569, slice 3), so these are
+    // root-scope pairs, as slice 2 left them.
+    let layers = "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n[layers.inner]\norder=2\npaths=['inner/**']\nproduction=false\n[apps.whole]\nroots=['.']\n";
+    let access =
+        "[[access_rules]]\nid='protect'\nselect=[{layer='inner'}]\nforbid_from=['src/**']\n";
+    let data = check(&format!("{layers}{access}"), &shot);
+    for rule in ["$layers", "$non_production", "protect"] {
+        let row = super::access_tests::row(&data, rule, "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["referenceCount"], if binds { 2 } else { 1 }, "{row}");
+        assert_eq!(row["kindCounts"]["import"], 1);
+        if binds {
+            assert_eq!(row["kindCounts"]["call"], 1);
+        }
+        if rule != "$layers" {
+            assert_eq!(row["status"], "deviates");
+        }
+        let exception = format!(
+            "[[exceptions]]\nrule='{rule}'\ntarget={{language='rust',path='src/main.rs'}}\ndestination={{language='rust',path='inner/src/lib.rs'}}\nreason='Reviewed pair'\n"
+        );
+        let excepted = check(&format!("{layers}{access}{exception}"), &shot);
+        let row = super::access_tests::row(&excepted, rule, "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["exceptionReason"], "Reviewed pair", "{row}");
+    }
+    let within = "version=1\n[apps.whole]\nroots=['.']\n[layers.all]\norder=1\npaths=['**']\n[[access_rules]]\nid='quiet'\nselect=[{layer='all'}]\nwithin='forbid_calls'\n";
+    let data = check(within, &shot);
+    assert_eq!(rows(&data, "instances", "quiet").len(), usize::from(binds));
+    if binds {
+        let row = super::access_tests::row(&data, "quiet", "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["referenceCount"], 1);
+        assert_eq!(row["status"], "deviates");
+        let exception = "[[exceptions]]\nrule='quiet'\ntarget={language='rust',path='src/main.rs'}\ndestination={language='rust',path='inner/src/lib.rs'}\nreason='Reviewed pair'\n";
+        let data = check(&format!("{within}{exception}"), &shot);
+        let row = super::access_tests::row(&data, "quiet", "src/main.rs", "inner/src/lib.rs");
+        assert_eq!(row["exceptionReason"], "Reviewed pair");
+    }
+    // Not absorbed, the nested workspace is its own app (#1569, slice 3): the bound call and
+    // the declaration import are one pair between two apps, `cross_app` under `$layers`.
+    let data = check(
+        "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n",
+        &shot,
+    );
+    let row = super::access_tests::row(&data, "$layers", "src/main.rs", "inner/src/lib.rs");
+    assert_eq!(
+        (&row["status"], &row["unresolved"], &row["destinationLayer"]),
+        (&json!("unknown"), &json!(["cross_app"]), &json!("inner"))
+    );
+    assert_eq!(row["referenceCount"], 2, "{row}");
+}
+
 const SERVER: &str = r#"
 const express = require("express");
 const app = express();

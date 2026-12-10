@@ -16565,6 +16565,12 @@
           "$ref": "#/$defs/Basis",
           "type": "object"
         },
+        "groupBy": {
+          "description": "Group complete evidence by indexed declaration. With grouping, offset pages groups; limit also caps groups (default 20, max 20).",
+          "enum": [
+            "declaration"
+          ]
+        },
         "limit": {
           "default": 5,
           "description": "Evidence entries kept per rule instance; omittedEvidence counts the rest.",
@@ -17171,6 +17177,195 @@
             "status",
             "evidence",
             "unresolved"
+          ],
+          "type": "object"
+        },
+        "DeclarationGroups": {
+          "additionalProperties": false,
+          "properties": {
+            "groupLimit": {
+              "const": 20
+            },
+            "groups": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "attribution": {
+                    "enum": [
+                      "declaration",
+                      "file"
+                    ]
+                  },
+                  "declaration": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "language": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "path": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "sourceSetId": {
+                                "$ref": "#/$defs/Text"
+                              }
+                            },
+                            "required": [
+                              "sourceSetId",
+                              "language",
+                              "path"
+                            ],
+                            "type": "object"
+                          },
+                          "lines": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "name": {
+                            "$ref": "#/$defs/TextOrNull"
+                          },
+                          "qualifiedName": {
+                            "type": "string"
+                          },
+                          "range": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "stableLookupKey": {
+                            "$ref": "#/$defs/TextOrNull"
+                          },
+                          "syntaxId": {
+                            "$ref": "#/$defs/Text"
+                          }
+                        },
+                        "required": [
+                          "syntaxId",
+                          "stableLookupKey",
+                          "name",
+                          "qualifiedName",
+                          "document",
+                          "range",
+                          "lines"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "destination": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Destination"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "destinationLayer": {
+                    "$ref": "#/$defs/TextOrNull"
+                  },
+                  "document": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "language": {
+                        "$ref": "#/$defs/Text"
+                      },
+                      "path": {
+                        "$ref": "#/$defs/Text"
+                      },
+                      "sourceSetId": {
+                        "$ref": "#/$defs/Text"
+                      }
+                    },
+                    "required": [
+                      "sourceSetId",
+                      "language",
+                      "path"
+                    ],
+                    "type": "object"
+                  },
+                  "kindCounts": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "call": {
+                        "$ref": "#/$defs/UInt"
+                      },
+                      "import": {
+                        "$ref": "#/$defs/UInt"
+                      },
+                      "reference": {
+                        "$ref": "#/$defs/UInt"
+                      },
+                      "type": {
+                        "$ref": "#/$defs/UInt"
+                      }
+                    },
+                    "required": [
+                      "call",
+                      "type",
+                      "import",
+                      "reference"
+                    ],
+                    "type": "object"
+                  },
+                  "referenceCount": {
+                    "$ref": "#/$defs/UInt"
+                  }
+                },
+                "required": [
+                  "attribution",
+                  "document",
+                  "declaration",
+                  "destination",
+                  "destinationLayer",
+                  "referenceCount",
+                  "kindCounts"
+                ],
+                "type": "object"
+              },
+              "maxItems": 20,
+              "type": "array"
+            },
+            "nextOffset": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/UInt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "offset": {
+              "$ref": "#/$defs/UInt"
+            },
+            "omittedGroups": {
+              "$ref": "#/$defs/UInt"
+            },
+            "omittedReferences": {
+              "$ref": "#/$defs/UInt"
+            },
+            "referenceCount": {
+              "$ref": "#/$defs/UInt"
+            },
+            "totalGroups": {
+              "$ref": "#/$defs/UInt"
+            }
+          },
+          "required": [
+            "groups",
+            "groupLimit",
+            "offset",
+            "nextOffset",
+            "totalGroups",
+            "omittedGroups",
+            "referenceCount",
+            "omittedReferences"
           ],
           "type": "object"
         },
@@ -18600,6 +18795,9 @@
               },
               "type": "array"
             },
+            "declarationGroups": {
+              "$ref": "#/$defs/DeclarationGroups"
+            },
             "destination": {
               "anyOf": [
                 {
@@ -18867,6 +19065,9 @@
                     "$ref": "#/$defs/ExternalPackage"
                   },
                   "type": "array"
+                },
+                "groupBy": {
+                  "const": "declaration"
                 },
                 "indexGeneration": {
                   "type": "string"

@@ -347,6 +347,7 @@ impl EvidenceResponse {
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
+        let grouped = kind == "explain" && arguments["groupBy"] == "declaration";
         if kind == "endpoints" {
             return Self::endpoints_at(parsed, config, core, check);
         }
@@ -441,6 +442,15 @@ impl EvidenceResponse {
             && let Some((assignment, _, named)) = &assigned
         {
             Self::check_rows_in(&mut payload, assignment, named, check)?;
+        }
+        if grouped {
+            // Keep the default explain authoritative for every non-group field. The
+            // target-only replay cannot, for example, see all package manifest witnesses.
+            let mut pinned = parsed.clone();
+            pinned.pin = Some(core.pin);
+            let mut replay =
+                self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
+            crate::rules::attach_declaration_groups(&mut payload, &mut replay, check)?;
         }
         Ok(payload)
     }
@@ -737,17 +747,32 @@ impl EvidenceResponse {
             }
             None => None,
         };
+        // Replay only the selected source, retaining the full snapshot for
+        // resolution, module/layer assignment and destination identity.
+        let grouped_files = if kind == "explain" && arguments["groupBy"] == "declaration" {
+            arguments["target"]["path"]
+                .as_str()
+                .map(|path| BTreeSet::from([path.to_owned()]))
+        } else {
+            None
+        };
         let references = crate::rules::project_for_rules(
             &config.into_iter().collect::<Vec<_>>(),
             &snapshot,
             &parsed.paths,
             parsed.prefix.as_deref(),
-            assigned
-                .as_ref()
-                .filter(|_| kind == "references")
-                .map(|(_, _, files)| files),
+            grouped_files.as_ref().or_else(|| {
+                assigned
+                    .as_ref()
+                    .filter(|_| kind == "references")
+                    .map(|(_, _, files)| files)
+            }),
             &self.test_features(config),
-            parsed.sample_limit,
+            if kind == "explain" && arguments["groupBy"] == "declaration" {
+                crate::references::COMPLETE_EVIDENCE
+            } else {
+                parsed.sample_limit
+            },
             check,
         )?;
         let apps = if kind == "prompt" {
@@ -807,6 +832,18 @@ impl EvidenceResponse {
             &mut evaluate,
             check,
         )?;
+        if kind == "explain" && arguments["groupBy"] == "declaration" {
+            let offset = arguments.get("offset").map_or(Ok(0), |value| {
+                crate::mcp::wire::uint(value).context("invalid_request: offset")
+            })?;
+            crate::rules::group_declarations(
+                &mut payload,
+                &snapshot,
+                offset,
+                arguments.get("limit").map(|_| parsed.sample_limit),
+                check,
+            )?;
+        }
         if let Some(apps) = apps {
             payload["apps"] = serde_json::Value::Array(apps);
         }
