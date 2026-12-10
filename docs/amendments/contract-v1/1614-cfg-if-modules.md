@@ -44,8 +44,11 @@ macro's name is trusted; Trellis does not resolve which macro it names.
   more, so the depth bounds the work at a fixed multiple of the document. Adding a document
   only queues its invocations, by their branches' byte ranges; the Cargo target continuation
   reads the document again through the same length- and hash-checked source read and reparses
-  one branch per advance. A branch longer than 128 KiB, or an invocation holding one, is not
-  followed, so no advance reparses more than 128 KiB (Decision 0009's slice). An inline module path
+  one branch per advance. The document is read and authenticated once for all its branches and
+  held only while they are read. A branch longer than 8 KiB, an invocation with more than 16
+  branches (nested invocations' branches included), or a document with more than 16
+  module-level invocations, is not followed, so no advance reparses more than 8 KiB and a
+  document takes at most 256 branch advances (Decision 0009's slice). An inline module path
   longer than 256 bytes (its names, one separator each) where a `cfg_if!` is read is not
   followed either, which bounds what each module reference copies.
 - **Not followed.** An invocation that does not have that exact form; an invocation inside an

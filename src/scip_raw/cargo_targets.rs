@@ -383,7 +383,7 @@ fn reach<'d>(
 /// vertex, module edge, owner association or final eligibility probe.
 pub(crate) struct CargoTargetsContinuation {
     /// `cfg_if!` branches still to read, one an advance, before target discovery (#1614).
-    jobs: Vec<CfgIfJob>,
+    expansion: CfgIfExpansion,
     manifests: Vec<Manifest>,
     /// Each retained manifest by directory, for the workspace search.
     manifest_dirs: BTreeMap<String, usize>,
@@ -662,7 +662,10 @@ impl CargoTargetsContinuation {
             } else {
                 CargoPhase::Expand
             },
-            jobs: builder.jobs,
+            expansion: CfgIfExpansion {
+                jobs: builder.jobs,
+                document: None,
+            },
             manifests: builder.manifests,
             files: builder.files,
             package: 0,
@@ -688,7 +691,7 @@ impl CargoTargetsContinuation {
         source: &mut CargoSource<'_>,
     ) -> anyhow::Result<Option<CargoTargets>> {
         if let CargoPhase::Expand = self.phase {
-            if !expand_step(&mut self.jobs, &mut self.files, source)? {
+            if !expand_step(&mut self.expansion, &mut self.files, source)? {
                 self.phase = CargoPhase::Discover;
             }
             return Ok(None);
@@ -1521,6 +1524,8 @@ struct CfgIfBranch {
 struct CfgIfJob {
     path: String,
     pending: Vec<CfgIfBranch>,
+    /// Branches queued so far, nested ones included: at most [`MAX_CFG_IF_BRANCHES`].
+    branches: usize,
     refs: Vec<ModRef>,
     fallback: bool,
 }
@@ -1531,6 +1536,7 @@ fn cfg_if_jobs(path: &str, deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
         .into_iter()
         .map(|invocation| CfgIfJob {
             path: path.to_owned(),
+            branches: invocation.branches.len(),
             pending: invocation.branches,
             refs: Vec::new(),
             fallback: invocation.fallback,
@@ -1538,38 +1544,63 @@ fn cfg_if_jobs(path: &str, deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
         .collect()
 }
 
-/// Reads one pending `cfg_if!` branch: one read of its document through `source` and one
-/// reparse of at most [`MAX_CFG_IF_BRANCH_BYTES`] (Decision 0009). A finished job's modules
-/// join its document; a declined one leaves the conservative limit. `false` once no job is
-/// left.
+/// The queued `cfg_if!` jobs and the one document buffer their branches are read from
+/// (#1614). A document's jobs are queued together, so its bytes are read once, through the
+/// caller's authenticated `source` read, when its first branch is read, and dropped when its
+/// last job ends: at most one document's bytes are held at a time.
+#[derive(Default)]
+struct CfgIfExpansion {
+    jobs: Vec<CfgIfJob>,
+    document: Option<(String, Vec<u8>)>,
+}
+
+/// Reads one pending `cfg_if!` branch: one reparse of at most [`MAX_CFG_IF_BRANCH_BYTES`],
+/// sliced from the current document's buffer (Decision 0009). A finished job's modules join
+/// its document; a declined one leaves the conservative limit. `false` once no job is left.
 fn expand_step(
-    jobs: &mut Vec<CfgIfJob>,
+    expansion: &mut CfgIfExpansion,
     files: &mut BTreeMap<String, FileModules>,
     source: &mut CargoSource<'_>,
 ) -> anyhow::Result<bool> {
+    let jobs = &mut expansion.jobs;
     let Some(job) = jobs.last_mut() else {
+        expansion.document = None;
         return Ok(false);
     };
+    let mut ended = None;
     match job.pending.pop() {
-        Some(branch) => match read_branch(&source(&job.path)?, &branch) {
-            Some((refs, nested)) => {
-                job.refs.extend(refs);
-                job.pending.extend(nested);
+        Some(branch) => {
+            if expansion
+                .document
+                .as_ref()
+                .is_none_or(|(path, _)| *path != job.path)
+            {
+                expansion.document = Some((job.path.clone(), source(&job.path)?));
             }
-            None => {
-                let job = jobs.pop().expect("a current job");
-                if job.fallback
-                    && let Some(file) = files.get_mut(&job.path)
-                {
-                    file.uncertain = true;
+            let (_, bytes) = expansion.document.as_ref().expect("the job's document");
+            match read_branch(bytes, &branch) {
+                Some((refs, nested)) if job.branches + nested.len() <= MAX_CFG_IF_BRANCHES => {
+                    job.branches += nested.len();
+                    job.refs.extend(refs);
+                    job.pending.extend(nested);
                 }
+                // Not followed, or past the invocation's branch cap: the limit stands.
+                _ => ended = Some(false),
             }
-        },
-        None => {
-            let job = jobs.pop().expect("a current job");
-            if let Some(file) = files.get_mut(&job.path) {
+        }
+        None => ended = Some(true),
+    }
+    if let Some(followed) = ended {
+        let job = jobs.pop().expect("a current job");
+        if let Some(file) = files.get_mut(&job.path) {
+            if followed {
                 file.refs.extend(job.refs);
+            } else if job.fallback {
+                file.uncertain = true;
             }
+        }
+        if jobs.last().is_none_or(|next| next.path != job.path) {
+            expansion.document = None;
         }
     }
     Ok(!jobs.is_empty())
@@ -1729,6 +1760,8 @@ fn item_refs(
     let mut modules = FileModules::default();
     let start = branch.map_or_else(Vec::new, |(_, inline)| inline.to_vec());
     let start_bytes = inline_bytes(&start);
+    // A file's module-level `cfg_if!` invocations it may follow, taken after the walk (#1614).
+    let mut file_cfg_ifs = Vec::new();
     // (node, inline module path when the node is an item list of the file's module tree,
     // whether no enclosing inline module's attributes name `path` and the path's
     // `inline_bytes`, which decide whether a `cfg_if!` there may be followed (#1614))
@@ -1823,31 +1856,16 @@ fn item_refs(
                     let followed_cfg_if =
                         module_level_cfg_if && proved && bytes <= MAX_CFG_IF_INLINE_BYTES;
                     let followed = match (&inline, followed_cfg_if) {
+                        // At a file's level, the document's invocations are taken together
+                        // after the walk, so their count can be capped (#1614).
+                        (Some(inline), true) if depth.is_none() => {
+                            file_cfg_ifs.push((child, inline.clone()));
+                            true
+                        }
                         (Some(inline), true) => {
                             // A module-level `cfg_if!` declares its branches' modules here
                             // (#1614).
-                            let level = depth.map_or(0, |depth| depth + 1);
-                            match cfg_if {
-                                CfgIf::Defer(queue) => {
-                                    match cfg_if_branches(child, source, inline, level) {
-                                        Some(branches) => {
-                                            let fallback = depth.is_none()
-                                                && declares_file_module(child, &text);
-                                            queue.push(DeferredCfgIf { branches, fallback });
-                                            true
-                                        }
-                                        None => false,
-                                    }
-                                }
-                                #[cfg(test)]
-                                CfgIf::Read(read) => match read(child, source, inline, level) {
-                                    Some(refs) => {
-                                        modules.refs.extend(refs);
-                                        true
-                                    }
-                                    None => false,
-                                },
-                            }
+                            take_cfg_if(child, source, inline, depth, cfg_if, &mut modules.refs)
                         }
                         _ => false,
                     };
@@ -1877,7 +1895,49 @@ fn item_refs(
             }
         }
     }
+    // More invocations than a document may have read keep the limit, each as an invocation
+    // not followed: uncertain when it holds a `mod name;`.
+    let capped = file_cfg_ifs.len() > MAX_CFG_IF_INVOCATIONS;
+    for (invocation, inline) in file_cfg_ifs {
+        if (capped || !take_cfg_if(invocation, source, &inline, None, cfg_if, &mut modules.refs))
+            && declares_file_module(invocation, &text)
+        {
+            modules.uncertain = true;
+        }
+    }
     modules
+}
+
+/// Takes one module-level `cfg_if!` the walk may follow (#1614): queues its branches, or
+/// (the test oracle) reads it at once. `false` when it isn't followed.
+fn take_cfg_if(
+    invocation: tree_sitter::Node<'_>,
+    source: &[u8],
+    inline: &[String],
+    depth: Option<usize>,
+    cfg_if: &mut CfgIf<'_>,
+    refs: &mut Vec<ModRef>,
+) -> bool {
+    let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
+    let level = depth.map_or(0, |depth| depth + 1);
+    match cfg_if {
+        CfgIf::Defer(queue) => match cfg_if_branches(invocation, source, inline, level) {
+            Some(branches) => {
+                let fallback = depth.is_none() && declares_file_module(invocation, &text);
+                queue.push(DeferredCfgIf { branches, fallback });
+                true
+            }
+            None => false,
+        },
+        #[cfg(test)]
+        CfgIf::Read(read) => match read(invocation, source, inline, level) {
+            Some(found) => {
+                refs.extend(found);
+                true
+            }
+            None => false,
+        },
+    }
 }
 
 /// A module name as rustc looks its file up: a raw identifier without its `r#`.
@@ -1928,10 +1988,21 @@ fn cfg_if_work(_units: usize) {
 
 /// The most bytes one `cfg_if!` branch may hold to be read (#1614). Its reparse and walk take
 /// one Cargo continuation advance, so this bounds that advance's new work (Decision 0009's
-/// 50 ms slice): measured release-build reparses take about 0.2 ms per KiB (88 KiB in 12-19
-/// ms, 511 KiB in 74-108 ms), so 128 KiB stays near 25 ms. A larger branch, or an invocation
-/// holding one, keeps the conservative limit. Nested branches lie within their parent's bytes.
-const MAX_CFG_IF_BRANCH_BYTES: usize = 128 * 1024;
+/// 50 ms slice). Parse time depends on density: a dense `const` array branch measured in a
+/// release build at about 0.5 ms per KiB here (8 KiB in 3.6-3.8 ms), and up to about 3.7 ms
+/// per KiB in Prime's runs, so 8 KiB stays near 30 ms at worst. Real branches are a few `mod`
+/// and `use` lines. A larger branch, or an invocation holding one, keeps the conservative
+/// limit. Nested branches lie within their parent's bytes.
+const MAX_CFG_IF_BRANCH_BYTES: usize = 8 * 1024;
+
+/// The most branches one module-level `cfg_if!` may have, nested invocations' branches
+/// included, to be read (#1614); each takes one advance. Real invocations have a handful.
+const MAX_CFG_IF_BRANCHES: usize = 16;
+
+/// The most module-level `cfg_if!` invocations a document may have to be read (#1614). With
+/// [`MAX_CFG_IF_BRANCHES`], a document takes at most 256 branch advances. A document with
+/// more keeps the conservative limit for all of them.
+const MAX_CFG_IF_INVOCATIONS: usize = 16;
 
 /// How deep `cfg_if!` invocations nested in branches are read. Each level reparses the bytes
 /// of its branches once, so a document's bytes are parsed at most this many more times.
@@ -1960,8 +2031,12 @@ fn cfg_if_branches(
     let arguments = invocation
         .children(&mut cursor)
         .find(|node| node.kind() == "token_tree")?;
+    let bodies = cfg_if_bodies(&group_tokens(arguments, &text), &text)?;
+    if bodies.len() > MAX_CFG_IF_BRANCHES {
+        return None;
+    }
     let mut branches = Vec::new();
-    for body in cfg_if_bodies(&group_tokens(arguments, &text), &text)? {
+    for body in bodies {
         let (open, close) = (body.child(0)?, body.child(body.child_count() - 1)?);
         // A branch too large to reparse within one advance's slice keeps the limit.
         if close.start_byte() - open.end_byte() > MAX_CFG_IF_BRANCH_BYTES {
@@ -2414,8 +2489,8 @@ fn include_path<'s>(
 #[cfg(test)]
 mod oracle_cfg_if {
     use super::{
-        CFG_IF_PATHS, MAX_CFG_IF_BRANCH_BYTES, MAX_CFG_IF_DEPTH, MAX_CFG_IF_INLINE_BYTES, ModRef,
-        path_attribute, unraw,
+        CFG_IF_PATHS, MAX_CFG_IF_BRANCH_BYTES, MAX_CFG_IF_BRANCHES, MAX_CFG_IF_DEPTH,
+        MAX_CFG_IF_INLINE_BYTES, ModRef, path_attribute, unraw,
     };
     use tree_sitter::Node;
 
@@ -2499,6 +2574,18 @@ mod oracle_cfg_if {
         inline: &[String],
         depth: usize,
     ) -> Option<Vec<ModRef>> {
+        let mut seen = 0;
+        counted(invocation, source, inline, depth, &mut seen)
+    }
+
+    /// Reads an invocation, counting its branches and its nested invocations' in `seen`.
+    fn counted(
+        invocation: Node<'_>,
+        source: &[u8],
+        inline: &[String],
+        depth: usize,
+        seen: &mut usize,
+    ) -> Option<Vec<ModRef>> {
         if depth >= MAX_CFG_IF_DEPTH || invocation.has_error() || too_long(inline) {
             return None;
         }
@@ -2507,6 +2594,10 @@ mod oracle_cfg_if {
         };
         let mut spans = Vec::new();
         conditional(&inner, &mut spans)?;
+        *seen += spans.len();
+        if *seen > MAX_CFG_IF_BRANCHES {
+            return None;
+        }
         if spans
             .iter()
             .any(|(start, end)| end - start > MAX_CFG_IF_BRANCH_BYTES)
@@ -2529,7 +2620,15 @@ mod oracle_cfg_if {
             {
                 return None;
             }
-            list(tree.root_node(), branch, inline, depth, true, &mut refs)?;
+            list(
+                tree.root_node(),
+                branch,
+                inline,
+                depth,
+                true,
+                &mut refs,
+                seen,
+            )?;
         }
         Some(refs)
     }
@@ -2766,6 +2865,7 @@ mod oracle_cfg_if {
         depth: usize,
         root: bool,
         refs: &mut Vec<ModRef>,
+        seen: &mut usize,
     ) -> Option<()> {
         if !placed(node, source, root) {
             return None;
@@ -2800,7 +2900,7 @@ mod oracle_cfg_if {
                             if too_long(&nested) || inner_path {
                                 return None;
                             }
-                            list(body, source, &nested, depth, false, refs)?;
+                            list(body, source, &nested, depth, false, refs, seen)?;
                         }
                     }
                 }
@@ -2811,7 +2911,7 @@ mod oracle_cfg_if {
                     {
                         return None;
                     }
-                    invoke(item, source, inline, depth, refs)?;
+                    invoke(item, source, inline, depth, refs, seen)?;
                 }
                 "expression_statement" => {
                     let [invocation] = named(item)[..] else {
@@ -2820,7 +2920,7 @@ mod oracle_cfg_if {
                     if invocation.kind() != "macro_invocation" {
                         return None;
                     }
-                    invoke(invocation, source, inline, depth, refs)?;
+                    invoke(invocation, source, inline, depth, refs, seen)?;
                 }
                 "impl_item" if item.child_by_field_name("body").is_none() => return None,
                 // A free `const`, `static` or `type` needs its `=`.
@@ -2860,6 +2960,7 @@ mod oracle_cfg_if {
         inline: &[String],
         depth: usize,
         refs: &mut Vec<ModRef>,
+        seen: &mut usize,
     ) -> Option<()> {
         if include(invocation, source) {
             return None;
@@ -2873,7 +2974,7 @@ mod oracle_cfg_if {
             .collect();
         if CFG_IF_PATHS.contains(&name.as_str()) {
             // A nested `cfg_if!` that isn't followed leaves the branch to the limit.
-            refs.extend(read(invocation, source, inline, depth + 1)?);
+            refs.extend(counted(invocation, source, inline, depth + 1, seen)?);
             return Some(());
         }
         (!holds_file_module(invocation, source)).then_some(())
@@ -3018,8 +3119,15 @@ mod tests {
         let mut deferred = Vec::new();
         let modules = module_refs(source, &mut CfgIf::Defer(&mut deferred)).expect("parses");
         let mut files = BTreeMap::from([("f".to_owned(), modules)]);
-        let mut jobs = cfg_if_jobs("f", deferred);
-        while expand_step(&mut jobs, &mut files, &mut |_: &str| Ok(source.to_vec())).unwrap() {}
+        let mut expansion = CfgIfExpansion {
+            jobs: cfg_if_jobs("f", deferred),
+            document: None,
+        };
+        while expand_step(&mut expansion, &mut files, &mut |_: &str| {
+            Ok(source.to_vec())
+        })
+        .unwrap()
+        {}
         files.remove("f").expect("the document")
     }
 
@@ -3319,13 +3427,18 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
     /// again through the caller, and a failed read fails the continuation, never a guess.
     #[test]
     fn a_branch_over_the_byte_cap_keeps_the_limit_and_sources_are_read_again() {
+        // The dense shape Prime timed: one `const` array of `0,` elements, the branch exactly
+        // `size` bytes.
         let branch = |size: usize| {
-            let filler = "fn f() {}\n";
-            let body = format!(" mod a; {}", filler.repeat((size - 16) / filler.len()));
+            let elements = (size - 48) / 2;
+            let body = format!(
+                " mod a; const A: [u8; {elements}] = [{}];",
+                "0,".repeat(elements)
+            );
             let pad = size - body.len();
             format!(
-                "cfg_if! {{ if #[cfg(unix)] {{{body}{} }} }}",
-                " ".repeat(pad - 1)
+                "cfg_if! {{ if #[cfg(unix)] {{{body}{}}} }}",
+                " ".repeat(pad)
             )
         };
         for (size, followed) in [
@@ -3382,6 +3495,85 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         );
     }
 
+    /// #1632 hold: a document's bytes are read and authenticated once for all its branches,
+    /// not once a branch: 64 tiny branches in a 1 MiB file read it once.
+    #[test]
+    fn a_document_is_read_once_for_all_its_cfg_if_branches() {
+        let invocations = 4;
+        let per_invocation = MAX_CFG_IF_BRANCHES;
+        let mut lib = String::new();
+        let mut files = Vec::new();
+        for invocation in 0..invocations {
+            lib.push_str(&format!(
+                "cfg_if! {{ if #[cfg(i{invocation}b0)] {{ mod m{invocation}_0; }}"
+            ));
+            for branch in 1..per_invocation {
+                lib.push_str(&format!(
+                    " else if #[cfg(i{invocation}b{branch})] {{ mod m{invocation}_{branch}; }}"
+                ));
+            }
+            lib.push_str(" }\n");
+            files
+                .extend((0..per_invocation).map(|branch| format!("src/m{invocation}_{branch}.rs")));
+        }
+        lib.push_str(&format!("// {}\n", "x".repeat((1 << 20) - lib.len() - 4)));
+        assert_eq!(lib.len(), 1 << 20);
+        let config =
+            vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
+        let mut builder = CargoTargetsBuilder::from_native_config(&config);
+        assert!(builder.add_document("src/lib.rs", lib.as_bytes()));
+        for file in &files {
+            builder.add_document(file, b"");
+        }
+        let (mut reads, mut read_bytes) = (0, 0);
+        let targets = builder
+            .finish(&mut |path: &str| {
+                assert_eq!(path, "src/lib.rs");
+                reads += 1;
+                read_bytes += lib.len();
+                Ok(lib.as_bytes().to_vec())
+            })
+            .unwrap();
+        assert_eq!((reads, read_bytes), (1, 1 << 20));
+        assert_eq!(files.len(), 64);
+        for file in &files {
+            assert_eq!(of(&targets, file), owned("lib", "src/lib.rs"), "{file}");
+        }
+    }
+
+    /// #1632 hold: an invocation with more than `MAX_CFG_IF_BRANCHES` branches, nested ones
+    /// included, or a document with more than `MAX_CFG_IF_INVOCATIONS` invocations, keeps the
+    /// limit, so a document's branch advances stay bounded.
+    #[test]
+    fn the_branch_and_invocation_caps_keep_the_limit() {
+        let chain = |count: usize| {
+            let mut text = "cfg_if! { if #[cfg(b0)] { mod a; }".to_owned();
+            for branch in 1..count {
+                text.push_str(&format!(" else if #[cfg(b{branch})] {{ mod a; }}"));
+            }
+            text + " }\n"
+        };
+        let nested = |inner: usize| {
+            format!(
+                "cfg_if! {{ if #[cfg(outer)] {{ {} }} }}\n",
+                chain(inner).trim_end()
+            )
+        };
+        for (lib, followed) in [
+            (chain(MAX_CFG_IF_BRANCHES), true),
+            (chain(MAX_CFG_IF_BRANCHES + 1), false),
+            (nested(MAX_CFG_IF_BRANCHES - 1), true),
+            (nested(MAX_CFG_IF_BRANCHES), false),
+            (chain(1).repeat(MAX_CFG_IF_INVOCATIONS), true),
+            (chain(1).repeat(MAX_CFG_IF_INVOCATIONS + 1), false),
+        ] {
+            let found = cfg_if_targets(&lib, &["src/a.rs"]);
+            let expected = followed.then(|| ("lib".to_owned(), "src/lib.rs".to_owned()));
+            assert_eq!(of(&found, "src/a.rs"), expected, "{lib}");
+            assert_eq!(of(&found, "src/lib.rs"), expected, "{lib}");
+        }
+    }
+
     /// #1632 hold: a cfg value is checked as rustc reads a `str` literal. The two readers
     /// agree with each other and with this fixed table.
     #[test]
@@ -3424,7 +3616,9 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
     /// nested levels yields between branches instead of reading them in one step.
     #[test]
     fn each_cfg_if_branch_reparse_takes_its_own_advance() {
-        let filler: String = (0..200)
+        // Eight levels whose outermost branch, holding them all, fits the byte cap.
+        let per_level = MAX_CFG_IF_BRANCH_BYTES / MAX_CFG_IF_DEPTH - 120;
+        let filler: String = (0..per_level / 60)
             .map(|i| format!("pub fn f{i}(x: u32) -> u32 {{ x.wrapping_mul({i}) + 1 }}\n"))
             .collect();
         let mut source = String::new();
@@ -3434,7 +3628,12 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             ));
         }
         source.push_str(&"} }\n".repeat(MAX_CFG_IF_DEPTH));
-        assert!(source.len() > 80_000, "{}", source.len());
+        assert!(
+            source.len() > MAX_CFG_IF_BRANCH_BYTES * 3 / 4
+                && source.len() < MAX_CFG_IF_BRANCH_BYTES,
+            "{}",
+            source.len()
+        );
         let config =
             vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
         let mut builder = CargoTargetsBuilder::from_native_config(&config);
@@ -3460,7 +3659,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             let bytes_before = reparsed_bytes();
             let done = cursor
                 .advance(&mut |path: &str| {
-                    // The queue holds no source: each branch reads its document again.
+                    // The queue holds no source: the document is read again, once.
                     assert_eq!(path, "src/lib.rs");
                     reads += 1;
                     Ok(source.as_bytes().to_vec())
@@ -3479,7 +3678,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             }
         };
         assert_eq!(advances_with_reparse, MAX_CFG_IF_DEPTH);
-        assert_eq!(reads, MAX_CFG_IF_DEPTH, "one read of the document a branch");
+        assert_eq!(reads, 1, "one read of the document for all its branches");
         for level in 0..MAX_CFG_IF_DEPTH {
             assert_eq!(
                 of(&targets, &format!("src/m{level}.rs")),
@@ -3600,7 +3799,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             assert_eq!(!modules.uncertain, followed, "{n} deep");
             assert_eq!(modules.refs.len(), if followed { n } else { 0 }, "{n} deep");
         }
-        for n in [8, 64, 512] {
+        for n in [4, 8, MAX_CFG_IF_BRANCHES - 2] {
             let wide = format!(
                 "cfg_if! {{ if #[cfg(a)] {{ mod m; }} {} else {{ #[a] #[b] pub(crate) mod z; }} }}",
                 (0..n)
