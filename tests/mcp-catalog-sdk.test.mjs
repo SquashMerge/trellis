@@ -53,6 +53,27 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
   });
 });
 
+// `trellis mcp --tools explore` (#1584): one tool, with a small advertised envelope.
+const explore = JSON.parse(readFileSync(new URL("./fixtures/mcp/explore-catalog.json", import.meta.url)));
+
+test("the explore catalog is a valid one-tool tools/list result for the MCP SDK", () => {
+  for (const result of [{ tools: explore }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: explore }]) {
+    const parsed = ListToolsResultSchema.safeParse(result);
+    assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  }
+  assert.deepEqual(explore.map(tool => tool.name), ["trellis_explore"]);
+  assert.ok(!tools.some(tool => tool.name === "trellis_explore"));
+  const [entry] = explore;
+  assert.ok(Buffer.byteLength(JSON.stringify(entry)) <= 3072);
+  const text = JSON.stringify(entry.outputSchema);
+  for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
+    assert.ok(!text.includes(`"${keyword}"`), keyword);
+  }
+  assert.deepEqual(Object.keys(entry.outputSchema.properties.data.properties).sort(),
+    ["candidates", "omitted", "page", "resolved", "sections"]);
+  assert.ok("basis" in entry.outputSchema.properties);
+});
+
 test("find and declaration schemas require closed declaration roles", () => {
   for (const [toolName, definitionName] of [
     ["trellis_find_symbols", "Symbol"],
@@ -94,7 +115,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 53);
+  assert.equal(describe.toolVersion.const, 54);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);

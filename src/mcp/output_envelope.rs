@@ -12,11 +12,13 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 /// The top-level envelope fields an advertised schema names, when the full schema has them.
-pub const FIELDS: [&str; 8] = [
+pub const FIELDS: [&str; 9] = [
     "schemaVersion",
     "requestId",
     "catchingUp",
     "evidenceBasis",
+    // `trellis_explore` spells its basis `basis` (#1584).
+    "basis",
     "partial",
     "truncated",
     "data",

@@ -780,8 +780,8 @@ const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
 const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
 const inputs = JSON.parse(readFileSync(0, 'utf8'));
-for (const {name, structuredContent, advertisedSchema} of inputs) {
-    const schema = catalog.find(tool => tool.name === name)?.outputSchema;
+for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
+    const schema = fullSchema ?? catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
     const validate = ajv.compile(schema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)}`);
@@ -1398,6 +1398,16 @@ fn tool_set_and_output_schema_flags_are_independent() {
             true,
         ),
         (&["--tools", "all", "--full-output-schemas"][..], full, true),
+        (
+            &["--tools", "explore"][..],
+            json!(advertised(OutputSchemas::Envelope, ToolSet::Explore)),
+            false,
+        ),
+        (
+            &["--tools", "explore", "--full-output-schemas"][..],
+            json!(advertised(OutputSchemas::Full, ToolSet::Explore)),
+            false,
+        ),
     ] {
         for legacy in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1438,6 +1448,61 @@ fn tool_set_and_output_schema_flags_are_independent() {
             peer.assert_success("trellis mcp");
         }
     }
+}
+/// #1584: `trellis mcp --tools explore` lists one tool, and one `trellis_explore` call
+/// answers "who calls `Target`?" without first looking the symbol up.
+#[test]
+fn explore_tool_set_answers_a_callers_question_in_one_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    fs::write(root.join("a.js"), "function Owner() { Target(); }\n").unwrap();
+    fs::write(root.join("b.js"), "function Target() {}\n").unwrap();
+    let mut peer = Peer::start_with_args(Some(&root), &["--tools", "explore"]);
+    // Explore, like the other evidence tools, reads a published index; describe is not in
+    // this tool set, so publish one first.
+    let home = peer._home.path().to_path_buf();
+    let mut command = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
+    command
+        .arg("index")
+        .arg("--workspace")
+        .arg(&root)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data"));
+    let indexed = bounded_output(command);
+    crate::child::assert_cli_success(&indexed, "index");
+    let publication: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    let pin = publication["publishedRevision"].clone();
+    peer.ask(modern(json!(1), "server/discover", json!({})));
+    let listed = peer.ask(modern(json!(2), "tools/list", json!({})));
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("trellis_explore")]);
+    let reply = peer.ask(call(
+        false,
+        json!(3),
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"Target","kind":"symbol","aspects":["callers"],
+            "expectedBasis":pin}),
+    ));
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "trellis_explore: 1 row; full result in structuredContent."
+    );
+    let answer = &reply["result"]["structuredContent"];
+    assert_eq!(answer["basis"], pin);
+    assert_eq!(answer["data"]["resolved"]["lookupKey"], "b.js::Target");
+    let section = &answer["data"]["sections"][0];
+    assert_eq!(section["aspect"], "callers");
+    assert_eq!(section["rows"][0]["type"], "incoming_call");
+    assert_eq!(section["rows"][0]["row"]["callerDisplayKey"], "a.js#Owner");
+    assert_eq!(section["page"]["total"], 1);
+    peer.assert_success("trellis mcp");
 }
 #[test]
 fn framing_ids_negotiation_and_application_validation() {
@@ -6428,6 +6493,30 @@ fn served_session(
     BufReader<std::os::unix::net::UnixStream>,
     std::thread::JoinHandle<std::io::Result<()>>,
 ) {
+    served_tool_set(
+        identity,
+        registry,
+        session,
+        deadline,
+        hooks,
+        workers,
+        trellis::mcp::catalog::ToolSet::All,
+    )
+}
+
+fn served_tool_set(
+    identity: &trellis::store::topology::WorkspaceIdentity,
+    registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
+    session: u64,
+    deadline: Option<Duration>,
+    hooks: trellis::mcp::TransportHooksForTests,
+    workers: trellis::mcp::CallWorkersForTests,
+    tool_set: trellis::mcp::catalog::ToolSet,
+) -> (
+    std::os::unix::net::UnixStream,
+    BufReader<std::os::unix::net::UnixStream>,
+    std::thread::JoinHandle<std::io::Result<()>>,
+) {
     let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
@@ -6442,7 +6531,7 @@ fn served_session(
         workspace = workspace.with_call_deadline_for_tests(deadline);
     }
     let workspace = workspace
-        .with_tool_set(trellis::mcp::catalog::ToolSet::All)
+        .with_tool_set(tool_set)
         .with_transport_hooks_for_tests(hooks)
         .with_call_workers_for_tests(workers);
     let registry = registry.clone();
@@ -6631,6 +6720,77 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
         drop(client);
         session.join().unwrap().unwrap();
     }
+    workers.await_idle();
+}
+
+/// #1584 with #1599: explore calls share the FIFO admission. A thirteenth waiting call is
+/// refused with the typed pre-resolution `too_many_requests`, which validates against
+/// explore's advertised full schema and envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) = served_tool_set(
+        &identity,
+        &registry,
+        71,
+        None,
+        hooks,
+        workers.clone(),
+        ToolSet::Explore,
+    );
+    let explore = |id: i64| {
+        modern(
+            json!(id),
+            "tools/call",
+            json!({"name":"trellis_explore","arguments":
+                {"schemaVersion":1,"target":"held","kind":"symbol","aspects":["declaration"]}}),
+        )
+    };
+    for id in 1..=16 {
+        writeln!(client, "{}", explore(id)).unwrap();
+        let expected = if id <= 4 {
+            AdmissionEvent::Started(id)
+        } else {
+            AdmissionEvent::Queued(id)
+        };
+        assert_eq!(admission_event(&events), expected);
+    }
+    writeln!(client, "{}", explore(17)).unwrap();
+    let refused = next_reply(&mut reader);
+    assert_eq!(refused["id"], 17);
+    let envelope = &refused["result"]["structuredContent"];
+    assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
+    assert_eq!(envelope["error"]["retryable"], true);
+    assert_eq!(
+        envelope["error"]["message"],
+        "Too many queued tool calls on this connection (limit 12)"
+    );
+    assert_eq!(
+        refused["result"]["content"][0]["text"],
+        "trellis_explore failed: too_many_requests: \
+         Too many queued tool calls on this connection (limit 12)"
+    );
+    assert!(envelope["error"]["currentBasis"].is_null());
+    assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
+    validate_structured_content(&[json!({"name":"trellis_explore",
+        "structuredContent":envelope,
+        "fullSchema":advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"],
+        "advertisedSchema":advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"]})]);
+    gate.open();
+    for _ in 0..16 {
+        let reply = next_reply(&mut reader);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
     workers.await_idle();
 }
 
@@ -7070,7 +7230,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 53,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 54,
             "{reply}"
         );
     }
@@ -13367,6 +13527,181 @@ async fn a_read_waits_again_when_the_head_moves_during_its_wait() {
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
+}
+
+/// #1584: explore answers only from a published core matching its admitted read. When the
+/// head moves from A to B while explore waits for A's core, it is admitted again at B rather
+/// than following B's build with A's basis. Pinned to A, it then fails `revision_conflict`;
+/// unpinned, it answers B's `building` with B's basis.
+async fn explore_wait_readmits_when_the_head_moves(pinned: bool, elapsed: Duration) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use trellis::daemon::registry::CheckoutRegistry;
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(
+        temp.path(),
+        &[
+            ("a.js", "import './b.js';\n"),
+            ("b.js", "export const b = 1;\n"),
+        ],
+    );
+    fs::create_dir(identity.root.join(".trellis")).unwrap();
+    fs::write(
+        identity.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.app]\norder = 1\npaths = [\"*.js\"]\n",
+    )
+    .unwrap();
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(1584, &identity).unwrap();
+    let runtime = registry.activate(&identity.root_key).unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    runtime.await_architecture_for_tests();
+    let (waiting, explore_waits) = std::sync::mpsc::channel();
+    let (entered, reached) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let armed = AtomicBool::new(false);
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| match point {
+        "architecture_published_waiting" => {
+            let _ = waiting.send(());
+        }
+        "architecture_build_started" => armed.store(true, Ordering::Release),
+        // Each build holds once, mid-way and past its read, until the test releases it.
+        "resolving" if armed.swap(false, Ordering::AcqRel) => {
+            let _ = entered.send(());
+            let _ = held
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP);
+        }
+        _ => {}
+    }));
+    // A rules edit starts a build at A that explore below waits for.
+    fs::write(
+        identity.root.join(".trellis/rules.toml"),
+        "version = 1\n[layers.other]\norder = 1\npaths = [\"*.js\"]\n",
+    )
+    .unwrap();
+    scheduler.architecture_hint();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let admissions = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = admissions.clone();
+    runtime.set_mcp_admitted_gate_for_tests(std::sync::Arc::new(move || {
+        counted.fetch_add(1, Ordering::AcqRel);
+    }));
+    let before = runtime
+        .evidence_response()
+        .unwrap()
+        .0
+        .status()
+        .unwrap()
+        .revision;
+    let basis = json!({"indexGeneration":before.index_generation.to_string(),
+        "indexRevision":before.index_revision});
+    // The call and transport clocks are frozen, so only the test's advances move them:
+    // no real time decides the call's deadline under load.
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let clock = runtime.clone();
+    let hooks = trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+            clock.mcp_call_clock_now_for_tests()
+        })),
+        ..Default::default()
+    };
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    let (mut client, mut reader, session) = served_tool_set(
+        &identity,
+        &registry,
+        1584,
+        Some(Duration::from_secs(60)),
+        hooks,
+        Default::default(),
+        trellis::mcp::catalog::ToolSet::Explore,
+    );
+    let mut arguments = json!({"schemaVersion":1,"target":"a.js"});
+    if pinned {
+        arguments["expectedBasis"] = basis.clone();
+    }
+    writeln!(
+        client,
+        "{}",
+        modern(
+            json!(1),
+            "tools/call",
+            json!({"name":"trellis_explore","arguments":arguments})
+        )
+    )
+    .unwrap();
+    // The read admitted at A found its core building and ended; the call waits on the owner.
+    explore_waits
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    // `elapsed` of the call's 60 seconds have passed when the head moves to B.
+    runtime.advance_mcp_clock_for_tests(elapsed);
+    fs::write(identity.root.join("c.js"), "export const c = 2;\n").unwrap();
+    let indexing = runtime.clone();
+    let root = identity.root.clone();
+    tokio::task::spawn_blocking(move || {
+        indexing.cli_index(&trellis::indexer::IndexOptions::new(root))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let after = runtime
+        .evidence_response()
+        .unwrap()
+        .0
+        .status()
+        .unwrap()
+        .revision;
+    assert_ne!(after.index_revision, before.index_revision);
+    scheduler.architecture_hint();
+    // A's held build gives way to B, whose build holds in turn: B stays unpublished.
+    release.send(()).unwrap();
+    reached
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap();
+    let reply = next_reply(&mut reader);
+    let error = &reply["result"]["structuredContent"]["error"];
+    let current = json!({"indexGeneration":after.index_generation.to_string(),
+        "indexRevision":after.index_revision});
+    if pinned {
+        assert_eq!(error["code"], "revision_conflict", "{reply}");
+    } else {
+        assert_eq!(error["code"], "building", "{reply}");
+        assert_eq!(error["retryable"], true, "{reply}");
+    }
+    // The basis is B's, the head the answering read was admitted at.
+    assert_eq!(error["currentBasis"], current, "{reply}");
+    // The call was admitted again at B instead of following B's build with A's basis.
+    assert_eq!(admissions.load(Ordering::Acquire), 2);
+    drop(release);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_pinned_to_a_passed_head_fails_revision_conflict() {
+    explore_wait_readmits_when_the_head_moves(true, Duration::from_secs(55)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_unpinned_wait_answers_the_new_heads_building_with_its_basis() {
+    explore_wait_readmits_when_the_head_moves(false, Duration::from_secs(55)).await;
+}
+
+/// The head moves inside the final one-second answer reserve, before the real deadline:
+/// the reserve bounds waiting, never re-admission, so the pin is still checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_pinned_head_move_inside_the_answer_reserve_fails_revision_conflict() {
+    explore_wait_readmits_when_the_head_moves(true, Duration::from_millis(59_500)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_unpinned_head_move_inside_the_answer_reserve_answers_with_the_new_basis() {
+    explore_wait_readmits_when_the_head_moves(false, Duration::from_millis(59_500)).await;
 }
 
 /// #1329: outside catch-up, an ordinary head move during a rules check's wait for the owner

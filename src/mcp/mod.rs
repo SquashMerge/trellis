@@ -4,6 +4,7 @@ pub mod architecture;
 pub mod catalog;
 pub mod event_prompt;
 pub mod events;
+pub mod explore;
 #[cfg(test)]
 mod find_trigram_tests;
 mod metrics;
@@ -85,6 +86,8 @@ pub struct TransportHooksForTests {
     pub worker_done: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Opt-in diagnostic for a selected read/finish error. Never enters MCP output.
     pub evidence_error: Option<EvidenceErrorHook>,
+    /// Attempt-local boundaries after capture/resolution/materialization, before fitting.
+    pub explore: Option<explore::TestHook>,
     /// On the coordinator, at a finished call's send decision after its final
     /// root check, before the last input pass; given the call's ID.
     pub send_decision: Option<CallHookForTests>,
@@ -635,6 +638,7 @@ fn evidence_read(
     #[cfg(feature = "test-support")] evidence_error: Option<&EvidenceErrorHook>,
     query: Option<&str>,
     architecture: bool,
+    published_only: bool,
     read: &EvidenceToolReadFn<'_>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let _profile = query.map(|_| crate::search_model::SearchPhaseTimer::start("search_total"));
@@ -795,11 +799,22 @@ fn evidence_read(
         let basis = building.pin;
         let mut waiting = building;
         let still = loop {
-            let still = runtime.architecture_still_building(&waiting, left(), &mut || {
+            let mut check = || {
                 anyhow::ensure!(!cancelled(), "cancelled");
                 Ok(())
-            });
+            };
+            let still = if published_only {
+                runtime.explore_architecture_still_building(&waiting, left(), &mut check)
+            } else {
+                runtime.architecture_still_building(&waiting, left(), &mut check)
+            };
             match still {
+                // #1584: explore answers only from a published core matching its admitted
+                // read, so a moved head is always admitted again, even inside the answer
+                // reserve (the reserve bounds waiting only; the outer loop owns the real
+                // deadline): a call pinned to the old basis then fails `revision_conflict`,
+                // and an unpinned one answers for the new head with its own basis.
+                Some(moved) if published_only && moved.pin != waiting.pin => break None,
                 // #1329: the owner passed the pin (the head moved) and builds the new head.
                 // Wait for that one while time remains: a read admitted now would only find
                 // it building too.
@@ -812,6 +827,8 @@ fn evidence_read(
             // admitted read could outlast the deadline on a loaded host or behind a
             // publication's COMMIT, also once the head moved during the wait (#1329).
             (Some(still), true) => {
+                // Explore's basis is the building state's own, so progress and basis agree.
+                let basis = if published_only { still.pin } else { basis };
                 let mut envelope = architecture::failure(id, &anyhow::Error::new(still));
                 envelope["error"]["currentBasis"] = serde_json::json!({
                     "indexGeneration": basis.index_generation.to_string(),
@@ -1489,6 +1506,12 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 ("trellis_call_graph", Some(args)) => readers::call_graph_read(cx, args),
                 (show::NAME, Some(args)) => readers::show_read(cx, args),
                 ("trellis_read_source", Some(args)) => readers::source_read(cx, args),
+                (explore::NAME, Some(args)) => explore::reader(
+                    cx,
+                    args,
+                    #[cfg(feature = "test-support")]
+                    workspace.hooks.explore.as_ref(),
+                ),
                 _ => None,
             };
             if let Some(tool_read) = tool_read
@@ -1498,6 +1521,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 // second for the `building` answer. A find, search or call graph `app` filter
                 // reads the head's core too (#851), and answers alike (#1278).
                 let architecture_read = architecture::is_tool(&name)
+                    || name == explore::NAME
                     || name == architecture::PROMPT_NAME
                     || args.is_some_and(|args| args.contains_key("app"));
                 let publish = |sampled: bool| {
@@ -1521,6 +1545,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                             .expect("validated search query")
                     }),
                     architecture_read,
+                    name == explore::NAME,
                     &*tool_read,
                 ) {
                     Ok((found, sampled)) => {

@@ -258,6 +258,7 @@ impl GraphSource for SnapshotGraphSource<'_> {
             key.path,
             directory,
             -1,
+            Option::<String>::None,
         ])?;
         loop {
             self.check_work()?;
