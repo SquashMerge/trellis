@@ -124,7 +124,7 @@ under the hard cap may succeed empty or with a fitting single row.
 Request 16,384, response 65,536 and catalog transport 262,144-byte caps
 are unchanged.
 
-**Catalog budget addendum (Ratification: proposed).** In the [Budget bullet of #1590](1590-small-output-schemas.md), the #1376 253,952-byte budget no longer applies to the opt-in full catalog (`--tools all --full-output-schemas`), per the owner (2026-12-09, #1478); the unchanged 262,144-byte `CATALOG_BYTES` bounds it in modern and legacy mode. The default catalog and per-entry budgets are unchanged.
+**Catalog budget addendum (Ratification: ratified by the supervisor on 2026-12-10; it records the owner's 2026-12-09 ruling on #1478 verbatim; text cleared by Prime2 at 31cb5586).** In the [Budget bullet of #1590](1590-small-output-schemas.md), the #1376 253,952-byte budget no longer applies to the opt-in full catalog (`--tools all --full-output-schemas`), per the owner (2026-12-09, #1478); the unchanged 262,144-byte `CATALOG_BYTES` bounds it in modern and legacy mode. The default catalog and per-entry budgets are unchanged.
 
 CLI uses `trellis metrics --rank-by cognitive|cyclomatic|loc|parameters`, with
 optional --min/--limit/--offset/--app and existing --pin/--role/--json. Ranked-only
