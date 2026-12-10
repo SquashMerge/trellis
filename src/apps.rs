@@ -208,15 +208,25 @@ pub(crate) fn candidates(
             python_outcome(manifest, parse(manifest, work)?)
         } else if path == "Cargo.toml" {
             cargo_outcome(manifest, root_parsed.take().flatten(), documents)
+        } else if let Some(proved) = nested_roots.proved.get(path) {
+            // The proof decides eligibility alone (#1569, decision 9). The outcome kept here
+            // is the one an absorbed workspace's manifest has, as on main: a member the root's
+            // `members` patterns match is still judged by #784.
+            let app = nested_app(manifest, proved, &by_path, documents, work, check)?;
+            nested.insert(directory(path), (out.len(), app));
+            if members
+                .as_ref()
+                .is_some_and(|members| members.contains(&directory(path)))
+            {
+                cargo_outcome(manifest, parse(manifest, work)?, documents)
+            } else {
+                Outcome::NotApp
+            }
         } else if members
             .as_ref()
             .is_some_and(|members| members.contains(&directory(path)))
         {
             cargo_outcome(manifest, parse(manifest, work)?, documents)
-        } else if let Some(proved) = nested_roots.proved.get(path) {
-            let app = nested_app(manifest, proved, &by_path, documents, work, check)?;
-            nested.insert(directory(path), (out.len(), app));
-            Outcome::NotApp
         } else if nested_roots.unread.contains(path) && manifest.bytes.is_some() {
             nested_unread(manifest, work)?
         } else {
@@ -352,16 +362,21 @@ fn nested_unread(manifest: &ManifestInput, work: &mut Work) -> Result<Outcome> {
     })
 }
 
+/// Whether the root rules file hides a manifest: a hidden layer selects it (#783). Asked
+/// only of the manifests the root file governs.
+pub(crate) type Hidden<'h> = dyn FnMut(&str, &mut dyn FnMut() -> Result<()>) -> Result<bool> + 'h;
+
 /// The apps detected, with the nested app candidates (#1569) each the rules file above it
-/// absorbs. A candidate governed by the rules file (not inside another nested app) is
-/// absorbed when `hidden` holds its manifest or an `authored` root is at or above its root;
-/// one inside a nested app is that app's, which absorbs nothing. An absorbed candidate is
-/// plain files: its manifests detect as they would without it. Every manifest under a
-/// nested app's root, outside a deeper one, detects nothing: it belongs to that app. Every
-/// other manifest in `hidden` is dropped. In manifest-path order.
+/// absorbs, decided outside in. A candidate the root file governs (inside no active nested
+/// app) is absorbed when an `authored` root is at or above its root or `hidden` selects its
+/// manifest; one inside an active nested app is that app's, which absorbs nothing, and the
+/// root file's patterns are never matched against it. An absorbed candidate is plain files:
+/// its manifests detect as they would without it. Every manifest under an active nested
+/// app's root, outside a deeper one, detects nothing: it belongs to that app. Every other
+/// manifest `hidden` selects is dropped. In manifest-path order.
 pub(crate) fn detect(
     candidates: &Candidates,
-    hidden: &BTreeSet<String>,
+    hidden: &mut Hidden<'_>,
     authored: &[&str],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Detected> {
@@ -370,13 +385,16 @@ pub(crate) fn detect(
     for (at, candidate) in candidates.nested.iter().enumerate() {
         check()?;
         owner.insert(candidate.manifest, at);
-        let governed_by_app = candidate.within.is_some_and(|outer| active[outer]);
+        if candidate.within.is_some_and(|outer| active[outer]) {
+            active[at] = true;
+            continue;
+        }
         let root = candidate.app.roots.first().map_or(".", String::as_str);
-        let absorbed = hidden.contains(&candidates.manifests[candidate.manifest].0)
-            || authored
-                .iter()
-                .any(|authored| depth(authored, root).is_some());
-        active[at] = governed_by_app || !absorbed;
+        let absorbed = authored
+            .iter()
+            .any(|authored| depth(authored, root).is_some())
+            || hidden(&candidates.manifests[candidate.manifest].0, check)?;
+        active[at] = !absorbed;
     }
     let mut detected = Detected::default();
     for (at, (path, outcome)) in candidates.manifests.iter().enumerate() {
@@ -391,7 +409,7 @@ pub(crate) fn detect(
         if within.is_some_and(|outer| active[outer]) {
             continue;
         }
-        if hidden.contains(path) {
+        if hidden(path, check)? {
             continue;
         }
         match outcome {
@@ -957,6 +975,13 @@ mod tests {
         }
     }
 
+    /// A `hidden` test that selects exactly `paths`.
+    fn hide(
+        paths: &BTreeSet<String>,
+    ) -> impl FnMut(&str, &mut dyn FnMut() -> Result<()>) -> Result<bool> + '_ {
+        |path, _| Ok(paths.contains(path))
+    }
+
     fn run(manifests: &[ManifestInput], documents: &[&str]) -> Candidates {
         let documents: BTreeSet<&str> = documents.iter().copied().collect();
         candidates(
@@ -1157,16 +1182,19 @@ mod tests {
         // A virtual root is named by its directory, with or without a binary.
         assert_eq!(found.nested[1].app.name, "other");
         assert_eq!(outcome(&found, "inner/Cargo.toml"), &Outcome::NotApp);
-        let all = detect(&found, &BTreeSet::new(), &[], &mut || Ok(())).unwrap();
+        let all = detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(())).unwrap();
         assert_eq!(names(&all.apps), ["daemon", "inner", "other"]);
         // A hidden manifest, or an authored root at or above it, absorbs it: its files are
         // plain files again, and the npm package beside it detects its app as on main.
         let hidden = BTreeSet::from(["inner/Cargo.toml".to_owned()]);
-        let absorbed = detect(&found, &hidden, &[], &mut || Ok(())).unwrap();
+        let absorbed = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         assert_eq!(names(&absorbed.apps), ["daemon", "web", "other"]);
-        let absorbed = detect(&found, &BTreeSet::new(), &["inner"], &mut || Ok(())).unwrap();
+        let absorbed = detect(&found, &mut hide(&BTreeSet::new()), &["inner"], &mut || {
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(names(&absorbed.apps), ["daemon", "web", "other"]);
-        let absorbed = detect(&found, &BTreeSet::new(), &["."], &mut || Ok(())).unwrap();
+        let absorbed = detect(&found, &mut hide(&BTreeSet::new()), &["."], &mut || Ok(())).unwrap();
         assert_eq!(names(&absorbed.apps), ["daemon", "web"]);
     }
 
@@ -1236,7 +1264,7 @@ mod tests {
         assert_eq!(outcome(&found, "package.json"), &Outcome::NotApp);
         assert_eq!(outcome(&found, "Cargo.toml"), &Outcome::NotApp);
         assert_eq!(
-            detect(&found, &BTreeSet::new(), &[], &mut || Ok(()))
+            detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(()))
                 .unwrap()
                 .unread,
             0
@@ -1297,7 +1325,7 @@ mod tests {
         let hidden: BTreeSet<String> = ["fixtures/package.json", "fixtures/ok/package.json"]
             .map(String::from)
             .into();
-        let detected = detect(&found, &hidden, &[], &mut || Ok(())).unwrap();
+        let detected = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         let manifests: Vec<&str> = detected
             .apps
             .iter()
@@ -1579,12 +1607,12 @@ exclude = ["packages/skip"]
         ]
         .map(String::from)
         .into();
-        let detected = detect(&found, &hidden, &[], &mut || Ok(())).unwrap();
+        let detected = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         let names: Vec<&str> = detected.apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["svc"]);
         assert_eq!(detected.unread, 0);
         assert_eq!(
-            detect(&found, &BTreeSet::new(), &[], &mut || Ok(()))
+            detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(()))
                 .unwrap()
                 .unread,
             1
@@ -1618,7 +1646,7 @@ exclude = ["packages/skip"]
                 "src/App.ts",
             ],
         );
-        let detected = detect(&found, &BTreeSet::new(), &[], &mut || Ok(())).unwrap();
+        let detected = detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(())).unwrap();
         let apps: Vec<(&str, AppKind, &str)> = detected
             .apps
             .iter()
@@ -2021,11 +2049,11 @@ exclude = ["packages/skip"]
         let hidden: BTreeSet<String> = ["tests/fixtures/pom.xml", "tests/bad/pom.xml"]
             .map(str::to_owned)
             .into();
-        let detected = detect(&found, &hidden, &[], &mut || Ok(())).unwrap();
+        let detected = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         assert_eq!(names(&detected.apps), ["svc"]);
         assert_eq!(detected.unread, 0);
         assert_eq!(
-            detect(&found, &BTreeSet::new(), &[], &mut || Ok(()))
+            detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(()))
                 .unwrap()
                 .unread,
             1

@@ -590,3 +590,90 @@ fn rules_for_a_nested_path() {
     .unwrap();
     assert_eq!(answer["paths"][0]["layer"]["name"], "tooling");
 }
+
+/// Review of #1634: eligibility is the proof's alone (decision 9). The root's legacy member
+/// patterns match `tools/inner`, but its `exclude = ["tools"]` leaves every descendant of
+/// `tools` to the resolver, which proves `tools/inner` as a nested root. It is a nested app,
+/// so neither it nor the npm package under it counts among the root scope's apps.
+#[test]
+fn the_proof_decides_eligibility_over_the_legacy_member_patterns() {
+    let root = package(
+        "outer",
+        "[workspace]\nmembers = [\"tools/*\"]\nexclude = [\"tools\"]\n",
+    );
+    let inner = package("inner", "[workspace]\n");
+    let shot = snapshot(&[
+        ("Cargo.toml", &root),
+        ("src/main.rs", "fn main() {}\n"),
+        ("tools/inner/Cargo.toml", &inner),
+        ("tools/inner/src/main.rs", "fn main() {}\n"),
+        ("tools/inner/web/package.json", "{\"name\":\"web\"}\n"),
+        ("tools/inner/web/app.js", "function app() {}\n"),
+    ]);
+    let (data, layers) = evaluated(ALL, &shot);
+    assert_eq!(
+        apps(&data),
+        [
+            app("outer", "Cargo.toml"),
+            app("inner", "tools/inner/Cargo.toml")
+        ]
+    );
+    assert_eq!(
+        layer(&layers, "tools/inner/src/main.rs"),
+        Some("tools/inner")
+    );
+    assert_eq!(
+        layer(&layers, "tools/inner/web/app.js"),
+        Some("tools/inner")
+    );
+}
+
+/// Review of #1634: absorption is decided outside in (decision 11). Once `inner` is a nested
+/// app, it alone governs `inner/deep`, so root patterns that would tie on
+/// `inner/deep/Cargo.toml` are never matched there: check and `rules for` both answer.
+#[test]
+fn root_patterns_never_judge_a_manifest_a_nested_app_governs() {
+    let shot = nested_in_nested();
+    let text = "version = 1\n[layers.a]\norder = 1\npaths = [\"inner/deep/**\"]\n[layers.b]\norder = 2\npaths = [\"**/deep/Cargo.toml\"]\n[layers.top]\norder = 3\npaths = [\"src/**\"]\n";
+    let (data, layers) = evaluated(text, &shot);
+    assert_eq!(
+        apps(&data),
+        [
+            app("outer", "Cargo.toml"),
+            app("inner", "inner/Cargo.toml"),
+            app("deep", "inner/deep/Cargo.toml"),
+        ]
+    );
+    assert_eq!(layer(&layers, "inner/deep/src/lib.rs"), Some("inner/deep"));
+    let manifests = shot.manifests.clone();
+    let facts = [PathFacts {
+        path: "inner/deep/src/lib.rs".into(),
+        stored: None,
+    }];
+    let answer = rules_for(&parse(text).unwrap(), &facts, &manifests, &mut || Ok(())).unwrap();
+    assert_eq!(answer["paths"][0]["layer"]["name"], "inner/deep");
+}
+
+/// Review of #1634: `rules for` rejects a root layer named like a nested app's implicit layer
+/// with the same located `ambiguity` error as the check.
+#[test]
+fn rules_for_rejects_a_root_layer_named_like_an_implicit_layer() {
+    let outer = package("outer", "");
+    let inner = package("inner", "[workspace]\n");
+    let files = [
+        ("Cargo.toml", outer.as_str()),
+        ("inner/Cargo.toml", inner.as_str()),
+    ];
+    let manifests = manifests("set", &files);
+    let facts = [PathFacts {
+        path: "inner/src/main.rs".into(),
+        stored: None,
+    }];
+    let text = format!("{ALL}[layers.inner]\norder = 2\npaths = [\"srv/**\"]\n");
+    let error = rules_for(&parse(&text).unwrap(), &facts, &manifests, &mut || Ok(()))
+        .err()
+        .unwrap();
+    let d = diagnostic(&error).unwrap();
+    assert_eq!(d["kind"], "ambiguity");
+    assert_eq!(d["line"], 5);
+}

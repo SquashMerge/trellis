@@ -105,4 +105,10 @@ No shape changes. `apps[]` of the check, the Architecture summary and
 `trellis_workspace_describe` gain one entry per nested app, in manifest-path order with the
 other detected apps. Instances inside it carry its layer name and count under it.
 `trellis_rules_for` answers a path under a nested root with that app and layer, still
-without a whole-checkout projection. `toolVersion` is unchanged.
+without a whole-checkout projection. Besides each asked path's stored role (#1376), it reads
+the head's retained `Cargo.toml` files, charged by their stored length against the
+architecture read's bound before they are loaded, and decides absorption from them as the
+check does; a root layer named like an implicit layer is the check's located `ambiguity`
+error. For a nested path, `references` lists only its implicit layer, the one layer of its
+scope, and `access` lists only the root rules that protect a layer. `toolVersion` is
+unchanged.

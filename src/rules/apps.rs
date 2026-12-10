@@ -37,20 +37,12 @@ pub(crate) fn prompt_apps(
     candidates: &crate::apps::Candidates,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<Value>> {
-    let hidden = match config {
-        Some(config) => {
-            let paths: Vec<&str> = candidates
-                .manifests
-                .iter()
-                .map(|(path, _)| path.as_str())
-                .collect();
-            hidden_layer_paths(config, &paths, check)?
-        }
-        None => BTreeSet::new(),
-    };
     let authored = config.map(Config::authored_apps).unwrap_or_default();
     let roots = authored_roots(&authored);
-    let detected = crate::apps::detect(candidates, &hidden, &roots, check)?.apps;
+    let detected = match config {
+        Some(config) => detect_under(config, candidates, &roots, check)?.apps,
+        None => unruled_apps(candidates, check)?,
+    };
     Ok(crate::apps::effective(authored, detected)
         .into_iter()
         .map(|app| {
@@ -138,6 +130,7 @@ pub(crate) fn path_apps(
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
     let mut out = serde_json::Map::new();
+    let scope = config.map(|config| AppScope::new(config, apps));
     for module in references.data["modules"]
         .as_array()
         .context("store_unavailable: reference modules absent")?
@@ -146,10 +139,8 @@ pub(crate) fn path_apps(
         let path = module["identity"]["path"]
             .as_str()
             .context("store_unavailable: module path absent")?;
-        let app = match config {
-            Some(config) => {
-                AppScope::new(config, apps).file(path, layers.get(path).copied().flatten())
-            }
+        let app = match &scope {
+            Some(scope) => scope.file(path, layers.get(path).copied().flatten()),
             None => crate::apps::containing(apps, path),
         };
         out.insert(
@@ -166,7 +157,36 @@ pub(crate) fn unruled_apps(
     candidates: &crate::apps::Candidates,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<crate::apps::App>> {
-    Ok(crate::apps::detect(candidates, &BTreeSet::new(), &[], check)?.apps)
+    Ok(crate::apps::detect(candidates, &mut |_, _| Ok(false), &[], check)?.apps)
+}
+
+/// The apps `config` detects among `candidates` (#783, #1569): the nested app candidates it
+/// does not absorb, decided outside in, and every other manifest that is not in a nested app
+/// and that no hidden layer selects. The root file's patterns are matched, lazily and
+/// charged, only against the manifests it governs.
+pub(super) fn detect_under(
+    config: &Config,
+    candidates: &crate::apps::Candidates,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<crate::apps::Detected> {
+    let mut work = Work::new(work::rules_limit(candidates.manifests.len(), 0));
+    let patterns: usize = config
+        .layers
+        .values()
+        .map(|layer| layer.patterns.len())
+        .sum();
+    let mut matcher = LayerMatcher::new(config);
+    let mut hidden = |path: &str, check: &mut dyn FnMut() -> Result<()>| -> Result<bool> {
+        ensure!(
+            work.charge(patterns),
+            "bounded_work: layer assignment pattern budget"
+        );
+        let mut check = check;
+        let layer = matcher.select(path, &mut work, &mut check)?;
+        Ok(layer.is_some_and(|layer| hidden_layer(config, layer)))
+    };
+    crate::apps::detect(candidates, &mut hidden, authored, check)
 }
 
 /// Every root of the `authored` apps: an authored root at or above a nested app candidate
@@ -395,28 +415,52 @@ impl<'a> LayerMatcher<'a> {
 pub(crate) struct AppScope<'a> {
     config: &'a Config,
     apps: &'a [crate::apps::App],
+    index: std::borrow::Cow<'a, AppIndex>,
+}
+
+/// What [`AppScope`] looks up in an app inventory, built once per inventory (#1569).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AppIndex {
     /// The apps of the rules file's own scope: every app but the nested ones.
     own: Vec<usize>,
     /// Each nested app by its root, its implicit layer's name.
-    nested: BTreeMap<&'a str, usize>,
+    nested: BTreeMap<String, usize>,
 }
-impl<'a> AppScope<'a> {
-    pub(crate) fn new(config: &'a Config, apps: &'a [crate::apps::App]) -> Self {
-        let mut own = Vec::new();
-        let mut nested = BTreeMap::new();
-        for (index, app) in apps.iter().enumerate() {
+
+impl AppIndex {
+    pub(crate) fn new(apps: &[crate::apps::App]) -> Self {
+        let mut index = Self::default();
+        for (at, app) in apps.iter().enumerate() {
             match app.nested_root() {
                 Some(root) => {
-                    nested.insert(root, index);
+                    index.nested.insert(root.to_owned(), at);
                 }
-                None => own.push(index),
+                None => index.own.push(at),
             }
         }
+        index
+    }
+}
+
+impl<'a> AppScope<'a> {
+    pub(crate) fn new(config: &'a Config, apps: &'a [crate::apps::App]) -> Self {
         Self {
             config,
             apps,
-            own,
-            nested,
+            index: std::borrow::Cow::Owned(AppIndex::new(apps)),
+        }
+    }
+
+    /// The scope over an inventory whose `index` is already built.
+    pub(crate) fn indexed(
+        config: &'a Config,
+        apps: &'a [crate::apps::App],
+        index: &'a AppIndex,
+    ) -> Self {
+        Self {
+            config,
+            apps,
+            index: std::borrow::Cow::Borrowed(index),
         }
     }
 
@@ -427,7 +471,8 @@ impl<'a> AppScope<'a> {
 
     /// The first app of the rules file's own scope named `name`.
     fn own_index(&self, name: &str) -> Option<usize> {
-        self.own
+        self.index
+            .own
             .iter()
             .copied()
             .find(|&index| self.apps[index].name == name)
@@ -436,10 +481,10 @@ impl<'a> AppScope<'a> {
     /// The nested app whose implicit layer is `name` (#1569). A layer the rules file
     /// declares is never one: a root-file layer of that name is an `ambiguity` error.
     fn implicit(&self, name: &str) -> Option<usize> {
-        if self.nested.is_empty() || self.config.layers.contains_key(name) {
+        if self.index.nested.is_empty() || self.config.layers.contains_key(name) {
             return None;
         }
-        self.nested.get(name).copied()
+        self.index.nested.get(name).copied()
     }
 
     /// Whether `name` is a nested app's implicit layer (#1569): its files are another
@@ -460,7 +505,7 @@ impl<'a> AppScope<'a> {
         if layer.order.is_some() {
             return match &layer.app {
                 Some((app, _)) => self.own_index(app).into_iter().collect(),
-                None if self.own.len() == 1 => BTreeSet::from([self.own[0]]),
+                None if self.index.own.len() == 1 => BTreeSet::from([self.index.own[0]]),
                 None => BTreeSet::new(),
             };
         }
@@ -469,7 +514,7 @@ impl<'a> AppScope<'a> {
                 .iter()
                 .filter_map(|(app, _)| self.own_index(app))
                 .collect(),
-            None => self.own.iter().copied().collect(),
+            None => self.index.own.iter().copied().collect(),
         }
     }
 
@@ -488,7 +533,7 @@ impl<'a> AppScope<'a> {
         if self.implicit(a).is_some() || self.implicit(b).is_some() {
             return false;
         }
-        self.own.len() < 2 || !self.layer(a).is_disjoint(&self.layer(b))
+        self.index.own.len() < 2 || !self.layer(a).is_disjoint(&self.layer(b))
     }
 
     /// A reference from layer `a` into layer `b` of an app it shares none with (#1131):
@@ -584,6 +629,8 @@ pub(crate) struct AppAssignment<'a> {
     config: Option<&'a Config>,
     apps: Vec<crate::apps::App>,
     layers: BTreeMap<String, Option<String>>,
+    /// The inventory's lookups, built once for every file and row it assigns.
+    index: AppIndex,
 }
 
 impl<'a> AppAssignment<'a> {
@@ -599,6 +646,7 @@ impl<'a> AppAssignment<'a> {
             .collect();
         Self {
             config,
+            index: AppIndex::new(&apps),
             apps,
             layers,
         }
@@ -612,6 +660,7 @@ impl<'a> AppAssignment<'a> {
     ) -> Self {
         Self {
             config,
+            index: AppIndex::new(&apps),
             apps,
             layers,
         }
@@ -643,6 +692,7 @@ impl<'a> AppAssignment<'a> {
         }
         Ok(Self {
             config: Some(config),
+            index: AppIndex::new(&apps),
             apps,
             layers,
         })
@@ -660,7 +710,9 @@ impl<'a> AppAssignment<'a> {
     /// The index of the app `path` belongs to; `None` is no app.
     pub(crate) fn file(&self, path: &str) -> Option<usize> {
         match self.config {
-            Some(config) => AppScope::new(config, &self.apps).file(path, self.layer(path)),
+            Some(config) => {
+                AppScope::indexed(config, &self.apps, &self.index).file(path, self.layer(path))
+            }
             None => crate::apps::containing(&self.apps, path),
         }
     }
@@ -677,7 +729,7 @@ impl<'a> AppAssignment<'a> {
     /// The one app a rule row counts under (#784), as `apps[].counts` counts it.
     pub(crate) fn bucket(&self, row: &Value) -> Option<usize> {
         let config = self.config?;
-        AppScope::new(config, &self.apps).bucket_with(|path| self.layer(path), row)
+        AppScope::indexed(config, &self.apps, &self.index).bucket_with(|path| self.layer(path), row)
     }
 
     /// The apps an `app` argument names (#851): every app whose name or manifest path is
@@ -750,7 +802,7 @@ pub(super) fn validate_apps(config: &Config, apps: &[crate::apps::App]) -> Resul
 
 /// A layer the rules file declares with the name of a nested app's implicit layer (#1569) is
 /// a located `ambiguity` error: results name a layer by its name.
-fn validate_implicit_layers(config: &Config, apps: &[crate::apps::App]) -> Result<()> {
+pub(super) fn validate_implicit_layers(config: &Config, apps: &[crate::apps::App]) -> Result<()> {
     for app in apps {
         let Some(root) = app.nested_root() else {
             continue;

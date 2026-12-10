@@ -3,8 +3,7 @@
 use super::{
     Config, DocumentEvaluation, ExceptionKind, ExternalSelector, RulesBase, Targets,
     apps::{
-        AppScope, LayerMatcher, Scopes, authored_roots, effective_apps, hidden_layer_paths,
-        validate_apps,
+        AppScope, LayerMatcher, Scopes, authored_roots, detect_under, effective_apps, validate_apps,
     },
     declarations::package_closure,
     error, glob_matches,
@@ -414,15 +413,10 @@ fn prepare_with_workers(
             .collect();
         let candidates =
             crate::apps::candidates(&snapshot.manifests, &document_paths, &mut work, check)?;
-        let manifest_paths: Vec<&str> = candidates
-            .manifests
-            .iter()
-            .map(|(path, _)| path.as_str())
-            .collect();
-        let hidden = hidden_layer_paths(config, &manifest_paths, check)?;
+        // #1569: absorption and hidden manifests are decided outside in, so the root file's
+        // patterns never judge a manifest a nested app governs.
         let authored = config.authored_apps();
-        let detected =
-            crate::apps::detect(&candidates, &hidden, &authored_roots(&authored), check)?;
+        let detected = detect_under(config, &candidates, &authored_roots(&authored), check)?;
         (
             effective_apps(config, detected.apps, &document_paths)?,
             detected.unread,

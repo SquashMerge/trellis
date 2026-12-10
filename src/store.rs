@@ -2262,7 +2262,8 @@ impl EvidenceResponse {
             return Err(failure);
         }
         // Retained manifests belong to this selected row and this admitted transaction.
-        let (manifests, root_tsconfig) = self.retained_manifests(&selected.key, &mut *check)?;
+        let (manifests, root_tsconfig) =
+            self.retained_manifests(&selected.key, &|_| true, &mut *check)?;
         // Every fallible step is done: only now are kept documents taken, so a read that
         // stops or fails anywhere leaves them where they were (#1315). The rest of the kept
         // set is superseded by this read.
@@ -2352,12 +2353,14 @@ impl EvidenceResponse {
     }
 
     /// The retained build manifests and root TypeScript config of the selected native revision
-    /// `key`, read in this admitted transaction. Their stored bytes were charged with the
-    /// documents; source bytes are charged before hex decoding.
+    /// `key` whose paths `keep` accepts, read in this admitted transaction. The caller has
+    /// charged their stored bytes; source bytes are checked before hex decoding, and an input
+    /// `keep` refuses is never decoded.
     #[allow(clippy::type_complexity)]
     fn retained_manifests(
         &self,
         key: &str,
+        keep: &dyn Fn(&str) -> bool,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<(
         BTreeMap<String, crate::architecture_inputs::ManifestInput>,
@@ -2411,6 +2414,9 @@ impl EvidenceResponse {
                 | "settings.gradle.kts" => "Java build",
                 _ => continue,
             };
+            if !keep(path) {
+                continue;
+            }
             selected_ensure!(
                 !manifests.contains_key(path),
                 "incompatible_index: duplicate retained {} manifest",
@@ -2448,7 +2454,10 @@ impl EvidenceResponse {
                 },
             );
         }
-        for path in ["Cargo.toml", "package.json"] {
+        for path in ["Cargo.toml", "package.json"]
+            .into_iter()
+            .filter(|path| keep(path))
+        {
             let label = if path == "Cargo.toml" {
                 "Cargo"
             } else {
@@ -2511,7 +2520,7 @@ impl EvidenceResponse {
             ]
             .iter()
             .any(|suffix| path.ends_with(suffix));
-            if !nested && !matches!(path, "tsconfig.json" | "jsconfig.json") {
+            if (!nested && !matches!(path, "tsconfig.json" | "jsconfig.json")) || !keep(path) {
                 continue;
             }
             let (bytes, byte_length) = match (kind.as_deref(), bytes, byte_length) {
@@ -2567,14 +2576,31 @@ impl EvidenceResponse {
         Ok((manifests, root_tsconfig))
     }
 
-    /// The retained build manifests of the admitted head, for `rules_for` (#1569): which
-    /// nested Cargo workspaces are apps, with no snapshot or projection.
+    /// The retained `Cargo.toml` files of the admitted head, for `rules_for` (#1569): which
+    /// nested Cargo workspaces are apps, with no snapshot or projection. The two retained
+    /// inputs are charged by their stored length against the architecture read's bound
+    /// before either is loaded, and no other manifest is decoded.
     pub(crate) fn head_manifests(
         &self,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
         let selected = self.selected(None)?;
-        let (manifests, _) = self.retained_manifests(&selected.key, check)?;
+        check()?;
+        let (dependencies, config): (i64, i64) = self.db.query_row(
+            "SELECT length(CAST(retained_dependencies AS BLOB)),length(CAST(retained_config AS BLOB)) FROM native_revisions WHERE id=?1",
+            [&selected.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let stored = u64::try_from(dependencies)
+            .ok()
+            .zip(u64::try_from(config).ok())
+            .map(|(a, b)| a.saturating_add(b))
+            .context(SelectedIntegrity(
+                "incompatible_index: invalid retained input length".into(),
+            ))?;
+        ArchitectureByteLimits::current().check_stored(stored)?;
+        let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
+        let (manifests, _) = self.retained_manifests(&selected.key, &cargo, check)?;
         Ok(manifests.into_values().collect())
     }
 

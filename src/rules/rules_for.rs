@@ -5,7 +5,7 @@
 use super::{
     Config, ExceptionKind, ExternalSelector,
     access::AccessSelector,
-    apps::{AppScope, LayerMatcher, authored_roots, hidden_layer_paths},
+    apps::{AppScope, LayerMatcher, authored_roots, detect_under, validate_implicit_layers},
     diagnostic,
     evaluate::layer_verdict,
     glob_matches,
@@ -104,12 +104,19 @@ fn named_apps(config: &Config) -> Vec<crate::apps::App> {
 
 /// The nested apps of the head's `manifests` (#1569), absorbed as `rules check` absorbs them:
 /// the candidates the Cargo proof model proves, less those a hidden layer or an authored
-/// root of `config` absorbs. It reads manifests only, with no projection.
+/// root of `config` absorbs, decided outside in as `rules check` decides them. It reads the
+/// head's `Cargo.toml` files only, with no projection.
 fn nested_apps(
     config: &Config,
     manifests: &[ManifestInput],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<crate::apps::App>> {
+    let manifests: Vec<ManifestInput> = manifests
+        .iter()
+        .filter(|manifest| manifest.path == "Cargo.toml" || manifest.path.ends_with("/Cargo.toml"))
+        .cloned()
+        .collect();
+    let manifests = manifests.as_slice();
     let mut bytes = 0usize;
     for manifest in manifests {
         check()?;
@@ -120,14 +127,8 @@ fn nested_apps(
     if candidates.nested.is_empty() {
         return Ok(Vec::new());
     }
-    let paths: Vec<&str> = candidates
-        .nested
-        .iter()
-        .map(|candidate| candidates.manifests[candidate.manifest].0.as_str())
-        .collect();
-    let hidden = hidden_layer_paths(config, &paths, check)?;
     let authored = config.authored_apps();
-    let detected = crate::apps::detect(&candidates, &hidden, &authored_roots(&authored), check)?;
+    let detected = detect_under(config, &candidates, &authored_roots(&authored), check)?;
     Ok(detected.apps.into_iter().filter(|app| app.nested).collect())
 }
 
@@ -166,6 +167,8 @@ pub(crate) fn rules_for(
     );
     let mut apps = named_apps(config);
     apps.extend(nested_apps(config, manifests, check)?);
+    // #1569: a root layer named like an implicit layer fails here as it fails the check.
+    validate_implicit_layers(config, &apps)?;
     let scope = AppScope::new(config, &apps);
     let mut matcher = LayerMatcher::scoped(config, &apps);
     let mut answers = Vec::with_capacity(paths.len());

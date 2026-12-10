@@ -352,7 +352,7 @@ fn a_captured_mimir_layout_reaches_core_app_candidates_as_three_apps() {
         !outcomes.contains_key("docs/pyproject.toml"),
         "{outcomes:?}"
     );
-    let detected = crate::apps::detect(&found, &Default::default(), &[], &mut || Ok(())).unwrap();
+    let detected = crate::apps::detect(&found, &mut |_, _| Ok(false), &[], &mut || Ok(())).unwrap();
     let apps: Vec<(&str, crate::apps::AppKind, &str)> = detected
         .apps
         .iter()
@@ -445,7 +445,7 @@ fn captured_maven_and_gradle_multi_module_builds_reach_core_as_runnable_modules(
             "{not_app}: {outcomes:?}"
         );
     }
-    let detected = crate::apps::detect(&found, &Default::default(), &[], &mut || Ok(())).unwrap();
+    let detected = crate::apps::detect(&found, &mut |_, _| Ok(false), &[], &mut || Ok(())).unwrap();
     let apps: Vec<(&str, crate::apps::AppKind, &str, &[String])> = detected
         .apps
         .iter()
@@ -741,4 +741,74 @@ fn a_nested_app_serves_an_interface_pair_and_its_endpoints() {
     )
     .unwrap();
     assert_eq!(answer["paths"][0]["layer"]["name"], "inner");
+}
+
+/// Review of #1634: `rules for` reads the head's retained inputs only after their stored
+/// length passes the architecture read's bound, and decodes only `Cargo.toml` files.
+#[test]
+fn head_manifests_are_bounded_before_they_are_read_and_cargo_only() {
+    let (_state, _root, store) = published(true);
+    let response = store.evidence_response().unwrap();
+    let manifests = response.head_manifests(&mut || Ok(())).unwrap();
+    let paths: Vec<&str> = manifests.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "Cargo.toml",
+            "crates/alpha/Cargo.toml",
+            "tools/loose/Cargo.toml"
+        ]
+    );
+    let _limits =
+        crate::store::ArchitectureByteLimits::set_for_tests(crate::store::ArchitectureByteLimits {
+            document: 1024,
+            stored: 16,
+        });
+    let error = response.head_manifests(&mut || Ok(())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("bounded_work: architecture stored total"),
+        "{error:#}"
+    );
+}
+
+/// Review of #1634: keeping an app's rows checks every row against the assignment's shared
+/// index, so a stop during a long list stops the read.
+#[test]
+fn rows_kept_for_an_app_are_checked_one_by_one() {
+    let config =
+        crate::rules::parse("version = 1\n[layers.a]\norder = 1\npaths = [\"a/**\"]\n").unwrap();
+    let apps = vec![crate::apps::App::detected(
+        "x".into(),
+        crate::apps::AppKind::Cargo,
+        "a/Cargo.toml",
+        Vec::new(),
+    )];
+    let layers = BTreeMap::from([("a/x.rs".to_owned(), Some("a".to_owned()))]);
+    let assignment = crate::rules::AppAssignment::of(Some(&config), apps, layers);
+    let row = serde_json::json!({"rule":"$layers","sourceLayer":"a","destinationLayer":"a",
+        "target":{"path":"a/x.rs"}});
+    let payload = || {
+        serde_json::json!({"instances":[row.clone(), row.clone(), row.clone()],"testOnly":[],
+            "unassigned":[{"path":"a/x.rs"}]})
+    };
+    let named = BTreeSet::from([0]);
+    let mut checks = 0;
+    let mut kept = payload();
+    EvidenceResponse::check_rows_in(&mut kept, &assignment, &named, &mut || {
+        checks += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(kept["instances"].as_array().unwrap().len(), 3);
+    assert_eq!(kept["unassigned"].as_array().unwrap().len(), 1);
+    assert!(checks >= 4, "{checks}");
+    let mut calls = 0;
+    let stopped = EvidenceResponse::check_rows_in(&mut payload(), &assignment, &named, &mut || {
+        calls += 1;
+        anyhow::ensure!(calls < 2, "deadline_exceeded: stop");
+        Ok(())
+    });
+    assert!(stopped.is_err());
 }
