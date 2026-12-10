@@ -222,9 +222,8 @@ pub trait GraphSource {
     }
 }
 
-pub(crate) type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
-pub(crate) type IncomingVisitor<'a> =
-    dyn FnMut(&mut dyn GraphSource, &IncomingSite) -> Result<()> + 'a;
+pub type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
+pub type IncomingVisitor<'a> = dyn FnMut(&mut dyn GraphSource, &IncomingSite) -> Result<()> + 'a;
 
 /// One admitted name match of a caller traversal, with its stored identity and only its own
 /// call's producer evidence (#1617). The site's document is read in full only when the call
