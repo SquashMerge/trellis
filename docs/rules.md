@@ -1491,6 +1491,9 @@ Malformed config fails all three atomically with a located error.
 
 `trellis_rules_explain` filters the same evaluated instances by exact rule/target
 and, for `$layers` or `$external`, the actual native/external destination identity; it does not interpret a rule a second way.
+
+*Proposed amendment: [#990: group explain references by declaration](amendments/mcp-readonly-pilot-contract/990-explain-group-by-declaration.md).*
+
 `trellis rules check --format json` uses that same daemon evaluator. Unexcepted
 production deviations fail the command; unknown-only evaluation succeeds.
 Parser and operational failures retain ordinary nonzero error exits, not an

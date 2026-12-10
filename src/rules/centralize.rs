@@ -285,6 +285,7 @@ fn evidence(module: &Value, site: &Site<'_>) -> Value {
 /// What resource evaluation reads besides the rules: each file's module and layer, by path,
 /// computed once and charged.
 struct Files<'a, 'b> {
+    evidence_limit: usize,
     config: &'a Config,
     base: &'b RulesBase,
     matcher: LayerMatcher<'a>,
@@ -403,6 +404,7 @@ pub(super) fn evaluate(
     config: &Config,
     base: &RulesBase,
     interfaces: &Extraction,
+    complete_evidence: bool,
     filter: &[GlobSet],
     instances: &mut Vec<Value>,
     test_only: &mut Vec<Value>,
@@ -450,6 +452,11 @@ pub(super) fn evaluate(
         BUDGET
     );
     let mut files = Files {
+        evidence_limit: if complete_evidence {
+            usize::MAX
+        } else {
+            EVIDENCE
+        },
         config,
         base,
         matcher: LayerMatcher::new(config),
@@ -571,10 +578,10 @@ fn row(
 ) -> Result<Value> {
     let layer = files.layer(path, work, check)?;
     let module = files.module(path)?;
-    ensure!(work.charge(found.len().min(EVIDENCE)), BUDGET);
+    ensure!(work.charge(found.len().min(files.evidence_limit)), BUDGET);
     let evidence: Vec<Value> = found
         .iter()
-        .take(EVIDENCE)
+        .take(files.evidence_limit)
         .map(|site| evidence(module, site))
         .collect();
     let unresolved: Vec<&str> = if test { vec!["test_only"] } else { vec![] };

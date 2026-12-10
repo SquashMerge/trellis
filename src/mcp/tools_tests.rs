@@ -42,6 +42,38 @@ fn good(name: &str) -> Value {
 fn check(name: &str, v: &Value, code: &str) {
     assert_eq!(validate(name, Some(v)), Err(code), "{name} {v}");
 }
+
+#[test]
+fn rules_explain_declaration_grouping_is_opt_in_and_closed() {
+    let name = "trellis_rules_explain";
+    let mut args = good(name);
+    assert!(validate(name, Some(&args)).is_ok());
+    args["groupBy"] = json!("declaration");
+    assert!(validate(name, Some(&args)).is_ok());
+    for invalid in [
+        json!("file"),
+        json!("directory"),
+        json!("package"),
+        json!(""),
+        json!(null),
+        json!(1),
+    ] {
+        args["groupBy"] = invalid;
+        assert!(validate(name, Some(&args)).is_err(), "{args}");
+    }
+    let entry = super::super::architecture::entries()
+        .into_iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap();
+    assert_eq!(
+        entry["inputSchema"]["properties"]["groupBy"]["enum"],
+        json!(["declaration"])
+    );
+    assert_eq!(
+        entry["outputSchema"]["$defs"]["RuleInstance"]["properties"]["declarationGroups"],
+        json!({"$ref":"#/$defs/DeclarationGroups"})
+    );
+}
 /// #769: every accepted field of every tool has its own static message, short enough
 /// for the 512-byte summary, and a bad value of it names it. Graph bounds name the
 /// constants they check. Other codes keep their generic message.
@@ -505,7 +537,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":51,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":52,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},

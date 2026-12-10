@@ -94,7 +94,7 @@ test("the opt-in fifteen-tool order and describe version are explicit", () => {
     "trellis_rules_for",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 51);
+  assert.equal(describe.toolVersion.const, 52);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);

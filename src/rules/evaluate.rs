@@ -315,7 +315,7 @@ pub fn project_for_rules(
         .into_iter()
         .collect();
     let within = configs.iter().any(|config| config.has_within());
-    if !within && selections.is_empty() {
+    if !within && selections.is_empty() && sample_limit != crate::references::COMPLETE_EVIDENCE {
         return crate::references::project_where(
             snapshot,
             paths,
@@ -594,6 +594,7 @@ pub(crate) fn evaluate_prepared<'a>(
             config,
             base,
             interfaces,
+            refs.complete_evidence,
             &filter,
             &mut instances,
             &mut test_only,
