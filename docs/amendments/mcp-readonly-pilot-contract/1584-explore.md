@@ -270,7 +270,8 @@ catalog; with `--full-output-schemas` it is at most 8,192 bytes (6,166 at this w
 While a call waits for the owner's core, a head that moves past its admitted read is
 admitted again rather than followed: a call pinned by `expectedBasis` to the old head then
 fails `revision_conflict`, and an unpinned call's `building` carries the basis of the head
-it was admitted at.
+it was admitted at. This holds until the call's deadline: the final answer reserve shortens
+only the wait for the owner, never the re-admission.
 
 A published core whose owner kept no app part (#1562: a failure the owner does not
 keep) gets its app part computed at first use from that core, as ordinary reads do, rather

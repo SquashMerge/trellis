@@ -13526,7 +13526,7 @@ async fn a_read_waits_again_when_the_head_moves_during_its_wait() {
 /// head moves from A to B while explore waits for A's core, it is admitted again at B rather
 /// than following B's build with A's basis. Pinned to A, it then fails `revision_conflict`;
 /// unpinned, it answers B's `building` with B's basis.
-async fn explore_wait_readmits_when_the_head_moves(pinned: bool) {
+async fn explore_wait_readmits_when_the_head_moves(pinned: bool, elapsed: Duration) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use trellis::daemon::registry::CheckoutRegistry;
     let temp = tempfile::tempdir().unwrap();
@@ -13620,8 +13620,8 @@ async fn explore_wait_readmits_when_the_head_moves(pinned: bool) {
     explore_waits
         .recv_timeout(trellis::testing::HANG_BACKSTOP)
         .unwrap();
-    // Five seconds of the call's clock are left when the head moves to B.
-    runtime.advance_mcp_clock_for_tests(Duration::from_secs(55));
+    // `elapsed` of the call's 60 seconds have passed when the head moves to B.
+    runtime.advance_mcp_clock_for_tests(elapsed);
     fs::write(identity.root.join("c.js"), "export const c = 2;\n").unwrap();
     let indexing = runtime.clone();
     let root = identity.root.clone();
@@ -13667,12 +13667,24 @@ async fn explore_wait_readmits_when_the_head_moves(pinned: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_pinned_to_a_passed_head_fails_revision_conflict() {
-    explore_wait_readmits_when_the_head_moves(true).await;
+    explore_wait_readmits_when_the_head_moves(true, Duration::from_secs(55)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_unpinned_wait_answers_the_new_heads_building_with_its_basis() {
-    explore_wait_readmits_when_the_head_moves(false).await;
+    explore_wait_readmits_when_the_head_moves(false, Duration::from_secs(55)).await;
+}
+
+/// The head moves inside the final one-second answer reserve, before the real deadline:
+/// the reserve bounds waiting, never re-admission, so the pin is still checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_pinned_head_move_inside_the_answer_reserve_fails_revision_conflict() {
+    explore_wait_readmits_when_the_head_moves(true, Duration::from_millis(59_500)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_unpinned_head_move_inside_the_answer_reserve_answers_with_the_new_basis() {
+    explore_wait_readmits_when_the_head_moves(false, Duration::from_millis(59_500)).await;
 }
 
 /// #1329: outside catch-up, an ordinary head move during a rules check's wait for the owner
