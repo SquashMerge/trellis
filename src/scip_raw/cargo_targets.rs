@@ -1494,21 +1494,32 @@ fn item_refs(
     let depth = branch.map(|(depth, _)| depth);
     let mut modules = FileModules::default();
     let start = branch.map_or_else(Vec::new, |(_, inline)| inline.to_vec());
+    let start_bytes = inline_bytes(&start);
     // (node, inline module path when the node is an item list of the file's module tree,
-    // whether no enclosing inline module's attributes name `path`, so a `cfg_if!` there may
-    // be followed (#1614))
-    let mut pending = vec![(root, Some(start), true)];
-    while let Some((node, inline, proved)) = pending.pop() {
-        if depth.is_some()
-            && inline.is_some()
-            && node.kind() != "expression_statement"
-            && !is_item_list(node, source)
-        {
+    // whether no enclosing inline module's attributes name `path` and the path's
+    // `inline_bytes`, which decide whether a `cfg_if!` there may be followed (#1614))
+    let mut pending = vec![(root, Some(start), true, start_bytes)];
+    while let Some((node, inline, proved, bytes)) = pending.pop() {
+        if depth.is_some() && inline.is_some() && !is_item_list(node, source) {
             modules.uncertain = true;
             return modules;
         }
         let mut cursor = node.walk();
+        let mut children = Vec::new();
         for child in node.named_children(&mut cursor) {
+            if inline.is_some()
+                && child.kind() == "expression_statement"
+                && is_macro_statement(child)
+            {
+                // An item `cfg_if!( ... );` parses as an expression statement: its invocation
+                // stands in this item list (#1614).
+                let mut cursor = child.walk();
+                children.extend(child.named_children(&mut cursor));
+            } else {
+                children.push(child);
+            }
+        }
+        for child in children {
             match child.kind() {
                 "mod_item" => {
                     let Some(name) = child.child_by_field_name("name").and_then(text) else {
@@ -1533,19 +1544,20 @@ fn item_refs(
                             if path.is_some() {
                                 modules.uncertain = true;
                             }
-                            let mut nested = inline.clone();
-                            nested.push(unraw(name).to_owned());
+                            let bytes = bytes + unraw(name).len() + 1;
                             if depth.is_some() {
-                                cfg_if_work(inline_bytes(&nested));
-                                if inline_bytes(&nested) > MAX_CFG_IF_INLINE_BYTES {
+                                if bytes > MAX_CFG_IF_INLINE_BYTES {
                                     modules.uncertain = true;
                                     continue;
                                 }
+                                cfg_if_work(bytes);
                             }
+                            let mut nested = inline.clone();
+                            nested.push(unraw(name).to_owned());
                             let proved = proved && !attributes_name_path(child, &text);
-                            pending.push((body, Some(nested), proved));
+                            pending.push((body, Some(nested), proved, bytes));
                         }
-                        (Some(body), None) => pending.push((body, None, false)),
+                        (Some(body), None) => pending.push((body, None, false, 0)),
                         (None, Some(inline)) => modules.refs.push(match path {
                             Some(path) => ModRef::Path {
                                 inline: inline.clone(),
@@ -1571,7 +1583,8 @@ fn item_refs(
                     let module_level_cfg_if = inline.is_some() && names_cfg_if(child, &text);
                     // Under an inline module whose `path` may be overridden, the conservative
                     // limit stands (#1614).
-                    let followed_cfg_if = module_level_cfg_if && proved;
+                    let followed_cfg_if =
+                        module_level_cfg_if && proved && bytes <= MAX_CFG_IF_INLINE_BYTES;
                     if is_include {
                         if let Some(path) = include_path(child, &text) {
                             modules.refs.push(ModRef::Include(path));
@@ -1595,11 +1608,7 @@ fn item_refs(
                         modules.uncertain = true;
                     }
                 }
-                // An item `cfg_if!( ... );` parses as an expression statement (#1614).
-                "expression_statement" if inline.is_some() && is_macro_statement(child) => {
-                    pending.push((child, inline.clone(), proved))
-                }
-                _ => pending.push((child, None, false)),
+                _ => pending.push((child, None, false, 0)),
             }
         }
     }
@@ -1669,6 +1678,7 @@ fn cfg_if_refs(
     depth: usize,
 ) -> Option<Vec<ModRef>> {
     let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
+    // The caller admits only paths within the cap, so this check is bounded by it too.
     if depth >= MAX_CFG_IF_DEPTH
         || invocation.has_error()
         || inline_bytes(inline) > MAX_CFG_IF_INLINE_BYTES
@@ -2659,6 +2669,32 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             let modules = work(&wide);
             assert!(!modules.uncertain);
             assert_eq!(modules.refs.len(), n + 2);
+        }
+        // Many invocations, statement-form and braced, below an enclosing path over the cap:
+        // each is declined in constant time, never by copying or measuring the path, and the
+        // conservative `mod name;` fallback still applies (#1632 review).
+        for n in [8, 64, 512] {
+            let depth = 200;
+            let invocations: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "cfg_if!(if #[cfg(a)] {{ fn f{i}() {{}} }}); \
+                         cfg_if! {{ if #[cfg(a)] {{ fn g{i}() {{}} }} }} m{i}!(); "
+                    )
+                })
+                .collect();
+            let source = format!(
+                "{}{invocations}{}",
+                "mod m { ".repeat(depth),
+                "} ".repeat(depth)
+            );
+            let modules = work(&source);
+            assert!(!modules.uncertain, "{n}: no module is declared");
+            let with_module = source.replacen("fn f0() {}", "mod late;", 1);
+            assert!(
+                work(&with_module).uncertain,
+                "{n}: a declined `mod late;` stays the limit"
+            );
         }
         // Inline modules nested in a branch: a path over the cap is not followed.
         for (n, name) in [(8, "m"), (64, "m"), (512, "m"), (2, &*"m".repeat(200))] {
