@@ -11,6 +11,361 @@ fn write(root: &std::path::Path, path: &str, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+#[test]
+fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
+    use serde_json::json;
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "src/lib.rs",
+        "pub mod store; pub mod db; pub mod other;\n",
+    );
+    write(
+        root.path(),
+        "src/db.rs",
+        "pub struct Row; pub fn query() {}\n",
+    );
+    write(root.path(), "src/other.rs", "pub fn query() {}\n");
+    let source = format!(
+        "use crate::db::Row;\nstruct Store;\nimpl Store {{\nfn busy() {{\n{}crate::other::query();\n}}\nfn idle() {{ crate::db::query(); }}\n}}\n\
+         struct Other;\nimpl Other {{\nfn idle() {{ crate::db::query(); }}\n}}\n\
+         fn outer() {{\ncrate::db::query();\nfn inner() {{ crate::db::query(); crate::db::query(); }}\n\
+         let _: crate::db::Row;\nlet _f = crate::db::query;\n}}\n",
+        "crate::db::query();\n".repeat(65)
+    );
+    write(root.path(), "src/store.rs", &source);
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.store]\norder=2\npaths=['src/store.rs']\n[layers.db]\norder=1\npaths=['src/db.rs']\n[layers.other]\norder=0\npaths=['src/other.rs']\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    for destination in ["src/db.rs", "src/other.rs"] {
+        let instance = checked["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["rule"] == "$layers"
+                    && row["target"]["path"] == "src/store.rs"
+                    && row["destination"]["path"] == destination
+            })
+            .unwrap();
+        let arguments = json!({"rule":"$layers","target":instance["target"],
+            "destination":instance["destination"]});
+        let default = response
+            .architecture_response("explain", &arguments, &mut || Ok(()))
+            .unwrap();
+        let mut grouped_args = arguments.clone();
+        grouped_args["groupBy"] = json!("declaration");
+        let mut grouped = response
+            .architecture_response("explain", &grouped_args, &mut || Ok(()))
+            .unwrap();
+        let row = &grouped["instances"][0];
+        let summary = &row["declarationGroups"];
+        let groups = summary["groups"].as_array().unwrap();
+        assert_eq!(summary["referenceCount"], row["referenceCount"]);
+        assert_eq!(summary["omittedGroups"], 0);
+        assert_eq!(summary["omittedReferences"], 0);
+        assert!(groups.iter().all(|g| g["destination"] == row["destination"]
+            && g["destinationLayer"] == row["destinationLayer"]));
+        if destination == "src/db.rs" {
+            assert_eq!(row["referenceCount"], 73, "{row}");
+            assert_eq!(
+                row["kindCounts"],
+                json!({"call":70,"type":0,"import":1,"reference":2})
+            );
+            assert_eq!(summary["totalGroups"], 6, "{groups:?}");
+            let named = |name: &str| {
+                groups
+                    .iter()
+                    .filter(|g| g["declaration"]["name"] == name)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(named("busy")[0]["referenceCount"], 65);
+            assert_eq!(named("inner")[0]["referenceCount"], 2);
+            assert_eq!(named("outer")[0]["referenceCount"], 3);
+            let idle = named("idle");
+            assert_eq!(idle.len(), 2);
+            assert_eq!(idle[0]["referenceCount"], 1);
+            assert_eq!(idle[1]["referenceCount"], 1);
+            assert_ne!(
+                idle[0]["declaration"]["syntaxId"],
+                idle[1]["declaration"]["syntaxId"]
+            );
+            assert_ne!(
+                idle[0]["declaration"]["stableLookupKey"],
+                idle[1]["declaration"]["stableLookupKey"]
+            );
+            assert_ne!(
+                idle[0]["declaration"]["lines"],
+                idle[1]["declaration"]["lines"]
+            );
+            let file = groups.iter().find(|g| g["attribution"] == "file").unwrap();
+            assert_eq!(file["referenceCount"], 1);
+            assert_eq!(file["kindCounts"]["import"], 1);
+            let busy = &named("busy")[0]["declaration"];
+            assert_eq!(busy["lines"], json!({"start":4,"end":71}));
+            assert!(busy["qualifiedName"].as_str().unwrap().contains("busy"));
+            assert_eq!(busy["document"]["path"], "src/store.rs");
+        } else {
+            assert_eq!(summary["totalGroups"], 1);
+            assert_eq!(groups[0]["declaration"]["name"], "busy");
+            assert_eq!(groups[0]["referenceCount"], 1);
+        }
+        let mut sampled = grouped.clone();
+        crate::mcp::architecture::sample_evidence(&mut sampled, 1);
+        validate_declaration_group_schema(&sampled["instances"][0]);
+        // Grouping is additional evidence only. The original public sample, verdicts,
+        // counts and selection are byte-for-byte unchanged after standard sampling.
+        grouped.as_object_mut().unwrap().remove("groupBy");
+        grouped.as_object_mut().unwrap().remove("page");
+        grouped["instances"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("declarationGroups");
+        let mut default = default;
+        crate::mcp::architecture::sample_evidence(&mut grouped, 1);
+        crate::mcp::architecture::sample_evidence(&mut default, 1);
+        assert_eq!(grouped, default);
+        let repeated = response
+            .architecture_response("explain", &arguments, &mut || Ok(()))
+            .unwrap();
+        assert!(repeated.get("groupBy").is_none());
+        assert!(repeated["instances"][0].get("declarationGroups").is_none());
+    }
+}
+
+#[test]
+fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
+    assert_declaration_group_package_parity(false);
+    assert_declaration_group_package_parity(true);
+}
+
+fn assert_declaration_group_package_parity(compact: bool) {
+    use crate::mcp::architecture::{self, Paging};
+    use serde_json::json;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+    );
+    for member in ["a", "b"] {
+        write(
+            root.path(),
+            &format!("{member}/Cargo.toml"),
+            &format!(
+                "[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde_json='1'\n"
+            ),
+        );
+        let source: String = (0..23)
+            .map(|i| {
+                format!("pub fn f{i}() {{ serde_json::from_str::<bool>(\"true\").unwrap(); }}\n")
+            })
+            .collect();
+        write(root.path(), &format!("{member}/src/lib.rs"), &source);
+    }
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[external_policy]\ndeny=[{language='rust',package='serde_json',stdlib=false}]\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let instance = checked["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$external"
+                && row["target"]["path"] == "a/src/lib.rs"
+                && row["destination"]["package"] == "serde_json"
+        })
+        .expect("fixture must resolve the external package");
+    // Keep sampled reference evidence small so the default wire page can fit its
+    // package descriptor alongside the rule instance. The source still has >20 groups.
+    const PAGE_SIZE: usize = 5;
+    let mut args = json!({"rule":"$external", "target":instance["target"],
+        "destination":instance["destination"], "limit":PAGE_SIZE, "compact":compact});
+    let explain = |args: &serde_json::Value| {
+        let store_args = architecture::store_arguments("trellis_rules_explain", args);
+        let mut payload = response
+            .architecture_response("explain", &store_args, &mut || Ok(()))
+            .unwrap();
+        let semantic = architecture::uses_semantic_evidence(&payload);
+        architecture::sample_evidence(&mut payload, PAGE_SIZE);
+        let id = json!(1);
+        let result = architecture::capped(
+            &id,
+            "trellis_rules_explain",
+            architecture::envelope_with(&id, payload, semantic),
+            Some(Paging::from_arguments("trellis_rules_explain", Some(args))),
+            true,
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
+    };
+    let mut default = explain(&args);
+    assert!(default["data"]["page"]["nextOffset"].is_null(), "{default}");
+    let witnesses = default["data"]["externalPackages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|package| package["identity"] == instance["destination"])
+        })
+        .and_then(|package| package["evidence"].as_array())
+        .unwrap_or_else(|| panic!("default explain omitted the package descriptor: {default}"));
+    for path in ["a/Cargo.toml", "b/Cargo.toml"] {
+        let witness = witnesses
+            .iter()
+            .find(|row| row["path"] == path)
+            .unwrap_or_else(|| panic!("missing {path} in {witnesses:?}"));
+        for field in ["contentHash", "dependencyHash", "nativeRevisionId"] {
+            assert_eq!(witness.get(field).is_some(), !compact, "{path}: {field}");
+        }
+    }
+    args["groupBy"] = json!("declaration");
+    args["expectedBasis"] = default["evidenceBasis"].clone();
+    let mut names = Vec::new();
+    let mut count = 0;
+    default["data"].as_object_mut().unwrap().remove("page");
+    for offset in (0..23).step_by(PAGE_SIZE) {
+        args["offset"] = json!(offset);
+        let mut page = explain(&args);
+        let end = (offset + PAGE_SIZE).min(23);
+        let size = end - offset;
+        assert_eq!(
+            page["data"]["page"],
+            json!({"offset":offset,"nextOffset":(end < 23).then_some(end),"total":23})
+        );
+        page["data"].as_object_mut().unwrap().remove("page");
+        page["data"].as_object_mut().unwrap().remove("groupBy");
+        let summary = page["data"]["instances"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("declarationGroups")
+            .unwrap();
+        assert_eq!(summary["totalGroups"], 23);
+        let groups = summary["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), size);
+        assert_eq!(summary["omittedGroups"], 23 - size);
+        for group in groups {
+            names.push(group["declaration"]["name"].as_str().unwrap().to_owned());
+            count += group["referenceCount"].as_u64().unwrap();
+        }
+        assert_eq!(page, default, "compact={compact}, offset={offset}");
+    }
+    assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
+    assert_eq!(
+        Some(count),
+        default["data"]["instances"][0]["referenceCount"].as_u64()
+    );
+}
+
+// Exact source selection must not interpret route-directory brackets as globs.
+#[test]
+#[cfg(feature = "test-support")]
+fn declaration_grouping_accepts_bracketed_paths_and_reports_bounded_work() {
+    use serde_json::json;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "web/app/[id]/page.js",
+        "import { query } from '../../db.js';\nexport function page() { query(); query(); }\n",
+    );
+    write(root.path(), "web/db.js", "export function query() {}\n");
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.web]\norder=2\npaths=['web/app/**']\n[layers.db]\norder=1\npaths=['web/db.js']\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let instance = checked["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$layers"
+                && row["target"]["path"] == "web/app/[id]/page.js"
+                && row["destination"]["path"] == "web/db.js"
+        })
+        .expect("fixture must reach the selected rule instance");
+    let args = json!({"rule":"$layers", "target":instance["target"],
+        "destination":instance["destination"], "groupBy":"declaration"});
+    let grouped = response
+        .architecture_response("explain", &args, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(instance["referenceCount"], 1);
+    assert_eq!(
+        grouped["instances"][0]["declarationGroups"]["referenceCount"],
+        instance["referenceCount"]
+    );
+    let _guard = crate::references::set_site_limit_for_tests(0);
+    let error = response
+        .architecture_response("explain", &args, &mut || Ok(()))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("bounded_work"), "{error:#}");
+}
+
+fn validate_declaration_group_schema(row: &serde_json::Value) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let entry = crate::mcp::architecture::entries()
+        .into_iter()
+        .find(|entry| entry["name"] == "trellis_rules_explain")
+        .unwrap();
+    let script = r#"
+const {createRequire} = require('node:module');
+const local = createRequire(process.cwd() + '/tests/mcp/package.json');
+const Ajv = local('ajv/dist/2020.js').default;
+const [defs, row] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const validate = new Ajv({strict:false}).compile({$defs:defs,$ref:'#/$defs/RuleInstance'});
+if (!validate(row)) throw Error(JSON.stringify(validate.errors));
+row.declarationGroups.groups[0].unexpected = true;
+if (validate(row)) throw Error('group schema accepted an unknown field');
+"#;
+    let mut child = Command::new("node")
+        .args(["-e", script])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node is required by tools/verify");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            &serde_json::to_vec(&serde_json::json!([entry["outputSchema"]["$defs"], row])).unwrap(),
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A checkout with a root workspace, a member, and nested and non-member manifests.
 fn published(root_package_json: bool) -> (tempfile::TempDir, tempfile::TempDir, Store) {
     let state = tempfile::tempdir().unwrap();

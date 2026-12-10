@@ -3,7 +3,7 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** code references resolve across the boundary when the outer workspace, or any sibling workspace, declares a dependency on the other, and are judged under the rules as a reference between two apps; with no declared dependency there is no code resolution across ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), item 1)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 7 and 8 this text follows; not built. It builds on the [nested workspace roots amendment](1569-nested-workspace-roots.md) and is ratified separately from it
+- **Ratification:** Ratified by the supervisor on 2026-12-07 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1569 answer 1 of 2026-12-06 (a declared dependency binds across workspaces; none declared, nothing resolves across) and the alias-grouping correction posted on #1589. Text reviewed at 21a3c123 (PR #1591). It builds on the [nested workspace roots amendment](1569-nested-workspace-roots.md).
 - **Amends:** [What a reference means](../../rules.md#what-a-reference-means)
 
 Under [the roots amendment](1569-nested-workspace-roots.md) a `path` dependency binds a
@@ -39,10 +39,12 @@ library root is not owned alone, the name is bound but unproved. A path through 
 unknown. It is never read as an external package (#1265: a path dependency is an in-repo
 crate), and one name bound to two identities is still `rust_dependency_conflict`.
 
-**An existing name is never taken away.** When the name an entry would bind across
-workspaces is already bound in that crate to another target, the entry binds nothing and
-every binding the crate has without it stays as it is. Cargo fails such a crate with
-`E0464`; the crate's other paths keep resolving as before.
+**New names are chosen together, and an existing name is never taken away.** In each crate, every cross-workspace entry is grouped by the name it would bind (its effective extern name: the key of a renamed entry, else the target's crate name) before any of them is bound.
+- If the crate binds that name without these entries (as under the roots amendment, a binary's own library included), that binding stays and the new entries bind nothing. A placeholder created by the same newly admitted entries is not an existing binding.
+- If every new entry for the name reaches the same proved library target, they bind it once.
+- If they reach two or more distinct proved targets, none of them binds, and a path through the name is unknown with `rust_dependency_conflict`.
+
+The result does not depend on the order of entries, manifests or tables. Cargo fails such a crate with `E0464`; the crate's other paths keep resolving as before. An unproved entry behaves as #1265 says.
 
 **No declared dependency, no resolution.** Nothing else binds a name across a workspace
 boundary.
