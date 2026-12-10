@@ -1511,21 +1511,23 @@ fn attribute_role(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<bool> {
     match node.kind() {
         "inner_attribute_item" => Some(true),
         "attribute_item" => Some(false),
-        "line_comment" | "block_comment" => {
-            let text = &source[node.byte_range()];
-            if text.starts_with(b"//!") || text.starts_with(b"/*!") {
-                Some(true)
-            } else if (text.starts_with(b"///") && !text.starts_with(b"////"))
-                || (text.starts_with(b"/**")
-                    && !text.starts_with(b"/***")
-                    && !text.starts_with(b"/**/"))
-            {
-                Some(false)
-            } else {
-                None
-            }
-        }
+        "line_comment" | "block_comment" => doc_comment(&source[node.byte_range()]),
         _ => None,
+    }
+}
+
+/// Whether a comment's text is a doc comment, which rustc turns into an attribute:
+/// `Some(true)` for an inner one (`//!`, `/*!`), `Some(false)` for an outer one (`///`,
+/// `/**`), `None` for a plain comment.
+fn doc_comment(text: &[u8]) -> Option<bool> {
+    if text.starts_with(b"//!") || text.starts_with(b"/*!") {
+        Some(true)
+    } else if (text.starts_with(b"///") && !text.starts_with(b"////"))
+        || (text.starts_with(b"/**") && !text.starts_with(b"/***") && !text.starts_with(b"/**/"))
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1768,7 +1770,7 @@ fn cfg_if_refs(
         .children(&mut cursor)
         .find(|node| node.kind() == "token_tree")?;
     let mut refs = Vec::new();
-    for body in cfg_if_bodies(&group_tokens(arguments), &text)? {
+    for body in cfg_if_bodies(&group_tokens(arguments, &text), &text)? {
         let (open, close) = (body.child(0)?, body.child(body.child_count() - 1)?);
         let branch = std::str::from_utf8(&source[open.end_byte()..close.start_byte()]).ok()?;
         cfg_if_work(branch.len());
@@ -1807,18 +1809,25 @@ fn inline_bytes(inline: &[String]) -> usize {
     inline.iter().map(|name| name.len() + 1).sum()
 }
 
-/// A token group's tokens, without its delimiters and comments.
-fn group_tokens(group: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
+/// A token group's tokens, without its delimiters and plain comments.
+fn group_tokens<'t, 's>(
+    group: tree_sitter::Node<'t>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> Vec<tree_sitter::Node<'t>> {
     let mut cursor = group.walk();
     let children: Vec<_> = group.children(&mut cursor).collect();
     cfg_if_work(children.len());
     let inner = children
         .get(1..children.len().saturating_sub(1))
         .unwrap_or_default();
+    // A doc comment is an attribute token to rustc, so it stays and fails any form it's in.
     inner
         .iter()
         .copied()
-        .filter(|node| !node.kind().ends_with("comment"))
+        .filter(|node| {
+            !node.kind().ends_with("comment")
+                || text(*node).is_some_and(|comment| doc_comment(comment.as_bytes()).is_some())
+        })
         .collect()
 }
 
@@ -1867,7 +1876,7 @@ fn is_cfg_condition<'s>(
     if group.kind() != "token_tree" || group.child(0).and_then(text) != Some("[") {
         return false;
     }
-    match group_tokens(group)[..] {
+    match group_tokens(group, text)[..] {
         [name, predicate] => {
             text(name) == Some("cfg")
                 && predicate.kind() == "token_tree"
@@ -1892,7 +1901,7 @@ fn is_cfg_predicate<'s>(
     // (group, whether it holds a comma list rather than exactly one predicate)
     let mut pending = vec![(group, false)];
     while let Some((group, list)) = pending.pop() {
-        let tokens = group_tokens(group);
+        let tokens = group_tokens(group, text);
         let (mut at, mut count) = (0, 0);
         while at < tokens.len() {
             if count > 0 {
@@ -2158,7 +2167,9 @@ mod oracle_cfg_if {
             close: text(*last, source).to_owned(),
             inner: children[1..children.len() - 1]
                 .iter()
-                .filter(|child| !child.kind().ends_with("comment"))
+                .filter(|child| {
+                    !child.kind().ends_with("comment") || role(**child, source) != Role::Plain
+                })
                 .map(|child| copy(*child, source))
                 .collect(),
             span: (first.end_byte(), last.start_byte()),
@@ -2774,6 +2785,12 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "cfg_if! { if #[cfg(unix)] { mod m { fn f() {} #![allow(dead_code)] mod a; } } }",
             "cfg_if! { if #[cfg(unix)] { mod m { mod a; //! late\n } } }",
             "cfg_if! { if #[cfg(unix)] { mod a; /// dangling\n } }",
+            // A doc comment in the header is an attribute token, not a comment (#1632 review).
+            "cfg_if! { if /*! docs */ #[cfg(unix)] { mod a; } }",
+            "cfg_if! { if #[cfg(//! docs\n unix)] { mod a; } }",
+            "cfg_if! { if #[cfg(unix)] /// docs\n { mod a; } }",
+            "cfg_if! { if #[cfg(all(/** d */ unix))] { mod a; } }",
+            "cfg_if! { if #[/** d */ cfg(unix)] { mod a; } }",
             "cfg_if! { if #[cfg(unix,)] { mod a; } }",
             "cfg_if! { if #[cfg(not())] { mod a; } }",
             "cfg_if! { if #[cfg(not(unix, windows))] { mod a; } }",
@@ -2796,6 +2813,13 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             assert_eq!(of(&found, "src/a.rs"), None, "{lib}");
             assert_eq!(of(&found, "tests/t.rs"), None, "{lib}");
         }
+        // Plain comments anywhere in the header are only comments.
+        let found = cfg_if_targets(
+            "cfg_if! { /* a */ if /* b */ #[/* c */ cfg(all(/* d */ unix, // e\n windows))] \
+             // f\n { mod a; } /**/ else /*** g */ { mod a; } }",
+            &["src/a.rs"],
+        );
+        assert_eq!(of(&found, "src/a.rs"), owned("lib", "src/lib.rs"));
         for lib in [
             "cfg_if! { if #[cfg(unix)] { fn f() {} } else }",
             "cfg_if! { if #[cfg(unix)] { #[path = \"a.rs\"] fn f() {} } }",

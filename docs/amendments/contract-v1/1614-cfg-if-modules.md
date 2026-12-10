@@ -15,7 +15,9 @@ written where an item goes in the file's module tree (at the file's top level, o
 module of it, and not in a block) is read in the `cfg-if` crate's form:
 `if #[cfg(...)] { ... }`, then any number of `else if #[cfg(...)] { ... }`, then an optional
 `else { ... }`, where each predicate is one configuration predicate: `name`,
-`name = "value"`, `all( .. )` or `any( .. )` of a comma list, or `not( .. )` of one. The
+`name = "value"`, `all( .. )` or `any( .. )` of a comma list, or `not( .. )` of one. Plain
+comments in the invocation are skipped; a doc comment is an attribute token there, so it
+fails the form. The
 macro's name is trusted; Trellis does not resolve which macro it names.
 
 - **Items.** Each branch body is parsed on its own as Rust source, with the parser and the
