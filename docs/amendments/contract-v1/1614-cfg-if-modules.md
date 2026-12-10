@@ -3,7 +3,7 @@
 - **Issue:** [#1614](https://github.com/SquashMerge/trellis/issues/1614), from the [#1610](https://github.com/SquashMerge/trellis/issues/1610) investigation (cause C1)
 - **Owner ruling:** owner, 2026-12-08: "Amend contract v1's conservative `cfg_if!` limit: a `mod name;` declared inside a module-level `cfg_if!` is followed as a module of that file, when Trellis proves Cargo targets." Recorded in [#1614](https://github.com/SquashMerge/trellis/issues/1614)
 - **Date:** 2026-12-08
-- **Ratification:** Ratified by the owner's ruling of 2026-12-08
+- **Ratification:** Ratified by the owner's ruling of 2026-12-08; the work bounds added in review (8 KiB per branch, 16 branches per invocation and 16 invocations per document, one authenticated document load as its own advance, one bounded reparse per advance with a deterministic tree-sitter allocation budget, and the 16 MiB shared queue cap) were confirmed by the supervisor on 2026-12-10 as applying the existing Decision 0009 and #394 bounds; text cleared by Prime at 15054322
 - **Amends:** [Cargo target namespaces](../../semantic-evidence/contract-v1.md#cargo-target-namespaces)
 
 This narrows the known conservative limit in "Cargo target namespaces" ("macros are not
