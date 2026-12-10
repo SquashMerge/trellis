@@ -61,6 +61,8 @@ struct Manifest {
 pub struct CargoTargetsBuilder {
     manifests: Vec<Manifest>,
     files: BTreeMap<String, FileModules>,
+    /// Module-level `cfg_if!` invocations whose branches are still to be read (#1614).
+    jobs: Vec<CfgIfJob>,
 }
 
 /// The Cargo target of every Rust document whose target is determined.
@@ -113,6 +115,7 @@ impl CargoTargetsBuilder {
         Self {
             manifests,
             files: BTreeMap::new(),
+            jobs: Vec::new(),
         }
     }
 
@@ -121,20 +124,25 @@ impl CargoTargetsBuilder {
         self.manifests.is_empty()
     }
 
-    /// Records the module references of one captured Rust document.
+    /// Records the module references of one captured Rust document. A module-level `cfg_if!`
+    /// is only queued here: the continuation reads its branches, one reparse an advance
+    /// (#1614, Decision 0009).
     pub fn add_document(&mut self, path: &str, source: &[u8]) {
-        self.record(path, source, cfg_if_refs);
-    }
-
-    /// Records one document, reading a module-level `cfg_if!` with `cfg_if` (#1614).
-    fn record(&mut self, path: &str, source: &[u8], cfg_if: CfgIfReader) {
         if self.is_empty() {
             return;
         }
-        // A source Trellis didn't read (#576) names no modules, but it could declare any.
-        let unread = std::str::from_utf8(source)
-            .is_ok_and(|text| crate::skipped_source::skipped("rust", text).is_some());
-        let modules = (!unread).then(|| module_refs(source, cfg_if)).flatten();
+        let unread = unread_source(source);
+        let mut deferred = Vec::new();
+        let modules = (!unread)
+            .then(|| module_refs(source, &mut CfgIf::Defer(&mut deferred)))
+            .flatten();
+        if modules.is_some() {
+            self.jobs.extend(cfg_if_jobs(path, source, deferred));
+        }
+        self.insert(path, modules, unread);
+    }
+
+    fn insert(&mut self, path: &str, modules: Option<FileModules>, unread: bool) {
         self.files.insert(
             path.to_owned(),
             modules.unwrap_or(FileModules {
@@ -160,11 +168,26 @@ impl CargoTargetsBuilder {
     }
 }
 
+/// Whether a source is a placeholder Trellis didn't read (#576): it names no modules, but it
+/// could declare any.
+fn unread_source(source: &[u8]) -> bool {
+    std::str::from_utf8(source)
+        .is_ok_and(|text| crate::skipped_source::skipped("rust", text).is_some())
+}
+
 #[cfg(test)]
 impl CargoTargetsBuilder {
-    /// Records one document with the oracle's own `cfg_if!` reader, for equivalence tests.
+    /// Records one document with the oracle's own `cfg_if!` reader, read at once, for
+    /// equivalence tests.
     fn add_document_oracle(&mut self, path: &str, source: &[u8]) {
-        self.record(path, source, oracle_cfg_if::read);
+        if self.is_empty() {
+            return;
+        }
+        let unread = unread_source(source);
+        let modules = (!unread)
+            .then(|| module_refs(source, &mut CfgIf::Read(oracle_cfg_if::read)))
+            .flatten();
+        self.insert(path, modules, unread);
     }
 
     /// Original implementation retained only for equivalence tests.
@@ -331,6 +354,8 @@ fn reach<'d>(
 /// Each advance handles one manifest header, inferred document, explicit target, module
 /// vertex, module edge, owner association or final eligibility probe.
 pub(crate) struct CargoTargetsContinuation {
+    /// `cfg_if!` branches still to read, one an advance, before target discovery (#1614).
+    jobs: Vec<CfgIfJob>,
     manifests: Vec<Manifest>,
     /// Each retained manifest by directory, for the workspace search.
     manifest_dirs: BTreeMap<String, usize>,
@@ -361,6 +386,7 @@ pub(crate) struct CargoTargetsContinuation {
 
 #[derive(Clone, Copy)]
 enum CargoPhase {
+    Expand,
     Discover,
     Start,
     Vertex,
@@ -603,6 +629,12 @@ impl CargoTargetsContinuation {
             workspace_steps: 0,
             #[cfg(test)]
             membership_work: 0,
+            phase: if builder.jobs.is_empty() {
+                CargoPhase::Discover
+            } else {
+                CargoPhase::Expand
+            },
+            jobs: builder.jobs,
             manifests: builder.manifests,
             files: builder.files,
             package: 0,
@@ -618,13 +650,18 @@ impl CargoTargetsContinuation {
             owners: BTreeMap::new(),
             output: BTreeMap::new(),
             check: None,
-            phase: CargoPhase::Discover,
         }
     }
 
     /// One unit a call: the step of the current phase. `None` is a yield; `Some` is the result.
     pub(crate) fn advance(&mut self) -> Option<CargoTargets> {
         match self.phase {
+            CargoPhase::Expand => {
+                if !expand_step(&mut self.jobs, &mut self.files) {
+                    self.phase = CargoPhase::Discover;
+                }
+                None
+            }
             CargoPhase::Discover => self.step_discover(),
             CargoPhase::Start => self.step_start(),
             CargoPhase::Vertex if self.edge.is_some() => self.step_edge(),
@@ -1409,13 +1446,100 @@ fn package_targets(
     Some(targets)
 }
 
-/// Reads a module-level `cfg_if!` invocation (#1614): the module references its branches
-/// declare, given the inline module path where it stands and how many `cfg_if!` branches
-/// enclose it, or `None` when it isn't followed.
+/// Reads a module-level `cfg_if!` invocation at once (#1614): the module references its
+/// branches declare, given the inline module path where it stands and how many `cfg_if!`
+/// branches enclose it, or `None` when it isn't followed. Only the test oracle reads at once.
+#[cfg(test)]
 type CfgIfReader = fn(tree_sitter::Node<'_>, &[u8], &[String], usize) -> Option<Vec<ModRef>>;
 
+/// How the module walk takes a module-level `cfg_if!` it may follow (#1614).
+enum CfgIf<'q> {
+    /// Queue its branches, each read later in its own continuation advance.
+    Defer(&'q mut Vec<DeferredCfgIf>),
+    /// Read it at once (the test oracle).
+    #[cfg(test)]
+    Read(CfgIfReader),
+}
+
+/// One module-level `cfg_if!` the walk queued: its branches, and whether its tokens hold a
+/// `mod name;`, which leaves the file uncertain when the invocation isn't followed.
+struct DeferredCfgIf {
+    branches: Vec<CfgIfBranch>,
+    fallback: bool,
+}
+
+/// One `cfg_if!` branch body still to read: its bytes in the document, the inline module path
+/// where its invocation stands, and how many `cfg_if!` levels it is deep.
+#[derive(Debug, Clone)]
+struct CfgIfBranch {
+    start: usize,
+    end: usize,
+    inline: Vec<String>,
+    depth: usize,
+}
+
+/// A document's module-level `cfg_if!` whose branches the continuation reads (#1614): all
+/// its branches, nested ones included, are followed, or none is.
+struct CfgIfJob {
+    path: String,
+    source: std::sync::Arc<[u8]>,
+    pending: Vec<CfgIfBranch>,
+    refs: Vec<ModRef>,
+    fallback: bool,
+}
+
+/// The jobs of a document's queued `cfg_if!` invocations, sharing one copy of its bytes.
+fn cfg_if_jobs(path: &str, source: &[u8], deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
+    if deferred.is_empty() {
+        return Vec::new();
+    }
+    let shared: std::sync::Arc<[u8]> = source.into();
+    deferred
+        .into_iter()
+        .map(|invocation| CfgIfJob {
+            path: path.to_owned(),
+            source: shared.clone(),
+            pending: invocation.branches,
+            refs: Vec::new(),
+            fallback: invocation.fallback,
+        })
+        .collect()
+}
+
+/// Reads one pending `cfg_if!` branch, at most one reparse (Decision 0009: the same bound as
+/// one document's parse in the Sources step). A finished job's modules join its document; a
+/// declined one leaves the conservative limit. `false` once no job is left.
+fn expand_step(jobs: &mut Vec<CfgIfJob>, files: &mut BTreeMap<String, FileModules>) -> bool {
+    let Some(job) = jobs.last_mut() else {
+        return false;
+    };
+    match job.pending.pop() {
+        Some(branch) => match read_branch(&job.source, &branch) {
+            Some((refs, nested)) => {
+                job.refs.extend(refs);
+                job.pending.extend(nested);
+            }
+            None => {
+                let job = jobs.pop().expect("a current job");
+                if job.fallback
+                    && let Some(file) = files.get_mut(&job.path)
+                {
+                    file.uncertain = true;
+                }
+            }
+        },
+        None => {
+            let job = jobs.pop().expect("a current job");
+            if let Some(file) = files.get_mut(&job.path) {
+                file.refs.extend(job.refs);
+            }
+        }
+    }
+    !jobs.is_empty()
+}
+
 /// The module references of one Rust source, or `None` when it cannot be parsed.
-fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
+fn module_refs(source: &[u8], cfg_if: &mut CfgIf<'_>) -> Option<FileModules> {
     let mut parser = crate::measured_parse::parser();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -1498,8 +1622,11 @@ fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8], root: bool) -> bool 
             braced(*item) || item.next_sibling().is_some_and(|next| next.kind() == ";")
         }
         "expression_statement" => is_macro_statement(*item),
-        // The grammar takes `impl X;`, which rustc doesn't.
+        // The grammar takes `impl X;`, `const X: T;`, `static X: T;` and `type X;`, which rustc
+        // doesn't at module level.
         "impl_item" => item.child_by_field_name("body").is_some(),
+        "const_item" | "static_item" => item.child_by_field_name("value").is_some(),
+        "type_item" => item.child_by_field_name("type").is_some(),
         kind => BRANCH_ITEMS.contains(&kind),
     })
 }
@@ -1552,13 +1679,13 @@ fn inner_attributes_name_path<'s>(
 /// depth and inline module path) a `cfg_if!` branch reparsed on its own (#1614). A branch is
 /// stricter, and any of these leaves it uncertain: an item list that isn't items only, a
 /// `mod` whose attributes name `path`, an inline module path over [`MAX_CFG_IF_INLINE_BYTES`],
-/// or a nested `cfg_if!` that isn't followed. ([`cfg_if_refs`] declines a branch with an
+/// or a nested `cfg_if!` that isn't followed. ([`read_branch`] declines a branch with an
 /// `include!` before reading it.)
 fn item_refs(
     root: tree_sitter::Node<'_>,
     source: &[u8],
     branch: Option<(usize, &[String])>,
-    cfg_if: CfgIfReader,
+    cfg_if: &mut CfgIf<'_>,
 ) -> FileModules {
     let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
     let depth = branch.map(|(depth, _)| depth);
@@ -1658,20 +1785,41 @@ fn item_refs(
                     // limit stands (#1614).
                     let followed_cfg_if =
                         module_level_cfg_if && proved && bytes <= MAX_CFG_IF_INLINE_BYTES;
+                    let followed = match (&inline, followed_cfg_if) {
+                        (Some(inline), true) => {
+                            // A module-level `cfg_if!` declares its branches' modules here
+                            // (#1614).
+                            let level = depth.map_or(0, |depth| depth + 1);
+                            match cfg_if {
+                                CfgIf::Defer(queue) => {
+                                    match cfg_if_branches(child, source, inline, level) {
+                                        Some(branches) => {
+                                            let fallback = depth.is_none()
+                                                && declares_file_module(child, &text);
+                                            queue.push(DeferredCfgIf { branches, fallback });
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                }
+                                #[cfg(test)]
+                                CfgIf::Read(read) => match read(child, source, inline, level) {
+                                    Some(refs) => {
+                                        modules.refs.extend(refs);
+                                        true
+                                    }
+                                    None => false,
+                                },
+                            }
+                        }
+                        _ => false,
+                    };
                     if is_include {
                         if let Some(path) = include_path(child, &text) {
                             modules.refs.push(ModRef::Include(path));
                         }
-                    } else if let Some(refs) =
-                        inline
-                            .as_ref()
-                            .filter(|_| followed_cfg_if)
-                            .and_then(|inline| {
-                                cfg_if(child, source, inline, depth.map_or(0, |depth| depth + 1))
-                            })
-                    {
-                        // A module-level `cfg_if!` declares its branches' modules here (#1614).
-                        modules.refs.extend(refs);
+                    } else if followed {
+                        // Its branches are read later, or were read at once.
                     } else if module_level_cfg_if && depth.is_some() {
                         // A nested `cfg_if!` not followed leaves its branch to the limit, for
                         // whatever reason it wasn't followed (#1614).
@@ -1745,18 +1893,17 @@ fn cfg_if_work(_units: usize) {
 /// of its branches once, so a document's bytes are parsed at most this many more times.
 const MAX_CFG_IF_DEPTH: usize = 8;
 
-/// The module references a module-level `cfg_if!` declares in every branch (#1614), with
-/// `inline` the inline module path where it stands and `depth` how many `cfg_if!` branches
-/// enclose it. Each branch body is reparsed on its own, within the parse-work bound, and must
-/// be a list of Rust items, which [`item_refs`] reads, nested `cfg_if!` included. `None` when
-/// the invocation isn't the `cfg-if` form exactly, or a branch isn't followed: the caller then
-/// keeps the conservative limit.
-fn cfg_if_refs(
+/// The branches of a module-level `cfg_if!` (#1614), with `inline` the inline module path
+/// where it stands and `depth` how many `cfg_if!` branches enclose it, or `None` when the
+/// invocation isn't the `cfg-if` form exactly or is past a bound: the caller then keeps the
+/// conservative limit. Reading the form takes no reparse; [`read_branch`] reparses each
+/// branch later, in its own continuation advance.
+fn cfg_if_branches(
     invocation: tree_sitter::Node<'_>,
     source: &[u8],
     inline: &[String],
     depth: usize,
-) -> Option<Vec<ModRef>> {
+) -> Option<Vec<CfgIfBranch>> {
     let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
     // The caller admits only paths within the cap, so this check is bounded by it too.
     if depth >= MAX_CFG_IF_DEPTH
@@ -1769,35 +1916,64 @@ fn cfg_if_refs(
     let arguments = invocation
         .children(&mut cursor)
         .find(|node| node.kind() == "token_tree")?;
-    let mut refs = Vec::new();
+    let mut branches = Vec::new();
     for body in cfg_if_bodies(&group_tokens(arguments, &text), &text)? {
         let (open, close) = (body.child(0)?, body.child(body.child_count() - 1)?);
-        let branch = std::str::from_utf8(&source[open.end_byte()..close.start_byte()]).ok()?;
-        cfg_if_work(branch.len());
-        let crate::measured_parse::Parse::Tree(tree) =
-            crate::measured_parse::parse(branch, None).ok()?
-        else {
-            return None;
-        };
-        let branch_text = |node: tree_sitter::Node<'_>| {
-            std::str::from_utf8(&branch.as_bytes()[node.byte_range()]).ok()
-        };
-        // `include!` anywhere in a branch stays a limit.
-        if tree.root_node().has_error() || mentions_include(tree.root_node(), &branch_text) {
-            return None;
-        }
-        let modules = item_refs(
-            tree.root_node(),
-            branch.as_bytes(),
-            Some((depth, inline)),
-            cfg_if_refs,
-        );
-        if modules.uncertain {
-            return None;
-        }
-        refs.extend(modules.refs);
+        cfg_if_work(inline_bytes(inline));
+        branches.push(CfgIfBranch {
+            start: open.end_byte(),
+            end: close.start_byte(),
+            inline: inline.to_vec(),
+            depth,
+        });
     }
-    Some(refs)
+    Some(branches)
+}
+
+// Test-only count of branch reparses, so tests can see one per continuation advance.
+#[cfg(test)]
+thread_local! {
+    static CFG_IF_REPARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reparses one `cfg_if!` branch of `source` on its own, within the parse-work bound, and
+/// reads it as a list of Rust items (#1614): its module references and the branches of the
+/// `cfg_if!` it holds, at the document's offsets, or `None` when it isn't followed.
+fn read_branch(source: &[u8], branch: &CfgIfBranch) -> Option<(Vec<ModRef>, Vec<CfgIfBranch>)> {
+    let text = std::str::from_utf8(source.get(branch.start..branch.end)?).ok()?;
+    cfg_if_work(text.len());
+    #[cfg(test)]
+    CFG_IF_REPARSES.with(|count| count.set(count.get() + 1));
+    let crate::measured_parse::Parse::Tree(tree) = crate::measured_parse::parse(text, None).ok()?
+    else {
+        return None;
+    };
+    let branch_text =
+        |node: tree_sitter::Node<'_>| std::str::from_utf8(&text.as_bytes()[node.byte_range()]).ok();
+    // `include!` anywhere in a branch stays a limit.
+    if tree.root_node().has_error() || mentions_include(tree.root_node(), &branch_text) {
+        return None;
+    }
+    let mut nested = Vec::new();
+    let modules = item_refs(
+        tree.root_node(),
+        text.as_bytes(),
+        Some((branch.depth, &branch.inline)),
+        &mut CfgIf::Defer(&mut nested),
+    );
+    if modules.uncertain {
+        return None;
+    }
+    let nested = nested
+        .into_iter()
+        .flat_map(|invocation| invocation.branches)
+        .map(|mut inner| {
+            inner.start += branch.start;
+            inner.end += branch.start;
+            inner
+        })
+        .collect();
+    Some((modules.refs, nested))
 }
 
 /// The most bytes an inline module path may hold where a `cfg_if!` is read (its names, one
@@ -1887,6 +2063,83 @@ fn is_cfg_condition<'s>(
     }
 }
 
+/// Whether a literal's text is a valid Rust `str` literal, as rustc reads it (#1614): a
+/// quoted string whose escapes are `\n`, `\r`, `\t`, `\\`, `\0`, `\'`, `\"`, `\x` up to
+/// `7F`, `\u{..}` of one to six hex digits naming a scalar value, or a line continuation, and
+/// with no bare carriage return; or a raw `r"..."` / `r#"..."#`. Byte and C strings aren't
+/// `str`.
+fn valid_str_literal(literal: &str) -> bool {
+    if let Some(raw) = literal.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|byte| *byte == b'#').count();
+        let quoted = &raw[hashes..];
+        let close = format!("\"{}", "#".repeat(hashes));
+        return quoted.len() > close.len()
+            && quoted.starts_with('"')
+            && quoted.ends_with(&close)
+            && !quoted.contains('\r');
+    }
+    let Some(inner) = literal
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let bytes = inner.as_bytes();
+    let hex = |byte: u8| (byte as char).to_digit(16);
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\r' => return false,
+            b'\\' => match bytes.get(at + 1) {
+                Some(b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"') => at += 2,
+                Some(b'x') => match (bytes.get(at + 2), bytes.get(at + 3)) {
+                    (Some(high), Some(low)) => match (hex(*high), hex(*low)) {
+                        (Some(high), Some(low)) if high * 16 + low <= 0x7f => at += 4,
+                        _ => return false,
+                    },
+                    _ => return false,
+                },
+                Some(b'u') => {
+                    if bytes.get(at + 2) != Some(&b'{') {
+                        return false;
+                    }
+                    let Some(close) = bytes[at + 3..].iter().position(|byte| *byte == b'}') else {
+                        return false;
+                    };
+                    let digits = &bytes[at + 3..at + 3 + close];
+                    let hex_digits: Vec<u32> = digits
+                        .iter()
+                        .filter(|byte| **byte != b'_')
+                        .filter_map(|byte| hex(*byte))
+                        .collect();
+                    let underscores = digits.iter().filter(|byte| **byte == b'_').count();
+                    if digits.first() == Some(&b'_')
+                        || hex_digits.is_empty()
+                        || hex_digits.len() > 6
+                        || hex_digits.len() + underscores != digits.len()
+                        || char::from_u32(
+                            hex_digits.iter().fold(0, |value, digit| value * 16 + digit),
+                        )
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    at += 3 + close + 1;
+                }
+                Some(b'\n') => {
+                    at += 2;
+                    while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n')) {
+                        at += 1;
+                    }
+                }
+                _ => return false,
+            },
+            _ => at += 1,
+        }
+    }
+    true
+}
+
 /// Whether a `cfg( .. )` group holds exactly one configuration predicate (#1614): an option
 /// `name` or `name = "value"`, `all( .. )` or `any( .. )` of a comma list, or `not( .. )` of
 /// one. Anything else isn't proved to be the `meta` the cfg-if macro matches, so the
@@ -1925,6 +2178,7 @@ fn is_cfg_predicate<'s>(
                 (_, Some(eq)) if text(eq) == Some("=") => {
                     if !tokens.get(at + 2).is_some_and(|value| {
                         matches!(value.kind(), "string_literal" | "raw_string_literal")
+                            && text(*value).is_some_and(valid_str_literal)
                     }) {
                         return false;
                     }
@@ -2245,6 +2499,73 @@ mod oracle_cfg_if {
             && group(predicate, "(").is_some_and(|(inner, _)| predicates(inner, false)))
     }
 
+    /// Whether a literal is a `str` literal rustc accepts, read char by char.
+    pub(super) fn str_literal(text: &str) -> bool {
+        if let Some(rest) = text.strip_prefix('r') {
+            let Some(open) = rest.find('"') else {
+                return false;
+            };
+            let (hashes, body) = rest.split_at(open);
+            return hashes.chars().all(|c| c == '#')
+                && body.len() >= 2 + hashes.len()
+                && body.ends_with(&format!("\"{hashes}"))
+                && !body.contains('\r');
+        }
+        let Some(body) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
+            return false;
+        };
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => return false,
+                '\\' => match chars.next() {
+                    Some('n' | 'r' | 't' | '\\' | '0' | '\'' | '"') => {}
+                    Some('x') => {
+                        let high = chars.next().and_then(|c| c.to_digit(16));
+                        let low = chars.next().and_then(|c| c.to_digit(16));
+                        match (high, low) {
+                            (Some(high), Some(_)) if high < 8 => {}
+                            _ => return false,
+                        }
+                    }
+                    Some('u') => {
+                        if chars.next() != Some('{') {
+                            return false;
+                        }
+                        let mut digits = String::new();
+                        loop {
+                            match chars.next() {
+                                Some('}') => break,
+                                Some(c) => digits.push(c),
+                                None => return false,
+                            }
+                        }
+                        let hex: String = digits.chars().filter(|c| *c != '_').collect();
+                        if digits.starts_with('_')
+                            || hex.is_empty()
+                            || hex.len() > 6
+                            || !hex.chars().all(|c| c.is_ascii_hexdigit())
+                            || u32::from_str_radix(&hex, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .is_none()
+                        {
+                            return false;
+                        }
+                    }
+                    Some('\n') => {
+                        while matches!(chars.peek(), Some(' ' | '\t' | '\n')) {
+                            chars.next();
+                        }
+                    }
+                    _ => return false,
+                },
+                _ => {}
+            }
+        }
+        true
+    }
+
     fn identifier(token: &Tok) -> bool {
         matches!(
             token,
@@ -2273,13 +2594,14 @@ mod oracle_cfg_if {
                 }
             }
             rest = match rest {
-                [name, eq, value, tail @ ..]
-                    if identifier(name)
-                        && is(eq, "=")
-                        && matches!(value, Tok::Leaf { string: true, .. }) =>
-                {
-                    tail
-                }
+                [
+                    name,
+                    eq,
+                    Tok::Leaf {
+                        text, string: true, ..
+                    },
+                    tail @ ..,
+                ] if identifier(name) && is(eq, "=") && str_literal(text) => tail,
                 [name, eq, ..] if identifier(name) && is(eq, "=") => return false,
                 [name, inner, tail @ ..]
                     if (is(name, "all") || is(name, "any")) && group(inner, "(").is_some() =>
@@ -2442,6 +2764,14 @@ mod oracle_cfg_if {
                     invoke(invocation, source, inline, depth, refs)?;
                 }
                 "impl_item" if item.child_by_field_name("body").is_none() => return None,
+                // A free `const`, `static` or `type` needs its `=`.
+                "const_item" | "static_item" | "type_item"
+                    if !(0..item.child_count())
+                        .filter_map(|index| item.child(index))
+                        .any(|child| child.kind() == "=") =>
+                {
+                    return None;
+                }
                 "macro_definition" if declares(&leaves(item, source)) => return None,
                 kind if OTHER_ITEMS.contains(&kind) => {
                     if hides_module(item, source) {
@@ -2615,6 +2945,17 @@ mod tests {
         actual
     }
 
+    /// A document's module references with every `cfg_if!` branch read, as the continuation
+    /// reads them.
+    fn read_document(source: &[u8]) -> FileModules {
+        let mut deferred = Vec::new();
+        let modules = module_refs(source, &mut CfgIf::Defer(&mut deferred)).expect("parses");
+        let mut files = BTreeMap::from([("f".to_owned(), modules)]);
+        let mut jobs = cfg_if_jobs("f", source, deferred);
+        while expand_step(&mut jobs, &mut files) {}
+        files.remove("f").expect("the document")
+    }
+
     fn of(targets: &CargoTargets, path: &str) -> Option<(String, String)> {
         targets
             .target_of(path)
@@ -2777,6 +3118,14 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             // #1632 review: the predicate must be one cfg predicate, and a module a branch's
             // `macro_rules!` declares stays the limit.
             "cfg_if! { if #[cfg(unix windows)] { mod a; } }",
+            // A cfg value must be a `str` literal rustc accepts (#1632 hold).
+            "cfg_if! { if #[cfg(feature = \"\\q\")] { mod a; } }",
+            "cfg_if! { if #[cfg(feature = \"\\x80\")] { mod a; } }",
+            "cfg_if! { if #[cfg(feature = \"\\u{D800}\")] { mod a; } }",
+            "cfg_if! { if #[cfg(feature = b\"x\")] { mod a; } }",
+            // A free `const`, `static` or `type` without its `=` is no item rustc takes.
+            "cfg_if! { if #[cfg(unix)] { const N: u8; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { static N: u8; mod a; } }",
             // `$( $item )*` takes no inner attribute at a branch's root (#1632 review).
             "cfg_if! { if #[cfg(unix)] { #![allow(dead_code)] mod a; } }",
             // Inner doc comments are inner attributes, and inner attributes open a body only.
@@ -2813,6 +3162,13 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             assert_eq!(of(&found, "src/a.rs"), None, "{lib}");
             assert_eq!(of(&found, "tests/t.rs"), None, "{lib}");
         }
+        // Valid escapes in a cfg value are followed.
+        let found = cfg_if_targets(
+            "cfg_if! { if #[cfg(feature = \"a\\\"b\\u{1F600}\\x7f\\n\\\n   c\")] { mod a; } \
+             else if #[cfg(feature = r#\"x\"y\"#)] { mod a; } }",
+            &["src/a.rs"],
+        );
+        assert_eq!(of(&found, "src/a.rs"), owned("lib", "src/lib.rs"));
         // Plain comments anywhere in the header are only comments.
         let found = cfg_if_targets(
             "cfg_if! { /* a */ if /* b */ #[/* c */ cfg(all(/* d */ unix, // e\n windows))] \
@@ -2884,6 +3240,90 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             assert_eq!(of(&found, path), owned("lib", "src/lib.rs"), "{path}");
         }
         assert_eq!(of(&found, "tests/t.rs"), owned("test", "tests/t.rs"));
+    }
+
+    /// #1632 hold: a cfg value is checked as rustc reads a `str` literal. The two readers
+    /// agree with each other and with this fixed table.
+    #[test]
+    fn cfg_values_are_checked_as_rustc_reads_str_literals() {
+        for (literal, valid) in [
+            (r#""unix""#, true),
+            (r#""a\"b\\c\n\r\t\0\'""#, true),
+            (r#""\x7f""#, true),
+            (r#""\x80""#, false),
+            (r#""\x4""#, false),
+            (r#""\q""#, false),
+            (r#""\u{1F600}""#, true),
+            (r#""\u{1_F600}""#, true),
+            (r#""\u{_1}""#, false),
+            (r#""\u{}""#, false),
+            (r#""\u{1234567}""#, false),
+            (r#""\u{D800}""#, false),
+            (r#""\u{110000}""#, false),
+            (r#""\u1234""#, false),
+            ("\"a\\\n   b\"", true),
+            ("\"a\rb\"", false),
+            (r#""a\"#, false),
+            (r#"r"x\q""#, true),
+            (r##"r#"x"y"#"##, true),
+            (r##"r#"x""##, false),
+            (r#"b"x""#, false),
+            (r#"c"x""#, false),
+        ] {
+            assert_eq!(valid_str_literal(literal), valid, "{literal}");
+            assert_eq!(
+                oracle_cfg_if::str_literal(literal),
+                valid,
+                "oracle: {literal}"
+            );
+        }
+    }
+
+    /// #1632 hold (Decision 0009): adding a document reparses no `cfg_if!` branch, and the
+    /// Cargo continuation reparses at most one an advance, so an ~88 KB document with eight
+    /// nested levels yields between branches instead of reading them in one step.
+    #[test]
+    fn each_cfg_if_branch_reparse_takes_its_own_advance() {
+        let filler: String = (0..200)
+            .map(|i| format!("pub fn f{i}(x: u32) -> u32 {{ x.wrapping_mul({i}) + 1 }}\n"))
+            .collect();
+        let mut source = String::new();
+        for level in 0..MAX_CFG_IF_DEPTH {
+            source.push_str(&format!(
+                "cfg_if::cfg_if! {{ if #[cfg(feature = \"l{level}\")] {{ mod m{level};\n{filler}"
+            ));
+        }
+        source.push_str(&"} }\n".repeat(MAX_CFG_IF_DEPTH));
+        assert!(source.len() > 80_000, "{}", source.len());
+        let config =
+            vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
+        let mut builder = CargoTargetsBuilder::from_native_config(&config);
+        let reparses = || CFG_IF_REPARSES.with(|count| count.get());
+        let before = reparses();
+        builder.add_document("src/lib.rs", source.as_bytes());
+        assert_eq!(reparses(), before, "adding a document reparses no branch");
+        for level in 0..MAX_CFG_IF_DEPTH {
+            builder.add_document(&format!("src/m{level}.rs"), b"");
+        }
+        let mut cursor = builder.into_continuation();
+        let mut advances_with_reparse = 0;
+        let targets = loop {
+            let before = reparses();
+            let done = cursor.advance();
+            let taken = reparses() - before;
+            assert!(taken <= 1, "{taken} reparses in one advance");
+            advances_with_reparse += taken;
+            if let Some(targets) = done {
+                break targets;
+            }
+        };
+        assert_eq!(advances_with_reparse, MAX_CFG_IF_DEPTH);
+        for level in 0..MAX_CFG_IF_DEPTH {
+            assert_eq!(
+                of(&targets, &format!("src/m{level}.rs")),
+                owned("lib", "src/lib.rs")
+            );
+        }
     }
 
     /// #1632 review: a `cfg_if!` inside an inline module whose attributes name `path`, however
@@ -2978,7 +3418,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         let bound = MAX_CFG_IF_DEPTH + MAX_CFG_IF_INLINE_BYTES;
         let work = |source: &str| {
             CFG_IF_WORK.with(|work| work.set(0));
-            let modules = module_refs(source.as_bytes(), cfg_if_refs).expect("parses");
+            let modules = read_document(source.as_bytes());
             let used = CFG_IF_WORK.with(|work| work.get());
             assert!(
                 used <= bound * source.len(),

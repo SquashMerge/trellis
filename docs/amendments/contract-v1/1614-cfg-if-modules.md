@@ -15,7 +15,8 @@ written where an item goes in the file's module tree (at the file's top level, o
 module of it, and not in a block) is read in the `cfg-if` crate's form:
 `if #[cfg(...)] { ... }`, then any number of `else if #[cfg(...)] { ... }`, then an optional
 `else { ... }`, where each predicate is one configuration predicate: `name`,
-`name = "value"`, `all( .. )` or `any( .. )` of a comma list, or `not( .. )` of one. Plain
+`name = "value"` with `"value"` a `str` literal rustc accepts (its escapes checked),
+`all( .. )` or `any( .. )` of a comma list, or `not( .. )` of one. Plain
 comments in the invocation are skipped; a doc comment is an attribute token there, so it
 fails the form. The
 macro's name is trusted; Trellis does not resolve which macro it names.
@@ -25,7 +26,8 @@ macro's name is trusted; Trellis does not resolve which macro it names.
   its item lists (the branch, and each inline module in it) must hold items only: `mod`,
   `use`, `extern crate`, `const`, `static`, `type`, `fn`, `struct`, `union`, `enum`, `trait`,
   `impl`, an `extern` block, `macro_rules!`, a braced macro invocation, or a macro invocation
-  ended by `;`, with their attributes, and no attribute left without its item. Doc comments
+  ended by `;`, with their attributes, and no attribute left without its item. A free
+  `const`, `static` or `type` needs its `=`, and an `impl` its body. Doc comments
   count as attributes: `//!` and `/*! */` are inner, `///` and `/** */` outer. Inner
   attributes may only open an inline module's body, before anything else, and never stand in
   a branch itself. A branch that
@@ -39,7 +41,10 @@ macro's name is trusted; Trellis does not resolve which macro it names.
   path.
 - **Nested.** A `cfg_if!` written as an item of a branch, or of an inline module in one, is read
   the same way, up to 8 levels of `cfg_if!` deep. Each level parses its branches' bytes once
-  more, so the depth bounds the work at a fixed multiple of the document. An inline module path
+  more, so the depth bounds the work at a fixed multiple of the document. Adding a document
+  only queues its invocations; the Cargo target continuation reparses one branch per advance,
+  so no single advance does more than one parse of at most the document's bytes
+  (Decision 0009). An inline module path
   longer than 256 bytes (its names, one separator each) where a `cfg_if!` is read is not
   followed either, which bounds what each module reference copies.
 - **Not followed.** An invocation that does not have that exact form; an invocation inside an
