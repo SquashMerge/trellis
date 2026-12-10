@@ -35,11 +35,13 @@ module of it, and not in a block) is read in the `cfg-if` crate's form:
   longer than 256 bytes (its names, one separator each) where a `cfg_if!` is read is not
   followed either, which bounds what each module reference copies.
 - **Not followed.** An invocation that does not have that exact form; a branch that is not a
-  list of items; a `mod` in a branch with a `path` attribute (`#[path]`, or a `cfg_attr` that
-  could set one); a `mod name;` in a block, or in the arguments of another macro, inside a
-  branch; an `include!` anywhere in a branch; and a `cfg_if!` deeper than the bounds above.
-  Each leaves the invocation as the limit stated: when it holds a `mod name;`, its whole
-  package has no targets.
+  list of items; a `mod` in a branch whose attributes hold the identifier `path` anywhere in
+  their tokens, comments and string literals aside (a `#[path]`, or a `cfg_attr` that could
+  set one); a `mod name;` in a block, or in the arguments of another macro, inside a branch;
+  an `include!` anywhere in a branch, in a nested `cfg_if!`, a block or a macro body
+  included; and a `cfg_if!` deeper than the bounds above. A nested `cfg_if!` that isn't
+  followed leaves the branch that holds it not followed. Each leaves the outermost invocation
+  as the limit stated: when it holds a `mod name;`, its whole package has no targets.
 
 Other macros, and `include!` (literal or inside a macro), are unchanged: they stay the limits
 the contract and #1165 state. Reading `cfg_if!` adds no input: it reads the same captured

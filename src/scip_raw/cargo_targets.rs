@@ -1481,8 +1481,9 @@ fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8]) -> bool {
 /// The module references of one parsed item list: a file's, or (with `branch` its `cfg_if!`
 /// depth and inline module path) a `cfg_if!` branch reparsed on its own (#1614). A branch is
 /// stricter, and any of these leaves it uncertain: an item list that isn't items only, a
-/// `mod` with a `path` attribute, an inline module path over [`MAX_CFG_IF_INLINE_BYTES`], or
-/// an `include!`.
+/// `mod` whose attributes name `path`, an inline module path over [`MAX_CFG_IF_INLINE_BYTES`],
+/// or a nested `cfg_if!` that isn't followed. ([`cfg_if_refs`] declines a branch with an
+/// `include!` before reading it.)
 fn item_refs(
     root: tree_sitter::Node<'_>,
     source: &[u8],
@@ -1512,12 +1513,12 @@ fn item_refs(
                         modules.uncertain = true;
                         continue;
                     };
+                    // A `cfg_if!` branch follows only `path`-free modules (#1614).
+                    if depth.is_some() && attributes_name_path(child, &text) {
+                        modules.uncertain = true;
+                        continue;
+                    }
                     let path = match path_attribute(child, &text) {
-                        // A `cfg_if!` branch follows only `path`-free modules (#1614).
-                        Ok(Some(_)) if depth.is_some() && inline.is_some() => {
-                            modules.uncertain = true;
-                            continue;
-                        }
                         Ok(path) => path,
                         Err(()) => {
                             modules.uncertain = true;
@@ -1564,22 +1565,24 @@ fn item_refs(
                         .is_some_and(|name| {
                             matches!(name, "include" | "std::include" | "core::include")
                         });
-                    if is_include && depth.is_some() {
-                        // `include!` in a `cfg_if!` branch stays a limit (#1614).
-                        modules.uncertain = true;
-                    } else if is_include {
+                    let module_level_cfg_if = inline.is_some() && names_cfg_if(child, &text);
+                    if is_include {
                         if let Some(path) = include_path(child, &text) {
                             modules.refs.push(ModRef::Include(path));
                         }
                     } else if let Some(refs) = inline
                         .as_ref()
-                        .filter(|_| names_cfg_if(child, &text))
+                        .filter(|_| module_level_cfg_if)
                         .and_then(|inline| {
                             cfg_if(child, source, inline, depth.map_or(0, |depth| depth + 1))
                         })
                     {
                         // A module-level `cfg_if!` declares its branches' modules here (#1614).
                         modules.refs.extend(refs);
+                    } else if module_level_cfg_if && depth.is_some() {
+                        // A nested `cfg_if!` not followed leaves its branch to the limit, for
+                        // whatever reason it wasn't followed (#1614).
+                        modules.uncertain = true;
                     } else if declares_file_module(child, &text) {
                         // `mod name;` inside another macro is invisible to the tree.
                         modules.uncertain = true;
@@ -1679,7 +1682,11 @@ fn cfg_if_refs(
         else {
             return None;
         };
-        if tree.root_node().has_error() {
+        let branch_text = |node: tree_sitter::Node<'_>| {
+            std::str::from_utf8(&branch.as_bytes()[node.byte_range()]).ok()
+        };
+        // `include!` anywhere in a branch stays a limit.
+        if tree.root_node().has_error() || mentions_include(tree.root_node(), &branch_text) {
             return None;
         }
         let modules = item_refs(
@@ -1776,13 +1783,14 @@ fn is_cfg_condition<'s>(
     }
 }
 
-/// Whether a macro invocation's tokens, string literals aside, hold `mod <name>;`.
-fn declares_file_module<'s>(
-    invocation: tree_sitter::Node<'_>,
+/// The leaf tokens under `node` in source order, string and char literals and comments
+/// aside.
+fn leaf_texts<'s>(
+    node: tree_sitter::Node<'_>,
     text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
-) -> bool {
+) -> Vec<&'s str> {
     let mut leaves = Vec::new();
-    let mut pending = vec![invocation];
+    let mut pending = vec![node];
     while let Some(node) = pending.pop() {
         cfg_if_work(1);
         if matches!(
@@ -1801,8 +1809,53 @@ fn declares_file_module<'s>(
         pending.extend(children.into_iter().rev());
     }
     leaves
+}
+
+/// Whether a macro invocation's tokens, string literals aside, hold `mod <name>;`.
+fn declares_file_module<'s>(
+    invocation: tree_sitter::Node<'_>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> bool {
+    leaf_texts(invocation, text)
         .windows(3)
         .any(|w| w[0] == "mod" && w[2] == ";" && w[1] != ";")
+}
+
+/// Whether the tokens under `node` invoke `include!` anywhere, in a macro's arguments or a
+/// `macro_rules!` body included (#1614).
+fn mentions_include<'s>(
+    node: tree_sitter::Node<'_>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> bool {
+    leaf_texts(node, text)
+        .windows(2)
+        .any(|w| unraw(w[0]) == "include" && w[1] == "!")
+}
+
+/// Whether an item's attributes hold the identifier `path` in their tokens, comments and
+/// string literals aside (#1614): a `#[path]` or a `cfg_attr` that could set one, however
+/// it is spelled.
+fn attributes_name_path<'s>(
+    item: tree_sitter::Node<'_>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> bool {
+    let mut sibling = item.prev_named_sibling();
+    while let Some(node) = sibling {
+        match node.kind() {
+            "line_comment" | "block_comment" => {}
+            "attribute_item" => {
+                if leaf_texts(node, text)
+                    .iter()
+                    .any(|leaf| unraw(leaf) == "path")
+                {
+                    return true;
+                }
+            }
+            _ => break,
+        }
+        sibling = node.prev_named_sibling();
+    }
+    false
 }
 
 /// The literal of a `#[path = "..."]` attribute on `item`; `Err` for a `path` this module
@@ -1983,7 +2036,12 @@ mod oracle_cfg_if {
                 .set_language(&tree_sitter_rust::LANGUAGE.into())
                 .unwrap();
             let tree = parser.parse(branch, None)?;
-            if tree.root_node().has_error() {
+            let leaves = leaves(tree.root_node(), branch);
+            if tree.root_node().has_error()
+                || leaves
+                    .windows(2)
+                    .any(|w| unraw(&w[0]) == "include" && w[1] == "!")
+            {
                 return None;
             }
             list(tree.root_node(), branch, inline, depth, &mut refs)?;
@@ -2062,7 +2120,7 @@ mod oracle_cfg_if {
                     let name = text(item.child_by_field_name("name")?, source);
                     let read =
                         |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
-                    if path_attribute(item, &read) != Ok(None) {
+                    if names_path(item, source) || path_attribute(item, &read) != Ok(None) {
                         return None;
                     }
                     match item.child_by_field_name("body") {
@@ -2141,10 +2199,9 @@ mod oracle_cfg_if {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        if CFG_IF_PATHS.contains(&name.as_str())
-            && let Some(nested) = read(invocation, source, inline, depth + 1)
-        {
-            refs.extend(nested);
+        if CFG_IF_PATHS.contains(&name.as_str()) {
+            // A nested `cfg_if!` that isn't followed leaves the branch to the limit.
+            refs.extend(read(invocation, source, inline, depth + 1)?);
             return Some(());
         }
         (!holds_file_module(invocation, source)).then_some(())
@@ -2157,6 +2214,7 @@ mod oracle_cfg_if {
             "mod_item" => {
                 let read = |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
                 child.child_by_field_name("name").is_none()
+                    || names_path(child, source)
                     || path_attribute(child, &read).is_err()
                     || child
                         .child_by_field_name("body")
@@ -2165,6 +2223,46 @@ mod oracle_cfg_if {
             "macro_invocation" => include(child, source) || holds_file_module(child, source),
             _ => hides_module(child, source),
         })
+    }
+
+    /// The leaf token texts under `node`, in order, literals and comments aside.
+    fn leaves(node: Node<'_>, source: &[u8]) -> Vec<String> {
+        if matches!(
+            node.kind(),
+            "string_literal" | "raw_string_literal" | "char_literal"
+        ) || node.kind().ends_with("comment")
+        {
+            return Vec::new();
+        }
+        if node.child_count() == 0 {
+            return vec![text(node, source).to_owned()];
+        }
+        (0..node.child_count())
+            .filter_map(|index| node.child(index))
+            .flat_map(|child| leaves(child, source))
+            .collect()
+    }
+
+    /// Whether the attributes before an item name `path` anywhere in their tokens.
+    fn names_path(item: Node<'_>, source: &[u8]) -> bool {
+        let mut before = item.prev_named_sibling();
+        while let Some(node) = before {
+            if node.kind() == "attribute_item"
+                && leaves(node, source)
+                    .iter()
+                    .any(|leaf| unraw(leaf) == "path")
+            {
+                return true;
+            }
+            if !matches!(
+                node.kind(),
+                "attribute_item" | "line_comment" | "block_comment"
+            ) {
+                return false;
+            }
+            before = node.prev_named_sibling();
+        }
+        false
     }
 
     /// `mod <name> ;` among a macro's argument tokens, delimiters included and literals aside.
@@ -2377,6 +2475,14 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "cfg_if! { if #[cfg(unix)] { use ; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { fn f(); mod a; } }",
             "cfg_if! { if #[cfg(unix)] { include!(\"x.rs\"); mod a; } }",
+            // #1632 review: a comment can't hide a `path`, and an `include!` anywhere in a
+            // branch, nested `cfg_if!` or macro body included, stays the limit.
+            "cfg_if! { if #[cfg(unix)] { #[path /* note */ = \"x/a.rs\"] mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { #[cfg_attr(unix, /* x */ path = \"x/a.rs\")] mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { cfg_if! { if #[cfg(unix)] { include!(\"extra.rs\"); } } mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { macro_rules! m { () => { include!(\"x.rs\"); } } mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { fn f() { std::include!(\"x.rs\"); } mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { cfg_if! { if #[cfg(unix)] { fn f() {} } else } mod a; } }",
             "cfg_if! { if #[cfg(unix)] { x; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { ; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { { } mod a; } }",
