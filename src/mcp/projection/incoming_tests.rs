@@ -67,6 +67,7 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
         scope: [[0; 5], [0; 5], [0; 5], [2, 2, 0, 0, 4], [0; 5]],
         has_more,
         bound_elsewhere_omitted: 0,
+        points_elsewhere_omitted: 0,
     }
 }
 fn project(result: McpIncomingWithLines, modern: bool) -> Option<Value> {
@@ -361,4 +362,271 @@ fn compact_incoming_callers_keep_their_fields() {
         assert_eq!(compact["callerDisplayKey"], "a.js#Owner");
     }
     assert_eq!(compact["data"]["documents"], full["data"]["documents"]);
+}
+
+/// #1638 fixture: `Target` in `defs/target.rs` and a same-name `Target` in `defs/other.rs`.
+/// The callers rank `excluded/first.rs` (bound to other), then `src/a_keep.rs` (here),
+/// `src/b_else.rs` (other), `src/c_keep.rs`, `src/d_else.rs`, `src/e_keep.rs`,
+/// `src/f_else.rs`. An unrelated native publication then makes every binding possibly
+/// stale, so #724 proves none bound elsewhere: the `_keep` callers point here and the others
+/// point elsewhere.
+mod points_elsewhere {
+    use super::*;
+    use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
+
+    pub(super) fn fixture() -> PublishedFixture {
+        let mut fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("defs/other.rs", "fn Target() {}\n"),
+                ("excluded/first.rs", "fn Outside() { Target(); }\n"),
+                ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                ("src/b_else.rs", "fn B() { Target(); }\n"),
+                ("src/c_keep.rs", "fn C() { Target(); }\n"),
+                ("src/d_else.rs", "fn D() { Target(); }\n"),
+                ("src/e_keep.rs", "fn E() { Target(); }\n"),
+                ("src/f_else.rs", "fn F() { Target(); }\n"),
+            ],
+            &[
+                ("excluded/first.rs", "defs/other.rs"),
+                ("src/a_keep.rs", "defs/target.rs"),
+                ("src/b_else.rs", "defs/other.rs"),
+                ("src/c_keep.rs", "defs/target.rs"),
+                ("src/d_else.rs", "defs/other.rs"),
+                ("src/e_keep.rs", "defs/target.rs"),
+                ("src/f_else.rs", "defs/other.rs"),
+            ],
+        );
+        fixture.advance_native();
+        fixture
+    }
+
+    /// The standalone tool's store read and projection at `limit`.
+    pub(super) fn page(fixture: &PublishedFixture, limit: usize, include: bool) -> Value {
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let found = read
+            .mcp_incoming_excluding_bound_elsewhere(
+                &root.syntax_id,
+                limit,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                include,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let semantic = read
+            .mcp_call_semantics(
+                Some(PRODUCER),
+                &root.document,
+                found.calls.iter().map(|call| &call.call),
+            )
+            .unwrap();
+        let page = incoming(
+            &json!(1),
+            found,
+            &semantic,
+            &Default::default(),
+            false,
+            std::path::Path::new("/workspace"),
+            false,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        super::super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+        page
+    }
+
+    pub(super) fn callers(page: &Value) -> Vec<(String, String)> {
+        page["data"]["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|caller| {
+                let path = &page["data"]["documents"][caller["doc"].as_u64().unwrap() as usize]
+                    ["document"]["path"];
+                (
+                    path.as_str().unwrap().to_owned(),
+                    caller["bindingMatch"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn listed(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(path, tag)| ((*path).to_owned(), (*tag).to_owned()))
+            .collect()
+    }
+}
+
+/// #1638 (owner ruling 2026-12-10): by default the `pointsElsewhere` callers are left out,
+/// counted in `pointsElsewhereOmitted` and in `bindingMatches.pointsElsewhere`; no caller is
+/// proven bound elsewhere, so `boundElsewhereOmitted` stays absent.
+#[test]
+fn incoming_omits_points_elsewhere_callers_by_default() {
+    use points_elsewhere::*;
+    let fixture = fixture();
+    let page = page(&fixture, 50, false);
+    assert_eq!(
+        callers(&page),
+        listed(&[
+            ("src/a_keep.rs", "pointsHere"),
+            ("src/c_keep.rs", "pointsHere"),
+            ("src/e_keep.rs", "pointsHere"),
+        ]),
+        "{page}"
+    );
+    assert_eq!(page["data"]["pointsElsewhereOmitted"], 4, "{page}");
+    assert!(
+        page["data"].get("boundElsewhereOmitted").is_none(),
+        "{page}"
+    );
+    assert_eq!(
+        page["data"]["bindingMatches"],
+        json!({"boundHere":0,"pointsHere":3,"pointsElsewhere":4,"noTarget":0})
+    );
+    assert_eq!(page["truncated"], false, "{page}");
+}
+
+/// #1638: `includeElsewhere:true` restores the #994 listing: every name match not proven
+/// bound elsewhere, labelled, with no omission count.
+#[test]
+fn incoming_include_elsewhere_restores_every_labelled_caller() {
+    use points_elsewhere::*;
+    let fixture = fixture();
+    let page = page(&fixture, 50, true);
+    assert_eq!(
+        callers(&page),
+        listed(&[
+            ("excluded/first.rs", "pointsElsewhere"),
+            ("src/a_keep.rs", "pointsHere"),
+            ("src/b_else.rs", "pointsElsewhere"),
+            ("src/c_keep.rs", "pointsHere"),
+            ("src/d_else.rs", "pointsElsewhere"),
+            ("src/e_keep.rs", "pointsHere"),
+            ("src/f_else.rs", "pointsElsewhere"),
+        ]),
+        "{page}"
+    );
+    assert!(
+        page["data"].get("pointsElsewhereOmitted").is_none(),
+        "{page}"
+    );
+    assert_eq!(
+        page["data"]["bindingMatches"],
+        json!({"boundHere":0,"pointsHere":3,"pointsElsewhere":4,"noTarget":0})
+    );
+}
+
+/// #1638: `limit` pages the filtered list. A page is full whenever enough callers remain,
+/// a left-out caller never makes a page look truncated, and the count covers the ranked
+/// callers scanned through the first kept caller beyond `limit`.
+#[test]
+fn incoming_pages_the_filtered_callers() {
+    use points_elsewhere::*;
+    let fixture = fixture();
+    for (limit, kept, omitted, truncated) in [
+        (1, &["src/a_keep.rs"][..], 2, true),
+        (2, &["src/a_keep.rs", "src/c_keep.rs"][..], 3, true),
+        (
+            3,
+            &["src/a_keep.rs", "src/c_keep.rs", "src/e_keep.rs"][..],
+            4,
+            false,
+        ),
+    ] {
+        let page = page(&fixture, limit, false);
+        let rows: Vec<_> = kept.iter().map(|path| (*path, "pointsHere")).collect();
+        assert_eq!(callers(&page), listed(&rows), "{page}");
+        assert_eq!(page["data"]["pointsElsewhereOmitted"], omitted, "{page}");
+        assert_eq!(page["data"]["bindingMatches"]["pointsElsewhere"], omitted);
+        assert_eq!(page["truncated"], truncated, "{page}");
+        let reason = if truncated {
+            json!("limit")
+        } else {
+            Value::Null
+        };
+        assert_eq!(page["truncationReason"], reason, "{page}");
+    }
+    // The opt-in pages the unfiltered list: two rows, more remain.
+    let page = page(&fixture, 2, true);
+    assert_eq!(
+        callers(&page),
+        listed(&[
+            ("excluded/first.rs", "pointsElsewhere"),
+            ("src/a_keep.rs", "pointsHere"),
+        ]),
+        "{page}"
+    );
+    assert_eq!(page["truncationReason"], "limit", "{page}");
+}
+
+/// #1638: `trellis_explore`'s callers section reads the same scan (`mcp_native_incoming`)
+/// and projection, so it leaves the same callers out and reports the same counts per page.
+#[test]
+fn explore_callers_share_the_points_elsewhere_default() {
+    use crate::mcp::projection::native::{IncomingOmitted, RetainedRows, incoming_rows};
+    use points_elsewhere::*;
+    let fixture = fixture();
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration("defs/target.rs", "Target");
+    let facts = read
+        .mcp_native_incoming(&root.syntax_id, Some(fixture.pin), None, None, &mut || {
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    let paths: Vec<_> = facts
+        .relation
+        .calls
+        .iter()
+        .map(|call| call.call.document.path.as_str())
+        .collect();
+    assert_eq!(paths, ["src/a_keep.rs", "src/c_keep.rs", "src/e_keep.rs"]);
+    assert_eq!(facts.elsewhere_before, [1, 2, 3, 4]);
+    assert_eq!(facts.excluded_before, [0, 0, 0, 0]);
+    let semantic = read
+        .mcp_native_call_semantics(
+            None,
+            &root.document,
+            facts.relation.calls.iter().map(|call| &call.call),
+            facts
+                .relation
+                .calls
+                .iter()
+                .map(|call| call.call.document.as_ref()),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    // The second one-caller page: the standalone tool's counts at the same position.
+    let (offset, limit) = (1, 1);
+    let projected = incoming_rows(
+        &facts.relation,
+        &semantic,
+        &Default::default(),
+        RetainedRows {
+            range: offset..offset + limit,
+            compact: false,
+            local_closure: true,
+        },
+        IncomingOmitted {
+            bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),
+            points_elsewhere: facts.points_elsewhere_omitted(offset, limit),
+        },
+    )
+    .unwrap();
+    assert_eq!(projected.data["pointsElsewhereOmitted"], 3);
+    assert!(projected.data.get("boundElsewhereOmitted").is_none());
+    assert_eq!(
+        projected.data["bindingMatches"],
+        json!({"boundHere":0,"pointsHere":1,"pointsElsewhere":3,"noTarget":0})
+    );
+    assert_eq!(projected.data["callers"][0]["bindingMatch"], "pointsHere");
+    assert_eq!(
+        page(&fixture, 2, false)["data"]["pointsElsewhereOmitted"],
+        projected.data["pointsElsewhereOmitted"]
+    );
 }

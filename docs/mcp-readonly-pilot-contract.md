@@ -1595,6 +1595,8 @@ An independently returned projected proof wrapper is `{evidence:T,projection:Sem
 
 When a caller's binding is stale, possibly stale or absent, the [#724](#amendment-724-callers-bound-elsewhere-and-bounded-graph-spellings) exclusion cannot apply, and a page of name matches mixes callers of every same-name declaration. This amendment labels each listed caller with what its selected binding says. It removes, adds and reorders no caller.
 
+*Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](amendments/mcp-readonly-pilot-contract/1638-incoming-omits-points-elsewhere.md).*
+
 - **Item.** Each `IncomingItem` adds required `bindingMatch`, one of:
   - `boundHere`: proven bound to the selected declaration, by the #724 test with the located `targetId` equal to the selected `symbolId` (effective freshness `fresh`, `boundaryReason:"none"`).
   - `pointsHere`: otherwise, the binding's declared target is the internal selected `symbolId`, but it is not proven: stale or possibly stale, a `dispatch` or pending boundary, or a target not located in the admitted snapshot.

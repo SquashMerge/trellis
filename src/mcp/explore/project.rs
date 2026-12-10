@@ -155,13 +155,15 @@ fn native_meta(data: &Value, incoming: bool) -> Value {
     } else {
         json!({})
     };
-    let optional = if incoming {
-        "boundElsewhereOmitted"
+    let optional: &[&str] = if incoming {
+        &["boundElsewhereOmitted", "pointsElsewhereOmitted"]
     } else {
-        "externalOmitted"
+        &["externalOmitted"]
     };
-    if let Some(value) = data.get(optional) {
-        direction[optional] = value.clone();
+    for optional in optional {
+        if let Some(value) = data.get(*optional) {
+            direction[*optional] = value.clone();
+        }
     }
     json!({"kind":"calls","root":{"document":null,"symbolId":data["symbolId"],
         "displayKey":data["displayKey"],"stableLookupKey":data["stableLookupKey"]},
@@ -271,7 +273,10 @@ impl Section {
                         compact: false,
                         local_closure: true,
                     },
-                    facts.bound_elsewhere_omitted(range.start, self.limit),
+                    projection::native::IncomingOmitted {
+                        bound_elsewhere: facts.bound_elsewhere_omitted(range.start, self.limit),
+                        points_elsewhere: facts.points_elsewhere_omitted(range.start, self.limit),
+                    },
                 )
                 .map_err(anyhow::Error::msg)?;
                 meta["native"] = native_meta(&projected.data, true);

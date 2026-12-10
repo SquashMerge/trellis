@@ -32,12 +32,16 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch`:
 | `pointsElsewhere` | A binding names another declaration, without proof. |
 | `noTarget` | No binding; only the callee name matches. |
 
-- `bindingMatches` counts the listed callers per tag.
+- `pointsElsewhere` callers are left out by default and counted in
+  `pointsElsewhereOmitted`. Pass `includeElsewhere:true` to list them.
+- `bindingMatches` counts the listed callers per tag, and by default its `pointsElsewhere`
+  counts the left-out ones.
 - `boundElsewhereOmitted` counts callers left out because a fresh binding proves they call
   another declaration with the same name.
 - Only `boundHere` is proof. Treat `pointsHere`, `pointsElsewhere` and `noTarget` callers
-  as possibly affected until the source shows otherwise: a stale or ambiguous binding can
-  point elsewhere, so never rule a caller out on `pointsElsewhere` alone. Use the returned
+  as possibly affected until the source shows otherwise: a stale binding can point
+  elsewhere, so when `pointsElsewhereOmitted` is set and the change must be safe for every
+  caller, list them with `includeElsewhere:true` before ruling them out. Use the returned
   paths and lines to check the callers with your own file-reading tool.
 - `truncated:true`, or a count above your limit, means there are more callers. Narrow the
   question rather than assume the rest look the same.

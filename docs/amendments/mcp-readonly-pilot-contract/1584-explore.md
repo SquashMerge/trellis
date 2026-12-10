@@ -162,6 +162,7 @@ provenance:Provenance[],semanticBases:SemanticBasisEntry[],semanticDocuments:Doc
 incoming:IncomingMeta|null,outgoing:OutgoingMeta|null}`.
 `IncomingMeta={match:NameMatch,scopeCoverage:LanguageStatus[],bindingMatches:BindingMatches,
 boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inherited presence/count meaning.
+*Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`.*
 
 ReferenceHeader is existing file-mode references.data minus modules/externalPackages/
 production/tests/unresolved/groups/page.

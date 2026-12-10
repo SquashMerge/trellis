@@ -181,6 +181,52 @@ impl CallSemantic {
     }
 }
 
+/// #994 (owner ruling 2026-11-26): what an incoming caller's selected binding says about the
+/// selected declaration. The tests apply in this order: proven here (the #724 test with the
+/// located target equal to `selected`), a declared target of `selected` without proof, any
+/// other declared target, else none (no binding, or an ambiguous or unresolved one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingMatch {
+    BoundHere,
+    PointsHere,
+    PointsElsewhere,
+    NoTarget,
+}
+
+impl BindingMatch {
+    pub const ALL: [Self; 4] = [
+        Self::BoundHere,
+        Self::PointsHere,
+        Self::PointsElsewhere,
+        Self::NoTarget,
+    ];
+
+    pub fn of(bound: Option<&CallSemantic>, selected: &str) -> Self {
+        let Some(bound) = bound else {
+            return Self::NoTarget;
+        };
+        if bound.fresh_direct_target() == Some(selected) {
+            return Self::BoundHere;
+        }
+        match &bound.binding.declared_target {
+            Some(sem::Target::Internal { syntax_id, .. }) if syntax_id == selected => {
+                Self::PointsHere
+            }
+            Some(_) => Self::PointsElsewhere,
+            None => Self::NoTarget,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundHere => "boundHere",
+            Self::PointsHere => "pointsHere",
+            Self::PointsElsewhere => "pointsElsewhere",
+            Self::NoTarget => "noTarget",
+        }
+    }
+}
+
 /// Only `locate` is read by `call_disposition`; it checks an exact target's location.
 struct Locate<'a> {
     db: &'a Connection,

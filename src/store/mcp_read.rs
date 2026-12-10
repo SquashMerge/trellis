@@ -2526,21 +2526,48 @@ pub struct McpIncomingWithLines {
     /// another declaration, counted over the ranked callers scanned: those before the first
     /// kept caller beyond `limit`, or all of them when `has_more` is false.
     pub bound_elsewhere_omitted: u64,
+    /// #1638 (owner ruling 2026-12-10): name-matched callers left out by default because
+    /// their binding declares another target without proof (`pointsElsewhere`, #994),
+    /// counted over the same scanned callers as `bound_elsewhere_omitted`. Zero when the
+    /// caller asked to include them.
+    pub points_elsewhere_omitted: u64,
 }
 
-/// Complete kept relation and the exclusion count at every ranked kept position.
-/// The final entry records the exhausted stream, including trailing excluded callers.
+/// Complete kept relation and the exclusion counts at every ranked kept position.
+/// The final entries record the exhausted stream, including trailing excluded callers.
 pub struct McpNativeIncoming {
     pub relation: McpIncomingWithLines,
+    /// #724: callers proven bound elsewhere, ranked before each kept position.
     pub excluded_before: Vec<u64>,
+    /// #1638: `pointsElsewhere` callers left out, ranked before each kept position.
+    pub elsewhere_before: Vec<u64>,
 }
 
 impl McpNativeIncoming {
     /// #724's virtual scan includes the first kept caller beyond the requested page.
     /// Frame fitting must not change the effective requested limit supplied here.
     pub fn bound_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
-        self.excluded_before
-            .get(offset.saturating_add(limit).min(self.relation.calls.len()))
+        Self::before(
+            &self.excluded_before,
+            offset,
+            limit,
+            self.relation.calls.len(),
+        )
+    }
+
+    /// #1638: the `pointsElsewhere` callers the same virtual scan left out.
+    pub fn points_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
+        Self::before(
+            &self.elsewhere_before,
+            offset,
+            limit,
+            self.relation.calls.len(),
+        )
+    }
+
+    fn before(counts: &[u64], offset: usize, limit: usize, kept: usize) -> u64 {
+        counts
+            .get(offset.saturating_add(limit).min(kept))
             .copied()
             .unwrap_or(0)
     }
@@ -2572,11 +2599,13 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, limit, expected, None, &mut || Ok(()))
+        self.mcp_incoming_scan(symbol_id, limit, expected, None, false, &mut || Ok(()))
     }
 
     /// #724 (owner ruling 2026-11-06): name-matched incoming calls without the callers
     /// whose fresh, direct binding under `producer`'s selection targets another declaration.
+    /// #1638 (owner ruling 2026-12-10): unless `include_elsewhere`, also without the
+    /// callers whose binding declares another target without proof (`pointsElsewhere`).
     /// The exclusion runs while the ranked callers are scanned, before `limit` and
     /// `has_more` are decided, so a page is full whenever enough callers remain. `check`
     /// runs once per scanned caller and bounds the scan by the call's deadline.
@@ -2586,26 +2615,46 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
         producer: Option<&str>,
+        include_elsewhere: bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, limit, expected, Some(producer), check)
+        self.mcp_incoming_scan(
+            symbol_id,
+            limit,
+            expected,
+            Some(producer),
+            !include_elsewhere,
+            check,
+        )
     }
 
     /// `exclude` is `None` to keep every caller, or the explicit producer (itself optional)
-    /// whose selected bindings decide exclusion.
+    /// whose selected bindings decide exclusion. `omit_elsewhere` also leaves out the
+    /// `pointsElsewhere` callers (#1638); it needs `exclude`.
     fn mcp_incoming_scan(
         &self,
         symbol_id: &str,
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
+        omit_elsewhere: bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan_scoped(symbol_id, limit, expected, exclude, None, None, check)
+        self.mcp_incoming_scan_scoped(
+            symbol_id,
+            limit,
+            expected,
+            exclude,
+            omit_elsewhere,
+            None,
+            None,
+            check,
+        )
     }
 
     /// Complete incoming facts. Source filtering precedes exclusion and paging; name
     /// ambiguity remains checkout-wide. `sources` contains full native document identities.
+    /// Like the standalone tool's default, `pointsElsewhere` callers are left out (#1638).
     pub fn mcp_native_incoming(
         &self,
         symbol_id: &str,
@@ -2616,19 +2665,22 @@ impl EvidenceResponse {
     ) -> Result<Option<McpNativeIncoming>> {
         check()?;
         let mut excluded_before = Vec::new();
+        let mut elsewhere_before = Vec::new();
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
                 usize::MAX - 1,
                 expected,
                 Some(producer),
+                true,
                 sources,
-                Some(&mut excluded_before),
+                Some((&mut excluded_before, &mut elsewhere_before)),
                 check,
             )?
             .map(|relation| McpNativeIncoming {
                 relation,
                 excluded_before,
+                elsewhere_before,
             }))
     }
 
@@ -2639,8 +2691,9 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
+        omit_elsewhere: bool,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
-        mut excluded_before: Option<&mut Vec<u64>>,
+        mut excluded_before: Option<(&mut Vec<u64>, &mut Vec<u64>)>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
@@ -2758,6 +2811,7 @@ impl EvidenceResponse {
         let mut same_name_declarations = 0;
         let mut has_more = false;
         let mut bound_elsewhere_omitted = 0_u64;
+        let mut points_elsewhere_omitted = 0_u64;
         // The same binding reader the emitted callers' annotations use (#466), built only
         // after the selected declaration is found, so `not_found` keeps its precedence.
         // Without a producer selected for the searched language no caller can be bound
@@ -2903,12 +2957,22 @@ impl EvidenceResponse {
                     ));
                 }
                 if let Some(bindings) = bindings.as_mut()
-                    && bindings
-                        .call(call)?
-                        .is_some_and(|bound| bound.bound_elsewhere(&owner.declaration.syntax_id))
+                    && let Some(bound) = bindings.call(call)?
                 {
-                    bound_elsewhere_omitted += 1;
-                    continue;
+                    let selected_id = &owner.declaration.syntax_id;
+                    if bound.bound_elsewhere(selected_id) {
+                        bound_elsewhere_omitted += 1;
+                        continue;
+                    }
+                    // #1638: the binding names another target without proof. The
+                    // projection labels a listed caller with this same test (#994).
+                    if omit_elsewhere
+                        && super::semantic_display::BindingMatch::of(Some(&bound), selected_id)
+                            == super::semantic_display::BindingMatch::PointsElsewhere
+                    {
+                        points_elsewhere_omitted += 1;
+                        continue;
+                    }
                 }
                 let provenance = Provenance {
                     id: scope.proof_id(),
@@ -2941,8 +3005,9 @@ impl EvidenceResponse {
                     })?
                     .to_owned();
                 if calls.len() < limit {
-                    if let Some(counts) = excluded_before.as_mut() {
-                        counts.push(bound_elsewhere_omitted);
+                    if let Some((bound, elsewhere)) = excluded_before.as_mut() {
+                        bound.push(bound_elsewhere_omitted);
+                        elsewhere.push(points_elsewhere_omitted);
                     }
                     calls.push(McpIncomingCallWithLines {
                         call: call.clone(),
@@ -2960,8 +3025,9 @@ impl EvidenceResponse {
                 }
             }
         }
-        if let Some(counts) = excluded_before {
-            counts.push(bound_elsewhere_omitted);
+        if let Some((bound, elsewhere)) = excluded_before {
+            bound.push(bound_elsewhere_omitted);
+            elsewhere.push(points_elsewhere_omitted);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
@@ -2974,6 +3040,7 @@ impl EvidenceResponse {
             scope: scope_counts,
             has_more,
             bound_elsewhere_omitted,
+            points_elsewhere_omitted,
         }))
     }
 }

@@ -203,6 +203,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             scope: [[0; 5], [355, 22, 333, 0, 0], [0; 5], [0; 5], [0; 5]],
             has_more: true,
             bound_elsewhere_omitted: 0,
+            points_elsewhere_omitted: 0,
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -267,7 +268,10 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 compact: false,
                 local_closure: true,
             },
-            7,
+            super::native::IncomingOmitted {
+                bound_elsewhere: 7,
+                points_elsewhere: 0,
+            },
         )
         .unwrap()
     };
@@ -327,7 +331,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 compact: false,
                 local_closure: true
             },
-            0
+            Default::default()
         )
         .is_err()
     );
@@ -348,7 +352,7 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
             compact: false,
             local_closure: true,
         },
-        0,
+        Default::default(),
     )
     .unwrap();
     assert_eq!(page.labels["partial"], true);
