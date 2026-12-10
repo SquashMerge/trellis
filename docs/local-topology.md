@@ -215,6 +215,8 @@ Every request records the `(device,inode)` of its submitted root. Its root ident
 
 **Failure causes (#445).** A failed row's `error_code` is a stable code, optionally followed by `: ` and a reason, the shape `recovery_blocked: <reason>` already uses; no new column and no `requests.db` schema change. A request that fails while executing records its typed cause from a closed set. A SCIP admission, artifact or limit failure keeps its existing code, `invalid_request`, `invalid_artifact` or `limit_exceeded`, with the fixed detail Trellis spelled for it, such as `invalid_artifact: empty or reversed SCIP range` or `limit_exceeded: output bytes` (limit names included). A detail outside the closed list records `unlisted detail`. A SQLite full disk is `storage_full: database or disk is full`. A capture input over its cap that is not admitted unread (sources, config inputs and ignore files are admitted unread instead; #576, #581, #586) is `limit_exceeded: input bytes` (#582; owner ruling 2026-11-07, an approved exception to the rule below). Any other failure of an index request is `index_failed: internal error`; a semantic import request's other failures keep the typed codes under **Diagnostics classes** below (owner ruling 2026-10-30 (#21)). `revision_conflict` is unchanged. A queued request failed after recovery is blocked records `recovery_blocked: <reason>`, where the reason is the one its blocking failure would classify to, such as `recovery_blocked: internal error`, and the CLI status blocker reads the same (#768). Repository content, paths and error chains never reach the row. Classifying a failure changes neither which failures happen nor their precedence. The CLI error reads `<code>: request <id> failed: <reason>`, and the browser job status's `error` object carries `code` and, when one is recorded, `reason`. Rows written before #445 keep their bare code.
 
+*Proposed amendment: [typed outcomes for unsupported index inputs](amendments/local-topology/1601-unsupported-index-inputs.md).*
+
 *Amended by [#1603: a failed closure check is typed, and a classified failure's cause is always logged](amendments/local-topology/1603-typed-closure-failures.md).*
 
 **Diagnostics.** A terminal row keeps only the code and closed-set reason above. Setting `TRELLIS_INDEX_DIAGNOSTICS=1` in the daemon's environment makes it write best-effort `index-phase …` lines to stderr: phase markers, and the cause behind a failed request. It is opt-in, off by default, and changes no outcome; a closed stderr is ignored. It is a production troubleshooting switch, not test instrumentation, so it is not behind `test-support`.
@@ -452,6 +454,8 @@ hash nor any producer's freshness. Adding, editing or removing an ignore file st
 *Amended by [#1601: a symlink is never a source](amendments/local-topology/1601-source-symlinks-skipped.md).*
 
 *Amended by [#1508: Pyrefly's resident row runs the released driver](amendments/local-topology/1508-pyrefly-resident.md): eight more root project inputs, the configs Pyrefly reads once.*
+
+*Proposed amendment: [typed outcomes for unsupported index inputs](amendments/local-topology/1601-unsupported-index-inputs.md).*
 
 This is a non-adversarial writer check, not a filesystem security sandbox. A writer
 able to restore *all* observable identity, size, mtime, and ctime metadata between

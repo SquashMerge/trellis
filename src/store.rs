@@ -10749,7 +10749,14 @@ fn validate_reconcile_inventory(db: &Connection) -> Result<()> {
                 "incompatible_index: stored JSON decode failed".into(),
             ))
             .context("incompatible_index: invalid capture stat")?;
-        validate_capture_stat(&decoded, "file")?;
+        // Non-regular source candidates are retained as unread coverage gaps.
+        // The writer never records a source symlink as a document.
+        let expected_kind = if decoded.kind == "other" {
+            "other"
+        } else {
+            "file"
+        };
+        validate_capture_stat(&decoded, expected_kind)?;
         control_ensure!(
             json(&decoded)? == payload,
             "incompatible_index: invalid capture stat"

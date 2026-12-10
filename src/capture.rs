@@ -86,6 +86,8 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
             1
         } else if meta.is_file() {
             2
+        } else if meta.is_symlink() {
+            4
         } else {
             3
         },
@@ -156,11 +158,10 @@ fn regular_read(
     cancel: &CancelFlag,
     operations: Option<&mut SourceOperations>,
 ) -> Result<Vec<u8>> {
-    ensure!(
-        expected.kind == 2 && expected.len <= cap,
-        "unsafe or oversized input: {}",
-        path.display()
-    );
+    if expected.kind != 2 {
+        return Err(unsupported_input(path));
+    }
+    ensure!(expected.len <= cap, "oversized input: {}", path.display());
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -246,6 +247,14 @@ fn input_over_cap(path: &Path) -> anyhow::Error {
     .context(format!("oversized input: {}", path.display()))
 }
 
+fn unsupported_input(path: &Path) -> anyhow::Error {
+    anyhow::Error::from(crate::store::requests::TypedFailure {
+        code: "index_failed",
+        detail: "unsupported input type".to_owned(),
+    })
+    .context(format!("expected a regular file at {path:?}"))
+}
+
 /// Where an input over its cap goes: `None` fails the capture; a config input is instead
 /// admitted unread, with the placeholder as its bytes, and recorded here (#581).
 type SkippedInputs<'a> = Option<&'a mut BTreeSet<PathBuf>>;
@@ -265,7 +274,9 @@ fn admit_input(
     let bytes = match &state {
         None => None,
         Some(item) => {
-            ensure!(item.kind == 2, "unsafe input: {}", path.display());
+            if item.kind != 2 {
+                return Err(unsupported_input(&path));
+            }
             let unread = item.len > cap && skipped.is_some();
             if item.len > cap && !unread {
                 return Err(input_over_cap(&path));
@@ -528,7 +539,12 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
             if kind.is_dir() {
                 ensure!(item.kind == 1, "directory changed: {}", path.display());
             } else {
-                ensure!(item.kind == 2, "unsafe source: {}", path.display());
+                // A changed entry must be walked again to apply the type policy
+                // to a consistent snapshot. In particular a replacement symlink
+                // must not enter the inventory as an unread source.
+                if item.kind == 4 || item.kind == 1 || (item.kind == 2) != kind.is_file() {
+                    return Err(SourceInputDrift("source type drift during walk").into());
+                }
                 sources.push(path.to_owned());
             }
             inventory.insert(path.to_owned(), item);
@@ -806,7 +822,10 @@ impl Capture {
         let mut input_identities = BTreeMap::new();
         for path in &sources {
             let item = inventory.get(path).context("missing source inventory")?;
-            if let Some(key) = identity(item) {
+            // Unread special files have no captured bytes to alias.
+            if item.kind == 2
+                && let Some(key) = identity(item)
+            {
                 ensure!(
                     source_identities.insert(key),
                     "duplicate source identity: {}",
@@ -961,10 +980,13 @@ impl Capture {
                 .context("source absent from inventory")?;
             let mut counts = SourceOperations::default();
             let language = language_of_path(path).context("unsupported source extension")?;
-            // One source past the per-file cap, or not UTF-8, is admitted unread rather than
-            // failing the capture (#576): its text is the placeholder that marks it skipped.
+            // Keep unsupported source entries as coverage gaps, like oversized or non-UTF-8
+            // sources (#576). Their absence from the evidence cannot prove a binding absent.
             let cap = options.max_file_bytes.min(256 * 1024 * 1024);
-            let text = if state.len > cap {
+            let non_regular = state.kind == 3;
+            let text = if non_regular {
+                skipped_source::placeholder(language, Skip::NonRegular)
+            } else if state.len > cap {
                 skipped_source::placeholder(language, Skip::Oversized)
             } else {
                 let bytes = regular_read(path, cap, state, cancel, Some(&mut counts))?;
@@ -976,11 +998,16 @@ impl Capture {
                 String::from_utf8(bytes)
                     .unwrap_or_else(|_| skipped_source::placeholder(language, Skip::NotUtf8))
             };
-            let rel = path
-                .strip_prefix(&root)?
-                .to_str()
-                .context("non-UTF8 source path")?
-                .replace('\\', "/");
+            let relative = path.strip_prefix(&root)?.to_str();
+            let rel = if non_regular {
+                // A skipped candidate still needs a representable document path.
+                relative
+                    .filter(|path| !path.contains('\\'))
+                    .ok_or_else(|| unsupported_input(path))?
+            } else {
+                relative.context("non-UTF8 source path")?
+            }
+            .replace('\\', "/");
             let digest = hash(text.as_bytes());
             counts.hashes += 1;
             source_operations.insert(rel.clone(), counts);
@@ -1588,6 +1615,76 @@ mod tests {
         capture.verify(&cancel).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ignore_and_root_config_inputs_are_typed_failures_before_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let binary = outside.path().join("extractor");
+        let target = outside.path().join("target");
+        fs::write(&binary, b"binary").unwrap();
+        fs::write(&target, b"a.js\n").unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/a.js"), "function a() {}\n").unwrap();
+        let mut options = IndexOptions::new(root.clone());
+        let cancel = CancelFlag::default();
+        for relative in [".gitignore", "nested/.ignore", "package.json"] {
+            let path = root.join(relative);
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let link = path.clone();
+            with_source_read_hook(
+                move |input, phase| {
+                    assert!(input != link || phase != "open", "opened {input:?}");
+                },
+                || {
+                    // In particular, a long link must not be admitted through the
+                    // oversized-input path.
+                    for cap in [1, 1024] {
+                        options.max_config_bytes = cap;
+                        let error = Capture::admit_with_executable(
+                            &options,
+                            &cancel,
+                            &|_| {},
+                            binary.clone(),
+                        )
+                        .err()
+                        .expect("a symlink in an admission role must be refused");
+                        assert_unsupported_input(&error, &path);
+                    }
+                },
+            );
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reader_refuses_nonregular_stamp_before_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("input");
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        let stamp = metadata(&path).unwrap().unwrap();
+        let error = with_source_read_hook(
+            |input, phase| assert_ne!(phase, "open", "opened {input:?}"),
+            || regular_read(&path, 1024, &stamp, &CancelFlag::default(), None),
+        )
+        .unwrap_err();
+        assert_unsupported_input(&error, &path);
+    }
+
+    fn assert_unsupported_input(error: &anyhow::Error, path: &Path) {
+        use crate::store::requests::{RequestKind, stored_failure};
+        assert_eq!(
+            stored_failure(RequestKind::Index, error),
+            "index_failed: unsupported input type"
+        );
+        assert!(
+            format!("{error:#}").contains(&format!("{path:?}")),
+            "{error:#}"
+        );
+    }
+
     /// #586: the walk reads ignore files itself, so it never opens a non-regular one. A FIFO
     /// `.gitignore` used to block the walker's open; it is now refused at admission.
     #[test]
@@ -1604,16 +1701,17 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            let refused = Capture::admit_with_executable(&options, &cancel, &|_| {}, binary)
-                .err()
-                .map(|error| format!("{error:#}"));
+            let refused = Capture::admit_with_executable(&options, &cancel, &|_| {}, binary).err();
             let _ = sender.send(refused);
         });
         let refused = receiver
             .recv_timeout(std::time::Duration::from_secs(60))
             .expect("capture blocked on a FIFO ignore file")
             .expect("a FIFO ignore file must be refused");
-        assert!(refused.contains("unsafe input"), "{refused}");
+        let fifo = fs::canonicalize(workspace.path())
+            .unwrap()
+            .join(".gitignore");
+        assert_unsupported_input(&refused, &fifo);
     }
 
     /// #582: an input over its cap that is not admitted unread fails as the typed
