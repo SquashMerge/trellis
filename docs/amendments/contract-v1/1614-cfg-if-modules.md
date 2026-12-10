@@ -23,8 +23,10 @@ macro's name is trusted; Trellis does not resolve which macro it names.
   its item lists (the branch, and each inline module in it) must hold items only: `mod`,
   `use`, `extern crate`, `const`, `static`, `type`, `fn`, `struct`, `union`, `enum`, `trait`,
   `impl`, an `extern` block, `macro_rules!`, a braced macro invocation, or a macro invocation
-  ended by `;`, with their attributes, and no attribute left without its item. An inner
-  attribute may open an inline module's body, but not a branch. A branch that
+  ended by `;`, with their attributes, and no attribute left without its item. Doc comments
+  count as attributes: `//!` and `/*! */` are inner, `///` and `/** */` outer. Inner
+  attributes may only open an inline module's body, before anything else, and never stand in
+  a branch itself. A branch that
   isn't such a list is not followed.
 - **Every branch.** Each branch's items are items of the module where the invocation stands.
   A `mod name;` in any branch is a module of that file, found by rustc's rules as if it were

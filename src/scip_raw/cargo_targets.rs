@@ -1451,11 +1451,39 @@ const BRANCH_ITEMS: [&str; 17] = [
 /// braced or ended by `;`, and no attribute left without its item.
 fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8], root: bool) -> bool {
     let mut cursor = list.walk();
-    let items: Vec<_> = list
-        .named_children(&mut cursor)
+    let children: Vec<_> = list.named_children(&mut cursor).collect();
+    cfg_if_work(children.len());
+    // Attribute placement, doc comments included: inner attributes open an inline module's
+    // body and never stand in a branch, and an outer attribute needs its item.
+    let mut opened = false;
+    let mut pending_outer = false;
+    for node in &children {
+        let inner = match attribute_role(*node, source) {
+            Some(inner) => inner,
+            None => {
+                if !node.kind().ends_with("comment") {
+                    opened = true;
+                    pending_outer = false;
+                }
+                continue;
+            }
+        };
+        if inner {
+            if root || opened {
+                return false;
+            }
+        } else {
+            opened = true;
+            pending_outer = true;
+        }
+    }
+    if pending_outer {
+        return false;
+    }
+    let items: Vec<_> = children
+        .into_iter()
         .filter(|node| !node.kind().ends_with("comment"))
         .collect();
-    cfg_if_work(items.len());
     let braced = |invocation: tree_sitter::Node<'_>| {
         let mut cursor = invocation.walk();
         let arguments = invocation
@@ -1472,12 +1500,33 @@ fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8], root: bool) -> bool 
         "expression_statement" => is_macro_statement(*item),
         // The grammar takes `impl X;`, which rustc doesn't.
         "impl_item" => item.child_by_field_name("body").is_some(),
-        // `$( $item )*` takes no inner attribute; an inline module's body does.
-        "inner_attribute_item" => !root,
         kind => BRANCH_ITEMS.contains(&kind),
-    }) && items
-        .last()
-        .is_none_or(|last| last.kind() != "attribute_item")
+    })
+}
+
+/// How a node of an item list acts as an attribute (#1614): `Some(true)` for an inner one
+/// (`#![..]`, `//!` or `/*! .. */`), `Some(false)` for an outer one (`#[..]`, `///` or
+/// `/** .. */`), and `None` for a plain comment or an item.
+fn attribute_role(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<bool> {
+    match node.kind() {
+        "inner_attribute_item" => Some(true),
+        "attribute_item" => Some(false),
+        "line_comment" | "block_comment" => {
+            let text = &source[node.byte_range()];
+            if text.starts_with(b"//!") || text.starts_with(b"/*!") {
+                Some(true)
+            } else if (text.starts_with(b"///") && !text.starts_with(b"////"))
+                || (text.starts_with(b"/**")
+                    && !text.starts_with(b"/***")
+                    && !text.starts_with(b"/**/"))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether an inline module's body holds an inner attribute with the identifier `path` in its
@@ -2243,6 +2292,54 @@ mod oracle_cfg_if {
         list || count == 1
     }
 
+    /// What a node is to attribute placement.
+    #[derive(PartialEq)]
+    enum Role {
+        Inner,
+        Outer,
+        Plain,
+        Item,
+    }
+
+    fn role(node: Node<'_>, source: &[u8]) -> Role {
+        let body = text(node, source);
+        match node.kind() {
+            "inner_attribute_item" => Role::Inner,
+            "attribute_item" => Role::Outer,
+            "line_comment" | "block_comment" => {
+                if body.starts_with("//!") || body.starts_with("/*!") {
+                    Role::Inner
+                } else if body.starts_with("///") && !body.starts_with("////")
+                    || body.starts_with("/**")
+                        && !body.starts_with("/***")
+                        && !body.starts_with("/**/")
+                {
+                    Role::Outer
+                } else {
+                    Role::Plain
+                }
+            }
+            _ => Role::Item,
+        }
+    }
+
+    /// Inner attributes only before anything else, and never at a branch's root; no outer
+    /// attribute without the item after it.
+    fn placed(node: Node<'_>, source: &[u8], root: bool) -> bool {
+        let roles: Vec<Role> = (0..node.named_child_count())
+            .filter_map(|index| node.named_child(index as u32))
+            .map(|child| role(child, source))
+            .filter(|role| *role != Role::Plain)
+            .collect();
+        let inner = roles
+            .iter()
+            .take_while(|role| **role == Role::Inner)
+            .count();
+        (!root || inner == 0)
+            && !roles[inner..].contains(&Role::Inner)
+            && roles.last() != Some(&Role::Outer)
+    }
+
     /// Items other than modules and macro invocations.
     const OTHER_ITEMS: [&str; 15] = [
         "attribute_item",
@@ -2278,17 +2375,10 @@ mod oracle_cfg_if {
         root: bool,
         refs: &mut Vec<ModRef>,
     ) -> Option<()> {
-        let items = named(node);
-        if items
-            .last()
-            .is_some_and(|last| last.kind() == "attribute_item")
-            || root
-                && items
-                    .iter()
-                    .any(|item| item.kind() == "inner_attribute_item")
-        {
+        if !placed(node, source, root) {
             return None;
         }
+        let items = named(node);
         for item in items {
             match item.kind() {
                 "mod_item" => {
@@ -2678,6 +2768,12 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "cfg_if! { if #[cfg(unix windows)] { mod a; } }",
             // `$( $item )*` takes no inner attribute at a branch's root (#1632 review).
             "cfg_if! { if #[cfg(unix)] { #![allow(dead_code)] mod a; } }",
+            // Inner doc comments are inner attributes, and inner attributes open a body only.
+            "cfg_if! { if #[cfg(unix)] { /*! inner docs */ mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { //! inner docs\n mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { mod m { fn f() {} #![allow(dead_code)] mod a; } } }",
+            "cfg_if! { if #[cfg(unix)] { mod m { mod a; //! late\n } } }",
+            "cfg_if! { if #[cfg(unix)] { mod a; /// dangling\n } }",
             "cfg_if! { if #[cfg(unix,)] { mod a; } }",
             "cfg_if! { if #[cfg(not())] { mod a; } }",
             "cfg_if! { if #[cfg(not(unix, windows))] { mod a; } }",
@@ -2743,11 +2839,24 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         thread_local! { static X: u8 = 0; }
         mod a;
         mod inner { #![allow(dead_code)] mod b; }
+        mod documented {
+            //! Module docs open the body.
+            /*! And a block one. */
+            // A plain comment.
+            #![allow(unused)]
+            /// An item's docs.
+            mod c;
+        }
     }
 }
 ";
-        let found = cfg_if_targets(lib, &["src/a.rs", "src/inner/b.rs"]);
-        for path in ["src/lib.rs", "src/a.rs", "src/inner/b.rs"] {
+        let found = cfg_if_targets(lib, &["src/a.rs", "src/inner/b.rs", "src/documented/c.rs"]);
+        for path in [
+            "src/lib.rs",
+            "src/a.rs",
+            "src/inner/b.rs",
+            "src/documented/c.rs",
+        ] {
             assert_eq!(of(&found, path), owned("lib", "src/lib.rs"), "{path}");
         }
         assert_eq!(of(&found, "tests/t.rs"), owned("test", "tests/t.rs"));
