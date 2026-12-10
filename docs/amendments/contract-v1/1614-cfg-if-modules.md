@@ -23,21 +23,24 @@ macro's name is trusted; Trellis does not resolve which macro it names.
   its item lists (the branch, and each inline module in it) must hold items only: `mod`,
   `use`, `extern crate`, `const`, `static`, `type`, `fn`, `struct`, `union`, `enum`, `trait`,
   `impl`, an `extern` block, `macro_rules!`, a braced macro invocation, or a macro invocation
-  ended by `;`, with their attributes, and no attribute left without its item. A branch that
+  ended by `;`, with their attributes, and no attribute left without its item. An inner
+  attribute may open an inline module's body, but not a branch. A branch that
   isn't such a list is not followed.
 - **Every branch.** Each branch's items are items of the module where the invocation stands.
   A `mod name;` in any branch is a module of that file, found by rustc's rules as if it were
   written there. Every branch is followed, because which `cfg` holds isn't proved, as for any
   other `#[cfg]`'d module. A module two branches both declare is the same module.
-- **Inline modules.** A `mod name { ... }` without a `path` attribute in a branch is an inline
-  module, and its items are read the same way, with `name` added to the inline path.
+- **Inline modules.** A `mod name { ... }` in a branch with no `path` attribute, outer or inner,
+  is an inline module, and its items are read the same way, with `name` added to the inline
+  path.
 - **Nested.** A `cfg_if!` written as an item of a branch, or of an inline module in one, is read
   the same way, up to 8 levels of `cfg_if!` deep. Each level parses its branches' bytes once
   more, so the depth bounds the work at a fixed multiple of the document. An inline module path
   longer than 256 bytes (its names, one separator each) where a `cfg_if!` is read is not
   followed either, which bounds what each module reference copies.
 - **Not followed.** An invocation that does not have that exact form; an invocation inside an
-  inline module whose attributes hold the identifier `path`, comments aside; a branch that is not a
+  inline module whose outer or inner attributes hold the identifier `path`, comments aside; a
+  branch that is not a
   list of items; a `mod` in a branch whose attributes hold the identifier `path` anywhere in
   their tokens, comments and string literals aside (a `#[path]`, or a `cfg_attr` that could
   set one); a `mod name;` in a block, in the arguments of another macro, or in a

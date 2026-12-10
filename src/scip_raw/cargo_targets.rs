@@ -1449,7 +1449,7 @@ const BRANCH_ITEMS: [&str; 17] = [
 /// Whether a `cfg_if!` branch's item list (its root, or an inline module's body in it) holds
 /// Rust items only (#1614): every child an item kind (an `impl` with its body), a macro item
 /// braced or ended by `;`, and no attribute left without its item.
-fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8], root: bool) -> bool {
     let mut cursor = list.walk();
     let items: Vec<_> = list
         .named_children(&mut cursor)
@@ -1472,10 +1472,29 @@ fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8]) -> bool {
         "expression_statement" => is_macro_statement(*item),
         // The grammar takes `impl X;`, which rustc doesn't.
         "impl_item" => item.child_by_field_name("body").is_some(),
+        // `$( $item )*` takes no inner attribute; an inline module's body does.
+        "inner_attribute_item" => !root,
         kind => BRANCH_ITEMS.contains(&kind),
     }) && items
         .last()
-        .is_none_or(|last| !matches!(last.kind(), "attribute_item" | "inner_attribute_item"))
+        .is_none_or(|last| last.kind() != "attribute_item")
+}
+
+/// Whether an inline module's body holds an inner attribute with the identifier `path` in its
+/// tokens, comments and string literals aside (#1614): `#![path]`, or a `#![cfg_attr]` that
+/// could set one, moves the module's nested modules.
+fn inner_attributes_name_path<'s>(
+    body: tree_sitter::Node<'_>,
+    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
+) -> bool {
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor)
+        .filter(|node| node.kind() == "inner_attribute_item")
+        .any(|node| {
+            leaf_texts(node, text)
+                .iter()
+                .any(|leaf| unraw(leaf) == "path")
+        })
 }
 
 /// The module references of one parsed item list: a file's, or (with `branch` its `cfg_if!`
@@ -1500,7 +1519,7 @@ fn item_refs(
     // `inline_bytes`, which decide whether a `cfg_if!` there may be followed (#1614))
     let mut pending = vec![(root, Some(start), true, start_bytes)];
     while let Some((node, inline, proved, bytes)) = pending.pop() {
-        if depth.is_some() && inline.is_some() && !is_item_list(node, source) {
+        if depth.is_some() && inline.is_some() && !is_item_list(node, source, node == root) {
             modules.uncertain = true;
             return modules;
         }
@@ -1545,8 +1564,11 @@ fn item_refs(
                                 modules.uncertain = true;
                             }
                             let bytes = bytes + unraw(name).len() + 1;
+                            // Its own inner attributes can move its path too (#1614).
+                            let overridden = attributes_name_path(child, &text)
+                                || inner_attributes_name_path(body, &text);
                             if depth.is_some() {
-                                if bytes > MAX_CFG_IF_INLINE_BYTES {
+                                if bytes > MAX_CFG_IF_INLINE_BYTES || overridden {
                                     modules.uncertain = true;
                                     continue;
                                 }
@@ -1554,7 +1576,7 @@ fn item_refs(
                             }
                             let mut nested = inline.clone();
                             nested.push(unraw(name).to_owned());
-                            let proved = proved && !attributes_name_path(child, &text);
+                            let proved = proved && !overridden;
                             pending.push((body, Some(nested), proved, bytes));
                         }
                         (Some(body), None) => pending.push((body, None, false, 0)),
@@ -2134,7 +2156,7 @@ mod oracle_cfg_if {
             {
                 return None;
             }
-            list(tree.root_node(), branch, inline, depth, &mut refs)?;
+            list(tree.root_node(), branch, inline, depth, true, &mut refs)?;
         }
         Some(refs)
     }
@@ -2253,12 +2275,17 @@ mod oracle_cfg_if {
         source: &[u8],
         inline: &[String],
         depth: usize,
+        root: bool,
         refs: &mut Vec<ModRef>,
     ) -> Option<()> {
         let items = named(node);
         if items
             .last()
-            .is_some_and(|last| matches!(last.kind(), "attribute_item" | "inner_attribute_item"))
+            .is_some_and(|last| last.kind() == "attribute_item")
+            || root
+                && items
+                    .iter()
+                    .any(|item| item.kind() == "inner_attribute_item")
         {
             return None;
         }
@@ -2282,10 +2309,16 @@ mod oracle_cfg_if {
                                 .cloned()
                                 .chain([unraw(name).to_owned()])
                                 .collect();
-                            if too_long(&nested) {
+                            let inner_path = named(body).into_iter().any(|node| {
+                                node.kind() == "inner_attribute_item"
+                                    && leaves(node, source)
+                                        .iter()
+                                        .any(|leaf| unraw(leaf) == "path")
+                            });
+                            if too_long(&nested) || inner_path {
                                 return None;
                             }
-                            list(body, source, &nested, depth, refs)?;
+                            list(body, source, &nested, depth, false, refs)?;
                         }
                     }
                 }
@@ -2643,6 +2676,8 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             // #1632 review: the predicate must be one cfg predicate, and a module a branch's
             // `macro_rules!` declares stays the limit.
             "cfg_if! { if #[cfg(unix windows)] { mod a; } }",
+            // `$( $item )*` takes no inner attribute at a branch's root (#1632 review).
+            "cfg_if! { if #[cfg(unix)] { #![allow(dead_code)] mod a; } }",
             "cfg_if! { if #[cfg(unix,)] { mod a; } }",
             "cfg_if! { if #[cfg(not())] { mod a; } }",
             "cfg_if! { if #[cfg(not(unix, windows))] { mod a; } }",
@@ -2722,12 +2757,34 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
     /// spelled, isn't followed, so neither candidate file of its modules gets a target.
     #[test]
     fn a_cfg_if_under_a_path_overridden_inline_module_stays_the_limit() {
-        for outer in [
-            "#[path /* note */ = \"alternate\"]",
-            "#[path = \"alternate\"]",
-            "#[cfg_attr(unix, path = \"alternate\")]",
+        for (outer, inner) in [
+            ("#[path /* note */ = \"alternate\"]", ""),
+            ("#[path = \"alternate\"]", ""),
+            ("#[cfg_attr(unix, path = \"alternate\")]", ""),
+            // An inner attribute moves the module from inside its body (#1632 review).
+            ("", "#![path = \"alternate\"]"),
+            ("", "#![path /* note */ = \"alternate\"]"),
+            ("", "#![cfg_attr(unix, path = \"alternate\")]"),
         ] {
-            let lib = format!("{outer} mod outer {{ cfg_if! {{ if #[cfg(unix)] {{ mod a; }} }} }}");
+            let lib = format!(
+                "{outer} mod outer {{ {inner} cfg_if! {{ if #[cfg(unix)] {{ mod a; }} }} }}"
+            );
+            let found = cfg_if_targets(&lib, &["src/outer/a.rs", "src/alternate/a.rs"]);
+            for path in [
+                "src/lib.rs",
+                "src/outer/a.rs",
+                "src/alternate/a.rs",
+                "tests/t.rs",
+            ] {
+                assert_eq!(of(&found, path), None, "{lib}: {path}");
+            }
+        }
+        // The same inside a branch: an inline module there moved by an inner attribute.
+        for inner in [
+            "#![path = \"alternate\"]",
+            "#![cfg_attr(unix, /* x */ path = \"alternate\")]",
+        ] {
+            let lib = format!("cfg_if! {{ if #[cfg(unix)] {{ mod outer {{ {inner} mod a; }} }} }}");
             let found = cfg_if_targets(&lib, &["src/outer/a.rs", "src/alternate/a.rs"]);
             for path in [
                 "src/lib.rs",
