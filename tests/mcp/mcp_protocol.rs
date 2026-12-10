@@ -692,6 +692,12 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
                 data["instances"].as_array().unwrap().len(),
                 "instances",
             )
+        } else if let Some(declarations) = data.get("declarations") {
+            (
+                "trellis_metrics",
+                declarations.as_array().unwrap().len(),
+                "declarations",
+            )
         } else if let Some(endpoints) = data.get("endpoints") {
             (
                 "trellis_endpoints",
@@ -1217,7 +1223,7 @@ fn both_modes_default_catalog_tools_and_lifecycle() {
         // #1590: by default each tool advertises its small output envelope.
         let catalog: Value =
             serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
-        assert_eq!(catalog.as_array().unwrap().len(), 14);
+        assert_eq!(catalog.as_array().unwrap().len(), 15);
         let expected_list = |id: Value| {
             let result = if legacy {
                 json!({"tools":catalog})
@@ -1468,7 +1474,7 @@ fn framing_ids_negotiation_and_application_validation() {
     for spelling in [r#""\u00e9""#, r#""é""#, r#""\ud83d\ude00""#, r#""😀""#] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{spelling},"method":"tools/list","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
         let v = peer.reply();
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 16);
     }
     for n in ["1e0", "1.0", "-0", "9007199254740991", "-9007199254740991"] {
         peer.send_raw(format!(r#"{{"jsonrpc":"2.0","id":{n},"method":"server/discover","params":{{"_meta":{}}}}}"#,fixture()["modernMeta"]).as_bytes());
@@ -1573,7 +1579,7 @@ fn legacy_title_recovery_max_id_and_root_selection() {
             .as_array()
             .unwrap()
             .len(),
-        14
+        15
     );
     peer.assert_success("trellis mcp");
     // Topology overlap is refused before marker attachment.
@@ -2404,6 +2410,7 @@ async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
             "trellis_endpoints".to_owned(),
             "trellis_rules_diff".to_owned(),
             "trellis_rules_for".to_owned(),
+            "trellis_metrics".to_owned(),
         ]);
         assert_eq!(names, expected_names);
         let found = peer.ask(call(
@@ -3668,7 +3675,7 @@ fn per_call_selection_admits_unrelated_checkouts() {
 fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
     let catalog: Value =
         serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 15);
+    assert_eq!(catalog.as_array().unwrap().len(), 16);
     for entry in catalog.as_array().unwrap() {
         let defs = &entry["outputSchema"]["$defs"];
         // #864: one `Failure` per tool. An answering `workspace` requires `catchingUp` and
@@ -6248,9 +6255,9 @@ fn invalid_calls_and_non_w1_stubs_never_open_derived_databases() {
 
 /// A read gate that holds every MCP selected read until opened.
 #[derive(Clone, Default)]
-struct ReadGate(std::sync::Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>);
+pub(crate) struct ReadGate(std::sync::Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>);
 impl ReadGate {
-    fn hook(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+    pub(crate) fn hook(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
         let gate = self.clone();
         std::sync::Arc::new(move || {
             let (state, changed) = &*gate.0;
@@ -6263,7 +6270,7 @@ impl ReadGate {
         })
     }
     /// Wait (bounded only by the hang backstop) until `count` reads are held.
-    fn await_held(&self, count: usize) {
+    pub(crate) fn await_held(&self, count: usize) {
         let (state, changed) = &*self.0;
         let held = state.lock().unwrap();
         let (held, timeout) = changed
@@ -6271,7 +6278,7 @@ impl ReadGate {
             .unwrap();
         assert!(!timeout.timed_out(), "only {} reads were held", held.0);
     }
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         let (state, changed) = &*self.0;
         // Poison-tolerant: `Drop` opens the gate while a failed test unwinds,
         // and a second panic there would abort the whole test binary.
@@ -6388,7 +6395,7 @@ fn budgeted_session(
 
 /// A session with its own call-worker budget, never the process-wide one the
 /// other tests in this binary share (#869).
-fn hooked_session(
+pub(crate) fn hooked_session(
     identity: &trellis::store::topology::WorkspaceIdentity,
     registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
     session: u64,
@@ -7063,7 +7070,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 52,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 53,
             "{reply}"
         );
     }
@@ -14631,7 +14638,8 @@ fn object_valued_input_refs_declare_type_object() {
     assert!(checked.contains(&"trellis_rules_explain.target".to_owned()));
     assert!(checked.contains(&"trellis_rules_explain.destination".to_owned()));
     assert!(checked.contains(&"trellis_find_symbols.expectedBasis".to_owned()));
-    assert_eq!(checked.len(), 16, "{checked:?}");
+    assert!(checked.contains(&"trellis_metrics.expectedBasis".to_owned()));
+    assert_eq!(checked.len(), 17, "{checked:?}");
     // Nested: the explain destination union and each of its branches say so too.
     let explain = list["result"]["tools"]
         .as_array()
