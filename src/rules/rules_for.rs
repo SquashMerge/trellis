@@ -178,6 +178,19 @@ pub(crate) fn rules_for(
         .iter()
         .filter_map(crate::apps::App::nested_root)
         .collect();
+    // Every layer a reference can reach, in name order (#1376): each verdict group lists its
+    // layers so. Sorted once, for every asked path.
+    let mut reachable: Vec<&str> = config
+        .layers
+        .keys()
+        .map(String::as_str)
+        .chain(implicit.iter().copied())
+        .collect();
+    ensure!(
+        work.charge(reachable.len()),
+        "bounded_work: rules_for layer table budget"
+    );
+    reachable.sort_unstable();
     // #1569: a root layer named like an implicit layer fails here as it fails the check.
     validate_implicit_layers(config, &apps)?;
     let scope = AppScope::new(config, &apps);
@@ -229,16 +242,11 @@ pub(crate) fn rules_for(
                 // app's implicit one (#1569), with the verdict `rules check` gives: across
                 // scopes, `cross_app` unless the source's app declares `may_use`.
                 ensure!(
-                    work.charge(config.layers.len() + implicit.len()),
+                    work.charge(reachable.len()),
                     "bounded_work: rules_for layer table budget"
                 );
                 let mut groups: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
-                for other in config
-                    .layers
-                    .keys()
-                    .map(String::as_str)
-                    .chain(implicit.iter().copied())
-                {
+                for &other in &reachable {
                     check()?;
                     groups
                         .entry(layer_verdict(config, &scope, name, other))

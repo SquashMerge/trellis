@@ -754,3 +754,58 @@ fn rules_for_judges_no_ordinary_manifest() {
     let answer = ask("src/main.rs", &without).unwrap();
     assert_eq!(answer["paths"][0]["layer"]["name"], "top");
 }
+
+/// Review of #1634, round four: each `rules for` verdict group lists its layers in name order
+/// (#1376), root-file and implicit layers alike.
+#[test]
+fn rules_for_groups_list_layers_in_name_order() {
+    let outer = package("outer", "");
+    let workspace = |name: &str| package(name, "[workspace]\n");
+    let (alpha, beta) = (workspace("alpha"), workspace("beta"));
+    let facts = |path: &str| {
+        [PathFacts {
+            path: path.into(),
+            stored: None,
+        }]
+    };
+    // A nested source: another nested app `beta` and a root layer `zeta` in one group.
+    let files = [
+        ("Cargo.toml", outer.as_str()),
+        ("alpha/Cargo.toml", alpha.as_str()),
+        ("beta/Cargo.toml", beta.as_str()),
+    ];
+    let config = parse("version = 1\n[layers.zeta]\norder = 1\npaths = [\"src/**\"]\n").unwrap();
+    let answer = rules_for(
+        &config,
+        &facts("alpha/src/lib.rs"),
+        &manifests("set", &files),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        answer["paths"][0]["references"],
+        json!([{"status":"conforms","key":"same_layer","layers":["alpha"]},
+            {"status":"unknown","key":"cross_app","layers":["beta","zeta"]}])
+    );
+    // A root source: two nested apps whose manifest order is not their name order
+    // (`tool-x/Cargo.toml` sorts before `tool/Cargo.toml`), and a root layer between them.
+    let (tool, tool_x) = (workspace("tool"), workspace("tool-x"));
+    let files = [
+        ("Cargo.toml", outer.as_str()),
+        ("tool/Cargo.toml", tool.as_str()),
+        ("tool-x/Cargo.toml", tool_x.as_str()),
+    ];
+    let config = parse("version = 1\n[layers.tool-m]\norder = 1\npaths = [\"src/**\"]\n").unwrap();
+    let answer = rules_for(
+        &config,
+        &facts("src/lib.rs"),
+        &manifests("set", &files),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        answer["paths"][0]["references"],
+        json!([{"status":"conforms","key":"same_layer","layers":["tool-m"]},
+            {"status":"unknown","key":"cross_app","layers":["tool","tool-x"]}])
+    );
+}
