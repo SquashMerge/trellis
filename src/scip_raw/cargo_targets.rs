@@ -1865,7 +1865,13 @@ fn item_refs(
                         (Some(inline), true) => {
                             // A module-level `cfg_if!` declares its branches' modules here
                             // (#1614).
-                            take_cfg_if(child, source, inline, depth, cfg_if, &mut modules.refs)
+                            match take_cfg_if(child, source, inline, depth, cfg_if) {
+                                Some(found) => {
+                                    modules.refs.extend(found);
+                                    true
+                                }
+                                None => false,
+                            }
                         }
                         _ => false,
                     };
@@ -1899,44 +1905,41 @@ fn item_refs(
     // not followed: uncertain when it holds a `mod name;`.
     let capped = file_cfg_ifs.len() > MAX_CFG_IF_INVOCATIONS;
     for (invocation, inline) in file_cfg_ifs {
-        if (capped || !take_cfg_if(invocation, source, &inline, None, cfg_if, &mut modules.refs))
-            && declares_file_module(invocation, &text)
-        {
-            modules.uncertain = true;
+        let found = if capped {
+            None
+        } else {
+            take_cfg_if(invocation, source, &inline, None, cfg_if)
+        };
+        match found {
+            Some(found) => modules.refs.extend(found),
+            None if declares_file_module(invocation, &text) => modules.uncertain = true,
+            None => {}
         }
     }
     modules
 }
 
 /// Takes one module-level `cfg_if!` the walk may follow (#1614): queues its branches, or
-/// (the test oracle) reads it at once. `false` when it isn't followed.
+/// (the test oracle) reads it at once. The module references read at once (none when
+/// queued), or `None` when it isn't followed.
 fn take_cfg_if(
     invocation: tree_sitter::Node<'_>,
     source: &[u8],
     inline: &[String],
     depth: Option<usize>,
     cfg_if: &mut CfgIf<'_>,
-    refs: &mut Vec<ModRef>,
-) -> bool {
+) -> Option<Vec<ModRef>> {
     let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
     let level = depth.map_or(0, |depth| depth + 1);
     match cfg_if {
-        CfgIf::Defer(queue) => match cfg_if_branches(invocation, source, inline, level) {
-            Some(branches) => {
-                let fallback = depth.is_none() && declares_file_module(invocation, &text);
-                queue.push(DeferredCfgIf { branches, fallback });
-                true
-            }
-            None => false,
-        },
+        CfgIf::Defer(queue) => {
+            let branches = cfg_if_branches(invocation, source, inline, level)?;
+            let fallback = depth.is_none() && declares_file_module(invocation, &text);
+            queue.push(DeferredCfgIf { branches, fallback });
+            Some(Vec::new())
+        }
         #[cfg(test)]
-        CfgIf::Read(read) => match read(invocation, source, inline, level) {
-            Some(found) => {
-                refs.extend(found);
-                true
-            }
-            None => false,
-        },
+        CfgIf::Read(read) => read(invocation, source, inline, level),
     }
 }
 
