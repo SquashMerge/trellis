@@ -205,8 +205,12 @@ impl<'a> IndexedJoinStore for Metered<'_, 'a> {
         = <MemoryJoinStore<'a> as IndexedJoinStore>::Restricted<'i>
     where
         Self: 'i;
-    fn restrict<'i>(&'i self, claims: &'i CapturedScipInventory) -> Result<Self::Restricted<'i>> {
-        self.inner.restrict(claims)
+    fn restrict<'i>(
+        &'i self,
+        claims: &'i CapturedScipInventory,
+        shared: std::collections::BTreeSet<String>,
+    ) -> Result<Self::Restricted<'i>> {
+        self.inner.restrict(claims, shared)
     }
     type Index = MemoryJoinIndex;
     fn new_index(&self) -> MemoryJoinIndex {

@@ -746,6 +746,16 @@ fn call_graph_bounds_are_exact_and_unclamped() {
         v["semanticProducerId"] = producer;
         assert_eq!(validate(name, Some(&v)), Ok(()));
     }
+    for direction in [json!("callees"), json!("callers")] {
+        let mut v = good(name);
+        v["direction"] = direction;
+        assert_eq!(validate(name, Some(&v)), Ok(()));
+    }
+    for direction in [json!(null), json!("incoming"), json!(true)] {
+        let mut v = good(name);
+        v["direction"] = direction;
+        check(name, &v, "invalid_request");
+    }
     for field in ["view", "limit", "revisionId", "sourceSetId"] {
         let mut v = good(name);
         v[field] = json!(1);

@@ -1005,12 +1005,12 @@ fn legacy_mcp_reconnect_restores_handshake_without_new_client() {
 
 /// While a call is held at the daemon's send decision, the relay keeps
 /// answering input (Decision 0009 §7): protocol errors locally, at most 16
-/// outstanding requests and 4 outstanding calls (the excess refused at once,
+/// outstanding non-call requests and 16 outstanding calls (the excess refused at once,
 /// calls in the pre-resolution shape), an outstanding ID refused as a
 /// duplicate, and a cancelled ID reusable. A cancel written in the burst still
 /// suppresses the held call.
 #[test]
-fn cancellation_precedes_invalid_queue_and_sixteen_follow_ons() {
+fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
     use std::os::unix::net::UnixListener;
     for variant in [
         "protocol",
@@ -1087,7 +1087,7 @@ fn cancellation_precedes_invalid_queue_and_sixteen_follow_ons() {
                 push("x".repeat(16_385));
             }
             "requests" => (100..118).for_each(|id| push(list(id).to_string())),
-            "calls" => (200..204).for_each(|id| push(call(json!(id)).to_string())),
+            "calls" => (200..216).for_each(|id| push(call(json!(id)).to_string())),
             "duplicate" => {
                 push(list(8).to_string());
                 push(list(8).to_string());
@@ -1099,7 +1099,7 @@ fn cancellation_precedes_invalid_queue_and_sixteen_follow_ons() {
                 push(list(8).to_string());
             }
         }
-        // With calls, A must still be outstanding when the fourth arrives: its
+        // With calls, A must still be outstanding when the overflow arrives: its
         // cancel follows the refusal instead of riding in the burst.
         if variant != "calls" {
             push(cancel(json!("cancel-A")).to_string());
@@ -1142,16 +1142,15 @@ fn cancellation_precedes_invalid_queue_and_sixteen_follow_ons() {
                 assert_eq!(refused_ids, vec![116, 117]);
             }
             "calls" => {
-                // A and three more are outstanding: the fourth is refused.
+                // A and fifteen more are outstanding: the next one is refused.
                 let refused = next();
-                assert_eq!(refused["id"], 203, "{refused}");
+                assert_eq!(refused["id"], 215, "{refused}");
                 let envelope = &refused["result"]["structuredContent"];
                 assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
                 assert_eq!(envelope["error"]["retryable"], true);
-                // #528: the relay, which agents talk to, names the per-connection limit.
                 assert_eq!(
                     envelope["error"]["message"],
-                    "Too many concurrent tool calls on this connection (limit 4); wait for one to finish"
+                    "Too many outstanding tool calls on this connection (limit 16)"
                 );
                 assert_eq!(
                     envelope["error"]["attemptedWorkspace"]["value"],
@@ -1184,21 +1183,20 @@ fn cancellation_precedes_invalid_queue_and_sixteen_follow_ons() {
                 }
             }
             "calls" => {
-                // Calls that finish together are decided as one batch: the
-                // daemon pauses at each one's launch_final before writing any
-                // of their replies, so all three are released first (#742).
-                for _ in 0..3 {
+                // The daemon can pause several calls at launch_final before
+                // writing any replies. Release each in order of arrival there.
+                for _ in 0..15 {
                     hold(&listener).write_all(b"x").unwrap();
                 }
                 let mut answered = Vec::new();
-                for _ in 0..3 {
+                for _ in 0..15 {
                     let reply = next();
                     // The relay's deadline answer is a result object too.
                     assert_eq!(reply["result"]["isError"], false, "{reply}");
                     answered.push(reply["id"].as_u64().unwrap());
                 }
                 answered.sort_unstable();
-                assert_eq!(answered, vec![200, 201, 202]);
+                assert_eq!(answered, (200..215).collect::<Vec<_>>());
             }
             "duplicate" => {
                 // The original ID8 is answered once the daemon is released.
@@ -2538,10 +2536,9 @@ fn relay_decides_by_acceptance_even_when_held_past_the_deadline() {
     finish_peer(peer, daemon, &phase_path);
 }
 
-/// #127 per ID: an immediate refusal (the fifth call) is a decided outcome
-/// too, so a cancel the client wrote before it suppresses it.
+/// The relay suppresses a cancelled fifth call while the daemon is busy.
 #[test]
-fn a_cancel_written_with_a_fifth_call_suppresses_its_refusal() {
+fn relay_admission_suppresses_a_cancelled_fifth_call() {
     let home = tempfile::tempdir().unwrap();
     let root = checkout(home.path());
     let (daemon, listener, phase_path) = phase_daemon(home.path(), Some("launch_final"));
@@ -2598,7 +2595,7 @@ fn a_cancel_written_with_a_fifth_call_suppresses_its_refusal() {
             .lines
             .recv_timeout(trellis::testing::HANG_BACKSTOP)
             .unwrap();
-        assert_ne!(reply["id"], 5, "the cancelled refusal was written: {reply}");
+        assert_ne!(reply["id"], 5, "the cancelled call was written: {reply}");
         assert!(
             reply["result"]["structuredContent"]["data"].is_object(),
             "{reply}"
@@ -2608,9 +2605,18 @@ fn a_cancel_written_with_a_fifth_call_suppresses_its_refusal() {
     releaser.join().unwrap();
     answered.sort_unstable();
     assert_eq!(answered, vec![1, 2, 3, 4]);
-    assert!(
-        peer.lines.recv_timeout(Duration::from_millis(300)).is_err(),
-        "a reply for the cancelled fifth call"
+    writeln!(
+        peer.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{
+            "_meta":describe_frame(json!(0))["params"]["_meta"]}})
+    )
+    .unwrap();
+    assert_eq!(
+        peer.lines
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap()["id"],
+        6
     );
     finish_peer(peer, daemon, &phase_path);
 }

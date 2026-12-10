@@ -156,6 +156,8 @@ independent matrix build remains owned by the background fill owner and finishes
 even after a query's vector-budget fallback or cancellation/drop; it is not detached query
 inference. There is no per-vector checksum, signing or same-user tamper-detection requirement.
 
+*Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The optional vector budget starts at worker admission.*
+
 The model is local, pinned and in-process via Candle. One model is active at a time. Supported
 models only: verify configured files against Trellis’s reviewed model pin; do not execute
 upstream Python code. Unknown/mismatched or not-yet-loaded models give the search unavailable

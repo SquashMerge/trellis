@@ -119,6 +119,24 @@ fn an_import_and_a_use_through_it_deviate() {
 }
 
 #[test]
+fn an_absolute_import_and_a_use_through_it_deviate() {
+    let text = "use ::std::fs;\npub fn f(p: &str) {\n    fs::read(p);\n}\n";
+    assert_eq!(
+        deviation(text),
+        vec![(1, "::std::fs".into()), (3, "fs::read".into())]
+    );
+}
+
+#[test]
+fn an_absolute_crate_alias_reaches_its_paths() {
+    let text = "use ::std as s;\npub fn f() {\n    s::net::TcpListener::bind(\"x\");\n}\n";
+    assert_eq!(
+        deviation(text),
+        vec![(3, "s::net::TcpListener::bind".into())]
+    );
+}
+
+#[test]
 fn a_use_list_leaf_deviates_alone() {
     // `io` is std's too, but no selected path names it.
     let text = "use std::{io, fs};\npub fn f() -> io::Result<Vec<u8>> {\n    fs::read(\"x\")\n}\n";
@@ -256,6 +274,35 @@ fn a_reexport_stays_unknown_with_its_reason() {
     assert_eq!(
         row(&data, RULE, "src/adapters/platform.rs", "std")["status"],
         "conforms"
+    );
+}
+
+#[test]
+fn an_absolute_named_reexport_stays_unknown_with_its_reason() {
+    let snapshot = crate_with(
+        &[(
+            "io",
+            "pub fn f() { crate::adapters::platform::io::read(\"x\"); }",
+        )],
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("src/adapters/mod.rs", "pub mod platform;\n"),
+            (
+                "src/adapters/platform.rs",
+                "mod std {} pub use ::std::fs as io;\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        reason(
+            &snapshot,
+            "src/domain/io.rs",
+            "crate::adapters::platform::io::read",
+        ),
+        THROUGH_REEXPORT
     );
 }
 

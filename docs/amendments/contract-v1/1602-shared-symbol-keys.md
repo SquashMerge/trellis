@@ -35,6 +35,7 @@ them. A shared key whose informations agree on the kind (the same key given by s
 documents) keeps its measured, kind-compatible definitions: a use with one such definition
 resolves to it, and a use with several is ambiguous among them, as any key's use is.
 
+<a id="lifetime-across-rejoin"></a>
 **Lifetime across rejoin.** The shared set is decided once, over every captured claim of the
 artifact, and the same set applies on every side and in every rejoin. A key the original
 artifact shared stays left out at every later destination, even when a rejoin leaves only one
@@ -42,6 +43,8 @@ of its documents eligible. This keeps Decision 0002's invariant that a rejoin mi
 (#567): FULL and the witnessed rejoin both publish the original's rows without that key.
 Restoring the key at such a destination would need new validated evidence and an owner
 decision; this amendment does not do that.
+
+*Amended by [#1611: a shared symbol key is restored once it becomes unique](1611-restore-unique-shared-keys.md).*
 
 **The per-document reason.** The published, typed per-document reason is
 `Coverage.reasons.capturedDiagnostics`, the existing field for a diagnostic of the captured

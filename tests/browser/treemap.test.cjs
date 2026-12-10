@@ -95,7 +95,7 @@ async function sourceText(page) {
 }
 test.before(async () => H.setup(), {timeout:960000});
 test.after(async () => H.cleanup());
-async function published(callback, extra = new Map()) {
+async function published(callback, extra = new Map(), {steadyStatus = false} = {}) {
   const paths = H.fixture("", "placeholder.txt"); rmSync(paths.source);
   for (const [path, text] of [...sources, ...extra]) {
     const target = join(paths.workspace, path); mkdirSync(dirname(target), {recursive:true}); writeFileSync(target, text);
@@ -103,7 +103,7 @@ async function published(callback, extra = new Map()) {
   for (const path of unsupportedFiles) writeFileSync(join(paths.workspace, path), "not indexed source\n");
   mkdirSync(join(paths.workspace, ".trellis"));
   writeFileSync(join(paths.workspace, ".trellis/rules.toml"), 'version = 1\n[layers.source]\norder = 1\npaths = ["**"]\n');
-  let server, browser, context;
+  let server, browser, context, routed;
   try {
     const indexed = await H.run(H.binary, ["index", "--workspace", paths.workspace], {env:paths.env, timeout:120000});
     const pin = indexed.json().status.revision;
@@ -114,6 +114,19 @@ async function published(callback, extra = new Map()) {
     page.on("pageerror", error => errors.push(error.message));
     page.on("console", message => { if (message.type() === "error" && /Content Security Policy|CSP/i.test(message.text())) errors.push(message.text()); });
     page.on("request", request => { const url = new URL(request.url()); if (url.pathname.startsWith("/api/")) requests.push({url, method:request.method()}); });
+    if (steadyStatus) {
+      // The selected checkout's status and head digest always say the daemon is not catching
+      // up, so its startup transitions (#1623) never reach the test. The head is read in full,
+      // without its ETag, so a changed daemon answer cannot reach the page as a 304 either.
+      const status = `/api/checkouts/${server.rootKey}/status`;
+      routed = page;
+      await page.route(url => url.pathname === status || url.pathname === `${status}/head`, async route => {
+        const headers = {...route.request().headers()}; delete headers["if-none-match"];
+        const response = await route.fetch({headers});
+        if (response.status() !== 200) return route.fulfill({response});
+        return route.fulfill({status:200, contentType:"application/json", body:JSON.stringify({...await response.json(), catchingUp:false})});
+      });
+    }
     await H.connect(page, server, paths.token);
     await page.locator("#view-treemap").click(); await ready(page);
     await callback({page, paths, server, pin, requests});
@@ -131,6 +144,8 @@ async function published(callback, extra = new Map()) {
       assert.equal(row.url.searchParams.get("indexRevision"), String(pin.indexRevision));
     }
   } finally {
+    // A head poll still in flight at teardown must not fail the test once its page closes.
+    await routed?.unrouteAll({behavior:"ignoreErrors"});
     await context?.close(); await browser?.close(); await H.stopDaemon(server);
     rmSync(paths.temp, {recursive:true, force:true, maxRetries:10, retryDelay:100});
   }
@@ -676,6 +691,8 @@ test("Treemap keeps to its panel's width, grows only downward, and keeps its sum
 
 // #527: startup reads the full status once and polls only its small head digest, reads the
 // library catalog only on demand, and reads architecture and metrics once per revision.
+// The daemon's status is held steady: one still catching up at startup earns a later full
+// read when the head digest reports the change (#906), which the stall-recovery test covers.
 test("Startup load: one full status, head digests, no eager library catalog, and per-revision architecture and metrics", {timeout:240000}, async () => published(async selected => {
   const {page, requests} = selected;
   const route = row => row.url.pathname.replace(/^\/api\/checkouts\/[0-9a-f]+\//, "");
@@ -706,4 +723,4 @@ test("Startup load: one full status, head digests, no eager library catalog, and
   assert.equal(count("architecture"), architectureReads + 1);
   assert.equal(count("status"), 2, "an explicit Refresh reads the full status");
   assert.equal(count("dependencies"), 0);
-}));
+}, undefined, {steadyStatus:true}));

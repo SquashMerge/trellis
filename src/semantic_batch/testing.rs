@@ -724,9 +724,9 @@ pub fn join_target_callable_sql() -> &'static str {
     crate::semantic_import::staged_target_callable_sql()
 }
 
-/// The shared-key statements (#1602): the per-claim decision and the two counts staging keeps,
-/// for query-plan tests.
-pub fn shared_information_sql() -> [&'static str; 3] {
+/// The shared-key statements (#1602): the per-claim decision, its re-decision at a rejoin's
+/// destination (#1611) and the two counts staging keeps, for query-plan tests.
+pub fn shared_information_sql() -> [&'static str; 4] {
     crate::store::staging::shared_information_sql()
 }
 

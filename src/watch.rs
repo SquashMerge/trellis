@@ -1896,6 +1896,46 @@ mod notify9_tests {
         });
     }
 
+    /// Edit `dir` until `watch` reports one of the edits as
+    /// `reported/edit<n>.js`, writing a new file about every half second
+    /// and counting the files in `edits`.
+    ///
+    /// One write is not enough (#1619). On a loaded macOS host, FSEvents
+    /// can drop a single file event with no rescan notice, on a stream that
+    /// is already live and has delivered other events, and with either
+    /// start mode (a concrete event ID or "since now"). A readiness signal
+    /// cannot help, so the edit itself is repeated until one is observed.
+    /// Each attempt is a new path, so none shares a file with an earlier,
+    /// possibly undelivered event. The property under test is the
+    /// path form an edit is reported in, not the delivery of any one write;
+    /// the hang backstop still bounds the wait.
+    fn edit_until_reported(
+        watch: &mut WatchSignals,
+        dir: &Path,
+        reported: &Path,
+        edits: &mut usize,
+        what: &str,
+    ) {
+        let mut polls = 0;
+        crate::testing::wait_until(what, || {
+            let reported_edit = |path: &PathBuf| {
+                path.parent() == Some(reported)
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("edit"))
+            };
+            if watch.drain().paths.iter().any(reported_edit) {
+                return true;
+            }
+            if polls % 50 == 0 {
+                fs::write(dir.join(format!("edit{edits}.js")), "function e() {}\n").unwrap();
+                *edits += 1;
+            }
+            polls += 1;
+            false
+        });
+    }
+
     /// Audits 2, 4 and 5 with real OS delivery: a checkout nested inside
     /// another watched checkout sees its own edits, in its own root's path
     /// form, and its own root change. Each checkout has its own notify
@@ -1907,16 +1947,24 @@ mod notify9_tests {
         let outer_root = fs::canonicalize(temp.path()).unwrap().join("outer");
         let inner_root = outer_root.join("inner");
         fs::create_dir_all(&inner_root).unwrap();
-        fs::write(inner_root.join("a.js"), "function before() {}\n").unwrap();
         let mut outer = native(&outer_root);
         let mut inner = native(&inner_root);
-        fs::write(inner_root.join("a.js"), "function after() {}\n").unwrap();
-        crate::testing::wait_until("the inner edit", || {
-            inner.drain().paths.contains(Path::new("a.js"))
-        });
-        crate::testing::wait_until("the outer copy of the inner edit", || {
-            outer.drain().paths.contains(Path::new("inner/a.js"))
-        });
+        let mut edits = 0;
+        edit_until_reported(
+            &mut inner,
+            &inner_root,
+            Path::new(""),
+            &mut edits,
+            "the inner edit",
+        );
+        // The outer watcher still holds every inner edit it was sent.
+        edit_until_reported(
+            &mut outer,
+            &inner_root,
+            Path::new("inner"),
+            &mut edits,
+            "the outer copy of an inner edit",
+        );
         fs::rename(&inner_root, outer_root.join("moved")).unwrap();
         wait_urgent(&mut inner, "the inner root change");
     }

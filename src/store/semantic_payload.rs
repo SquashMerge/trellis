@@ -402,20 +402,62 @@ pub(in crate::store) fn payload_key(
     path: &str,
     version: &str,
     terms: &[(String, String, String)],
+    restored: &[String],
 ) -> Option<String> {
     if !inputs.reuse {
         return None;
     }
+    let mut key = serde_json::json!({
+        "joinInputs": inputs.join_inputs,
+        "producer": {"id": producer.id, "version": producer.version, "executableHash": producer.executable_hash},
+        "batch": {"descriptorSha256": descriptor_sha256, "capturedRevision": captured_revision},
+        "document": {"language": language, "path": path, "version": version},
+        "dependencies": terms.iter().map(|(l, p, t)| serde_json::json!({"language": l, "path": p, "term": t})).collect::<Vec<_>>(),
+    });
+    if !restored.is_empty() {
+        key["restoredSharedKeys"] = serde_json::json!(restored);
+    }
     Some(crate::native_ids::digest(
         b"trellis.semantic-payload.v1\0",
-        &crate::native_ids::canonical(&serde_json::json!({
-            "joinInputs": inputs.join_inputs,
-            "producer": {"id": producer.id, "version": producer.version, "executableHash": producer.executable_hash},
-            "batch": {"descriptorSha256": descriptor_sha256, "capturedRevision": captured_revision},
-            "document": {"language": language, "path": path, "version": version},
-            "dependencies": terms.iter().map(|(l, p, t)| serde_json::json!({"language": l, "path": p, "term": t})).collect::<Vec<_>>(),
-        })),
+        &crate::native_ids::canonical(&key),
     ))
+}
+
+/// The keys of `symbols`, a document's published symbol rows, that the batch's original
+/// artifact shared (#1602) and a rejoin restored (#1611), each as its canonical key, sorted.
+/// Empty for every import: a shared key publishes no row there. A delta's inherited document
+/// takes its claims from its base's artifact (#1416), so the base's retained shared claims
+/// decide it whichever of the two batches keys the payload.
+pub(in crate::store) fn restored_shared_keys<'s>(
+    db: &Connection,
+    batch: i64,
+    language: &str,
+    path: &str,
+    symbols: impl Iterator<Item = &'s sem::Symbol>,
+) -> Result<Vec<String>> {
+    let shared: BTreeSet<String> = db
+        .prepare_cached(
+            "SELECT k.symbol FROM semantic_raw_captures c JOIN semantic_raw_shared_keys k \
+             ON k.capture_id=c.capture_id AND k.language=?2 AND k.path=?3 WHERE c.batch_id=\
+             CASE WHEN EXISTS(SELECT 1 FROM semantic_raw_inherited i WHERE i.batch_id=?1 \
+             AND i.language=?2 AND i.path=?3) THEN (SELECT base_batch_id FROM semantic_raw_batches \
+             WHERE batch_id=?1) ELSE ?1 END",
+        )?
+        .query_map(params![batch, language, path], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if shared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut restored = symbols
+        .filter(|symbol| shared.contains(&symbol.key.symbol))
+        .map(|symbol| {
+            let key = crate::native_ids::canonical(&serde_json::to_value(&symbol.key)?);
+            Ok(String::from_utf8(key)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    restored.sort();
+    restored.dedup();
+    Ok(restored)
 }
 
 /// Where a projection takes provenance freshness from.
@@ -822,7 +864,17 @@ mod tests {
             position_encoding: sem::PositionEncoding::Utf8,
         };
         let key = |inputs: &KeyInputs| {
-            payload_key(inputs, &producer, "d", "c", "javascript", "a.js", "v", &[])
+            payload_key(
+                inputs,
+                &producer,
+                "d",
+                "c",
+                "javascript",
+                "a.js",
+                "v",
+                &[],
+                &[],
+            )
         };
         let current = KeyInputs::current(&crate::semantic_batch::limits::BatchLimits::PRODUCTION);
         assert_eq!(
@@ -979,7 +1031,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V51).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V52).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1014,7 +1066,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V51).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V52).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1059,7 +1111,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V51).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V52).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1201,7 +1253,7 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V51).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V52).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();

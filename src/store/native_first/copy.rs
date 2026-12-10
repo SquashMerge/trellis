@@ -122,11 +122,17 @@ pub(crate) fn copy_source(
     // return without the document changing, and only the raw claims can tell (the witness's
     // own rule for omitted original associations). Nor is a tuple an unavailable S published
     // (#826): it is no producer evidence, and the retained selection can still be re-joined.
+    // Nor is a payload that restored a key the original shared (#1611): a witnessed S restores
+    // nothing (its authority declines any restore), so the key is shared again, as when its
+    // other document returns, and the document settles from the original instead.
     let row: Option<(bool, String, Option<i64>)> = db
         .prepare_cached(
             "SELECT d.pending OR EXISTS(SELECT 1 FROM semantic_coverage_reasons r WHERE (r.payload_id=c.payload_id OR r.tuple_id=c.tuple_id) AND r.omitted=1) \
              OR COALESCE(c.state='failed' AND substr(c.diagnostic,1,length(?5)+1)=?5||':',0) \
-             OR COALESCE(c.payload_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.payload_id=c.payload_id AND p.payload_key IS NOT NULL AND p.batch_id=?6 AND p.join_inputs=?7),0),\
+             OR COALESCE(c.payload_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.payload_id=c.payload_id AND p.payload_key IS NOT NULL AND p.batch_id=?6 AND p.join_inputs=?7),0) \
+             OR EXISTS(SELECT 1 FROM semantic_raw_captures rc JOIN semantic_raw_shared_keys k ON k.capture_id=rc.capture_id \
+             AND k.language=d.language AND k.path=d.path JOIN semantic_symbols s ON s.payload_id=c.payload_id AND s.key_symbol=k.symbol \
+             WHERE rc.batch_id=?6),\
              o.basis_pin,c.tuple_id FROM semantic_projection_documents d \
              JOIN semantic_projection_origins o ON o.revision_id=d.revision_id AND o.producer_id=d.producer_id \
              LEFT JOIN semantic_coverage c ON c.revision_id=o.basis_pin AND c.producer_id=o.producer_id \

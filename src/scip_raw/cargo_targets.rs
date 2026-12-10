@@ -172,7 +172,7 @@ impl CargoTargetsBuilder {
                 poisoned.insert(package);
                 continue;
             };
-            match package_targets(&manifest.dir, table, &documents) {
+            match package_targets(&manifest.dir, table, &documents, &self.manifests) {
                 Some(found) => targets.extend(found.into_iter().map(|t| (package, t))),
                 None => {
                     poisoned.insert(package);
@@ -322,6 +322,16 @@ fn reach<'d>(
 /// vertex, module edge, owner association or final eligibility probe.
 pub(crate) struct CargoTargetsContinuation {
     manifests: Vec<Manifest>,
+    /// Each retained manifest by directory, for the workspace search.
+    manifest_dirs: BTreeMap<String, usize>,
+    /// Each `[workspace]` root's membership, read once on first use.
+    workspaces: BTreeMap<String, WorkspaceIndex>,
+    /// Workspace search units taken, so tests can see that a literal edition takes none.
+    #[cfg(test)]
+    workspace_steps: usize,
+    /// Membership entries read and member patterns tried, so tests can bound the work.
+    #[cfg(test)]
+    membership_work: usize,
     files: BTreeMap<String, FileModules>,
     package: usize,
     discovery: Option<TargetDiscovery>,
@@ -354,6 +364,8 @@ struct TargetDiscovery {
     name: String,
     version: Option<String>,
     edition_2015: Option<bool>,
+    /// Cargo's search for the workspace an inherited edition comes from, while it runs.
+    workspace: Option<WorkspaceSearch>,
     kind: usize,
     cursor: String,
     inferred: BTreeMap<String, String>,
@@ -382,10 +394,11 @@ impl TargetDiscovery {
             .get("version")
             .and_then(toml::Value::as_str)
             .map(str::to_owned);
-        let edition_2015 = match package.get("edition") {
-            None => Some(true),
-            Some(toml::Value::String(edition)) => Some(edition == "2015"),
-            _ => None,
+        // Only an inherited edition searches for its workspace, one manifest per unit.
+        let (edition_2015, workspace) = match stated_edition(package) {
+            Edition::Known(edition_2015) => (Some(edition_2015), None),
+            Edition::Unknown => (None, None),
+            Edition::Inherited => (None, WorkspaceSearch::new(&manifest.dir, package)),
         };
         let mut found = vec![];
         let mut push = |kind: &str, root: String| {
@@ -432,6 +445,7 @@ impl TargetDiscovery {
             name,
             version,
             edition_2015,
+            workspace,
             kind: 0,
             cursor: String::new(),
             inferred: BTreeMap::new(),
@@ -566,7 +580,19 @@ impl TargetDiscovery {
 
 impl CargoTargetsContinuation {
     fn new(builder: CargoTargetsBuilder) -> Self {
+        let manifest_dirs = builder
+            .manifests
+            .iter()
+            .enumerate()
+            .map(|(index, manifest)| (manifest.dir.clone(), index))
+            .collect();
         Self {
+            manifest_dirs,
+            workspaces: BTreeMap::new(),
+            #[cfg(test)]
+            workspace_steps: 0,
+            #[cfg(test)]
+            membership_work: 0,
             manifests: builder.manifests,
             files: builder.files,
             package: 0,
@@ -628,6 +654,23 @@ impl CargoTargetsContinuation {
             return None;
         }
         let discovery = self.discovery.as_mut().expect("discovery");
+        if let Some(search) = discovery.workspace.as_mut() {
+            #[cfg(test)]
+            {
+                self.workspace_steps += 1;
+            }
+            if let Some(edition_2015) = search.step(
+                &self.manifests,
+                &self.manifest_dirs,
+                &mut self.workspaces,
+                #[cfg(test)]
+                &mut self.membership_work,
+            ) {
+                discovery.edition_2015 = edition_2015;
+                discovery.workspace = None;
+            }
+            return None;
+        }
         match discovery.advance(manifest, &self.files) {
             Some(false) => {}
             Some(true) => {
@@ -811,6 +854,373 @@ impl CargoTargetsContinuation {
     }
 }
 
+/// What a package manifest states about its edition.
+enum Edition {
+    /// Read exactly: whether it is edition 2015 (also when `edition` is absent).
+    Known(bool),
+    /// An edition this module can't read: a value Cargo doesn't accept, or another shape.
+    Unknown,
+    /// `edition.workspace = true`: the workspace's `[workspace.package] edition`.
+    Inherited,
+}
+
+fn stated_edition(package: &toml::Table) -> Edition {
+    match package.get("edition") {
+        None => Edition::Known(true),
+        Some(toml::Value::String(edition)) => {
+            known_edition(edition).map_or(Edition::Unknown, Edition::Known)
+        }
+        Some(toml::Value::Table(inherit))
+            if inherit.len() == 1
+                && inherit.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+        {
+            Edition::Inherited
+        }
+        Some(_) => Edition::Unknown,
+    }
+}
+
+/// Whether an edition Cargo accepts is 2015; `None` for any other value.
+fn known_edition(edition: &str) -> Option<bool> {
+    match edition {
+        "2015" => Some(true),
+        "2018" | "2021" | "2024" => Some(false),
+        _ => None,
+    }
+}
+
+/// Cargo's search for the workspace root of the package at `member` (#1610): from the
+/// package's own directory upward, the first retained manifest with a `[workspace]` table
+/// that doesn't exclude the package is the root, as in Cargo's `find_root`. The root's
+/// `members` must then include the package. The search proves no root, so the edition stays
+/// unknown, when the package or a manifest on the way names its root by `package.workspace`,
+/// a manifest on the way isn't readable, the root's `members` or `exclude` can't be read
+/// exactly, or the root doesn't list the package.
+struct WorkspaceSearch {
+    member: String,
+    next: Option<String>,
+}
+
+impl WorkspaceSearch {
+    fn new(member: &str, package: &toml::Table) -> Option<Self> {
+        (!package.contains_key("workspace")).then(|| Self {
+            member: member.to_owned(),
+            next: Some(member.to_owned()),
+        })
+    }
+
+    /// One directory of the search. `Some` ends it with the edition proved (`Some(edition_2015)`)
+    /// or not (`None`).
+    fn step(
+        &mut self,
+        manifests: &[Manifest],
+        manifest_dirs: &BTreeMap<String, usize>,
+        workspaces: &mut BTreeMap<String, WorkspaceIndex>,
+        #[cfg(test)] work: &mut usize,
+    ) -> Option<Option<bool>> {
+        let Some(dir) = self.next.take() else {
+            return Some(None);
+        };
+        self.next = (!dir.is_empty()).then(|| parent(&dir).to_owned());
+        // A directory without a retained manifest: look further up.
+        let &index = manifest_dirs.get(&dir)?;
+        let Some(table) = manifests[index].table.as_ref() else {
+            return Some(None);
+        };
+        let Some(workspace) = table.get("workspace") else {
+            // A member manifest naming its own root redirects Cargo's search.
+            let names_root = table
+                .get("package")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|package| package.contains_key("workspace"));
+            return names_root.then_some(None);
+        };
+        // Each root's `members` and `exclude` are read once, for all its members.
+        let workspace = workspaces.entry(dir.clone()).or_insert_with(|| {
+            WorkspaceIndex::new(
+                workspace,
+                &dir,
+                #[cfg(test)]
+                work,
+            )
+        });
+        match workspace.root_of(&dir, &self.member) {
+            Root::Not => None,
+            Root::Unproved => Some(None),
+            // A selected root without an edition proves none: Cargo rejects the member.
+            Root::Found(edition) => Some(edition.and_then(known_edition)),
+        }
+    }
+}
+
+/// One `members` or `exclude` entry whose matches this module can prove (#1610): a literal
+/// path, or (in `members` only) `dir/*`, every child directory of `dir`. Any other glob is
+/// one this module doesn't match, and Cargo rejects some of them.
+enum WorkspaceEntry {
+    Path(String),
+    Children(String),
+}
+
+/// A root's `members` (`children` true) or `exclude` entries, resolved against `dir`.
+/// `None` when the key isn't a list of strings or any entry is outside the supported forms,
+/// so membership in that root can't be proved.
+fn workspace_entries(
+    workspace: &toml::Table,
+    dir: &str,
+    key: &str,
+    children: bool,
+) -> Option<Vec<WorkspaceEntry>> {
+    const GLOB: [char; 6] = ['*', '?', '[', ']', '{', '}'];
+    let entry = |raw: &str| -> Option<WorkspaceEntry> {
+        // An absolute path (`/x`, `/*`, `C:/x`) or a `\` separator is no relative entry.
+        if raw.starts_with('/') || raw.contains('\\') || raw.get(1..2) == Some(":") {
+            return None;
+        }
+        if !raw.contains(GLOB) {
+            return relative(dir, raw).map(WorkspaceEntry::Path);
+        }
+        let raw = raw.trim_end_matches('/');
+        let parent = match raw.rsplit_once('/') {
+            Some((parent, "*")) => parent,
+            None if raw == "*" => "",
+            _ => return None,
+        };
+        let literal = !parent.contains(GLOB) && !parent.split('/').any(|part| part == "..");
+        if !(children && literal) {
+            return None;
+        }
+        relative(dir, parent).map(WorkspaceEntry::Children)
+    };
+    match workspace.get(key) {
+        None => Some(vec![]),
+        Some(toml::Value::Array(values)) => {
+            values.iter().map(|value| entry(value.as_str()?)).collect()
+        }
+        Some(_) => None,
+    }
+}
+
+/// The most `members` plus `exclude` entries one root may have and still prove membership:
+/// one continuation unit reads a root's whole list, so this bounds that unit's work. A root
+/// with more leaves its members' inherited editions unknown.
+const MAX_WORKSPACE_ENTRIES: usize = 256;
+
+/// The most bytes a root's `members` plus `exclude` entries may total and still prove
+/// membership, for the same reason: normalizing them is one unit's work, and one long entry
+/// can be as costly as many short ones. 64 KiB keeps that unit well under a millisecond.
+const MAX_WORKSPACE_ENTRY_BYTES: usize = 64 * 1024;
+
+/// A root's `members` and `exclude` entries, or `None` when its membership can't be proved:
+/// over `MAX_WORKSPACE_ENTRIES` entries or `MAX_WORKSPACE_ENTRY_BYTES` bytes of entries, or
+/// an entry `workspace_entries` doesn't accept.
+fn workspace_membership(
+    workspace: &toml::Table,
+    dir: &str,
+) -> Option<(Vec<WorkspaceEntry>, Vec<WorkspaceEntry>)> {
+    let values = |key: &str| {
+        workspace
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let (members, exclude) = (values("members"), values("exclude"));
+    if members.len() + exclude.len() > MAX_WORKSPACE_ENTRIES {
+        return None;
+    }
+    let bytes: usize = members
+        .iter()
+        .chain(exclude)
+        .map(|value| value.as_str().map_or(0, str::len))
+        .sum();
+    if bytes > MAX_WORKSPACE_ENTRY_BYTES {
+        return None;
+    }
+    Some((
+        workspace_entries(workspace, dir, "members", true)?,
+        workspace_entries(workspace, dir, "exclude", false)?,
+    ))
+}
+
+/// One `[workspace]` root's membership, read once for all its members: literal paths in sets
+/// probed with the member's directories (Cargo's `is_excluded` prefix rule and literal
+/// membership), and the parents named by `dir/*` entries, probed with the member's parent.
+struct WorkspaceIndex {
+    /// `members` or `exclude` can't be proved, or the edition isn't a string.
+    unproved: bool,
+    members: BTreeSet<String>,
+    children_of: BTreeSet<String>,
+    exclude: BTreeSet<String>,
+    edition: Option<String>,
+}
+
+impl WorkspaceIndex {
+    fn new(workspace: &toml::Value, dir: &str, #[cfg(test)] work: &mut usize) -> Self {
+        let mut index = Self {
+            unproved: true,
+            members: BTreeSet::new(),
+            children_of: BTreeSet::new(),
+            exclude: BTreeSet::new(),
+            edition: None,
+        };
+        let Some(workspace) = workspace.as_table() else {
+            return index;
+        };
+        let Some((members, exclude)) = workspace_membership(workspace, dir) else {
+            return index;
+        };
+        #[cfg(test)]
+        {
+            *work += members.len() + exclude.len();
+        }
+        for entry in members {
+            match entry {
+                WorkspaceEntry::Path(path) => index.members.insert(path),
+                WorkspaceEntry::Children(parent) => index.children_of.insert(parent),
+            };
+        }
+        for entry in exclude {
+            if let WorkspaceEntry::Path(path) = entry {
+                index.exclude.insert(path);
+            }
+        }
+        match workspace
+            .get("package")
+            .and_then(|package| package.get("edition"))
+        {
+            None => {}
+            Some(toml::Value::String(edition)) => index.edition = Some(edition.clone()),
+            Some(_) => return index,
+        }
+        index.unproved = false;
+        index
+    }
+
+    /// Whether this root at `dir` is the workspace root of the package at `member`.
+    fn root_of(&self, dir: &str, member: &str) -> Root<'_> {
+        if self.unproved {
+            return Root::Unproved;
+        }
+        // `member` and each of its directories up to `dir`, nearest first.
+        let mut ancestors = vec![member];
+        while let Some(last) = ancestors.last().copied().filter(|last| *last != dir) {
+            ancestors.push(parent(last));
+        }
+        let under = |set: &BTreeSet<String>| ancestors.iter().any(|path| set.contains(*path));
+        if under(&self.exclude) && !under(&self.members) {
+            return Root::Not;
+        }
+        let listed = member == dir
+            || self.members.contains(member)
+            || self.children_of.contains(parent(member));
+        if !listed {
+            return Root::Unproved;
+        }
+        Root::Found(self.edition.as_deref())
+    }
+}
+
+enum Root<'t> {
+    /// Not the package's workspace root: Cargo looks further up.
+    Not,
+    /// The search can't go on exactly.
+    Unproved,
+    /// The root, with its `[workspace.package] edition` when it states one.
+    Found(Option<&'t str>),
+}
+
+/// The test oracle's reading of whether the manifest at `dir` is the workspace root of the
+/// package at `member` (at or below `dir`), by Cargo's rules, without an index.
+#[cfg(test)]
+fn workspace_root<'t>(table: &'t toml::Table, dir: &str, member: &str) -> Root<'t> {
+    let Some(workspace) = table.get("workspace") else {
+        // A member manifest naming its own root redirects Cargo's search.
+        let names_root = table
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|package| package.contains_key("workspace"));
+        return if names_root {
+            Root::Unproved
+        } else {
+            Root::Not
+        };
+    };
+    let Some(workspace) = workspace.as_table() else {
+        return Root::Unproved;
+    };
+    let Some((members, exclude)) = workspace_membership(workspace, dir) else {
+        return Root::Unproved;
+    };
+    let under = |entry: &WorkspaceEntry| match entry {
+        WorkspaceEntry::Path(prefix) => {
+            prefix.is_empty() || member == prefix || member.starts_with(&format!("{prefix}/"))
+        }
+        WorkspaceEntry::Children(_) => false,
+    };
+    // Cargo's `is_excluded`: under an `exclude` path and not under a literal `members` path.
+    if exclude.iter().any(under) && !members.iter().any(under) {
+        return Root::Not;
+    }
+    let listed = member == dir
+        || members.iter().any(|entry| match entry {
+            WorkspaceEntry::Path(path) => path == member,
+            WorkspaceEntry::Children(children_of) => parent(member) == children_of,
+        });
+    if !listed {
+        return Root::Unproved;
+    }
+    let edition = workspace
+        .get("package")
+        .and_then(|package| package.get("edition"));
+    match edition {
+        None => Root::Found(None),
+        Some(toml::Value::String(edition)) => Root::Found(Some(edition)),
+        Some(_) => Root::Unproved,
+    }
+}
+
+/// `entry` resolved against `dir`, normalized; `""` is the workspace root itself. `None` when
+/// it leaves the workspace or is not a relative path.
+fn relative(dir: &str, entry: &str) -> Option<String> {
+    if entry.starts_with('/') || entry.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for part in entry.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// The test oracle's inherited edition: the same rule as `WorkspaceSearch`, as one loop.
+#[cfg(test)]
+fn oracle_inherited_edition(manifests: &[Manifest], member: &str) -> Option<bool> {
+    let own = manifests.iter().find(|manifest| manifest.dir == member)?;
+    let package = own.table.as_ref()?.get("package")?.as_table()?;
+    if package.contains_key("workspace") {
+        return None;
+    }
+    let mut dir = member.to_owned();
+    loop {
+        if let Some(manifest) = manifests.iter().find(|manifest| manifest.dir == dir) {
+            match workspace_root(manifest.table.as_ref()?, &dir, member) {
+                Root::Not => {}
+                Root::Unproved => return None,
+                Root::Found(edition) => return known_edition(edition?),
+            }
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = parent(&dir).to_owned();
+    }
+}
+
 /// `dir/path`, normalized; `None` when it leaves the workspace or is not a document path.
 fn join(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') {
@@ -850,6 +1260,7 @@ fn package_targets(
     dir: &str,
     manifest: &toml::Table,
     documents: &BTreeSet<&str>,
+    manifests: &[Manifest],
 ) -> Option<Vec<CargoTarget>> {
     let Some(package) = manifest.get("package") else {
         // A virtual (workspace-only) manifest declares no target.
@@ -861,11 +1272,10 @@ fn package_targets(
         .get("version")
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
-    let edition_2015 = match package.get("edition") {
-        None => Some(true),
-        Some(toml::Value::String(edition)) => Some(edition == "2015"),
-        // Inherited from the workspace: unknown here.
-        Some(_) => None,
+    let edition_2015 = match stated_edition(package) {
+        Edition::Known(edition_2015) => Some(edition_2015),
+        Edition::Unknown => None,
+        Edition::Inherited => oracle_inherited_edition(manifests, dir),
     };
     let exists = |path: &str| documents.contains(path);
     let at = |relative: &str| join(dir, relative);
@@ -1023,7 +1433,7 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                                 modules.uncertain = true;
                             }
                             let mut nested = inline.clone();
-                            nested.push(name.to_owned());
+                            nested.push(unraw(name).to_owned());
                             pending.push((body, Some(nested)));
                         }
                         (Some(body), None) => pending.push((body, None)),
@@ -1032,9 +1442,10 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
                                 inline: inline.clone(),
                                 path,
                             },
+                            // rustc looks `mod r#name;` up as `name.rs` (#1610).
                             None => ModRef::Conventional {
                                 inline: inline.clone(),
-                                name: name.to_owned(),
+                                name: unraw(name).to_owned(),
                             },
                         }),
                         // A file module declared in a block.
@@ -1062,6 +1473,11 @@ fn module_refs(source: &[u8]) -> Option<FileModules> {
         }
     }
     Some(modules)
+}
+
+/// A module name as rustc looks its file up: a raw identifier without its `r#`.
+fn unraw(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
 }
 
 /// Whether a macro invocation's tokens, string literals aside, hold `mod <name>;`.
@@ -1597,5 +2013,573 @@ mod tests {
             owned("test", "crates/a/tests/t.rs")
         );
         assert_eq!(of(&targets, "src/lib.rs"), None);
+    }
+
+    /// #1610: rustc looks `mod r#name;` up as `name.rs`, so a raw identifier keeps the target.
+    #[test]
+    fn a_raw_identifier_module_is_found_without_its_prefix() {
+        let targets = targets(
+            &[("Cargo.toml", PACKAGE)],
+            &[
+                ("src/lib.rs", "mod r#await;\nmod r#if { mod r#try; }\n"),
+                ("src/await.rs", ""),
+                ("src/if/try.rs", ""),
+                ("tests/t.rs", ""),
+            ],
+        );
+        assert_eq!(of(&targets, "src/lib.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "src/await.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "src/if/try.rs"), owned("lib", "src/lib.rs"));
+        assert_eq!(of(&targets, "tests/t.rs"), owned("test", "tests/t.rs"));
+    }
+
+    /// #1610: `edition.workspace = true` takes the workspace's edition, so an explicit
+    /// `[[bench]]` keeps auto-discovered benches from edition 2018 on and stops them on 2015.
+    /// A package naming its workspace by path, or a workspace without an edition, stays
+    /// unknown, so the package has no targets.
+    #[test]
+    fn an_inherited_edition_is_read_from_the_workspace() {
+        let member = "[package]\nname = \"a\"\nedition.workspace = true\n\
+                      [[bench]]\nname = \"full\"\nharness = false\n";
+        let files = [
+            ("crates/a/src/lib.rs", ""),
+            ("crates/a/benches/full.rs", ""),
+            ("crates/a/benches/auto.rs", ""),
+            ("crates/a/tests/t.rs", ""),
+        ];
+        for (edition, auto) in [
+            ("2024", owned("bench", "crates/a/benches/auto.rs")),
+            ("2015", None),
+        ] {
+            let root = format!(
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"{edition}\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("crates/a/Cargo.toml", member)],
+                &files,
+            );
+            assert_eq!(
+                of(&targets, "crates/a/src/lib.rs"),
+                owned("lib", "crates/a/src/lib.rs")
+            );
+            assert_eq!(
+                of(&targets, "crates/a/benches/full.rs"),
+                owned("bench", "crates/a/benches/full.rs")
+            );
+            assert_eq!(of(&targets, "crates/a/benches/auto.rs"), auto);
+            assert_eq!(
+                of(&targets, "crates/a/tests/t.rs"),
+                owned("test", "crates/a/tests/t.rs")
+            );
+        }
+        let by_path = member.replace(
+            "edition.workspace",
+            "workspace = \"../..\"\nedition.workspace",
+        );
+        for (root, member) in [
+            ("[workspace]\nmembers = [\"crates/a\"]\n", member.to_owned()),
+            (
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                by_path,
+            ),
+        ] {
+            let targets = targets(
+                &[("Cargo.toml", root), ("crates/a/Cargo.toml", &member)],
+                &files,
+            );
+            assert_eq!(of(&targets, "crates/a/src/lib.rs"), None);
+        }
+    }
+
+    /// #1610, the shape that left boa's `crate/` keys shared: a workspace member inheriting
+    /// its edition, with an explicit `[[bench]]` and a raw-identifier module, gets a target
+    /// for its library, module, integration test and bench, each with its own crate root.
+    #[test]
+    fn a_bench_package_with_an_inherited_edition_and_a_raw_module_gets_its_targets() {
+        let root = "[workspace]\nmembers = [\"core/engine\"]\n\
+                    [workspace.package]\nedition = \"2024\"\nversion = \"1.0.0-dev\"\n";
+        let engine = "[package]\nname = \"engine\"\nversion.workspace = true\n\
+                      edition.workspace = true\n[[bench]]\nname = \"full\"\nharness = false\n";
+        let targets = targets(
+            &[("Cargo.toml", root), ("core/engine/Cargo.toml", engine)],
+            &[
+                ("core/engine/src/lib.rs", "pub mod r#await;\n"),
+                ("core/engine/src/await.rs", "pub fn f() {}\n"),
+                ("core/engine/tests/module.rs", "#[test]\nfn t() {}\n"),
+                ("core/engine/benches/full.rs", "fn main() {}\n"),
+            ],
+        );
+        let lib = owned("lib", "core/engine/src/lib.rs");
+        assert_eq!(of(&targets, "core/engine/src/lib.rs"), lib);
+        assert_eq!(of(&targets, "core/engine/src/await.rs"), lib);
+        assert_eq!(
+            of(&targets, "core/engine/tests/module.rs"),
+            owned("test", "core/engine/tests/module.rs")
+        );
+        assert_eq!(
+            of(&targets, "core/engine/benches/full.rs"),
+            owned("bench", "core/engine/benches/full.rs")
+        );
+        let target = targets.target_of("core/engine/src/lib.rs").unwrap();
+        assert_eq!(
+            (target.package.as_str(), target.version.as_deref()),
+            ("engine", None)
+        );
+    }
+
+    /// #1610 review: Cargo's workspace root is the nearest `[workspace]` that doesn't exclude
+    /// the package, not the nearest `[workspace]`. A nearer workspace excluding the member
+    /// leaves the outer 2015 workspace as its root, so `[[bench]] full` stops bench discovery
+    /// and `benches/auto.rs` is no bench. A nearer workspace listing it (even while excluding
+    /// it, as an explicit member wins) is the root, with 2024. A root that doesn't list the
+    /// member proves nothing.
+    #[test]
+    fn an_inherited_edition_comes_from_the_workspace_cargo_selects() {
+        let member = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+                      [[bench]]\nname = \"full\"\n";
+        let files = [
+            ("nested/a/src/lib.rs", ""),
+            ("nested/a/benches/full.rs", ""),
+            ("nested/a/benches/auto.rs", ""),
+        ];
+        let outer =
+            "[workspace]\nmembers = [\"nested/a\"]\n[workspace.package]\nedition = \"2015\"\n";
+        for (root, nested, lib, auto) in [
+            (
+                outer,
+                "[workspace]\nexclude = [\"a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                owned("lib", "nested/a/src/lib.rs"),
+                None,
+            ),
+            (
+                "[workspace]\nexclude = [\"nested/a\"]\n",
+                "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                owned("lib", "nested/a/src/lib.rs"),
+                owned("bench", "nested/a/benches/auto.rs"),
+            ),
+            (
+                outer,
+                "[workspace]\nmembers = [\"a\"]\nexclude = [\"a\"]\n\
+                 [workspace.package]\nedition = \"2024\"\n",
+                owned("lib", "nested/a/src/lib.rs"),
+                owned("bench", "nested/a/benches/auto.rs"),
+            ),
+            (
+                outer,
+                "[workspace]\nmembers = [\"b\"]\n[workspace.package]\nedition = \"2024\"\n",
+                None,
+                None,
+            ),
+            (
+                "[workspace]\nmembers = [\"nested/*\"]\n[workspace.package]\nedition = \"2015\"\n",
+                "[workspace]\nexclude = [\"a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                owned("lib", "nested/a/src/lib.rs"),
+                None,
+            ),
+        ] {
+            let targets = targets(
+                &[
+                    ("Cargo.toml", root),
+                    ("nested/Cargo.toml", nested),
+                    ("nested/a/Cargo.toml", member),
+                ],
+                &files,
+            );
+            assert_eq!(of(&targets, "nested/a/src/lib.rs"), lib, "{root}{nested}");
+            assert_eq!(
+                of(&targets, "nested/a/benches/auto.rs"),
+                auto,
+                "{root}{nested}"
+            );
+        }
+    }
+
+    /// #1610 review: an edition Cargo doesn't accept, stated or inherited, is unknown, so a
+    /// package whose discovery depends on it has no targets.
+    #[test]
+    fn an_unsupported_edition_stays_unknown() {
+        let files = [
+            ("crates/a/src/lib.rs", ""),
+            ("crates/a/benches/full.rs", ""),
+        ];
+        let bench = "[[bench]]\nname = \"full\"\n";
+        for (root, edition) in [
+            (
+                "[workspace]\nmembers = [\"crates/a\"]\n[workspace.package]\nedition = \"not-an-edition\"\n",
+                "edition.workspace = true",
+            ),
+            (
+                "[workspace]\nmembers = [\"crates/a\"]\n",
+                "edition = \"not-an-edition\"",
+            ),
+        ] {
+            let member = format!("[package]\nname = \"a\"\n{edition}\n{bench}");
+            let targets = targets(
+                &[("Cargo.toml", root), ("crates/a/Cargo.toml", &member)],
+                &files,
+            );
+            assert_eq!(of(&targets, "crates/a/src/lib.rs"), None, "{edition}");
+        }
+    }
+
+    /// #1610 review: only an inherited edition searches for its workspace. A literal edition
+    /// takes no search unit, however deep the package; an inherited one takes one unit per
+    /// directory up to its root.
+    #[test]
+    fn only_an_inherited_edition_searches_for_its_workspace() {
+        let steps = |edition: &str| {
+            let root =
+                "[workspace]\nmembers = [\"a/b/c/d\"]\n[workspace.package]\nedition = \"2024\"\n";
+            let member =
+                format!("[package]\nname = \"d\"\n{edition}\n[[bench]]\nname = \"full\"\n");
+            let config: Vec<Value> = [("Cargo.toml", root), ("a/b/c/d/Cargo.toml", &member)]
+                .iter()
+                .map(|(path, text)| json!({"path": path, "type": "present", "bytes": hex::encode(text)}))
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for path in [
+                "a/b/c/d/src/lib.rs",
+                "a/b/c/d/benches/full.rs",
+                "a/b/c/d/benches/auto.rs",
+            ] {
+                builder.add_document(path, b"");
+            }
+            let mut continuation = builder.into_continuation();
+            let targets = loop {
+                if let Some(targets) = continuation.advance() {
+                    break targets;
+                }
+            };
+            (
+                continuation.workspace_steps,
+                of(&targets, "a/b/c/d/benches/auto.rs"),
+            )
+        };
+        let auto = owned("bench", "a/b/c/d/benches/auto.rs");
+        assert_eq!(steps("edition = \"2024\""), (0, auto.clone()));
+        // a/b/c/d, a/b/c, a/b, a, then the root.
+        assert_eq!(steps("edition.workspace = true"), (5, auto));
+    }
+
+    /// #1610 re-review: a selected root that states no edition ends the search. Cargo picks the
+    /// nearer workspace, which lists `a`, and rejects the missing edition; the outer 2024
+    /// workspace never applies, so the member has no targets (the oracle agrees).
+    #[test]
+    fn a_selected_root_without_an_edition_proves_none() {
+        let member = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+                      [[bench]]\nname = \"full\"\n";
+        let targets = targets(
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"nested/a\"]\n[workspace.package]\nedition = \"2024\"\n",
+                ),
+                ("nested/Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+                ("nested/a/Cargo.toml", member),
+            ],
+            &[
+                ("nested/a/src/lib.rs", ""),
+                ("nested/a/benches/full.rs", ""),
+                ("nested/a/benches/auto.rs", ""),
+            ],
+        );
+        assert_eq!(of(&targets, "nested/a/src/lib.rs"), None);
+        assert_eq!(of(&targets, "nested/a/benches/full.rs"), None);
+        assert_eq!(of(&targets, "nested/a/benches/auto.rs"), None);
+    }
+
+    /// #1610 re-review: a root's `members` and `exclude` are read once for all its members, and
+    /// a member tries only the globs filed under its directories, so membership work grows
+    /// linearly with the number of inheriting members.
+    #[test]
+    fn workspace_membership_work_grows_linearly() {
+        let work = |members: usize, glob: bool| {
+            let listed: Vec<String> = (0..members).map(|i| format!("\"crates/m{i}\"")).collect();
+            let root = format!(
+                "[workspace]\nmembers = [{}]\nexclude = [\"other\"]\n\
+                 [workspace.package]\nedition = \"2024\"\n",
+                if glob {
+                    "\"crates/*\"".to_owned()
+                } else {
+                    listed.join(", ")
+                }
+            );
+            let packages: Vec<(String, String)> = (0..members)
+                .map(|i| {
+                    (
+                        format!("crates/m{i}/Cargo.toml"),
+                        format!(
+                            "[package]\nname = \"m{i}\"\nedition.workspace = true\n\
+                             [[bench]]\nname = \"full\"\n"
+                        ),
+                    )
+                })
+                .collect();
+            let config: Vec<Value> = std::iter::once(("Cargo.toml".to_owned(), root))
+                .chain(packages)
+                .map(|(path, text)| {
+                    json!({"path": path, "type": "present", "bytes": hex::encode(text)})
+                })
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for i in 0..members {
+                builder.add_document(&format!("crates/m{i}/src/lib.rs"), b"");
+                builder.add_document(&format!("crates/m{i}/benches/auto.rs"), b"");
+            }
+            let mut continuation = builder.into_continuation();
+            let targets = loop {
+                if let Some(targets) = continuation.advance() {
+                    break targets;
+                }
+            };
+            for i in 0..members {
+                assert_eq!(
+                    of(&targets, &format!("crates/m{i}/benches/auto.rs")),
+                    owned("bench", &format!("crates/m{i}/benches/auto.rs"))
+                );
+            }
+            continuation.membership_work
+        };
+        // Literal members: each entry read once (members plus one exclude), no glob tried.
+        assert_eq!(work(16, false), 17);
+        assert_eq!(work(32, false), 33);
+        // One `crates/*`: read once, then a set lookup per member.
+        assert_eq!(work(16, true), 2);
+        assert_eq!(work(32, true), 2);
+    }
+
+    /// #1610 re-review: many `dir/*` roots, each read once, so the work is one entry per root.
+    #[test]
+    fn many_child_glob_roots_are_each_read_once() {
+        let work = |roots: usize| {
+            let mut config = vec![];
+            let mut builder_files = vec![];
+            for r in 0..roots {
+                config.push((
+                    format!("w{r}/Cargo.toml"),
+                    "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nedition = \"2024\"\n"
+                        .to_owned(),
+                ));
+                for m in 0..2 {
+                    config.push((
+                        format!("w{r}/crates/m{m}/Cargo.toml"),
+                        format!(
+                            "[package]\nname = \"m{m}\"\nedition.workspace = true\n\
+                             [[bench]]\nname = \"full\"\n"
+                        ),
+                    ));
+                    builder_files.push(format!("w{r}/crates/m{m}/benches/auto.rs"));
+                }
+            }
+            let config: Vec<Value> = config
+                .into_iter()
+                .map(|(path, text)| {
+                    json!({"path": path, "type": "present", "bytes": hex::encode(text)})
+                })
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for path in &builder_files {
+                builder.add_document(path, b"");
+            }
+            let mut continuation = builder.into_continuation();
+            let targets = loop {
+                if let Some(targets) = continuation.advance() {
+                    break targets;
+                }
+            };
+            for path in &builder_files {
+                assert_eq!(of(&targets, path), owned("bench", path));
+            }
+            continuation.membership_work
+        };
+        assert_eq!(work(16), 16);
+        assert_eq!(work(32), 32);
+    }
+
+    /// #1610 re-review: `members` and `exclude` are proved only for literal paths and a whole
+    /// final `dir/*`. Any other glob (`?`, a partial `*`, `[`, `{`, `**`), or one Cargo rejects,
+    /// makes the root's membership unprovable even beside a literal hit: no targets.
+    #[test]
+    fn only_literal_and_child_glob_members_are_proved() {
+        let member =
+            "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+        let files = [
+            ("crates/a/src/lib.rs", ""),
+            ("crates/a/benches/auto.rs", ""),
+        ];
+        let auto = |members: &str, exclude: &str| {
+            let root = format!(
+                "[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n\
+                 [workspace.package]\nedition = \"2024\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("crates/a/Cargo.toml", member)],
+                &files,
+            );
+            of(&targets, "crates/a/benches/auto.rs")
+        };
+        let bench = owned("bench", "crates/a/benches/auto.rs");
+        assert_eq!(auto("\"crates/a\"", ""), bench);
+        assert_eq!(auto("\"crates/*\"", ""), bench);
+        assert_eq!(auto("\"crates/*/\"", ""), bench);
+        for unproved in [
+            "\"crates/[bad\", \"crates/a\"",
+            "\"crates/?\"",
+            "\"crates/a*\"",
+            "\"crates/*a\"",
+            "\"*/a\"",
+            "\"crates/**\"",
+            "\"crates/{a,b}\"",
+            "\"crates/[ab]\", \"crates/a\"",
+        ] {
+            assert_eq!(auto(unproved, ""), None, "{unproved}");
+        }
+        // An unsupported `exclude` entry also leaves the root unproved.
+        assert_eq!(auto("\"crates/a\"", "\"other/*\""), None);
+    }
+
+    /// #1610 re-review: a root over `MAX_WORKSPACE_ENTRIES` entries proves no membership and
+    /// isn't normalized; at the cap it is, in one unit of at most the cap's work.
+    #[test]
+    fn a_root_over_the_entry_cap_proves_no_membership() {
+        let run = |literals: usize| {
+            let mut members: Vec<String> = (1..literals).map(|i| format!("\"x/m{i}\"")).collect();
+            members.push("\"crates/a\"".to_owned());
+            let root = format!(
+                "[workspace]\nmembers = [{}]\n[workspace.package]\nedition = \"2024\"\n",
+                members.join(", ")
+            );
+            let member =
+                "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+            let config: Vec<Value> = [
+                ("Cargo.toml", root.as_str()),
+                ("crates/a/Cargo.toml", member),
+            ]
+            .iter()
+            .map(
+                |(path, text)| json!({"path": path, "type": "present", "bytes": hex::encode(text)}),
+            )
+            .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            builder.add_document("crates/a/src/lib.rs", b"");
+            builder.add_document("crates/a/benches/auto.rs", b"");
+            let mut continuation = builder.into_continuation();
+            let mut most = 0;
+            let targets = loop {
+                let before = continuation.membership_work;
+                let done = continuation.advance();
+                most = most.max(continuation.membership_work - before);
+                if let Some(targets) = done {
+                    break targets;
+                }
+            };
+            (of(&targets, "crates/a/benches/auto.rs"), most)
+        };
+        let bench = owned("bench", "crates/a/benches/auto.rs");
+        assert_eq!(run(MAX_WORKSPACE_ENTRIES), (bench, MAX_WORKSPACE_ENTRIES));
+        assert_eq!(run(MAX_WORKSPACE_ENTRIES + 1), (None, 0));
+        // The oracle agrees on both sides of the cap.
+        for literals in [MAX_WORKSPACE_ENTRIES, MAX_WORKSPACE_ENTRIES + 1] {
+            let members: Vec<String> = (1..literals)
+                .map(|i| format!("\"x/m{i}\""))
+                .chain(["\"crates/a\"".to_owned()])
+                .collect();
+            let root = format!(
+                "[workspace]\nmembers = [{}]\n[workspace.package]\nedition = \"2024\"\n",
+                members.join(", ")
+            );
+            targets(
+                &[
+                    ("Cargo.toml", &root),
+                    (
+                        "crates/a/Cargo.toml",
+                        "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n",
+                    ),
+                ],
+                &[
+                    ("crates/a/src/lib.rs", ""),
+                    ("crates/a/benches/auto.rs", ""),
+                ],
+            );
+        }
+    }
+
+    /// #1610 re-review: an absolute entry (`/*`, `/*/`, `/a`) is no relative member, even for
+    /// an immediate child package of the root, so it proves nothing.
+    #[test]
+    fn an_absolute_workspace_entry_proves_nothing() {
+        let member =
+            "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+        let auto = |members: &str| {
+            let root = format!(
+                "[workspace]\nmembers = [{members}]\n[workspace.package]\nedition = \"2024\"\n"
+            );
+            let targets = targets(
+                &[("Cargo.toml", &root), ("a/Cargo.toml", member)],
+                &[("a/src/lib.rs", ""), ("a/benches/auto.rs", "")],
+            );
+            of(&targets, "a/benches/auto.rs")
+        };
+        assert_eq!(auto("\"*\""), owned("bench", "a/benches/auto.rs"));
+        assert_eq!(auto("\"a\""), owned("bench", "a/benches/auto.rs"));
+        for absolute in [
+            "\"/*\"",
+            "\"/*/\"",
+            "\"/a\"",
+            "\"C:/a\"",
+            "\"a\\\\b\", \"a\"",
+        ] {
+            assert_eq!(auto(absolute), None, "{absolute}");
+        }
+    }
+
+    /// #1610 re-review: a root whose entries total more than `MAX_WORKSPACE_ENTRY_BYTES`
+    /// proves no membership and reads nothing; at the cap, the one unit that reads the root
+    /// reads only its two entries.
+    #[test]
+    fn a_root_over_the_entry_byte_cap_proves_no_membership() {
+        let run = |exclude_bytes: usize| {
+            // `crates/a` (8 bytes) plus an exclude of `x/x/...` making up the rest.
+            let exclude = "x/".repeat(exclude_bytes / 2);
+            let root = format!(
+                "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"{exclude}\"]\n\
+                 [workspace.package]\nedition = \"2024\"\n"
+            );
+            let member =
+                "[package]\nname = \"a\"\nedition.workspace = true\n[[bench]]\nname = \"full\"\n";
+            let manifests = [
+                ("Cargo.toml", root.as_str()),
+                ("crates/a/Cargo.toml", member),
+            ];
+            let files = [
+                ("crates/a/src/lib.rs", ""),
+                ("crates/a/benches/auto.rs", ""),
+            ];
+            let config: Vec<Value> = manifests
+                .iter()
+                .map(|(path, text)| json!({"path": path, "type": "present", "bytes": hex::encode(text)}))
+                .collect();
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            for (path, source) in files {
+                builder.add_document(path, source.as_bytes());
+            }
+            let mut continuation = builder.into_continuation();
+            let mut most = 0;
+            let found = loop {
+                let before = continuation.membership_work;
+                let done = continuation.advance();
+                most = most.max(continuation.membership_work - before);
+                if let Some(found) = done {
+                    break found;
+                }
+            };
+            // The oracle shares the cap.
+            let oracle = targets(&manifests, &files);
+            assert_eq!(found.owners, oracle.owners);
+            (of(&found, "crates/a/benches/auto.rs"), most)
+        };
+        let under = MAX_WORKSPACE_ENTRY_BYTES - 8;
+        assert_eq!(run(under), (owned("bench", "crates/a/benches/auto.rs"), 2));
+        assert_eq!(run(under + 2), (None, 0));
     }
 }
