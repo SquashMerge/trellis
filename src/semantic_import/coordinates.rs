@@ -256,10 +256,14 @@ pub(super) fn fold_kind(stated: Option<i64>, kind: Option<i64>) -> Option<i64> {
 /// The symbol information claims that define a key their artifact shares (#1602): more than
 /// one claim of the artifact defines the key in its namespace (a local symbol's document, a
 /// Cargo target's crate root, or none), or the artifact gives the symbol a global key and any
-/// other. Claims are distinct by content, so two of one key never repeat one fact.
-fn shared_information(claims: &[CapturedClaim]) -> BTreeSet<String> {
+/// other. Claims are distinct by content, so two of one key never repeat one fact. A rejoin
+/// decides it over the claims its destination keeps (#1611).
+pub(super) fn shared_information<'c, I>(claims: I) -> BTreeSet<String>
+where
+    I: Iterator<Item = &'c CapturedClaim> + Clone,
+{
     let information = || {
-        claims.iter().filter_map(|claim| {
+        claims.clone().filter_map(|claim| {
             let symbol = claim.envelope.raw["symbol"].as_str()?;
             (claim.envelope.record_kind == "symbolInformation").then(|| {
                 // A local symbol's namespace is its document; local and other spellings never
@@ -310,7 +314,7 @@ impl<'a> InventoryIndex<'a> {
             proofs: BTreeMap::new(),
             by_proof: BTreeMap::new(),
             symbol_kinds: BTreeMap::new(),
-            shared_information: shared_information(&inventory.claims),
+            shared_information: shared_information(inventory.claims.iter()),
             declared_symbols: BTreeSet::new(),
             information_symbols: BTreeSet::new(),
             excluded_languages: inventory

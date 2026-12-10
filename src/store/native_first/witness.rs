@@ -101,6 +101,8 @@ pub(crate) struct OriginalAdmissionCursor {
     inventory: (usize, String),
     manifest: Option<SourceManifestHasher>,
     source_count: u64,
+    /// The last symbol whose shared key the restore check has decided (#1611).
+    shared_symbol: String,
     phase: u8,
 }
 
@@ -1802,6 +1804,27 @@ pub(crate) fn source_authority(
         return Ok(AuthorityStep::Progress);
     }
     let authority = cursor.authority.as_ref().unwrap();
+    if cursor.phase == 3 {
+        // A key the original shared whose destination keeps one claim is published only by
+        // FULL (#1611); the witnessed route copies the original's rows, which leave it out.
+        let next: Option<String> = db
+            .prepare_cached("SELECT symbol FROM semantic_raw_shared_keys WHERE capture_id=?1 AND symbol>?2 ORDER BY symbol LIMIT 1")?
+            .query_row(params![authority.capture_id, cursor.shared_symbol], |r| r.get(0))
+            .optional()?;
+        let Some(symbol) = next else {
+            cursor.phase = 4;
+            return Ok(AuthorityStep::Eligible(Box::new(
+                cursor.authority.take().unwrap(),
+            )));
+        };
+        match shared_key_restorable(db, authority, target.pin, &symbol, cancel)? {
+            Some(true) => return Ok(AuthorityStep::Full(SHARED_KEY_RESTORABLE)),
+            Some(false) => {}
+            None => return Ok(AuthorityStep::Full(SHARED_KEY_CHECK_BOUND)),
+        }
+        cursor.shared_symbol = symbol;
+        return Ok(AuthorityStep::Progress);
+    }
     if let Some(language) = authority
         .descriptor
         .source_set
@@ -1835,9 +1858,81 @@ pub(crate) fn source_authority(
         "witness source manifest mismatch"
     );
     cursor.phase = 3;
-    Ok(AuthorityStep::Eligible(Box::new(
-        cursor.authority.take().unwrap(),
-    )))
+    Ok(AuthorityStep::Progress)
+}
+
+/// The fallback reason of a witness that declines because FULL would restore a shared key.
+pub(crate) const SHARED_KEY_RESTORABLE: &str = "shared_key_restorable";
+
+/// The fallback reason of a witness that declines because one shared symbol has more retained
+/// claims than one bounded step decides (#620): FULL decides it instead.
+pub(crate) const SHARED_KEY_CHECK_BOUND: &str = "shared_key_check_bound";
+
+/// The most retained claims of one shared symbol that one authority step reads, each with two
+/// keyed version reads.
+const SHARED_KEY_CHECK_CLAIMS: usize = 64;
+
+/// Whether a key of `symbol` that the original artifact shared (#1602) has exactly one claim
+/// left at the destination (#1611): the retained claims of its shared keys, kept only where
+/// the claim's document has the captured bytes at `destination`, decide it by #1602's rule.
+/// `None` when the symbol has more claims than [`SHARED_KEY_CHECK_CLAIMS`].
+fn shared_key_restorable(
+    db: &Connection,
+    authority: &SourceAuthority,
+    destination: IndexPin,
+    symbol: &str,
+    cancel: &CancelFlag,
+) -> Result<Option<bool>> {
+    let rows: Vec<(String, String, String)> = db
+        .prepare_cached(
+            "SELECT scope,language,path FROM semantic_raw_shared_keys WHERE capture_id=?1 AND symbol=?2 LIMIT ?3",
+        )?
+        .query_map(
+            params![authority.capture_id, symbol, SHARED_KEY_CHECK_CLAIMS as i64 + 1],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.len() > SHARED_KEY_CHECK_CLAIMS {
+        return Ok(None);
+    }
+    let mut kept = Vec::with_capacity(rows.len());
+    for (scope, language, path) in rows {
+        check_cancel(cancel)?;
+        let key = DocumentKey {
+            source_set_id: authority.source_set_id.clone(),
+            language,
+            path,
+        };
+        let captured = selected_version(db, authority.captured_pin, &key)?;
+        let current = selected_version(db, destination, &key)?;
+        if captured
+            .zip(current)
+            .is_some_and(|(c, n)| c.content_hash == n.content_hash)
+        {
+            kept.push((scope, key.language, key.path));
+        }
+    }
+    Ok(Some(restores_a_key(symbol, &kept)))
+}
+
+/// #1602's rule over the claims a destination keeps of a key the original shared, one
+/// `(scope, language, path)` per claim (`scope` is `''` for a global key and a local symbol):
+/// whether some claim no longer shares its key. A local key's namespace is its document. A
+/// non-local key stays shared beside another claim of its namespace, or while the symbol has a
+/// global claim and any other.
+fn restores_a_key(symbol: &str, kept: &[(String, String, String)]) -> bool {
+    let mut keys = BTreeMap::<(&str, &str, &str), u64>::new();
+    let local = symbol.starts_with("local ");
+    for (scope, language, path) in kept {
+        let key = if local {
+            ("", language.as_str(), path.as_str())
+        } else {
+            (scope.as_str(), "", "")
+        };
+        *keys.entry(key).or_default() += 1;
+    }
+    let global = !local && keys.contains_key(&("", "", ""));
+    keys.values().any(|claims| *claims == 1) && (!global || kept.len() == 1)
 }
 
 /// Seeks the payload's non-derived rows by `(payload_id, derived_from_provenance_id)`: on the
@@ -2162,6 +2257,49 @@ pub(crate) fn internal_symbols_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1611: #1602's rule over the claims a destination keeps of a key the original shared.
+    #[test]
+    fn a_key_with_one_kept_claim_in_its_namespace_is_restored() {
+        let claim =
+            |scope: &str, path: &str| (scope.to_owned(), "rust".to_owned(), path.to_owned());
+        let restores =
+            |symbol: &str, kept: &[(String, String, String)]| restores_a_key(symbol, kept);
+        // Nothing kept, or two claims of one key: nothing to restore.
+        assert!(!restores("pkg a.", &[]));
+        assert!(!restores("pkg a.", &[claim("", "a.rs"), claim("", "b.rs")]));
+        assert!(!restores(
+            "pkg a.",
+            &[claim("lib.rs", "a.rs"), claim("lib.rs", "b.rs")]
+        ));
+        // One claim of a global or a target-scoped key.
+        assert!(restores("pkg a.", &[claim("", "a.rs")]));
+        assert!(restores("pkg a.", &[claim("lib.rs", "a.rs")]));
+        // Target keys of two namespaces, no global one: each is its own key.
+        assert!(restores(
+            "pkg a.",
+            &[claim("lib.rs", "a.rs"), claim("main.rs", "b.rs")]
+        ));
+        assert!(restores(
+            "pkg a.",
+            &[
+                claim("lib.rs", "a.rs"),
+                claim("lib.rs", "b.rs"),
+                claim("main.rs", "c.rs")
+            ]
+        ));
+        // A global claim beside any other shares every claim of the symbol.
+        assert!(!restores(
+            "pkg a.",
+            &[claim("", "a.rs"), claim("lib.rs", "b.rs")]
+        ));
+        // A local key's namespace is its document.
+        assert!(restores("local 1", &[claim("", "a.rs"), claim("", "b.rs")]));
+        assert!(!restores(
+            "local 1",
+            &[claim("", "a.rs"), claim("", "a.rs")]
+        ));
+    }
 
     fn version_fixture() -> (Connection, IndexPin, DocumentKey) {
         let db = Connection::open_in_memory().unwrap();

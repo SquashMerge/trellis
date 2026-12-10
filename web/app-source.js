@@ -7,6 +7,9 @@ async function showSource(item, revision) {
 let workspaceSource = null;
 function paintCachedSource(data, range, current, startLine = range?.startLine || 1, metadata) {
   workspaceSource = {data, range};
+  // A painted source ends the Files empty state now, as updateFilesBasis would. Left to the next
+  // status read, hiding it shifts the source up, and that scroll closes an open menu (#1623).
+  if ($("files-empty")) $("files-empty").hidden = true;
   $("source-path").textContent = `${data.file.path} · ${data.file.language} · ${data.file.text.split("\n").length} lines · revision ${IndexPin.label(data.revision)} · cached snapshot`;
   const fragment = document.createDocumentFragment();
   const lastLine = range && range.endLine > range.startLine && range.endColumn === 1 ? range.endLine - 1 : range?.endLine;

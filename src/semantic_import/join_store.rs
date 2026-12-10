@@ -474,11 +474,17 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
 
 /// Whole-corpus aggregation retained only by the independent in-memory driver.
 pub(super) trait IndexedJoinStore: JoinStore {
-    /// The same coordinates and measured facts, served for a different claim set.
+    /// The same coordinates and measured facts, served for a different claim set. `shared` is
+    /// the proof IDs of the symbol informations whose key that set's destination shares
+    /// (#1602, #1611).
     type Restricted<'i>: IndexedJoinStore
     where
         Self: 'i;
-    fn restrict<'i>(&'i self, claims: &'i CapturedScipInventory) -> Result<Self::Restricted<'i>>;
+    fn restrict<'i>(
+        &'i self,
+        claims: &'i CapturedScipInventory,
+        shared: BTreeSet<String>,
+    ) -> Result<Self::Restricted<'i>>;
     type Index: JoinIndex;
     fn new_index(&self) -> Self::Index;
 }

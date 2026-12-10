@@ -425,7 +425,11 @@ impl StagedJoin<'_> {
             retained: self.ctx.live.reserve(0)?,
         };
         let mut outcome = DocumentOutcome {
-            diagnostics: captured.diagnostics.contains_key(doc),
+            diagnostics: super::super::join::reports_captured_diagnostic(
+                &captured.diagnostics,
+                &destination.diagnostics,
+                doc,
+            ),
             ..DocumentOutcome::default()
         };
         // Raw proofs that published a fact, by evidence kind, and every claim's final outcome.

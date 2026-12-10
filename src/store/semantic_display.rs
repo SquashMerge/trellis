@@ -164,16 +164,20 @@ pub struct CallSemantic {
 }
 
 impl CallSemantic {
+    pub(crate) fn fresh_direct_target(&self) -> Option<&str> {
+        engine::fresh_direct_target(
+            self.boundary_reason,
+            self.effective_freshness,
+            self.target_id.as_deref(),
+        )
+    }
+
     /// #724: a fresh binding the graph would traverse directly (`boundaryReason:"none"`)
     /// whose located target is not `selected`. A dispatch boundary, a stale or possibly
     /// stale binding and a binding without a located target never qualify.
     pub fn bound_elsewhere(&self, selected: &str) -> bool {
-        self.boundary_reason == BoundaryReason::None
-            && self.effective_freshness == sem::Freshness::Fresh
-            && self
-                .target_id
-                .as_deref()
-                .is_some_and(|target| target != selected)
+        self.fresh_direct_target()
+            .is_some_and(|target| target != selected)
     }
 }
 

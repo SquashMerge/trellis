@@ -1,4 +1,5 @@
 //! Bounded read-only MCP protocol and single-connection stdio transport.
+pub(crate) mod admission;
 pub mod architecture;
 pub mod catalog;
 pub mod event_prompt;
@@ -20,6 +21,7 @@ pub use wire::uint;
 use crate::daemon::registry::SelectionError;
 use crate::store::topology::WorkspaceIdentity;
 use crate::testing::phase_hook;
+use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 
 /// An already selected and marker-attached workspace. Never opens an index or repairs a marker.
@@ -71,6 +73,12 @@ pub struct TransportHooksForTests {
     /// On the coordinator, before the fence that precedes a call's
     /// immediate decision (dispatch, validation or capacity); given its ID.
     pub immediate_decision: Option<CallHookForTests>,
+    /// On the coordinator, once a call has joined the FIFO and must wait.
+    pub call_queued: Option<CallHookForTests>,
+    /// After granting a queued call's permits, before fencing its dispatch.
+    pub before_queued_start: Option<CallHookForTests>,
+    /// On the coordinator, just before starting a worker with both permits.
+    pub call_admitted: Option<CallHookForTests>,
     /// After each fence, with the number of requests awaiting decision.
     pub fence_handled: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
     /// On a call worker, once its result has been handed to the coordinator.
@@ -175,14 +183,15 @@ impl OpenedWorkspace {
         }
         deadline
     }
-    /// The call-worker budget this connection's workers count against: a
-    /// fixture's, or (`None`) the process-wide one.
-    fn call_workers(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+    /// All connections in the process share one admission owner.
+    fn call_admission(&self) -> std::sync::Arc<admission::Connection> {
+        static OWNER: std::sync::LazyLock<std::sync::Arc<admission::Owner>> =
+            std::sync::LazyLock::new(Default::default);
         #[cfg(feature = "test-support")]
         if let Some(budget) = &self.call_workers {
-            return Some(budget.0.clone());
+            return budget.0.connect();
         }
-        None
+        OWNER.connect()
     }
     fn call_timer_enabled(&self) -> bool {
         #[cfg(feature = "test-support")]
@@ -829,7 +838,7 @@ struct DescribedSnapshot {
     apps: Option<serde_json::Value>,
 }
 
-/// Every tool call is answered within this deadline; describe reports it as
+/// Every admitted tool call has this work deadline; describe reports it as
 /// `limits.deadlineMs` (contract W1).
 pub const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_millis(5000);
 /// An architecture read stops waiting for the owner this long before its deadline.
@@ -949,54 +958,24 @@ fn catching_up(
 /// (#131), while the coordinator keeps deciding the connection's other calls.
 const FINAL_RECHECK_TICK: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Call workers alive across all connections, each holding a permit until
-/// its thread exits, even after its call was decided (Decision 0009 §7).
-static CALL_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_CALL_WORKERS: usize = 16;
-/// Outstanding calls per connection: a fifth is refused without queueing.
-pub(crate) const MAX_CONNECTION_CALLS: usize = 4;
-
 /// A call-worker budget that a fixture's connections share in place of the
 /// process-wide one (#869), so a test of the budget neither starves nor waits
 /// on the other tests in its test binary.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
-pub struct CallWorkersForTests(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+pub struct CallWorkersForTests(std::sync::Arc<admission::Owner>);
 
 #[cfg(feature = "test-support")]
 impl CallWorkersForTests {
     /// Call workers alive on this budget.
     pub fn live(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.0.live()
     }
-}
 
-/// A live call worker's share of its budget: the process-wide one, or a
-/// fixture's.
-struct WorkerPermit(Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
-impl WorkerPermit {
-    fn acquire(budget: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) -> Option<Self> {
-        use std::sync::atomic::Ordering;
-        let workers = budget.as_deref().unwrap_or(&CALL_WORKERS);
-        let mut live = workers.load(Ordering::Acquire);
-        while live < MAX_CALL_WORKERS {
-            match workers.compare_exchange_weak(live, live + 1, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(WorkerPermit(budget)),
-                Err(current) => live = current,
-            }
-        }
-        None
-    }
-    fn workers(&self) -> &std::sync::atomic::AtomicUsize {
-        self.0.as_deref().unwrap_or(&CALL_WORKERS)
-    }
-}
-impl Drop for WorkerPermit {
-    fn drop(&mut self) {
-        self.workers()
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    /// Assert all connection state and worker permits are gone after teardown.
+    pub fn await_idle(&self) {
+        self.0.await_idle();
     }
 }
 
@@ -1016,6 +995,19 @@ enum Input {
     Subscribed(u64, Result<ResolvedStream, wire::ProtocolError>),
     /// Some stream may have events to deliver. Sent at most once per delivery.
     Events,
+    AdmissionReady,
+}
+
+struct AdmissionWake(std::sync::mpsc::Sender<Input>);
+
+impl std::task::Wake for AdmissionWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        let _ = self.0.send(Input::AdmissionReady);
+    }
 }
 
 /// One open push stream (#1456): its request, its registration and its heartbeat.
@@ -1241,6 +1233,7 @@ struct InFlight {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     resolved: Resolved,
     attempted: serde_json::Value,
+    _slot: admission::ActiveSlot,
 }
 
 impl Drop for InFlight {
@@ -1248,6 +1241,17 @@ impl Drop for InFlight {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+struct QueuedCall {
+    token: u64,
+    id: serde_json::Value,
+    name: String,
+    arguments: Option<serde_json::Value>,
+    relay: Option<u64>,
+    modern: bool,
+    attempted: serde_json::Value,
+    wait: admission::Wait,
 }
 
 struct CallContext {
@@ -1545,7 +1549,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                                     &name,
                                     tools::admission_failure(
                                         id,
-                                        "deadline_exceeded",
+                                        admission::Failure::Deadline,
                                         &attempted_workspace(arguments.as_ref(), &workspace),
                                     ),
                                     modern,
@@ -2002,7 +2006,7 @@ impl Inbox {
 }
 
 /// The connection coordinator (Decision 0009 §7). It alone owns the output.
-/// It admits calls as they arrive, runs each on a bounded worker, and decides
+/// It queues calls in arrival order, runs each on a bounded worker, and decides
 /// each outcome at the earliest of its result and its deadline, after settling
 /// all input received by that instant (so a cancellation wins over an unsent
 /// result).
@@ -2082,7 +2086,11 @@ fn coordinate(
         };
         connection.send_finished(finished)?;
         connection.expire()?;
+        connection.start_queued(true)?;
         connection.admit(deciding)?;
+        if connection.inbox.ended {
+            return Ok(());
+        }
         connection.deliver_events()?;
     }
 }
@@ -2098,7 +2106,8 @@ type Finished = (
 
 /// One connection's coordinator state (Decision 0009 §7). `coordinate` runs its phases in
 /// order, once per turn: `wait_idle`, `settle_completed`, `settle_checked`,
-/// `restart_due_checks`, `fence_decisions`, `send_finished`, `expire`, `admit`.
+/// `restart_due_checks`, `fence_decisions`, `send_finished`, `expire`,
+/// `start_queued`, `admit`, `deliver_events`.
 ///
 /// The fields are declared in the order they are dropped when the connection ends: a
 /// dropped `InFlight` cancels its worker, and the dropped inbox ends the reader.
@@ -2110,7 +2119,10 @@ struct Connection<W: std::io::Write> {
     /// Requests handled at the last fence and not yet decided.
     arrivals: std::collections::VecDeque<impl_receive::Outcome>,
     writer: W,
+    waiting: std::collections::VecDeque<QueuedCall>,
     in_flight: std::collections::HashMap<u64, InFlight>,
+    admission: std::sync::Arc<admission::Connection>,
+    admission_wake: std::task::Waker,
     /// Worker results not yet settled.
     completed: std::collections::VecDeque<(u64, std::io::Result<CallOutcome>)>,
     session: session::Session,
@@ -2183,8 +2195,8 @@ impl<W: std::io::Write> Connection<W> {
                     } else {
                         wire::read_frame(&mut reader).map(|frame| (None, frame))
                     };
-                    // Protocol acceptance: the deadline starts when the frame is
-                    // complete, not when the coordinator reaches it.
+                    // Bound the pre-admission wait from the completed frame,
+                    // including time before the coordinator reaches it.
                     let accepted = reader_workspace.clock_now();
                     // Counted when complete, before it is published: a decision
                     // that samples the count waits for every frame it covers.
@@ -2242,6 +2254,9 @@ impl<W: std::io::Write> Connection<W> {
             waiting_hook: workspace.hooks.settle_waiting.clone(),
         };
         let session = session::Session::new();
+        let admission = workspace.call_admission();
+        let admission_wake =
+            std::task::Waker::from(std::sync::Arc::new(AdmissionWake(sender.clone())));
         let completed: VecDeque<(u64, std::io::Result<CallOutcome>)> = VecDeque::new();
         let in_flight: HashMap<u64, InFlight> = HashMap::new();
         let writer = output;
@@ -2256,7 +2271,10 @@ impl<W: std::io::Write> Connection<W> {
             checks,
             arrivals,
             writer,
+            waiting: VecDeque::new(),
             in_flight,
+            admission,
+            admission_wake,
             completed,
             session,
             inbox,
@@ -2290,13 +2308,14 @@ impl<W: std::io::Write> Connection<W> {
                         &mut self.session,
                         &mut self.arrivals,
                     ) {
+                        self.inbox.ended = true;
                         return true;
                     }
                 }
                 Input::Done(token, outcome) => self.completed.push_back((token, outcome)),
                 Input::FinalChecked(token, result) => self.checked.push_back((token, result)),
                 Input::Subscribed(token, result) => self.subscribed.push_back((token, result)),
-                Input::Events => {}
+                Input::Events | Input::AdmissionReady => {}
             }
         }
         if self.inbox.ended {
@@ -2306,21 +2325,20 @@ impl<W: std::io::Write> Connection<W> {
         false
     }
 
-    /// A cancelled or ended call stops its worker cooperatively.
+    /// A cancelled or ended call leaves the queue or stops its worker cooperatively.
     fn cancel_dropped(&mut self) {
-        self.in_flight.retain(|token, call| {
-            let pending = self.session.pending(*token).is_some();
-            if !pending {
-                call.cancel
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            pending
-        });
+        self.waiting
+            .retain(|call| self.session.pending(call.token).is_some());
+        self.in_flight
+            .retain(|token, _| self.session.pending(*token).is_some());
     }
 
     /// Phase A: with nothing to decide, wait for input, a call's deadline or a final
     /// check's retry tick. True at end of input.
     fn wait_idle(&mut self) -> bool {
+        if self.inbox.ended {
+            return true;
+        }
         let events_due = self.events_due.load(std::sync::atomic::Ordering::Acquire)
             || !self.subscribed.is_empty();
         if self.arrivals.is_empty()
@@ -2339,6 +2357,12 @@ impl<W: std::io::Write> Connection<W> {
                 .values()
                 .filter(|_| self.workspace.call_timer_enabled())
                 .map(|call| call.deadline)
+                .chain(
+                    self.waiting
+                        .front()
+                        .filter(|_| self.workspace.call_timer_enabled())
+                        .map(|call| call.wait.until),
+                )
                 .chain(retry)
                 .chain(
                     self.streams
@@ -2365,7 +2389,7 @@ impl<W: std::io::Write> Connection<W> {
                 Some(Input::Subscribed(token, result)) => {
                     self.subscribed.push_back((token, result))
                 }
-                Some(Input::Events) => {}
+                Some(Input::Events | Input::AdmissionReady) => {}
                 None if self.inbox.ended => {
                     self.session.eof();
                     self.cancel_dropped();
@@ -2701,6 +2725,160 @@ impl<W: std::io::Write> Connection<W> {
         Ok(())
     }
 
+    /// Drain the FIFO while the owner can grant both permits. Only its head
+    /// registers a waker; the next deadline is also the head's.
+    fn start_queued(&mut self, recheck_input: bool) -> std::io::Result<()> {
+        use std::task::{Context, Poll};
+
+        while let Some(call) = self.waiting.front_mut() {
+            let Poll::Ready(admitted) = std::pin::Pin::new(&mut call.wait)
+                .poll(&mut Context::from_waker(&self.admission_wake))
+            else {
+                break;
+            };
+            let call = self.waiting.pop_front().unwrap();
+            if let Some(admitted) = admitted {
+                if recheck_input {
+                    // A permit can become available after the turn's fence.
+                    // Settle input again before starting queued work. A
+                    // cancelled call drops the grant and returns both permits.
+                    #[cfg(feature = "test-support")]
+                    if let Some(hook) = &self.workspace.hooks.before_queued_start {
+                        hook(&call.id);
+                    }
+                    let ended = self.fence();
+                    self.cancel_dropped();
+                    if ended {
+                        break;
+                    }
+                    if self.session.pending(call.token).is_none() {
+                        continue;
+                    }
+                }
+                self.start_call(call, admitted)?;
+            } else {
+                self.refuse_call(&call, admission::Failure::WaitExpired)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refuse_call(
+        &mut self,
+        call: &QueuedCall,
+        failure: admission::Failure,
+    ) -> std::io::Result<()> {
+        let envelope = tools::admission_failure(&call.id, failure, &call.attempted);
+        let result = tools::result(&call.name, envelope, call.modern);
+        let response = architecture::response(&call.id, result);
+        if let Some(value) = self
+            .session
+            .prepare(call.token, response)
+            .and_then(|prepared| self.session.commit(prepared))
+        {
+            wire::write_relayed_response(&mut self.writer, call.relay, &value)?;
+        }
+        Ok(())
+    }
+
+    fn queue_call(&mut self, call: QueuedCall) -> std::io::Result<()> {
+        if self.waiting.len() >= admission::MAX_WAITING {
+            // A release may have arrived since the turn's last drain.
+            self.start_queued(true)?;
+            if self.session.pending(call.token).is_none() {
+                return Ok(());
+            }
+            if self.waiting.len() >= admission::MAX_WAITING {
+                return self.refuse_call(&call, admission::Failure::QueueFull);
+            }
+        }
+        #[cfg(feature = "test-support")]
+        let token = call.token;
+        self.waiting.push_back(call);
+        if self.waiting.len() == 1 {
+            self.start_queued(false)?;
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.workspace.hooks.call_queued
+            && let Some(call) = self.waiting.back().filter(|call| call.token == token)
+        {
+            hook(&call.id);
+        }
+        Ok(())
+    }
+
+    fn start_call(
+        &mut self,
+        mut call: QueuedCall,
+        admitted: admission::Admitted,
+    ) -> std::io::Result<()> {
+        let admission::Admitted { at, slot, worker } = admitted;
+        let deadline = at + self.workspace.call_deadline;
+        if self.workspace.clock_now() >= deadline {
+            return self.refuse_call(&call, admission::Failure::Deadline);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.workspace.hooks.call_admitted {
+            hook(&call.id);
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resolved: Resolved = Default::default();
+        let context = CallContext {
+            workspace: self.workspace.clone(),
+            registry: self.registry.clone(),
+            daemon_handle: self.daemon_handle.clone(),
+            id: call.id.clone(),
+            modern: call.modern,
+            name: call.name.clone(),
+            arguments: call.arguments.take(),
+            deadline,
+            cancel: cancel.clone(),
+            resolved: resolved.clone(),
+        };
+        let done = self.sender.clone();
+        let token = call.token;
+        #[cfg(feature = "test-support")]
+        let worker_done = self.workspace.hooks.worker_done.clone();
+        let scope = crate::testing::inherit_scope();
+        // A read held out by a spilled publication answers typed
+        // `rebuild_in_progress` before the call's deadline (#905).
+        let answer_by = self.workspace.helper_deadline(deadline);
+        let answer_by = answer_by
+            .checked_sub(SPILL_ANSWER_TIME)
+            .unwrap_or(answer_by);
+        let spawned = std::thread::Builder::new()
+            .name("mcp-call".into())
+            .spawn(move || {
+                let _permit = worker;
+                let _scope = crate::testing::enter_scope(scope);
+                let outcome = crate::store::with_spill_answer_by(answer_by, || run_call(context));
+                let _ = done.send(Input::Done(token, outcome));
+                #[cfg(feature = "test-support")]
+                if let Some(hook) = worker_done {
+                    hook();
+                }
+            });
+        if spawned.is_err() {
+            // The worker permit went with the failed closure.
+            return self.refuse_call(&call, admission::Failure::WorkerStart);
+        }
+        self.in_flight.insert(
+            token,
+            InFlight {
+                id: call.id,
+                name: call.name,
+                relay: call.relay,
+                modern: call.modern,
+                deadline,
+                cancel,
+                resolved,
+                attempted: call.attempted,
+                _slot: slot,
+            },
+        );
+        Ok(())
+    }
+
     /// Phase H: decide each request handled at the previous fence.
     fn admit(
         &mut self,
@@ -2708,6 +2886,9 @@ impl<W: std::io::Write> Connection<W> {
     ) -> std::io::Result<()> {
         let mut non_calls = 0;
         for arrival in deciding {
+            if self.inbox.ended {
+                break;
+            }
             let (admission, accepted, relay) = match arrival {
                 impl_receive::Outcome::Error(error, relay) => {
                     // Never admitted, so no cancel can name it.
@@ -2723,36 +2904,29 @@ impl<W: std::io::Write> Connection<W> {
                 continue;
             }
             let modern = self.session.mode() == session::Mode::Modern;
-            let deadline = accepted + self.workspace.call_deadline;
             let result = match &admission.action {
                 session::Action::Unknown => None,
                 session::Action::Call { name, arguments } => {
-                    let attempted = attempted_workspace(arguments.as_ref(), &self.workspace);
-                    let refuse = |code: &str| {
-                        Some(tools::result(
-                            name,
-                            tools::admission_failure(&admission.id, code, &attempted),
-                            modern,
-                        ))
-                    };
-                    // #528: the daemon-wide worker limit names itself.
-                    let busy = |message: String| {
-                        let mut failure = tools::admission_failure(
-                            &admission.id,
-                            "too_many_requests",
-                            &attempted,
-                        );
-                        failure["error"]["message"] = serde_json::json!(message);
-                        Some(tools::result(name, failure, modern))
-                    };
-                    if self.workspace.clock_now() >= deadline {
-                        // The deadline overrides any outcome still unsent.
-                        refuse("deadline_exceeded")
-                    } else if name != architecture::PROMPT_NAME
+                    if name != architecture::PROMPT_NAME
                         && tools::validate(name, arguments.as_ref()).is_err()
                     {
-                        // Application validation precedes capacity.
-                        Some(
+                        // Invalid calls never enter the FIFO. Their immediate
+                        // outcome retains the original acceptance deadline.
+                        let result = if self.workspace.clock_now()
+                            >= accepted + self.workspace.call_deadline
+                        {
+                            let attempted =
+                                attempted_workspace(arguments.as_ref(), &self.workspace);
+                            tools::result(
+                                name,
+                                tools::admission_failure(
+                                    &admission.id,
+                                    admission::Failure::Deadline,
+                                    &attempted,
+                                ),
+                                modern,
+                            )
+                        } else {
                             tools::prepare(
                                 name,
                                 arguments.as_ref(),
@@ -2760,82 +2934,21 @@ impl<W: std::io::Write> Connection<W> {
                                 modern,
                                 &self.workspace,
                             )
-                            .response,
-                        )
-                    } else if live_calls(&self.session, &self.in_flight) >= MAX_CONNECTION_CALLS {
-                        // The message names the per-connection limit (#528).
-                        refuse("too_many_requests")
-                    } else if let Some(permit) =
-                        WorkerPermit::acquire(self.workspace.call_workers())
-                    {
-                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let resolved: Resolved = Default::default();
-                        let context = CallContext {
-                            workspace: self.workspace.clone(),
-                            registry: self.registry.clone(),
-                            daemon_handle: self.daemon_handle.clone(),
-                            id: admission.id.clone(),
-                            modern,
+                            .response
+                        };
+                        Some(result)
+                    } else {
+                        self.queue_call(QueuedCall {
+                            token: admission.token,
+                            id: admission.id,
                             name: name.clone(),
                             arguments: arguments.clone(),
-                            deadline,
-                            cancel: cancel.clone(),
-                            resolved: resolved.clone(),
-                        };
-                        let done = self.sender.clone();
-                        let token = admission.token;
-                        #[cfg(feature = "test-support")]
-                        let worker_done = self.workspace.hooks.worker_done.clone();
-                        let scope = crate::testing::inherit_scope();
-                        // A read held out by a spilled publication answers typed
-                        // `rebuild_in_progress` before the call's deadline (#905).
-                        let answer_by = self.workspace.helper_deadline(deadline);
-                        let answer_by = answer_by
-                            .checked_sub(SPILL_ANSWER_TIME)
-                            .unwrap_or(answer_by);
-                        let spawned =
-                            std::thread::Builder::new()
-                                .name("mcp-call".into())
-                                .spawn(move || {
-                                    let _scope = crate::testing::enter_scope(scope);
-                                    let _permit = permit;
-                                    let outcome =
-                                        crate::store::with_spill_answer_by(answer_by, || {
-                                            run_call(context)
-                                        });
-                                    let _ = done.send(Input::Done(token, outcome));
-                                    #[cfg(feature = "test-support")]
-                                    if let Some(hook) = worker_done {
-                                        hook();
-                                    }
-                                });
-                        match spawned {
-                            Ok(_) => {
-                                self.in_flight.insert(
-                                    token,
-                                    InFlight {
-                                        id: admission.id.clone(),
-                                        name: name.clone(),
-                                        relay,
-                                        modern,
-                                        deadline,
-                                        cancel,
-                                        resolved,
-                                        attempted,
-                                    },
-                                );
-                                // Dispatched: decided when it finishes.
-                                continue;
-                            }
-                            // The permit went with the failed closure.
-                            Err(_) => busy(format!(
-                                "Too many concurrent tool calls in the daemon (limit {MAX_CALL_WORKERS}); retry shortly"
-                            )),
-                        }
-                    } else {
-                        busy(format!(
-                            "Too many concurrent tool calls in the daemon (limit {MAX_CALL_WORKERS}); retry shortly"
-                        ))
+                            relay,
+                            modern,
+                            attempted: attempted_workspace(arguments.as_ref(), &self.workspace),
+                            wait: self.admission.wait(&self.workspace, accepted),
+                        })?;
+                        continue;
                     }
                 }
                 // A push stream stays pending until it is cancelled or the connection ends,
@@ -3033,7 +3146,7 @@ fn deadline_answer(call: &InFlight) -> serde_json::Value {
             root,
             *catching_up,
         ),
-        None => tools::admission_failure(&call.id, "deadline_exceeded", &call.attempted),
+        None => tools::admission_failure(&call.id, admission::Failure::Deadline, &call.attempted),
     };
     tools::result(&call.name, envelope, call.modern)
 }
@@ -3075,18 +3188,6 @@ fn send_call(
     }
 }
 
-/// Live calls on this connection: dispatched and still pending. The one place
-/// call capacity is counted (Decision 0009 §7); a cancel frees it at once.
-fn live_calls(
-    session: &session::Session,
-    in_flight: &std::collections::HashMap<u64, InFlight>,
-) -> usize {
-    in_flight
-        .keys()
-        .filter(|token| session.pending(**token).is_some())
-        .count()
-}
-
 /// The workspace a call attempted: its explicit selection, else the launch
 /// workspace.
 fn attempted_workspace(
@@ -3122,7 +3223,7 @@ fn receive(
             session::Event::Error(error) => {
                 outcomes.push_back(impl_receive::Outcome::Error(error, relay))
             }
-            // The call's deadline starts at protocol acceptance (Decision 0009 §7).
+            // A call's queue wait is measured from receipt of the complete frame.
             session::Event::Admitted(admission) => {
                 outcomes.push_back(impl_receive::Outcome::Request(admission, accepted, relay))
             }

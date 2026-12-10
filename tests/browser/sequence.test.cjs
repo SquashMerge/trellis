@@ -193,6 +193,7 @@ test("published import candidate keeps partial provenance and original source",{
  const requests=[];page.on("request",r=>{if(new URL(r.url()).pathname.endsWith("/source"))requests.push(r.url());});
  await page.locator("#inspector-open-source").click();
  await page.waitForFunction(()=>document.querySelector("#source-path")?.textContent?.includes("cached snapshot"));
+ assert.equal(await page.locator("#files-empty").isHidden(),true,"the Files empty state never sits above a painted source");
  assert.ok(requests.some(raw=>{const q=new URL(raw).searchParams;return q.get("path")===step.path&&q.get("indexGeneration")===pin.indexGeneration&&q.get("indexRevision")===String(pin.indexRevision);}));
  assert.deepEqual(await page.locator("#source .source-line.highlight .line-number").allTextContents(),[String(step.range.startLine)]);
  assert.match(await page.locator("#source").innerText(),/candidateParse\(input\)/);
@@ -208,6 +209,11 @@ test("published import candidate keeps partial provenance and original source",{
  assert.equal(await page.getByRole("menuitem", {name:/Sequence of callee/}).count(), 0, "never guess a callee from import spelling");
  assert.equal(await page.getByRole("menuitem", {name:/Call graph/}).isDisabled(), true);
  assert.equal(await page.locator('[role="tab"]').filter({hasText:/Call graph/}).count(), 0, "#378 has no browser view");
+ // #1623: a same-revision status read, such as #906's when the daemon stops catching up,
+ // changes nothing above the source, so it neither scrolls the source nor closes the menu.
+ await page.evaluate(() => refreshStatus());
+ await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+ assert.equal(await enclosing.count(), 1, "a status refresh keeps the open navigation menu");
  await enclosing.click();
  await page.waitForFunction(id => new URLSearchParams(location.hash.slice("#sequence?".length)).get("sid") === id && document.querySelector("#sequence-state")?.textContent.includes("Pele rendered"), dto.seed.id);
  await page.goBack();
