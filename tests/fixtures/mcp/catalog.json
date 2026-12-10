@@ -905,7 +905,7 @@
                   "$ref": "#/$defs/SearchAvailability"
                 },
                 "toolVersion": {
-                  "const": 54
+                  "const": 57
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -12684,7 +12684,8 @@
                 "visit_limit",
                 "evidence_budget",
                 "oversized",
-                "not_utf8"
+                "not_utf8",
+                "non_regular"
               ]
             },
             "sourceSetId": {
@@ -14925,7 +14926,8 @@
                 "visit_limit",
                 "evidence_budget",
                 "oversized",
-                "not_utf8"
+                "not_utf8",
+                "non_regular"
               ]
             },
             "sourceSetId": {
@@ -18055,7 +18057,8 @@
                 "visit_limit",
                 "evidence_budget",
                 "oversized",
-                "not_utf8"
+                "not_utf8",
+                "non_regular"
               ]
             },
             "sourceSetId": {
@@ -22984,7 +22987,8 @@
                 "visit_limit",
                 "evidence_budget",
                 "oversized",
-                "not_utf8"
+                "not_utf8",
+                "non_regular"
               ]
             },
             "sourceSetId": {

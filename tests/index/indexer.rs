@@ -761,12 +761,64 @@ fn nonregular_sources_publish_as_unread_with_a_diagnostic() {
         assert_eq!(partial.len(), 1);
         assert_eq!(partial[0].path, "blocked.js");
         assert_eq!(partial[0].reason, "non_regular");
+        fs::remove_file(&fifo).unwrap();
+        write(&root, "blocked.js", "function recovered() {}\n");
+        let recovered = index_workspace_with_capture(&options, &cancel, |_| {})
+            .unwrap()
+            .1;
+        assert_eq!(recovered.source_operations["blocked.js"].opens, 1);
+        assert!(
+            recovered
+                .files
+                .iter()
+                .any(|f| { f.path == "blocked.js" && f.text == "function recovered() {}\n" })
+        );
         send.send(()).unwrap();
     });
     match receive.recv_timeout(std::time::Duration::from_secs(60)) {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("index blocked on a FIFO source"),
         _ => worker.join().unwrap(),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_ignore_files_leave_rules_unapplied_and_publish_located_diagnostics() {
+    use trellis::{index_coordinator::reconcile_workspace, store::Store};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    write(&root, "root.js", "function root() {}\n");
+    fs::create_dir(root.join("nested")).unwrap();
+    write(&root, "nested/child.js", "function child() {}\n");
+    write(&root, "also-excluded.js", "function excluded() {}\n");
+    write(&root, ".ignore", "also-excluded.js\n");
+    for (relative, rule) in [
+        (".gitignore", "root.js\n"),
+        ("nested/.ignore", "child.js\n"),
+    ] {
+        let target = temp.path().join(relative.replace('/', "-"));
+        fs::write(&target, rule).unwrap();
+        std::os::unix::fs::symlink(target, root.join(relative)).unwrap();
+    }
+
+    fs::create_dir(root.join("nested/.gitignore")).unwrap();
+    let store = Store::open_for_tests(&temp.path().join("state"), &root).unwrap();
+    let options = IndexOptions::new(root);
+    let (_, _owner) = reconcile_workspace(&store, &options, &cancel(), |_| {}).unwrap();
+    let status = serde_json::to_value(store.status().unwrap()).unwrap();
+    let paths: Vec<_> = status["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "ignore-file-not-regular")
+        .map(|d| d["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [".gitignore", "nested/.gitignore", "nested/.ignore"]);
+    assert!(store.source("root.js").unwrap().is_some());
+    assert!(store.source("nested/child.js").unwrap().is_some());
+    assert!(store.source("also-excluded.js").unwrap().is_none());
 }
 
 #[test]

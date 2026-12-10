@@ -10384,6 +10384,7 @@ impl ScanComparison {
 /// hash is the placeholder's.
 fn skipped_config_diagnostics(db: &Connection, status: &mut IndexStatus) -> Result<()> {
     let placeholder = crate::skipped_config::placeholder_hash();
+    let non_regular = crate::skipped_config::non_regular_ignore_placeholder_hash();
     let mut statement = db.prepare_cached(
         "SELECT i.input_key,i.payload FROM revision_capture_inputs i JOIN native_revisions r ON r.id=i.revision_id JOIN index_metadata m ON m.index_revision=r.published_index_revision AND r.id='pin:v1:'||m.index_generation||':'||m.index_revision WHERE i.input_key LIKE 'config:%' OR i.input_key LIKE 'toolchain:%' OR i.input_key LIKE 'ignore:%' ORDER BY i.input_key",
     )?;
@@ -10395,10 +10396,19 @@ fn skipped_config_diagnostics(db: &Connection, status: &mut IndexStatus) -> Resu
             serde_json::from_str(&payload).context(SelectedIntegrity(
                 "incompatible_index: stored JSON decode failed".into(),
             ))?;
-        if let crate::capture_records::CaptureInputObservation::Present { hash, .. } = observation
-            && hash == placeholder
+        if let crate::capture_records::CaptureInputObservation::Present { hash, stat } = observation
         {
-            let (code, message) = if key.starts_with("ignore:") {
+            let (code, message) = if key.starts_with("ignore:")
+                && matches!(stat.kind.as_str(), "other" | "directory")
+                && hash == non_regular
+            {
+                (
+                    crate::skipped_config::NON_REGULAR_IGNORE_DIAGNOSTIC_CODE,
+                    "ignore file is not a regular file and was not opened; its rules were not applied".to_owned(),
+                )
+            } else if hash != placeholder {
+                continue;
+            } else if key.starts_with("ignore:") {
                 (
                     crate::skipped_config::IGNORE_DIAGNOSTIC_CODE,
                     crate::skipped_config::ignore_diagnostic_message(),
@@ -10811,7 +10821,16 @@ fn validate_reconcile_inventory(db: &Connection) -> Result<()> {
                     || key.starts_with("ignore:")
                     || key.starts_with("executable:") =>
             {
-                validate_capture_stat(stat, "file")?;
+                if key.starts_with("ignore:") && matches!(stat.kind.as_str(), "other" | "directory")
+                {
+                    validate_capture_stat(stat, &stat.kind)?;
+                    control_ensure!(
+                        hash == &crate::skipped_config::non_regular_ignore_placeholder_hash(),
+                        "incompatible_index: invalid unread ignore hash"
+                    );
+                } else {
+                    validate_capture_stat(stat, "file")?;
+                }
                 control_ensure!(
                     hash.len() == 64
                         && hash

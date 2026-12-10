@@ -64,7 +64,7 @@
         "properties": {
           "sourceSetId": {"$ref": "#/$defs/Text"}, "language": {"$ref": "#/$defs/Language"},
           "path": {"$ref": "#/$defs/Path"},
-          "reason": {"enum": ["syntax_error", "depth_limit", "visit_limit", "evidence_budget", "oversized", "not_utf8"]},
+          "reason": {"enum": ["syntax_error", "depth_limit", "visit_limit", "evidence_budget", "oversized", "not_utf8", "non_regular"]},
           "range": {"$ref": "#/$defs/Range"}, "subtrees": {"$ref": "#/$defs/UInt"}
         }
       },

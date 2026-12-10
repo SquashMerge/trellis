@@ -1580,11 +1580,11 @@ the source filter, because any document can feed resolution:
 ```text
 PartialFile = {sourceSetId,language,path,
                reason:"syntax_error"|"depth_limit"|"visit_limit"|"evidence_budget"|
-                      "oversized"|"not_utf8",
+                      "oversized"|"not_utf8"|"non_regular",
                range:Range,subtrees:UInt}
 ```
 
-A file has one row: `oversized` and `not_utf8` win over `evidence_budget`, `evidence_budget`
+A file has one row: `oversized`, `not_utf8` and `non_regular` win over `evidence_budget`, `evidence_budget`
 over `syntax_error`, and `syntax_error` over the bounds.
 `range` is the first skipped subtree or parser error, and `subtrees` counts subtrees skipped
 over the depth bound, or the file's parser errors. References and declarations inside them
@@ -1622,8 +1622,8 @@ one parser error over the whole file, so what others resolve through it stays un
 a file with a syntax error (#1300). A read of a Rust source is held to the same budget, so it
 never parses one for longer than indexing did.
 
-`oversized` and `not_utf8` name a source that wasn't read, because it's larger than
-`--max-file-bytes` or isn't UTF-8 (#576). Like `evidence_budget`, it has only its file module,
+`oversized`, `not_utf8` and `non_regular` name a source that wasn't read because it exceeds
+`--max-file-bytes`, isn't UTF-8 (#576), or isn't a regular file (#1607). Like `evidence_budget`, it has only its file module,
 `range` is the whole stored placeholder and `subtrees` is 0. Unlike it, nothing of its syntax is
 known, so it proves less than a file with a syntax error: every rule above for a broken file
 applies, a Rust file below it has no proved crate whatever its name, and a Java file's package
