@@ -94,6 +94,20 @@ pub fn entries() -> Vec<Value> {
             defs["ManifestEvidence"] = json!({"anyOf":[full, compact]});
         }
     }
+    let explain = entries
+        .iter_mut()
+        .find(|entry| entry["name"] == "trellis_rules_explain")
+        .unwrap();
+    explain["inputSchema"]["properties"]["groupBy"] = json!({
+        "enum":["declaration"],
+        "description":"Group complete evidence by indexed declaration. With grouping, offset pages groups; limit also caps groups (default 20, max 20)."
+    });
+    explain["outputSchema"]["$defs"]["DeclarationGroups"] =
+        serde_json::from_str(include_str!("declaration_groups_schema.json")).expect("group schema");
+    explain["outputSchema"]["$defs"]["RuleInstance"]["properties"]["declarationGroups"] =
+        json!({"$ref":"#/$defs/DeclarationGroups"});
+    explain["outputSchema"]["oneOf"][0]["properties"]["data"]["properties"]["groupBy"] =
+        json!({"const":"declaration"});
     entries
 }
 
@@ -407,7 +421,11 @@ pub fn response(id: &Value, mut result: Value) -> Value {
 pub fn store_arguments(name: &str, arguments: &Value) -> Value {
     let mut arguments = arguments.clone();
     if let Some(object) = arguments.as_object_mut() {
-        object.remove("offset");
+        if name != "trellis_rules_explain"
+            || object.get("groupBy").and_then(Value::as_str) != Some("declaration")
+        {
+            object.remove("offset");
+        }
         object.remove("status");
         object.remove("depth");
         object.remove("compact");
@@ -838,19 +856,26 @@ fn status_rank(instance: &Value) -> u8 {
 /// Remove the evaluator's private fields from an architecture payload's `data`, as every
 /// MCP answer does; returns the store's file apps for the caller's aggregation.
 pub(crate) fn public_data(data: &mut Value) -> Option<Value> {
-    let data = data.as_object_mut()?;
     // The store's file apps (#837) serve the aggregation only; they are never answered.
-    let path_apps = data.remove(crate::rules::PATH_APPS);
+    let path_apps = data
+        .as_object_mut()
+        .and_then(|data| data.remove(crate::rules::PATH_APPS));
     // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
     // tools answer only the limitation's total.
     // #1269: so are the manifests whose declarations were not judged.
-    data.remove(crate::rules::UNJUDGED_CALLS);
-    data.remove(crate::rules::UNPROVED_MANIFESTS);
-    // #1569: and the nested workspace roots those comparisons read.
-    data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
-    // #1273: and each source's unresolved endpoint calls.
-    data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
+    clear_internal_rule_fields(data);
     path_apps
+}
+
+fn clear_internal_rule_fields(data: &mut Value) {
+    if let Some(data) = data.as_object_mut() {
+        data.remove(crate::rules::UNJUDGED_CALLS);
+        data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1569: and the nested workspace roots those comparisons read.
+        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
+        // #1273: and each source's unresolved endpoint calls.
+        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
+    }
 }
 
 /// Fit one page of a successful result into the page target. The paged arrays
@@ -1247,6 +1272,42 @@ pub fn capped(
     modern: bool,
 ) -> Value {
     match paging {
+        Some(paging)
+            if name == "trellis_rules_explain" && envelope["data"]["groupBy"] == "declaration" =>
+        {
+            // Offset was applied to groups, not to the matched rule instances or their
+            // descriptors. Keep this page together, including the usual evidence basis table.
+            let mut envelope = envelope;
+            let data = &mut envelope["data"];
+            if paging.compact {
+                for field in paged_fields(name) {
+                    if let Some(rows) = data.get_mut(*field) {
+                        crate::rules::output::compact_evidence(rows);
+                    }
+                }
+            }
+            let mut items = Vec::new();
+            for field in ["instances", "testOnly"] {
+                for item in data[field]
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .into_iter()
+                    .flatten()
+                {
+                    items.push((field, item));
+                }
+            }
+            let bases = intern_rule_bases(&mut items);
+            for (field, item) in items {
+                data[field]
+                    .as_array_mut()
+                    .expect("grouped rule rows")
+                    .push(item);
+            }
+            page_bases(data, &bases);
+            clear_internal_rule_fields(data);
+            capped_whole(id, name, envelope, modern)
+        }
         Some(paging) if is_tool(name) && envelope.get("data").is_some() => {
             paged(id, name, envelope, paging, modern)
         }
