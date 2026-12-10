@@ -149,7 +149,12 @@ fourteen tools by default, in this order: `trellis_workspace_describe`, `trellis
 code-mode clients turn output schemas into types the model reads;
 `trellis mcp --full-output-schemas` advertises the full, closed schemas instead (#1590).
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
-The two flags can be used together. The daemon serves evidence from one selected, validated
+`--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
+symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,
+references, rules, endpoints or source in independently paged sections (#1584). That set has
+no `trellis_workspace_describe`, which starts the first index of a cold checkout, so run
+`trellis index` once before using it on a checkout Trellis has not indexed.
+The flags can be used together. The daemon serves evidence from one selected, validated
 cached snapshot; before a valid head is ready, evidence tools return typed
 `index_not_ready`, while describe can report not-ready status. Declaration, outgoing calls,
 incoming calls and the call graph name their symbol by `symbolId` or by `lookupKey`. Declaration

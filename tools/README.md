@@ -25,6 +25,11 @@ The lease has two slots, and each job names its tier in `MIMIR_HEAVY_TIER`:
 - **large** holds both slots and runs alone. Use it for measurements and anything
   that needs a quiet machine. The lease scripts treat a job that names no tier as
   large.
+- **small** has its own slot and queue, so it never waits on medium or large
+  jobs. It is for short, bounded jobs such as the lint lane or one focused test
+  binary on a warm build. It runs at lower CPU priority with four build and test
+  threads, and stops a job that runs past `MIMIR_HEAVY_SMALL_MAX_S` (default
+  900 seconds) with a distinct exit code; rerun such a job at the medium tier.
 
 Waiting jobs queue first in, first out, so later medium jobs can't starve a large
 one. A large job at the head of the queue keeps the slot it gets while it waits
@@ -53,15 +58,15 @@ security boundary.
 
 `heavy_run.sh` and `heavy_run.py` are copies of `scripts/heavy_run.sh` and
 `scripts/heavy_run.py` from the public SquashMerge/mimir repository at commit
-`495be6fe1866a4b49c73e2817a98494d79b3adbb`. `heavy_run.sh` is unmodified.
+`c4e7dadcc` (the small lane, mimir #2398, with the cross-host FIFO fix of #2397). `heavy_run.sh` is unmodified.
 `heavy_run.py` has one Trellis change: when `MIMIR_HEAVY_LOCK_HELD` is non-empty,
 `run()` runs the command directly, as `heavy_run.sh` does. Every participant must
 run the same protocol, so don't change it here: change it in mimir, copy the new
 files over and keep that one change. The SHA-256 hashes of the mimir files:
 
 ```
-a7c52b56aa40214c17bdf79e51c8daa4753501b006b26984d394f211be98e5f7  heavy_run.sh
-b315f4b2d2ba43299b7c2b06a045a22e382a29b9a2eddef6694066519dff8598  heavy_run.py
+e552d52c9ff69c68f033ab66ebd892f8f5578704763f123f26b8154fd67e731d  heavy_run.sh
+af7fdb124700df6cc2989ea941add215bce69a7b4d8e39adc8c06274f585cc45  heavy_run.py
 ```
 
 `heavy_run.sh` runs the `heavy_run.py` beside it, so the copies need no path

@@ -17,6 +17,7 @@ fn sid() -> String {
 }
 fn good(name: &str) -> Value {
     match name {
+        "trellis_metrics" => json!({"schemaVersion":1,"metric":"cognitive"}),
         "trellis_workspace_describe" => json!({"schemaVersion":1}),
         "trellis_find_symbols" | "trellis_search_symbols" => {
             json!({"schemaVersion":1,"query":"a"})
@@ -38,6 +39,123 @@ fn good(name: &str) -> Value {
         "trellis_rules_for" => json!({"schemaVersion":1,"paths":["src/a.rs"]}),
         _ => json!({"schemaVersion":1,"path":"src/a.rs","startLine":1,"endLine":1}),
     }
+}
+
+#[test]
+fn metrics_ranked_validation() {
+    let name = "trellis_metrics";
+    let source = format!("source-set:v1:path-{}", "a".repeat(64));
+    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+        assert_eq!(
+            validate(name, Some(&json!({"schemaVersion":1,"metric":metric}))),
+            Ok(())
+        );
+    }
+    let directory = json!({"schemaVersion":1,"metric":"loc","scope":"directory","sourceSetId":source,"path":""});
+    for path in ["", "src", ".hidden/lib"] {
+        let mut args = directory.clone();
+        args["path"] = json!(path);
+        assert_eq!(validate(name, Some(&args)), Ok(()), "{args}");
+    }
+    for path in [
+        "/src",
+        "../src",
+        "src/../lib",
+        "src/",
+        "src//lib",
+        "a\\b",
+        "a:b",
+        "a\0b",
+    ] {
+        let mut args = directory.clone();
+        args["path"] = json!(path);
+        check(name, &args, "invalid_request");
+        assert_eq!(
+            super::check(name, Some(&args)).unwrap_err().message,
+            Some(field_message(name, "path"))
+        );
+    }
+    for (field, bad) in [
+        ("metric", json!("sloc")),
+        ("scope", json!("file")),
+        ("role", json!("any")),
+        ("sourceSetId", json!("app")),
+        ("path", json!("src")),
+        ("app", json!("")),
+        ("min", json!(-1)),
+        ("min", json!(0.1)),
+        ("min", json!(9007199254740992_u64)),
+        ("offset", json!(-1)),
+        ("limit", json!(1.5)),
+        ("aggregate", json!("sum")),
+    ] {
+        let mut args = good(name);
+        args[field] = bad;
+        check(name, &args, "invalid_request");
+    }
+    for (field, _) in good(name).as_object().unwrap() {
+        let mut args = good(name);
+        args[field] = Value::Null;
+        check(name, &args, "invalid_request");
+    }
+    for field in [
+        "workspace",
+        "expectedBasis",
+        "scope",
+        "app",
+        "sourceSetId",
+        "path",
+        "role",
+        "min",
+        "limit",
+        "offset",
+    ] {
+        let mut args = good(name);
+        args[field] = Value::Null;
+        check(name, &args, "invalid_request");
+    }
+    for limit in [0, 51, 9007199254740991_u64] {
+        let mut args = good(name);
+        args["limit"] = json!(limit);
+        check(name, &args, "range_too_large");
+    }
+    for spelling in ["1.0", "1e0", "0", "9007199254740991"] {
+        let mut args = good(name);
+        args["min"] = serde_json::from_str(spelling).unwrap();
+        args["offset"] = args["min"].clone();
+        args["expectedBasis"] = pin();
+        assert_eq!(validate(name, Some(&args)), Ok(()));
+    }
+    // The first page may be unpinned; every nonzero continuation needs a basis.
+    for (offset, expected) in [
+        (0, Ok(())),
+        (1, Err("invalid_request")),
+        (9007199254740991_u64, Err("invalid_request")),
+    ] {
+        let mut args = good(name);
+        args["offset"] = json!(offset);
+        assert_eq!(validate(name, Some(&args)), expected, "{args}");
+        if offset != 0 {
+            assert_eq!(
+                super::check(name, Some(&args)).unwrap_err().message,
+                Some(
+                    "A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."
+                )
+            );
+        }
+    }
+    let mut app_directory = directory.clone();
+    app_directory["app"] = json!("web");
+    check(name, &app_directory, "invalid_request");
+    for field in ["sourceSetId", "path"] {
+        let mut missing = directory.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        check(name, &missing, "invalid_request");
+    }
+    let mut args = good(name);
+    args["app"] = json!("web/package.json");
+    args["expectedBasis"] = pin();
+    assert_eq!(validate(name, Some(&args)), Ok(()));
 }
 fn check(name: &str, v: &Value, code: &str) {
     assert_eq!(validate(name, Some(v)), Err(code), "{name} {v}");
@@ -1298,5 +1416,80 @@ fn bounded_work_names_its_bound() {
     assert_eq!(
         failure_for(&json!(7), "store_unavailable", &error)["error"]["message"],
         "Store is unavailable"
+    );
+}
+#[test]
+fn explore_tool_set_lists_and_accepts_only_explore() {
+    use super::super::catalog::{self, OutputSchemas, ToolSet};
+
+    for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
+        let names: Vec<_> = catalog::advertised(schemas, ToolSet::Explore)
+            .iter()
+            .map(|entry| entry["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("trellis_explore")]);
+        for set in [ToolSet::Default, ToolSet::All] {
+            assert!(
+                !catalog::advertised(schemas, set)
+                    .iter()
+                    .any(|entry| entry["name"] == "trellis_explore")
+            );
+        }
+    }
+    assert!(ToolSet::Explore.allows("trellis_explore"));
+    assert!(!ToolSet::Default.allows("trellis_explore"));
+    assert!(!ToolSet::All.allows("trellis_explore"));
+    for name in catalog::NAMES {
+        assert!(!ToolSet::Explore.allows(name), "{name}");
+    }
+    // Every implemented tool is known to the relay; each connection accepts only its set.
+    let implemented: Vec<_> = SPECS
+        .iter()
+        .chain([&EXPLORE_SPEC])
+        .map(|spec| spec.name)
+        .collect();
+    assert!(implemented.iter().all(|name| catalog::known(name)));
+    assert_eq!(implemented.len(), catalog::NAMES.len() + 1);
+}
+
+/// #1584: the single-tool catalog is a small fraction of the default one. The advertised
+/// entry (name, description, annotations, input schema and envelope) is at most 3 KiB, and
+/// names the envelope the issue asks for with each section typed loosely.
+#[test]
+fn explore_entry_stays_within_its_budget() {
+    use super::super::catalog::{self, OutputSchemas, ToolSet};
+    let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
+    let advertised = catalog::advertised(OutputSchemas::Envelope, ToolSet::Explore);
+    let full = catalog::advertised(OutputSchemas::Full, ToolSet::Explore);
+    let default = catalog::advertised(OutputSchemas::Envelope, ToolSet::Default);
+    eprintln!(
+        "explore advertised {} full {} default catalog {}",
+        size(&advertised[0]),
+        size(&full[0]),
+        size(&json!(default))
+    );
+    assert!(size(&advertised[0]) <= 3072, "{}", size(&advertised[0]));
+    // The full schema carries the shared Failure definition, as every full entry does.
+    assert!(size(&full[0]) <= 8192, "{}", size(&full[0]));
+    assert!(size(&advertised[0]) * 10 <= size(&json!(default)));
+    let output = &advertised[0]["outputSchema"];
+    let text = output.to_string();
+    assert!(!text.contains("$ref") && !text.contains("$defs"), "{text}");
+    for field in ["schemaVersion", "catchingUp", "basis", "data", "error"] {
+        assert!(output["properties"].get(field).is_some(), "{field}: {text}");
+    }
+    let data: Vec<_> = output["properties"]["data"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        data,
+        ["candidates", "omitted", "page", "resolved", "sections"]
+    );
+    assert_eq!(
+        output["properties"]["data"]["properties"]["sections"],
+        json!({"type":"array","items":{"type":"object"}})
     );
 }

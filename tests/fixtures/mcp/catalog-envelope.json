@@ -2921,5 +2921,235 @@
       },
       "type": "object"
     }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Rank measured callable declarations by cognitive or cyclomatic complexity, physical line count (loc), or parameter count. Scope is revision (default), app within revision, or recursive directory; role defaults to all. min is inclusive; omitted min includes all measured callables. eligibleCount is before threshold, crossingCount and page.total after threshold, all before paging. Descending value, then sourceSetId/language/path/range/sid ascending. limit defaults to 20 (max 50). Continue with the same arguments, expectedBasis=evidenceBasis and offset=page.nextOffset. If app rules change, discard accumulated pages and restart at offset zero; the basis does not pin rules. Counts and whole-scope partialFiles remain intact. Structural evidence, not a CI failure policy. With `app`, `building` (retryable) means the revision's architecture is still being computed: call again after `error.retryAfterMs`.",
+    "inputSchema": {
+      "$defs": {
+        "Basis": {
+          "additionalProperties": false,
+          "properties": {
+            "indexGeneration": {
+              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "indexRevision": {
+              "$ref": "#/$defs/UInt"
+            }
+          },
+          "required": [
+            "indexGeneration",
+            "indexRevision"
+          ],
+          "type": "object"
+        },
+        "UInt": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "path": false,
+              "sourceSetId": false
+            }
+          },
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "directory"
+              }
+            },
+            "required": [
+              "scope"
+            ]
+          },
+          "then": {
+            "properties": {
+              "app": false
+            },
+            "required": [
+              "sourceSetId",
+              "path"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "app": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expectedBasis": {
+          "$ref": "#/$defs/Basis",
+          "type": "object"
+        },
+        "limit": {
+          "default": 20,
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "metric": {
+          "enum": [
+            "cognitive",
+            "cyclomatic",
+            "loc",
+            "parameters"
+          ]
+        },
+        "min": {
+          "$ref": "#/$defs/UInt"
+        },
+        "offset": {
+          "$ref": "#/$defs/UInt",
+          "default": 0
+        },
+        "path": {
+          "pattern": "^(?:(?![\\s\\S])|(?!/)(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S]))))[^/\\\\:\\u0000]*(?:/[^/\\\\:\\u0000]+)*(?![\\s\\S])",
+          "type": "string"
+        },
+        "role": {
+          "default": "all",
+          "enum": [
+            "all",
+            "production",
+            "test"
+          ]
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "scope": {
+          "default": "revision",
+          "enum": [
+            "revision",
+            "directory"
+          ]
+        },
+        "sourceSetId": {
+          "pattern": "^source-set:v1:(?:path-[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![\\s\\S])",
+          "type": "string"
+        },
+        "workspace": {
+          "maxLength": 4096,
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "metric"
+      ],
+      "type": "object"
+    },
+    "name": "trellis_metrics",
+    "outputSchema": {
+      "properties": {
+        "catchingUp": {
+          "type": "boolean"
+        },
+        "data": {
+          "properties": {
+            "app": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "crossingCount": {
+              "type": "integer"
+            },
+            "declarations": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "eligibleCount": {
+              "type": "integer"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "integer"
+            },
+            "metric": {
+              "type": "string"
+            },
+            "metricsVersion": {
+              "type": "string"
+            },
+            "min": {
+              "type": [
+                "null",
+                "integer"
+              ]
+            },
+            "page": {
+              "type": "object"
+            },
+            "partialFiles": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "path": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "role": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string"
+            },
+            "sourceSetId": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "evidenceBasis": {
+          "type": "object"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "requestId": {
+          "type": [
+            "integer",
+            "string"
+          ]
+        },
+        "schemaVersion": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
   }
 ]

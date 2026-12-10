@@ -3,7 +3,7 @@ use super::{IdentityError, OpenedWorkspace, wire};
 use crate::daemon::registry::SelectionError;
 use serde_json::{Value, json};
 
-const TOOLS: [&str; 15] = super::catalog::NAMES;
+const TOOLS: [&str; 16] = super::catalog::NAMES;
 #[derive(Debug)]
 pub struct PreparedTool {
     pub name: String,
@@ -424,9 +424,104 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
         validate: rules_for_args,
         summary: Summary::Count(&[(&["paths"], "rules_for paths")], "paths"),
     },
+    ToolSpec {
+        name: "trellis_metrics",
+        fields: &[
+            "schemaVersion",
+            "workspace",
+            "expectedBasis",
+            "metric",
+            "scope",
+            "app",
+            "sourceSetId",
+            "path",
+            "role",
+            "min",
+            "limit",
+            "offset",
+        ],
+        required: &["schemaVersion", "metric"],
+        validate: metrics_args,
+        summary: Summary::Count(
+            &[(&["declarations"], "ranked declarations")],
+            "declarations",
+        ),
+    },
 ];
 fn spec(name: &str) -> Option<&'static ToolSpec> {
-    SPECS.iter().find(|spec| spec.name == name)
+    SPECS
+        .iter()
+        .chain([&EXPLORE_SPEC])
+        .find(|spec| spec.name == name)
+}
+const EXPLORE_SPEC: ToolSpec = ToolSpec {
+    name: super::explore::NAME,
+    fields: &[
+        "schemaVersion",
+        "workspace",
+        "target",
+        "kind",
+        "aspects",
+        "paths",
+        "limit",
+        "offset",
+        "expectedBasis",
+    ],
+    required: &["schemaVersion", "target"],
+    validate: explore_args,
+    summary: Summary::Custom(explore_count, "rows"),
+};
+fn explore_count(envelope: &Value) -> usize {
+    envelope["data"]["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|section| section["rows"].as_array().map_or(0, Vec::len))
+        .sum()
+}
+fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if !o
+        .get("target")
+        .and_then(Value::as_str)
+        .is_some_and(|target| !target.is_empty())
+    {
+        return Err(r.bad("target"));
+    }
+    if !o.get("kind").is_none_or(|kind| {
+        kind.as_str()
+            .is_some_and(|kind| super::explore::KINDS.contains(&kind))
+    }) {
+        return Err(r.bad("kind"));
+    }
+    if !o.get("aspects").is_none_or(|value| {
+        value.as_array().is_some_and(|aspects| {
+            !aspects.is_empty()
+                && aspects.iter().enumerate().all(|(index, aspect)| {
+                    aspect
+                        .as_str()
+                        .is_some_and(|aspect| super::explore::ASPECTS.contains(&aspect))
+                        && !aspects[..index].contains(aspect)
+                })
+        })
+    }) {
+        return Err(r.bad("aspects"));
+    }
+    if o.contains_key("offset")
+        && o.get("aspects").and_then(Value::as_array).map(Vec::len) != Some(1)
+    {
+        return Err(r.bad("offset"));
+    }
+    if !o.get("paths").is_none_or(|paths| {
+        paths.as_array().is_some_and(|paths| {
+            paths.iter().all(|path| {
+                path.as_str()
+                    .is_some_and(crate::references::valid_path_glob)
+            })
+        })
+    }) {
+        return Err(r.bad("paths"));
+    }
+    page(o, r)
 }
 /// The catalog's own spelling of a tool or prompt `name`, for a label that must never echo
 /// a caller's text (#1442).
@@ -456,6 +551,13 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "limit") => "`limit` must be an integer from 1 to 50",
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
+        ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
+        ("trellis_explore", "kind") => {
+            "`kind` must be symbol, file, directory, endpoint, layer or app"
+        }
+        ("trellis_explore", "aspects") => {
+            "`aspects` must be a nonempty array of distinct exploration aspects"
+        }
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
              or `?`, no empty, `.` or `..` segment, each at most 4096 bytes"
@@ -516,6 +618,23 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "symbolId") => {
             "`symbolId` must be a syntax ID: sid:v1: followed by 32 lowercase hex digits"
+        }
+        ("trellis_metrics", "role") => "`role` must be \"all\", \"production\" or \"test\"",
+        ("trellis_metrics", "metric") => {
+            "`metric` must be \"cognitive\", \"cyclomatic\", \"loc\" or \"parameters\""
+        }
+        ("trellis_metrics", "scope") => {
+            "`scope` must be \"revision\" or \"directory\"; directory takes `sourceSetId` and `path`, not `app`"
+        }
+        ("trellis_metrics", "sourceSetId") => {
+            "`sourceSetId` must be a source-set ID, only with directory `scope` and `path`"
+        }
+        ("trellis_metrics", "path") => {
+            "`path` must be a checkout-relative directory (empty for its root), only with directory `scope` and `sourceSetId`"
+        }
+        ("trellis_metrics", "min") => "`min` must be a safe unsigned integer",
+        ("trellis_metrics", "app") => {
+            "`app` must be an app name or manifest path of 1 to 4096 bytes, only with revision `scope`"
         }
         (_, "role") => "`role` must be \"any\", \"production\" or \"test\"",
         ("trellis_call_graph", "semanticProducerId") => {
@@ -685,6 +804,51 @@ fn describe_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     limit(request).map_err(|code| r.coded("coverageDocuments", code))?;
     offset(request).map_err(|code| r.coded("coverageDocuments", code))
+}
+
+fn metrics_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if !matches!(
+        string(o.get("metric")),
+        Some("cognitive" | "cyclomatic" | "loc" | "parameters")
+    ) {
+        return Err(r.bad("metric"));
+    }
+    if o.get("scope")
+        .is_some_and(|value| !matches!(value.as_str(), Some("revision" | "directory")))
+    {
+        return Err(r.bad("scope"));
+    }
+    if o.get("role")
+        .is_some_and(|value| !matches!(value.as_str(), Some("all" | "production" | "test")))
+    {
+        return Err(r.bad("role"));
+    }
+    for field in ["sourceSetId", "path"] {
+        if o.get(field).is_some_and(|value| !value.is_string()) {
+            return Err(r.bad(field));
+        }
+    }
+    if o.get("min")
+        .is_some_and(|value| wire::uint(value).is_none())
+    {
+        return Err(r.bad("min"));
+    }
+    page(o, r)?;
+    super::metrics::options(o).map(|_| ()).map_err(|error| {
+        let field = match error.to_string().as_str() {
+            "invalid metrics path" | "path" => "path",
+            "source set ID" => "sourceSetId",
+            "invalid app" => "app",
+            message if message.starts_with("invalid continuation:") => {
+                return Rejection {
+                    code: "invalid_request",
+                    message: Some("A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."),
+                };
+            }
+            _ => "scope",
+        };
+        r.bad(field)
+    })
 }
 /// `trellis_references` and `trellis_rules_check`: each accepts a subset of these fields.
 fn reference_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
@@ -1210,7 +1374,10 @@ pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
                 .expect("sanitized failure message")
         )
     } else {
-        let (count, items) = if let Some(candidates) = envelope["data"]["candidates"].as_array() {
+        let (count, items) = if let Some(candidates) = envelope["data"]["candidates"]
+            .as_array()
+            .filter(|candidates| name != super::explore::NAME || !candidates.is_empty())
+        {
             (candidates.len(), "candidates")
         } else {
             spec(name)

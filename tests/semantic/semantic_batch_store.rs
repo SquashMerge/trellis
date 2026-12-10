@@ -11182,6 +11182,30 @@ forbid = [{{ calls = "helper" }}]
                     );
                     assert_eq!(reply["data"]["outcome"], "not_found", "{reply}");
                 }
+                "trellis_metrics" => {
+                    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+                        let reply = mcp.success(name, pinned(json!({"metric":metric,"limit":50})));
+                        assert_eq!(reply["evidenceBasis"], basis);
+                        assert_eq!(reply["data"]["metricsVersion"], "metrics:v1");
+                        assert_eq!(reply["data"]["metric"], metric);
+                        let rows = reply["data"]["declarations"].as_array().unwrap();
+                        assert!(!rows.is_empty(), "{reply}");
+                        assert!(rows.iter().all(|row| row["language"] == language));
+                        assert!(rows.windows(2).all(|pair| {
+                            pair[0]["value"].as_u64().unwrap() >= pair[1]["value"].as_u64().unwrap()
+                        }));
+                        assert_eq!(
+                            reply["data"]["eligibleCount"],
+                            reply["data"]["crossingCount"]
+                        );
+                        assert_eq!(
+                            reply["data"]["page"]["total"],
+                            reply["data"]["crossingCount"]
+                        );
+                        assert_eq!(reply["partial"], true);
+                        assert_eq!(reply["truncated"], false);
+                    }
+                }
                 // #851: these fixtures have no app manifests, so nothing is extracted and
                 // the answer says so; an unknown app is a typed `not_found`.
                 "trellis_endpoints" => {

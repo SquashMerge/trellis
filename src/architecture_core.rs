@@ -413,6 +413,34 @@ impl ArchitectureCore {
             check,
         )
     }
+    pub(crate) fn incoming_references(
+        &self,
+        sources: &std::collections::BTreeSet<String>,
+        destinations: &std::collections::BTreeSet<String>,
+        test_features: &[String],
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        self.references
+            .select_incoming(sources, destinations, test_features, sample_limit, check)
+    }
+
+    pub(crate) fn references_for_files(
+        &self,
+        sources: &std::collections::BTreeSet<String>,
+        test_features: &[String],
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        self.references.select_files(
+            sources,
+            test_features,
+            sample_limit,
+            self.site_rules(),
+            check,
+        )
+    }
+
     /// The rules part for exactly this file.
     pub(crate) fn rules(&self, config: &Config) -> Result<&RulesBase> {
         match &self.rules {
