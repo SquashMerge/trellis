@@ -352,7 +352,7 @@ fn a_captured_mimir_layout_reaches_core_app_candidates_as_three_apps() {
         !outcomes.contains_key("docs/pyproject.toml"),
         "{outcomes:?}"
     );
-    let detected = crate::apps::detect(&found, &Default::default());
+    let detected = crate::apps::detect(&found, &Default::default(), &[], &mut || Ok(())).unwrap();
     let apps: Vec<(&str, crate::apps::AppKind, &str)> = detected
         .apps
         .iter()
@@ -445,7 +445,7 @@ fn captured_maven_and_gradle_multi_module_builds_reach_core_as_runnable_modules(
             "{not_app}: {outcomes:?}"
         );
     }
-    let detected = crate::apps::detect(&found, &Default::default());
+    let detected = crate::apps::detect(&found, &Default::default(), &[], &mut || Ok(())).unwrap();
     let apps: Vec<(&str, crate::apps::AppKind, &str, &[String])> = detected
         .apps
         .iter()
@@ -658,4 +658,87 @@ fn the_core_keeps_an_app_assignment_and_only_a_repeating_failure() {
         crate::store::topology::StorageBusy
     )));
     assert!(!keeps_app_failure(&anyhow::anyhow!("store_unavailable: x")));
+}
+
+/// #1569, slice 3: a proved nested workspace is an app of the effective inventory, so an axum
+/// route in it and a `reqwest` call to it from the outer app are one `interfaces[]` pair, and
+/// `trellis_endpoints` lists the route under the nested app's `app` filter. `rules for` finds
+/// the nested app from the head's manifests alone.
+#[test]
+fn a_nested_app_serves_an_interface_pair_and_its_endpoints() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write(
+        dir,
+        "Cargo.toml",
+        "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreqwest = \"0.12\"\n",
+    );
+    write(
+        dir,
+        "src/main.rs",
+        "use reqwest::Client;\nasync fn call(client: &Client) { client.get(\"/health\").send().await; }\nfn main() {}\n",
+    );
+    write(
+        dir,
+        "inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\naxum = \"0.7\"\n",
+    );
+    write(dir, "inner/src/main.rs", SERVER);
+    let store = publish(&state, dir);
+    let config = crate::rules::parse("version = 1\n").unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    let (_, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    let names: Vec<&str> = part.apps.iter().map(|app| app.name.as_str()).collect();
+    assert_eq!(names, ["outer", "inner"]);
+    let layers: BTreeMap<&str, Option<&str>> = part
+        .layers
+        .iter()
+        .map(|(path, layer)| (path.as_str(), layer.as_deref()))
+        .collect();
+    let scope = crate::rules::AppScope::new(&config, &part.apps);
+    let pairs =
+        crate::interfaces::project(core.interfaces().unwrap(), &scope, &layers, &mut || Ok(()))
+            .unwrap()
+            .summary();
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(
+        (&pairs[0]["client"], &pairs[0]["server"]),
+        (&serde_json::json!("outer"), &serde_json::json!("inner")),
+        "{pairs:?}"
+    );
+    let arguments = serde_json::json!({"app": "inner"});
+    let parsed = EvidenceResponse::architecture_arguments("endpoints", &arguments).unwrap();
+    let answer = response
+        .architecture_response_at(
+            "endpoints",
+            &arguments,
+            &parsed,
+            Some(&config),
+            &core,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let endpoints = answer["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1, "{answer}");
+    assert!(endpoints[0].to_string().contains("/health"), "{answer}");
+    // `rules for` reads the head's manifests, with no core.
+    let manifests = response.head_manifests(&mut || Ok(())).unwrap();
+    let facts = [crate::rules::PathFacts {
+        path: "inner/src/main.rs".into(),
+        stored: None,
+    }];
+    let answer = crate::rules::rules_for(
+        &crate::rules::parse("version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n").unwrap(),
+        &facts,
+        &manifests,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(answer["paths"][0]["layer"]["name"], "inner");
 }

@@ -1769,10 +1769,21 @@ impl ArchitectureCore {
             Err(error) => failure(error),
         });
         let app_candidates = match app_candidates {
-            Ok(crate::apps::Candidates { manifests }) => manifests
-                .iter()
-                .map(|(path, outcome)| json!([path, format!("{outcome:?}")]))
-                .collect(),
+            Ok(crate::apps::Candidates {
+                manifests,
+                within,
+                nested,
+            }) => json!([
+                manifests
+                    .iter()
+                    .map(|(path, outcome)| json!([path, format!("{outcome:?}")]))
+                    .collect::<Vec<_>>(),
+                within,
+                nested
+                    .iter()
+                    .map(|candidate| format!("{candidate:?}"))
+                    .collect::<Vec<_>>(),
+            ]),
             Err(error) => failure(error),
         };
         let interfaces = interfaces.as_ref().map(|interfaces| match interfaces {
@@ -2007,6 +2018,8 @@ fn detected_apps(candidates: &crate::apps::Candidates) -> usize {
         .iter()
         .filter(|(_, outcome)| matches!(outcome, crate::apps::Outcome::App(_)))
         .count()
+        // #1569: each nested app candidate may be an app.
+        + candidates.nested.len()
 }
 
 /// Metrics of the documents already read, in parallel. Each measured document advances

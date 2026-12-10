@@ -1318,6 +1318,16 @@ impl Workspace {
             .collect()
     }
 
+    /// Each proved member's package name and directory (`""` for the root package), so a
+    /// rules file can tell the members of its own scope (#1569, slice 3).
+    pub(super) fn member_dirs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.sets.values().flat_map(|set| {
+            set.members
+                .iter()
+                .map(|member| (member.package.as_str(), member.dir.as_str()))
+        })
+    }
+
     /// Whether `path` is under the directory of a nested workspace root that is not
     /// disjoint from every other root, and so adds nothing (#1569).
     pub(super) fn refused(&self, source_set: &str, path: &str) -> bool {

@@ -5,6 +5,11 @@
 //!
 //! The fixtures were added with the results the base commit gives, before the change; each
 //! expectation it changed is marked "Expected change".
+//!
+//! Since slice 3 a proved nested workspace the root file does not absorb is its own app and
+//! scope, so these rules files author an app at `.`, which absorbs every nested workspace
+//! and keeps them in the root scope, where these results hold for good
+//! (`nested_app_tests.rs` has the nested-app counterparts).
 use super::access_tests::{check, check_paths, rows};
 use super::*;
 use crate::architecture_inputs::ManifestInput;
@@ -46,7 +51,7 @@ app.get("/api/items/:id", h);
 function h() {}
 "#;
 const ITEM: &str = "GET /api/items/{id}";
-const CENTRALIZE: &str = "version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n[[centralize]]\nid = \"one-owner\"\nresources = [\"endpoint\"]\nowner = \"file\"\naccess = \"any\"\n";
+const CENTRALIZE: &str = "version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n[[centralize]]\nid = \"one-owner\"\nresources = [\"endpoint\"]\nowner = \"file\"\naccess = \"any\"\n[apps.whole]\nroots = [\".\"]\n";
 
 fn client(name: &str) -> String {
     format!(
@@ -143,10 +148,14 @@ const ONLY_IN: &str = r#"version = 1
 id = "axum-only-in-gen"
 select = [{ language = "rust", package = "axum", stdlib = false }]
 declare_only_in = ["gen"]
+[apps.whole]
+roots = ["."]
 "#;
 const DENY: &str = r#"version = 1
 [external_policy]
 deny = [{ language = "rust", package = "axum", stdlib = false, declarations = true }]
+[apps.whole]
+roots = ["."]
 "#;
 
 /// A member `app` of the checkout's root and a nested workspace package `gen`, each

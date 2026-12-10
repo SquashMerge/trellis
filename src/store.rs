@@ -2262,12 +2262,113 @@ impl EvidenceResponse {
             return Err(failure);
         }
         // Retained manifests belong to this selected row and this admitted transaction.
+        let (manifests, root_tsconfig) = self.retained_manifests(&selected.key, &mut *check)?;
+        // Every fallible step is done: only now are kept documents taken, so a read that
+        // stops or fails anywhere leaves them where they were (#1315). The rest of the kept
+        // set is superseded by this read.
+        ensure!(
+            fetched_documents.len()
+                == pending
+                    .iter()
+                    .filter(|(_, decode)| decode.is_some())
+                    .count()
+                && pending.iter().all(|(key, decode)| {
+                    decode.is_some()
+                        || kept
+                            .as_ref()
+                            .is_some_and(|kept| kept.documents.contains_key(key))
+                }),
+            "store_unavailable: architecture decode inventory"
+        );
+        let mut kept_documents = kept
+            .map(|kept| std::mem::take(&mut kept.documents))
+            .unwrap_or_default();
+        // Kept documents are restored first, on workers: a packed one (#1430) is decoded.
+        let restoring: Vec<_> = pending
+            .iter()
+            .zip(&tables)
+            .filter(|((_, decode), _)| decode.is_none())
+            .filter_map(|((key, _), table)| {
+                let document = kept_documents.remove(key)?;
+                let proof = native_proof_id(&table.identity.producer_id, key, &native_revision);
+                Some(Mutex::new(Some((document, proof))))
+            })
+            .collect();
+        let restored = crate::parallel::map_ordered(
+            &restoring,
+            crate::parallel::default_workers(),
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, job| {
+                let (document, proof) = job
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("each kept document is restored once");
+                document.restore(&native_revision, &proof)
+            },
+        );
+        let mut restored = restored.into_iter();
+        let mut fetched_documents = fetched_documents.into_iter();
+        for ((key, decode), table) in pending.into_iter().zip(&mut tables) {
+            if decode.is_none() {
+                let (input, kept_regions, packed) = restored
+                    .next()
+                    .flatten()
+                    .context("store_unavailable: architecture decode inventory")??;
+                ensure!(
+                    input.key == key,
+                    "store_unavailable: architecture decode inventory"
+                );
+                table.packed = packed;
+                regions.push(kept_regions);
+                documents.push(input);
+                continue;
+            }
+            let fetched = fetched_documents
+                .next()
+                .expect("one decoded document per read row");
+            regions.push(fetched.regions);
+            documents.push(crate::architecture_inputs::DocumentInput {
+                key,
+                file: fetched.file,
+                declarations: fetched.declarations,
+                calls: fetched.calls,
+                semantic: Default::default(),
+            });
+        }
+        Ok(NativeRead {
+            snapshot: crate::architecture_inputs::Snapshot {
+                pin: selected.pin,
+                documents,
+                manifests: manifests.into_values().collect(),
+                root_tsconfig,
+                specifiers: Default::default(),
+                evidence_gaps,
+                unparsed,
+            },
+            regions,
+            tables,
+        })
+    }
+
+    /// The retained build manifests and root TypeScript config of the selected native revision
+    /// `key`, read in this admitted transaction. Their stored bytes were charged with the
+    /// documents; source bytes are charged before hex decoding.
+    #[allow(clippy::type_complexity)]
+    fn retained_manifests(
+        &self,
+        key: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(
+        BTreeMap<String, crate::architecture_inputs::ManifestInput>,
+        Option<crate::architecture_inputs::RootTsconfigInput>,
+    )> {
         // Their stored bytes were charged with the documents; source bytes are charged
         // before hex decoding.
         check()?;
         let (source_set_id, native_revision_id, dependency_hash, retained): (String, String, String, String) = self.db.query_row(
             "SELECT source_set_id,native_revision_id,dependency_hash,retained_dependencies FROM native_revisions WHERE id=?1",
-            [&selected.key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            [key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         #[derive(serde::Deserialize)]
         #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
@@ -2364,7 +2465,7 @@ impl EvidenceResponse {
         check()?;
         let retained_config: String = self.db.query_row(
             "SELECT retained_config FROM native_revisions WHERE id=?1",
-            [&selected.key],
+            [key],
             |row| row.get(0),
         )?;
         // Entries of other inputs have shapes this read does not need. A root config
@@ -2463,92 +2564,18 @@ impl EvidenceResponse {
                 bytes,
             });
         }
-        // Every fallible step is done: only now are kept documents taken, so a read that
-        // stops or fails anywhere leaves them where they were (#1315). The rest of the kept
-        // set is superseded by this read.
-        ensure!(
-            fetched_documents.len()
-                == pending
-                    .iter()
-                    .filter(|(_, decode)| decode.is_some())
-                    .count()
-                && pending.iter().all(|(key, decode)| {
-                    decode.is_some()
-                        || kept
-                            .as_ref()
-                            .is_some_and(|kept| kept.documents.contains_key(key))
-                }),
-            "store_unavailable: architecture decode inventory"
-        );
-        let mut kept_documents = kept
-            .map(|kept| std::mem::take(&mut kept.documents))
-            .unwrap_or_default();
-        // Kept documents are restored first, on workers: a packed one (#1430) is decoded.
-        let restoring: Vec<_> = pending
-            .iter()
-            .zip(&tables)
-            .filter(|((_, decode), _)| decode.is_none())
-            .filter_map(|((key, _), table)| {
-                let document = kept_documents.remove(key)?;
-                let proof = native_proof_id(&table.identity.producer_id, key, &native_revision);
-                Some(Mutex::new(Some((document, proof))))
-            })
-            .collect();
-        let restored = crate::parallel::map_ordered(
-            &restoring,
-            crate::parallel::default_workers(),
-            &std::sync::atomic::AtomicBool::new(false),
-            |_, job| {
-                let (document, proof) = job
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("each kept document is restored once");
-                document.restore(&native_revision, &proof)
-            },
-        );
-        let mut restored = restored.into_iter();
-        let mut fetched_documents = fetched_documents.into_iter();
-        for ((key, decode), table) in pending.into_iter().zip(&mut tables) {
-            if decode.is_none() {
-                let (input, kept_regions, packed) = restored
-                    .next()
-                    .flatten()
-                    .context("store_unavailable: architecture decode inventory")??;
-                ensure!(
-                    input.key == key,
-                    "store_unavailable: architecture decode inventory"
-                );
-                table.packed = packed;
-                regions.push(kept_regions);
-                documents.push(input);
-                continue;
-            }
-            let fetched = fetched_documents
-                .next()
-                .expect("one decoded document per read row");
-            regions.push(fetched.regions);
-            documents.push(crate::architecture_inputs::DocumentInput {
-                key,
-                file: fetched.file,
-                declarations: fetched.declarations,
-                calls: fetched.calls,
-                semantic: Default::default(),
-            });
-        }
-        Ok(NativeRead {
-            snapshot: crate::architecture_inputs::Snapshot {
-                pin: selected.pin,
-                documents,
-                manifests: manifests.into_values().collect(),
-                root_tsconfig,
-                specifiers: Default::default(),
-                evidence_gaps,
-                unparsed,
-            },
-            regions,
-            tables,
-        })
+        Ok((manifests, root_tsconfig))
+    }
+
+    /// The retained build manifests of the admitted head, for `rules_for` (#1569): which
+    /// nested Cargo workspaces are apps, with no snapshot or projection.
+    pub(crate) fn head_manifests(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
+        let selected = self.selected(None)?;
+        let (manifests, _) = self.retained_manifests(&selected.key, check)?;
+        Ok(manifests.into_values().collect())
     }
 
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {

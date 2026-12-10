@@ -3,9 +3,14 @@
 //! own layer matching and `$layers` table, so its answer cannot drift from enforcement. A
 //! path need not exist; what the head stores of one that does is passed in.
 use super::{
-    Config, ExceptionKind, ExternalSelector, access::AccessSelector, apps::AppScope,
-    apps::LayerMatcher, diagnostic, evaluate::layer_verdict, glob_matches,
+    Config, ExceptionKind, ExternalSelector,
+    access::AccessSelector,
+    apps::{AppScope, LayerMatcher, authored_roots, hidden_layer_paths},
+    diagnostic,
+    evaluate::layer_verdict,
+    glob_matches,
 };
+use crate::references::external::ManifestInput;
 use crate::references::work::{self, Work};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -97,6 +102,35 @@ fn named_apps(config: &Config) -> Vec<crate::apps::App> {
         .collect()
 }
 
+/// The nested apps of the head's `manifests` (#1569), absorbed as `rules check` absorbs them:
+/// the candidates the Cargo proof model proves, less those a hidden layer or an authored
+/// root of `config` absorbs. It reads manifests only, with no projection.
+fn nested_apps(
+    config: &Config,
+    manifests: &[ManifestInput],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<crate::apps::App>> {
+    let mut bytes = 0usize;
+    for manifest in manifests {
+        check()?;
+        bytes = bytes.saturating_add(manifest.bytes.as_ref().map_or(0, Vec::len));
+    }
+    let mut work = Work::new(work::rules_limit(manifests.len(), bytes));
+    let candidates = crate::apps::candidates(manifests, &BTreeSet::new(), &mut work, check)?;
+    if candidates.nested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths: Vec<&str> = candidates
+        .nested
+        .iter()
+        .map(|candidate| candidates.manifests[candidate.manifest].0.as_str())
+        .collect();
+    let hidden = hidden_layer_paths(config, &paths, check)?;
+    let authored = config.authored_apps();
+    let detected = crate::apps::detect(&candidates, &hidden, &authored_roots(&authored), check)?;
+    Ok(detected.apps.into_iter().filter(|app| app.nested).collect())
+}
+
 /// The file-module role of `path`: the head's stored role for an indexed path, else the
 /// test-path convention, or `unknown` for a new Rust file (its parent's `#[cfg(test)]` may
 /// decide) or a path Trellis does not index.
@@ -112,10 +146,12 @@ fn role<'a>(facts: &'a PathFacts, language: Option<&str>) -> &'a str {
 
 /// The answer for `paths`, in the order asked, under `config`. Layer matching is the
 /// checker's, charged to a fixed work allowance; a path that matches equally specific layers
-/// carries the located error a check fails with once such a file exists.
+/// carries the located error a check fails with once such a file exists. A path under a
+/// nested app of the head's `manifests` (#1569) is in that app's implicit layer.
 pub(crate) fn rules_for(
     config: &Config,
     paths: &[PathFacts],
+    manifests: &[ManifestInput],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
     let mut work = Work::new(work::rules_limit(paths.len(), 0));
@@ -128,14 +164,15 @@ pub(crate) fn rules_for(
         work.charge(paths.len().saturating_mul(patterns)),
         "bounded_work: layer assignment pattern budget"
     );
-    let apps = named_apps(config);
+    let mut apps = named_apps(config);
+    apps.extend(nested_apps(config, manifests, check)?);
     let scope = AppScope::new(config, &apps);
-    let mut matcher = LayerMatcher::new(config);
+    let mut matcher = LayerMatcher::scoped(config, &apps);
     let mut answers = Vec::with_capacity(paths.len());
     for facts in paths {
         check()?;
         let path = facts.path.as_str();
-        let (layer, located) = match matcher.select(path, &mut work, check) {
+        let (layer, located) = match matcher.assign(path, &mut work, check) {
             Ok(layer) => (layer, None),
             Err(error) => match diagnostic(&error) {
                 Some(located) => (None, Some(located)),
@@ -157,6 +194,18 @@ pub(crate) fn rules_for(
                 } else {
                     "allow"
                 })
+            }
+            (Some(name), None) if scope.nested_layer(name) => {
+                // #1569: a nested app's one implicit layer, ordered, compared with itself only.
+                let app = scope
+                    .layer(name)
+                    .into_iter()
+                    .next()
+                    .and_then(|index| scope.name(index));
+                answer["layer"] = json!({"name":name,"order":1,"app":app,"apps":null,
+                    "production":true});
+                answer["references"] =
+                    json!([{"status":"conforms","key":"same_layer","layers":[name]}]);
             }
             (Some(name), None) => {
                 let own = &config.layers[name];
@@ -184,10 +233,12 @@ pub(crate) fn rules_for(
                     .collect();
             }
         }
+        let nested = layer.is_some_and(|layer| scope.nested_layer(layer));
         if answer.get("diagnostic").is_none() {
-            answer["access"] = access(config, path, layer, &mut work, check)?.into();
+            answer["access"] = access(config, path, layer, nested, &mut work, check)?.into();
         }
-        if let Some(language) = language {
+        // #1569: this file's roles select no declaration of a nested app.
+        if let Some(language) = language.filter(|_| !nested) {
             answer["roles"] = roles(config, path, language, &mut work, check)?.into();
         }
         answer["exceptions"] = exceptions(config, path, &mut work, check)?.into();
@@ -207,11 +258,13 @@ pub(crate) fn rules_for(
 /// what a rule selects beyond its own layer, with whether its source lists allow it; as a
 /// destination when a rule selects its own layer; and `within` when a rule forbids calls
 /// between the files of its layer. `$non_production` (#1268) does not judge a source that is
-/// itself in a `production = false` layer.
+/// itself in a `production = false` layer. A path in a `nested` app (#1569) is judged only by
+/// the rules that protect a layer.
 fn access(
     config: &Config,
     path: &str,
     layer: Option<&str>,
+    nested: bool,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<Value>> {
@@ -236,7 +289,9 @@ fn access(
         let others: Vec<Value> = rule
             .select
             .iter()
-            .filter(|selected| !own(selected))
+            .filter(|selected| {
+                !own(selected) && (!nested || matches!(selected, AccessSelector::Layer(_)))
+            })
             .map(selector)
             .collect();
         let row = |r#as: &str, selects: Vec<Value>, allowed: Option<bool>, mode: bool| {

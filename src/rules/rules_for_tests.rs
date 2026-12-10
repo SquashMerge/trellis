@@ -13,7 +13,7 @@ fn ask(text: &str, paths: &[&str]) -> Value {
             stored: None,
         })
         .collect();
-    rules_for(&parse(text).unwrap(), &facts, &mut || Ok(())).unwrap()
+    rules_for(&parse(text).unwrap(), &facts, &[], &mut || Ok(())).unwrap()
 }
 
 /// The one answer for `path` in `answer`.
@@ -436,7 +436,7 @@ fn role_is_stored_for_indexed_paths_and_by_convention_for_new_ones() {
             stored: stored.map(|(language, role)| (language.to_owned(), role.to_owned())),
         })
         .collect();
-    let answer = rules_for(&parse(ORDERED).unwrap(), &facts, &mut || Ok(())).unwrap();
+    let answer = rules_for(&parse(ORDERED).unwrap(), &facts, &[], &mut || Ok(())).unwrap();
     let field = |key: &str| -> Vec<Value> {
         answer["paths"]
             .as_array()

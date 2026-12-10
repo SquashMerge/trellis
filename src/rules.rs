@@ -982,6 +982,9 @@ mod path_reach_tests;
 mod nested_workspace_tests;
 
 #[cfg(test)]
+mod nested_app_tests;
+
+#[cfg(test)]
 mod unassigned_tests;
 
 #[cfg(test)]

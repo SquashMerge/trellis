@@ -181,12 +181,14 @@ impl EvidenceResponse {
         let config = crate::rules::load(Path::new(self.store.workspace_root()))?
             .context("rules_not_found")?;
         let (pin, stored) = self.rules_for_files(&paths)?;
+        // #1569: which nested Cargo workspaces are apps, from the head's manifests alone.
+        let manifests = self.head_manifests(&mut *check)?;
         let facts: Vec<crate::rules::PathFacts> = paths
             .into_iter()
             .zip(stored)
             .map(|(path, stored)| crate::rules::PathFacts { path, stored })
             .collect();
-        let mut payload = crate::rules::rules_for(&config, &facts, check)?;
+        let mut payload = crate::rules::rules_for(&config, &facts, &manifests, check)?;
         payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
         payload["indexRevision"] = serde_json::json!(pin.index_revision);
         Ok(payload)
@@ -399,7 +401,7 @@ impl EvidenceResponse {
             }
             (true, None) => Some(crate::rules::path_apps(
                 None,
-                &crate::rules::unruled_apps(core.app_candidates()?),
+                &crate::rules::unruled_apps(core.app_candidates()?, check)?,
                 &Default::default(),
                 &references,
                 check,
@@ -510,7 +512,7 @@ impl EvidenceResponse {
                 (base.apps().to_vec(), layers)
             }
             None => (
-                crate::rules::unruled_apps(core.app_candidates()?),
+                crate::rules::unruled_apps(core.app_candidates()?, check)?,
                 BTreeMap::new(),
             ),
         };
@@ -709,7 +711,7 @@ impl EvidenceResponse {
                     }
                     None => crate::rules::AppAssignment::new(
                         None,
-                        crate::rules::unruled_apps(&candidates),
+                        crate::rules::unruled_apps(&candidates, check)?,
                         &BTreeMap::new(),
                     ),
                 };
@@ -774,7 +776,7 @@ impl EvidenceResponse {
                 let candidates = crate::rules::app_candidates(&snapshot, check)?;
                 Some(crate::rules::path_apps(
                     None,
-                    &crate::rules::unruled_apps(&candidates),
+                    &crate::rules::unruled_apps(&candidates, check)?,
                     &Default::default(),
                     &references,
                     check,
