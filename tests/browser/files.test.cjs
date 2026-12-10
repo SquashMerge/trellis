@@ -160,6 +160,49 @@ async function assertSource(page, text, range) {
 async function assertNoOverflow(page) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "only contained source/diagram/diff panes may scroll horizontally");
 }
+async function assertParticipantBorders(diagram) {
+  const boxes = diagram.locator("svg.trellis-pele .pele-actor > rect");
+  await boxes.first().waitFor();
+  const {control, colors} = await boxes.evaluateAll(rects => {
+    const probe = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    probe.style.color = "var(--sm-control)";
+    rects[0].ownerSVGElement.append(probe);
+    const control = getComputedStyle(probe).color;
+    probe.remove();
+    const colors = rects.map(rect => {
+      // The SVG is transparent outside the boxes. Walk through the transparent
+      // containers to the painted background (the preview has its own).
+      let outside;
+      for (let ancestor = rect.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        const background = getComputedStyle(ancestor).backgroundColor;
+        if (background === "rgba(0, 0, 0, 0)") continue;
+        outside = background;
+        break;
+      }
+      const {stroke, fill, strokeOpacity, fillOpacity} = getComputedStyle(rect);
+      return {stroke, fill, outside, strokeOpacity, fillOpacity};
+    });
+    return {control, colors};
+  });
+  const luminance = color => {
+    const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(color);
+    assert.ok(rgb, `expected an opaque rendered color, got ${color}`);
+    const channels = rgb.slice(1).map(value => Number(value) / 255);
+    const [r, g, b] = channels.map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+    return .2126 * r + .7152 * g + .0722 * b;
+  };
+  assert.ok(colors.length >= 2, "expected participant header and footer");
+  for (const {stroke, fill, outside, strokeOpacity, fillOpacity} of colors) {
+    assert.equal(stroke, control, "participant border uses the control token");
+    assert.equal(strokeOpacity, "1");
+    assert.equal(fillOpacity, "1");
+    for (const surface of [fill, outside]) {
+      const a = luminance(stroke), b = luminance(surface);
+      const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+      assert.ok(ratio >= 3, `${diagram}: participant border ${stroke} against ${surface} has ${ratio.toFixed(2)}:1 contrast`);
+    }
+  }
+}
 const flatten = steps => steps.flatMap(step => [step, ...flatten(step.children || []), ...flatten(step.alternate || [])]);
 
 test("published Files outlines types and callables with members under an expanded type, UTF-8 syntax locations and mini/full sequence on one pin", {timeout:240000}, async () => published({}, async selected => {
@@ -386,6 +429,7 @@ test("Files mini-sequence keeps caveats behind ⓘ, fits the inspector and floor
     .catch(async error => assert.fail(`${error.message}: ${JSON.stringify(await fit())} ${await page.locator("#files-mini-sequence").evaluate(node => [node.parentElement.clientWidth, node.querySelector("svg")?.getAttribute("viewBox")].join(" "))}`));
   const wide = await fit();
   assert.ok(wide.px >= 9 && wide.shown && !wide.floor, `a wide inspector draws readable text: ${JSON.stringify(wide)}`);
+  await assertParticipantBorders(page.locator("#files-mini-sequence"));
   assert.ok(wide.scrollWidth <= wide.clientWidth, `no sideways scroll: ${JSON.stringify(wide)}`);
   assert.ok(wide.svgLeft >= wide.left - 0.5 && wide.svgRight <= wide.right + 0.5, `the drawing, labels included, stays inside its box: ${JSON.stringify(wide)}`);
   const clipped = await page.locator("#files-mini-sequence svg").evaluate(svg => {
@@ -429,6 +473,7 @@ test("Files mini-sequence keeps caveats behind ⓘ, fits the inspector and floor
   assert.equal((await page.locator("#files-mini-floor").textContent()).replace(/\s+/g, " ").trim(), "Too large to preview · Open full");
   await page.locator("#files-mini-floor-open").click();
   await page.waitForFunction(() => !document.body.classList.contains("files-section") && document.querySelector("#sequence-state")?.textContent.includes("Pele rendered"));
+  await assertParticipantBorders(page.locator("#sequence-diagram"));
   const route = new URLSearchParams((await page.evaluate(() => location.hash)).slice("#sequence?".length));
   assert.equal(route.get("sid"), method.symbol.id);
 }));

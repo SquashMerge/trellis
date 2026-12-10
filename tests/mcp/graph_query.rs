@@ -10,9 +10,10 @@ use trellis::{
         BoundaryReason::{
             self, Ambiguous, External, MissingEvidence, NodeLimit, Stale, Unresolved,
         },
-        DocumentFacts, FrontierReason, GraphAnswer, GraphError, GraphErrorCode, GraphFacts,
-        GraphIntegrity, GraphRequest, GraphResult, GraphSnapshot, GraphSource, HistoryFacts,
-        SemanticDocument, Visit, WarningCode, evaluate, warnings_v1,
+        DefaultProducers, DocumentFacts, FrontierReason, GraphAnswer, GraphDirection, GraphError,
+        GraphErrorCode, GraphFacts, GraphIntegrity, GraphRequest, GraphResult, GraphSnapshot,
+        GraphSource, HistoryFacts, IncomingFilter, IncomingSite, IncomingVisitor, SemanticDocument,
+        Visit, WarningCode, evaluate, warnings_v1,
     },
     model::IndexPin,
     native_evidence::{self as native, DocumentKey},
@@ -2576,4 +2577,195 @@ fn historical_dispatch_alternative_is_a_hard_boundary() {
             .iter()
             .any(|target| matches!(target,Target::Internal{document,..} if document.path=="c.rs"))
     );
+}
+
+/// Caller traversal over a fixture world: each target's name matches are the listed calls,
+/// visited with only their own call's bindings, as the store reader visits them (#1617).
+struct Callers {
+    facts: GraphFacts,
+    matches: BTreeMap<String, Vec<String>>,
+}
+
+impl GraphSource for Callers {
+    fn visit_incoming(
+        &mut self,
+        target: &native::Declaration,
+        admit: &mut IncomingFilter<'_>,
+        visit: &mut IncomingVisitor<'_>,
+    ) -> Result<()> {
+        let mut sites = Vec::new();
+        for id in self.matches.get(&target.syntax_id).into_iter().flatten() {
+            let (doc, call) = self
+                .facts
+                .documents
+                .values()
+                .find_map(|doc| {
+                    let call = doc.calls.values().flatten().find(|call| &call.id == id)?;
+                    Some((doc, call))
+                })
+                .expect("listed call");
+            let role = doc.declarations[&call.owner_syntax_id].role;
+            if !admit(&doc.key.path, role) {
+                continue;
+            }
+            let semantic = doc.semantic.clone().map(|mut semantic| {
+                semantic
+                    .call_bindings
+                    .retain(|binding| binding.call_id.as_ref() == Some(id));
+                semantic
+            });
+            sites.push(IncomingSite {
+                document: doc.key.clone(),
+                caller_id: call.owner_syntax_id.clone(),
+                role,
+                call_id: id.clone(),
+                ordinal: call.ordinal,
+                projection: doc.projection.clone(),
+                semantic,
+            });
+        }
+        for site in sites {
+            visit(self, &site)?;
+        }
+        Ok(())
+    }
+    fn snapshot(&self) -> &GraphSnapshot {
+        self.facts.snapshot()
+    }
+    fn producer_languages(&mut self, id: &str) -> Result<Option<BTreeSet<String>>> {
+        self.facts.producer_languages(id)
+    }
+    fn default_producers(&mut self) -> Result<Option<DefaultProducers>> {
+        self.facts.default_producers()
+    }
+    fn locate(&mut self, id: &str) -> Result<Option<DocumentKey>> {
+        self.facts.locate(id)
+    }
+    fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>> {
+        self.facts.document(key)
+    }
+    fn history(&mut self, key: &DocumentKey, id: &str) -> Result<Option<Arc<HistoryFacts>>> {
+        self.facts.history(key, id)
+    }
+    fn check(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// #1617: only a fresh `external` binding proves a target outside the repository and drops
+/// out of caller traversal. On the exact basis, a stored stale or possibly stale `external`
+/// proof proves nothing current, so its site still cuts the expanded node as `stale`.
+#[test]
+fn caller_traversal_cuts_non_fresh_external_bindings_with_their_existing_reason() {
+    for (freshness, cut) in [
+        (Freshness::Fresh, None),
+        (Freshness::PossiblyStale, Some(Stale)),
+        (Freshness::Stale, Some(Stale)),
+    ] {
+        let mut w = world(true);
+        w.decl(1, "src/lib.rs");
+        w.decl(2, "src/a.rs");
+        w.decl(3, "src/b.rs");
+        w.call(2, 20, 0);
+        w.bind(20, direct(1));
+        w.call(3, 30, 0);
+        w.bind(
+            30,
+            Bind {
+                target: Tgt::External,
+                resolution: Resolution::External,
+                stale_target: None,
+                freshness,
+                ..direct(0)
+            },
+        );
+        let mut source = Callers {
+            facts: w.build(),
+            matches: BTreeMap::from([(sid(1), vec![occ(20), occ(30)])]),
+        };
+        let result = evaluate(
+            &GraphRequest {
+                direction: GraphDirection::Callers,
+                depth: 1,
+                ..request(1, true)
+            },
+            &mut source,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(nodes(&result), [(1, 0), (2, 1)], "{freshness:?}");
+        assert_eq!(result.edges.len(), 1);
+        let cuts: Vec<_> = result
+            .frontier
+            .iter()
+            .filter(|row| row.reason == FrontierReason::Evidence)
+            .map(|row| (n_of(&row.node_id), row.boundary_reason, row.omitted_calls))
+            .collect();
+        assert_eq!(
+            cuts,
+            cut.map(|reason| (1, Some(reason), 1))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{freshness:?}"
+        );
+        assert_eq!(result.omitted.evidence, Some(u64::from(cut.is_some())));
+        assert_eq!(result.partial, cut.is_some());
+    }
+}
+
+/// #1617: on an eligible older-basis overlay, an `external` binding is not current proof, so
+/// its site cuts the expanded node. A stored fresh or possibly stale proof keeps `external`;
+/// a stored stale proof cuts as `stale`.
+#[test]
+fn caller_traversal_cuts_older_basis_external_bindings_as_external() {
+    use trellis::model::SemanticStatus::OlderBasis;
+    for (freshness, reason) in [
+        (Freshness::Fresh, External),
+        (Freshness::PossiblyStale, External),
+        (Freshness::Stale, Stale),
+    ] {
+        let mut w = world(true);
+        w.decl(1, "src/lib.rs");
+        w.decl(2, "src/a.rs");
+        w.decl(3, "src/b.rs");
+        w.call(2, 20, 0);
+        w.bind(20, direct(1));
+        w.call(3, 30, 0);
+        w.bind(
+            30,
+            Bind {
+                target: Tgt::External,
+                resolution: Resolution::External,
+                stale_target: None,
+                freshness,
+                ..direct(0)
+            },
+        );
+        let doc = w.doc("src/b.rs");
+        doc.projection = Some(historical_projection(OlderBasis));
+        doc.semantic.as_mut().unwrap().projection = doc.projection.clone();
+        let mut source = Callers {
+            facts: w.build(),
+            matches: BTreeMap::from([(sid(1), vec![occ(20), occ(30)])]),
+        };
+        let result = evaluate(
+            &GraphRequest {
+                direction: GraphDirection::Callers,
+                depth: 1,
+                ..request(1, true)
+            },
+            &mut source,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(nodes(&result), [(1, 0), (2, 1)], "{freshness:?}");
+        let cuts: Vec<_> = result
+            .frontier
+            .iter()
+            .filter(|row| row.reason == FrontierReason::Evidence)
+            .map(|row| (n_of(&row.node_id), row.boundary_reason, row.omitted_calls))
+            .collect();
+        assert_eq!(cuts, [(1, Some(reason), 1)], "{freshness:?}");
+        assert_eq!(result.omitted.evidence, Some(1));
+    }
 }

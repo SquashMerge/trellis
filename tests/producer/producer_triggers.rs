@@ -428,7 +428,7 @@ fn no_trigger_starts_a_producer() {
     });
     fx.assert_no_producer_started("pickup watcher event");
 
-    // The fifteen MCP tools.
+    // Listing the MCP tools does not start a producer.
     let mut mcp = Mcp::start(&fx);
     let init = mcp.ask(
         "initialize",
@@ -439,7 +439,7 @@ fn no_trigger_starts_a_producer() {
     mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let listed = mcp.ask("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     fx.assert_no_producer_started("tools/list");
 
     let found = mcp.answered(

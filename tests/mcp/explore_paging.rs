@@ -1,0 +1,238 @@
+#![cfg(feature = "test-support")]
+//! Sections page independently; a page never drops a row silently (#1584).
+use crate::explore_catalog::{Checkout, section, success};
+use serde_json::{Value, json};
+use trellis::mcp::catalog::ToolSet;
+
+/// A page's rows with each section-local document reference replaced by its document, so
+/// rows from different pages compare.
+fn page_rows(answer: &Value, aspect: &str) -> Vec<Value> {
+    let section = section(answer, aspect);
+    let documents = &section["meta"]["native"]["documents"];
+    let mut rows = section["rows"].as_array().unwrap().clone();
+    for row in &mut rows {
+        if let Some(doc) = row["row"]["value"]["doc"].as_u64() {
+            let mut document = documents[doc as usize].clone();
+            document.as_object_mut().unwrap().remove("ref");
+            row["row"]["value"]["doc"] = document;
+        }
+    }
+    rows
+}
+
+/// The first page holds every requested section's first page, each with its own cursor;
+/// continuing one aspect with its offset returns exactly the rows the larger page holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_sections_continue_independently() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let first = session.explore(json!({"schemaVersion":1,"target":"src","limit":2}));
+    success(&first);
+    for aspect in ["declaration", "references", "rules"] {
+        let whole = session
+            .explore(json!({"schemaVersion":1,"target":"src","aspects":[aspect],"limit":50}));
+        let expected = page_rows(&whole, aspect);
+        let total = section(&whole, aspect)["page"]["total"].clone();
+        assert_eq!(section(&whole, aspect)["page"]["nextOffset"], Value::Null);
+        let mut rows = page_rows(&first, aspect);
+        let mut page = section(&first, aspect)["page"].clone();
+        assert_eq!(page["total"], total, "{aspect}");
+        while let Some(offset) = page["nextOffset"].as_u64() {
+            let next = session.explore(json!({"schemaVersion":1,"target":"src",
+                "aspects":[aspect],"offset":offset,"limit":2}));
+            success(&next);
+            assert_eq!(next["data"]["sections"].as_array().unwrap().len(), 1);
+            rows.extend(page_rows(&next, aspect));
+            page = section(&next, aspect)["page"].clone();
+            assert_eq!(page["offset"], offset);
+            assert_eq!(page["total"], total, "{aspect}");
+        }
+        assert_eq!(rows, expected, "{aspect}");
+    }
+    // `declaration` has more rows than the limit, so the first page continues it.
+    assert_eq!(section(&first, "declaration")["page"]["nextOffset"], 2);
+}
+
+/// `offset` needs exactly one explicit aspect; an offset at the total is an empty last page
+/// and one past it fails `range_too_large`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_offset_rules() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for arguments in [
+        json!({"schemaVersion":1,"target":"target","offset":0}),
+        json!({"schemaVersion":1,"target":"target","aspects":["callers","declaration"],"offset":0}),
+    ] {
+        let answer = session.explore(arguments.clone());
+        assert_eq!(answer["error"]["code"], "invalid_request", "{arguments}");
+    }
+    let end = session
+        .explore(json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":5}));
+    success(&end);
+    assert_eq!(
+        section(&end, "callers")["page"],
+        json!({"offset":5,"nextOffset":null,"total":5})
+    );
+    assert_eq!(page_rows(&end, "callers"), Vec::<Value>::new());
+    let past = session
+        .explore(json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":6}));
+    assert_eq!(past["error"]["code"], "range_too_large", "{past}");
+}
+
+/// The same input on the same index gives the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_answers_are_deterministic() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for target in ["target", "src/lib.rs", "src", "srv", "GET /health", "web"] {
+        let request = json!({"schemaVersion":1,"target":target,
+            "aspects":["declaration","callers","callees","references","rules","endpoints","source"]});
+        let request = if target == "web" {
+            json!({"schemaVersion":1,"target":target})
+        } else {
+            request
+        };
+        let mut first = session.explore(request.clone());
+        let mut second = session.explore(request);
+        first["requestId"] = Value::Null;
+        second["requestId"] = Value::Null;
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap(),
+            "{target}"
+        );
+    }
+}
+
+/// A section that does not fit the response is cut at a row boundary. The cut is listed in
+/// `omitted` as `over_budget` at the section's `nextOffset`, and the total still counts
+/// every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
+    let mut files = crate::explore_catalog::files();
+    let many: String = (0..50)
+        .map(|i| {
+            format!(
+                "pub fn caller_{}_{i:03}() {{ crate::target(); }}\n",
+                "x".repeat(800)
+            )
+        })
+        .collect();
+    files.push(("src/many.rs", &many));
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
+        "aspects":["declaration","callers"],"limit":50});
+    let answer = session.explore(arguments);
+    success(&answer);
+    let callers = section(&answer, "callers");
+    let total = callers["page"]["total"].as_u64().unwrap();
+    assert_eq!(total, 55);
+    let next = callers["page"]["nextOffset"].as_u64().expect("a cut page");
+    assert_eq!(callers["rows"].as_array().unwrap().len() as u64, next);
+    let cut: Vec<_> = answer["data"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|omission| omission["reason"] == "over_budget")
+        .cloned()
+        .collect();
+    assert_eq!(
+        cut,
+        [json!({"aspect":"callers","reason":"over_budget","offset":next,"count":total - next})]
+    );
+    assert_eq!(
+        callers["meta"]["labels"]["truncationReason"],
+        "response_bytes"
+    );
+    assert_eq!(answer["truncated"], true);
+    // The declaration section is whole.
+    assert_eq!(
+        section(&answer, "declaration")["page"]["nextOffset"],
+        Value::Null
+    );
+    let mut seen = callers["rows"].as_array().unwrap().len() as u64;
+    let mut offset = Some(next);
+    while let Some(at) = offset {
+        let page = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
+            "aspects":["callers"],"offset":at,"limit":50}));
+        success(&page);
+        let callers = section(&page, "callers");
+        seen += callers["rows"].as_array().unwrap().len() as u64;
+        offset = callers["page"]["nextOffset"].as_u64();
+    }
+    assert_eq!(seen, total);
+}
+
+/// A shared layer serving many apps allows one row per app pair. The rows are compact,
+/// page by bytes like the rest of the rules section, and concatenate to the whole relation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_shared_layer_policy_rows_page_compactly() {
+    const APPS: usize = 24;
+    let mut rules = String::from("version=1\n[layer_policy]\nshared_outbound='allow'\n");
+    let mut files: Vec<(String, String)> = Vec::new();
+    for app in 0..APPS {
+        rules.push_str(&format!("[apps.a{app:02}]\nroots=['a{app:02}']\n"));
+        files.push((
+            format!("a{app:02}/lib.js"),
+            format!("export function f{app}() {{}}\n"),
+        ));
+    }
+    let names: Vec<_> = (0..APPS).map(|app| format!("'a{app:02}'")).collect();
+    rules.push_str(&format!(
+        "[layers.shared]\nshared=true\napps=[{}]\npaths=['shared/**']\n",
+        names.join(",")
+    ));
+    files.push((
+        "shared/util.js".into(),
+        "export function util() {}\n".into(),
+    ));
+    files.push((".trellis/rules.toml".into(), rules));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let target = json!({"schemaVersion":1,"target":"shared","kind":"layer","aspects":["rules"]});
+    let first = session.explore(target.clone());
+    success(&first);
+    let rules = section(&first, "rules");
+    let total = rules["page"]["total"].as_u64().unwrap();
+    let mut rows = rules["rows"].as_array().unwrap().clone();
+    let mut next = rules["page"]["nextOffset"].as_u64();
+    assert!(next.is_some(), "{APPS}² policy rows fit one page");
+    while let Some(offset) = next {
+        let mut arguments = target.clone();
+        arguments["offset"] = json!(offset);
+        let page = session.explore(arguments);
+        success(&page);
+        let rules = section(&page, "rules");
+        assert_eq!(rules["page"]["total"], total);
+        rows.extend(rules["rows"].as_array().unwrap().iter().cloned());
+        next = rules["page"]["nextOffset"].as_u64();
+    }
+    assert_eq!(rows.len() as u64, total);
+    let dependencies: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] == "configured_dependency")
+        .map(|row| &row["row"])
+        .collect();
+    assert_eq!(dependencies.len(), APPS * APPS);
+    let pairs: std::collections::BTreeSet<_> = dependencies
+        .iter()
+        .map(|row| {
+            (
+                row["sourceApp"]["ordinal"].as_u64().unwrap(),
+                row["destinationApp"]["ordinal"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs.len(), APPS * APPS);
+    for row in dependencies {
+        assert_eq!(row["source"]["name"], "shared");
+        // A layer is named by identity and name; its app list is not copied into each row.
+        assert!(row["source"].get("apps").is_none(), "{row}");
+        assert!(row["destination"].get("apps").is_none(), "{row}");
+    }
+}

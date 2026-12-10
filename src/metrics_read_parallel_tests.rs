@@ -106,3 +106,127 @@ fn read_ahead_counts_one_carried_document_at_a_chunk_boundary() {
     assert!(trace.max_resident_bytes <= budget + largest, "{trace:?}");
     assert!(trace.max_resident_documents >= 3, "{trace:?}");
 }
+
+fn ranked_with(
+    store: &Store,
+    workers: usize,
+    fetch_bytes: u64,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> (
+    Result<crate::metrics_ranked::RankedMetricsPayload>,
+    MetricsFetchTrace,
+) {
+    use crate::metrics_ranked::{RankedMetric, RankedMetricsOptions};
+    METRICS_TEST_PLAN.set(Some(MetricsTestPlan {
+        workers,
+        fetch_bytes,
+    }));
+    METRICS_FETCH_TRACE.take();
+    let result = store
+        .evidence_response()
+        .unwrap()
+        .ranked_metrics_at(&RankedMetricsOptions::new(RankedMetric::Cognitive), check);
+    METRICS_TEST_PLAN.set(None);
+    (result, METRICS_FETCH_TRACE.take())
+}
+
+#[test]
+fn ranked_metrics_parallel_worker_equivalence_and_order() {
+    let (_state, _root, store) = published_store(3);
+    let (serial, _) = ranked_with(&store, 1, u64::MAX, &mut || Ok(()));
+    hold_until(&store, "f0.js", "f1.js", MetricsDocumentStage::Start);
+    let (parallel, _) = ranked_with(&store, 3, u64::MAX, &mut || Ok(()));
+    assert_eq!(
+        serde_json::to_value(serial.unwrap()).unwrap(),
+        serde_json::to_value(parallel.unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn ranked_metrics_worker_preserves_cancellation() {
+    let (_state, _root, store) = published_store(3);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let set = stopped.clone();
+    store.set_metrics_document_hook(move |path, stage| {
+        if path == "f1.js" && stage == MetricsDocumentStage::Start {
+            set.store(true, Ordering::Release);
+        }
+    });
+    let (result, _) = ranked_with(&store, 3, u64::MAX, &mut || {
+        anyhow::ensure!(
+            !stopped.load(Ordering::Acquire),
+            "deadline_exceeded: ranked worker"
+        );
+        Ok(())
+    });
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "deadline_exceeded: ranked worker"
+    );
+}
+
+#[test]
+fn ranked_metrics_bounded_read_ahead() {
+    let (_state, _root, store) = published_store(12);
+    let (_, unbounded) = ranked_with(&store, 3, u64::MAX, &mut || Ok(()));
+    let largest = *unbounded.charges.iter().max().unwrap();
+    let budget = largest * 2;
+    let (payload, trace) = ranked_with(&store, 3, budget, &mut || Ok(()));
+    assert_eq!(payload.unwrap().eligible_count, 12);
+    assert!(
+        trace
+            .boundaries
+            .iter()
+            .any(|&(pending, current, carried)| pending > 0 && current > 0 && carried > 0)
+    );
+    assert!(trace.max_resident_bytes <= budget + largest, "{trace:?}");
+    let (payload, trace) = ranked_with(&store, 3, 1, &mut || Ok(()));
+    assert_eq!(payload.unwrap().eligible_count, 12);
+    assert_eq!(trace.max_resident_documents, 1);
+}
+
+#[test]
+fn metrics_consumers_stop_at_first_manifest_failure() {
+    for ranked in [false, true] {
+        let (state, _root, store) = published_store(3);
+        let index = std::fs::read_dir(state.path().join("cache/indexes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap()
+            .join("index.db");
+        let db = rusqlite::Connection::open(index).unwrap();
+        db.execute(
+            "UPDATE document_versions SET source_bytes=zeroblob(byte_length) WHERE path IN ('f1.js','f2.js')",
+            [],
+        ).unwrap();
+        drop(db);
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let seen = started.clone();
+        store.set_metrics_document_hook(move |path, stage| {
+            if stage == MetricsDocumentStage::Start {
+                seen.lock().unwrap().push(path.to_owned());
+            }
+        });
+        let failure = if ranked {
+            ranked_with(&store, 3, u64::MAX, &mut || Ok(()))
+                .0
+                .unwrap_err()
+        } else {
+            metrics_with(&store, 3, u64::MAX, &mut || Ok(()))
+                .0
+                .unwrap_err()
+        };
+        assert!(
+            failure.to_string().contains("incompatible_index"),
+            "{failure:#}"
+        );
+        assert_eq!(*started.lock().unwrap(), ["f0.js"]);
+        assert_eq!(
+            store.metrics_memo.lock().unwrap().len(),
+            1,
+            "only the preceding document was accepted"
+        );
+        assert!(store.recovery_pending_for_tests());
+    }
+}

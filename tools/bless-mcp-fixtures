@@ -1,6 +1,7 @@
 #!/bin/sh
 # Rewrite tests/fixtures/mcp/catalog.json (the opt-in catalog with full schemas, `entries()`) and
-# tests/fixtures/mcp/catalog-envelope.json (the default advertised catalog, #1590) from the MCP
+# tests/fixtures/mcp/catalog-envelope.json (the default advertised catalog, #1590) and
+# tests/fixtures/mcp/explore-catalog.json (`--tools explore`, #1584) from the MCP
 # catalog in src/mcp/catalog.rs, then review the diff. Use it after a catalog change, or to
 # settle a merge conflict in a fixture: take either side, run this, and commit the result.
 #

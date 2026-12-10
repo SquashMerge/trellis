@@ -18,10 +18,11 @@ use std::{
 
 pub use crate::call_selection::{
     DefaultProducers, DocumentFacts, GraphIntegrity, GraphSnapshot, GraphSource, HistoryFacts,
-    LANGUAGE_NOTE, NO_PRODUCER_NOTE, SemanticDocument, multiple_producers_note,
+    IncomingFilter, IncomingSite, IncomingVisitor, LANGUAGE_NOTE, NO_PRODUCER_NOTE,
+    SemanticDocument, multiple_producers_note,
 };
 pub(crate) use crate::call_selection::{call_disposition, valid_producer_id};
-use crate::call_selection::{endpoint_reason, fresh_direct_target, integrity};
+use crate::call_selection::{call_disposition_at, endpoint_reason, fresh_direct_target, integrity};
 pub use crate::model::BoundaryReason;
 
 pub const DEFAULT_DEPTH: u64 = 2;
@@ -576,19 +577,30 @@ pub(crate) fn semantic<'a>(
     scope: Option<&BTreeSet<String>>,
     doc: &'a DocumentFacts,
 ) -> Result<Option<&'a SemanticDocument>> {
+    scoped_semantic(
+        scope,
+        &doc.key,
+        doc.semantic.as_ref(),
+        doc.projection.as_ref(),
+    )
+}
+
+/// [`semantic`] of a document's (or one call's) `semantic` evidence and `projection`.
+fn scoped_semantic<'a>(
+    scope: Option<&BTreeSet<String>>,
+    key: &DocumentKey,
+    semantic: Option<&'a SemanticDocument>,
+    projection: Option<&crate::model::SemanticProjection>,
+) -> Result<Option<&'a SemanticDocument>> {
     let Some(scope) = scope else {
         return Ok(None);
     };
-    if !scope.contains(&doc.key.language) {
+    if !scope.contains(&key.language) {
         return Ok(None);
     }
-    match &doc.semantic {
+    match semantic {
         Some(semantic) => Ok(Some(semantic)),
-        None if doc
-            .projection
-            .as_ref()
-            .is_some_and(|projection| projection.semantic_status.is_pending()) =>
-        {
+        None if projection.is_some_and(|projection| projection.semantic_status.is_pending()) => {
             Ok(None)
         }
         None => Err(integrity("missing producer coverage tuple")),
@@ -883,7 +895,7 @@ impl Expansion {
                     }
                     false
                 },
-                &mut |_, _, _| Ok(()),
+                &mut |_, _| Ok(()),
             )?;
             self.filter_removed(request, target_id, removed);
             add_omission(&mut self.frontier, target_id, FrontierReason::Depth, sites);
@@ -909,16 +921,27 @@ impl Expansion {
             // Without current target evidence, zero known sites cannot establish absence.
             self.cut_evidence(target_id, reason, 0);
         }
-        source.visit_incoming(target, &mut admit, &mut |source, caller, call| {
-            let doc = source.document(&call.document)?;
-            let semantic = semantic(scope, &doc)?;
-            let disposition = call_disposition(semantic, call, source)?;
+        source.visit_incoming(target, &mut admit, &mut |source, site| {
+            let semantic = scoped_semantic(
+                scope,
+                &site.document,
+                site.semantic.as_ref(),
+                site.projection.as_ref(),
+            )?;
+            let disposition = call_disposition_at(semantic, &site.call_id, &site.document, source)?;
             let historical = disposition.selected.map(|(_, proof)| proof.freshness);
             let effective = historical.map(|freshness| {
-                doc.projection.as_ref().map_or(freshness, |projection| {
+                site.projection.as_ref().map_or(freshness, |projection| {
                     projection.effective_freshness(freshness)
                 })
             });
+            // #1617: a fresh external binding proves a target outside the repository, as a
+            // fresh binding elsewhere proves another declaration: not a caller, and not a cut.
+            if disposition.boundary_reason == BoundaryReason::External
+                && effective == Some(Freshness::Fresh)
+            {
+                return Ok(());
+            }
             let proven_target = fresh_direct_target(
                 disposition.boundary_reason,
                 effective.unwrap_or(Freshness::Stale),
@@ -926,6 +949,35 @@ impl Expansion {
             );
             if proven_target.is_some_and(|id| id != target_id) {
                 return Ok(());
+            }
+            if proven_target.is_none() {
+                let reason = match disposition.boundary_reason {
+                    BoundaryReason::None => BoundaryReason::Stale,
+                    BoundaryReason::MissingEvidence => site
+                        .projection
+                        .as_ref()
+                        .filter(|projection| projection.semantic_status.is_pending())
+                        .map_or(BoundaryReason::MissingEvidence, |projection| {
+                            BoundaryReason::pending(projection.semantic_status)
+                        }),
+                    reason => reason,
+                };
+                self.cut_evidence(target_id, reason, 1);
+                return Ok(());
+            }
+            // A proven caller: its document is read in full for the node, the edge and the
+            // returned evidence.
+            let doc = source.document(&site.document)?;
+            let caller = doc.declarations.get(&site.caller_id);
+            let call = doc
+                .calls
+                .get(&site.caller_id)
+                .and_then(|calls| calls.get(site.ordinal));
+            let (Some(caller), Some(call)) = (caller, call) else {
+                return Err(integrity("incoming graph call or caller absent"));
+            };
+            if caller.role != site.role || call.id != site.call_id {
+                return Err(integrity("incoming graph call or caller proof mismatch"));
             }
             let class = CallClass {
                 selected: disposition.selected,
@@ -935,21 +987,6 @@ impl Expansion {
                 test: caller.role == native::DeclarationRole::Test,
                 outside_app: false,
             };
-            if proven_target.is_none() {
-                let reason = match class.reason {
-                    BoundaryReason::None => BoundaryReason::Stale,
-                    BoundaryReason::MissingEvidence => doc
-                        .projection
-                        .as_ref()
-                        .filter(|projection| projection.semantic_status.is_pending())
-                        .map_or(class.reason, |projection| {
-                            BoundaryReason::pending(projection.semantic_status)
-                        }),
-                    reason => reason,
-                };
-                self.cut_evidence(target_id, reason, 1);
-                return Ok(());
-            }
             let group = group_key(&class)?;
             if let Some(existing) = self.pending.iter_mut().find(|candidate| {
                 candidate.edge.to.as_ref() == Some(target_id)
@@ -973,7 +1010,7 @@ impl Expansion {
                         from: caller.syntax_id.clone(),
                         to: Some(target_id.clone()),
                         binding: disposition.selected.map(|(binding, _)| binding.clone()),
-                        projection: doc.projection.clone(),
+                        projection: site.projection.clone(),
                         historical_freshness: historical,
                         effective_freshness: effective,
                         visit: Visit::Boundary,

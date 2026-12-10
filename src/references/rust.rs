@@ -217,6 +217,9 @@ pub(super) struct Catalog {
     /// The extern crate names each crate root scope binds to proved Cargo workspace member
     /// libraries (#772): the library root's file scope, or `None` when bound but unproved.
     externs: BTreeMap<usize, BTreeMap<String, Option<usize>>>,
+    extern_conflicts: BTreeMap<usize, BTreeSet<String>>,
+    /// Implicit standard-library names shadowed by newly elected cross-workspace libraries.
+    shadowed_stdlib: BTreeMap<usize, BTreeSet<String>>,
     /// The crate root scopes whose crate is proved to be of edition 2018 or later, where a
     /// `use` path starts in its own module (#1162). Any other crate may be edition 2015.
     uniform: BTreeSet<usize>,
@@ -480,6 +483,8 @@ impl Catalog {
             roots: BTreeMap::new(),
             ambiguous: BTreeSet::new(),
             externs: BTreeMap::new(),
+            extern_conflicts: BTreeMap::new(),
+            shadowed_stdlib: BTreeMap::new(),
             uniform: BTreeSet::new(),
             refused: BTreeSet::new(),
             proofs: Vec::new(),
@@ -522,7 +527,7 @@ impl RustResolver<'_> {
     ) -> Result<()> {
         self.link_module_edges(docs, documents, edges, check)?;
         self.assign_parents(edges, check)?;
-        self.mark_roots(docs, documents, workspace, edges, check)?;
+        self.mark_roots(docs, documents, workspace, packages, edges, check)?;
         self.keep_lost_owners_unknown(docs, has_error, edges, check)?;
         self.prove_known_macros(docs, packages, check)?;
         self.build_scope_indexes(check)
@@ -645,6 +650,7 @@ impl RustResolver<'_> {
         docs: &[&DocumentInput],
         documents: &BTreeMap<DocumentKey, usize>,
         workspace: &super::cargo_workspace::Workspace,
+        packages: &external::RustPackages,
         edges: &[ModuleEdge],
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
@@ -656,7 +662,7 @@ impl RustResolver<'_> {
             if crate_root(workspace, docs[document]).is_none() {
                 continue;
             }
-            self.bind_externs(documents, workspace, key, scope, check)?;
+            self.bind_externs(documents, workspace, packages, key, scope, check)?;
             self.reach_from_root(scope, edges, check)?;
         }
         Ok(())
@@ -666,14 +672,25 @@ impl RustResolver<'_> {
         &mut self,
         documents: &BTreeMap<DocumentKey, usize>,
         workspace: &super::cargo_workspace::Workspace,
+        packages: &external::RustPackages,
         key: &DocumentKey,
         scope: usize,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         if let Some(root) = workspace.crate_root(&key.source_set_id, &key.path) {
+            let declared_external =
+                |name: &str| packages.has_declared_binding(&key.source_set_id, &key.path, name);
             let mut externs = BTreeMap::new();
-            for (name, library) in workspace.externs(&key.source_set_id, root) {
+            for (name, library, elected_cross) in
+                workspace.externs(&key.source_set_id, root, declared_external)
+            {
                 self.step(check)?;
+                if elected_cross && external::RustPackages::is_implicit_stdlib(&name) {
+                    self.shadowed_stdlib
+                        .entry(scope)
+                        .or_default()
+                        .insert(name.clone());
+                }
                 let library = library.and_then(|path| {
                     let document = documents.get(&DocumentKey {
                         source_set_id: key.source_set_id.clone(),
@@ -685,6 +702,10 @@ impl RustResolver<'_> {
                 externs.insert(name, library);
             }
             self.externs.insert(scope, externs);
+            self.extern_conflicts.insert(
+                scope,
+                workspace.extern_conflicts(&key.source_set_id, root, declared_external),
+            );
             if workspace.uniform_paths(&key.source_set_id, &key.path) {
                 self.uniform.insert(scope);
             }
@@ -3020,11 +3041,7 @@ impl RustResolver<'_> {
         if self.prelude_blocked(scope, first, packages, docs, excluding, strict, check)? {
             return Ok(None);
         }
-        let document = self.scopes[scope].document;
-        let root = self.root(scope).expect("proved root");
-        let root_path = &docs[self.scopes[root].document].key.path;
-        let source_set = &docs[document].key.source_set_id;
-        Ok(packages.binding(source_set, root_path, first))
+        Ok(self.prelude_binding(scope, first, packages, docs))
     }
     /// Whether a scope from `scope` up to its module binds `first`, or could, before the
     /// extern prelude, as `external_target` reads it. A walk with no import excluded reads
@@ -3146,16 +3163,17 @@ impl RustResolver<'_> {
                         if self.root_reading(at, name, check)? == RootReading::Other {
                             return Ok(true);
                         }
-                        let document = self.scopes[at].document;
-                        let source_set = &docs[document].key.source_set_id;
-                        let root = self.root(at).expect("proved root");
-                        let root_path = &docs[self.scopes[root].document].key.path;
                         let explicit = |name: &String| {
                             self.scopes[at].explicit.contains_key(&(TYPE, name.clone()))
                         };
+                        // #1569: the extern prelude as elected, so a cross-workspace library
+                        // shadows the implicit standard-library name it takes.
                         let package = |name: &String| {
                             !explicit(name)
-                                && packages.resolve(source_set, root_path, name).is_some()
+                                && matches!(
+                                    self.prelude_binding(at, name, packages, docs),
+                                    Some(external::RustBinding::Package(_))
+                                )
                         };
                         // #1270: follow at most one named import in this scope. An absolute
                         // alias must obey the same root rule as an absolute glob.
@@ -3463,9 +3481,19 @@ impl RustResolver<'_> {
         docs: &[&DocumentInput],
     ) -> Option<external::RustBinding> {
         let root = self.root(scope)?;
+        if self
+            .extern_conflicts
+            .get(&root)
+            .is_some_and(|names| names.contains(first))
+        {
+            return Some(external::RustBinding::Conflict);
+        }
         let root_path = &docs[self.scopes[root].document].key.path;
         let source_set = &docs[self.scopes[scope].document].key.source_set_id;
-        packages.binding(source_set, root_path, first)
+        packages.binding(source_set, root_path, first).filter(|binding| {
+            !matches!(binding, external::RustBinding::Package(package) if package.identity.standard_library)
+                || !self.shadowed_stdlib.get(&root).is_some_and(|names| names.contains(first))
+        })
     }
     /// What `path`, read from `scope`, reaches in an external package (#1270): directly
     /// through its first segment, as `external_binding` reads it, or through the one named
@@ -5266,6 +5294,8 @@ mod cache_tests {
                 file_declarations: BTreeMap::new(),
                 ambiguous: BTreeSet::new(),
                 externs: BTreeMap::new(),
+                extern_conflicts: BTreeMap::new(),
+                shadowed_stdlib: BTreeMap::new(),
                 uniform: BTreeSet::new(),
                 refused: BTreeSet::new(),
                 proofs: Vec::new(),

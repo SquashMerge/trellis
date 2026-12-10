@@ -158,8 +158,8 @@ pub struct HistoryFacts {
 /// Everything the evaluation reads. Errors are read failures, aborts or [`GraphIntegrity`].
 pub trait GraphSource {
     /// Visits the same selected native name matches as the incoming-call list. `admit`
-    /// sees each match's stored caller path and role first; only an admitted match's
-    /// document is read and passed to `visit`.
+    /// sees each match's stored caller path and role first; only an admitted match's own
+    /// call evidence is read and passed to `visit` (#1617), never its whole document.
     fn visit_incoming(
         &mut self,
         _target: &native::Declaration,
@@ -222,13 +222,30 @@ pub trait GraphSource {
     }
 }
 
-pub(crate) type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
-pub(crate) type IncomingVisitor<'a> =
-    dyn FnMut(&mut dyn GraphSource, &native::Declaration, &native::Call) -> Result<()> + 'a;
+pub type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
+pub type IncomingVisitor<'a> = dyn FnMut(&mut dyn GraphSource, &IncomingSite) -> Result<()> + 'a;
+
+/// One admitted name match of a caller traversal, with its stored identity and only its own
+/// call's producer evidence (#1617). The site's document is read in full only when the call
+/// proves a caller.
+#[derive(Debug, Clone)]
+pub struct IncomingSite {
+    pub document: DocumentKey,
+    pub caller_id: String,
+    pub role: native::DeclarationRole,
+    pub call_id: String,
+    /// The call's position among its owner's calls.
+    pub ordinal: usize,
+    /// As [`DocumentFacts::projection`].
+    pub projection: Option<crate::model::SemanticProjection>,
+    /// As [`DocumentFacts::semantic`], with only this call's bindings and their proofs.
+    pub semantic: Option<SemanticDocument>,
+}
 
 fn select_binding<'a>(
     semantic: Option<&'a SemanticDocument>,
-    call: &native::Call,
+    call_id: &str,
+    document: &DocumentKey,
 ) -> Result<Option<(&'a CallBinding, &'a sem::Provenance)>> {
     let Some(semantic) = semantic else {
         return Ok(None);
@@ -244,8 +261,8 @@ fn select_binding<'a>(
     let matches: Vec<_> = semantic
         .call_bindings
         .iter()
-        .filter(|b| b.call_id.as_deref() == Some(call.id.as_str()))
-        .filter(|b| b.join.anchor.document == *call.document)
+        .filter(|b| b.call_id.as_deref() == Some(call_id))
+        .filter(|b| b.join.anchor.document == *document)
         .filter_map(|b| Some((b, semantic.provenance.get(&b.provenance_id)?)))
         .collect();
     // A call has one row per producer fact that joins it (contract-v1: "their separate
@@ -353,7 +370,17 @@ pub(crate) fn call_disposition<'a>(
     call: &native::Call,
     source: &mut dyn GraphSource,
 ) -> Result<CallDisposition<'a>> {
-    let selected = select_binding(semantic, call)?;
+    call_disposition_at(semantic, &call.id, &call.document, source)
+}
+
+/// [`call_disposition`] of the call `call_id` measured in `document`.
+pub(crate) fn call_disposition_at<'a>(
+    semantic: Option<&'a SemanticDocument>,
+    call_id: &str,
+    document: &DocumentKey,
+    source: &mut dyn GraphSource,
+) -> Result<CallDisposition<'a>> {
+    let selected = select_binding(semantic, call_id, document)?;
     let projection = semantic.and_then(|semantic| semantic.projection.as_ref());
     let mut reason = selected.map_or(BoundaryReason::MissingEvidence, |(b, p)| {
         if projection.is_some() && p.freshness != Freshness::Stale && b.stale_target != Some(true) {
@@ -375,7 +402,7 @@ pub(crate) fn call_disposition<'a>(
     if let (Some(projection), Some((binding, proof))) = (projection, selected) {
         let mut pending = if projection.semantic_status == crate::model::SemanticStatus::OlderBasis
         {
-            source.projection_endpoint(projection, &proof.producer_id, &call.document)?
+            source.projection_endpoint(projection, &proof.producer_id, document)?
         } else {
             Some(BoundaryReason::pending(projection.semantic_status))
         };

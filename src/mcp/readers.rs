@@ -8,6 +8,44 @@ use super::{
     validated_expected_basis, wire,
 };
 
+/// `trellis_metrics`: one selected-pin query inside the admitted read.
+pub(super) fn metrics_read<'a>(
+    cx: ReadCx<'a>,
+    args: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<EvidenceToolRead<'a>> {
+    let options = super::metrics::options(args).expect("validated ranked metrics arguments");
+    Some(Box::new(move |runtime, response, _, _| {
+        let mut check = || {
+            anyhow::ensure!(
+                !cx.cancel.load(std::sync::atomic::Ordering::Acquire)
+                    && runtime.mcp_clock_now() < cx.deadline,
+                "deadline_exceeded: MCP ranked metrics deadline"
+            );
+            Ok(())
+        };
+        match runtime
+            .ranked_metrics_read(response, &options, &mut check)
+            .map_err(|error| response.report_index_failure(error))
+        {
+            Ok(payload) => Ok(architecture::envelope(
+                cx.id,
+                serde_json::to_value(payload)?,
+            )),
+            Err(error)
+                if error.is::<crate::http::architecture::ArchitectureBuilding>()
+                    && cx
+                        .deadline
+                        .saturating_duration_since(runtime.mcp_clock_now())
+                        > ARCHITECTURE_ANSWER_TIME =>
+            {
+                Err(error)
+            }
+            Err(error) if crate::store::cli_read_retryable_contention(&error) => Err(error),
+            Err(error) => Ok(super::metrics::failure(cx.id, &error)),
+        }
+    }))
+}
+
 /// What every reader takes from its call: all references or `Copy`.
 #[derive(Clone, Copy)]
 pub(super) struct ReadCx<'a> {

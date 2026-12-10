@@ -363,12 +363,21 @@ nested file appears in results: `<root>:<name>`.
 8. **An unproved target binds nothing**, whatever makes its proof fail: no retained
    manifest (the Pyrefly driver's `vendor/` crates), a manifest that does not parse, a
    nested package no root claims, a nested root that is not disjoint, a library root not
-   owned alone. A cross-workspace entry also binds nothing when the name it would bind is
-   already bound in that crate to another target: the bindings the crate has without the
-   entry stay as they are, so slice 2 withdraws nothing either. (Cargo fails such a crate
-   with `E0464`.)
-   The path is unknown and is never read as an external package. With no declared
-   dependency, nothing resolves across.
+    owned alone. The path is unknown and is never read as an external package.
+
+    **New names are chosen together, and an existing name is never taken away.** In each
+    crate, every cross-workspace entry is grouped by its effective extern name (the key of
+    a renamed entry, else the target's crate name) before any is bound.
+    - If the crate binds that name without these entries, a binary's own library included,
+      that binding stays and the new entries bind nothing. A placeholder created by the
+      same newly admitted entries is not an existing binding.
+    - New entries reaching the same proved library target bind it once.
+    - New entries reaching distinct proved targets bind none; a path through the name is
+      unknown with `rust_dependency_conflict`.
+
+    The result is independent of entry, manifest and table order. Cargo fails such a crate
+    with `E0464`; unrelated paths keep resolving. An unproved entry behaves as #1265 says.
+    With no declared dependency, nothing resolves across.
 
 Resolution stays blind to apps and rules: 1 to 8 hold whether or not the nested workspace
 is an app.

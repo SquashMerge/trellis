@@ -1,0 +1,236 @@
+//! Pure retained native DTO projection over frozen selected facts.
+use super::*;
+use crate::store::mcp_read::{McpIncomingWithLines, McpOutgoingWithLines};
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+/// `range` indexes the complete, already scoped relation and its aligned semantics.
+/// Standalone tools keep their historical whole-answer semantic document labels.
+/// Composite callers set `local_closure` and use full (`compact: false`) DTOs.
+pub struct RetainedRows {
+    pub range: Range<usize>,
+    pub compact: bool,
+    pub local_closure: bool,
+}
+
+/// Uncapped DTO rows, their evidence tables and labels. No transport fitting occurs here.
+pub struct NativeProjection {
+    pub data: Value,
+    pub labels: Value,
+}
+
+/// The ordinary source DTO, also used for each complete retained source line.
+pub fn source_value(result: &crate::store::mcp_read::McpSource) -> Value {
+    json!({"path":result.path,"contentHash":result.content_hash,
+        "startLine":result.start_line,"endLine":result.end_line,
+        "byteRange":{"start":result.byte_start,"end":result.byte_end},
+        "text":result.text,
+        "evidence":{"evidenceTier":"syntax","semanticBasis":null,
+            "freshness":"fresh","staleBecause":[]}})
+}
+
+impl NativeProjection {
+    pub(super) fn envelope(
+        self,
+        id: &Value,
+        pin: crate::model::IndexPin,
+        root: &std::path::Path,
+        catching_up: bool,
+    ) -> Value {
+        let mut envelope = self.labels;
+        envelope["schemaVersion"] = json!(1);
+        envelope["requestId"] = id.clone();
+        envelope["workspace"] = json!(root);
+        envelope["catchingUp"] = json!(catching_up);
+        envelope["evidenceBasis"] = json!({
+            "indexGeneration":pin.index_generation.to_string(),
+            "indexRevision":pin.index_revision,
+        });
+        envelope["data"] = self.data;
+        envelope
+    }
+}
+
+fn retained_semantics(
+    semantic: &crate::store::McpSemantic,
+    selection: &RetainedRows,
+    documents: BTreeSet<(String, String)>,
+) -> crate::store::McpSemantic {
+    crate::store::McpSemantic {
+        calls: selection
+            .range
+            .clone()
+            .map(|index| semantic.call(index).cloned())
+            .collect(),
+        documents: semantic
+            .documents
+            .iter()
+            .filter(|status| {
+                !selection.local_closure
+                    || documents.contains(&(status.language.clone(), status.path.clone()))
+            })
+            .cloned()
+            .collect(),
+        producer_id: semantic.producer_id.clone(),
+        note: semantic.note.clone(),
+    }
+}
+
+/// Full noncompact declaration values and their section-local evidence closure.
+/// An empty retained page has no documents or proofs. Bulk declarations can retain
+/// whole searched-scope incompleteness using the frozen inventory's native tuple counts.
+pub fn declaration_rows(
+    rows: &[&crate::store::mcp_read::McpDeclarationWithLines],
+    tiers: &Tiers,
+    scope: Option<&[[u64; 5]; 5]>,
+) -> Result<NativeProjection, &'static str> {
+    let (documents, refs) = document_table(rows.iter().map(|row| &row.source.document))?;
+    let mut declarations = Vec::new();
+    let mut coverage = std::collections::BTreeMap::new();
+    let mut provenance = std::collections::BTreeMap::new();
+    for row in rows {
+        let doc = document_ref(&refs, &row.source.document)
+            .ok_or("store_unavailable: declaration document ref")?;
+        declarations
+            .push(declaration_value(row, doc).ok_or("store_unavailable: declaration value")?);
+        for c in &row.selected.coverage {
+            coverage.insert(
+                (
+                    c.producer_id.clone(),
+                    language_rank(&c.language),
+                    c.source_set_id.clone(),
+                    c.document_path.clone(),
+                    c.revision_id.clone(),
+                ),
+                c,
+            );
+        }
+        for proof in &row.selected.provenance {
+            if provenance
+                .insert(&proof.id, proof)
+                .is_some_and(|previous| previous != proof)
+            {
+                return Err("store_unavailable: conflicting declaration proof");
+            }
+        }
+    }
+    let coverage: Vec<_> = coverage.into_values().collect();
+    let mut syntax: Vec<_> = coverage
+        .iter()
+        .filter(|c| c.selected && c.state != "complete")
+        .map(|c| c.language.as_str())
+        .collect();
+    if let Some(scope) = scope {
+        syntax.extend(scope_incomplete(scope));
+    }
+    let mut warnings: Vec<_> = coverage_incomplete(&syntax, &[]).into_iter().collect();
+    let languages: Vec<_> = rows
+        .iter()
+        .map(|row| row.selected.declaration.document.language.as_str())
+        .collect();
+    if !rows.is_empty() {
+        warnings.extend(syntax_only(tiers, languages.iter().copied()));
+    }
+    Ok(NativeProjection {
+        data: json!({"declarations":declarations,"documents":documents,
+            "coverage":coverage,"provenance":provenance.into_values().collect::<Vec<_>>()}),
+        labels: json!({"warnings":warnings,"semanticStatus":semantic_status(tiers, languages),
+            "partial":!syntax.is_empty(),"truncated":false,"truncationReason":null}),
+    })
+}
+
+/// Build full call DTOs and exactly the retained call/shown-hint closure, with refs
+/// re-interned from zero. `shown` is aligned to the retained range, not the full relation.
+pub fn outgoing_rows(
+    facts: &McpOutgoingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+    selection: RetainedRows,
+    shown: &[usize],
+) -> Result<NativeProjection, &'static str> {
+    if !selection.local_closure && selection.range.start != 0 {
+        return Err("store_unavailable: standalone projection requires a prefix");
+    }
+    let calls = facts
+        .calls
+        .get(selection.range.clone())
+        .ok_or("range_too_large: retained outgoing range")?;
+    if shown.len() != calls.len()
+        || calls.iter().zip(shown).any(|(call, shown)| {
+            *shown > call.selected.candidates.len() || *shown > call.candidate_documents.len()
+        })
+    {
+        return Err("store_unavailable: retained hint range");
+    }
+    let documents = std::iter::once(&facts.owner.source.document)
+        .chain(calls.iter().zip(shown).flat_map(|(call, shown)| {
+            std::iter::once(&call.source.document).chain(call.candidate_documents[..*shown].iter())
+        }))
+        .map(|version| {
+            (
+                version.document.language.clone(),
+                version.document.path.clone(),
+            )
+        })
+        .collect();
+    let semantic = retained_semantics(semantic, &selection, documents);
+    // The shared builder distinguishes byte cuts from a requested native limit.
+    // Preserve standalone byte-cut labels; composite callers disclose their cursor separately.
+    let count = calls.len();
+    let envelope = if selection.local_closure {
+        let retained = McpOutgoingWithLines {
+            owner: facts.owner.clone(),
+            calls: calls.to_vec(),
+            has_more: facts.has_more || selection.range.end < facts.calls.len(),
+            external_omitted: facts.external_omitted,
+        };
+        project_outgoing(&retained, &semantic, tiers, selection.compact, count, shown)?
+    } else {
+        // Keep the complete relation's length for the legacy response_bytes distinction.
+        project_outgoing(facts, &semantic, tiers, selection.compact, count, shown)?
+    };
+    Ok(envelope)
+}
+
+/// Incoming page counts describe emitted rows only. The separate #724 virtual scan
+/// count is supplied from `McpNativeIncoming::bound_elsewhere_omitted` before frame cuts.
+pub fn incoming_rows(
+    facts: &McpIncomingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+    selection: RetainedRows,
+    bound_elsewhere_omitted: u64,
+) -> Result<NativeProjection, &'static str> {
+    if !selection.local_closure && selection.range.start != 0 {
+        return Err("store_unavailable: standalone projection requires a prefix");
+    }
+    let calls = facts
+        .calls
+        .get(selection.range.clone())
+        .ok_or("range_too_large: retained incoming range")?;
+    let documents = std::iter::once(&facts.selected.source.document)
+        .chain(calls.iter().map(|call| &call.source.document))
+        .map(|version| {
+            (
+                version.document.language.clone(),
+                version.document.path.clone(),
+            )
+        })
+        .collect();
+    let semantic = retained_semantics(semantic, &selection, documents);
+    let count = calls.len();
+    let envelope = if selection.local_closure {
+        let retained = McpIncomingWithLines {
+            selected: facts.selected.clone(),
+            calls: calls.to_vec(),
+            same_name_declarations: facts.same_name_declarations,
+            scope: facts.scope,
+            has_more: facts.has_more || selection.range.end < facts.calls.len(),
+            bound_elsewhere_omitted,
+        };
+        project_incoming(&retained, &semantic, tiers, selection.compact, count, true)?
+    } else {
+        project_incoming(facts, &semantic, tiers, selection.compact, count, false)?
+    };
+    Ok(envelope)
+}

@@ -56,9 +56,11 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
             continue;
         };
         let externs: Vec<String> = workspace
-            .externs(&source_set, root)
+            .externs(&source_set, root, |name| {
+                packages.has_declared_binding(&source_set, path, name)
+            })
             .into_iter()
-            .map(|(name, library)| format!("{name}={}", library.unwrap_or("?")))
+            .map(|(name, library, _)| format!("{name}={}", library.unwrap_or("?")))
             .collect();
         let bound: Vec<String> = NAMES
             .iter()
@@ -192,6 +194,505 @@ const INNER_LIB: &str =
     "mod a;\nuse a::X;\nuse std::fmt::Debug;\nuse serde::Serialize;\npub fn run() {}\n";
 const INNER_A: &str = "pub struct X;\n";
 const INNER_MAIN: &str = "fn main() { inner::run(); }\n";
+
+// Slice 2 expectations; the preceding baseline commit pins slice 1.
+const CROSS_WORKSPACE_BINDS: bool = true;
+
+#[test]
+fn declared_cross_workspace_directions_and_renames() {
+    let outer = package(
+        "outer",
+        "2021",
+        "[dependencies]\nservice = { path = \"inner\", package = \"inner\" }\n",
+    );
+    let inner = package(
+        "inner",
+        "2018",
+        "[workspace]\n[dependencies]\nouter = { path = \"..\" }\npeer = { path = \"../peer\" }\n",
+    );
+    let peer = package("peer", "2024", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        (
+            "src/lib.rs",
+            "pub fn top() {} fn test() { service::work(); }\n",
+        ),
+        ("inner/Cargo.toml", &inner),
+        (
+            "inner/src/lib.rs",
+            "pub fn work() { outer::top(); peer::work(); } pub(crate) fn hidden() {}\n",
+        ),
+        ("peer/Cargo.toml", &peer),
+        ("peer/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    for (source, spelling, destination) in [
+        ("src/lib.rs", "service::work", "inner/src/lib.rs"),
+        ("inner/src/lib.rs", "outer::top", "src/lib.rs"),
+        ("inner/src/lib.rs", "peer::work", "peer/src/lib.rs"),
+    ] {
+        if CROSS_WORKSPACE_BINDS {
+            assert!(
+                lines.iter().any(|line| line
+                    .starts_with(&format!("edge {source} -> {destination} "))
+                    && line.contains(spelling)),
+                "{lines:#?}"
+            );
+        } else {
+            assert!(
+                lines.contains(&format!(
+                    "unknown {source} [{spelling}] rust_export_name_set_unknown"
+                )),
+                "{lines:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn new_cross_workspace_names_are_grouped_by_crate_name() {
+    let a = package("dep-a", "2021", "[workspace]\n[lib]\nname = \"clash\"\n");
+    let b = package("dep-b", "2021", "[workspace]\n[lib]\nname = \"clash\"\n");
+    let entries = ["dep-a = { path = \"a\" }\n", "dep-b = { path = \"b\" }\n"];
+    let mut previous = None;
+    for order in [[0, 1], [1, 0]] {
+        let outer = package(
+            "outer",
+            "2021",
+            &format!("[dependencies]\n{}{}", entries[order[0]], entries[order[1]]),
+        );
+        let lines = describe(&[
+            ("Cargo.toml", &outer),
+            (
+                "src/lib.rs",
+                "mod local; fn run() { clash::work(); local::work(); }\n",
+            ),
+            ("src/local.rs", "pub fn work() {}\n"),
+            ("a/Cargo.toml", &a),
+            ("a/src/lib.rs", "pub fn work() {}\n"),
+            ("b/Cargo.toml", &b),
+            ("b/src/lib.rs", "pub fn work() {}\n"),
+        ]);
+        let reason = if CROSS_WORKSPACE_BINDS {
+            "rust_dependency_conflict"
+        } else {
+            "rust_export_name_set_unknown"
+        };
+        assert!(
+            lines.contains(&format!("unknown src/lib.rs [clash::work] {reason}")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "edge src/lib.rs -> src/local.rs [local::work]")
+        );
+        // #1271 still emits a structural edge for each manifest entry. Neither
+        // edge may include a code reference through the conflicting extern name.
+        let target_edges: Vec<_> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| {
+                line.starts_with("edge src/lib.rs -> a/src/lib.rs ")
+                    || line.starts_with("edge src/lib.rs -> b/src/lib.rs ")
+            })
+            .collect();
+        assert_eq!(
+            target_edges,
+            [
+                "edge src/lib.rs -> a/src/lib.rs [dep-a]",
+                "edge src/lib.rs -> b/src/lib.rs [dep-b]",
+            ],
+            "{lines:#?}"
+        );
+        if let Some(previous) = previous {
+            assert_eq!(lines, previous);
+        }
+        previous = Some(lines);
+    }
+}
+
+#[test]
+fn declared_external_name_survives_cross_workspace_candidates() {
+    let a = package("local-a", "2021", "[workspace]\n[lib]\nname = \"serde\"\n");
+    let b = package("local-b", "2021", "[workspace]\n[lib]\nname = \"serde\"\n");
+    for external in [
+        "serde = \"1\"",
+        "serde = { git = \"https://example.com/serde\" }",
+    ] {
+        for second in ["", "local-b = { path = \"b\" }\n"] {
+            let outer = package(
+                "outer",
+                "2021",
+                &format!("[dependencies]\n{external}\nlocal-a = {{ path = \"a\" }}\n{second}"),
+            );
+            let lines = describe(&[
+                ("Cargo.toml", &outer),
+                ("src/lib.rs", "use serde::Serialize;\n"),
+                ("a/Cargo.toml", &a),
+                ("a/src/lib.rs", "pub trait Serialize {}\n"),
+                ("b/Cargo.toml", &b),
+                ("b/src/lib.rs", "pub trait Serialize {}\n"),
+            ]);
+            for expected in [
+                "root src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+                "edge src/lib.rs -> package serde [serde::Serialize]",
+                "edge src/lib.rs -> a/src/lib.rs [local-a]",
+            ] {
+                assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
+            }
+            assert_eq!(
+                lines
+                    .iter()
+                    .any(|line| line == "edge src/lib.rs -> b/src/lib.rs [local-b]"),
+                !second.is_empty(),
+                "{lines:#?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("unknown src/lib.rs [serde::Serialize]")),
+                "{lines:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn same_key_cross_workspace_path_preserves_registry_binding_and_declaration_site() {
+    let a = package("local-a", "2021", "[workspace]\n");
+    for table in ["dev-dependencies", "target.'cfg(unix)'.dev-dependencies"] {
+        let outer = package(
+            "outer",
+            "2021",
+            &format!(
+                "[dependencies]\nserde = \"1\"\n[{table}]\nserde = {{ path = \"a\", package = \"local-a\" }}\n"
+            ),
+        );
+        let lines = describe(&[
+            ("Cargo.toml", &outer),
+            ("src/lib.rs", "use serde::Serialize;\n"),
+            ("a/Cargo.toml", &a),
+            ("a/src/lib.rs", "pub trait Serialize {}\n"),
+        ]);
+        for expected in [
+            "root src/lib.rs lib uniform=true externs=[] packages=[serde=serde]",
+            "edge src/lib.rs -> package serde [serde::Serialize]",
+            "site src/lib.rs serde (test) -> a/src/lib.rs",
+            "edge src/lib.rs -> a/src/lib.rs [serde] (test)",
+        ] {
+            assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("unknown src/lib.rs [serde::Serialize]")),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn elected_cross_workspace_names_shadow_only_their_implicit_stdlib_bindings() {
+    for (name, item) in [("core", "fmt::Debug"), ("alloc", "vec::Vec")] {
+        let nested = package(name, "2021", "[workspace]\n");
+        let declarations = format!("[dependencies]\n{name} = {{ path = \"nested\" }}\n");
+        let outer = package("outer", "2021", &declarations);
+        let source = format!(
+            "use {name}::{item}; use std::fmt::Display; fn run() {{ {name}::workspace_marker(); }}\n"
+        );
+        let library = "pub mod fmt { pub trait Debug {} } pub mod vec { pub struct Vec; } pub fn workspace_marker() {}\n";
+        let lines = describe(&[
+            ("Cargo.toml", &outer),
+            ("src/lib.rs", &source),
+            ("nested/Cargo.toml", &nested),
+            ("nested/src/lib.rs", library),
+        ]);
+        for expected in [
+            format!("site src/lib.rs {name} -> nested/src/lib.rs"),
+            format!(
+                "edge src/lib.rs -> nested/src/lib.rs [{name} | {name}::{item} | {name}::workspace_marker]"
+            ),
+            "edge src/lib.rs -> package std [std::fmt::Display]".to_owned(),
+        ] {
+            assert!(lines.contains(&expected), "{lines:#?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with(&format!("edge src/lib.rs -> package {name} "))),
+            "{lines:#?}"
+        );
+    }
+
+    let outer = package("outer", "2021", "");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        (
+            "src/lib.rs",
+            "use alloc::vec::Vec; use core::fmt::Debug; use std::fmt::Display;\n",
+        ),
+    ]);
+    for expected in [
+        "edge src/lib.rs -> package alloc [alloc::vec::Vec]",
+        "edge src/lib.rs -> package core [core::fmt::Debug]",
+        "edge src/lib.rs -> package std [std::fmt::Display]",
+    ] {
+        assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
+    }
+}
+
+#[test]
+fn preexisting_package_conflict_is_not_replaced_by_a_cross_workspace_path() {
+    let a = package("local-a", "2021", "[workspace]\n");
+    let outer = package(
+        "outer",
+        "2021",
+        concat!(
+            "[dependencies]\nserde = \"1\"\n",
+            "[dev-dependencies]\nserde = { version = \"1\", package = \"other-serde\" }\n",
+            "[target.'cfg(unix)'.dependencies]\nserde = { path = \"a\", package = \"local-a\" }\n",
+        ),
+    );
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "use serde::Serialize;\n"),
+        ("a/Cargo.toml", &a),
+        ("a/src/lib.rs", "pub trait Serialize {}\n"),
+    ]);
+    for expected in [
+        "root src/lib.rs lib uniform=true externs=[] packages=[serde=conflict]",
+        "unknown src/lib.rs [serde::Serialize] rust_dependency_conflict",
+        "edge src/lib.rs -> a/src/lib.rs [serde]",
+    ] {
+        assert!(lines.iter().any(|line| line == expected), "{lines:#?}");
+    }
+}
+
+#[test]
+fn existing_member_name_survives_a_new_nested_candidate() {
+    let outer = package(
+        "outer",
+        "2021",
+        "[workspace]\nmembers = [\"a\"]\n[dependencies]\ndep-a = { path = \"a\" }\ndep-b = { path = \"b\" }\n",
+    );
+    let a = package("dep-a", "2021", "[lib]\nname = \"clash\"\n");
+    let b = package("dep-b", "2021", "[workspace]\n[lib]\nname = \"clash\"\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "fn run() { clash::own(); }\n"),
+        ("a/Cargo.toml", &a),
+        ("a/src/lib.rs", "pub fn own() {}\n"),
+        ("b/Cargo.toml", &b),
+        ("b/src/lib.rs", "pub fn other() {}\n"),
+    ]);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "edge src/lib.rs -> a/src/lib.rs [clash::own | dep-a]"),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn repeated_cross_workspace_target_and_binary_own_library() {
+    let inner = package("service", "2021", "[workspace]\n");
+    let outer = package(
+        "outer",
+        "2021",
+        "[dependencies]\nservice = { path = \"inner\" }\n[target.'cfg(unix)'.dev-dependencies]\nservice = { path = \"inner\" }\n",
+    );
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "fn run() { service::work(); }\n"),
+        ("inner/Cargo.toml", &inner),
+        ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    assert_eq!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("unknown src/lib.rs [service::work]")),
+        !CROSS_WORKSPACE_BINDS,
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("root src/lib.rs ")
+                && line.contains("externs=[service=inner/src/lib.rs]"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(
+                |line| line.starts_with("edge src/lib.rs -> inner/src/lib.rs ")
+                    && line.contains("service::work")
+            )
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    let outer = package(
+        "service",
+        "2021",
+        "[dependencies]\nservice = { path = \"inner\" }\n",
+    );
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "pub fn own() {}\n"),
+        ("src/main.rs", "fn main() { service::own(); }\n"),
+        ("inner/Cargo.toml", &inner),
+        ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    // Slice 1's placeholder suppresses the own-library binding; slice 2 must not.
+    assert_eq!(
+        lines
+            .iter()
+            .any(|line| line == "edge src/main.rs -> src/lib.rs [service::own]"),
+        CROSS_WORKSPACE_BINDS,
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn cross_workspace_unproved_targets_and_absent_declarations_stay_unknown() {
+    let outer = package(
+        "outer",
+        "2021",
+        "[dependencies]\nmissing = { path = \"missing\" }\nbroken = { path = \"broken\" }\nloose = { path = \"loose\" }\nshared = { path = \"shared\" }\nrefused = { path = \"refused\" }\n",
+    );
+    let loose = package("loose", "2021", "");
+    let shared = package("shared", "2021", "[workspace]\n");
+    let claimant = package(
+        "claimant",
+        "2021",
+        "[[test]]\nname = \"shared\"\npath = \"../shared/src/lib.rs\"\n",
+    );
+    let refused = package("refused", "2021", "[workspace]\nmembers = [\"../loose\"]\n");
+    let undeclared = package("undeclared", "2021", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        (
+            "src/lib.rs",
+            "fn run() { missing::work(); broken::work(); loose::work(); shared::work(); refused::work(); undeclared::work(); }\n",
+        ),
+        ("missing/src/lib.rs", "pub fn work() {}\n"),
+        ("broken/Cargo.toml", "[package"),
+        ("broken/src/lib.rs", "pub fn work() {}\n"),
+        ("loose/Cargo.toml", &loose),
+        ("loose/src/lib.rs", "pub fn work() {}\n"),
+        ("shared/Cargo.toml", &shared),
+        ("shared/src/lib.rs", "pub fn work() {}\n"),
+        ("claimant/Cargo.toml", &claimant),
+        ("refused/Cargo.toml", &refused),
+        ("refused/src/lib.rs", "pub fn work() {}\n"),
+        ("undeclared/Cargo.toml", &undeclared),
+        ("undeclared/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    for name in [
+        "missing",
+        "broken",
+        "loose",
+        "shared",
+        "refused",
+        "undeclared",
+    ] {
+        assert!(
+            lines.contains(&format!(
+                "unknown src/lib.rs [{name}::work] rust_export_name_set_unknown"
+            )),
+            "{lines:#?}"
+        );
+    }
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("edge src/lib.rs -> package "))
+    );
+    assert!(lines.contains(&"site src/lib.rs missing -> rust_path_uncaptured".to_owned()));
+    assert!(lines.contains(&"site src/lib.rs broken -> rust_path_uncaptured".to_owned()));
+    for name in ["loose", "shared", "refused"] {
+        assert!(lines.contains(&format!("site src/lib.rs {name} -> {name}/src/lib.rs")));
+    }
+}
+
+#[test]
+fn cross_workspace_inheritance_uses_declaring_root_and_only_public_items() {
+    let root = "[workspace]\n[workspace.dependencies]\nservice = { path = \"wrong\" }\n";
+    let inner = "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\nservice = { path = \"../peer\", package = \"peer\" }\n";
+    let app = package(
+        "app",
+        "2018",
+        "[dev-dependencies]\nservice = { workspace = true }\n[target.'cfg(any())'.dependencies]\nbuild_only = { path = \"../../peer\", package = \"peer\" }\n[build-dependencies]\nno_bind = { path = \"../../peer\", package = \"peer\" }\n",
+    );
+    let peer = package("peer", "2021", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", root),
+        ("src/lib.rs", ""),
+        ("inner/Cargo.toml", inner),
+        ("inner/app/Cargo.toml", &app),
+        (
+            "inner/app/src/lib.rs",
+            "fn run() { service::work(); service::hidden(); build_only::work(); no_bind::work(); }\n",
+        ),
+        ("peer/Cargo.toml", &peer),
+        (
+            "peer/src/lib.rs",
+            "pub fn work() {} pub(crate) fn hidden() {}\n",
+        ),
+    ]);
+    assert!(
+        lines.contains(&"site inner/app/src/lib.rs service (test) -> peer/src/lib.rs".to_owned())
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("unknown inner/app/src/lib.rs [service::work]")),
+        !CROSS_WORKSPACE_BINDS,
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("unknown inner/app/src/lib.rs [build_only::work]")),
+        !CROSS_WORKSPACE_BINDS,
+        "{lines:#?}"
+    );
+    for spelling in ["service::hidden", "no_bind::work"] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(&format!(
+                "unknown inner/app/src/lib.rs [{spelling}]"
+            ))),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn cross_workspace_package_identity_must_match_the_target_manifest() {
+    let outer = package(
+        "outer",
+        "2021",
+        "[dependencies]\nwrong = { path = \"inner\" }\nalias = { path = \"inner\", package = \"wrong\" }\n",
+    );
+    let inner = package("inner", "2021", "[workspace]\n");
+    let lines = describe(&[
+        ("Cargo.toml", &outer),
+        ("src/lib.rs", "fn run() { wrong::work(); alias::work(); }\n"),
+        ("inner/Cargo.toml", &inner),
+        ("inner/src/lib.rs", "pub fn work() {}\n"),
+    ]);
+    for spelling in ["wrong::work", "alias::work"] {
+        assert!(
+            lines.contains(&format!(
+                "unknown src/lib.rs [{spelling}] rust_export_name_set_unknown"
+            )),
+            "{lines:#?}"
+        );
+    }
+}
 
 // ---------------------------------------------------------------------------------------
 // Proof: a disjoint nested root.
@@ -389,7 +890,7 @@ fn the_set_wide_guarantees_hold_for_a_nested_root() {
             ("other/Cargo.toml", &other),
         ]),
         &[
-            "root named/src/lib.rs lib uniform=false externs=[outer=?] packages=[]",
+            "root named/src/lib.rs lib uniform=false externs=[outer=src/lib.rs] packages=[]",
             "root src/lib.rs lib uniform=true externs=[] packages=[]",
             "members [named,outer,twice]",
             "declares named/src/main.rs serde from [named/Cargo.toml#dependencies]",
@@ -401,13 +902,14 @@ fn the_set_wide_guarantees_hold_for_a_nested_root() {
     );
 }
 
-/// #1271 reaches across workspaces and names do not. A nested package depends on the outer
-/// package by `path`, direct and inherited, the inherited entry in a build table: each is a
-/// structural site to the outer library root, and `use outer::top` is still unknown. The
+/// Declared #1271 paths and dependency names both reach across proved workspaces.
+/// A nested package depends on the outer package by `path`, direct and inherited,
+/// the inherited entry in a build table: each is a
+/// structural site to the outer library root, and `use outer::top` resolves there. The
 /// outer package's `workspace = true` path into the nested package keeps the site the base
 /// commit gives, read from the outer root's directory.
 #[test]
-fn path_sites_reach_across_workspaces_and_names_do_not() {
+fn path_sites_and_declared_names_reach_across_workspaces() {
     let outer = package(
         "outer",
         "2021",
@@ -426,16 +928,14 @@ fn path_sites_reach_across_workspaces_and_names_do_not() {
             ("inner/src/lib.rs", "use outer::top;\npub fn run() {}\n"),
         ]),
         &[
-            "root inner/src/lib.rs lib uniform=true externs=[outer=?] packages=[]",
-            "root src/lib.rs lib uniform=true externs=[inner=?] packages=[]",
+            "root inner/src/lib.rs lib uniform=true externs=[outer=src/lib.rs] packages=[]",
+            "root src/lib.rs lib uniform=true externs=[inner=inner/src/lib.rs] packages=[]",
             "site inner/src/lib.rs outer -> src/lib.rs",
             "site inner/src/lib.rs outer-build -> src/lib.rs",
             "site src/lib.rs inner -> inner/src/lib.rs",
             "members [inner,outer]",
-            "edge inner/src/lib.rs -> src/lib.rs [outer | outer-build]",
-            "edge src/lib.rs -> inner/src/lib.rs [inner]",
-            "unknown inner/src/lib.rs [outer::top] rust_export_name_set_unknown",
-            "unknown src/lib.rs [inner::run] rust_export_name_set_unknown",
+            "edge inner/src/lib.rs -> src/lib.rs [outer | outer-build | outer::top]",
+            "edge src/lib.rs -> inner/src/lib.rs [inner | inner::run]",
         ],
     );
 }

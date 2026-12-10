@@ -993,6 +993,82 @@ impl DaemonState {
         });
     }
 
+    /// An exact captured-configuration outcome, without requesting or waiting for work.
+    /// Unlike the optional metrics lookup, a published failure remains a typed failure.
+    pub(crate) fn architecture_published(
+        &self,
+        pin: IndexPin,
+        rules: CoreRules<'_>,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Arc<ArchitectureCore>> {
+        check()?;
+        let state = self.architecture.0.state.lock().unwrap();
+        if let Some(published) = state.answer(pin, rules) {
+            return match &published.outcome {
+                Ok(core) => Ok(core.clone()),
+                Err(failure) => Err(failure.error()),
+            };
+        }
+        if state.shutdown {
+            anyhow::bail!("index_not_ready: checkout released");
+        }
+        Err(ArchitectureBuilding {
+            pin,
+            progress: state
+                .running
+                .as_ref()
+                .filter(|running| running.pin == pin && rules.admits(running.rules_hash.as_deref()))
+                .and_then(|running| running.progress),
+            rules: rules.into(),
+            proposal: None,
+        }
+        .into())
+    }
+
+    /// Wait only for owner-published outcomes, without asking for a core. The caller
+    /// has released its admission first. `None` means re-admit (an outcome, shutdown
+    /// or failed check); `Some` is the still-missing core or the owner's newer head.
+    pub(crate) fn architecture_published_still_building(
+        &self,
+        building: &ArchitectureBuilding,
+        wait: Duration,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> Option<ArchitectureBuilding> {
+        if check().is_err() {
+            return None;
+        }
+        let deadline = Instant::now() + wait;
+        let owner = &self.architecture.0;
+        let rules = building.rules.core_rules();
+        let mut state = owner.state.lock().unwrap();
+        loop {
+            if state.answer(building.pin, rules).is_some() || state.shutdown {
+                return None;
+            }
+            let pin = if state.passed(building.pin) {
+                state.head.unwrap_or(building.pin)
+            } else {
+                building.pin
+            };
+            let progress = state
+                .running
+                .as_ref()
+                .filter(|running| running.pin == pin && rules.admits(running.rules_hash.as_deref()))
+                .and_then(|running| running.progress);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if pin != building.pin || remaining.is_zero() {
+                return Some(ArchitectureBuilding {
+                    pin,
+                    progress,
+                    rules: building.rules.clone(),
+                    proposal: None,
+                });
+            }
+            owner.hook("architecture_published_waiting");
+            state = self.wait_for_owner(state, remaining, check).ok()?;
+        }
+    }
+
     /// A published core for `pin`, or one that a running build finishes within `wait`.
     /// Metrics can compute without a core, so this never asks for one.
     pub(crate) fn architecture_core_if_available(
@@ -1878,6 +1954,185 @@ mod tests {
     use super::*;
     use crate::http::RetireOutcome;
     use std::sync::mpsc;
+
+    fn reconcile_without_architecture(state: &Arc<DaemonState>) {
+        state.set_architecture_on_demand_for_tests();
+        state.worker_step().unwrap();
+        state.await_architecture_idle_for_tests();
+    }
+
+    #[test]
+    fn explore_context_core_lookup_never_requests_work() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        reconcile_without_architecture(&state);
+        let pin = head(&state);
+        let before = {
+            let owner = state.architecture.0.state.lock().unwrap();
+            (
+                owner.asked.clone(),
+                owner.hinted,
+                owner.deferred,
+                owner.demanded,
+            )
+        };
+        let builds = state.architecture_builds_for_tests();
+        let error = state
+            .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+            .err()
+            .expect("unpublished core must retry");
+        let building = error.downcast_ref::<ArchitectureBuilding>().unwrap();
+        assert_eq!(building.pin, pin);
+        assert_eq!(building.rules, WantedRules::Exactly(None));
+        assert!(
+            state
+                .architecture_published_still_building(building, Duration::ZERO, &mut || Ok(()),)
+                .is_some()
+        );
+        let owner = state.architecture.0.state.lock().unwrap();
+        assert_eq!(
+            (
+                owner.asked.clone(),
+                owner.hinted,
+                owner.deferred,
+                owner.demanded
+            ),
+            before
+        );
+        assert_eq!(state.architecture_builds_for_tests(), builds);
+    }
+
+    #[test]
+    fn explore_context_core_lookup_preserves_exact_published_failure() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        reconcile_without_architecture(&state);
+        let pin = head(&state);
+        let failure = crate::store::SelectedIntegrity("captured corrupt reference".into());
+        state
+            .architecture
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .published
+            .push(Published {
+                key: CoreKey {
+                    pin,
+                    rules_hash: Some("captured".into()),
+                },
+                outcome: Err(CoreFailure::of(&failure.into())),
+                report_once: false,
+                specifiers: Vec::new(),
+            });
+        let error = state
+            .architecture_published(pin, CoreRules::Exactly(Some("captured")), &mut || Ok(()))
+            .err()
+            .expect("published failure must not become building");
+        assert!(
+            error
+                .downcast_ref::<crate::store::SelectedIntegrity>()
+                .is_some(),
+            "{error:#}"
+        );
+        let other = state
+            .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+            .err()
+            .expect("another rules file cannot answer");
+        assert!(other.downcast_ref::<ArchitectureBuilding>().is_some());
+        assert_eq!(state.architecture_builds_for_tests(), 0);
+        let cancelled = state
+            .architecture_published(pin, CoreRules::Exactly(Some("captured")), &mut || {
+                anyhow::bail!("cancelled")
+            })
+            .err()
+            .unwrap();
+        assert_eq!(cancelled.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn explore_context_core_lookup_reuses_owner_publication() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        state.worker_step().unwrap();
+        state.await_architecture_idle_for_tests();
+        let pin = head(&state);
+        let first = state
+            .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+            .unwrap();
+        let builds = state.architecture_builds_for_tests();
+        let second = state
+            .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let other = state
+            .architecture_published(pin, CoreRules::Exactly(Some("another-config")), &mut || {
+                Ok(())
+            })
+            .err()
+            .expect("no captured-config fallback");
+        assert!(other.downcast_ref::<ArchitectureBuilding>().is_some());
+        assert_eq!(state.architecture_builds_for_tests(), builds);
+    }
+
+    #[test]
+    fn explore_context_core_published_wait_uses_owner_signal_without_requesting() {
+        let (_tmp, _store, state, _roots, _identity) =
+            crate::http::exceptional_recovery_tests::fixture();
+        reconcile_without_architecture(&state);
+        let pin = head(&state);
+        let building = ArchitectureBuilding {
+            pin,
+            progress: None,
+            rules: WantedRules::Exactly(None),
+            proposal: None,
+        };
+        let (entered, waiting) = mpsc::channel();
+        state.set_architecture_hook_for_tests(Arc::new(move |point| {
+            if point == "architecture_published_waiting" {
+                entered.send(()).unwrap();
+            }
+        }));
+        let publisher = state.clone();
+        let published = std::thread::spawn(move || {
+            waiting.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+            let failure = anyhow::anyhow!("bounded_work: published fixture");
+            publisher
+                .architecture
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .published
+                .push(Published {
+                    key: CoreKey {
+                        pin,
+                        rules_hash: None,
+                    },
+                    outcome: Err(CoreFailure::of(&failure)),
+                    report_once: false,
+                    specifiers: Vec::new(),
+                });
+            publisher.architecture.0.changed.notify_all();
+        });
+        assert!(
+            state
+                .architecture_published_still_building(
+                    &building,
+                    crate::testing::HANG_BACKSTOP,
+                    &mut || Ok(()),
+                )
+                .is_none()
+        );
+        published.join().unwrap();
+        let error = state
+            .architecture_published(pin, CoreRules::Exactly(None), &mut || Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "bounded_work: published fixture");
+        assert_eq!(state.architecture_builds_for_tests(), 0);
+        assert!(state.architecture.0.state.lock().unwrap().asked.is_empty());
+    }
 
     #[test]
     fn architecture_verify_candidate_policy_exact_environment_value() {
