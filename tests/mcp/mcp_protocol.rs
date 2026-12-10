@@ -969,12 +969,22 @@ fn exact_tool(v: &Value, code: Option<&str>, modern: bool, label: &str, home: &P
                 );
                 assert!(row["nativeCoverageTier"] == "syntax");
                 // #528: no import, so no language reports selected semantic evidence.
+                let mut semantic = row["semantic"].clone();
+                let sites = semantic.as_object_mut().unwrap().remove("sites").unwrap();
                 assert_eq!(
-                    row["semantic"],
+                    semantic,
                     json!({"available":false,"producerId":null,"freshness":"unavailable",
                         "coverage":{"selected":0,"complete":0,"partial":0,"failed":0,"unselected":0},
                         "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
                         "note":"no semantic producer published; showing syntax","partialReasons":null,"reimport":null})
+                );
+                // #1637: with no producer every measured call is `noEvidence`.
+                assert_eq!(sites["bound"], 0);
+                assert_eq!(sites["unresolved"], 0);
+                assert!(sites["noEvidence"].is_u64());
+                assert_eq!(
+                    sites["opaqueSkips"],
+                    json!({"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0})
                 );
             }
             let partial = languages
@@ -7230,7 +7240,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 54,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 58,
             "{reply}"
         );
     }
@@ -8129,8 +8139,21 @@ async fn mcp_find_selected_snapshot_ranks_and_keeps_zero_hit_scope() {
                 "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
                 "note":"no semantic producer published; showing syntax","reimport":null}})
     };
+    // #1637: without a producer the site summaries bind nothing.
+    let mut scope = data["data"]["scopeCoverage"].clone();
+    for row in scope.as_array_mut().unwrap() {
+        let sites = row["semantic"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sites")
+            .unwrap();
+        assert_eq!(
+            (sites["bound"].as_u64(), sites["unresolved"].as_u64()),
+            (Some(0), Some(0))
+        );
+    }
     assert_eq!(
-        data["data"]["scopeCoverage"],
+        scope,
         json!([
             row("rust", [1, 1, 0, 0, 0]),
             row("python", [2, 0, 1, 1, 0]),

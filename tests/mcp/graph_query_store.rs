@@ -2288,6 +2288,58 @@ fn corrupt_stored_coverage_reason_count_schedules_a_rebuild() {
     assert!(store.recovery_pending_for_tests());
 }
 
+/// #1637: while a language reads an older semantic basis, its site summary still counts the
+/// basis bindings of each projected document, in status and in the MCP language rows, against
+/// the head's measured calls: the call z.rs gained has no binding yet.
+#[test]
+fn older_basis_documents_keep_their_bound_sites() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", CHAIN), ("z.rs", "fn z() {}\n")]);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    let basis = publisher.publish(&spec);
+    let sites = |store: &Store| {
+        let status = store.status().unwrap();
+        let row = status
+            .semantic_languages
+            .iter()
+            .find(|row| row.language == "rust")
+            .unwrap()
+            .clone();
+        let tiers = store
+            .evidence_response()
+            .unwrap()
+            .mcp_language_tiers()
+            .unwrap();
+        assert_eq!(tiers[1].sites, row.sites, "{status:?}");
+        (row.calls, row.sites)
+    };
+    let (calls, before) = sites(&publisher.store);
+    assert_eq!((calls, before.bound, before.unresolved), (2, 2, 0));
+    assert_eq!(before.no_evidence, 0);
+    std::fs::write(root.path().join("z.rs"), "fn z() { z(); }\n").unwrap();
+    let session = publisher.store.writer_session_for_tests().unwrap();
+    let head = trellis::index_coordinator::IndexJobCoordinator::prepare_with_session(
+        &publisher.store,
+        Some(basis),
+        session,
+    )
+    .unwrap()
+    .run_serving(
+        &trellis::indexer::IndexOptions::new(root.path().into()),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    assert_ne!(head, basis);
+    let (calls, after) = sites(&publisher.store);
+    assert_eq!(calls, 3);
+    assert_eq!(
+        (after.bound, after.unresolved, after.no_evidence),
+        (2, 0, 1)
+    );
+}
+
 /// #1255: an older-basis language keeps its selected producer, so the call graph, the Files
 /// view's sequence and the CLI view serve its labelled bindings with no coverage note; only a
 /// language without a selected producer has one.
