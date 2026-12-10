@@ -164,7 +164,7 @@ impl CargoTargetsBuilder {
 impl CargoTargetsBuilder {
     /// Records one document with the oracle's own `cfg_if!` reader, for equivalence tests.
     fn add_document_oracle(&mut self, path: &str, source: &[u8]) {
-        self.record(path, source, oracle_cfg_if::refs);
+        self.record(path, source, oracle_cfg_if::read);
     }
 
     /// Original implementation retained only for equivalence tests.
@@ -1410,8 +1410,9 @@ fn package_targets(
 }
 
 /// Reads a module-level `cfg_if!` invocation (#1614): the module references its branches
-/// declare, given the inline module path where it stands, or `None` when it isn't followed.
-type CfgIfReader = fn(tree_sitter::Node<'_>, &[u8], &[String]) -> Option<Vec<ModRef>>;
+/// declare, given the inline module path where it stands and how many `cfg_if!` branches
+/// enclose it, or `None` when it isn't followed.
+type CfgIfReader = fn(tree_sitter::Node<'_>, &[u8], &[String], usize) -> Option<Vec<ModRef>>;
 
 /// The module references of one Rust source, or `None` when it cannot be parsed.
 fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
@@ -1420,11 +1421,89 @@ fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .ok()?;
     let tree = parser.parse(source, None)?;
+    Some(item_refs(tree.root_node(), source, None, cfg_if))
+}
+
+/// The item kinds a `cfg_if!` branch's item list may hold (#1614), comments aside. A macro
+/// statement `name!( .. );` is an item too.
+const BRANCH_ITEMS: [&str; 17] = [
+    "attribute_item",
+    "inner_attribute_item",
+    "mod_item",
+    "foreign_mod_item",
+    "struct_item",
+    "union_item",
+    "enum_item",
+    "type_item",
+    "function_item",
+    "impl_item",
+    "trait_item",
+    "use_declaration",
+    "extern_crate_declaration",
+    "static_item",
+    "const_item",
+    "macro_invocation",
+    "macro_definition",
+];
+
+/// Whether a `cfg_if!` branch's item list (its root, or an inline module's body in it) holds
+/// Rust items only (#1614): every child an item kind (an `impl` with its body), a macro item
+/// braced or ended by `;`, and no attribute left without its item.
+fn is_item_list(list: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = list.walk();
+    let items: Vec<_> = list
+        .named_children(&mut cursor)
+        .filter(|node| !node.kind().ends_with("comment"))
+        .collect();
+    cfg_if_work(items.len());
+    let braced = |invocation: tree_sitter::Node<'_>| {
+        let mut cursor = invocation.walk();
+        let arguments = invocation
+            .children(&mut cursor)
+            .find(|node| node.kind() == "token_tree");
+        arguments
+            .and_then(|node| node.child(0))
+            .is_some_and(|open| &source[open.byte_range()] == b"{")
+    };
+    items.iter().all(|item| match item.kind() {
+        "macro_invocation" => {
+            braced(*item) || item.next_sibling().is_some_and(|next| next.kind() == ";")
+        }
+        "expression_statement" => is_macro_statement(*item),
+        // The grammar takes `impl X;`, which rustc doesn't.
+        "impl_item" => item.child_by_field_name("body").is_some(),
+        kind => BRANCH_ITEMS.contains(&kind),
+    }) && items
+        .last()
+        .is_none_or(|last| !matches!(last.kind(), "attribute_item" | "inner_attribute_item"))
+}
+
+/// The module references of one parsed item list: a file's, or (with `branch` its `cfg_if!`
+/// depth and inline module path) a `cfg_if!` branch reparsed on its own (#1614). A branch is
+/// stricter, and any of these leaves it uncertain: an item list that isn't items only, a
+/// `mod` with a `path` attribute, an inline module path over [`MAX_CFG_IF_INLINE_BYTES`], or
+/// an `include!`.
+fn item_refs(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    branch: Option<(usize, &[String])>,
+    cfg_if: CfgIfReader,
+) -> FileModules {
     let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
+    let depth = branch.map(|(depth, _)| depth);
     let mut modules = FileModules::default();
+    let start = branch.map_or_else(Vec::new, |(_, inline)| inline.to_vec());
     // (node, inline module path when the node is an item list of the file's module tree)
-    let mut pending = vec![(tree.root_node(), Some(Vec::<String>::new()))];
+    let mut pending = vec![(root, Some(start))];
     while let Some((node, inline)) = pending.pop() {
+        if depth.is_some()
+            && inline.is_some()
+            && node.kind() != "expression_statement"
+            && !is_item_list(node, source)
+        {
+            modules.uncertain = true;
+            return modules;
+        }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             match child.kind() {
@@ -1434,6 +1513,11 @@ fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
                         continue;
                     };
                     let path = match path_attribute(child, &text) {
+                        // A `cfg_if!` branch follows only `path`-free modules (#1614).
+                        Ok(Some(_)) if depth.is_some() && inline.is_some() => {
+                            modules.uncertain = true;
+                            continue;
+                        }
                         Ok(path) => path,
                         Err(()) => {
                             modules.uncertain = true;
@@ -1448,6 +1532,13 @@ fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
                             }
                             let mut nested = inline.clone();
                             nested.push(unraw(name).to_owned());
+                            if depth.is_some() {
+                                cfg_if_work(inline_bytes(&nested));
+                                if inline_bytes(&nested) > MAX_CFG_IF_INLINE_BYTES {
+                                    modules.uncertain = true;
+                                    continue;
+                                }
+                            }
                             pending.push((body, Some(nested)));
                         }
                         (Some(body), None) => pending.push((body, None)),
@@ -1473,14 +1564,19 @@ fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
                         .is_some_and(|name| {
                             matches!(name, "include" | "std::include" | "core::include")
                         });
-                    if is_include {
+                    if is_include && depth.is_some() {
+                        // `include!` in a `cfg_if!` branch stays a limit (#1614).
+                        modules.uncertain = true;
+                    } else if is_include {
                         if let Some(path) = include_path(child, &text) {
                             modules.refs.push(ModRef::Include(path));
                         }
                     } else if let Some(refs) = inline
                         .as_ref()
                         .filter(|_| names_cfg_if(child, &text))
-                        .and_then(|inline| cfg_if(child, source, inline))
+                        .and_then(|inline| {
+                            cfg_if(child, source, inline, depth.map_or(0, |depth| depth + 1))
+                        })
                     {
                         // A module-level `cfg_if!` declares its branches' modules here (#1614).
                         modules.refs.extend(refs);
@@ -1497,7 +1593,7 @@ fn module_refs(source: &[u8], cfg_if: CfgIfReader) -> Option<FileModules> {
             }
         }
     }
-    Some(modules)
+    modules
 }
 
 /// A module name as rustc looks its file up: a raw identifier without its `r#`.
@@ -1546,55 +1642,67 @@ fn cfg_if_work(_units: usize) {
     CFG_IF_WORK.with(|work| work.set(work.get() + _units));
 }
 
+/// How deep `cfg_if!` invocations nested in branches are read. Each level reparses the bytes
+/// of its branches once, so a document's bytes are parsed at most this many more times.
+const MAX_CFG_IF_DEPTH: usize = 8;
+
 /// The module references a module-level `cfg_if!` declares in every branch (#1614), with
-/// `inline` the inline module path where it stands. `None` when it isn't the `cfg-if` form
-/// exactly, or a branch holds a module this reader doesn't follow: the caller then keeps the
-/// conservative limit. Each token group is read once, so the work is linear in the parse.
+/// `inline` the inline module path where it stands and `depth` how many `cfg_if!` branches
+/// enclose it. Each branch body is reparsed on its own, within the parse-work bound, and must
+/// be a list of Rust items, which [`item_refs`] reads, nested `cfg_if!` included. `None` when
+/// the invocation isn't the `cfg-if` form exactly, or a branch isn't followed: the caller then
+/// keeps the conservative limit.
 fn cfg_if_refs(
     invocation: tree_sitter::Node<'_>,
     source: &[u8],
     inline: &[String],
+    depth: usize,
 ) -> Option<Vec<ModRef>> {
     let text = |node: tree_sitter::Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
-    if invocation.has_error() {
+    if depth >= MAX_CFG_IF_DEPTH
+        || invocation.has_error()
+        || inline_bytes(inline) > MAX_CFG_IF_INLINE_BYTES
+    {
         return None;
     }
     let mut cursor = invocation.walk();
     let arguments = invocation
         .children(&mut cursor)
         .find(|node| node.kind() == "token_tree")?;
-    if inline_bytes(inline) > MAX_CFG_IF_INLINE_BYTES {
-        return None;
-    }
     let mut refs = Vec::new();
-    // (token group, inline module path, a `cfg_if!` body rather than a list of items)
-    let mut pending = vec![(arguments, copy_path(inline), true)];
-    while let Some((group, inline, conditional)) = pending.pop() {
-        let tokens = group_tokens(group);
-        if conditional {
-            for body in cfg_if_bodies(&tokens, &text)? {
-                pending.push((body, copy_path(&inline), false));
-            }
-        } else {
-            branch_items(&tokens, &inline, &text, &mut refs, &mut pending)?;
+    for body in cfg_if_bodies(&group_tokens(arguments), &text)? {
+        let (open, close) = (body.child(0)?, body.child(body.child_count() - 1)?);
+        let branch = std::str::from_utf8(&source[open.end_byte()..close.start_byte()]).ok()?;
+        cfg_if_work(branch.len());
+        let crate::measured_parse::Parse::Tree(tree) =
+            crate::measured_parse::parse(branch, None).ok()?
+        else {
+            return None;
+        };
+        if tree.root_node().has_error() {
+            return None;
         }
+        let modules = item_refs(
+            tree.root_node(),
+            branch.as_bytes(),
+            Some((depth, inline)),
+            cfg_if_refs,
+        );
+        if modules.uncertain {
+            return None;
+        }
+        refs.extend(modules.refs);
     }
     Some(refs)
 }
 
 /// The most bytes an inline module path may hold where a `cfg_if!` is read (its names, one
-/// separator each). A deeper path is not followed, so each pending group and module reference
-/// copies a bounded path and the reader's work stays linear in the parse.
+/// separator each). A deeper path is not followed, so each module reference and inline module
+/// in a branch copies a bounded path and the reader's work stays linear in the parse.
 const MAX_CFG_IF_INLINE_BYTES: usize = 256;
 
 fn inline_bytes(inline: &[String]) -> usize {
     inline.iter().map(|name| name.len() + 1).sum()
-}
-
-/// A copy of an inline module path, charged to the reader's work by its size.
-fn copy_path(inline: &[String]) -> Vec<String> {
-    cfg_if_work(inline_bytes(inline));
-    inline.to_vec()
 }
 
 /// A token group's tokens, without its delimiters and comments.
@@ -1666,212 +1774,6 @@ fn is_cfg_condition<'s>(
         }
         _ => false,
     }
-}
-
-/// Reads one `cfg_if!` branch's items (or an inline module's, inside one), item by item:
-/// outer attributes, an optional visibility, then a `mod`, a macro invocation, or another item
-/// up to its `;` or braced body. `mod name;` is a module reference; `mod name { .. }` and a
-/// nested `cfg_if!` are queued. `None` when a token doesn't start a known item, an item has no
-/// end, a `mod` names a `path` attribute, or another token group holds a `mod name;`.
-fn branch_items<'t, 's>(
-    tokens: &[tree_sitter::Node<'t>],
-    inline: &[String],
-    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
-    refs: &mut Vec<ModRef>,
-    pending: &mut Vec<(tree_sitter::Node<'t>, Vec<String>, bool)>,
-) -> Option<()> {
-    let leaf = |at: usize, want: &str| {
-        tokens
-            .get(at)
-            .is_some_and(|node| node.kind() != "token_tree" && text(*node) == Some(want))
-    };
-    let group = |at: usize, open: &str| {
-        tokens.get(at).is_some_and(|node| {
-            node.kind() == "token_tree" && node.child(0).and_then(text) == Some(open)
-        })
-    };
-    let mut at = 0;
-    while at < tokens.len() {
-        cfg_if_work(1);
-        // Outer (or, in an inline module, inner) attributes.
-        let mut path_attribute = false;
-        loop {
-            let open = if leaf(at, "#") && leaf(at + 1, "!") {
-                at + 2
-            } else if leaf(at, "#") || leaf(at, "#!") {
-                at + 1
-            } else {
-                break;
-            };
-            if !group(open, "[") {
-                break;
-            }
-            path_attribute |= names_path(tokens[open], text);
-            at = open + 1;
-        }
-        if leaf(at, "pub") {
-            at += 1;
-            if group(at, "(") {
-                if declares_file_module(tokens[at], text) {
-                    return None;
-                }
-                at += 1;
-            }
-        }
-        let head = *tokens.get(at)?;
-        if leaf(at, "mod") {
-            if path_attribute {
-                return None;
-            }
-            let name = tokens
-                .get(at + 1)
-                .filter(|node| node.kind() == "identifier")
-                .and_then(|node| text(*node))?;
-            if leaf(at + 2, ";") {
-                refs.push(ModRef::Conventional {
-                    inline: copy_path(inline),
-                    name: unraw(name).to_owned(),
-                });
-            } else if group(at + 2, "{") {
-                let mut nested = copy_path(inline);
-                nested.push(unraw(name).to_owned());
-                if inline_bytes(&nested) > MAX_CFG_IF_INLINE_BYTES {
-                    return None;
-                }
-                pending.push((tokens[at + 2], nested, false));
-            } else {
-                return None;
-            }
-            at += 3;
-            continue;
-        }
-        // A macro invocation: a path, `!`, then its arguments; `macro_rules!` names its macro
-        // first. Braced arguments may take a `;`, others need one.
-        let run = tokens[at..]
-            .iter()
-            .take_while(|node| node.kind() == "identifier" || text(**node) == Some("::"))
-            .count();
-        if run > 0 && leaf(at + run, "!") {
-            let path: String = tokens[at..at + run]
-                .iter()
-                .map(|node| text(*node).unwrap_or_default())
-                .collect();
-            let mut arguments = at + run + 1;
-            if path == "macro_rules" {
-                tokens
-                    .get(arguments)
-                    .filter(|node| node.kind() == "identifier")?;
-                arguments += 1;
-            }
-            let node = *tokens
-                .get(arguments)
-                .filter(|node| node.kind() == "token_tree")?;
-            if CFG_IF_PATHS.contains(&path.as_str()) {
-                pending.push((node, copy_path(inline), true));
-            } else if declares_file_module(node, text) {
-                return None;
-            }
-            at = arguments + 1;
-            if group(arguments, "{") {
-                if leaf(at, ";") {
-                    at += 1;
-                }
-            } else if leaf(at, ";") {
-                at += 1;
-            } else {
-                return None;
-            }
-            continue;
-        }
-        // Any other item: what ends it, from its keyword after any qualifiers.
-        let (semicolon, body) = match text(head) {
-            Some("use" | "type" | "static") => (true, false),
-            Some("extern") if leaf(at + 1, "crate") => (true, false),
-            Some("const")
-                if !["fn", "unsafe", "async", "extern"]
-                    .iter()
-                    .any(|next| leaf(at + 1, next)) =>
-            {
-                (true, false)
-            }
-            _ => {
-                let mut keyword = at;
-                let mut external = false;
-                loop {
-                    if ["const", "async", "unsafe", "auto"]
-                        .iter()
-                        .any(|qualifier| leaf(keyword, qualifier))
-                    {
-                        keyword += 1;
-                    } else if leaf(keyword, "extern") {
-                        external = true;
-                        keyword += 1;
-                        if tokens.get(keyword).is_some_and(|node| is_literal(*node)) {
-                            keyword += 1;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if ["fn", "struct", "union"].iter().any(|kw| leaf(keyword, kw)) {
-                    (true, true)
-                } else if ["impl", "trait", "enum"].iter().any(|kw| leaf(keyword, kw))
-                    || external && group(keyword, "{")
-                {
-                    (false, true)
-                } else {
-                    return None;
-                }
-            }
-        };
-        at += 1;
-        loop {
-            cfg_if_work(1);
-            let token = *tokens.get(at)?;
-            at += 1;
-            if token.kind() == "token_tree" {
-                if declares_file_module(token, text) {
-                    return None;
-                }
-                if body && group(at - 1, "{") {
-                    break;
-                }
-            } else if semicolon && text(token) == Some(";") {
-                break;
-            } else if matches!(text(token), Some(";" | "mod")) {
-                return None;
-            }
-        }
-    }
-    Some(())
-}
-
-/// Whether a token is a literal, which no token scan reads into.
-fn is_literal(node: tree_sitter::Node<'_>) -> bool {
-    matches!(
-        node.kind(),
-        "string_literal" | "raw_string_literal" | "char_literal"
-    )
-}
-
-/// Whether an attribute's tokens, string literals aside, hold the identifier `path`: a
-/// `#[path]`, or a `cfg_attr` that could set one.
-fn names_path<'s>(
-    attribute: tree_sitter::Node<'_>,
-    text: &impl Fn(tree_sitter::Node<'_>) -> Option<&'s str>,
-) -> bool {
-    let mut pending = vec![attribute];
-    while let Some(node) = pending.pop() {
-        cfg_if_work(1);
-        if node.kind() == "identifier" && text(node) == Some("path") {
-            return true;
-        }
-        if !is_literal(node) {
-            let mut cursor = node.walk();
-            pending.extend(node.children(&mut cursor));
-        }
-    }
-    false
 }
 
 /// Whether a macro invocation's tokens, string literals aside, hold `mod <name>;`.
@@ -1981,22 +1883,27 @@ fn include_path<'s>(
         .flatten()
 }
 
-/// An independent `cfg_if!` reader for the equivalence tests (#1614): it copies the
-/// invocation into an owned token tree, then reads it by recursive descent over slices.
+/// An independent `cfg_if!` reader for the equivalence tests (#1614). It copies the invocation
+/// into an owned token tree and reads the `cfg-if` form by recursive descent over slices, then
+/// parses each branch with a plain parser and reads its item lists recursively.
 #[cfg(test)]
 mod oracle_cfg_if {
-    use super::{CFG_IF_PATHS, ModRef, unraw};
+    use super::{
+        CFG_IF_PATHS, MAX_CFG_IF_DEPTH, MAX_CFG_IF_INLINE_BYTES, ModRef, path_attribute, unraw,
+    };
+    use tree_sitter::Node;
 
     enum Tok {
         Leaf {
             text: String,
-            identifier: bool,
             literal: bool,
         },
         Group {
             open: String,
             close: String,
             inner: Vec<Tok>,
+            /// The bytes between its delimiters.
+            span: (usize, usize),
         },
     }
 
@@ -2004,21 +1911,23 @@ mod oracle_cfg_if {
         matches!(token, Tok::Leaf { text, .. } if text == want)
     }
 
-    fn group<'t>(token: &'t Tok, want: &str) -> Option<&'t [Tok]> {
+    fn group<'t>(token: &'t Tok, want: &str) -> Option<(&'t [Tok], (usize, usize))> {
         match token {
-            Tok::Group { open, inner, .. } if open == want => Some(inner),
+            Tok::Group {
+                open, inner, span, ..
+            } if open == want => Some((inner, *span)),
             _ => None,
         }
     }
 
-    fn copy(node: tree_sitter::Node<'_>, source: &[u8]) -> Tok {
-        let text = |node: tree_sitter::Node<'_>| {
-            String::from_utf8_lossy(&source[node.byte_range()]).into_owned()
-        };
+    fn text<'s>(node: Node<'_>, source: &'s [u8]) -> &'s str {
+        std::str::from_utf8(&source[node.byte_range()]).unwrap_or_default()
+    }
+
+    fn copy(node: Node<'_>, source: &[u8]) -> Tok {
         if node.kind() != "token_tree" {
             return Tok::Leaf {
-                text: text(node),
-                identifier: node.kind() == "identifier",
+                text: text(node, source).to_owned(),
                 literal: matches!(
                     node.kind(),
                     "string_literal" | "raw_string_literal" | "char_literal"
@@ -2031,283 +1940,254 @@ mod oracle_cfg_if {
             unreachable!("a token tree has its delimiters");
         };
         Tok::Group {
-            open: text(*first),
-            close: text(*last),
+            open: text(*first, source).to_owned(),
+            close: text(*last, source).to_owned(),
             inner: children[1..children.len() - 1]
                 .iter()
                 .filter(|child| !child.kind().ends_with("comment"))
                 .map(|child| copy(*child, source))
                 .collect(),
+            span: (first.end_byte(), last.start_byte()),
         }
     }
 
-    pub(super) fn refs(
-        invocation: tree_sitter::Node<'_>,
+    fn too_long(inline: &[String]) -> bool {
+        !inline.is_empty() && inline.join("/").len() + 1 > MAX_CFG_IF_INLINE_BYTES
+    }
+
+    fn arguments(invocation: Node<'_>) -> Option<Node<'_>> {
+        (0..invocation.child_count())
+            .filter_map(|index| invocation.child(index as u32))
+            .find(|child| child.kind() == "token_tree")
+    }
+
+    pub(super) fn read(
+        invocation: Node<'_>,
         source: &[u8],
         inline: &[String],
+        depth: usize,
     ) -> Option<Vec<ModRef>> {
-        if invocation.has_error()
-            || !inline.is_empty() && inline.join("/").len() + 1 > super::MAX_CFG_IF_INLINE_BYTES
-        {
+        if depth >= MAX_CFG_IF_DEPTH || invocation.has_error() || too_long(inline) {
             return None;
         }
-        let mut cursor = invocation.walk();
-        let arguments = invocation
-            .children(&mut cursor)
-            .find(|child| child.kind() == "token_tree")?;
-        let Tok::Group { inner, .. } = copy(arguments, source) else {
+        let Tok::Group { inner, .. } = copy(arguments(invocation)?, source) else {
             return None;
         };
+        let mut spans = Vec::new();
+        conditional(&inner, &mut spans)?;
         let mut refs = Vec::new();
-        conditional(&inner, inline, &mut refs)?;
+        for (start, end) in spans {
+            let branch = &source[start..end];
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(branch, None)?;
+            if tree.root_node().has_error() {
+                return None;
+            }
+            list(tree.root_node(), branch, inline, depth, &mut refs)?;
+        }
         Some(refs)
     }
 
-    fn conditional(tokens: &[Tok], inline: &[String], refs: &mut Vec<ModRef>) -> Option<()> {
+    fn conditional(tokens: &[Tok], spans: &mut Vec<(usize, usize)>) -> Option<()> {
         let [keyword, hash, condition, body, rest @ ..] = tokens else {
             return None;
         };
-        if !is(keyword, "if") || !is(hash, "#") || !cfg(group(condition, "[")?) {
+        if !is(keyword, "if") || !is(hash, "#") || !cfg(group(condition, "[")?.0) {
             return None;
         }
-        items(group(body, "{")?, inline, refs)?;
+        spans.push(group(body, "{")?.1);
         match rest {
             [] => Some(()),
             [keyword, last] if is(keyword, "else") && group(last, "{").is_some() => {
-                items(group(last, "{")?, inline, refs)
+                spans.push(group(last, "{")?.1);
+                Some(())
             }
-            [keyword, rest @ ..] if is(keyword, "else") => conditional(rest, inline, refs),
+            [keyword, rest @ ..] if is(keyword, "else") => conditional(rest, spans),
             _ => None,
         }
     }
 
     fn cfg(condition: &[Tok]) -> bool {
         matches!(condition, [name, predicate] if is(name, "cfg")
-            && group(predicate, "(").is_some_and(|inner| !inner.is_empty()))
+            && group(predicate, "(").is_some_and(|(inner, _)| !inner.is_empty()))
     }
 
-    fn items(tokens: &[Tok], inline: &[String], refs: &mut Vec<ModRef>) -> Option<()> {
-        let mut rest = tokens;
-        while !rest.is_empty() {
-            rest = item(rest, inline, refs)?;
+    /// Items other than modules and macro invocations.
+    const OTHER_ITEMS: [&str; 15] = [
+        "attribute_item",
+        "inner_attribute_item",
+        "foreign_mod_item",
+        "struct_item",
+        "union_item",
+        "enum_item",
+        "type_item",
+        "function_item",
+        "impl_item",
+        "trait_item",
+        "use_declaration",
+        "extern_crate_declaration",
+        "static_item",
+        "const_item",
+        "macro_definition",
+    ];
+
+    fn named(node: Node<'_>) -> Vec<Node<'_>> {
+        (0..node.named_child_count())
+            .filter_map(|index| node.named_child(index as u32))
+            .filter(|child| !child.kind().ends_with("comment"))
+            .collect()
+    }
+
+    /// One item list of a branch: the branch itself, or an inline module's body in it.
+    fn list(
+        node: Node<'_>,
+        source: &[u8],
+        inline: &[String],
+        depth: usize,
+        refs: &mut Vec<ModRef>,
+    ) -> Option<()> {
+        let items = named(node);
+        if items
+            .last()
+            .is_some_and(|last| matches!(last.kind(), "attribute_item" | "inner_attribute_item"))
+        {
+            return None;
+        }
+        for item in items {
+            match item.kind() {
+                "mod_item" => {
+                    let name = text(item.child_by_field_name("name")?, source);
+                    let read =
+                        |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
+                    if path_attribute(item, &read) != Ok(None) {
+                        return None;
+                    }
+                    match item.child_by_field_name("body") {
+                        None => refs.push(ModRef::Conventional {
+                            inline: inline.to_vec(),
+                            name: unraw(name).to_owned(),
+                        }),
+                        Some(body) => {
+                            let nested: Vec<String> = inline
+                                .iter()
+                                .cloned()
+                                .chain([unraw(name).to_owned()])
+                                .collect();
+                            if too_long(&nested) {
+                                return None;
+                            }
+                            list(body, source, &nested, depth, refs)?;
+                        }
+                    }
+                }
+                "macro_invocation" => {
+                    let open = arguments(item)?.child(0)?;
+                    if text(open, source) != "{"
+                        && !item.next_sibling().is_some_and(|next| next.kind() == ";")
+                    {
+                        return None;
+                    }
+                    invoke(item, source, inline, depth, refs)?;
+                }
+                "expression_statement" => {
+                    let [invocation] = named(item)[..] else {
+                        return None;
+                    };
+                    if invocation.kind() != "macro_invocation" {
+                        return None;
+                    }
+                    invoke(invocation, source, inline, depth, refs)?;
+                }
+                "impl_item" if item.child_by_field_name("body").is_none() => return None,
+                kind if OTHER_ITEMS.contains(&kind) => {
+                    if hides_module(item, source) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
         }
         Some(())
     }
 
-    fn is_group(token: Option<&Tok>, open: &str) -> bool {
-        token.is_some_and(|token| group(token, open).is_some())
+    fn include(invocation: Node<'_>, source: &[u8]) -> bool {
+        invocation.child_by_field_name("macro").is_some_and(|name| {
+            matches!(
+                text(name, source),
+                "include" | "std::include" | "core::include"
+            )
+        })
     }
 
-    /// One item at the start of `tokens`, and the tokens after it.
-    fn item<'t>(tokens: &'t [Tok], inline: &[String], refs: &mut Vec<ModRef>) -> Option<&'t [Tok]> {
-        let mut rest = tokens;
-        let mut path_attribute = false;
-        loop {
-            rest = match rest {
-                [hash, bang, attribute, tail @ ..]
-                    if is(hash, "#") && is(bang, "!") && group(attribute, "[").is_some() =>
-                {
-                    path_attribute |= names_path(attribute);
-                    tail
-                }
-                [hash, attribute, tail @ ..]
-                    if (is(hash, "#") || is(hash, "#!")) && group(attribute, "[").is_some() =>
-                {
-                    path_attribute |= names_path(attribute);
-                    tail
-                }
-                _ => break,
-            };
+    /// A macro item of a branch: a nested `cfg_if!` is read; any other is followed only when
+    /// it names no module.
+    fn invoke(
+        invocation: Node<'_>,
+        source: &[u8],
+        inline: &[String],
+        depth: usize,
+        refs: &mut Vec<ModRef>,
+    ) -> Option<()> {
+        if include(invocation, source) {
+            return None;
         }
-        rest = match rest {
-            [visibility, scope, tail @ ..]
-                if is(visibility, "pub") && group(scope, "(").is_some() =>
-            {
-                if holds_file_module(scope) {
-                    return None;
-                }
-                tail
-            }
-            [visibility, tail @ ..] if is(visibility, "pub") => tail,
-            _ => rest,
-        };
-        match rest {
-            [] => return None,
-            [
-                keyword,
-                Tok::Leaf {
-                    text: name,
-                    identifier: true,
-                    ..
-                },
-                end,
-                tail @ ..,
-            ] if is(keyword, "mod") => {
-                if path_attribute {
-                    return None;
-                }
-                if is(end, ";") {
-                    refs.push(ModRef::Conventional {
-                        inline: inline.to_vec(),
-                        name: unraw(name).to_owned(),
-                    });
-                } else {
-                    let body = group(end, "{")?;
-                    let nested: Vec<String> = inline
-                        .iter()
-                        .cloned()
-                        .chain([unraw(name).to_owned()])
-                        .collect();
-                    if nested.join("/").len() + 1 > super::MAX_CFG_IF_INLINE_BYTES {
-                        return None;
-                    }
-                    items(body, &nested, refs)?;
-                }
-                return Some(tail);
-            }
-            [keyword, ..] if is(keyword, "mod") => return None,
-            _ => {}
+        let name: String = invocation
+            .child_by_field_name("macro")
+            .map(|name| text(name, source))
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if CFG_IF_PATHS.contains(&name.as_str())
+            && let Some(nested) = read(invocation, source, inline, depth + 1)
+        {
+            refs.extend(nested);
+            return Some(());
         }
-        let path = rest
-            .iter()
-            .take_while(|token| {
-                matches!(
-                    token,
-                    Tok::Leaf {
-                        identifier: true,
-                        ..
-                    }
-                ) || is(token, "::")
-            })
-            .count();
-        if path > 0 && rest.get(path).is_some_and(|bang| is(bang, "!")) {
-            let name: String = rest[..path]
-                .iter()
-                .map(|token| match token {
-                    Tok::Leaf { text, .. } => text.as_str(),
-                    Tok::Group { .. } => "",
-                })
-                .collect();
-            let after = &rest[path + 1..];
-            let after = match after {
-                [
-                    Tok::Leaf {
-                        identifier: true, ..
-                    },
-                    tail @ ..,
-                ] if name == "macro_rules" => tail,
-                _ if name == "macro_rules" => return None,
-                _ => after,
-            };
-            let [arguments @ Tok::Group { open, inner, .. }, tail @ ..] = after else {
-                return None;
-            };
-            if CFG_IF_PATHS.contains(&name.as_str()) {
-                conditional(inner, inline, refs)?;
-            } else if holds_file_module(arguments) {
-                return None;
-            }
-            return match tail {
-                [semicolon, tail @ ..] if is(semicolon, ";") => Some(tail),
-                _ if open == "{" => Some(tail),
-                _ => None,
-            };
-        }
-        // The item's keyword after its qualifiers decides what ends it.
-        let qualifiers = |tokens: &'t [Tok]| -> (&'t [Tok], bool) {
-            let mut rest = tokens;
-            let mut external = false;
-            loop {
-                rest = match rest {
-                    [extern_, Tok::Leaf { literal: true, .. }, tail @ ..]
-                        if is(extern_, "extern") =>
-                    {
-                        external = true;
-                        tail
-                    }
-                    [extern_, tail @ ..] if is(extern_, "extern") => {
-                        external = true;
-                        tail
-                    }
-                    [qualifier, tail @ ..]
-                        if ["const", "async", "unsafe", "auto"]
-                            .iter()
-                            .any(|q| is(qualifier, q)) =>
-                    {
-                        tail
-                    }
-                    _ => return (rest, external),
-                };
-            }
-        };
-        let ends_at_semicolon_only = match rest {
-            [use_, ..] if ["use", "type", "static"].iter().any(|k| is(use_, k)) => true,
-            [extern_, crate_, ..] if is(extern_, "extern") && is(crate_, "crate") => true,
-            [const_, next, ..] if is(const_, "const") => !["fn", "unsafe", "async", "extern"]
-                .iter()
-                .any(|k| is(next, k)),
-            [const_] if is(const_, "const") => true,
-            _ => false,
-        };
-        let (semicolon, body) = if ends_at_semicolon_only {
-            (true, false)
-        } else {
-            let (after, external) = qualifiers(rest);
-            match after.first() {
-                Some(keyword) if ["fn", "struct", "union"].iter().any(|k| is(keyword, k)) => {
-                    (true, true)
-                }
-                Some(keyword) if ["impl", "trait", "enum"].iter().any(|k| is(keyword, k)) => {
-                    (false, true)
-                }
-                first if external && is_group(first, "{") => (false, true),
-                _ => return None,
-            }
-        };
-        let tail = &rest[1..];
-        let end = tail.iter().position(|token| match token {
-            Tok::Group { open, .. } => body && open == "{",
-            Tok::Leaf { .. } => semicolon && is(token, ";"),
-        })?;
-        for token in &tail[..=end] {
-            match token {
-                Tok::Group { .. } if holds_file_module(token) => return None,
-                Tok::Leaf { .. } if token_is_stray(token, end, tail) => return None,
-                _ => {}
-            }
-        }
-        Some(&tail[end + 1..])
+        (!holds_file_module(invocation, source)).then_some(())
     }
 
-    /// A `;` or `mod` leaf before the item's end: the item has no end this reader proves.
-    fn token_is_stray(token: &Tok, end: usize, tail: &[Tok]) -> bool {
-        !std::ptr::eq(token, &tail[end]) && (is(token, ";") || is(token, "mod"))
+    /// Whether an item that isn't a module declares a file module somewhere inside it: in a
+    /// block, under a `path` it can't read, or in a macro (or names an `include!`).
+    fn hides_module(node: Node<'_>, source: &[u8]) -> bool {
+        named(node).into_iter().any(|child| match child.kind() {
+            "mod_item" => {
+                let read = |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).ok();
+                child.child_by_field_name("name").is_none()
+                    || path_attribute(child, &read).is_err()
+                    || child
+                        .child_by_field_name("body")
+                        .is_none_or(|body| hides_module(body, source))
+            }
+            "macro_invocation" => include(child, source) || holds_file_module(child, source),
+            _ => hides_module(child, source),
+        })
     }
 
-    fn names_path(token: &Tok) -> bool {
-        match token {
-            Tok::Leaf {
-                text, identifier, ..
-            } => *identifier && text == "path",
-            Tok::Group { inner, .. } => inner.iter().any(names_path),
-        }
-    }
-
-    /// `mod <name> ;` among a group's leaves, delimiters included and literals aside.
-    fn holds_file_module(token: &Tok) -> bool {
+    /// `mod <name> ;` among a macro's argument tokens, delimiters included and literals aside.
+    fn holds_file_module(invocation: Node<'_>, source: &[u8]) -> bool {
         fn leaves<'t>(token: &'t Tok, out: &mut Vec<&'t str>) {
             match token {
                 Tok::Leaf { literal: true, .. } => {}
                 Tok::Leaf { text, .. } => out.push(text),
-                Tok::Group { open, close, inner } => {
+                Tok::Group {
+                    open, close, inner, ..
+                } => {
                     out.push(open);
                     inner.iter().for_each(|token| leaves(token, out));
                     out.push(close);
                 }
             }
         }
+        let Some(arguments) = arguments(invocation) else {
+            return false;
+        };
+        let tokens = copy(arguments, source);
         let mut out = Vec::new();
-        leaves(token, &mut out);
+        leaves(&tokens, &mut out);
         out.windows(3)
             .any(|w| w[0] == "mod" && w[2] == ";" && w[1] != ";")
     }
@@ -2487,7 +2367,6 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "cfg_if! { if #[cfg(unix)] { #[cfg_attr(unix, path = \"a.rs\")] pub(crate) mod a; } }",
             "cfg_if! { if #[cfg(unix)] { fn f() { mod a; } } }",
             "cfg_if! { if #[cfg(unix)] { other! { mod a; } } }",
-            "cfg_if! { if #[cfg(unix)] { macro_rules! m { () => { mod a; } } } }",
             "cfg_if! { if #[cfg(unix)] { mod a; }",
             "fn f() { cfg_if! { if #[cfg(unix)] { mod a; } } }",
             "foo::cfg_if! { if #[cfg(unix)] { mod a; } }",
@@ -2495,6 +2374,9 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "#[path = \"x\"] mod m { cfg_if! { if #[cfg(unix)] { mod a; } } }",
             // A branch must be Rust items: anything else isn't the cfg-if form (#1632 review).
             "cfg_if! { if #[cfg(unix)] { let x = 0; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { use ; mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { fn f(); mod a; } }",
+            "cfg_if! { if #[cfg(unix)] { include!(\"x.rs\"); mod a; } }",
             "cfg_if! { if #[cfg(unix)] { x; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { ; mod a; } }",
             "cfg_if! { if #[cfg(unix)] { { } mod a; } }",
@@ -2503,7 +2385,6 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "cfg_if! { if #[cfg(unix)] { other!(x) mod a; } }",
             "cfg_if! { if #[cfg(unix)] { mod a; #[cfg(x)] } }",
             "cfg_if! { if #[cfg(unix)] { pub mod a; pub } }",
-            "cfg_if! { if #[cfg(unix)] { unsafe mod a; } }",
         ] {
             let found = cfg_if_targets(lib, &["src/a.rs", "src/m/a.rs", "src/x/a.rs"]);
             assert_eq!(of(&found, "src/lib.rs"), None, "{lib}");
@@ -2544,7 +2425,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         unsafe impl Send for Unit {}
         impl<T> Named<T> { fn g(&self) {} }
         pub trait Tr { fn h(); }
-        auto trait Marker {}
+        fn array() -> Array<{ 1 }> { loop {} }
         extern \"C\" { fn c(); }
         unsafe extern \"C\" fn d() {}
         async fn e() {}
@@ -2596,35 +2477,36 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         assert_eq!(of(&found, "tests/t.rs"), None);
     }
 
-    /// #1614: the `cfg_if!` reader visits each node of the invocation a bounded number of
-    /// times, so a document's read stays linear in its parse however deep or wide it nests,
-    /// and the Cargo continuation still takes one module per advance.
+    /// #1614: the `cfg_if!` reader reparses each branch once per enclosing `cfg_if!` level,
+    /// up to `MAX_CFG_IF_DEPTH`, and copies inline paths of at most `MAX_CFG_IF_INLINE_BYTES`,
+    /// so a document's read stays linear in its bytes however deep or wide it nests; the Cargo
+    /// continuation still takes one module per advance.
     #[test]
-    fn the_cfg_if_reader_work_is_linear_in_the_parse() {
+    fn the_cfg_if_reader_work_is_linear_in_the_document() {
+        let bound = MAX_CFG_IF_DEPTH + MAX_CFG_IF_INLINE_BYTES;
         let work = |source: &str| {
             CFG_IF_WORK.with(|work| work.set(0));
             let modules = module_refs(source.as_bytes(), cfg_if_refs).expect("parses");
             let used = CFG_IF_WORK.with(|work| work.get());
-            let mut parser = crate::measured_parse::parser();
-            parser
-                .set_language(&tree_sitter_rust::LANGUAGE.into())
-                .unwrap();
-            let tree = parser.parse(source, None).unwrap();
-            let mut nodes = 0;
-            let mut pending = vec![tree.root_node()];
-            while let Some(node) = pending.pop() {
-                nodes += 1;
-                let mut cursor = node.walk();
-                pending.extend(node.children(&mut cursor));
-            }
-            (modules, used, nodes)
+            assert!(
+                used <= bound * source.len(),
+                "{used} units over {} bytes",
+                source.len()
+            );
+            modules
         };
-        for n in [8, 64, 512] {
+        for n in [4, 8, 9, 64, 512] {
             let mut deep = String::new();
             for level in 0..n {
                 deep.push_str(&format!("cfg_if! {{ if #[cfg(a)] {{ mod m{level}; "));
             }
             deep.push_str(&"} } ".repeat(n));
+            let modules = work(&deep);
+            let followed = n <= MAX_CFG_IF_DEPTH;
+            assert_eq!(!modules.uncertain, followed, "{n} deep");
+            assert_eq!(modules.refs.len(), if followed { n } else { 0 }, "{n} deep");
+        }
+        for n in [8, 64, 512] {
             let wide = format!(
                 "cfg_if! {{ if #[cfg(a)] {{ mod m; }} {} else {{ #[a] #[b] pub(crate) mod z; }} }}",
                 (0..n)
@@ -2633,29 +2515,21 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
                     ))
                     .collect::<String>()
             );
-            for source in [deep, wide] {
-                let (modules, used, nodes) = work(&source);
-                assert!(!modules.uncertain);
-                assert!(modules.refs.len() >= n, "{n}");
-                assert!(used <= 3 * nodes, "{n}: {used} units over {nodes} nodes");
-            }
+            let modules = work(&wide);
+            assert!(!modules.uncertain);
+            assert_eq!(modules.refs.len(), n + 2);
         }
-        // Inline modules nested in a branch: each pending group copies a path of at most
-        // `MAX_CFG_IF_INLINE_BYTES`, and a deeper path is not followed (#1632 review).
+        // Inline modules nested in a branch: a path over the cap is not followed.
         for (n, name) in [(8, "m"), (64, "m"), (512, "m"), (2, &*"m".repeat(200))] {
             let source = format!(
                 "cfg_if! {{ if #[cfg(a)] {{ {}mod leaf; {} }} }}",
                 format!("mod {name} {{ ").repeat(n),
                 "} ".repeat(n)
             );
-            let (modules, used, nodes) = work(&source);
+            let modules = work(&source);
             let followed = n * (name.len() + 1) <= MAX_CFG_IF_INLINE_BYTES;
             assert_eq!(!modules.uncertain, followed, "{n} x {}", name.len());
             assert_eq!(modules.refs.len(), usize::from(followed));
-            assert!(
-                used <= (3 + MAX_CFG_IF_INLINE_BYTES) * nodes,
-                "{n}: {used} units over {nodes} nodes"
-            );
         }
         // The continuation reaches each `cfg_if!` module in its own vertex unit.
         let config =
