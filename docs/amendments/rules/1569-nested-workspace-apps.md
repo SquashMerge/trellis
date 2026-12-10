@@ -116,4 +116,4 @@ protect a layer. The tool description and the first limitation say that verdicts
 the rules file, the paths and the head's `Cargo.toml` files. That description is catalog
 text, so `toolVersion` becomes **55**, as [#1455](../mcp-readonly-pilot-contract/1455-catalog-budget.md)
 requires of any catalog change; `rulesForVersion` (`rules-for:v1`) and every schema are
-unchanged.
+unchanged except describe's `toolVersion` const.
