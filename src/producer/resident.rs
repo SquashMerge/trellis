@@ -70,6 +70,29 @@ pub fn has_delta_row(target: Target) -> bool {
     has_resident_row(target)
 }
 
+/// What separates a producer's name from a nested Cargo workspace root's session suffix
+/// (#1636). Producer names hold single `-` only.
+const SESSION_SEPARATOR: &str = "--";
+
+/// The resident session of `producer` for the nested Cargo workspace root whose directory
+/// digest is `root` (16 lowercase hex characters, #1636). Its entry, directory and build data
+/// are its own; its policy is the producer's.
+pub fn nested_session(producer: &str, root: &str) -> String {
+    format!("{producer}{SESSION_SEPARATOR}{root}")
+}
+
+/// The producer whose policy governs `session`: itself, or the producer of a nested session.
+pub fn policy_name(session: &str) -> &str {
+    session
+        .split_once(SESSION_SEPARATOR)
+        .map_or(session, |(producer, _)| producer)
+}
+
+/// Whether `session` is a nested Cargo workspace root's session (#1636).
+fn is_nested(session: &str) -> bool {
+    session.contains(SESSION_SEPARATOR)
+}
+
 /// The back-off after `failures` consecutive failures: 10 s × 2^(n−1), at most 30 min.
 pub fn backoff(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(16);
@@ -135,8 +158,11 @@ impl Default for ResidentPolicy {
 }
 
 impl ResidentPolicy {
+    /// The policy of `producer`, or of the producer a nested session belongs to (#1636).
     fn get(&self, producer: &str) -> &Retained {
-        self.producers.get(producer).unwrap_or(&self.fallback)
+        self.producers
+            .get(policy_name(producer))
+            .unwrap_or(&self.fallback)
     }
 }
 
@@ -275,6 +301,18 @@ pub struct AcquireRequest {
     /// The key of the build data the server took at start (#1419 A5): its `target/` is kept
     /// again under that key when it stops cleanly, its group proven empty.
     pub build_data: Option<String>,
+    /// A nested Cargo workspace root's session (#1636); `None` for a producer's own server.
+    pub nested: Option<NestedAcquire>,
+}
+
+/// How a nested root's session may be acquired (#1636).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NestedAcquire {
+    /// Start a server when the session has none; otherwise only a live one is lent.
+    pub start: bool,
+    /// The most nested sessions of the producer: starting one past it asks the least recently
+    /// used ready sibling to stop.
+    pub cap: usize,
 }
 
 /// Why no server was lent. The consumer falls back, for example to a batch run.
@@ -299,6 +337,8 @@ pub enum Refusal {
     /// The run's own state failed while it prepared a server that never started: its typed
     /// error line. No failure is counted.
     RunFailed(String),
+    /// A nested session that may not start has no server (#1636).
+    NotRunning,
 }
 
 impl Refusal {
@@ -314,6 +354,7 @@ impl Refusal {
             Self::NotReady => "resident: not ready".to_owned(),
             Self::Cancelled => "resident: cancelled".to_owned(),
             Self::RunFailed(line) => format!("resident: run failed ({line})"),
+            Self::NotRunning => "resident: not running".to_owned(),
         }
     }
 }
@@ -719,6 +760,7 @@ impl ResidentOwner {
             prepare,
             handshake,
             build_data,
+            nested,
         } = request;
         let mut launch = Some((prepare, handshake));
         let mut launched: Option<String> = None;
@@ -773,6 +815,9 @@ impl ResidentOwner {
             }
             match entry.server.as_mut() {
                 None => {
+                    if nested.is_some_and(|nested| !nested.start) {
+                        return Err(Refusal::NotRunning);
+                    }
                     if let Some((at, at_ms)) = entry.retry_at
                         && now < at
                     {
@@ -781,6 +826,12 @@ impl ResidentOwner {
                     if let Some(gate) = gated(&*core.deps.probes, battery_gate, load_gate) {
                         return Err(Refusal::Gated(gate.reason()));
                     }
+                    if let Some(nested) = nested
+                        && !make_room(&mut st, &producer, nested.cap)
+                    {
+                        return Err(Refusal::Busy);
+                    }
+                    let entry = st.entries.entry(producer.clone()).or_default();
                     let Some((prepare, handshake)) = launch.take() else {
                         return Err(Refusal::NotReady);
                     };
@@ -981,6 +1032,42 @@ struct Start<'a> {
     key: &'a str,
     deadline: Instant,
     cancel: &'a AtomicBool,
+}
+
+/// Make room for one more nested session of `session`'s producer (#1636): when `cap` sibling
+/// sessions hold a server that is not stopping, the least recently used ready one is asked to
+/// stop. `false` when every sibling is busy, so none can be stopped.
+fn make_room(st: &mut State, session: &str, cap: usize) -> bool {
+    let producer = policy_name(session);
+    let mut live = 0;
+    let mut oldest: Option<(Instant, String)> = None;
+    for (name, entry) in &st.entries {
+        if name == session || !is_nested(name) || policy_name(name) != producer {
+            continue;
+        }
+        let Some(server) = entry.server.as_ref().filter(|server| server.stop.is_none()) else {
+            continue;
+        };
+        live += 1;
+        if matches!(server.phase, Phase::Ready)
+            && oldest
+                .as_ref()
+                .is_none_or(|(used, _)| server.last_used < *used)
+        {
+            oldest = Some((server.last_used, name.clone()));
+        }
+    }
+    if live < cap {
+        return true;
+    }
+    let Some((_, name)) = oldest else {
+        return false;
+    };
+    if let Some(server) = st.entries.get_mut(&name).and_then(|e| e.server.as_mut()) {
+        server.stop = Some(StopReason::requested("stopped: nested session cap"));
+    }
+    st.bump();
+    true
 }
 
 /// Why a prepared start must not spawn: the owner closed, the producer is no longer retained,

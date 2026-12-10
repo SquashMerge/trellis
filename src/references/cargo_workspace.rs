@@ -182,6 +182,10 @@ pub(crate) struct NestedRoots {
     /// `workspace` key and are not a proved root. A fact about each file: none is named a
     /// root.
     pub unproved: Vec<(String, String)>,
+    /// The nested workspace roots that parse and are not disjoint from every other root, so
+    /// are refused (#1569): a subset of `unproved`, which the semantic producer reports by
+    /// this reason (#1636).
+    pub refused: Vec<(String, String)>,
 }
 
 /// The path of the manifest in `dir`.
@@ -1117,6 +1121,10 @@ impl Workspace {
             )? {
                 if !root.proved {
                     refused.insert(root.dir.to_owned());
+                    result
+                        .nested
+                        .refused
+                        .push((source_set.to_owned(), manifest_path(root.dir)));
                     continue;
                 }
                 let workspace = workspaces.len();
@@ -1477,6 +1485,102 @@ impl Workspace {
         }
         externs
     }
+}
+
+/// The nested Cargo workspace roots of one captured revision as the semantic producer plans
+/// them (#1636), each by its directory, in path order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NestedWorkspaceRoots {
+    /// The proved nested roots (#1569).
+    pub proved: Vec<String>,
+    /// The nested roots that parse and are refused for overlapping another root.
+    pub refused: Vec<String>,
+    /// The proved roots a `path` entry of a retained manifest outside them reaches: the
+    /// outer workspace's own analysis loads their crates.
+    pub reached: BTreeSet<String>,
+}
+
+/// The nested workspace roots of the retained `Cargo.toml` files `manifests` (path and bytes,
+/// `None` when unreadable), by the #1569 proof, bounded by `limit` units of work. Nothing is
+/// executed. A bound past `limit` is the typed `bounded_work` error.
+pub(crate) fn nested_workspace_roots(
+    manifests: &[(String, Option<Vec<u8>>)],
+    limit: usize,
+) -> Result<NestedWorkspaceRoots> {
+    let inputs: Vec<ManifestInput> = manifests
+        .iter()
+        .filter(|(path, _)| path == ROOT || path.ends_with("/Cargo.toml"))
+        .map(|(path, bytes)| ManifestInput {
+            source_set_id: String::new(),
+            native_revision_id: String::new(),
+            dependency_hash: String::new(),
+            path: path.clone(),
+            content_hash: None,
+            bytes: bytes.clone(),
+        })
+        .collect();
+    let mut work = Work::new(limit);
+    let mut check = || Ok(());
+    let workspace = Workspace::new(&inputs, &mut work, &mut check)?;
+    let dir = |path: &str| {
+        path.strip_suffix(ROOT)
+            .map(|dir| dir.trim_end_matches('/').to_owned())
+            .unwrap_or_default()
+    };
+    let nested = workspace.nested_roots();
+    let mut roots = NestedWorkspaceRoots {
+        proved: nested.proved.iter().map(|(_, path, _)| dir(path)).collect(),
+        refused: nested.refused.iter().map(|(_, path)| dir(path)).collect(),
+        reached: BTreeSet::new(),
+    };
+    roots.proved.sort();
+    roots.refused.sort();
+    // Every `path` a retained manifest outside a proved root names: its dependency tables, its
+    // `[workspace.dependencies]` and its `[patch.<source>]` tables.
+    for manifest in &inputs {
+        let Some(table) = parse(manifest, &mut work)? else {
+            continue;
+        };
+        let from = dir(&manifest.path);
+        let mut sections = declaration_tables(&table);
+        let workspace_dependencies = table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        sections.extend(workspace_dependencies.map(|deps| (String::new(), deps)));
+        let patches = table.get("patch").and_then(toml::Value::as_table);
+        sections.extend(
+            patches
+                .into_iter()
+                .flat_map(|patch| patch.values())
+                .filter_map(toml::Value::as_table)
+                .map(|deps| (String::new(), deps)),
+        );
+        for (_, entries) in sections {
+            for entry in entries.values() {
+                ensure!(
+                    work.charge(1),
+                    "bounded_work: nested workspace path dependencies"
+                );
+                let Some(target) = entry
+                    .as_table()
+                    .and_then(|entry| entry.get("path"))
+                    .and_then(toml::Value::as_str)
+                    .and_then(|path| join(&from, path))
+                else {
+                    continue;
+                };
+                for root in &roots.proved {
+                    let inside = |path: &str| path == root || path.starts_with(&format!("{root}/"));
+                    if inside(&target) && !inside(&from) {
+                        roots.reached.insert(root.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(roots)
 }
 
 #[cfg(test)]

@@ -395,6 +395,7 @@ fn request(key: &str) -> AcquireRequest {
         prepare: Box::new(|dir| Ok(spec(dir))),
         handshake: Box::new(ping),
         build_data: None,
+        nested: None,
     }
 }
 

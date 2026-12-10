@@ -1,0 +1,434 @@
+//! Nested Cargo workspace roots (#1636) end to end, against the test stub standing in for
+//! rust-analyzer (`TRELLIS_TEST_PRODUCER_NESTED=1`, Rust documents). The checkout has a root
+//! package, a proved nested workspace root `ws/`, and two overlapping nested roots `over/` and
+//! `over/inner/` that #1569 refuses. The stub's mode gives a nested root's run its own behavior
+//! through `nested`, keyed by a file only that root's worktree holds (`src/lib.rs`; the root
+//! package has `src/main.rs`). Automatic runs are ordered by the watcher and the run records,
+//! never by sleeping.
+#![cfg(feature = "test-support")]
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::{fs, path::Path, path::PathBuf};
+
+use crate::producer_resident_delta::{FAST, edit, ended, head_selection, requests};
+use crate::producer_run::{STUB, World, reply, stderr};
+use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
+use crate::support;
+
+const NESTED: (&str, &str) = ("TRELLIS_TEST_PRODUCER_NESTED", "1");
+const RUST: (&str, &str) = ("TRELLIS_TEST_PRODUCER_STUB_LANGUAGE", "rust");
+
+fn package(name: &str, workspace: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{workspace}")
+}
+
+fn checkout(root: &Path) {
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", &package("root", ""));
+    write("src/main.rs", "fn main() {}\n");
+    write("ws/Cargo.toml", &package("ws", "[workspace]\n"));
+    write("ws/src/lib.rs", "pub fn ws() {}\n");
+    write(
+        "over/Cargo.toml",
+        &package("over", "[workspace]\nmembers = [\"inner\"]\n"),
+    );
+    write("over/src/lib.rs", "pub fn over() {}\n");
+    write("over/inner/Cargo.toml", &package("inner", "[workspace]\n"));
+    write("over/inner/src/lib.rs", "pub fn inner() {}\n");
+}
+
+/// `checkout` with a second proved root `zz/`.
+fn two_roots(root: &Path) {
+    checkout(root);
+    fs::create_dir_all(root.join("zz/src")).unwrap();
+    fs::write(root.join("zz/Cargo.toml"), package("zz", "[workspace]\n")).unwrap();
+    fs::write(root.join("zz/src/lib.rs"), "pub fn zz() {}\n").unwrap();
+}
+
+fn world(extra: &[(&str, &str)], setup: impl FnOnce(&Path)) -> World {
+    let mut env = vec![NESTED, RUST];
+    env.extend_from_slice(extra);
+    World::with_setup(&[], &env, setup)
+}
+
+/// An artifact holding `paths`, each with its own definition `symbol`, under `name` in the stub
+/// directory.
+fn artifact(world: &World, name: &str, docs: &[(&str, &str)]) -> PathBuf {
+    let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
+    let specs: Vec<DocSpec> = docs
+        .iter()
+        .map(|(path, symbol)| {
+            DocSpec::new(path)
+                .occurrence(&[0, 0, 1], &[], symbol, 1)
+                .symbol(symbol, 17, &[])
+        })
+        .collect();
+    let bytes = edit_scip(&fixture.scip_bytes("rust", &specs), |index| {
+        index.metadata.as_mut().unwrap().project_root = String::new();
+    });
+    let path = world.stub_dir.path().join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// The root package's artifact, `variant` making its bytes differ between runs.
+fn root_artifact(world: &World, variant: u32) -> PathBuf {
+    artifact(
+        world,
+        &format!("root-{variant}.scip"),
+        &[("src/main.rs", &format!("pkg main{variant}()."))],
+    )
+}
+
+/// `ws/`'s artifact, in its own paths.
+fn ws_artifact(world: &World, variant: u32) -> PathBuf {
+    artifact(
+        world,
+        &format!("ws-{variant}.scip"),
+        &[("src/lib.rs", &format!("pkg ws{variant}()."))],
+    )
+}
+
+/// The selected coverage of every Rust document at the head, by path.
+fn coverage(world: &World) -> Vec<(String, String)> {
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut statement = db
+        .prepare(
+            "SELECT c.path,c.state FROM semantic_coverage c JOIN index_metadata m ON m.singleton=1 \
+             WHERE c.revision_id='pin:v1:'||m.index_generation||':'||m.index_revision \
+             AND c.language='rust' AND c.producer_id=?1 ORDER BY c.path",
+        )
+        .unwrap();
+    statement
+        .query_map([STUB], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn expected(states: &[(&str, &str)]) -> Vec<(String, String)> {
+    states
+        .iter()
+        .map(|(path, state)| ((*path).to_owned(), (*state).to_owned()))
+        .collect()
+}
+
+/// The manual run's reply, which must have imported.
+fn imported(world: &World) -> Value {
+    let output = world.run(&[]);
+    let run = reply(&output);
+    assert_eq!(run["outcome"], "imported", "{run} {}", stderr(&output));
+    run
+}
+
+fn nested_record(world: &World, run: &Value) -> Value {
+    world.record(run["runId"].as_str().unwrap())["nestedRoots"].clone()
+}
+
+fn marker_lines(world: &World) -> usize {
+    fs::read_to_string(&world.marker).map_or(0, |text| text.lines().count())
+}
+
+#[test]
+fn a_proved_nested_root_gets_evidence_and_a_refused_one_keeps_its_reason() {
+    let world = world(&[], checkout);
+    let ws = ws_artifact(&world, 0);
+    world.mode(json!({
+        "emit": root_artifact(&world, 0),
+        "nested": {"src/lib.rs": {"emit": ws}},
+    }));
+    let run = imported(&world);
+    assert_eq!(
+        coverage(&world),
+        expected(&[
+            ("over/inner/src/lib.rs", "failed"),
+            ("over/src/lib.rs", "failed"),
+            ("src/main.rs", "complete"),
+            ("ws/src/lib.rs", "complete"),
+        ])
+    );
+    let record = nested_record(&world, &run);
+    assert_eq!(record["roots"].as_array().unwrap().len(), 1, "{record}");
+    let root = &record["roots"][0];
+    assert_eq!(
+        (
+            &root["path"],
+            &root["outcome"],
+            &root["via"],
+            &root["documents"]
+        ),
+        (
+            &json!("ws"),
+            &json!("emitted"),
+            &json!("oneShot"),
+            &json!(1)
+        ),
+        "{record}"
+    );
+    assert_eq!(
+        record["skipped"],
+        json!([
+            {"path": "over", "reason": "refused"},
+            {"path": "over/inner", "reason": "refused"},
+        ])
+    );
+    // The root package's producer and the nested root's each ran once.
+    assert_eq!(marker_lines(&world), 2);
+
+    // Unchanged, the root's output comes from the cache: no nested producer runs.
+    world.mode(json!({
+        "emit": root_artifact(&world, 1),
+        "nested": {"src/lib.rs": {"exit": 9}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    assert_eq!(record["roots"][0]["via"], "cache", "{record}");
+    assert_eq!(marker_lines(&world), 3);
+    assert_eq!(
+        coverage(&world)[3],
+        ("ws/src/lib.rs".into(), "complete".into())
+    );
+}
+
+#[test]
+fn roots_past_the_cap_keep_their_state_with_a_typed_note() {
+    let world = world(&[("TRELLIS_TEST_PRODUCER_NESTED_CAP", "1")], two_roots);
+    world.mode(json!({
+        "emit": root_artifact(&world, 0),
+        "nested": {"src/lib.rs": {"emit": ws_artifact(&world, 0)}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    assert_eq!(record["roots"].as_array().unwrap().len(), 1, "{record}");
+    assert_eq!(record["roots"][0]["path"], "ws");
+    assert!(
+        record["skipped"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"path": "zz", "reason": "capped"})),
+        "{record}"
+    );
+    let states = coverage(&world);
+    assert!(states.contains(&("ws/src/lib.rs".into(), "complete".into())));
+    assert!(states.contains(&("zz/src/lib.rs".into(), "failed".into())));
+}
+
+#[test]
+fn a_failed_nested_root_never_fails_the_root_workspace() {
+    let world = world(&[], checkout);
+    world.mode(json!({
+        "emit": root_artifact(&world, 0),
+        "nested": {"src/lib.rs": {"exit": 3}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    let root = &record["roots"][0];
+    assert_eq!(root["outcome"], "failed", "{record}");
+    assert!(
+        root["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("producer_failed"),
+        "{record}"
+    );
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "failed".into())));
+}
+
+#[test]
+fn a_nested_artifact_the_import_refuses_is_dropped_and_the_root_still_publishes() {
+    let world = world(&[], checkout);
+    // A document whose occurrence range has two values: a malformed artifact.
+    let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
+    let bad = edit_scip(
+        &fixture.scip_bytes(
+            "rust",
+            &[DocSpec::new("src/lib.rs").occurrence(&[0, 0], &[], "pkg ws().", 1)],
+        ),
+        |index| index.metadata.as_mut().unwrap().project_root = String::new(),
+    );
+    let bad_path = world.stub_dir.path().join("bad.scip");
+    fs::write(&bad_path, bad).unwrap();
+    world.mode(json!({
+        "emit": root_artifact(&world, 0),
+        "nested": {"src/lib.rs": {"emit": bad_path}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    let root = &record["roots"][0];
+    assert_eq!(root["outcome"], "failed", "{record}");
+    assert!(
+        root["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("import_refused"),
+        "{record}"
+    );
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "failed".into())));
+}
+
+// --- Incremental runs ---
+
+/// A daemon whose stub speaks rust-analyzer's driver protocol (#1419), with nested roots on.
+fn resident_world() -> World {
+    let (name, value) = support::auto_intervals(FAST.0, FAST.1, FAST.2);
+    let driver = support::stub_path().display().to_string();
+    let env = [
+        NESTED,
+        RUST,
+        (trellis::testing::NATIVE_WATCHER_ENV, "on"),
+        (name.as_str(), value.as_str()),
+        ("TRELLIS_TEST_RESIDENT_DRIVER", "rust"),
+        ("TRELLIS_TEST_RA_DRIVER", driver.as_str()),
+    ];
+    World::with_setup(&[], &env, checkout)
+}
+
+fn root_log(world: &World) -> PathBuf {
+    crate::producer_resident_delta::log(world)
+}
+
+fn nested_log(world: &World) -> PathBuf {
+    world.stub_dir.path().join("nested-driver.log")
+}
+
+fn nested_requests(world: &World) -> Vec<Value> {
+    fs::read_to_string(nested_log(world))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The stub's behavior: the root package's batch command and server emit `root`, its server
+/// answers a delta with `delta`; `ws/`'s one-shot and session emit `ws`.
+fn resident_mode(world: &World, root: &Path, delta: Value, ws: &Path) {
+    world.mode(json!({
+        "emit": root,
+        "driver": {"log": root_log(world), "full": {"emit": root}, "delta": delta},
+        "nested": {"src/lib.rs": {
+            "emit": ws,
+            "driver": {"log": nested_log(world), "full": {"emit": ws}},
+        }},
+    }));
+}
+
+/// Approve with one manual run, opt in with a resident server, and let the first automatic
+/// run (a full emission of the root server, `ws/` from the cache) end.
+fn opted_in(world: &World) {
+    let ws = ws_artifact(world, 0);
+    resident_mode(world, &root_artifact(world, 0), json!({}), &ws);
+    imported(world);
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    let root = artifact(world, "root-first.scip", &[("src/main.rs", "pkg first().")]);
+    resident_mode(world, &root, json!({}), &ws);
+    edit(
+        world,
+        "src/main.rs",
+        "fn main() { first(); }\nfn first() {}\n",
+    );
+    let records = ended(world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: full (first use)");
+    assert_eq!(records[0]["nestedRoots"]["roots"][0]["via"], "cache");
+}
+
+#[test]
+fn an_edit_in_a_nested_root_reemits_only_that_root_through_its_session() {
+    let world = resident_world();
+    opted_in(&world);
+    let (base, _, _) = head_selection(&world);
+    let root_requests = requests(&world).len();
+
+    let edited = ws_artifact(&world, 1);
+    resident_mode(&world, &root_artifact(&world, 9), json!({}), &edited);
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { helper(); }\nfn helper() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(record["resident"], "resident: delta (nested roots only)");
+    assert_eq!(record["nestedRoots"]["rootEmitted"], false, "{record}");
+    assert_eq!(
+        record["nestedRoots"]["roots"][0]["via"], "session",
+        "{record}"
+    );
+    // The root package's server was not asked anything; ws's session emitted in full.
+    assert_eq!(requests(&world).len(), root_requests);
+    let nested = nested_requests(&world);
+    assert_eq!(nested.len(), 1, "{nested:?}");
+    assert_eq!(nested[0]["op"], "full");
+    // A delta on the same base: the root package's documents are inherited.
+    let (_, delta_base, deltas) = head_selection(&world);
+    assert_eq!((delta_base, deltas), (Some(base), 1));
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+#[test]
+fn an_edit_in_the_root_workspace_leaves_nested_roots_alone() {
+    let world = resident_world();
+    opted_in(&world);
+    let marker = marker_lines(&world);
+
+    let path = "src/main.rs";
+    let delta = artifact(&world, "root-delta.scip", &[(path, "pkg second().")]);
+    resident_mode(
+        &world,
+        &root_artifact(&world, 9),
+        json!({"emit": delta, "reemitted": [path]}),
+        &ws_artifact(&world, 0),
+    );
+    edit(&world, path, "fn main() { second(); }\nfn second() {}\n");
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(record["resident"], "resident: delta");
+    assert_eq!(
+        record["nestedRoots"]["roots"][0]["outcome"], "inherited",
+        "{record}"
+    );
+    let last = requests(&world).pop().unwrap();
+    assert_eq!(last["op"], "delta");
+    assert_eq!(last["changed"], json!([path]));
+    // No nested session or producer ran.
+    assert!(nested_requests(&world).is_empty());
+    assert_eq!(marker_lines(&world), marker);
+}
+
+#[test]
+fn a_manifest_change_under_a_nested_root_replans_that_root() {
+    let world = resident_world();
+    opted_in(&world);
+    let before = world.record(ended(&world, 1)[0]["runId"].as_str().unwrap())["nestedRoots"]
+        ["roots"][0]["key"]
+        .clone();
+
+    let ws = ws_artifact(&world, 2);
+    resident_mode(&world, &root_artifact(&world, 9), json!({}), &ws);
+    let manifest = format!("{}description = \"edited\"\n", package("ws", "")) + "[workspace]\n";
+    edit(&world, "ws/Cargo.toml", &manifest);
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    // A manifest is part of the revision's config, so the batch is full; the root package's
+    // server was not restarted for an input it never loaded.
+    assert_eq!(record["resident"], "resident: full (base components)");
+    let root = &record["nestedRoots"]["roots"][0];
+    assert_eq!(root["outcome"], "emitted", "{record}");
+    assert_ne!(root["key"], before);
+    assert_ne!(root["via"], "cache", "{record}");
+    assert!(coverage(&world).contains(&("ws/src/lib.rs".into(), "complete".into())));
+}

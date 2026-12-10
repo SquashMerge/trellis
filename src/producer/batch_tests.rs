@@ -316,6 +316,7 @@ mod with_store {
                     generation: batch::pickup_generation(ID),
                     snapshot: false,
                     delta: None,
+                    nested: None,
                 },
             )
         })?;
@@ -472,6 +473,7 @@ mod with_store {
                         generation: batch::pickup_generation(ID),
                         snapshot: false,
                         delta: None,
+                        nested: None,
                     },
                 )
             })
@@ -513,6 +515,7 @@ mod with_store {
                     generation: batch::pickup_generation(ID),
                     snapshot: false,
                     delta: None,
+                    nested: None,
                 },
             )
         })?;
@@ -704,6 +707,7 @@ mod with_store {
                         generation: batch::pickup_generation(ID),
                         snapshot: false,
                         delta: None,
+                        nested: None,
                     },
                 )
             })
@@ -759,6 +763,7 @@ mod with_store {
                         generation: batch::pickup_generation(ID),
                         snapshot: false,
                         delta: None,
+                        nested: None,
                     },
                 );
                 Ok(error.map(|written| written.build_output_omitted))

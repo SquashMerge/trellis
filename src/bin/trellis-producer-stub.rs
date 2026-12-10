@@ -23,6 +23,10 @@
 //!   exits; end of input exits 0, as every resident row must;
 //! - then one of `sleep` (forever), `abort`, or `exit` (code, default 0).
 //!
+//! `nested`, an object from a path to a mode object, stands in for a nested Cargo workspace
+//! root's run (#1636): when the working directory holds that path, the object's keys replace
+//! the mode's own, in batch and driver mode alike.
+//!
 //! With `--resident-driver <path> --driver-sha256 <hex>` the stub is a resident driver (#1417):
 //! it answers the NDJSON protocol of `src/producer/resident_use.rs`, re-reading its mode file's
 //! `driver` object for every request:
@@ -103,6 +107,7 @@ fn main() {
     }
     let mode: Value = mode_file
         .map(|path| serde_json::from_slice(&fs::read(path).expect("mode file")).expect("mode"))
+        .map(scoped)
         .unwrap_or_else(|| json!({}));
     let output = args
         .iter()
@@ -243,12 +248,31 @@ fn serve() -> ! {
     std::process::exit(0);
 }
 
+/// `mode` with the keys of each `nested` entry whose path the working directory holds.
+fn scoped(mut mode: Value) -> Value {
+    let Some(nested) = mode.get("nested").and_then(Value::as_object).cloned() else {
+        return mode;
+    };
+    let object = mode.as_object_mut().expect("mode object");
+    object.remove("nested");
+    for (path, entry) in nested {
+        if Path::new(&path).exists()
+            && let Some(entry) = entry.as_object()
+        {
+            for (key, value) in entry {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    mode
+}
+
 /// The `driver` object of the mode file, read now.
 fn driver_mode(mode_file: Option<&str>) -> Value {
     mode_file
         .and_then(|path| fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|mode| mode["driver"].clone())
+        .map(|mode| scoped(mode)["driver"].clone())
         .unwrap_or(Value::Null)
 }
 

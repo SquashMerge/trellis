@@ -43,6 +43,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "run_nested.rs"]
+mod nested_run;
+
 /// How long a manual run waits for a preempted automatic run to release the slot (#660).
 pub const PREEMPT_WAIT: Duration = Duration::from_secs(30);
 /// A run in the checkout (#1528) whose checkout no longer held the captured tree when the
@@ -452,6 +455,8 @@ struct Run<'a> {
     active: &'a Arc<ActiveRun>,
     dir: PathBuf,
     recorder: Recorder<'a>,
+    /// The revision's nested Cargo workspace roots, for a producer that analyses them (#1636).
+    nested: Option<super::nested::Plan>,
 }
 
 /// What a producer phase handed to batch writing.
@@ -463,6 +468,8 @@ struct Produced {
     /// The artifact came from this resident driver: its entry joins `generation.runtime`.
     driver: Option<resident_use::Driver>,
     delta: Option<batch::DeltaSpec>,
+    /// The nested roots' output, appended to the artifact (#1636).
+    nested: Option<nested_run::NestedOutput>,
 }
 
 /// How a resident attempt ended.
@@ -725,6 +732,9 @@ impl Run<'_> {
         if self.cancelled() {
             return Ok(self.cancel_finish(None));
         }
+        if let Err(error) = self.plan_nested() {
+            return Ok(self.finish_from_error(&error, None));
+        }
         // An automatic run of a producer with a resident row uses its server when the
         // configuration keeps one (#1420, #1417), and falls back to the batch command when the
         // server refuses or a use fails (owner ruling 7).
@@ -748,9 +758,22 @@ impl Run<'_> {
                 // #1508).
                 Some(note.to_owned())
             } else if let Ok(driver) = driver {
+                // A nested-only step leaves the root workspace's server alone (#1636).
+                match self.nested_only(owner, &driver) {
+                    Ok(Some(produced)) => return self.publish(produced),
+                    Ok(None) => {}
+                    Err(error) => return Ok(self.finish_from_error(&error, None)),
+                }
                 match self.use_resident(owner, &driver) {
                     Used::Produced(used) => {
-                        let (produced, lease) = *used;
+                        let (mut produced, lease) = *used;
+                        if let Err(error) =
+                            self.attach_nested(&mut produced, Some((owner, &driver)))
+                        {
+                            let line = typed_code(&error).1;
+                            self.settle_lease(lease, &Err(anyhow::anyhow!("{line}")));
+                            return Ok(self.finish_from_error(&error, None));
+                        }
                         let published = self.publish(produced);
                         self.settle_lease(lease, &published);
                         return published;
@@ -1009,12 +1032,17 @@ impl Run<'_> {
         };
         #[cfg(not(feature = "test-support"))]
         let delta = None;
-        self.publish(Produced {
+        let mut produced = Produced {
             diagnostics: Some(diagnostics),
             frozen,
             driver: None,
             delta,
-        })
+            nested: None,
+        };
+        if let Err(error) = self.attach_nested(&mut produced, None) {
+            return Ok(self.finish_from_error(&error, produced.diagnostics.as_ref()));
+        }
+        self.publish(produced)
     }
 
     /// `None` while `workspace` still holds the captured tree `binding`; otherwise the run
@@ -1209,6 +1237,7 @@ impl Run<'_> {
             prepare,
             handshake: resident_use::handshake(driver, prepared.pin.version.clone()),
             build_data: plan::build_data_key(prepared),
+            nested: None,
         };
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
             Ok(lease) => lease,
@@ -1394,6 +1423,33 @@ impl Run<'_> {
                 Err(error) => return Err(error),
             }
         };
+        // The nested roots' documents and inputs belong to their own analyses (#1636): the root
+        // workspace's driver gets their documents among `others`, where only an input of its own
+        // build scripts asks for a reload, and their inputs never restart it.
+        let mut synced = synced;
+        if let Some(plan) = self.nested.as_ref().filter(|plan| !plan.roots.is_empty()) {
+            for list in [&mut synced.changed, &mut synced.added, &mut synced.deleted] {
+                let (moved, kept): (Vec<String>, Vec<String>) = std::mem::take(list)
+                    .into_iter()
+                    .partition(|path| plan.owner(path).is_some());
+                *list = kept;
+                synced.others.extend(moved);
+            }
+            synced.others.sort();
+            let outside = |inputs: &std::collections::BTreeMap<String, String>| {
+                inputs
+                    .iter()
+                    .filter(|(path, _)| {
+                        !path
+                            .strip_prefix("worktree/")
+                            .is_some_and(|path| plan.owner(path).is_some())
+                    })
+                    .map(|(path, sha)| (path.clone(), sha.clone()))
+                    .collect::<Vec<_>>()
+            };
+            synced.inputs_changed = synced.inputs_changed
+                && outside(&previous.inputs) != outside(&synced.manifest.inputs);
+        }
         // A native driver loaded the old manifests, lockfiles, configs and settings: a new
         // server loads these (#1419 Q7, #1508). scip-java's Gradle daemon was started for the
         // old build logic, and its package table read the old dependencies: a new server runs a
@@ -1650,6 +1706,7 @@ impl Run<'_> {
             frozen: false,
             driver: Some(driver.clone()),
             delta,
+            nested: None,
         })))
     }
 
@@ -1721,19 +1778,65 @@ impl Run<'_> {
         }
     }
 
-    /// Write the batch of what the producer phase produced, and import it.
-    fn publish(&mut self, produced: Produced) -> Result<Finish> {
+    /// Write the batch of what the producer phase produced, and import it. An import that
+    /// refuses a batch carrying nested roots' documents is retried once without them (#1636),
+    /// so a nested root never fails the root workspace's evidence.
+    fn publish(&mut self, mut produced: Produced) -> Result<Finish> {
+        let finish = self.publish_once(&produced)?;
+        let refused = finish.state != RunState::Done
+            && !self.cancelled()
+            && finish.import.as_ref().is_some_and(|imported| {
+                !matches!(
+                    imported.error_class(),
+                    Some(
+                        "stale_basis"
+                            | ROOT_CHANGED
+                            | "storage_busy"
+                            | "rebuild_in_progress"
+                            | "index_not_ready"
+                            | "cancelled"
+                    )
+                )
+            });
+        let Some(nested) = produced
+            .nested
+            .as_ref()
+            .filter(|nested| refused && nested.carries() && !nested.part.alone)
+        else {
+            return Ok(finish);
+        };
+        let code = finish.error_code.clone().unwrap_or_default();
+        let _ = writeln_stderr(&format!(
+            "producer run {}: import refused the nested roots' documents ({code}); retrying without them",
+            self.active.run_id
+        ));
+        let class = code.split(':').next().unwrap_or(&code).to_owned();
+        produced.nested = Some(nested.without_documents(&format!("import_refused ({class})")));
+        for name in ["batch", "snapshot"] {
+            let path = self.dir.join(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_dir_all(&path)
+                    .with_context(|| format!("producer_failed: nested retry cleanup of {name}"))?;
+            }
+        }
+        self.publish_once(&produced)
+    }
+
+    fn publish_once(&mut self, produced: &Produced) -> Result<Finish> {
         let store = self.ctx.store;
         let prepared = self.prepared;
         let row = prepared.row;
         let run_id = self.active.run_id.clone();
         let revision = self.active.source_revision.clone();
-        let Produced {
-            diagnostics,
-            frozen,
-            driver,
-            delta,
-        } = produced;
+        let diagnostics = produced.diagnostics.clone();
+        let frozen = produced.frozen;
+        let driver = &produced.driver;
+        let delta = produced.delta.clone();
+        if let Some(nested) = &produced.nested {
+            let record = nested.record.clone();
+            self.recorder
+                .update(|run| run.nested_roots = Some(record))?;
+        }
         let with = |finish: Finish| match &diagnostics {
             Some(diagnostics) => finish.with(diagnostics),
             None => finish,
@@ -1768,6 +1871,7 @@ impl Run<'_> {
                     generation,
                     snapshot: frozen,
                     delta,
+                    nested: produced.nested.as_ref().map(|nested| &nested.part),
                 },
             )
         });
@@ -2097,6 +2201,7 @@ impl ProducerOwner {
             resident: None,
             coverage: None,
             build_output_omitted: None,
+            nested_roots: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
         // activation) never takes it for a crash leftover (#1239).
@@ -2120,6 +2225,7 @@ impl ProducerOwner {
                 state: &state,
                 record,
             },
+            nested: None,
         };
         let finish = match run.execute() {
             Ok(finish) => finish,
