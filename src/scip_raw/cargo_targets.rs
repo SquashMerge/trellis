@@ -63,6 +63,10 @@ pub struct CargoTargetsBuilder {
     files: BTreeMap<String, FileModules>,
     /// Module-level `cfg_if!` invocations whose branches are still to be read (#1614).
     jobs: Vec<CfgIfJob>,
+    /// The heap the queued jobs hold, as [`queue_cost`] charges it (#1614).
+    queued: usize,
+    /// The most bytes the queue may hold: [`MAX_CFG_IF_QUEUED_BYTES`], lowered by tests.
+    queue_cap: usize,
 }
 
 /// Reads again the bytes of a document whose `cfg_if!` branches
@@ -121,6 +125,8 @@ impl CargoTargetsBuilder {
             manifests,
             files: BTreeMap::new(),
             jobs: Vec::new(),
+            queued: 0,
+            queue_cap: MAX_CFG_IF_QUEUED_BYTES,
         }
     }
 
@@ -143,9 +149,21 @@ impl CargoTargetsBuilder {
         let modules = (!unread)
             .then(|| module_refs(source, &mut CfgIf::Defer(&mut deferred)))
             .flatten();
-        let queued = modules.is_some() && !deferred.is_empty();
-        if queued {
-            self.jobs.extend(cfg_if_jobs(path, deferred));
+        let mut modules = modules;
+        let mut queued = false;
+        if let Some(modules) = modules.as_mut()
+            && !deferred.is_empty()
+        {
+            let jobs = cfg_if_jobs(path, deferred);
+            let cost = queue_cost(&jobs);
+            if self.queued + cost <= self.queue_cap {
+                self.queued += cost;
+                self.jobs.extend(jobs);
+                queued = true;
+            } else if jobs.iter().any(|job| job.fallback) {
+                // The queue is full: this document's invocations keep the limit.
+                modules.uncertain = true;
+            }
         }
         self.insert(path, modules, unread);
         queued
@@ -203,19 +221,28 @@ impl CargoTargetsBuilder {
     /// The bytes the `cfg_if!` queue owns (#1614): paths, inline module names and module
     /// references, never the documents' bytes.
     fn queued_bytes(&self) -> usize {
-        self.jobs
-            .iter()
-            .map(|job| {
-                job.path.len()
-                    + job
-                        .pending
-                        .iter()
-                        .map(|branch| {
-                            std::mem::size_of::<CfgIfBranch>() + inline_bytes(&branch.inline)
-                        })
-                        .sum::<usize>()
-            })
-            .sum()
+        self.queued
+    }
+
+    /// The queue's heap measured independently of [`queue_cost`]: the job slots, each job's
+    /// branch and reference lists, and every distinct shared allocation once.
+    fn measured_queue_heap(&self) -> usize {
+        let arc = 2 * std::mem::size_of::<usize>();
+        let mut shared = BTreeSet::new();
+        let mut heap = self.jobs.capacity() * std::mem::size_of::<CfgIfJob>();
+        for job in &self.jobs {
+            heap += job.pending.capacity() * std::mem::size_of::<CfgIfBranch>()
+                + job.refs.capacity() * std::mem::size_of::<ModRef>();
+            if shared.insert(job.path.as_ptr() as usize) {
+                heap += arc + job.path.len();
+            }
+            for branch in &job.pending {
+                if shared.insert(branch.inline.as_ptr() as usize) {
+                    heap += arc + branch.inline.len();
+                }
+            }
+        }
+        heap
     }
 
     /// Original implementation retained only for equivalence tests.
@@ -1514,7 +1541,9 @@ struct DeferredCfgIf {
 struct CfgIfBranch {
     start: usize,
     end: usize,
-    inline: Vec<String>,
+    /// The inline module names joined by `/`, one allocation an invocation shared by its
+    /// branches; at most [`MAX_CFG_IF_INLINE_BYTES`].
+    inline: std::sync::Arc<str>,
     depth: usize,
 }
 
@@ -1522,7 +1551,8 @@ struct CfgIfBranch {
 /// its branches, nested ones included, are followed, or none is. It holds byte ranges, not
 /// the document's bytes, which are read again for each branch.
 struct CfgIfJob {
-    path: String,
+    /// The document's path, one allocation a document shared by its jobs.
+    path: std::sync::Arc<str>,
     pending: Vec<CfgIfBranch>,
     /// Branches queued so far, nested ones included: at most [`MAX_CFG_IF_BRANCHES`].
     branches: usize,
@@ -1530,14 +1560,44 @@ struct CfgIfJob {
     fallback: bool,
 }
 
+/// The most heap the `cfg_if!` queue may hold across a revision's documents (#1614): 16 MiB,
+/// well inside #394's live budget. A document with at most [`MAX_CFG_IF_INVOCATIONS`] of at
+/// most [`MAX_CFG_IF_BRANCHES`] branches under a path of at most [`MAX_CFG_IF_INLINE_BYTES`]
+/// queues about 17 KiB; once the queue is full, later documents' invocations keep the limit,
+/// in the canonical document order every admission path shares.
+const MAX_CFG_IF_QUEUED_BYTES: usize = 16 << 20;
+
+/// The heap a document's jobs hold, charged generously: each job's slot four times (the
+/// queue's growth and its minimum capacity), its branch list, its shared inline path once, and
+/// the document's path once.
+fn queue_cost(jobs: &[CfgIfJob]) -> usize {
+    let arc = 2 * std::mem::size_of::<usize>();
+    jobs.first().map_or(0, |job| arc + job.path.len())
+        + jobs
+            .iter()
+            .map(|job| {
+                4 * std::mem::size_of::<CfgIfJob>()
+                    + job.pending.capacity() * std::mem::size_of::<CfgIfBranch>()
+                    + job
+                        .pending
+                        .first()
+                        .map_or(0, |branch| arc + branch.inline.len())
+            })
+            .sum::<usize>()
+}
+
 /// The jobs of a document's queued `cfg_if!` invocations.
 fn cfg_if_jobs(path: &str, deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
+    let path: std::sync::Arc<str> = path.into();
     deferred
         .into_iter()
-        .map(|invocation| CfgIfJob {
-            path: path.to_owned(),
+        .map(|mut invocation| CfgIfJob {
+            path: path.clone(),
             branches: invocation.branches.len(),
-            pending: invocation.branches,
+            pending: {
+                invocation.branches.shrink_to_fit();
+                invocation.branches
+            },
             refs: Vec::new(),
             fallback: invocation.fallback,
         })
@@ -1551,12 +1611,14 @@ fn cfg_if_jobs(path: &str, deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
 #[derive(Default)]
 struct CfgIfExpansion {
     jobs: Vec<CfgIfJob>,
-    document: Option<(String, Vec<u8>)>,
+    document: Option<(std::sync::Arc<str>, Vec<u8>)>,
 }
 
-/// Reads one pending `cfg_if!` branch: one reparse of at most [`MAX_CFG_IF_BRANCH_BYTES`],
-/// sliced from the current document's buffer (Decision 0009). A finished job's modules join
-/// its document; a declined one leaves the conservative limit. `false` once no job is left.
+/// One expansion advance (Decision 0009): either loading the current job's document through
+/// the caller's authenticated `source` read (one document of at most the per-source cap, the
+/// unit a Sources step pays), or one reparse of at most [`MAX_CFG_IF_BRANCH_BYTES`] sliced
+/// from that buffer, never both. A finished job's modules join its document; a declined one
+/// leaves the conservative limit. `false` once no job is left.
 fn expand_step(
     expansion: &mut CfgIfExpansion,
     files: &mut BTreeMap<String, FileModules>,
@@ -1568,15 +1630,18 @@ fn expand_step(
         return Ok(false);
     };
     let mut ended = None;
+    let loaded = expansion
+        .document
+        .as_ref()
+        .is_some_and(|(path, _)| *path == job.path);
+    if !loaded && !job.pending.is_empty() {
+        #[cfg(test)]
+        CFG_IF_LOADS.with(|count| count.set(count.get() + 1));
+        expansion.document = Some((job.path.clone(), source(&job.path)?));
+        return Ok(true);
+    }
     match job.pending.pop() {
         Some(branch) => {
-            if expansion
-                .document
-                .as_ref()
-                .is_none_or(|(path, _)| *path != job.path)
-            {
-                expansion.document = Some((job.path.clone(), source(&job.path)?));
-            }
             let (_, bytes) = expansion.document.as_ref().expect("the job's document");
             match read_branch(bytes, &branch) {
                 Some((refs, nested)) if job.branches + nested.len() <= MAX_CFG_IF_BRANCHES => {
@@ -1592,7 +1657,7 @@ fn expand_step(
     }
     if let Some(followed) = ended {
         let job = jobs.pop().expect("a current job");
-        if let Some(file) = files.get_mut(&job.path) {
+        if let Some(file) = files.get_mut(&*job.path) {
             if followed {
                 file.refs.extend(job.refs);
             } else if job.fallback {
@@ -2038,6 +2103,8 @@ fn cfg_if_branches(
     if bodies.len() > MAX_CFG_IF_BRANCHES {
         return None;
     }
+    let shared: std::sync::Arc<str> = inline.join("/").into();
+    cfg_if_work(shared.len());
     let mut branches = Vec::new();
     for body in bodies {
         let (open, close) = (body.child(0)?, body.child(body.child_count() - 1)?);
@@ -2045,11 +2112,10 @@ fn cfg_if_branches(
         if close.start_byte() - open.end_byte() > MAX_CFG_IF_BRANCH_BYTES {
             return None;
         }
-        cfg_if_work(inline_bytes(inline));
         branches.push(CfgIfBranch {
             start: open.end_byte(),
             end: close.start_byte(),
-            inline: inline.to_vec(),
+            inline: shared.clone(),
             depth,
         });
     }
@@ -2062,6 +2128,7 @@ fn cfg_if_branches(
 thread_local! {
     static CFG_IF_REPARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CFG_IF_REPARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CFG_IF_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reparses one `cfg_if!` branch of `source` on its own, within the parse-work bound, and
@@ -2084,11 +2151,17 @@ fn read_branch(source: &[u8], branch: &CfgIfBranch) -> Option<(Vec<ModRef>, Vec<
     if tree.root_node().has_error() || mentions_include(tree.root_node(), &branch_text) {
         return None;
     }
+    let inline: Vec<String> = branch
+        .inline
+        .split('/')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
     let mut nested = Vec::new();
     let modules = item_refs(
         tree.root_node(),
         text.as_bytes(),
-        Some((branch.depth, &branch.inline)),
+        Some((branch.depth, &inline)),
         &mut CfgIf::Defer(&mut nested),
     );
     if modules.uncertain {
@@ -3484,6 +3557,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
                 );
                 assert!(builder.add_document(&format!("src/m{document}.rs"), source.as_bytes()));
                 peak = peak.max(builder.queued_bytes());
+                assert!(builder.queued_bytes() >= builder.measured_queue_heap());
             }
             peaks.push(peak);
         }
@@ -3492,7 +3566,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             "queued bytes don't depend on document size"
         );
         assert!(
-            peaks[1] < 64 * 256,
+            peaks[1] < 64 * 512,
             "{} bytes queued for 64 documents",
             peaks[1]
         );
@@ -3577,6 +3651,48 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         }
     }
 
+    /// #1632 hold: Prime's shape, 16 invocations of 16 branches under 120 one-byte inline
+    /// module names, shares each inline path and the document path instead of cloning them per
+    /// branch; the charged queue bytes cover the measured heap and stay near 20 KiB a document,
+    /// and once the queue's cap is reached later documents keep the limit.
+    #[test]
+    fn the_cfg_if_queue_charges_its_heap_and_declines_past_its_cap() {
+        let document = |index: usize| {
+            let mut text = "mod m { ".repeat(120);
+            for invocation in 0..MAX_CFG_IF_INVOCATIONS {
+                text.push_str(&format!(
+                    "cfg_if! {{ if #[cfg(d{index}i{invocation}b0)] {{ mod a; }}"
+                ));
+                for branch in 1..MAX_CFG_IF_BRANCHES {
+                    text.push_str(&format!(" else if #[cfg(b{branch})] {{ mod a; }}"));
+                }
+                text.push_str(" }\n");
+            }
+            text + &"} ".repeat(120)
+        };
+        let config =
+            vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
+        let mut builder = CargoTargetsBuilder::from_native_config(&config);
+        assert!(builder.add_document("src/m0.rs", document(0).as_bytes()));
+        let one = builder.queued_bytes();
+        assert!(
+            one >= builder.measured_queue_heap(),
+            "{one} charged under the heap"
+        );
+        assert!(one < 32 * 1024, "{one} bytes queued for one document");
+        // A cap of three documents: the fourth and later keep the limit, never queued.
+        let mut builder = CargoTargetsBuilder::from_native_config(&config);
+        builder.queue_cap = 3 * one;
+        for index in 0..6 {
+            let path = format!("src/m{index}.rs");
+            let queued = builder.add_document(&path, document(index).as_bytes());
+            assert_eq!(queued, index < 3, "{path}");
+            assert_eq!(builder.files[&path].uncertain, index >= 3, "{path}");
+            assert!(builder.queued_bytes() <= builder.queue_cap);
+            assert!(builder.queued_bytes() >= builder.measured_queue_heap());
+        }
+    }
+
     /// #1632 hold: a cfg value is checked as rustc reads a `str` literal. The two readers
     /// agree with each other and with this fixed table.
     #[test]
@@ -3646,8 +3762,9 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         assert!(builder.add_document("src/lib.rs", source.as_bytes()));
         assert_eq!(reparses(), before, "adding a document reparses no branch");
         // The queue keeps the branch's location, not the document's bytes.
+        assert!(builder.queued_bytes() >= builder.measured_queue_heap());
         assert!(
-            builder.queued_bytes() < 256,
+            builder.queued_bytes() < 512,
             "{} bytes queued",
             builder.queued_bytes()
         );
@@ -3660,6 +3777,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         let targets = loop {
             let before = reparses();
             let bytes_before = reparsed_bytes();
+            let reads_before = reads;
             let done = cursor
                 .advance(&mut |path: &str| {
                     // The queue holds no source: the document is read again, once.
@@ -3670,6 +3788,11 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
                 .unwrap();
             let taken = reparses() - before;
             assert!(taken <= 1, "{taken} reparses in one advance");
+            // Loading the document is an advance of its own, never with a reparse.
+            assert!(
+                reads - reads_before + taken <= 1,
+                "a document load and a reparse share an advance"
+            );
             let bytes = reparsed_bytes() - bytes_before;
             assert!(
                 bytes <= MAX_CFG_IF_BRANCH_BYTES,

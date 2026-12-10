@@ -727,9 +727,11 @@ impl NativeSource for ReaderSource<'_, '_> {
     }
 }
 
-/// Reads again a document whose `cfg_if!` branches the Cargo targets queued (#1614), through
-/// the same read and the same length and hash check that staged it, so the queue keeps no
-/// source bytes and a changed source fails instead of being read.
+/// Reads again a document whose `cfg_if!` branches the Cargo targets queued (#1614), once per
+/// document, so the queue keeps no source bytes. `NativeSource::source_bytes` is the
+/// authenticated read: the retained reader hashes the stored blob against its stored hash and
+/// checks that hash and the length against the document, so a changed source fails instead of
+/// being read. Only the length is checked again here, without a second hash.
 pub(crate) fn cargo_source(
     native: &mut dyn NativeSource,
     queued: &BTreeMap<String, native::Document>,
@@ -739,8 +741,8 @@ pub(crate) fn cargo_source(
         .get(path)
         .ok_or_else(|| admission("captured source not queued"))?;
     let bytes = native.source_bytes(document)?;
-    if bytes.len() != document.byte_length || scip_raw::sha(&bytes) != document.content_hash {
-        return Err(admission("captured source hash").into());
+    if bytes.len() != document.byte_length {
+        return Err(admission("captured source length").into());
     }
     Ok(bytes)
 }
