@@ -44,9 +44,18 @@ pub(crate) enum Parse {
 
 /// Parse `text` as Rust with a fresh parser, within [`limit`] and observing `cancel`.
 pub(crate) fn parse(text: &str, cancel: Option<&AtomicBool>) -> anyhow::Result<Parse> {
+    parse_within(text, limit(text.len()), cancel)
+}
+
+/// Parse `text` as Rust with a fresh parser, stopping it once its allocator calls pass
+/// `limit` (a caller's tighter budget than [`limit`]), and observing `cancel`.
+pub(crate) fn parse_within(
+    text: &str,
+    limit: u64,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<Parse> {
     let mut parser = parser();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
-    let limit = limit(text.len());
     let start = calls();
     let mut beyond = false;
     let mut progress = |_: &tree_sitter::ParseState| {
