@@ -5876,7 +5876,24 @@ fn authenticate_stored_batch(
             cargo_targets.add_document(&doc.key.path, bytes);
         }
     }
-    let cargo_targets = cargo_targets.finish();
+    // A queued `cfg_if!` document is read again from the retained sources, once a document
+    // (#1614).
+    let rust_sources: BTreeMap<&str, &crate::native_records::DocumentKey> = r1
+        .revision
+        .documents
+        .iter()
+        .filter(|document| document.key.language == "rust")
+        .map(|document| (document.key.path.as_str(), &document.key))
+        .collect();
+    let cargo_targets = cargo_targets.finish(&mut |path| {
+        let key = rust_sources
+            .get(path)
+            .context("raw retained document missing")?;
+        Ok(sources
+            .get(*key)
+            .context("raw retained document missing")?
+            .clone())
+    })?;
     // The limits admission ran under, so a document capped there is capped here.
     let limits = &store.batch_limits().map_err(anyhow::Error::msg)?;
     let mut claims = Vec::new();
