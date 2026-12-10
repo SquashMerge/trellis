@@ -1957,7 +1957,7 @@ mod oracle_cfg_if {
 
     fn arguments(invocation: Node<'_>) -> Option<Node<'_>> {
         (0..invocation.child_count())
-            .filter_map(|index| invocation.child(index as u32))
+            .filter_map(|index| invocation.child(index))
             .find(|child| child.kind() == "token_tree")
     }
 
@@ -1978,7 +1978,7 @@ mod oracle_cfg_if {
         let mut refs = Vec::new();
         for (start, end) in spans {
             let branch = &source[start..end];
-            let mut parser = tree_sitter::Parser::new();
+            let mut parser = crate::measured_parse::parser();
             parser
                 .set_language(&tree_sitter_rust::LANGUAGE.into())
                 .unwrap();
