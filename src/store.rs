@@ -5876,7 +5876,19 @@ fn authenticate_stored_batch(
             cargo_targets.add_document(&doc.key.path, bytes);
         }
     }
-    let cargo_targets = cargo_targets.finish();
+    // A queued `cfg_if!` document is read again from the retained sources (#1614).
+    let cargo_targets = cargo_targets.finish(&mut |path| {
+        let document = r1
+            .revision
+            .documents
+            .iter()
+            .find(|document| document.key.language == "rust" && document.key.path == path)
+            .context("raw retained document missing")?;
+        Ok(sources
+            .get(&document.key)
+            .context("raw retained document missing")?
+            .clone())
+    })?;
     // The limits admission ran under, so a document capped there is capped here.
     let limits = &store.batch_limits().map_err(anyhow::Error::msg)?;
     let mut claims = Vec::new();

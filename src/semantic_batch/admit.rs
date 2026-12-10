@@ -27,6 +27,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
@@ -265,6 +266,8 @@ impl Passes<'_> {
     ) -> Result<scip_raw::CargoTargets> {
         let descriptor = self.descriptor;
         let mut cargo = scip_raw::CargoTargetsBuilder::from_native_config(self.native_config);
+        // Documents whose `cfg_if!` branches the Cargo targets read again (#1614).
+        let mut cargo_sources = BTreeMap::new();
         let mut rows_order = RowOrder::source();
         let mut hasher = SourceManifestHasher::new(&descriptor.source_set.id);
         let mut ord = 0i64;
@@ -301,7 +304,15 @@ impl Passes<'_> {
                 if let Some(detail) = mismatch {
                     return Err(admission(detail).into());
                 }
-                self.stage_source(conn, native, &retained, ord, &mut cargo, &mut hasher)?;
+                self.stage_source(
+                    conn,
+                    native,
+                    &retained,
+                    ord,
+                    &mut cargo,
+                    &mut cargo_sources,
+                    &mut hasher,
+                )?;
                 ord += 1;
             }
             conn.execute_batch(crate::store::staging::UNIT_COMMIT)?;
@@ -313,7 +324,7 @@ impl Passes<'_> {
         if hasher.finish() != descriptor.source_manifest_hash {
             return Err(admission("source manifest hash").into());
         }
-        Ok(cargo.finish())
+        cargo.finish(&mut |path| cargo_source(native, &cargo_sources, path))
     }
 
     /// Authenticates and stages one captured inventory entry for either admission source.
@@ -325,6 +336,7 @@ impl Passes<'_> {
         document: &native::Document,
         ord: i64,
         cargo: &mut scip_raw::CargoTargetsBuilder,
+        cargo_sources: &mut BTreeMap<String, native::Document>,
         hasher: &mut SourceManifestHasher,
     ) -> Result<()> {
         let bytes = native.source_bytes(document)?;
@@ -335,7 +347,10 @@ impl Passes<'_> {
             && self.producer.languages.iter().any(|l| l == "rust")
             && document.key.language == "rust"
         {
-            cargo.add_document(&document.key.path, &bytes);
+            // A queued `cfg_if!` is read later from these bytes, read again (#1614).
+            if cargo.add_document(&document.key.path, &bytes) {
+                cargo_sources.insert(document.key.path.clone(), document.clone());
+            }
         }
         hasher.push(
             &document.key.language,
@@ -712,6 +727,24 @@ impl NativeSource for ReaderSource<'_, '_> {
     }
 }
 
+/// Reads again a document whose `cfg_if!` branches the Cargo targets queued (#1614), through
+/// the same read and the same length and hash check that staged it, so the queue keeps no
+/// source bytes and a changed source fails instead of being read.
+pub(crate) fn cargo_source(
+    native: &mut dyn NativeSource,
+    queued: &BTreeMap<String, native::Document>,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let document = queued
+        .get(path)
+        .ok_or_else(|| admission("captured source not queued"))?;
+    let bytes = native.source_bytes(document)?;
+    if bytes.len() != document.byte_length || scip_raw::sha(&bytes) != document.content_hash {
+        return Err(admission("captured source hash").into());
+    }
+    Ok(bytes)
+}
+
 /// Where a batch is read from and which project-root spellings its header may bind to.
 #[derive(Debug, Clone)]
 pub struct StageInput {
@@ -906,7 +939,9 @@ mod artifact_reader_tests {
 
     fn decode(reader: &mut dyn Read, length: u64) -> Result<()> {
         let module_roots = scip_raw::ModuleRoots::from_native_config(&[]);
-        let cargo_targets = scip_raw::CargoTargetsBuilder::from_native_config(&[]).finish();
+        let cargo_targets = scip_raw::CargoTargetsBuilder::from_native_config(&[])
+            .finish(&mut |path| anyhow::bail!("{path} was not queued"))
+            .unwrap();
         let artifact = AuthenticatedArtifact {
             artifact_hash: "",
             producer_id: "",

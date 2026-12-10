@@ -65,6 +65,11 @@ pub struct CargoTargetsBuilder {
     jobs: Vec<CfgIfJob>,
 }
 
+/// Reads again the bytes of a document whose `cfg_if!` branches
+/// [`CargoTargetsBuilder::add_document`] queued, by its path, through the caller's bounded and
+/// hash-checked source read (#1614).
+pub type CargoSource<'a> = dyn FnMut(&str) -> anyhow::Result<Vec<u8>> + 'a;
+
 /// The Cargo target of every Rust document whose target is determined.
 #[derive(Debug, Default, Clone)]
 pub struct CargoTargets {
@@ -125,21 +130,25 @@ impl CargoTargetsBuilder {
     }
 
     /// Records the module references of one captured Rust document. A module-level `cfg_if!`
-    /// is only queued here: the continuation reads its branches, one reparse an advance
-    /// (#1614, Decision 0009).
-    pub fn add_document(&mut self, path: &str, source: &[u8]) {
+    /// is only queued here, by its branches' byte ranges: the continuation reads them later,
+    /// one reparse an advance, from the document's bytes read again through the caller's
+    /// `source` read (#1614, Decision 0009). The builder keeps no source bytes. Returns
+    /// whether this document was queued, so the caller can read it again.
+    pub fn add_document(&mut self, path: &str, source: &[u8]) -> bool {
         if self.is_empty() {
-            return;
+            return false;
         }
         let unread = unread_source(source);
         let mut deferred = Vec::new();
         let modules = (!unread)
             .then(|| module_refs(source, &mut CfgIf::Defer(&mut deferred)))
             .flatten();
-        if modules.is_some() {
-            self.jobs.extend(cfg_if_jobs(path, source, deferred));
+        let queued = modules.is_some() && !deferred.is_empty();
+        if queued {
+            self.jobs.extend(cfg_if_jobs(path, deferred));
         }
         self.insert(path, modules, unread);
+        queued
     }
 
     fn insert(&mut self, path: &str, modules: Option<FileModules>, unread: bool) {
@@ -153,12 +162,13 @@ impl CargoTargetsBuilder {
         );
     }
 
-    /// Resolves every document's target through the same resumable graph cursor.
-    pub fn finish(self) -> CargoTargets {
+    /// Resolves every document's target through the same resumable graph cursor. `source`
+    /// reads a queued document's bytes again (see [`CargoTargetsBuilder::add_document`]).
+    pub fn finish(self, source: &mut CargoSource<'_>) -> anyhow::Result<CargoTargets> {
         let mut continuation = self.into_continuation();
         loop {
-            if let Some(targets) = continuation.advance() {
-                return targets;
+            if let Some(targets) = continuation.advance(source)? {
+                return Ok(targets);
             }
         }
     }
@@ -188,6 +198,24 @@ impl CargoTargetsBuilder {
             .then(|| module_refs(source, &mut CfgIf::Read(oracle_cfg_if::read)))
             .flatten();
         self.insert(path, modules, unread);
+    }
+
+    /// The bytes the `cfg_if!` queue owns (#1614): paths, inline module names and module
+    /// references, never the documents' bytes.
+    fn queued_bytes(&self) -> usize {
+        self.jobs
+            .iter()
+            .map(|job| {
+                job.path.len()
+                    + job
+                        .pending
+                        .iter()
+                        .map(|branch| {
+                            std::mem::size_of::<CfgIfBranch>() + inline_bytes(&branch.inline)
+                        })
+                        .sum::<usize>()
+            })
+            .sum()
     }
 
     /// Original implementation retained only for equivalence tests.
@@ -654,14 +682,23 @@ impl CargoTargetsContinuation {
     }
 
     /// One unit a call: the step of the current phase. `None` is a yield; `Some` is the result.
-    pub(crate) fn advance(&mut self) -> Option<CargoTargets> {
-        match self.phase {
-            CargoPhase::Expand => {
-                if !expand_step(&mut self.jobs, &mut self.files) {
-                    self.phase = CargoPhase::Discover;
-                }
-                None
+    /// `source` reads a queued document again for its `cfg_if!` branches (#1614).
+    pub(crate) fn advance(
+        &mut self,
+        source: &mut CargoSource<'_>,
+    ) -> anyhow::Result<Option<CargoTargets>> {
+        if let CargoPhase::Expand = self.phase {
+            if !expand_step(&mut self.jobs, &mut self.files, source)? {
+                self.phase = CargoPhase::Discover;
             }
+            return Ok(None);
+        }
+        Ok(self.advance_graph())
+    }
+
+    fn advance_graph(&mut self) -> Option<CargoTargets> {
+        match self.phase {
+            CargoPhase::Expand => None,
             CargoPhase::Discover => self.step_discover(),
             CargoPhase::Start => self.step_start(),
             CargoPhase::Vertex if self.edge.is_some() => self.step_edge(),
@@ -1479,26 +1516,21 @@ struct CfgIfBranch {
 }
 
 /// A document's module-level `cfg_if!` whose branches the continuation reads (#1614): all
-/// its branches, nested ones included, are followed, or none is.
+/// its branches, nested ones included, are followed, or none is. It holds byte ranges, not
+/// the document's bytes, which are read again for each branch.
 struct CfgIfJob {
     path: String,
-    source: std::sync::Arc<[u8]>,
     pending: Vec<CfgIfBranch>,
     refs: Vec<ModRef>,
     fallback: bool,
 }
 
-/// The jobs of a document's queued `cfg_if!` invocations, sharing one copy of its bytes.
-fn cfg_if_jobs(path: &str, source: &[u8], deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
-    if deferred.is_empty() {
-        return Vec::new();
-    }
-    let shared: std::sync::Arc<[u8]> = source.into();
+/// The jobs of a document's queued `cfg_if!` invocations.
+fn cfg_if_jobs(path: &str, deferred: Vec<DeferredCfgIf>) -> Vec<CfgIfJob> {
     deferred
         .into_iter()
         .map(|invocation| CfgIfJob {
             path: path.to_owned(),
-            source: shared.clone(),
             pending: invocation.branches,
             refs: Vec::new(),
             fallback: invocation.fallback,
@@ -1506,15 +1538,20 @@ fn cfg_if_jobs(path: &str, source: &[u8], deferred: Vec<DeferredCfgIf>) -> Vec<C
         .collect()
 }
 
-/// Reads one pending `cfg_if!` branch, at most one reparse (Decision 0009: the same bound as
-/// one document's parse in the Sources step). A finished job's modules join its document; a
-/// declined one leaves the conservative limit. `false` once no job is left.
-fn expand_step(jobs: &mut Vec<CfgIfJob>, files: &mut BTreeMap<String, FileModules>) -> bool {
+/// Reads one pending `cfg_if!` branch: one read of its document through `source` and one
+/// reparse of at most [`MAX_CFG_IF_BRANCH_BYTES`] (Decision 0009). A finished job's modules
+/// join its document; a declined one leaves the conservative limit. `false` once no job is
+/// left.
+fn expand_step(
+    jobs: &mut Vec<CfgIfJob>,
+    files: &mut BTreeMap<String, FileModules>,
+    source: &mut CargoSource<'_>,
+) -> anyhow::Result<bool> {
     let Some(job) = jobs.last_mut() else {
-        return false;
+        return Ok(false);
     };
     match job.pending.pop() {
-        Some(branch) => match read_branch(&job.source, &branch) {
+        Some(branch) => match read_branch(&source(&job.path)?, &branch) {
             Some((refs, nested)) => {
                 job.refs.extend(refs);
                 job.pending.extend(nested);
@@ -1535,7 +1572,7 @@ fn expand_step(jobs: &mut Vec<CfgIfJob>, files: &mut BTreeMap<String, FileModule
             }
         }
     }
-    !jobs.is_empty()
+    Ok(!jobs.is_empty())
 }
 
 /// The module references of one Rust source, or `None` when it cannot be parsed.
@@ -1889,6 +1926,13 @@ fn cfg_if_work(_units: usize) {
     CFG_IF_WORK.with(|work| work.set(work.get() + _units));
 }
 
+/// The most bytes one `cfg_if!` branch may hold to be read (#1614). Its reparse and walk take
+/// one Cargo continuation advance, so this bounds that advance's new work (Decision 0009's
+/// 50 ms slice): measured release-build reparses take about 0.2 ms per KiB (88 KiB in 12-19
+/// ms, 511 KiB in 74-108 ms), so 128 KiB stays near 25 ms. A larger branch, or an invocation
+/// holding one, keeps the conservative limit. Nested branches lie within their parent's bytes.
+const MAX_CFG_IF_BRANCH_BYTES: usize = 128 * 1024;
+
 /// How deep `cfg_if!` invocations nested in branches are read. Each level reparses the bytes
 /// of its branches once, so a document's bytes are parsed at most this many more times.
 const MAX_CFG_IF_DEPTH: usize = 8;
@@ -1919,6 +1963,10 @@ fn cfg_if_branches(
     let mut branches = Vec::new();
     for body in cfg_if_bodies(&group_tokens(arguments, &text), &text)? {
         let (open, close) = (body.child(0)?, body.child(body.child_count() - 1)?);
+        // A branch too large to reparse within one advance's slice keeps the limit.
+        if close.start_byte() - open.end_byte() > MAX_CFG_IF_BRANCH_BYTES {
+            return None;
+        }
         cfg_if_work(inline_bytes(inline));
         branches.push(CfgIfBranch {
             start: open.end_byte(),
@@ -1930,10 +1978,12 @@ fn cfg_if_branches(
     Some(branches)
 }
 
-// Test-only count of branch reparses, so tests can see one per continuation advance.
+// Test-only counts of branch reparses and their bytes, so tests can bound each continuation
+// advance.
 #[cfg(test)]
 thread_local! {
     static CFG_IF_REPARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CFG_IF_REPARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reparses one `cfg_if!` branch of `source` on its own, within the parse-work bound, and
@@ -1944,6 +1994,8 @@ fn read_branch(source: &[u8], branch: &CfgIfBranch) -> Option<(Vec<ModRef>, Vec<
     cfg_if_work(text.len());
     #[cfg(test)]
     CFG_IF_REPARSES.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    CFG_IF_REPARSED_BYTES.with(|count| count.set(count.get() + text.len()));
     let crate::measured_parse::Parse::Tree(tree) = crate::measured_parse::parse(text, None).ok()?
     else {
         return None;
@@ -2362,7 +2414,8 @@ fn include_path<'s>(
 #[cfg(test)]
 mod oracle_cfg_if {
     use super::{
-        CFG_IF_PATHS, MAX_CFG_IF_DEPTH, MAX_CFG_IF_INLINE_BYTES, ModRef, path_attribute, unraw,
+        CFG_IF_PATHS, MAX_CFG_IF_BRANCH_BYTES, MAX_CFG_IF_DEPTH, MAX_CFG_IF_INLINE_BYTES, ModRef,
+        path_attribute, unraw,
     };
     use tree_sitter::Node;
 
@@ -2454,6 +2507,12 @@ mod oracle_cfg_if {
         };
         let mut spans = Vec::new();
         conditional(&inner, &mut spans)?;
+        if spans
+            .iter()
+            .any(|(start, end)| end - start > MAX_CFG_IF_BRANCH_BYTES)
+        {
+            return None;
+        }
         let mut refs = Vec::new();
         for (start, end) in spans {
             let branch = &source[start..end];
@@ -2937,7 +2996,15 @@ mod tests {
             builder
         };
         let expected = build(true).finish_oracle();
-        let actual = build(false).finish();
+        let actual = build(false)
+            .finish(&mut |path: &str| {
+                files
+                    .iter()
+                    .find(|(file, _)| *file == path)
+                    .map(|(_, source)| source.as_bytes().to_vec())
+                    .ok_or_else(|| anyhow::anyhow!("{path} not captured"))
+            })
+            .expect("the queued sources read again");
         assert_eq!(
             actual.owners, expected.owners,
             "Cargo continuation matches original finish"
@@ -2951,9 +3018,14 @@ mod tests {
         let mut deferred = Vec::new();
         let modules = module_refs(source, &mut CfgIf::Defer(&mut deferred)).expect("parses");
         let mut files = BTreeMap::from([("f".to_owned(), modules)]);
-        let mut jobs = cfg_if_jobs("f", source, deferred);
-        while expand_step(&mut jobs, &mut files) {}
+        let mut jobs = cfg_if_jobs("f", deferred);
+        while expand_step(&mut jobs, &mut files, &mut |_: &str| Ok(source.to_vec())).unwrap() {}
         files.remove("f").expect("the document")
+    }
+
+    /// The source read for a continuation with no queued document.
+    fn no_source(path: &str) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("{path} was not queued")
     }
 
     fn of(targets: &CargoTargets, path: &str) -> Option<(String, String)> {
@@ -2985,7 +3057,7 @@ mod tests {
         for _ in 0..200 {
             let before = cursor.seen.len();
             let edge = cursor.edge.is_some();
-            if let Some(targets) = cursor.advance() {
+            if let Some(targets) = cursor.advance(&mut no_source).unwrap() {
                 result = Some(targets);
                 break;
             }
@@ -3242,6 +3314,43 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         assert_eq!(of(&found, "tests/t.rs"), owned("test", "tests/t.rs"));
     }
 
+    /// #1632 hold: a branch larger than `MAX_CFG_IF_BRANCH_BYTES` would not fit one advance,
+    /// so its invocation keeps the limit; one at the cap is followed. A queued document is read
+    /// again through the caller, and a failed read fails the continuation, never a guess.
+    #[test]
+    fn a_branch_over_the_byte_cap_keeps_the_limit_and_sources_are_read_again() {
+        let branch = |size: usize| {
+            let filler = "fn f() {}\n";
+            let body = format!(" mod a; {}", filler.repeat((size - 16) / filler.len()));
+            let pad = size - body.len();
+            format!(
+                "cfg_if! {{ if #[cfg(unix)] {{{body}{} }} }}",
+                " ".repeat(pad - 1)
+            )
+        };
+        for (size, followed) in [
+            (MAX_CFG_IF_BRANCH_BYTES, true),
+            (MAX_CFG_IF_BRANCH_BYTES + 1, false),
+        ] {
+            let lib = branch(size);
+            let found = cfg_if_targets(&lib, &["src/a.rs"]);
+            let expected = followed.then(|| ("lib".to_owned(), "src/lib.rs".to_owned()));
+            assert_eq!(of(&found, "src/a.rs"), expected, "{size}");
+            assert_eq!(
+                of(&found, "tests/t.rs"),
+                followed.then(|| ("test".to_owned(), "tests/t.rs".to_owned())),
+                "{size}"
+            );
+        }
+        let config =
+            vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
+        let mut builder = CargoTargetsBuilder::from_native_config(&config);
+        assert!(builder.add_document("src/lib.rs", b"cfg_if! { if #[cfg(unix)] { mod a; } }"));
+        builder.add_document("src/a.rs", b"");
+        let failed = builder.finish(&mut |path: &str| anyhow::bail!("{path} changed"));
+        assert!(failed.is_err(), "a failed read fails the continuation");
+    }
+
     /// #1632 hold: a cfg value is checked as rustc reads a `str` literal. The two readers
     /// agree with each other and with this fixed table.
     #[test]
@@ -3299,25 +3408,47 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
         let mut builder = CargoTargetsBuilder::from_native_config(&config);
         let reparses = || CFG_IF_REPARSES.with(|count| count.get());
+        let reparsed_bytes = || CFG_IF_REPARSED_BYTES.with(|count| count.get());
         let before = reparses();
-        builder.add_document("src/lib.rs", source.as_bytes());
+        assert!(builder.add_document("src/lib.rs", source.as_bytes()));
         assert_eq!(reparses(), before, "adding a document reparses no branch");
+        // The queue keeps the branch's location, not the document's bytes.
+        assert!(
+            builder.queued_bytes() < 256,
+            "{} bytes queued",
+            builder.queued_bytes()
+        );
         for level in 0..MAX_CFG_IF_DEPTH {
             builder.add_document(&format!("src/m{level}.rs"), b"");
         }
         let mut cursor = builder.into_continuation();
         let mut advances_with_reparse = 0;
+        let mut reads = 0;
         let targets = loop {
             let before = reparses();
-            let done = cursor.advance();
+            let bytes_before = reparsed_bytes();
+            let done = cursor
+                .advance(&mut |path: &str| {
+                    // The queue holds no source: each branch reads its document again.
+                    assert_eq!(path, "src/lib.rs");
+                    reads += 1;
+                    Ok(source.as_bytes().to_vec())
+                })
+                .unwrap();
             let taken = reparses() - before;
             assert!(taken <= 1, "{taken} reparses in one advance");
+            let bytes = reparsed_bytes() - bytes_before;
+            assert!(
+                bytes <= MAX_CFG_IF_BRANCH_BYTES,
+                "{bytes} bytes reparsed in one advance"
+            );
             advances_with_reparse += taken;
             if let Some(targets) = done {
                 break targets;
             }
         };
         assert_eq!(advances_with_reparse, MAX_CFG_IF_DEPTH);
+        assert_eq!(reads, MAX_CFG_IF_DEPTH, "one read of the document a branch");
         for level in 0..MAX_CFG_IF_DEPTH {
             assert_eq!(
                 of(&targets, &format!("src/m{level}.rs")),
@@ -3493,17 +3624,15 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         let config =
             vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
         let mut builder = CargoTargetsBuilder::from_native_config(&config);
-        builder.add_document(
-            "src/lib.rs",
-            b"cfg_if! { if #[cfg(unix)] { mod a; } else { mod b; } }",
-        );
-        builder.add_document("src/a.rs", b"");
+        let lib = b"cfg_if! { if #[cfg(unix)] { mod a; } else { mod b; } }";
+        assert!(builder.add_document("src/lib.rs", lib));
+        assert!(!builder.add_document("src/a.rs", b""));
         builder.add_document("src/b.rs", b"");
         let mut cursor = builder.into_continuation();
         let mut vertex_units = 0;
         let targets = loop {
             let before = cursor.seen.len();
-            if let Some(targets) = cursor.advance() {
+            if let Some(targets) = cursor.advance(&mut |_: &str| Ok(lib.to_vec())).unwrap() {
                 break targets;
             }
             let added = cursor.seen.len().saturating_sub(before);
@@ -3658,7 +3787,11 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
                     builder.add_document(&file.path, file.text.as_bytes());
                 }
             }
-            assert_eq!(of(&builder.finish(), "b/src/lib.rs"), None, "cap={cap}");
+            assert_eq!(
+                of(&builder.finish(&mut no_source).unwrap(), "b/src/lib.rs"),
+                None,
+                "cap={cap}"
+            );
         }
     }
 
@@ -4096,7 +4229,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             }
             let mut continuation = builder.into_continuation();
             let targets = loop {
-                if let Some(targets) = continuation.advance() {
+                if let Some(targets) = continuation.advance(&mut no_source).unwrap() {
                     break targets;
                 }
             };
@@ -4178,7 +4311,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             }
             let mut continuation = builder.into_continuation();
             let targets = loop {
-                if let Some(targets) = continuation.advance() {
+                if let Some(targets) = continuation.advance(&mut no_source).unwrap() {
                     break targets;
                 }
             };
@@ -4233,7 +4366,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             }
             let mut continuation = builder.into_continuation();
             let targets = loop {
-                if let Some(targets) = continuation.advance() {
+                if let Some(targets) = continuation.advance(&mut no_source).unwrap() {
                     break targets;
                 }
             };
@@ -4317,7 +4450,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             let mut most = 0;
             let targets = loop {
                 let before = continuation.membership_work;
-                let done = continuation.advance();
+                let done = continuation.advance(&mut no_source).unwrap();
                 most = most.max(continuation.membership_work - before);
                 if let Some(targets) = done {
                     break targets;
@@ -4417,7 +4550,7 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
             let mut most = 0;
             let found = loop {
                 let before = continuation.membership_work;
-                let done = continuation.advance();
+                let done = continuation.advance(&mut no_source).unwrap();
                 most = most.max(continuation.membership_work - before);
                 if let Some(found) = done {
                     break found;

@@ -42,9 +42,10 @@ macro's name is trusted; Trellis does not resolve which macro it names.
 - **Nested.** A `cfg_if!` written as an item of a branch, or of an inline module in one, is read
   the same way, up to 8 levels of `cfg_if!` deep. Each level parses its branches' bytes once
   more, so the depth bounds the work at a fixed multiple of the document. Adding a document
-  only queues its invocations; the Cargo target continuation reparses one branch per advance,
-  so no single advance does more than one parse of at most the document's bytes
-  (Decision 0009). An inline module path
+  only queues its invocations, by their branches' byte ranges; the Cargo target continuation
+  reads the document again through the same length- and hash-checked source read and reparses
+  one branch per advance. A branch longer than 128 KiB, or an invocation holding one, is not
+  followed, so no advance reparses more than 128 KiB (Decision 0009's slice). An inline module path
   longer than 256 bytes (its names, one separator each) where a `cfg_if!` is read is not
   followed either, which bounds what each module reference copies.
 - **Not followed.** An invocation that does not have that exact form; an invocation inside an
