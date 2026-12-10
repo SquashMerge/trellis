@@ -198,7 +198,11 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 }
 ```
 
-**In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Agents get tools for finding symbols, reading source, following calls and references, and checking architecture rules. `trellis_workspace_describe` is the place to start: it reports what evidence each language has.
+**In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Use Trellis to find symbols, follow calls and references, and check architecture rules. Start with `trellis_workspace_describe` to see what evidence each language has, and open returned paths and lines with your own file reader.
+
+For an excerpt from the indexed snapshot, call `trellis_declaration` with `includeBody:true`.
+Clients without a file reader can add `"--tools", "all"` to their MCP server arguments to
+enable `trellis_read_source` for bounded cached line ranges.
 
 **Telemetry (optional).** To see where time goes inside Trellis, it can export OpenTelemetry spans for each tool call and its daemon work to Glasshouse or any OTLP collector. It's off unless you set an endpoint; see [Telemetry](telemetry.md).
 

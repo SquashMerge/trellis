@@ -282,6 +282,27 @@ pub(super) fn build_join_index<S: IndexedJoinStore>(
     Ok(index)
 }
 
+/// The captured join diagnostic of a document that gives a shared symbol key (#1602).
+pub(super) const SHARED_SYMBOL_KEY: &str = "duplicate_symbol_key";
+
+/// Whether `doc` reports a captured join diagnostic at a rejoin's destination: any the captured
+/// join gave it, except a shared key's, which the destination's own join decides over the
+/// claims it keeps (#1611). On a shared pin both joins are one. A witnessed settlement carries
+/// the original's stored flag as an empty code set: the witness declined every restore
+/// (#1611), so that flag stands as it is.
+pub(super) fn reports_captured_diagnostic(
+    captured: &BTreeMap<native::DocumentKey, BTreeSet<String>>,
+    destination: &BTreeMap<native::DocumentKey, BTreeSet<String>>,
+    doc: &native::DocumentKey,
+) -> bool {
+    captured
+        .get(doc)
+        .is_some_and(|codes| codes.is_empty() || codes.iter().any(|code| code != SHARED_SYMBOL_KEY))
+        || destination
+            .get(doc)
+            .is_some_and(|codes| codes.contains(SHARED_SYMBOL_KEY))
+}
+
 pub(super) fn emit_join_symbols<S: JoinStore, G: GlobalJoinReads, K: JoinSink>(
     store: &S,
     index: &G,
@@ -312,6 +333,12 @@ pub(super) fn emit_join_symbols<S: JoinStore, G: GlobalJoinReads, K: JoinSink>(
             .filter(|s| !s.is_empty())
             .context("missing symbol key")?;
         let scoped = defining_key(key, &doc, claim_target(source_set_id, &claim).as_ref());
+        // A key another symbol information of the artifact also defines names no one symbol
+        // (#1602): its rows are left out, and the document reports why.
+        if store.shared_symbol_information(&claim)? {
+            out.diagnostic(&doc, SHARED_SYMBOL_KEY)?;
+            continue;
+        }
         let declarations = scoped_declaration_targets(store, index, &scoped, &mut operation)?;
         let display_name = claim.envelope.raw["displayName"]
             .as_str()

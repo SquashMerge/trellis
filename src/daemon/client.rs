@@ -1,5 +1,6 @@
 //! Reconnection policy: repeat only read-only calls after uncertain delivery.
 use super::protocol::{self, Reply, Request};
+use crate::mcp::admission;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -620,6 +621,8 @@ fn read_reply_capped(
 fn attach_mcp(
     mut stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
+    schemas: crate::mcp::catalog::OutputSchemas,
+    tool_set: crate::mcp::catalog::ToolSet,
     attachments: &[protocol::McpAttachment],
     deadline: Instant,
 ) -> io::Result<UnixStream> {
@@ -634,6 +637,9 @@ fn attach_mcp(
             "relay": true,
             "mcpIdentity": protocol::mcp_identity(),
             "attachments": attachments,
+            // `trellis mcp --full-output-schemas` (#1590).
+            "fullOutputSchemas": schemas == crate::mcp::catalog::OutputSchemas::Full,
+            "toolSet": tool_set,
         }),
     };
     // One absolute deadline for the request and its reply (#1293).
@@ -757,10 +763,12 @@ fn mcp_failure(
 fn protocol_event(
     request: crate::mcp::wire::Request,
     mode: crate::mcp::session::Mode,
+    tool_set: crate::mcp::catalog::ToolSet,
 ) -> (crate::mcp::session::Event, crate::mcp::session::Mode) {
-    use crate::mcp::{catalog, session, wire};
+    use crate::mcp::{session, wire};
     use serde_json::json;
     let mut session = session::Session::new();
+    let allows = |name: &str| tool_set.allows(name);
     let bootstrap = match mode {
         session::Mode::Unselected => None,
         session::Mode::Modern => Some((
@@ -783,7 +791,7 @@ fn protocol_event(
             method: method.into(),
             params: Some(params),
         };
-        let session::Event::Admitted(admission) = session.accept(seed, catalog::known) else {
+        let session::Event::Admitted(admission) = session.accept(seed, allows) else {
             unreachable!("fixed relay bootstrap must be valid")
         };
         let prepared = session
@@ -797,10 +805,10 @@ fn protocol_event(
                 method: "notifications/initialized".into(),
                 params: None,
             };
-            let _ = session.accept(notification, catalog::known);
+            let _ = session.accept(notification, allows);
         }
     }
-    let event = session.accept(request, catalog::known);
+    let event = session.accept(request, allows);
     (event, session.mode())
 }
 
@@ -1132,8 +1140,6 @@ type DaemonReply = (u64, io::Result<(u64, Vec<u8>)>);
 const RELAY_REPLY_BOUND: Duration = Duration::from_secs(10);
 /// Outstanding requests that are not tool calls, per connection.
 const RELAY_OUTSTANDING_REQUESTS: usize = 16;
-/// Outstanding tool calls per connection: a fifth is refused without queueing.
-const RELAY_OUTSTANDING_CALLS: usize = 4;
 /// The relay ID of the synthetic legacy handshake replayed on reconnect.
 const SETUP_RELAY_ID: u64 = 0;
 
@@ -1215,9 +1221,9 @@ fn spawn_reply_reader(
     Ok(())
 }
 
-/// The strict client-facing call deadline: `CALL_DEADLINE`, or a shorter one
-/// a test sets so it need not wait real seconds.
-fn relay_call_deadline() -> Duration {
+/// The client-facing backstop includes both the daemon's admission wait and
+/// the admitted work deadline. A fixture may override the whole backstop.
+fn relay_call_bound() -> Duration {
     #[cfg(feature = "test-support")]
     if let Some(millis) = std::env::var("TRELLIS_TEST_MCP_RELAY_DEADLINE_MS")
         .ok()
@@ -1225,21 +1231,21 @@ fn relay_call_deadline() -> Duration {
     {
         return Duration::from_millis(millis);
     }
-    crate::mcp::CALL_DEADLINE
+    admission::QUEUE_WAIT + crate::mcp::CALL_DEADLINE
 }
 
 /// A tool call's admission refusal made by the relay itself, in the closed
 /// pre-resolution shape; application validation still takes precedence.
 fn relay_admission_failure(
     value: &serde_json::Value,
-    code: &str,
+    reason: admission::Failure,
     workspace: &crate::store::topology::WorkspaceIdentity,
 ) -> serde_json::Value {
     use serde_json::json;
     let id = value.get("id").cloned().unwrap_or_default();
     if value.get("method").and_then(serde_json::Value::as_str) == Some("prompts/get") {
         return json!({"jsonrpc":"2.0","id":id,"error":{
-            "code":-32603,"message":"Architecture prompt unavailable","data":{"code":code}}});
+            "code":-32603,"message":"Architecture prompt unavailable","data":{"code":reason.code()}}});
     }
     let name = value
         .pointer("/params/name")
@@ -1256,7 +1262,7 @@ fn relay_admission_failure(
         .unwrap_or_else(|| json!(workspace.root));
     let modern = value.pointer("/params/_meta").is_some();
     json!({"jsonrpc":"2.0","id":id,"result":crate::mcp::tools::result(
-        name, crate::mcp::tools::admission_failure(&id, code, &attempted), modern)})
+        name, crate::mcp::tools::admission_failure(&id, reason, &attempted), modern)})
 }
 
 /// What a fence established about the client's input (#127, Decision 0009 §7).
@@ -1316,7 +1322,8 @@ const MAX_DUE: usize = 2048;
 ///
 /// Ownership: the stdin reader owns framing; this loop owns everything else.
 /// It holds at most one frame read past the last fence, the forwarded
-/// requests (4 live calls and 16 live non-calls), and the due outcomes.
+/// requests (16 calls including those waiting in the daemon, and 16 non-calls),
+/// and the due outcomes.
 /// Frames are handled one at a time in arrival order: calls are forwarded as
 /// they arrive and non-call requests in order. No ID-bearing outcome is
 /// written while handling a frame; every one is decided at a fence, which
@@ -1324,6 +1331,7 @@ const MAX_DUE: usize = 2048;
 /// each outcome: cancelled -> its original deadline -> written.
 struct Relay<'a, W: std::io::Write> {
     workspace: &'a crate::store::topology::WorkspaceIdentity,
+    tool_set: crate::mcp::catalog::ToolSet,
     receiver: &'a FrameReceiver,
     stdin: std::sync::Arc<StdinFence>,
     /// The first frame read past the last fence; it is handled next.
@@ -1348,7 +1356,7 @@ struct Relay<'a, W: std::io::Write> {
     legacy_init: Option<Vec<u8>>,
     legacy_ready: bool,
     next_relay: u64,
-    call_deadline: Duration,
+    call_bound: Duration,
     /// MAX_DUE; a fixture may set a smaller cap to reach it.
     max_due: usize,
 }
@@ -1394,15 +1402,15 @@ impl<W: std::io::Write> Relay<'_, W> {
     ) -> Due {
         Due {
             id: value.get("id").cloned().unwrap_or_default(),
-            expired: deadline
-                .map(|_| relay_admission_failure(value, "deadline_exceeded", self.workspace)),
+            expired: deadline.map(|_| {
+                relay_admission_failure(value, admission::Failure::Deadline, self.workspace)
+            }),
             outcome,
             deadline,
             bound: deadline.unwrap_or_else(|| Instant::now() + RELAY_REPLY_BOUND),
             relay,
-            trace: deadline.and_then(|deadline| {
-                mcp_call_trace(value, deadline.checked_sub(self.call_deadline)?)
-            }),
+            trace: deadline
+                .and_then(|deadline| mcp_call_trace(value, deadline.checked_sub(self.call_bound)?)),
         }
     }
 
@@ -1563,7 +1571,7 @@ impl<W: std::io::Write> Relay<'_, W> {
             self.due_response(value, response, None);
             return Ok(());
         }
-        let (event, mode) = protocol_event(request, self.mode);
+        let (event, mode) = protocol_event(request, self.mode, self.tool_set);
         self.mode = mode;
         match event {
             session::Event::Error(error) => {
@@ -1597,7 +1605,7 @@ impl<W: std::io::Write> Relay<'_, W> {
         }
         let call = matches!(method.as_str(), "tools/call" | "prompts/get");
         let stream = method == "events/stream";
-        let deadline = call.then(|| accepted + self.call_deadline);
+        let deadline = call.then(|| accepted + self.call_bound);
         if has_id {
             let calls = self
                 .forwarded
@@ -1614,9 +1622,14 @@ impl<W: std::io::Write> Relay<'_, W> {
                 self.due_response(value, response, None);
                 return Ok(());
             }
-            if call && calls >= RELAY_OUTSTANDING_CALLS {
-                // Validation precedes capacity (relay_admission_failure).
-                let response = relay_admission_failure(&value, "too_many_requests", self.workspace);
+            if call && calls >= admission::MAX_OUTSTANDING {
+                // Bound the relay's outstanding requests as well. Only the
+                // daemon decides which forwarded calls can start work.
+                let response = relay_admission_failure(
+                    &value,
+                    admission::Failure::RelayOutstandingLimit,
+                    self.workspace,
+                );
                 self.due_response(value, response, deadline);
                 return Ok(());
             }
@@ -1633,7 +1646,8 @@ impl<W: std::io::Write> Relay<'_, W> {
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 // Its deadline passed before it could be forwarded.
-                let response = relay_admission_failure(&value, "deadline_exceeded", self.workspace);
+                let response =
+                    relay_admission_failure(&value, admission::Failure::Deadline, self.workspace);
                 self.due_response(value, response, deadline);
                 return Ok(());
             }
@@ -2084,6 +2098,8 @@ impl<W: std::io::Write> Relay<'_, W> {
 pub fn relay_stdio(
     stream: UnixStream,
     workspace: &crate::store::topology::WorkspaceIdentity,
+    schemas: crate::mcp::catalog::OutputSchemas,
+    tool_set: crate::mcp::catalog::ToolSet,
     mut reconnect: impl FnMut(Instant) -> io::Result<UnixStream>,
 ) -> io::Result<()> {
     let doorbell = std::sync::Arc::new(Doorbell::default());
@@ -2096,7 +2112,7 @@ pub fn relay_stdio(
               attachments: &[protocol::McpAttachment],
               deadline: Instant|
               -> io::Result<DaemonConnection> {
-            let stream = attach_mcp(stream?, workspace, attachments, deadline)?;
+            let stream = attach_mcp(stream?, workspace, schemas, tool_set, attachments, deadline)?;
             stream.set_read_timeout(None)?;
             spawn_reply_reader(&stream, generation, reply_sender.clone(), doorbell.clone())?;
             Ok(DaemonConnection { stream, generation })
@@ -2154,6 +2170,7 @@ pub fn relay_stdio(
     };
     let mut relay = Relay {
         workspace,
+        tool_set,
         receiver: &receiver,
         stdin,
         held: None,
@@ -2181,7 +2198,7 @@ pub fn relay_stdio(
         legacy_init: None,
         legacy_ready: false,
         next_relay: SETUP_RELAY_ID + 1,
-        call_deadline: relay_call_deadline(),
+        call_bound: relay_call_bound(),
         max_due: MAX_DUE,
     };
     loop {
@@ -2536,6 +2553,7 @@ mod reply_gate_tests {
         fn relay_on<'a>(&'a self, frames: &'a FrameReceiver) -> Relay<'a, Vec<u8>> {
             Relay {
                 workspace: &self.workspace,
+                tool_set: Default::default(),
                 receiver: frames,
                 stdin: self.fence.clone(),
                 held: None,
@@ -2555,7 +2573,7 @@ mod reply_gate_tests {
                 legacy_init: None,
                 legacy_ready: false,
                 next_relay: 1,
-                call_deadline: crate::mcp::CALL_DEADLINE,
+                call_bound: relay_call_bound(),
                 max_due: MAX_DUE,
             }
         }
@@ -2715,6 +2733,8 @@ mod reply_gate_tests {
             let server = std::thread::spawn(move || {
                 let request: Request = protocol::read_frame(&mut daemon).unwrap();
                 assert_eq!(request.payload["mcpIdentity"], protocol::mcp_identity());
+                assert_eq!(request.payload["fullOutputSchemas"], false);
+                assert_eq!(request.payload["toolSet"], "default");
                 let mut payload = json!({"result":true});
                 if let Some(identity) = identity {
                     payload["mcpIdentity"] = identity;
@@ -2734,6 +2754,8 @@ mod reply_gate_tests {
             let result = attach_mcp(
                 client,
                 &fixture.workspace,
+                crate::mcp::catalog::OutputSchemas::Envelope,
+                Default::default(),
                 &[],
                 Instant::now() + ATTACH_TIMEOUT,
             );
@@ -2981,7 +3003,7 @@ mod reply_gate_tests {
         fixture.write(&burst);
         let mut relay = fixture.relay_on(&fixture.frames);
         relay.max_due = 4;
-        relay.call_deadline = Duration::from_millis(300);
+        relay.call_bound = Duration::from_millis(300);
         let deadline = Instant::now() + crate::testing::HANG_BACKSTOP;
         while String::from_utf8_lossy(&relay.stdout).lines().count() < 6 {
             relay.turn().unwrap();
@@ -3730,10 +3752,13 @@ mod relay_failure_tests {
                 "io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{}});
             }
-            for code in ["deadline_exceeded", "too_many_requests"] {
-                let reply = relay_admission_failure(&value, code, &workspace);
+            for reason in [
+                admission::Failure::Deadline,
+                admission::Failure::RelayOutstandingLimit,
+            ] {
+                let reply = relay_admission_failure(&value, reason, &workspace);
                 assert_eq!(reply["error"]["code"], -32603);
-                assert_eq!(reply["error"]["data"]["code"], code);
+                assert_eq!(reply["error"]["data"]["code"], reason.code());
                 assert!(reply.get("result").is_none());
             }
         }

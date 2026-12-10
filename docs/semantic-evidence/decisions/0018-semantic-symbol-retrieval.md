@@ -237,6 +237,8 @@ typed failures, never lexical-only success.
 
 ## Optional vector budget (supervisor review direction, 2026-10-26)
 
+*Amended by [#1599](../../amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The optional vector budget starts at worker admission.*
+
 The call deadline stays 5,000ms. Optional vector work uses one absolute 3,000ms budget from
 protocol acceptance, including admission, verification/read, load, embedding, cache access
 and scoring. It never restarts on retries. Expiry stops the operation cooperatively and

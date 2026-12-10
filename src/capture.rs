@@ -453,6 +453,27 @@ impl IgnoreRules {
     }
 }
 
+/// Layout exclusions shared with watcher classification. Ignore-file negations
+/// cannot override these; Java source trees may contain directories with build
+/// output names. `relative` must be a normal path relative to the checkout.
+pub(crate) fn excluded_directory(relative: &Path) -> bool {
+    match relative.file_name().and_then(|name| name.to_str()) {
+        Some(".git" | "node_modules" | ".venv" | ".trellis") => true,
+        Some("target" | "dist" | "build") => {
+            let parts: Vec<_> = relative.components().collect();
+            !parts.windows(3).any(|p| {
+                p[0].as_os_str() == "src"
+                    && matches!(
+                        p[1].as_os_str().to_str(),
+                        Some("main" | "test" | "testFixtures")
+                    )
+                    && p[2].as_os_str() == "java"
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Walk the workspace, applying in-root ignore rules through [`IgnoreRules`].
 fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
     let rules = Arc::new(std::sync::Mutex::new(IgnoreRules {
@@ -484,25 +505,9 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
             if ignored || (hidden && !whitelisted) {
                 return false;
             }
-            match e.file_name().to_str() {
-                Some(".git" | "node_modules" | ".venv" | ".trellis") => false,
-                Some("target" | "dist" | "build") => e
-                    .path()
-                    .strip_prefix(&filter_root)
-                    .ok()
-                    .is_some_and(|relative| {
-                        let parts: Vec<_> = relative.components().collect();
-                        parts.windows(3).any(|p| {
-                            p[0].as_os_str() == "src"
-                                && matches!(
-                                    p[1].as_os_str().to_str(),
-                                    Some("main" | "test" | "testFixtures")
-                                )
-                                && p[2].as_os_str() == "java"
-                        })
-                    }),
-                _ => true,
-            }
+            !e.path()
+                .strip_prefix(&filter_root)
+                .is_ok_and(excluded_directory)
         });
     let mut inventory = BTreeMap::new();
     let mut sources = Vec::new();
@@ -512,6 +517,12 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         let entry = entry.context("workspace walk failed")?;
         let path = entry.path();
         let kind = entry.file_type().context("missing entry type")?;
+        // A symlink is never a source, nor a directory to walk, whatever it points to: a
+        // file in or out of the checkout, a directory or nothing. It is skipped like an
+        // ignored path and never opened or followed (#1601).
+        if kind.is_symlink() {
+            continue;
+        }
         if kind.is_dir() || source(path) {
             let item = metadata(path)?.context("walk entry disappeared")?;
             if kind.is_dir() {

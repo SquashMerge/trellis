@@ -30,7 +30,7 @@ import importlib.util
 
 REPO = Path(__file__).resolve().parents[1]
 DECODER_VERSION = "scip-0.10.0/CapturedScipFactV1/2"
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 PINNED = REPO / "tools/synthetic-cohorts/manifest-v2.json"
 GENERATOR = REPO / "tools/synthetic-cohorts/generate.mjs"
 BATCH_MODULE = REPO / "tools/semantic-contract/semantic_batch.py"
@@ -728,7 +728,8 @@ semantic_reference_candidates semantic_call_bindings semantic_call_candidates
 semantic_call_possible_dispatch semantic_call_join_candidates semantic_type_relationships
 semantic_raw_batches semantic_raw_captures semantic_raw_exclusions semantic_raw_inherited
 semantic_revision_raw_selections
-semantic_raw_proofs semantic_raw_proof_documents semantic_raw_documents semantic_import_reports semantic_reimport
+semantic_raw_proofs semantic_raw_proof_documents semantic_raw_documents semantic_raw_shared_keys
+semantic_import_reports semantic_reimport
 semantic_projection_origins semantic_projection_documents semantic_projection_dependencies
 semantic_projection_dependency_targets
 semantic_projection_contexts semantic_projection_lookup_dependencies
@@ -824,7 +825,8 @@ def selected_where(table):
         # A selected delta also selects its base (#1416).
         return ("batch_id IN (SELECT batch_id FROM semantic_revision_raw_selections WHERE revision_id=?1 "
                 "UNION SELECT base_batch_id FROM semantic_revision_raw_selections WHERE revision_id=?1)")
-    elif table in {"semantic_raw_documents", "semantic_raw_proof_documents", "semantic_raw_proofs"}:
+    elif table in {"semantic_raw_documents", "semantic_raw_proof_documents", "semantic_raw_proofs",
+                   "semantic_raw_shared_keys"}:
         return ("capture_id IN (SELECT c.capture_id FROM semantic_raw_captures c "
                 "JOIN semantic_revision_raw_selections s ON c.batch_id IN (s.batch_id, s.base_batch_id) "
                 "WHERE s.revision_id=?)")

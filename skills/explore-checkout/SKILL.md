@@ -45,9 +45,9 @@ the domain nouns from the README.
 
 ## 3. Follow the call graph
 
-- `trellis_declaration` gives a declaration's signature, ancestors and line range, not its
-  body. Then `trellis_read_source` reads up to 200 lines (16 KiB) by `path`, `startLine`
-  and `endLine` from the indexed snapshot.
+- Use `trellis_declaration` for the measured signature, ancestors and line range. Open
+  the file and lines with your own file-reading tool. If you need the exact indexed
+  snapshot, ask for `includeBody:true` and check `data.body.truncated` and `omittedLines`.
 - `trellis_outgoing_calls` lists the calls inside one declaration (default limit 6, at most
   50), with resolved targets where a fresh producer covers the language.
 - `trellis_call_graph` expands from a root along exact semantic bindings only (default depth

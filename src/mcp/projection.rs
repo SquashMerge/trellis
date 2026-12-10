@@ -215,14 +215,14 @@ pub fn describe(
     let deadline_ms = u64::try_from(super::CALL_DEADLINE.as_millis()).unwrap_or(u64::MAX);
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,
       "data":{"workspaceLabel":label,"indexState":state,"progress":progress,
-      "watcherDegraded":degraded,"languages":languages,"toolVersion":45,"schemaVersion":1,
+      "watcherDegraded":degraded,"languages":languages,"toolVersion":51,"schemaVersion":1,
       "searchIndex":crate::search_model::SearchAvailability::default(),
       // #851: the head's apps, when its architecture is read; the call fills them in.
       "apps":{"state":"unavailable","items":[],"noApp":null},
-      "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,
-        "sourceLines":200,"defaultLimit":20,"callDefaultLimit":super::CALL_DEFAULT_LIMIT,
+      "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":crate::store::mcp_read::SOURCE_BYTES,
+        "sourceLines":crate::store::mcp_read::SOURCE_LINES,"defaultLimit":20,"callDefaultLimit":super::CALL_DEFAULT_LIMIT,
         "maxLimit":50,"pageBytes":super::architecture::PAGE_BYTES,"calleeTextBytes":CALLEE_TEXT_BYTES,
-        "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::MAX_CONNECTION_CALLS}},
+        "hintWorkMs":1000,"deadlineMs":deadline_ms,"concurrency":super::admission::MAX_ACTIVE}},
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
 }
 
@@ -297,7 +297,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-/// A declaration cannot be shortened: its measured record and closure fit together or fail.
+/// The measured record and closure fit together or fail; only the optional body can shrink.
 pub fn declaration(
     id: &Value,
     result: crate::store::mcp_read::McpDeclarationWithLines,
@@ -306,8 +306,11 @@ pub fn declaration(
     catching_up: bool,
     modern: bool,
 ) -> Option<Value> {
-    let source = &result.source;
-    let result = &result.selected;
+    let crate::store::mcp_read::McpDeclarationWithLines {
+        selected: result,
+        source,
+        body,
+    } = result;
     let (documents, refs) = document_table([&source.document]).ok()?;
     let mut compact = serde_json::to_value(&result.declaration).ok()?;
     let fields = compact.as_object_mut()?;
@@ -329,16 +332,52 @@ pub fn declaration(
     ));
     let basis = json!({"indexGeneration":result.pin.index_generation.to_string(),
         "indexRevision":result.pin.index_revision});
-    let envelope = json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
+    let mut envelope = json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
         "evidenceBasis":basis,
         "data":{"stableLookupKey":source.stable_lookup_key,"displayKey":crate::references::display_key(&result.declaration),"declaration":compact,"doc":doc,"lines":source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),"documents":documents,
             "evidence":{"evidenceTier":"syntax","semanticBasis":null,"freshness":"fresh","staleBecause":[]},
             "coverage":result.coverage,"provenance":result.provenance},
         "warnings":warnings,"partial":incomplete,"truncated":false,"truncationReason":null,
         "semanticStatus":semantic_status(tiers, [result.declaration.document.language.as_str()])});
-    let frame = json!({"jsonrpc":"2.0","id":id,
-        "result":super::tools::result("trellis_declaration", envelope.clone(), modern)});
-    (serde_json::to_vec(&frame).ok()?.len() < super::wire::RESPONSE_BYTES).then_some(envelope)
+    let fits = |envelope: &Value| {
+        let frame = json!({"jsonrpc":"2.0","id":id,
+             "result":super::tools::result("trellis_declaration", envelope.clone(), modern)});
+        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
+    };
+    if let Some(body) = body {
+        let write_body = |envelope: &mut Value, text: &str, omitted: u64| {
+            envelope["data"]["body"] =
+                json!({"text":text,"truncated":omitted > 0,"omittedLines":omitted});
+            fits(envelope)
+        };
+        if !write_body(&mut envelope, &body.text, body.omitted_lines) {
+            // Escape expansion or accompanying evidence can exhaust the frame before the
+            // raw source limits. Count the additional omissions at whole LF boundaries.
+            let ends: Vec<usize> = std::iter::once(0)
+                .chain(body.text.split_inclusive('\n').scan(0, |end, line| {
+                    *end += line.len();
+                    Some(*end)
+                }))
+                .collect();
+            let omitted = |shown: usize| body.omitted_lines + (ends.len() - 1 - shown) as u64;
+            let mut low = 0;
+            let mut high = ends.len() - 1;
+            while low + 1 < high {
+                let shown = (low + high) / 2;
+                if write_body(&mut envelope, &body.text[..ends[shown]], omitted(shown)) {
+                    low = shown;
+                } else {
+                    high = shown;
+                }
+            }
+            if !write_body(&mut envelope, &body.text[..ends[low]], omitted(low)) {
+                return None;
+            }
+        }
+        Some(envelope)
+    } else {
+        fits(&envelope).then_some(envelope)
+    }
 }
 
 /// Budget the actual structured-plus-summary JSON-RPC frame, including LF.
@@ -1304,6 +1343,11 @@ pub fn call_graph(
             };
             let mut projected = serde_json::to_value(result)
                 .map_err(|_| "store_unavailable: call graph projection")?;
+            let mut requested = json!(requested);
+            if result.request.direction == crate::graph_query::GraphDirection::Callers {
+                requested["direction"] = json!("callers");
+                projected["request"]["direction"] = json!("callers");
+            }
             let Value::Array(rows) = projected["provenance"].take() else {
                 return Err("store_unavailable: call graph provenance projection");
             };
@@ -1490,10 +1534,7 @@ pub fn incoming(
     fn binding_match(bound: Option<&crate::store::CallSemantic>, selected: &str) -> usize {
         use crate::semantic_records::Target;
         let Some(bound) = bound else { return 3 };
-        if bound.boundary_reason == crate::graph_query::BoundaryReason::None
-            && bound.effective_freshness == crate::semantic_evidence::Freshness::Fresh
-            && bound.target_id.as_deref() == Some(selected)
-        {
+        if bound.fresh_direct_target() == Some(selected) {
             return 0;
         }
         match &bound.binding.declared_target {

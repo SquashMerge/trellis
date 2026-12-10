@@ -37,8 +37,8 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch`:
   another declaration with the same name.
 - Only `boundHere` is proof. Treat `pointsHere`, `pointsElsewhere` and `noTarget` callers
   as possibly affected until the source shows otherwise: a stale or ambiguous binding can
-  point elsewhere, so never rule a caller out on `pointsElsewhere` alone. Read them with
-  `trellis_read_source`.
+  point elsewhere, so never rule a caller out on `pointsElsewhere` alone. Use the returned
+  paths and lines to check the callers with your own file-reading tool.
 - `truncated:true`, or a count above your limit, means there are more callers. Narrow the
   question rather than assume the rest look the same.
 

@@ -314,21 +314,16 @@ fn accept(
     }
 }
 
-/// Discard only paths inside a subtree capture always excludes. A disappeared
-/// endpoint, symlink ancestor or running executable is uncertain
+/// Discard only paths inside a subtree capture always excludes. An unclassified
+/// vanished endpoint, symlink ancestor or running executable is uncertain
 /// and must retain its full inventory intent. A mixed rename is never discarded.
 ///
-/// One disappeared endpoint is certain (#1567): a path below a directory that
-/// capture excludes by name alone (`.git`, `node_modules`, `.venv`,
-/// `.trellis`), when that directory is still there and is a real directory
-/// reached without a symlink. Capture never descends into it, whatever it
-/// holds, so nothing that came or went below it can have been a source.
-/// `git status` creates and removes `.git/index.lock` this way. A rename that
-/// names only one end is never certain on a disappeared path: its other end
-/// is unknown and may be a source (FSEvents reports unpaired renames). The excluded
-/// directory's own disappearance stays uncertain, and so does a disappeared
-/// path under `target`, `dist` or `build`, whose exclusion depends on shape
-/// and which can hold the running executable.
+/// A vanished descendant is certain below a still-existing real directory
+/// excluded by capture's layout policy, reached without a symlink. That policy
+/// is independent of ignore-file rules, including negations and nested rules.
+/// Its Java source-layout exception is shared rather than approximated here.
+/// The excluded directory's own disappearance stays uncertain. A rename must
+/// name both endpoints, and ignore-policy inputs always retain inventory intent.
 fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> bool {
     if event.paths.is_empty() || matches!(event.kind, EventKind::Any | EventKind::Other) {
         return false;
@@ -342,6 +337,9 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
     // A rename's other end is known only when the event names both.
     let ends_known =
         !matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) || event.paths.len() == 2;
+    if !ends_known {
+        return false;
+    }
     event.paths.iter().all(|path| {
         let absolute = if path.is_absolute() {
             path.clone()
@@ -360,46 +358,38 @@ fn certainly_excluded(event: &Event, root: &Path, executable: Option<&Path>) -> 
         let Ok(relative) = absolute.strip_prefix(root) else {
             return false;
         };
+        if relevant_input(relative)
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return false;
+        }
         let mut current = root.to_path_buf();
-        let mut parts = Vec::new();
         let mut excluded = false;
-        // Inside an existing real directory that capture excludes by name.
-        let mut below_named = false;
+        // Inside an existing real directory that capture never descends into.
+        let mut below_excluded = false;
         for component in relative.components() {
             let Component::Normal(part) = component else {
                 return false;
             };
             current.push(part);
-            let Ok(meta) = fs::symlink_metadata(&current) else {
-                // Disappeared: certain only below such a directory (#1567).
-                return below_named && ends_known;
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(meta) => meta,
+                // No need to stat the remainder of a vanished output subtree.
+                Err(error) => {
+                    return below_excluded && error.kind() == std::io::ErrorKind::NotFound;
+                }
             };
             if meta.file_type().is_symlink() {
                 return false;
             }
-            parts.push(part.to_string_lossy().into_owned());
-            match part.to_str() {
-                Some(".git" | "node_modules" | ".venv" | ".trellis") => {
-                    excluded = true;
-                    below_named |= meta.file_type().is_dir();
-                }
-                Some("target" | "dist" | "build") => {
-                    // Capture admits Java output subtrees below src/main,
-                    // src/test and src/testFixtures/java. Any uncertain shape
-                    // stays accepted rather than mirroring ignore internals.
-                    let java_output = parts.windows(3).any(|window| {
-                        window[0] == "src"
-                            && matches!(window[1].as_str(), "main" | "test" | "testFixtures")
-                            && window[2] == "java"
-                    });
-                    if !java_output {
-                        excluded = true;
-                    }
-                }
-                _ => {}
+            if crate::capture::excluded_directory(current.strip_prefix(root).unwrap()) {
+                excluded = true;
+                below_excluded |= meta.file_type().is_dir();
             }
         }
-        excluded && (resolved.is_some() || (below_named && ends_known))
+        excluded && (resolved.is_some() || below_excluded)
     })
 }
 
@@ -1162,7 +1152,7 @@ mod ingress_tests {
     /// has disappeared below a directory capture excludes by name is certain
     /// noise; every other disappeared path keeps the conservative rule.
     #[test]
-    fn a_disappeared_path_is_certain_only_below_a_directory_excluded_by_name() {
+    fn a_disappeared_path_is_certain_only_below_a_directory_excluded_by_layout() {
         use notify::event::{CreateKind, RemoveKind, RenameMode};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("work");
@@ -1175,6 +1165,11 @@ mod ingress_tests {
             ".venv",
             ".trellis",
             "target",
+            "dist",
+            "build",
+            "src/main/java/target",
+            "src/test/java/dist",
+            "src/testFixtures/java/build",
             "src",
             "worktree",
             "elsewhere/.git",
@@ -1201,6 +1196,9 @@ mod ingress_tests {
             "node_modules/pkg/index.js",
             ".venv/lib/site.py",
             ".trellis/rules.toml.tmp",
+            "target/debug/gone.o",
+            "dist/tmp/gone.js",
+            "build/tmp/gone.java",
         ] {
             assert!(excluded(created, &[gone]), "create of {gone}");
             assert!(excluded(removed, &[gone]), "remove of {gone}");
@@ -1212,7 +1210,12 @@ mod ingress_tests {
             // The conservative rule everywhere else.
             "src/gone.js",
             "gone/old.js",
-            "target/debug/gone.o",
+            "src/main/java/target/gone.java",
+            "src/test/java/dist/gone.java",
+            "src/testFixtures/java/build/gone.java",
+            "target/gone/../../src/gone.js",
+            "target/.gitignore",
+            "dist/nested/.ignore",
             // The excluded directory itself went, or never was one.
             "missing/.git",
             "missing/.git/index.lock",
@@ -1241,6 +1244,17 @@ mod ingress_tests {
         }
         // A rename with one end outside the excluded directory is still mixed.
         assert!(!excluded(renamed, &[".git/index.lock", "src/gone.js"]));
+        assert!(excluded(renamed, &["target/gone.o", "dist/gone.js"]));
+        fs::write(root.join("target/present.js"), "noise").unwrap();
+        assert!(!excluded(removed, &["target/present.js/child"]));
+        assert!(!excluded(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            &["target/present.js"]
+        ));
+        assert!(!excluded(renamed, &["target/gone.js", "src/gone.js"]));
+        assert!(!excluded(renamed, &["src/gone.js", "dist/gone.js"]));
+        fs::remove_dir_all(root.join("target")).unwrap();
+        assert!(!excluded(removed, &["target/gone.o"]));
         fs::remove_dir_all(root.join(".git")).unwrap();
         assert!(!excluded(removed, &[".git"]));
         assert!(!excluded(removed, &[".git/index.lock"]));
@@ -1882,6 +1896,46 @@ mod notify9_tests {
         });
     }
 
+    /// Edit `dir` until `watch` reports one of the edits as
+    /// `reported/edit<n>.js`, writing a new file about every half second
+    /// and counting the files in `edits`.
+    ///
+    /// One write is not enough (#1619). On a loaded macOS host, FSEvents
+    /// can drop a single file event with no rescan notice, on a stream that
+    /// is already live and has delivered other events, and with either
+    /// start mode (a concrete event ID or "since now"). A readiness signal
+    /// cannot help, so the edit itself is repeated until one is observed.
+    /// Each attempt is a new path, so none shares a file with an earlier,
+    /// possibly undelivered event. The property under test is the
+    /// path form an edit is reported in, not the delivery of any one write;
+    /// the hang backstop still bounds the wait.
+    fn edit_until_reported(
+        watch: &mut WatchSignals,
+        dir: &Path,
+        reported: &Path,
+        edits: &mut usize,
+        what: &str,
+    ) {
+        let mut polls = 0;
+        crate::testing::wait_until(what, || {
+            let reported_edit = |path: &PathBuf| {
+                path.parent() == Some(reported)
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("edit"))
+            };
+            if watch.drain().paths.iter().any(reported_edit) {
+                return true;
+            }
+            if polls % 50 == 0 {
+                fs::write(dir.join(format!("edit{edits}.js")), "function e() {}\n").unwrap();
+                *edits += 1;
+            }
+            polls += 1;
+            false
+        });
+    }
+
     /// Audits 2, 4 and 5 with real OS delivery: a checkout nested inside
     /// another watched checkout sees its own edits, in its own root's path
     /// form, and its own root change. Each checkout has its own notify
@@ -1893,16 +1947,24 @@ mod notify9_tests {
         let outer_root = fs::canonicalize(temp.path()).unwrap().join("outer");
         let inner_root = outer_root.join("inner");
         fs::create_dir_all(&inner_root).unwrap();
-        fs::write(inner_root.join("a.js"), "function before() {}\n").unwrap();
         let mut outer = native(&outer_root);
         let mut inner = native(&inner_root);
-        fs::write(inner_root.join("a.js"), "function after() {}\n").unwrap();
-        crate::testing::wait_until("the inner edit", || {
-            inner.drain().paths.contains(Path::new("a.js"))
-        });
-        crate::testing::wait_until("the outer copy of the inner edit", || {
-            outer.drain().paths.contains(Path::new("inner/a.js"))
-        });
+        let mut edits = 0;
+        edit_until_reported(
+            &mut inner,
+            &inner_root,
+            Path::new(""),
+            &mut edits,
+            "the inner edit",
+        );
+        // The outer watcher still holds every inner edit it was sent.
+        edit_until_reported(
+            &mut outer,
+            &inner_root,
+            Path::new("inner"),
+            &mut edits,
+            "the outer copy of an inner edit",
+        );
         fs::rename(&inner_root, outer_root.join("moved")).unwrap();
         wait_urgent(&mut inner, "the inner root change");
     }

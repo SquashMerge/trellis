@@ -68,12 +68,15 @@ An empty primary range (start equal to end) is accepted only for a scip-typescri
 
 `Symbol.key` uniqueness is per namespace: each Cargo target is a namespace, derived only from the retained `Cargo.toml` config inputs (root and nested, as #443 admits nested `package.json`) and the target roots and module trees in the captured sources, as [contract v1](../contract-v1.md#cargo-target-namespaces) specifies. The envelope of a Rust document with a determined target carries `cargoTarget: {kind, package, root, version}`, so its fact digest and proof identity include the namespace; every other envelope is unchanged. Target-scoped keys are `{scope: target, document: <crate root>}`. A use resolves in its own target first, then in the single library target that defines the key and whose manifest `[package]` name (and stated version) match the package the key names, then globally; a document whose target is not determined keeps global keys, and its uses take a library's key only when that library is the one target defining it. A duplicate within one target, or a global key that equals a target-scoped key, still rejects the artifact typed. Batch staging, the in-memory join and stored-original rejoin derive identical targets from the same captured inputs.
 
+*Amended by [#1602: a symbol key the producer shares is left out, not the artifact](../../amendments/contract-v1/1602-shared-symbol-keys.md).*
+
 ## Amendment: per-document enforcement and the identical-version restored source (#567, owner ruling 2026-11-01)
 
 **Per-document enforcement.** The witness-aware final validator's "complete combined output" need not be materialized: for a witnessed LOCAL publication, the capture is checked once and each document's output is then checked and written on its own. This holds because of these invariants:
 
 - **Proof and occurrence identities are document-bound.** A raw proof's tuple names its language and path, and an occurrence ID its document version, so duplicates cannot cross documents.
 - **Symbol keys come from one fully validated original artifact per producer.** The witnessed path runs only on a single-artifact batch. Global and Cargo-target keys are only retained or removed from what that artifact's whole-publication validation admitted; a rejoin mints no new key. Symbol uniqueness follows from this, not from document scoping.
+  *Amended by [#1611: a shared symbol key is restored once it becomes unique](../../amendments/contract-v1/1611-restore-unique-shared-keys.md).*
 - **Changed and new documents add no semantic facts on this route.** They add coverage only.
 
 Per-document fact, proof and coverage checks, current-target existence and uniqueness, and the outer atomic native and semantic transaction all remain required. A missing proof must name an absent target. This narrows how the combined output is enforced; it does not waive combined-output correctness. Proof membership alone is no parity proof: a row fused from several claims keeps only their merged targets and roles, so when a target is lost under such a row, FULL decides.

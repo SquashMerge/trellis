@@ -22,6 +22,37 @@ test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
 });
 
 
+// These are the default small envelopes; the full catalog above is
+// `trellis mcp --tools all --full-output-schemas`.
+const envelopes = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog-envelope.json", import.meta.url)));
+
+test("the default envelope catalog is a valid tools/list result for the MCP SDK", () => {
+  for (const result of [{ tools: envelopes }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: envelopes }]) {
+    const parsed = ListToolsResultSchema.safeParse(result);
+    assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  }
+  const defaults = tools.filter(tool => tool.name !== "trellis_read_source");
+  assert.equal(envelopes.length, 14);
+  assert.deepEqual(envelopes.map(tool => tool.name), defaults.map(tool => tool.name));
+  envelopes.forEach((envelope, index) => {
+    const { outputSchema, ...rest } = envelope;
+    const { outputSchema: full, ...same } = defaults[index];
+    assert.deepEqual(rest, same, envelope.name);
+    assert.equal(outputSchema.type, "object", envelope.name);
+    const text = JSON.stringify(outputSchema);
+    for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
+      assert.ok(!text.includes(`"${keyword}"`), `${envelope.name}: ${keyword}`);
+    }
+    assert.ok(Object.keys(outputSchema.properties.data.properties).length > 0, envelope.name);
+    // The shared envelope fields every tool answers with are named.
+    const named = Object.keys(outputSchema.properties);
+    for (const field of ["schemaVersion", "requestId", "data", "error"]) {
+      assert.ok(named.includes(field), `${envelope.name}: ${field}`);
+    }
+    assert.ok(full.oneOf.length > 1, envelope.name);
+  });
+});
+
 test("find and declaration schemas require closed declaration roles", () => {
   for (const [toolName, definitionName] of [
     ["trellis_find_symbols", "Symbol"],
@@ -54,7 +85,7 @@ const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the fifteen-tool order and unchanged schemas are explicit", () => {
+test("the opt-in fifteen-tool order and describe version are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
@@ -63,7 +94,7 @@ test("the fifteen-tool order and unchanged schemas are explicit", () => {
     "trellis_rules_for",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 45);
+  assert.equal(describe.toolVersion.const, 51);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -72,6 +103,23 @@ test("the fifteen-tool order and unchanged schemas are explicit", () => {
   assert.deepEqual(symbolFields, findSymbol.properties);
   assert.deepEqual(search.outputSchema.$defs.SearchHit.required,
     [...findSymbol.required, "rank", "matchedBy"]);
+});
+
+test("declaration advertises a boolean body opt-in and has a closed body schema", () => {
+  const declaration = tools.find(tool => tool.name === "trellis_declaration");
+  const compact = envelopes.find(tool => tool.name === declaration.name);
+  const args = ajv.compile(declaration.inputSchema);
+  const base = {schemaVersion: 1, lookupKey: "src/lib.rs::run"};
+  assert.ok(args(base));
+  assert.ok(args({...base, includeBody: true}));
+  assert.ok(args({...base, includeBody: false}));
+  assert.equal(args({...base, includeBody: "true"}), false);
+  assert.deepEqual(compact.outputSchema.properties.data.properties.body, {type: "object"});
+  const full = declaration.outputSchema;
+  const body = ajv.compile({...full.oneOf[0].properties.data.properties.body, $defs: full.$defs});
+  assert.ok(body({text: "", truncated: true, omittedLines: 1}));
+  assert.equal(body({text: "", truncated: true}), false);
+  assert.equal(body({text: "", truncated: true, omittedLines: 1, extra: true}), false);
 });
 
 test("describe configuration is optional, closed, and separate from query readiness", () => {
@@ -207,6 +255,10 @@ test("call graph accepts only its closed, unclamped public input", () => {
   assert.ok(validate({ ...valid, depth: 0, maxNodes: 1, maxCalls: 0 }));
   assert.ok(validate({ ...valid, depth: 5, maxNodes: 150, maxCalls: 500, semanticProducerId: null }));
   assert.ok(validate({ ...valid, semanticProducerId: "scip-typescript" }));
+  assert.equal(graph.inputSchema.properties.direction.default, "callees");
+  for (const direction of ["callees", "callers"]) assert.ok(validate({ ...valid, direction }));
+  for (const direction of [null, "incoming", 1]) assert.equal(validate({ ...valid, direction }), false);
+  assert.match(graph.description, /which functions reach X within N calls\?/);
   for (const depth of [6, -1, 1.5, null, "2"]) assert.equal(validate({ ...valid, depth }), false, `depth ${depth}`);
   for (const maxNodes of [0, 151, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxNodes }), false, `maxNodes ${maxNodes}`);
   for (const maxCalls of [-1, 501, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxCalls }), false, `maxCalls ${maxCalls}`);

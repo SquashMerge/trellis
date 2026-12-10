@@ -229,6 +229,8 @@ fn stop_fixture_daemon(home: &Path) {
     drop(connection);
 }
 
+const ALL_TOOLS: &[&str] = &["--tools", "all"];
+
 struct Peer {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -258,6 +260,18 @@ impl Peer {
             &[],
         )
     }
+    /// `trellis mcp` with these extra arguments.
+    fn start_with_args(workspace: Option<&Path>, args: &[&str]) -> Self {
+        Self::start_with_fixture_home_args(
+            tempfile::tempdir().unwrap(),
+            workspace,
+            None,
+            None,
+            None,
+            &[],
+            args,
+        )
+    }
     fn start_with_phase_env(
         workspace: Option<&Path>,
         phase: Option<(&str, &Path)>,
@@ -273,6 +287,12 @@ impl Peer {
         )
     }
     fn start_with_causal_witness(workspace: Option<&Path>) -> (Self, tokio::net::UnixListener) {
+        Self::start_with_causal_witness_args(workspace, &[])
+    }
+    fn start_with_causal_witness_args(
+        workspace: Option<&Path>,
+        args: &[&str],
+    ) -> (Self, tokio::net::UnixListener) {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -284,7 +304,15 @@ impl Peer {
             fs::metadata(home.path()).unwrap().permissions().mode() & 0o077,
             0
         );
-        let peer = Self::start_with_fixture_home(home, workspace, None, None, Some(&socket), &[]);
+        let peer = Self::start_with_fixture_home_args(
+            home,
+            workspace,
+            None,
+            None,
+            Some(&socket),
+            &[],
+            args,
+        );
         (peer, listener)
     }
     fn start_with_fixture_home(
@@ -295,10 +323,22 @@ impl Peer {
         causal_socket: Option<&Path>,
         env: &[(&str, &std::ffi::OsStr)],
     ) -> Self {
+        Self::start_with_fixture_home_args(home, workspace, cwd, phase, causal_socket, env, &[])
+    }
+    fn start_with_fixture_home_args(
+        home: tempfile::TempDir,
+        workspace: Option<&Path>,
+        cwd: Option<&Path>,
+        phase: Option<(&str, &Path)>,
+        causal_socket: Option<&Path>,
+        env: &[(&str, &std::ffi::OsStr)],
+        args: &[&str],
+    ) -> Self {
         let stderr_path = home.path().join("mcp-stderr.log");
         let stderr = fs::File::create(&stderr_path).unwrap();
         let mut cmd = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
         cmd.arg("mcp")
+            .args(args)
             .current_dir(cwd.unwrap_or(home.path()))
             .env("HOME", home.path())
             .env("XDG_CACHE_HOME", home.path().join("cache"))
@@ -722,7 +762,8 @@ pub(crate) fn tool(v: &Value, code: Option<&str>, modern: bool) {
     assert_eq!(text, expected);
     assert_eq!(v["result"]["content"].as_array().unwrap().len(), 1);
 }
-/// Validate actual tool envelopes, not the summary string, with each catalog JSON Schema.
+/// Validate actual tool envelopes, not the summary string, with each catalog JSON Schema:
+/// the full schema and the small envelope `tools/list` advertises by default (#1590).
 pub(crate) fn validate_structured_content(pairs: &[Value]) {
     let script = r#"
 const {createRequire} = require('node:module');
@@ -731,12 +772,19 @@ const requireFromTests = createRequire(process.cwd() + '/tests/mcp/package.json'
 const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
+const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
 const inputs = JSON.parse(readFileSync(0, 'utf8'));
-for (const {name, structuredContent} of inputs) {
+for (const {name, structuredContent, advertisedSchema} of inputs) {
     const schema = catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
     const validate = ajv.compile(schema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)}`);
+    const envelopeSchema = advertisedSchema ?? envelopes.find(tool => tool.name === name)?.outputSchema;
+    if (envelopeSchema) {
+        const envelope = ajv.compile(envelopeSchema);
+        if (!envelope(structuredContent))
+            throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
+    }
     if (structuredContent.error?.code === 'invalid_request' && !('workspace' in structuredContent)) {
         if ('attemptedWorkspace' in structuredContent.error || 'catchingUp' in structuredContent)
             throw Error(`${name}: unexpected pre-resolution field`);
@@ -1121,7 +1169,7 @@ fn no_db_under_except(root: &Path, allowed: &[PathBuf]) {
 }
 
 #[test]
-fn both_modes_full_catalog_tools_and_lifecycle() {
+fn both_modes_default_catalog_tools_and_lifecycle() {
     for legacy in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let root = checkout(tmp.path());
@@ -1166,9 +1214,10 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
             modern(json!("catalog"), "tools/list", json!({}))
         };
         let response = peer.ask(list);
+        // #1590: by default each tool advertises its small output envelope.
         let catalog: Value =
-            serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
-        assert_eq!(catalog.as_array().unwrap().len(), 15);
+            serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
+        assert_eq!(catalog.as_array().unwrap().len(), 14);
         let expected_list = |id: Value| {
             let result = if legacy {
                 json!({"tools":catalog})
@@ -1212,6 +1261,10 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
                 modern(json!(i + 20), "tools/call", fields)
             };
             let reply = peer.ask(call);
+            if name == "trellis_read_source" {
+                error(&reply, -32602, json!(i + 20));
+                continue;
+            }
             tool(
                 &reply,
                 if i == 0 {
@@ -1316,11 +1369,75 @@ fn both_modes_full_catalog_tools_and_lifecycle() {
         peer.assert_success("trellis mcp");
     }
 }
+/// The catalog choice and output schema detail are independent in both wire modes.
+#[test]
+fn tool_set_and_output_schema_flags_are_independent() {
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    let full: Value = serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
+    let envelope: Value =
+        serde_json::from_str(include_str!("../fixtures/mcp/catalog-envelope.json")).unwrap();
+    let default_full = json!(
+        full.as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["name"] != "trellis_read_source")
+            .collect::<Vec<_>>()
+    );
+    for (args, expected, source_enabled) in [
+        (&[][..], envelope, false),
+        (&["--full-output-schemas"][..], default_full, false),
+        (
+            ALL_TOOLS,
+            json!(advertised(OutputSchemas::Envelope, ToolSet::All)),
+            true,
+        ),
+        (&["--tools", "all", "--full-output-schemas"][..], full, true),
+    ] {
+        for legacy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = checkout(tmp.path());
+            let mut peer = Peer::start_with_args(Some(&root), args);
+            let reply = if legacy {
+                peer.ask(request(
+                    json!(1),
+                    "initialize",
+                    fixture()["legacyInitialize"].clone(),
+                ));
+                peer.send_raw(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+                peer.ask(request(json!(2), "tools/list", json!({})))
+            } else {
+                peer.ask(modern(json!(1), "server/discover", json!({})));
+                peer.ask(modern(json!(2), "tools/list", json!({})))
+            };
+            assert_eq!(
+                reply["result"]["tools"], expected,
+                "{args:?} legacy={legacy}"
+            );
+            let reply = peer.ask(call(
+                legacy,
+                json!(3),
+                "trellis_read_source",
+                json!({"schemaVersion":1,"path":"missing.js","startLine":1,"endLine":1}),
+            ));
+            if source_enabled {
+                // The checkout can still be settling; either result comes from the source handler.
+                let code = reply["result"]["structuredContent"]["error"]["code"]
+                    .as_str()
+                    .unwrap();
+                assert!(matches!(code, "not_found" | "index_not_ready"), "{reply}");
+                tool(&reply, Some(code), !legacy);
+            } else {
+                error(&reply, -32602, json!(3));
+            }
+            peer.assert_success("trellis mcp");
+        }
+    }
+}
 #[test]
 fn framing_ids_negotiation_and_application_validation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = checkout(tmp.path());
-    let mut peer = Peer::start(Some(&root));
+    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
     peer.send_raw(b"[1]");
     error(&peer.reply(), -32600, Value::Null);
     peer.send_raw(b"{not json}");
@@ -1456,7 +1573,7 @@ fn legacy_title_recovery_max_id_and_root_selection() {
             .as_array()
             .unwrap()
             .len(),
-        15
+        14
     );
     peer.assert_success("trellis mcp");
     // Topology overlap is refused before marker attachment.
@@ -2091,7 +2208,7 @@ async fn wire_lines_remain_when_source_line_or_byte_cap_refuses() {
     let root_key = trellis::store::topology::WorkspaceIdentity::discover(Some(&root), &root)
         .unwrap()
         .root_key;
-    let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
+    let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), ALL_TOOLS);
     tool(
         &peer.ask(call(
             false,
@@ -2130,6 +2247,36 @@ async fn wire_lines_remain_when_source_line_or_byte_cap_refuses() {
         ));
         tool(&declaration, None, true);
         let declaration_data = &declaration["result"]["structuredContent"]["data"];
+        assert!(declaration_data.get("body").is_none());
+        let with_body = peer.ask(call(
+            false,
+            json!(5 + offset),
+            "trellis_declaration",
+            json!({"schemaVersion":1,"symbolId":symbol["symbolId"],"includeBody":true,"expectedBasis":pin}),
+        ));
+        tool(&with_body, None, true);
+        let body = &with_body["result"]["structuredContent"]["data"]["body"];
+        assert_eq!(body["truncated"], true, "{with_body}");
+        if too_many_lines {
+            let prefix = peer.ask(call(
+                false,
+                json!(6 + offset),
+                "trellis_read_source",
+                json!({"schemaVersion":1,"path":path,"startLine":1,"endLine":200,"expectedBasis":pin}),
+            ));
+            tool(&prefix, None, true);
+            assert_eq!(
+                body["text"],
+                prefix["result"]["structuredContent"]["data"]["text"]
+            );
+            assert_eq!(body["omittedLines"], 3);
+        } else {
+            // No partial lines, even when the first line alone exceeds the byte cap.
+            assert_eq!(body, &json!({"text":"","truncated":true,"omittedLines":1}));
+        }
+        validate_structured_content(&[json!({
+            "name":"trellis_declaration", "structuredContent":with_body["result"]["structuredContent"]
+        })]);
         for (item_data, item) in [(found_data, symbol), (declaration_data, declaration_data)] {
             let version = emitted_document(item_data, item);
             if offset == 0 {
@@ -2216,7 +2363,7 @@ async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
         .unwrap()
         .root_key;
     for legacy in [false, true] {
-        let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
+        let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), ALL_TOOLS);
         if legacy {
             ready_legacy(&mut peer);
         }
@@ -2508,7 +2655,7 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
         .unwrap()
         .root_key;
     for legacy in [false, true] {
-        let (mut peer, witness) = Peer::start_with_causal_witness(Some(&root));
+        let (mut peer, witness) = Peer::start_with_causal_witness_args(Some(&root), ALL_TOOLS);
         let mut settled_pin: Option<Value> = None;
         if legacy {
             ready_legacy(&mut peer)
@@ -2641,7 +2788,7 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
         b"original source bytes"
     );
     fs::write(root.join("src-sentinel.txt"), b"changed source contents").unwrap();
-    let mut peer = Peer::start(Some(&root));
+    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
     let args = json!({"schemaVersion":1,"path":"src-sentinel.txt","startLine":1,"endLine":1,"expectedContentHash":"a".repeat(64)});
     exact_tool_for_id(
         &peer.ask(call(false, json!(heavy_id), "trellis_read_source", args)),
@@ -2914,7 +3061,7 @@ fn unusable_index_sentinels_do_not_change_unavailable_projection_or_get_repaired
             .unwrap()
             .as_bytes(),
     ));
-    let mut peer = Peer::start(Some(&root));
+    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
     assert_eq!(
         peer.ask(modern(json!(1), "server/discover", json!({})))["result"]["resultType"],
         "complete"
@@ -3251,7 +3398,7 @@ fn per_call_linked_worktree_selection_and_closed_failures() {
             .unwrap();
     let linked_marker = linked_git.join("trellis/workspace-id");
     for legacy in [false, true] {
-        let mut peer = Peer::start(Some(&main));
+        let mut peer = Peer::start_with_args(Some(&main), ALL_TOOLS);
         if legacy {
             ready_legacy(&mut peer);
         }
@@ -3443,7 +3590,7 @@ fn per_call_selection_admits_unrelated_checkouts() {
     let launch = launch.canonicalize().unwrap();
     let unrelated = unrelated.canonicalize().unwrap();
     let clone = clone.canonicalize().unwrap();
-    let mut peer = Peer::start(Some(&launch));
+    let mut peer = Peer::start_with_args(Some(&launch), ALL_TOOLS);
     let mut id = 10;
     for (selected, label, only, absent, file) in [
         (
@@ -3644,7 +3791,15 @@ fn final_resolved_drift_is_attributed_for_five_tools_and_both_modes() {
                 };
                 let socket = temp.path().join("phase.sock");
                 let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-                let mut peer = Peer::start_with_phase(Some(&main), None, Some((stage, &socket)));
+                let mut peer = Peer::start_with_fixture_home_args(
+                    tempfile::tempdir().unwrap(),
+                    Some(&main),
+                    None,
+                    Some((stage, &socket)),
+                    None,
+                    &[],
+                    ALL_TOOLS,
+                );
                 if legacy {
                     ready_legacy(&mut peer);
                 }
@@ -6030,7 +6185,16 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
     let envelope = &expired["result"]["structuredContent"];
     assert!(envelope.get("data").is_none());
     assert_eq!(envelope["error"]["retryable"], true);
-    let codes = trellis::mcp::catalog::list(true)["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]["properties"]["code"]["enum"].as_array().unwrap().clone();
+    let catalog = trellis::mcp::catalog::list(
+        true,
+        trellis::mcp::catalog::OutputSchemas::Full,
+        Default::default(),
+    );
+    let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
+        ["properties"]["code"]["enum"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert!(codes.contains(&envelope["error"]["code"]));
     runtime.mcp_busy_reads_for_tests(0).unwrap();
     drop(client);
@@ -6042,7 +6206,7 @@ fn invalid_calls_and_non_w1_stubs_never_open_derived_databases() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
     for legacy in [false, true] {
-        let mut peer = Peer::start(Some(&root));
+        let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
         if legacy {
             ready_legacy(&mut peer);
         } else {
@@ -6184,7 +6348,7 @@ pub(crate) async fn architecture_built(
         .unwrap();
 }
 
-/// One daemon-socket MCP connection served on a thread.
+/// One daemon-socket MCP connection served on a thread, with every handler enabled.
 pub(crate) fn socket_session(
     identity: &trellis::store::topology::WorkspaceIdentity,
     registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
@@ -6271,6 +6435,7 @@ fn served_session(
         workspace = workspace.with_call_deadline_for_tests(deadline);
     }
     let workspace = workspace
+        .with_tool_set(trellis::mcp::catalog::ToolSet::All)
         .with_transport_hooks_for_tests(hooks)
         .with_call_workers_for_tests(workers);
     let registry = registry.clone();
@@ -6296,112 +6461,160 @@ pub(crate) fn next_reply(reader: &mut BufReader<std::os::unix::net::UnixStream>)
     serde_json::from_str(&line).unwrap()
 }
 
-/// Decision 0009 §7: four admitted calls on a connection run at once; a fifth
-/// is refused at once, without queueing, in the pre-resolution shape.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn four_calls_run_concurrently_and_a_fifth_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
-    let gate = ReadGate::default();
-    runtime.set_mcp_read_gate_for_tests(gate.hook());
-    let (mut client, mut reader, session) = socket_session(&identity, &registry, 71, None);
-    for id in 1..=4 {
-        writeln!(client, "{}", describe_call(id)).unwrap();
-    }
-    let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(4))
-        .await
-        .unwrap();
-    writeln!(client, "{}", describe_call(5)).unwrap();
-    let refused = next_reply(&mut reader);
-    assert_eq!(refused["id"], 5, "{refused}");
-    let envelope = &refused["result"]["structuredContent"];
-    assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
-    assert_eq!(envelope["error"]["retryable"], true);
-    // #528: the refusal names the per-connection limit so an agent can adapt.
+/// Observe dispatch order at the coordinator, independently of worker scheduling.
+#[derive(Debug, PartialEq, Eq)]
+enum AdmissionEvent {
+    Started(i64),
+    Queued(i64),
+}
+
+fn admission_hooks(
+    runtime: &std::sync::Arc<trellis::daemon::registry::CheckoutRuntime>,
+) -> (
+    trellis::mcp::TransportHooksForTests,
+    std::sync::mpsc::Receiver<AdmissionEvent>,
+) {
+    let clock = runtime.clone();
+    let (send, events) = std::sync::mpsc::channel();
+    let queued = send.clone();
+    (
+        trellis::mcp::TransportHooksForTests {
+            paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+                clock.mcp_call_clock_now_for_tests()
+            })),
+            call_admitted: Some(std::sync::Arc::new(move |id| {
+                let _ = send.send(AdmissionEvent::Started(id.as_i64().unwrap()));
+            })),
+            call_queued: Some(std::sync::Arc::new(move |id| {
+                let _ = queued.send(AdmissionEvent::Queued(id.as_i64().unwrap()));
+            })),
+            ..Default::default()
+        },
+        events,
+    )
+}
+
+fn admission_event(events: &std::sync::mpsc::Receiver<AdmissionEvent>) -> AdmissionEvent {
+    events
+        .recv_timeout(trellis::testing::HANG_BACKSTOP)
+        .unwrap()
+}
+
+fn admission_failure(reply: &Value, message: &str) {
+    let envelope = &reply["result"]["structuredContent"];
+    assert_eq!(envelope["error"]["code"], "too_many_requests", "{reply}");
+    assert_eq!(envelope["error"]["retryable"], true, "{reply}");
+    assert_eq!(envelope["error"]["message"], message, "{reply}");
     assert_eq!(
-        envelope["error"]["message"],
-        "Too many concurrent tool calls on this connection (limit 4); wait for one to finish"
-    );
-    assert_eq!(
-        refused["result"]["content"][0]["text"],
-        "trellis_workspace_describe failed: too_many_requests: Too many concurrent tool calls on this connection (limit 4); wait for one to finish"
+        reply["result"]["content"][0]["text"],
+        format!("trellis_workspace_describe failed: too_many_requests: {message}")
     );
     assert_eq!(envelope["error"]["attemptedWorkspace"]["kind"], "path");
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=8 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    for id in 5..=8 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(4);
+    assert_eq!(workers.live(), 4);
     gate.open();
-    let mut answered: Vec<i64> = (0..4)
+    // Drain replies before waiting for the second wave's admission events:
+    // a call holds its active slot through the blocking socket write, and
+    // the first wave's replies need not fit in the socket buffer together.
+    let mut answered: Vec<i64> = (0..8)
         .map(|_| {
             let reply = next_reply(&mut reader);
             tool(&reply, None, true);
             reply["id"].as_i64().unwrap()
         })
         .collect();
+    for id in 5..=8 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
     answered.sort_unstable();
-    assert_eq!(answered, vec![1, 2, 3, 4]);
+    assert_eq!(answered, (1..=8).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
+    workers.await_idle();
 }
 
 /// Decision 0009 §7: a call worker keeps its permit until its thread exits,
-/// even after its call answered deadline_exceeded, across connections; the
-/// daemon-wide budget then refuses new calls until workers finish.
+/// even after its call answered deadline_exceeded. Releasing a worker wakes a
+/// waiting connection without another frame arriving there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn timed_out_workers_keep_their_permits_across_connections() {
+async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 72).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
     let gate = ReadGate::default();
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let workers = trellis::mcp::CallWorkersForTests::default();
     let mut connections = Vec::new();
     for connection in 0..4 {
-        let (mut client, mut reader, session) = budgeted_session(
-            &identity,
-            &registry,
-            72,
-            Some(Duration::from_millis(300)),
-            &workers,
-        );
+        let (hooks, events) = admission_hooks(&runtime);
+        let (mut client, reader, session) =
+            served_session(&identity, &registry, 72, None, hooks, workers.clone());
         for call in 0..4 {
             writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
+            assert_eq!(
+                admission_event(&events),
+                AdmissionEvent::Started(connection * 10 + call)
+            );
         }
+        connections.push((client, reader, session));
+    }
+    gate.await_held(16);
+    assert_eq!(workers.live(), 16);
+    runtime.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
+    for (client, reader, _) in &mut connections {
+        writeln!(client, "{}", modern(json!(80), "tools/list", json!({}))).unwrap();
         for _ in 0..4 {
-            let reply = next_reply(&mut reader);
+            let reply = next_reply(reader);
             assert_eq!(
                 reply["result"]["structuredContent"]["error"]["code"], "deadline_exceeded",
                 "{reply}"
             );
         }
-        connections.push((client, reader, session));
+        assert_eq!(next_reply(reader)["id"], 80);
     }
-    let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(16))
-        .await
-        .unwrap();
-    assert_eq!(workers.live(), 16);
     // A new connection: every permit is still held by a timed-out worker.
+    let (hooks, events) = admission_hooks(&runtime);
     let (mut client, mut reader, session) =
-        budgeted_session(&identity, &registry, 72, None, &workers);
+        served_session(&identity, &registry, 72, None, hooks, workers.clone());
     writeln!(client, "{}", describe_call(99)).unwrap();
-    let refused = next_reply(&mut reader);
-    assert_eq!(
-        refused["result"]["structuredContent"]["error"]["code"], "too_many_requests",
-        "{refused}"
-    );
-    assert_eq!(
-        refused["result"]["structuredContent"]["error"]["message"],
-        "Too many concurrent tool calls in the daemon (limit 16); retry shortly"
-    );
-    gate.open();
-    tokio::time::timeout(trellis::testing::HANG_BACKSTOP, async {
-        while workers.live() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed-out workers did not exit");
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(99));
+    assert_eq!(workers.live(), 16);
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     writeln!(client, "{}", describe_call(100)).unwrap();
+    let expired = next_reply(&mut reader);
+    assert_eq!(expired["id"], 99);
+    admission_failure(
+        &expired,
+        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    );
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(100));
+    assert_eq!(workers.live(), 16);
+    gate.open(); // The idle fifth connection receives no further input.
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(100));
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
     drop(client);
@@ -6411,6 +6624,269 @@ async fn timed_out_workers_keep_their_permits_across_connections() {
         drop(client);
         session.join().unwrap().unwrap();
     }
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_refuses_only_after_twelve_waiting_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=16 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+        let expected = if id <= 4 {
+            AdmissionEvent::Started(id)
+        } else {
+            AdmissionEvent::Queued(id)
+        };
+        assert_eq!(admission_event(&events), expected);
+    }
+    let invalid = modern(
+        json!(19),
+        "tools/call",
+        json!({"name":"trellis_workspace_describe","arguments":{}}),
+    );
+    writeln!(client, "{invalid}").unwrap();
+    writeln!(client, "{}", describe_call(17)).unwrap();
+    writeln!(client, "{}", modern(json!(20), "tools/list", json!({}))).unwrap();
+    let invalid = next_reply(&mut reader);
+    assert_eq!(invalid["id"], 19);
+    assert_eq!(
+        invalid["result"]["structuredContent"]["error"]["code"],
+        "invalid_request"
+    );
+    let refused = next_reply(&mut reader);
+    assert_eq!(refused["id"], 17);
+    admission_failure(
+        &refused,
+        "Too many queued tool calls on this connection (limit 12)",
+    );
+    assert_eq!(next_reply(&mut reader)["id"], 20);
+    assert!(events.try_recv().is_err());
+    // A cancelled queue entry makes room without waiting for any active call.
+    writeln!(client, "{}", cancel_frame(5)).unwrap();
+    writeln!(client, "{}", describe_call(18)).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(18));
+    gate.open();
+    let mut answered = Vec::new();
+    for _ in 0..16 {
+        let reply = next_reply(&mut reader);
+        tool(&reply, None, true);
+        answered.push(reply["id"].as_i64().unwrap());
+    }
+    answered.sort_unstable();
+    assert_eq!(
+        answered,
+        (1..=18)
+            .filter(|id| ![5, 17].contains(id))
+            .collect::<Vec<_>>()
+    );
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=5 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
+    gate.await_held(4);
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
+    // Wake the controlled-clock coordinator. It frees active slots at the
+    // same turn as the queue expiry; a free slot must not win over expiry.
+    writeln!(client, "{}", modern(json!(7), "tools/list", json!({}))).unwrap();
+    for id in 1..=4 {
+        let reply = next_reply(&mut reader);
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["code"],
+            "deadline_exceeded"
+        );
+    }
+    let expired = next_reply(&mut reader);
+    assert_eq!(expired["id"], 5);
+    admission_failure(
+        &expired,
+        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    );
+    assert_eq!(next_reply(&mut reader)["id"], 7);
+    writeln!(client, "{}", describe_call(6)).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
+    gate.open();
+    let reply = next_reply(&mut reader);
+    assert_eq!(reply["id"], 6);
+    tool(&reply, None, true);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_after_three_seconds_leaves_the_full_work_deadline() {
+    for work_ms in [4_999, 5_000] {
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+        runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+        let gate = ReadGate::default();
+        runtime.set_mcp_read_gate_for_tests(gate.hook());
+        let (hooks, events) = admission_hooks(&runtime);
+        let workers = trellis::mcp::CallWorkersForTests::default();
+        let (mut client, mut reader, session) =
+            served_session(&identity, &registry, 71, None, hooks, workers.clone());
+        for id in 1..=5 {
+            writeln!(client, "{}", describe_call(id)).unwrap();
+        }
+        for id in 1..=4 {
+            assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+        }
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
+        gate.await_held(4);
+        runtime.advance_mcp_clock_for_tests(Duration::from_secs(3));
+        writeln!(client, "{}", cancel_frame(1)).unwrap();
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(5));
+        gate.await_held(5);
+        runtime.advance_mcp_clock_for_tests(Duration::from_millis(work_ms));
+        gate.open();
+        let reply = (0..4)
+            .map(|_| next_reply(&mut reader))
+            .find(|reply| reply["id"] == 5)
+            .expect("queued call was not answered");
+        if work_ms == 4_999 {
+            tool(&reply, None, true);
+        } else {
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"],
+                "deadline_exceeded"
+            );
+        }
+        drop(reader);
+        drop(client);
+        session.join().unwrap().unwrap();
+        workers.await_idle();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_cancellation_after_grant_releases_both_permits_before_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (mut hooks, events) = admission_hooks(&runtime);
+    let (frame_read, read) = frames_read();
+    hooks.frame_read = Some(frame_read);
+    let (entered, granted) = std::sync::mpsc::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let release = std::sync::Mutex::new(release);
+    hooks.before_queued_start = Some(std::sync::Arc::new(move |id| {
+        if id == &json!(5) {
+            let _ = entered.send(());
+            let _ = release.lock().unwrap().recv();
+        }
+    }));
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, mut reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    let backstop = trellis::testing::HANG_BACKSTOP;
+    for id in 1..=6 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+        read.recv_timeout(backstop).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    for id in 5..=6 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(4);
+    writeln!(client, "{}", cancel_frame(1)).unwrap();
+    read.recv_timeout(backstop).unwrap();
+    granted.recv_timeout(backstop).unwrap();
+    writeln!(client, "{}", cancel_frame(5)).unwrap();
+    read.recv_timeout(backstop).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
+    gate.await_held(5);
+    assert_eq!(workers.live(), 5, "the cancelled worker permit leaked");
+    gate.open();
+
+    let mut answered = Vec::new();
+    for _ in 0..4 {
+        let reply = next_reply(&mut reader);
+        tool(&reply, None, true);
+        answered.push(reply["id"].as_i64().unwrap());
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, vec![2, 3, 4, 6]);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
+    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
+    let gate = ReadGate::default();
+    runtime.set_mcp_read_gate_for_tests(gate.hook());
+    let (hooks, events) = admission_hooks(&runtime);
+    let workers = trellis::mcp::CallWorkersForTests::default();
+    let (mut client, reader, session) =
+        served_session(&identity, &registry, 71, None, hooks, workers.clone());
+    for id in 1..=6 {
+        writeln!(client, "{}", describe_call(id)).unwrap();
+    }
+    for id in 1..=4 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
+    for id in 5..=6 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(4);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    assert!(
+        events.try_recv().is_err(),
+        "queued work started on disconnect"
+    );
+    gate.open();
+    workers.await_idle();
+
+    registry.lock().await.attach_launch(73, &identity).unwrap();
+    let (mut client, mut reader, session) =
+        budgeted_session(&identity, &registry, 73, None, &workers);
+    writeln!(client, "{}", describe_call(7)).unwrap();
+    tool(&next_reply(&mut reader), None, true);
+    drop(reader);
+    drop(client);
+    session.join().unwrap().unwrap();
+    workers.await_idle();
 }
 
 /// Decision 0009 §7: a cancelled call writes nothing and its worker exits.
@@ -6492,12 +6968,10 @@ fn frames_read() -> (
     (hook, read_rx)
 }
 
-/// Decision 0009 §7: a call's deadline starts when its frame is read, even if
-/// the coordinator is held deciding an earlier call; a call that expired
-/// meanwhile answers deadline_exceeded (pre-resolution shape), and the held
-/// call's own decision rechecks its deadline after the final check.
+/// Queue wait includes time spent behind a coordinator that is deciding
+/// another call; the held call also rechecks its own work deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_expires_from_its_read_while_the_coordinator_is_held() {
+async fn admission_wait_includes_time_behind_a_held_coordinator() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 81).await;
     let (send_decision, entered, release) = hold_send_decision(1);
@@ -6526,22 +7000,20 @@ async fn a_call_expires_from_its_read_while_the_coordinator_is_held() {
         .expect("call 1 did not reach its send decision");
     writeln!(client, "{}", describe_call(2)).unwrap();
     read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
-    // Pass call 2's own deadline (measured from its read) while held.
-    runtime.advance_mcp_clock_for_tests(deadline);
+    runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     release.send(()).unwrap();
-    for id in [1, 2] {
-        let reply = next_reply(&mut reader);
-        assert_eq!(reply["id"], id, "{reply}");
-        let envelope = &reply["result"]["structuredContent"];
-        assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
-        if id == 2 {
-            assert!(
-                envelope["error"]["attemptedWorkspace"].is_object(),
-                "{reply}"
-            );
-            assert!(envelope.get("workspace").is_none(), "{reply}");
-        }
-    }
+    let reply = next_reply(&mut reader);
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["error"]["code"],
+        "deadline_exceeded"
+    );
+    let reply = next_reply(&mut reader);
+    assert_eq!(reply["id"], 2, "{reply}");
+    admission_failure(
+        &reply,
+        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    );
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -6591,7 +7063,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 45,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 51,
             "{reply}"
         );
     }
@@ -6818,10 +7290,8 @@ async fn a_cancel_completed_before_the_decision_wins_even_if_unpublished() {
     session.join().unwrap().unwrap();
 }
 
-/// Decision 0009 §7: requests beyond the connection's bounds are refused at
-/// once, application validation first: an invalid call stays
-/// invalid_request; a fifth valid call gets too_many_requests; a 17th
-/// outstanding non-call request gets -32000 too_many_requests.
+/// Application validation precedes admission, and the 17th outstanding
+/// non-call request still gets -32000 too_many_requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn over_bound_requests_are_refused_after_validation() {
     let temp = tempfile::tempdir().unwrap();
@@ -6854,7 +7324,6 @@ async fn over_bound_requests_are_refused_after_validation() {
             json!({"name":"trellis_workspace_describe","arguments":{}})
         )
     ));
-    burst.push_str(&format!("{}\n", describe_call(7)));
     for id in 101..=117 {
         burst.push_str(&format!("{}\n", modern(json!(id), "tools/list", json!({}))));
     }
@@ -6866,7 +7335,7 @@ async fn over_bound_requests_are_refused_after_validation() {
     }
     release.send(()).unwrap();
     let mut seen = std::collections::BTreeMap::new();
-    while !(seen.contains_key("6") && seen.contains_key("7") && seen.contains_key("117")) {
+    while !(seen.contains_key("6") && seen.contains_key("117")) {
         let reply = next_reply(&mut reader);
         seen.insert(reply["id"].to_string(), reply);
     }
@@ -6876,8 +7345,6 @@ async fn over_bound_requests_are_refused_after_validation() {
         invalid["error"]["code"], "invalid_request",
         "validation lost to capacity: {invalid}"
     );
-    let fifth = &seen["7"]["result"]["structuredContent"];
-    assert_eq!(fifth["error"]["code"], "too_many_requests", "{fifth}");
     let seventeenth = &seen["117"];
     assert_eq!(seventeenth["error"]["code"], -32000, "{seventeenth}");
     assert_eq!(seventeenth["error"]["data"]["code"], "too_many_requests");
@@ -6979,66 +7446,6 @@ async fn a_fifth_call_after_a_cancellation_is_admitted() {
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
-}
-
-/// Decision 0009 §7: a capacity refusal still unsent at the call's deadline
-/// answers deadline_exceeded. Capacity here is the daemon-wide worker budget,
-/// which timed-out workers keep, so it stays full past the call's deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_capacity_refusal_unsent_at_the_deadline_expires() {
-    let temp = tempfile::tempdir().unwrap();
-    let (identity, registry, runtime) = ready_registry(temp.path(), 87).await;
-    let gate = ReadGate::default();
-    runtime.set_mcp_read_gate_for_tests(gate.hook());
-    // Sixteen held workers on four other connections exhaust the budget.
-    let mut held = Vec::new();
-    for connection in 0..4 {
-        let (mut client, reader, session) = socket_session(&identity, &registry, 87, None);
-        for call in 0..4 {
-            writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
-        }
-        held.push((client, reader, session));
-    }
-    let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(16))
-        .await
-        .unwrap();
-    let deadline = Duration::from_millis(500);
-    let (frame_read, read) = frames_read();
-    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let hooks = trellis::mcp::TransportHooksForTests {
-        frame_read: Some(frame_read),
-        immediate_decision: Some(std::sync::Arc::new(move |_: &Value| {
-            let _ = entered_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
-        })),
-        ..Default::default()
-    };
-    let (mut client, mut reader, session) =
-        hooked_session(&identity, &registry, 87, Some(deadline), hooks);
-    writeln!(client, "{}", describe_call(99)).unwrap();
-    let accepted = read.recv_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
-    entered
-        .recv_timeout(trellis::testing::HANG_BACKSTOP)
-        .unwrap();
-    tokio::time::sleep_until((accepted + deadline).into()).await;
-    release_tx.send(()).unwrap();
-    let reply = next_reply(&mut reader);
-    assert_eq!(
-        reply["result"]["structuredContent"]["error"]["code"], "deadline_exceeded",
-        "a capacity refusal was sent past its deadline: {reply}"
-    );
-    gate.open();
-    drop(reader);
-    drop(client);
-    session.join().unwrap().unwrap();
-    for (client, reader, session) in held {
-        drop(reader);
-        drop(client);
-        session.join().unwrap().unwrap();
-    }
 }
 
 /// Decision 0009 §7 / T00: a sustained stream of invalid calls is answered
@@ -8535,6 +8942,7 @@ async fn mcp_declaration_selected_identity_and_measured_record() {
     let session = std::thread::spawn(move || {
         trellis::mcp::run_socket(
             trellis::mcp::OpenedWorkspace::new(identity)
+                .with_tool_set(trellis::mcp::catalog::ToolSet::All)
                 .with_call_workers_for_tests(Default::default()),
             server,
             registry,
@@ -8637,6 +9045,36 @@ async fn mcp_declaration_selected_identity_and_measured_record() {
         envelope["data"]["declaration"]["header"]["parameters"][1]["name"],
         "second"
     );
+    assert!(declaration_data.get("body").is_none());
+    let body_args = |include_body| {
+        json!({"schemaVersion":1,"symbolId":id,"expectedBasis":envelope["evidenceBasis"],
+            "includeBody":include_body})
+    };
+    let disabled = ask(&mut client, 2, "trellis_declaration", body_args(false));
+    assert_eq!(&disabled["result"]["structuredContent"], envelope);
+    // Startup is held at H, so a live edit cannot replace the admitted snapshot.
+    let original = fs::read_to_string(root.join("a.js")).unwrap();
+    fs::write(root.join("a.js"), "function Alpha() { return 'live'; }\n").unwrap();
+    let with_body = ask(&mut client, 10, "trellis_declaration", body_args(true));
+    tool(&with_body, None, true);
+    let source = ask(
+        &mut client,
+        11,
+        "trellis_read_source",
+        json!({"schemaVersion":1,"path":"a.js","startLine":1,"endLine":3,
+            "expectedBasis":envelope["evidenceBasis"],"expectedContentHash":version["contentHash"]}),
+    );
+    tool(&source, None, true);
+    assert_eq!(
+        source["result"]["structuredContent"]["data"]["text"],
+        original
+    );
+    assert_eq!(
+        with_body["result"]["structuredContent"]["data"]["body"],
+        json!({"text":source["result"]["structuredContent"]["data"]["text"],
+            "truncated":false,"omittedLines":0})
+    );
+    fs::write(root.join("a.js"), original).unwrap();
     let found = ask(
         &mut client,
         3,
@@ -8661,10 +9099,14 @@ async fn mcp_declaration_selected_identity_and_measured_record() {
         &mut client,
         7,
         "trellis_declaration",
-        json!({"schemaVersion":1,"symbolId":empty_module["symbolId"]}),
+        json!({"schemaVersion":1,"symbolId":empty_module["symbolId"],"includeBody":true}),
     );
     tool(&empty_declaration, None, true);
     assert!(empty_declaration["result"]["structuredContent"]["data"]["lines"].is_null());
+    assert_eq!(
+        empty_declaration["result"]["structuredContent"]["data"]["body"],
+        json!({"text":"","truncated":false,"omittedLines":0})
+    );
     let empty_version = emitted_document(
         &empty_declaration["result"]["structuredContent"]["data"],
         &empty_declaration["result"]["structuredContent"]["data"],
@@ -14159,7 +14601,8 @@ fn invalid_tool_arguments_name_the_failing_field_and_its_shape() {
 fn object_valued_input_refs_declare_type_object() {
     let temp = tempfile::tempdir().unwrap();
     let root = checkout(temp.path());
-    let mut peer = Peer::start(Some(&root));
+    // Every tool's schema, including the opt-in range reader (#1597).
+    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
     let list = peer.ask(modern(json!(1), "tools/list", json!({})));
     let mut checked = Vec::new();
     for tool in list["result"]["tools"].as_array().unwrap() {
@@ -18882,6 +19325,15 @@ async fn call_graph_compact_and_basis_table_through_mcp() {
     let mut mcp = GraphMcp::start(666, &[spec], Default::default()).await;
     let producer = json!({"semanticProducerId":graph_fixtures::PRODUCER});
     let full = mcp.graph(mcp.args("a", producer.clone()));
+    let mut explicit = mcp.graph(mcp.args(
+        "a",
+        json!({"semanticProducerId":graph_fixtures::PRODUCER,"direction":"callees"}),
+    ));
+    explicit["requestId"] = full["requestId"].clone();
+    assert_eq!(
+        serde_json::to_vec(&full).unwrap(),
+        serde_json::to_vec(&explicit).unwrap()
+    );
     let mut compact_args = producer.clone();
     compact_args["compact"] = json!(true);
     let compact = mcp.graph(mcp.args("a", compact_args));
@@ -18927,6 +19379,219 @@ async fn call_graph_compact_and_basis_table_through_mcp() {
             envelope["data"]["responseOmitted"],
             json!({"nodes":0,"edges":0})
         );
+    }
+    mcp.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_depth_three_keeps_cycles_and_convergent_edges() {
+    use graph_fixtures::bind;
+    let left = bind("left", 0, "root");
+    let spec = with_bindings(
+        &[(
+            "a.rs",
+            "fn root() { join(); }\nfn left() { root(); root(); }\nfn right() { root(); }\n\
+             fn join() { left(); right(); }\nfn entry() { join(); }\nfn beyond() { entry(); }\n",
+        )],
+        vec![
+            bind("root", 0, "join"),
+            left.clone(),
+            graph_fixtures::Bind { nth: 1, ..left },
+            bind("right", 0, "root"),
+            bind("join", 0, "left"),
+            bind("join", 1, "right"),
+            bind("entry", 0, "join"),
+            bind("beyond", 0, "entry"),
+        ],
+    );
+    let mut mcp = GraphMcp::start(15981, &[spec], Default::default()).await;
+    let call = |mcp: &mut GraphMcp, depth, max_nodes, max_calls| {
+        mcp.graph(mcp.args(
+            "root",
+            json!({"direction":"callers","depth":depth,"maxNodes":max_nodes,"maxCalls":max_calls}),
+        ))
+    };
+    let full = call(&mut mcp, 3, 8, 10);
+    assert_eq!(full["data"]["requested"]["direction"], "callers");
+    assert_eq!(
+        full["data"]["responseOmitted"],
+        json!({"nodes":0,"edges":0})
+    );
+    let result = &full["data"]["result"];
+    let mut nodes: Vec<_> = result["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                mcp.name(&node["declaration"]["syntaxId"]),
+                node["depth"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    nodes.sort();
+    // Hand-checked transitive key, with beyond at distance four.
+    assert_eq!(
+        nodes,
+        [
+            ("entry", 3),
+            ("join", 2),
+            ("left", 1),
+            ("right", 1),
+            ("root", 0)
+        ]
+        .map(|(name, depth)| (name.to_owned(), depth))
+    );
+    let mut edges: Vec<_> = result["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            assert_eq!(edge["call"]["ownerSyntaxId"], edge["from"]);
+            (
+                mcp.name(&edge["from"]),
+                mcp.name(&edge["to"]),
+                edge["callSiteCount"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    edges.sort();
+    assert_eq!(
+        edges,
+        [
+            ("entry", "join", 1),
+            ("join", "left", 1),
+            ("join", "right", 1),
+            ("left", "root", 2),
+            ("right", "root", 1),
+            ("root", "join", 1),
+        ]
+        .map(|(caller, callee, count)| (caller.to_owned(), callee.to_owned(), count))
+    );
+    assert_eq!(
+        result["omitted"],
+        json!({"callLimit":0,"depth":1,"evidence":0,"filtered":0,"responseBytes":0})
+    );
+    assert_eq!(full["truncationReason"], "limit");
+    for (depth, nodes, calls, omitted_depth, omitted_calls) in
+        [(0, 8, 10, 3, 0), (1, 8, 10, 2, 0), (3, 8, 0, 0, 3)]
+    {
+        let cut = call(&mut mcp, depth, nodes, calls);
+        assert_eq!(cut["data"]["result"]["omitted"]["depth"], omitted_depth);
+        assert_eq!(cut["data"]["result"]["omitted"]["callLimit"], omitted_calls);
+        assert_eq!(cut["truncationReason"], "limit");
+    }
+    let call_cut = call(&mut mcp, 1, 8, 1);
+    let result = &call_cut["data"]["result"];
+    let edges = result["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        edges[0]["callSiteCount"].as_u64().unwrap()
+            + result["omitted"]["callLimit"].as_u64().unwrap(),
+        3
+    );
+    let node_cut = call(&mut mcp, 3, 1, 10);
+    let result = &node_cut["data"]["result"];
+    assert_eq!(result["nodes"].as_array().unwrap().len(), 1);
+    let edges = result["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    for edge in edges {
+        assert_eq!(edge["to"], mcp.id_of("root"));
+        assert_eq!(edge["boundaryReason"], "nodeLimit");
+        assert!(result["frontier"].as_array().unwrap().iter().any(|row| {
+            row["reason"] == "nodeLimit"
+                && row["targetId"] == edge["from"]
+                && row["nodeId"] == edge["to"]
+        }));
+    }
+    mcp.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_cuts_missing_and_stale_evidence_at_the_expanded_node() {
+    use graph_fixtures::bind;
+    let files = &[(
+        "a.rs",
+        "fn root() {}\nfn middle() { root(); }\nfn distant() { middle(); }\n",
+    )];
+    for (spec, node, reason) in [
+        (
+            with_bindings(files, vec![bind("middle", 0, "root")]),
+            "middle",
+            "missingEvidence",
+        ),
+        (
+            graph_fixtures::Spec::syntax_only(files),
+            "root",
+            "missingEvidence",
+        ),
+        (
+            graph_fixtures::Spec {
+                requested_version: "v2".into(),
+                ..with_bindings(files, vec![bind("middle", 0, "root")])
+            },
+            "root",
+            "stale",
+        ),
+    ] {
+        let mut mcp = GraphMcp::start(15982, &[spec], Default::default()).await;
+        let incoming = mcp.call_tool("trellis_incoming_calls", mcp.args(node, json!({})));
+        let calls = incoming["data"]["callers"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0]["bindingMatch"], "boundHere");
+        assert_eq!(calls[0]["boundaryReason"], reason);
+        let graph = mcp.graph(mcp.args("root", json!({"direction":"callers","compact":true})));
+        assert_eq!(graph["data"]["requested"]["maxNodes"], 50);
+        assert_eq!(graph["data"]["requested"]["maxCalls"], 60);
+        let result = &graph["data"]["result"];
+        assert_eq!(
+            result["nodes"].as_array().unwrap().len(),
+            if node == "root" { 1 } else { 2 }
+        );
+        assert_eq!(result["omitted"]["evidence"], 1);
+        assert_eq!(
+            result["frontier"],
+            json!([{
+                "reason":"evidence","boundaryReason":reason,"nodeId":mcp.id_of(node),
+                "callId":null,"targetId":null,"nextOrdinal":null,"omittedCalls":1
+            }])
+        );
+        assert_eq!(graph["partial"], true);
+        assert_eq!(graph["truncated"], false);
+        mcp.finish();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_graph_callers_byte_limit_keeps_an_ancestor_closed_prefix() {
+    let mut source = "fn root() {}\n".to_owned();
+    let mut bindings = Vec::new();
+    for number in 0..100 {
+        let name = format!("caller{number:03}");
+        source.push_str(&format!("fn {name}() {{ root(); }}\n"));
+        bindings.push(graph_fixtures::bind(&name, 0, "root"));
+    }
+    let spec = with_bindings(&[("a.rs", &source)], bindings);
+    let mut mcp = GraphMcp::start(15983, &[spec], Default::default()).await;
+    let graph = mcp.graph(mcp.args(
+        "root",
+        json!({"direction":"callers","depth":1,"maxNodes":150,"maxCalls":100}),
+    ));
+    assert_eq!(graph["truncationReason"], "response_bytes");
+    let result = &graph["data"]["result"];
+    let nodes = result["nodes"].as_array().unwrap();
+    let edges = result["edges"].as_array().unwrap();
+    assert!(!edges.is_empty() && edges.len() < 100);
+    assert_eq!(nodes.len(), edges.len() + 1);
+    assert_eq!(
+        graph["data"]["responseOmitted"],
+        json!({"nodes":101-nodes.len(),"edges":100-edges.len()})
+    );
+    assert_eq!(result["omitted"]["responseBytes"], 100 - edges.len());
+    for (edge, node) in edges.iter().zip(&nodes[1..]) {
+        assert_eq!(edge["from"], node["declaration"]["syntaxId"]);
+        assert_eq!(edge["to"], mcp.id_of("root"));
+        assert_eq!(node["depth"], 1);
     }
     mcp.finish();
 }
@@ -20343,7 +21008,7 @@ fn typescript_documents_are_first_class() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript-mixed"),
         &root,
     );
-    let mut peer = Peer::start(Some(&root));
+    let mut peer = Peer::start_with_args(Some(&root), ALL_TOOLS);
     ready_legacy(&mut peer);
     let home = peer._home.path().to_path_buf();
     let mut command = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));

@@ -1,4 +1,4 @@
-//! Rooted outgoing call-graph answers (contract-v1 "Rooted graph answers").
+//! Rooted call-graph answers over a pinned snapshot.
 //!
 //! This is a pure core: it reads through [`GraphSource`] and never touches SQLite. The
 //! store reader supplies a source over one admitted snapshot; fixtures and response-byte
@@ -21,7 +21,7 @@ pub use crate::call_selection::{
     LANGUAGE_NOTE, NO_PRODUCER_NOTE, SemanticDocument, multiple_producers_note,
 };
 pub(crate) use crate::call_selection::{call_disposition, valid_producer_id};
-use crate::call_selection::{endpoint_reason, integrity};
+use crate::call_selection::{endpoint_reason, fresh_direct_target, integrity};
 pub use crate::model::BoundaryReason;
 
 pub const DEFAULT_DEPTH: u64 = 2;
@@ -55,6 +55,7 @@ pub enum FrontierReason {
     CallLimit,
     Filtered,
     ResponseBytes,
+    Evidence,
 }
 
 /// Declaration order is the contract enum order and the warning sort order.
@@ -105,6 +106,30 @@ fn failure(code: GraphErrorCode, field: &str, message: &str) -> GraphError {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphDirection {
+    #[default]
+    Callees,
+    Callers,
+}
+
+impl GraphDirection {
+    /// The endpoint being expanded (not necessarily the caller of this call).
+    fn owner(self, edge: &GraphEdge) -> &str {
+        match self {
+            Self::Callees => &edge.from,
+            Self::Callers => edge.to.as_deref().expect("incoming edge's known callee"),
+        }
+    }
+
+    fn neighbor(self, edge: &GraphEdge) -> Option<&str> {
+        match self {
+            Self::Callees => edge.to.as_deref(),
+            Self::Callers => (edge.visit != Visit::Boundary).then_some(edge.from.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GraphRequest {
@@ -120,7 +145,10 @@ pub struct GraphRequest {
     pub include_external: bool,
     #[serde(default)]
     pub include_tests: bool,
-    /// #851: an MCP `app` filter's files. A call into a declaration outside them is
+    /// The semantic-contract request remains outgoing; MCP adds its own direction echo.
+    #[serde(skip)]
+    pub direction: GraphDirection,
+    /// #851: an MCP `app` filter's files. Expansion to a declaration outside them is
     /// filtered. Never on the wire: the request echo reports the caller's other bounds.
     #[serde(skip)]
     pub app_paths: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
@@ -222,6 +250,8 @@ pub struct Frontier {
     #[serde(deserialize_with = "nullable")]
     pub next_ordinal: Option<u64>,
     pub omitted_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_reason: Option<BoundaryReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +270,8 @@ pub struct GraphOmitted {
     pub call_limit: u64,
     pub response_bytes: u64,
     pub depth: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,10 +483,11 @@ impl GraphAnswer {
             return Ok(full.clone());
         }
         let edges = full.edges[..count].to_vec();
+        let direction = self.requested.direction;
         let mut retained = BTreeSet::from([self.requested.root_syntax_id.clone()]);
         for edge in &edges {
-            if let Some(to) = &edge.to {
-                retained.insert(to.clone());
+            if let Some(neighbor) = direction.neighbor(edge) {
+                retained.insert(neighbor.to_owned());
             }
         }
         let mut nodes: Vec<_> = full
@@ -463,7 +496,7 @@ impl GraphAnswer {
             .filter(|node| retained.contains(&node.declaration.syntax_id))
             .cloned()
             .collect();
-        shortest_depths(&mut nodes, &edges);
+        shortest_depths(&mut nodes, &edges, direction);
         let mut frontier: Vec<_> = full
             .frontier
             .iter()
@@ -475,10 +508,11 @@ impl GraphAnswer {
             .cloned()
             .collect();
         for edge in &full.edges[count..] {
-            if retained.contains(&edge.from) {
+            let owner = direction.owner(edge);
+            if retained.contains(owner) {
                 add_omission(
                     &mut frontier,
-                    &edge.from,
+                    owner,
                     FrontierReason::ResponseBytes,
                     edge.call_site_count,
                 );
@@ -640,7 +674,7 @@ pub fn evaluate(
         .ok_or_else(|| integrity("root declaration missing from located document"))?;
     let mut expansion = Expansion::new(request, root);
     expansion.run(request, source, scope)?;
-    shortest_depths(&mut expansion.nodes, &expansion.edges);
+    shortest_depths(&mut expansion.nodes, &expansion.edges, request.direction);
     Ok(Ok(finish(
         request,
         source,
@@ -695,7 +729,10 @@ impl Expansion {
             // Each admitted owner is inspected once. Only the best remaining edge groups
             // are kept; discarded candidates contribute measured-site omissions immediately.
             while self.head < self.nodes.len() {
-                self.inspect_owner(request, source, scope)?;
+                match request.direction {
+                    GraphDirection::Callees => self.inspect_owner(request, source, scope)?,
+                    GraphDirection::Callers => self.inspect_callers(request, source, scope)?,
+                }
             }
             if self.pending.is_empty() {
                 return Ok(());
@@ -798,9 +835,198 @@ impl Expansion {
                     },
                 },
                 request.max_calls,
+                request.direction,
             );
         }
         Ok(())
+    }
+
+    /// Inspects the next admitted node's callers: the native name matches that
+    /// `trellis_incoming_calls` lists. The `includeTests` and `app` filters and the depth
+    /// frontier use each match's stored caller role and path, so a match they remove is
+    /// counted without reading its document's evidence.
+    fn inspect_callers(
+        &mut self,
+        request: &GraphRequest,
+        source: &mut dyn GraphSource,
+        scope: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
+        source.check()?;
+        let node = self.nodes[self.head].clone();
+        self.head += 1;
+        let target = &node.declaration;
+        let target_id = &target.syntax_id;
+        // Candidate sites the filters remove, counted by (test, outside app).
+        let mut removed = BTreeMap::<(bool, bool), u64>::new();
+        let mut admit = |path: &str, role: native::DeclarationRole| {
+            let test = role == native::DeclarationRole::Test;
+            let outside_app = request
+                .app_paths
+                .as_ref()
+                .is_some_and(|files| !files.contains(path));
+            if (test && !request.include_tests) || outside_app {
+                *removed.entry((test, outside_app)).or_default() += 1;
+                return false;
+            }
+            true
+        };
+        if node.depth == request.depth {
+            // Like the callee frontier's unread calls, the caller frontier counts the
+            // unexpanded candidate sites the filters keep, without proving their bindings.
+            // The sites the filters remove are counted as filtered, with their hints.
+            let mut sites = 0;
+            source.visit_incoming(
+                target,
+                &mut |path, role| {
+                    if admit(path, role) {
+                        sites += 1;
+                    }
+                    false
+                },
+                &mut |_, _, _| Ok(()),
+            )?;
+            self.filter_removed(request, target_id, removed);
+            add_omission(&mut self.frontier, target_id, FrontierReason::Depth, sites);
+            return Ok(());
+        }
+        let doc = source.document(&target.document)?;
+        let reason = match &doc.projection {
+            Some(projection) if projection.semantic_status.is_pending() => {
+                Some(BoundaryReason::pending(projection.semantic_status))
+            }
+            Some(_) => Some(BoundaryReason::Stale),
+            None => {
+                let covered = semantic(scope, &doc)?.is_some_and(|semantic| {
+                    matches!(
+                        semantic.coverage.state,
+                        CoverageState::Complete | CoverageState::Partial
+                    )
+                });
+                (!covered).then_some(BoundaryReason::MissingEvidence)
+            }
+        };
+        if let Some(reason) = reason {
+            // Without current target evidence, zero known sites cannot establish absence.
+            self.cut_evidence(target_id, reason, 0);
+        }
+        source.visit_incoming(target, &mut admit, &mut |source, caller, call| {
+            let doc = source.document(&call.document)?;
+            let semantic = semantic(scope, &doc)?;
+            let disposition = call_disposition(semantic, call, source)?;
+            let historical = disposition.selected.map(|(_, proof)| proof.freshness);
+            let effective = historical.map(|freshness| {
+                doc.projection.as_ref().map_or(freshness, |projection| {
+                    projection.effective_freshness(freshness)
+                })
+            });
+            let proven_target = fresh_direct_target(
+                disposition.boundary_reason,
+                effective.unwrap_or(Freshness::Stale),
+                disposition.exact_target.map(|(id, _)| id.as_str()),
+            );
+            if proven_target.is_some_and(|id| id != target_id) {
+                return Ok(());
+            }
+            let class = CallClass {
+                selected: disposition.selected,
+                reason: disposition.boundary_reason,
+                exact_target: disposition.exact_target,
+                external: false,
+                test: caller.role == native::DeclarationRole::Test,
+                outside_app: false,
+            };
+            if proven_target.is_none() {
+                let reason = match class.reason {
+                    BoundaryReason::None => BoundaryReason::Stale,
+                    BoundaryReason::MissingEvidence => doc
+                        .projection
+                        .as_ref()
+                        .filter(|projection| projection.semantic_status.is_pending())
+                        .map_or(class.reason, |projection| {
+                            BoundaryReason::pending(projection.semantic_status)
+                        }),
+                    reason => reason,
+                };
+                self.cut_evidence(target_id, reason, 1);
+                return Ok(());
+            }
+            let group = group_key(&class)?;
+            if let Some(existing) = self.pending.iter_mut().find(|candidate| {
+                candidate.edge.to.as_ref() == Some(target_id)
+                    && candidate.edge.from == caller.syntax_id
+                    && group.is_some()
+                    && candidate.group == group
+            }) {
+                existing.edge.call_site_count += 1;
+                return Ok(());
+            }
+            self.offer(
+                Candidate {
+                    rank: 0,
+                    owner_depth: node.depth,
+                    owner_document: (*caller.document).clone(),
+                    group,
+                    target: Some((caller.syntax_id.clone(), (*caller.document).clone())),
+                    edge: GraphEdge {
+                        call_site_count: 1,
+                        call: call.clone(),
+                        from: caller.syntax_id.clone(),
+                        to: Some(target_id.clone()),
+                        binding: disposition.selected.map(|(binding, _)| binding.clone()),
+                        projection: doc.projection.clone(),
+                        historical_freshness: historical,
+                        effective_freshness: effective,
+                        visit: Visit::Boundary,
+                        boundary_reason: BoundaryReason::None,
+                    },
+                },
+                request.max_calls,
+                request.direction,
+            );
+            Ok(())
+        })?;
+        self.filter_removed(request, target_id, removed);
+        Ok(())
+    }
+
+    /// Records the candidate caller sites that the `includeTests` and `app` filters removed
+    /// from `node_id`'s stored name matches, as `filtered` omissions with their hints.
+    fn filter_removed(
+        &mut self,
+        request: &GraphRequest,
+        node_id: &str,
+        removed: BTreeMap<(bool, bool), u64>,
+    ) {
+        for ((test, outside_app), count) in removed {
+            add_omission(&mut self.frontier, node_id, FrontierReason::Filtered, count);
+            let hints = self.filtered_hints.entry(node_id.to_string()).or_default();
+            if outside_app {
+                hints.insert("app".to_string());
+            }
+            if test && !request.include_tests {
+                hints.insert("includeTests".to_string());
+            }
+        }
+    }
+
+    fn cut_evidence(&mut self, node_id: &str, reason: BoundaryReason, count: u64) {
+        if let Some(existing) = self.frontier.iter_mut().find(|f| {
+            f.reason == FrontierReason::Evidence
+                && f.node_id == node_id
+                && f.boundary_reason == Some(reason)
+        }) {
+            existing.omitted_calls += count;
+        } else {
+            self.frontier.push(Frontier {
+                reason: FrontierReason::Evidence,
+                node_id: node_id.to_owned(),
+                call_id: None,
+                target_id: None,
+                next_ordinal: None,
+                omitted_calls: count,
+                boundary_reason: Some(reason),
+            });
+        }
     }
 
     /// Records a call that the request filters out, with the hint that would include it.
@@ -834,14 +1060,14 @@ impl Expansion {
 
     /// Adds a candidate in rank order. Past the call limit, the last one is discarded and
     /// counted as a call-limit omission of its owner.
-    fn offer(&mut self, candidate: Candidate, max_calls: u64) {
+    fn offer(&mut self, candidate: Candidate, max_calls: u64, direction: GraphDirection) {
         self.pending.push(candidate);
         self.pending.sort_by(|a, b| a.key().cmp(&b.key()));
         if self.pending.len() > (max_calls as usize).saturating_sub(self.edges.len()) {
             let discarded = self.pending.pop().expect("one pending candidate");
             add_omission(
                 &mut self.frontier,
-                &discarded.edge.from,
+                direction.owner(&discarded.edge),
                 FrontierReason::CallLimit,
                 discarded.edge.call_site_count,
             );
@@ -852,13 +1078,16 @@ impl Expansion {
     /// and the node limit allows.
     fn admit(&mut self, request: &GraphRequest, source: &mut dyn GraphSource) -> Result<()> {
         let mut candidate = self.pending.remove(0);
+        let direction = request.direction;
         // A dispatch boundary shows its exact declaration as its target and stays a boundary:
         // no fan-out, no expansion (#557). It ranks after every eligible edge, so no later
         // edge can need to expand a declaration admitted this way.
         let boundary = candidate.edge.boundary_reason == BoundaryReason::Dispatch;
         if let Some((id, key)) = candidate.target {
             if self.admitted.contains(&id) {
-                candidate.edge.to = Some(id);
+                if direction == GraphDirection::Callees {
+                    candidate.edge.to = Some(id);
+                }
                 if !boundary {
                     candidate.edge.visit = Visit::Seen;
                 }
@@ -870,11 +1099,12 @@ impl Expansion {
                 candidate.edge.boundary_reason = BoundaryReason::NodeLimit;
                 self.frontier.push(Frontier {
                     reason: FrontierReason::NodeLimit,
-                    node_id: candidate.edge.from.clone(),
+                    node_id: direction.owner(&candidate.edge).to_owned(),
                     call_id: Some(candidate.edge.call.id.clone()),
                     target_id: Some(id),
                     next_ordinal: None,
                     omitted_calls: 0,
+                    boundary_reason: None,
                 });
             } else {
                 let declaration = source
@@ -888,7 +1118,9 @@ impl Expansion {
                     declaration,
                     depth: candidate.owner_depth + 1,
                 });
-                candidate.edge.to = Some(id.clone());
+                if direction == GraphDirection::Callees {
+                    candidate.edge.to = Some(id.clone());
+                }
                 if boundary {
                     self.declared_only.insert(id);
                 } else {
@@ -1052,20 +1284,23 @@ fn add_omission(frontier: &mut Vec<Frontier>, node_id: &str, reason: FrontierRea
             target_id: None,
             next_ordinal: (reason == FrontierReason::Depth).then_some(0),
             omitted_calls: count,
+            boundary_reason: None,
         });
     }
 }
 
-fn shortest_depths(nodes: &mut [GraphNode], edges: &[GraphEdge]) {
+fn shortest_depths(nodes: &mut [GraphNode], edges: &[GraphEdge], direction: GraphDirection) {
     let mut depths = BTreeMap::from([(nodes[0].declaration.syntax_id.clone(), 0)]);
     loop {
         let mut changed = false;
         // A boundary is not an included path: only traversed edges set a traversed depth.
         for edge in edges.iter().filter(|edge| edge.visit != Visit::Boundary) {
-            if let (Some(from), Some(to)) = (depths.get(&edge.from).copied(), &edge.to)
-                && depths.get(to).is_none_or(|depth| *depth > from + 1)
+            if let (Some(from), Some(to)) = (
+                depths.get(direction.owner(edge)).copied(),
+                direction.neighbor(edge),
+            ) && depths.get(to).is_none_or(|depth| *depth > from + 1)
             {
-                depths.insert(to.clone(), from + 1);
+                depths.insert(to.to_owned(), from + 1);
                 changed = true;
             }
         }
@@ -1076,10 +1311,12 @@ fn shortest_depths(nodes: &mut [GraphNode], edges: &[GraphEdge]) {
     // A declaration reached only by dispatch boundaries sits one past its nearest owner.
     let traversed: BTreeSet<String> = depths.keys().cloned().collect();
     for edge in edges.iter().filter(|edge| edge.visit == Visit::Boundary) {
-        if let (Some(from), Some(to)) = (depths.get(&edge.from).copied(), &edge.to)
-            && !traversed.contains(to)
+        if let (Some(from), Some(to)) = (
+            depths.get(direction.owner(edge)).copied(),
+            direction.neighbor(edge),
+        ) && !traversed.contains(to)
         {
-            let depth = depths.entry(to.clone()).or_insert(from + 1);
+            let depth = depths.entry(to.to_owned()).or_insert(from + 1);
             *depth = (*depth).min(from + 1);
         }
     }
@@ -1110,6 +1347,7 @@ fn finish(
         FrontierReason::CallLimit => 2,
         FrontierReason::Filtered => 3,
         FrontierReason::ResponseBytes => 4,
+        FrontierReason::Evidence => 5,
     };
     frontier.sort_by_key(|f| {
         (
@@ -1117,6 +1355,7 @@ fn finish(
             rank(f.reason),
             f.call_id.clone(),
             f.target_id.clone(),
+            f.boundary_reason.map(|reason| reason as u8),
         )
     });
     let mut omitted = GraphOmitted {
@@ -1124,6 +1363,7 @@ fn finish(
         call_limit: 0,
         response_bytes: 0,
         depth: 0,
+        evidence: (request.direction == GraphDirection::Callers).then_some(0),
     };
     for f in &frontier {
         match f.reason {
@@ -1132,6 +1372,7 @@ fn finish(
             FrontierReason::Filtered => omitted.filtered += f.omitted_calls,
             FrontierReason::ResponseBytes => omitted.response_bytes += f.omitted_calls,
             FrontierReason::NodeLimit => {}
+            FrontierReason::Evidence => *omitted.evidence.get_or_insert(0) += f.omitted_calls,
         }
     }
     let mut hints = BTreeSet::new();
@@ -1175,9 +1416,12 @@ fn finish(
             provenance.push(proof);
         }
     }
-    let truncated = frontier
-        .iter()
-        .any(|f| f.reason != FrontierReason::Filtered);
+    let truncated = frontier.iter().any(|f| {
+        !matches!(
+            f.reason,
+            FrontierReason::Filtered | FrontierReason::Evidence
+        )
+    });
     let mut semantic_projections = Vec::new();
     let mut semantic_documents = Vec::new();
     let documents: BTreeSet<_> = nodes
@@ -1213,6 +1457,9 @@ fn finish(
     let partial = !semantic_projections.is_empty()
         || truncated
         || omitted.filtered > 0
+        || frontier
+            .iter()
+            .any(|f| f.reason == FrontierReason::Evidence)
         || selected_incomplete(&coverage)
         || edges.iter().any(|edge| edge.visit == Visit::Boundary);
     let syntax_only = syntax_only(request, defaults, &nodes, &edges);

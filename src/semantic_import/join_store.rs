@@ -434,6 +434,11 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
     fn has_unclaimed_source(&self, language: &str) -> Result<bool>;
     /// The SCIP kind of the symbol information for `symbol` in one document.
     fn symbol_kind(&self, language: &str, path: &str, symbol: &str) -> Result<Option<i64>>;
+    /// Whether the symbol information `claim` defines a key its artifact shares (#1602): another
+    /// symbol information claim of the artifact defines the same key, or the artifact gives the
+    /// symbol both a global key and another key. Decided over every captured claim, on every
+    /// side, so a key shared once stays suppressed in each rejoin.
+    fn shared_symbol_information(&self, claim: &CapturedClaim) -> Result<bool>;
     fn occurrence_range(
         &self,
         claim: &CapturedClaim,
@@ -469,11 +474,17 @@ pub(super) trait JoinStore: JoinFacts + ProofIdentities {
 
 /// Whole-corpus aggregation retained only by the independent in-memory driver.
 pub(super) trait IndexedJoinStore: JoinStore {
-    /// The same coordinates and measured facts, served for a different claim set.
+    /// The same coordinates and measured facts, served for a different claim set. `shared` is
+    /// the proof IDs of the symbol informations whose key that set's destination shares
+    /// (#1602, #1611).
     type Restricted<'i>: IndexedJoinStore
     where
         Self: 'i;
-    fn restrict<'i>(&'i self, claims: &'i CapturedScipInventory) -> Result<Self::Restricted<'i>>;
+    fn restrict<'i>(
+        &'i self,
+        claims: &'i CapturedScipInventory,
+        shared: BTreeSet<String>,
+    ) -> Result<Self::Restricted<'i>>;
     type Index: JoinIndex;
     fn new_index(&self) -> Self::Index;
 }
