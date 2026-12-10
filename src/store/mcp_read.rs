@@ -2678,7 +2678,6 @@ impl EvidenceResponse {
         let mut scopes = BTreeMap::new();
         let mut coverages = BTreeMap::new();
         for path in keys {
-            check()?;
             let key = DocumentKey {
                 source_set_id: selected_key.source_set_id.clone(),
                 language: selected_key.language.clone(),
