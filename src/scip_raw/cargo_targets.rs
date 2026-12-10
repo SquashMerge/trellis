@@ -3351,6 +3351,37 @@ mod sys { cfg_if! { if #[cfg(unix)] { mod imp; } else { mod imp; } } }
         assert!(failed.is_err(), "a failed read fails the continuation");
     }
 
+    /// #1632 review: across many documents, the queue's peak bytes grow with the number of
+    /// queued branches, never with the documents' sizes, so the Sources phase retains no source.
+    #[test]
+    fn the_cfg_if_queue_holds_no_source_bytes_across_documents() {
+        let config =
+            vec![json!({"path":"Cargo.toml","type":"present","bytes":hex::encode(PACKAGE)})];
+        let mut peaks = Vec::new();
+        for filler in [0, 64 * 1024] {
+            let mut builder = CargoTargetsBuilder::from_native_config(&config);
+            let mut peak = 0;
+            for document in 0..64 {
+                let source = format!(
+                    "cfg_if! {{ if #[cfg(unix)] {{ mod a{document}; }} }}\n// {}\n",
+                    "x".repeat(filler)
+                );
+                assert!(builder.add_document(&format!("src/m{document}.rs"), source.as_bytes()));
+                peak = peak.max(builder.queued_bytes());
+            }
+            peaks.push(peak);
+        }
+        assert_eq!(
+            peaks[0], peaks[1],
+            "queued bytes don't depend on document size"
+        );
+        assert!(
+            peaks[1] < 64 * 256,
+            "{} bytes queued for 64 documents",
+            peaks[1]
+        );
+    }
+
     /// #1632 hold: a cfg value is checked as rustc reads a `str` literal. The two readers
     /// agree with each other and with this fixed table.
     #[test]
