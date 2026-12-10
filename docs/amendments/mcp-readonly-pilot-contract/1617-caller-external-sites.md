@@ -19,11 +19,14 @@ At an expanded node, a name match whose selected producer binds it freshly to an
 It proves a target outside the repository, so it is neither a caller nor an
 evidence cut, and it adds to no evidence row and no `omitted.evidence`.
 
-A non-fresh `external` binding proves nothing current, so it still cuts the node
-with its existing boundary reason. No reason is remapped:
-- a stored stale or possibly stale proof cuts as `stale`;
-- an eligible older-basis overlay whose proof is not stale cuts as `external`;
-- a pending projection keeps its pending reason.
+An `external` binding whose effective freshness is not fresh proves nothing
+current, so it still cuts the node with its existing boundary reason. No reason
+is remapped:
+- a pending projection takes precedence and keeps its pending reason;
+- on the exact basis, a stored `possiblyStale` or `stale` proof cuts as `stale`;
+- on an eligible older-basis overlay, a stored `fresh` or `possiblyStale` proof
+  keeps `external`, because the overlay's effective freshness is `possiblyStale`;
+- a stored `stale` proof cuts as `stale` on an older-basis overlay too.
 
 `omitted.evidence` and an evidence row's `omittedCalls` therefore count only the
 admitted sites whose binding could not be proven either way. Zero still does not

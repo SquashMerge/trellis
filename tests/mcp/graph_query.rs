@@ -2653,8 +2653,8 @@ impl GraphSource for Callers {
 }
 
 /// #1617: only a fresh `external` binding proves a target outside the repository and drops
-/// out of caller traversal. A stored stale or possibly stale `external` proof proves nothing
-/// current, so its site still cuts the expanded node, with the existing `stale` reason.
+/// out of caller traversal. On the exact basis, a stored stale or possibly stale `external`
+/// proof proves nothing current, so its site still cuts the expanded node as `stale`.
 #[test]
 fn caller_traversal_cuts_non_fresh_external_bindings_with_their_existing_reason() {
     for (freshness, cut) in [
@@ -2710,5 +2710,62 @@ fn caller_traversal_cuts_non_fresh_external_bindings_with_their_existing_reason(
         );
         assert_eq!(result.omitted.evidence, Some(u64::from(cut.is_some())));
         assert_eq!(result.partial, cut.is_some());
+    }
+}
+
+/// #1617: on an eligible older-basis overlay, an `external` binding is not current proof, so
+/// its site cuts the expanded node. A stored fresh or possibly stale proof keeps `external`;
+/// a stored stale proof cuts as `stale`.
+#[test]
+fn caller_traversal_cuts_older_basis_external_bindings_as_external() {
+    use trellis::model::SemanticStatus::OlderBasis;
+    for (freshness, reason) in [
+        (Freshness::Fresh, External),
+        (Freshness::PossiblyStale, External),
+        (Freshness::Stale, Stale),
+    ] {
+        let mut w = world(true);
+        w.decl(1, "src/lib.rs");
+        w.decl(2, "src/a.rs");
+        w.decl(3, "src/b.rs");
+        w.call(2, 20, 0);
+        w.bind(20, direct(1));
+        w.call(3, 30, 0);
+        w.bind(
+            30,
+            Bind {
+                target: Tgt::External,
+                resolution: Resolution::External,
+                stale_target: None,
+                freshness,
+                ..direct(0)
+            },
+        );
+        let doc = w.doc("src/b.rs");
+        doc.projection = Some(historical_projection(OlderBasis));
+        doc.semantic.as_mut().unwrap().projection = doc.projection.clone();
+        let mut source = Callers {
+            facts: w.build(),
+            matches: BTreeMap::from([(sid(1), vec![occ(20), occ(30)])]),
+        };
+        let result = evaluate(
+            &GraphRequest {
+                direction: GraphDirection::Callers,
+                depth: 1,
+                ..request(1, true)
+            },
+            &mut source,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(nodes(&result), [(1, 0), (2, 1)], "{freshness:?}");
+        let cuts: Vec<_> = result
+            .frontier
+            .iter()
+            .filter(|row| row.reason == FrontierReason::Evidence)
+            .map(|row| (n_of(&row.node_id), row.boundary_reason, row.omitted_calls))
+            .collect();
+        assert_eq!(cuts, [(1, Some(reason), 1)], "{freshness:?}");
+        assert_eq!(result.omitted.evidence, Some(1));
     }
 }
