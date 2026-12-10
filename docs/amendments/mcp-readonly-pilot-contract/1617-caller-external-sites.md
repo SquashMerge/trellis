@@ -3,7 +3,7 @@
 - **Issue:** [#1617](https://github.com/SquashMerge/trellis/issues/1617)
 - **Owner ruling:** The [#1617 issue body](https://github.com/SquashMerge/trellis/issues/1617#issue-6882665821) asks that a site whose stored binding is `external` be neither read nor counted as an evidence cut, so that `omitted.evidence` means "could not prove", not "proved to be something else".
 - **Date:** 2026-12-09
-- **Ratification:** Ratified by the supervisor on 2026-12-10 under the owner's amendment-ratification delegation (2026-11-08): it implements #1617, which the owner put on the benchmark-rerun path (2026-12-08), and preserves existing boundary reasons. Text cleared by Prime2 at 2c0f3d1c (PR #1631)
+- **Ratification:** Ratified by the supervisor on 2026-12-10 under the owner's amendment-ratification delegation (2026-11-08): it implements #1617, which the owner put on the benchmark-rerun path (2026-12-08), and preserves existing boundary reasons. Text cleared by Prime2 at 2c0f3d1c (PR #1631); re-ratified on 2026-12-10 after the basis clarification from trellisbot review 6272728605 (exact-basis and older-basis overlay cases), which matches the implementation and remaps no reason
 - **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40)
 
 This changes the evidence-cut paragraph of the [#1598 amendment](1598-call-graph-callers.md).
