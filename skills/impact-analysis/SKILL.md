@@ -20,8 +20,9 @@ signature and line range.
 
 ## 2. Incoming calls
 
-`trellis_incoming_calls` with the `symbolId`, `limit:50` and `compact:true`. Production
-callers come first.
+`trellis_incoming_calls` with the `symbolId`, `limit:50`, `compact:true` and
+`includeElsewhere:true`. Impact analysis needs every possibly affected caller, and the
+default leaves out the `pointsElsewhere` ones. Production callers come first.
 
 The list is a **name match, not proof**. Read each caller's `bindingMatch`:
 
@@ -32,19 +33,19 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch`:
 | `pointsElsewhere` | A binding names another declaration, without proof. |
 | `noTarget` | No binding; only the callee name matches. |
 
-- `pointsElsewhere` callers are left out by default and counted in
-  `pointsElsewhereOmitted`. Pass `includeElsewhere:true` to list them.
-- `bindingMatches` counts the listed callers per tag, and by default its `pointsElsewhere`
-  counts the left-out ones.
+- Without `includeElsewhere:true`, `pointsElsewhere` callers are left out and counted in
+  `pointsElsewhereOmitted`, and `bindingMatches.pointsElsewhere` counts them too. The
+  count covers only the callers scanned for this page: on a truncated page, a missing
+  `pointsElsewhereOmitted` does not mean no caller was left out.
+- `bindingMatches` counts the listed callers per tag.
 - `boundElsewhereOmitted` counts callers left out because a fresh binding proves they call
   another declaration with the same name.
 - Only `boundHere` is proof. Treat `pointsHere`, `pointsElsewhere` and `noTarget` callers
   as possibly affected until the source shows otherwise: a stale binding can point
-  elsewhere, so when `pointsElsewhereOmitted` is set and the change must be safe for every
-  caller, list them with `includeElsewhere:true` before ruling them out. Use the returned
+  elsewhere, so never rule a caller out on `pointsElsewhere` alone. Use the returned
   paths and lines to check the callers with your own file-reading tool.
-- `truncated:true`, or a count above your limit, means there are more callers. Narrow the
-  question rather than assume the rest look the same.
+- `truncated:true`, or a count above your limit, means there are more callers, and the
+  list is incomplete. Narrow the question rather than assume the rest look the same.
 
 Name matching misses calls through function values, trait objects, callbacks,
 reflection and macros. For dynamic dispatch, also look at the trait or interface methods

@@ -679,3 +679,71 @@ impl Frame<'_> {
         Ok(envelope)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+
+    /// #1638: a callers page whose name matches all point elsewhere is empty, yet its
+    /// `meta.native.incoming` says how many were left out, in `pointsElsewhereOmitted` and
+    /// `bindingMatches.pointsElsewhere` (the #1584 four-zero rule's exception).
+    #[test]
+    fn explore_all_points_elsewhere_callers_page_is_empty_and_counted() {
+        let mut fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("defs/other.rs", "fn Target() {}\n"),
+                ("src/b_else.rs", "fn B() { Target(); }\n"),
+                ("src/d_else.rs", "fn D() { Target(); }\n"),
+            ],
+            &[
+                ("src/b_else.rs", "defs/other.rs"),
+                ("src/d_else.rs", "defs/other.rs"),
+            ],
+        );
+        // An unrelated native publication: both bindings are possibly stale, so neither
+        // caller is proven bound elsewhere; both point elsewhere.
+        fixture.advance_native();
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let facts = read
+            .mcp_native_incoming(&root.syntax_id, Some(fixture.pin), None, None, &mut || {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(facts.relation.calls.is_empty());
+        let semantic = read
+            .mcp_native_call_semantics(
+                None,
+                &root.document,
+                std::iter::empty(),
+                std::iter::empty(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let section = Section {
+            aspect: "callers",
+            rows: Rows::Incoming {
+                facts: Box::new(facts),
+                semantic,
+            },
+            meta: meta(),
+            offset: 0,
+            limit: 6,
+            architecture: false,
+        };
+        let page = section.project(0, &Default::default(), 0).unwrap();
+        assert_eq!(page["rows"], json!([]), "{page}");
+        let incoming = &page["meta"]["native"]["incoming"];
+        assert_eq!(incoming["pointsElsewhereOmitted"], 2, "{page}");
+        assert!(incoming.get("boundElsewhereOmitted").is_none(), "{page}");
+        assert_eq!(
+            incoming["bindingMatches"],
+            json!({"boundHere":0,"pointsHere":0,"pointsElsewhere":2,"noTarget":0}),
+            "{page}"
+        );
+        assert_eq!(page["meta"]["native"]["documents"], json!([]), "{page}");
+    }
+}

@@ -162,7 +162,7 @@ provenance:Provenance[],semanticBases:SemanticBasisEntry[],semanticDocuments:Doc
 incoming:IncomingMeta|null,outgoing:OutgoingMeta|null}`.
 `IncomingMeta={match:NameMatch,scopeCoverage:LanguageStatus[],bindingMatches:BindingMatches,
 boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inherited presence/count meaning.
-*Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`.*
+*Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`, and `bindingMatches.pointsElsewhere` carries that count, also on an empty page.*
 
 ReferenceHeader is existing file-mode references.data minus modules/externalPackages/
 production/tests/unresolved/groups/page.
@@ -188,6 +188,7 @@ Document/proof/basis refs are section-local and rebuilt after every proposed fit
 Retain emitted declaration/call/shown-hint evidence and mandatory call-root proofs only,
 with contiguous refs, no unused document rows. Empty calls have documents[] and exactly
 four zero bindingMatches counters, including terminal and over-budget pages.
+*Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `bindingMatches.pointsElsewhere` is the page's `pointsElsewhereOmitted`, so an empty callers page counts it.*
 Semantic bases and own-document statuses close only emitted evidence/root, not skipped
 rows or unshown hints. Declaration provenance retains basis:null, not a call basisRef.
 #724 exclusion counts are a separate virtual ranked scan through the first retained caller
