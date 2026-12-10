@@ -665,15 +665,29 @@ impl<'a> AppScope<'a> {
 }
 
 impl Config {
-    /// Checker layer entries and their complete served-app inventories.
+    /// Every layer the checker assigns, in name order: the rules file's, and each nested app's
+    /// implicit layer, named by its root (#1569). A layer's ordinal is its position here.
+    fn effective_layers<'n>(&'n self, apps: &'n [crate::apps::App]) -> Vec<&'n str> {
+        let mut names: Vec<&str> = self
+            .layers
+            .keys()
+            .map(String::as_str)
+            .chain(apps.iter().filter_map(crate::apps::App::nested_root))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Checker layer entries and their complete served-app inventories, nested apps'
+    /// implicit layers included (#1569).
     pub(crate) fn architecture_layers(
         &self,
         apps: &[crate::apps::App],
     ) -> Vec<(String, Vec<usize>)> {
         let scope = AppScope::new(self, apps);
-        self.layers
-            .keys()
-            .map(|name| (name.clone(), scope.layer(name).into_iter().collect()))
+        self.effective_layers(apps)
+            .into_iter()
+            .map(|name| (name.to_owned(), scope.layer(name).into_iter().collect()))
             .collect()
     }
 
@@ -688,12 +702,13 @@ impl Config {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<(usize, usize)>> {
         let scope = AppScope::new(self, apps);
+        let layers = self.effective_layers(apps);
         let mut pairs = Vec::new();
-        for (source, name) in self.layers.keys().enumerate() {
+        for (source, name) in layers.iter().enumerate() {
             if !sources(source) {
                 continue;
             }
-            for (destination, other) in self.layers.keys().enumerate() {
+            for (destination, other) in layers.iter().enumerate() {
                 check()?;
                 anyhow::ensure!(work.charge(1), "bounded_work: configured dependency rows");
                 if super::evaluate::layer_verdict(self, &scope, name, other).0 == "conforms" {

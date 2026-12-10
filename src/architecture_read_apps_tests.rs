@@ -1732,3 +1732,81 @@ fn rows_kept_for_an_app_are_checked_one_by_one() {
     });
     assert!(stopped.is_err());
 }
+
+/// #1634 review (#1584 with #1569): Explore's checker context lists a nested app's implicit
+/// layer as `rules check` and `rules for` see it: its membership and app, and the
+/// configured dependency into it, allowed only when the source's authored app declares
+/// `may_use`. The added pair is a candidate under the same per-pair bound.
+#[test]
+fn explore_context_lists_a_nested_apps_implicit_layer() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ninner = { path = \"inner\" }\n",
+        ),
+        ("src/lib.rs", "pub fn shared() {}\n"),
+        (
+            "inner/Cargo.toml",
+            "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        ),
+        ("inner/src/lib.rs", "pub fn run() {}\n"),
+    ];
+    let plain = "version=1\n[apps.core]\nroots=['src']\n[layers.all]\napp='core'\norder=1\npaths=['src/**']\n";
+    let declared = "version=1\n[apps.core]\nroots=['src']\nmay_use={ inner = ['inner'] }\n[layers.all]\napp='core'\norder=1\npaths=['src/**']\n";
+    for (rules, allowed) in [(plain, false), (declared, true)] {
+        let (_state, _root, store) = explore_fixture(&files, Some(rules));
+        let context = captured_context(&store);
+        let names: Vec<&str> = context
+            .layers()
+            .iter()
+            .map(|layer| layer.name.as_str())
+            .collect();
+        assert_eq!(names, ["all", "inner"]);
+        let inner = &context.layers()[1];
+        let app = context.apps()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|app| app["name"] == "inner")
+            .unwrap();
+        assert_eq!(inner.apps, [app]);
+        let member = context
+            .memberships()
+            .iter()
+            .find(|member| member.document.path == "inner/src/lib.rs")
+            .unwrap();
+        assert_eq!((member.layer, member.app), (Some(1), Some(app)));
+        let from_all = context
+            .dependencies(Some(0), None, usize::MAX, &mut || Ok(()))
+            .unwrap();
+        let into_inner: Vec<_> = from_all
+            .iter()
+            .filter(|pair| pair.destination == 1)
+            .collect();
+        assert_eq!(into_inner.len(), usize::from(allowed), "{rules}");
+        if allowed {
+            assert_eq!(into_inner[0].destination_app, Some(app));
+        }
+        // The nested app declares no `may_use`: nothing of it reaches the root layer.
+        let from_inner = context
+            .dependencies(Some(1), None, usize::MAX, &mut || Ok(()))
+            .unwrap();
+        assert!(
+            from_inner.iter().all(|pair| pair.destination == 1),
+            "{from_inner:?}"
+        );
+        // Two candidates from `all` (its own layer and `inner`) plus its rows: one short of
+        // that fails typed.
+        let work = 2 + from_all.len();
+        context
+            .dependencies(Some(0), None, work, &mut || Ok(()))
+            .unwrap();
+        let error = context
+            .dependencies(Some(0), None, work - 1, &mut || Ok(()))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "bounded_work: configured dependency rows"
+        );
+    }
+}
