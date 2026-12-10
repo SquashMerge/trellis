@@ -380,22 +380,13 @@ pub(crate) fn detect(
     authored: &[&str],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Detected> {
-    let mut active = vec![false; candidates.nested.len()];
-    let mut owner: BTreeMap<usize, usize> = BTreeMap::new();
-    for (at, candidate) in candidates.nested.iter().enumerate() {
-        check()?;
-        owner.insert(candidate.manifest, at);
-        if candidate.within.is_some_and(|outer| active[outer]) {
-            active[at] = true;
-            continue;
-        }
-        let root = candidate.app.roots.first().map_or(".", String::as_str);
-        let absorbed = authored
-            .iter()
-            .any(|authored| depth(authored, root).is_some())
-            || hidden(&candidates.manifests[candidate.manifest].0, check)?;
-        active[at] = !absorbed;
-    }
+    let active = activate(candidates, hidden, authored, check)?;
+    let owner: BTreeMap<usize, usize> = candidates
+        .nested
+        .iter()
+        .enumerate()
+        .map(|(at, candidate)| (candidate.manifest, at))
+        .collect();
     let mut detected = Detected::default();
     for (at, (path, outcome)) in candidates.manifests.iter().enumerate() {
         check()?;
@@ -419,6 +410,52 @@ pub(crate) fn detect(
         }
     }
     Ok(detected)
+}
+
+/// Which nested app candidates are active (#1569), outside in: one inside an active nested
+/// app is that app's, which absorbs nothing, and `hidden` is never asked of it; one the root
+/// file governs is absorbed when an `authored` root is at or above its root or `hidden`
+/// selects its manifest. Only candidates' manifests are asked.
+fn activate(
+    candidates: &Candidates,
+    hidden: &mut Hidden<'_>,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<bool>> {
+    let mut active = vec![false; candidates.nested.len()];
+    for (at, candidate) in candidates.nested.iter().enumerate() {
+        check()?;
+        if candidate.within.is_some_and(|outer| active[outer]) {
+            active[at] = true;
+            continue;
+        }
+        let root = candidate.app.roots.first().map_or(".", String::as_str);
+        let absorbed = authored
+            .iter()
+            .any(|authored| depth(authored, root).is_some())
+            || hidden(&candidates.manifests[candidate.manifest].0, check)?;
+        active[at] = !absorbed;
+    }
+    Ok(active)
+}
+
+/// The active nested apps among `candidates` (#1569), as [`detect`] decides them, judging no
+/// manifest but the candidates': for `rules for`, whose answer for a path depends on these
+/// alone.
+pub(crate) fn active_nested(
+    candidates: &Candidates,
+    hidden: &mut Hidden<'_>,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<App>> {
+    let active = activate(candidates, hidden, authored, check)?;
+    Ok(candidates
+        .nested
+        .iter()
+        .zip(active)
+        .filter(|(_, active)| *active)
+        .map(|(candidate, _)| candidate.app.clone())
+        .collect())
 }
 
 /// The effective app inventory (#794): the `authored` apps, in name order, then every

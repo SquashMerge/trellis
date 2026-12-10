@@ -170,23 +170,65 @@ pub(super) fn detect_under(
     authored: &[&str],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<crate::apps::Detected> {
-    let mut work = Work::new(work::rules_limit(candidates.manifests.len(), 0));
-    let patterns: usize = config
-        .layers
-        .values()
-        .map(|layer| layer.patterns.len())
-        .sum();
-    let mut matcher = LayerMatcher::new(config);
-    let mut hidden = |path: &str, check: &mut dyn FnMut() -> Result<()>| -> Result<bool> {
+    let mut hidden = RootHidden::new(config, candidates);
+    crate::apps::detect(
+        candidates,
+        &mut |path, check| hidden.test(path, check),
+        authored,
+        check,
+    )
+}
+
+/// The nested apps `config` leaves active among `candidates` (#1569), decided outside in as
+/// [`detect_under`] decides them. The root file's patterns are matched only against the
+/// candidates it governs; no other manifest is judged.
+pub(super) fn nested_under(
+    config: &Config,
+    candidates: &crate::apps::Candidates,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<crate::apps::App>> {
+    let mut hidden = RootHidden::new(config, candidates);
+    crate::apps::active_nested(
+        candidates,
+        &mut |path, check| hidden.test(path, check),
+        authored,
+        check,
+    )
+}
+
+/// Whether a hidden layer of the root file selects a manifest (#783), matched when asked and
+/// charged per manifest.
+struct RootHidden<'a> {
+    config: &'a Config,
+    matcher: LayerMatcher<'a>,
+    work: Work,
+    patterns: usize,
+}
+
+impl<'a> RootHidden<'a> {
+    fn new(config: &'a Config, candidates: &crate::apps::Candidates) -> Self {
+        Self {
+            config,
+            matcher: LayerMatcher::new(config),
+            work: Work::new(work::rules_limit(candidates.manifests.len(), 0)),
+            patterns: config
+                .layers
+                .values()
+                .map(|layer| layer.patterns.len())
+                .sum(),
+        }
+    }
+
+    fn test(&mut self, path: &str, check: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
         ensure!(
-            work.charge(patterns),
+            self.work.charge(self.patterns),
             "bounded_work: layer assignment pattern budget"
         );
         let mut check = check;
-        let layer = matcher.select(path, &mut work, &mut check)?;
-        Ok(layer.is_some_and(|layer| hidden_layer(config, layer)))
-    };
-    crate::apps::detect(candidates, &mut hidden, authored, check)
+        let layer = self.matcher.select(path, &mut self.work, &mut check)?;
+        Ok(layer.is_some_and(|layer| hidden_layer(self.config, layer)))
+    }
 }
 
 /// Every root of the `authored` apps: an authored root at or above a nested app candidate

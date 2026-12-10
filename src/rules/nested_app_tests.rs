@@ -677,3 +677,38 @@ fn rules_for_rejects_a_root_layer_named_like_an_implicit_layer() {
     assert_eq!(d["kind"], "ambiguity");
     assert_eq!(d["line"], 5);
 }
+
+/// Review of #1634, round two: `rules for` judges only the nested app candidates' manifests.
+/// An ordinary `legacy/Cargo.toml` whose root layers tie cannot change the scope of a path,
+/// so `rules for` answers for the nested path as it answers without the nested app.
+#[test]
+fn rules_for_judges_no_ordinary_manifest() {
+    let outer = package("outer", "");
+    let inner = package("inner", "[workspace]\n");
+    let legacy = package("legacy", "");
+    let text = "version = 1\n[layers.a]\norder = 1\npaths = [\"legacy/**\"]\n[layers.b]\norder = 2\npaths = [\"**/legacy/Cargo.toml\"]\n[layers.top]\norder = 3\npaths = [\"src/**\"]\n";
+    let config = parse(text).unwrap();
+    let ask = |path: &str, files: &[(&str, &str)]| {
+        let facts = [PathFacts {
+            path: path.into(),
+            stored: None,
+        }];
+        rules_for(&config, &facts, &manifests("set", files), &mut || Ok(()))
+    };
+    let with_inner = [
+        ("Cargo.toml", outer.as_str()),
+        ("inner/Cargo.toml", inner.as_str()),
+        ("legacy/Cargo.toml", legacy.as_str()),
+    ];
+    let answer = ask("inner/src/main.rs", &with_inner).unwrap();
+    assert_eq!(answer["paths"][0]["layer"]["name"], "inner");
+    let answer = ask("src/main.rs", &with_inner).unwrap();
+    assert_eq!(answer["paths"][0]["layer"]["name"], "top");
+    // The control: the same rules and ordinary manifest with no nested app.
+    let without = [
+        ("Cargo.toml", outer.as_str()),
+        ("legacy/Cargo.toml", legacy.as_str()),
+    ];
+    let answer = ask("src/main.rs", &without).unwrap();
+    assert_eq!(answer["paths"][0]["layer"]["name"], "top");
+}

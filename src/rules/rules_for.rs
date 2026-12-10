@@ -1,11 +1,12 @@
 //! `rules_for(paths)` (#1376): what the reviewed rules say of each of a few paths, asked
-//! before an edit. It reads only `.trellis/rules.toml` and the paths, through the checker's
+//! before an edit. It reads `.trellis/rules.toml`, the paths, and the head's retained
+//! `Cargo.toml` files, which say which nested workspaces are apps (#1569), through the checker's
 //! own layer matching and `$layers` table, so its answer cannot drift from enforcement. A
 //! path need not exist; what the head stores of one that does is passed in.
 use super::{
     Config, ExceptionKind, ExternalSelector,
     access::AccessSelector,
-    apps::{AppScope, LayerMatcher, authored_roots, detect_under, validate_implicit_layers},
+    apps::{AppScope, LayerMatcher, authored_roots, nested_under, validate_implicit_layers},
     diagnostic,
     evaluate::layer_verdict,
     glob_matches,
@@ -24,7 +25,7 @@ const VERSION: &str = "rules-for:v1";
 
 /// What every answer says of its own limits.
 const LIMITATIONS: [&str; 4] = [
-    "Verdicts come from .trellis/rules.toml and the paths alone. App names are not checked against the checkout's apps here; trellis_rules_check reports an unknown app.",
+    "Verdicts come from .trellis/rules.toml, the paths, and the head's Cargo.toml files, which say which nested Cargo workspaces are apps. App names are not checked against the checkout's apps here; trellis_rules_check reports an unknown app.",
     "References from test code are reported apart from deviations. A reference to a file or package in no layer is unknown under $layers.",
     "A role marked conditional also selects by declaration name, extends or implements, so it applies only to the declarations it selects.",
     "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to trellis_rules_check.",
@@ -105,7 +106,8 @@ fn named_apps(config: &Config) -> Vec<crate::apps::App> {
 /// The nested apps of the head's `manifests` (#1569), absorbed as `rules check` absorbs them:
 /// the candidates the Cargo proof model proves, less those a hidden layer or an authored
 /// root of `config` absorbs, decided outside in as `rules check` decides them. It reads the
-/// head's `Cargo.toml` files only, with no projection.
+/// head's `Cargo.toml` files only, with no projection, and judges no manifest but the
+/// candidates': an ordinary manifest elsewhere cannot change a path's scope.
 fn nested_apps(
     config: &Config,
     manifests: &[ManifestInput],
@@ -128,8 +130,7 @@ fn nested_apps(
         return Ok(Vec::new());
     }
     let authored = config.authored_apps();
-    let detected = detect_under(config, &candidates, &authored_roots(&authored), check)?;
-    Ok(detected.apps.into_iter().filter(|app| app.nested).collect())
+    nested_under(config, &candidates, &authored_roots(&authored), check)
 }
 
 /// The file-module role of `path`: the head's stored role for an indexed path, else the

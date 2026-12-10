@@ -276,7 +276,8 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
 }
 
 /// The envelope of a `trellis_rules_for` answer (#1376): its basis is the head it read, and
-/// it is whole, since its verdicts rest on the rules file and the paths, not on evidence.
+/// it is whole, since its verdicts rest on the rules file, the paths and the head's retained
+/// `Cargo.toml` files (#1569), not on evidence.
 pub fn rules_for_envelope(id: &Value, payload: Value) -> Value {
     let basis = json!({"indexGeneration":payload["indexGeneration"],"indexRevision":payload["indexRevision"]});
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
