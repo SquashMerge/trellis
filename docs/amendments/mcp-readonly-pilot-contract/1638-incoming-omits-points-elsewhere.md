@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation; it matches the owner's explicit 2026-12-10 ruling on #1638
 - **Amends:** [Amendment (#994): incoming callers say what their binding says](../../mcp-readonly-pilot-contract.md#amendment-994-incoming-callers-say-what-their-binding-says)
 
-`toolVersion` is **59** (previously 54, [#1584](1584-explore.md); open PRs hold 55–58),
+`toolVersion` is **59** (previously 55, [#1569](../rules/1569-nested-workspace-apps.md); open PRs hold 56–58),
 because the catalog changes.
 
 This revises the [#994 amendment](../../mcp-readonly-pilot-contract.md#amendment-994-incoming-callers-say-what-their-binding-says)'s

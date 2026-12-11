@@ -5,6 +5,11 @@
 //!
 //! The fixtures were added with the results the base commit gives, before the change; each
 //! expectation it changed is marked "Expected change".
+//!
+//! Since slice 3 a proved nested workspace the root file does not absorb is its own app and
+//! scope, so these rules files author an app at `.`, which absorbs every nested workspace
+//! and keeps them in the root scope, where these results hold for good
+//! (`nested_app_tests.rs` has the nested-app counterparts).
 use super::access_tests::{check, check_paths, rows};
 use super::*;
 use crate::architecture_inputs::ManifestInput;
@@ -51,7 +56,9 @@ fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
         ("inner/Cargo.toml", &service),
         ("inner/src/lib.rs", "pub fn work() {}\n"),
     ]);
-    let layers = "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n[layers.inner]\norder=2\npaths=['inner/**']\nproduction=false\n";
+    // An app authored at `.` absorbs the nested workspace (#1569, slice 3), so these are
+    // root-scope pairs, as slice 2 left them.
+    let layers = "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n[layers.inner]\norder=2\npaths=['inner/**']\nproduction=false\n[apps.whole]\nroots=['.']\n";
     let access =
         "[[access_rules]]\nid='protect'\nselect=[{layer='inner'}]\nforbid_from=['src/**']\n";
     let data = check(&format!("{layers}{access}"), &shot);
@@ -72,7 +79,7 @@ fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
         let row = super::access_tests::row(&excepted, rule, "src/main.rs", "inner/src/lib.rs");
         assert_eq!(row["exceptionReason"], "Reviewed pair", "{row}");
     }
-    let within = "version=1\n[layers.all]\norder=1\npaths=['**']\n[[access_rules]]\nid='quiet'\nselect=[{layer='all'}]\nwithin='forbid_calls'\n";
+    let within = "version=1\n[apps.whole]\nroots=['.']\n[layers.all]\norder=1\npaths=['**']\n[[access_rules]]\nid='quiet'\nselect=[{layer='all'}]\nwithin='forbid_calls'\n";
     let data = check(within, &shot);
     assert_eq!(rows(&data, "instances", "quiet").len(), usize::from(binds));
     if binds {
@@ -84,6 +91,18 @@ fn declared_dependency_adds_an_outside_call_to_rule_evidence() {
         let row = super::access_tests::row(&data, "quiet", "src/main.rs", "inner/src/lib.rs");
         assert_eq!(row["exceptionReason"], "Reviewed pair");
     }
+    // Not absorbed, the nested workspace is its own app (#1569, slice 3): the bound call and
+    // the declaration import are one pair between two apps, `cross_app` under `$layers`.
+    let data = check(
+        "version=1\n[layers.outer]\norder=1\npaths=['src/**']\n",
+        &shot,
+    );
+    let row = super::access_tests::row(&data, "$layers", "src/main.rs", "inner/src/lib.rs");
+    assert_eq!(
+        (&row["status"], &row["unresolved"], &row["destinationLayer"]),
+        (&json!("unknown"), &json!(["cross_app"]), &json!("inner"))
+    );
+    assert_eq!(row["referenceCount"], 2, "{row}");
 }
 
 const SERVER: &str = r#"
@@ -93,7 +112,7 @@ app.get("/api/items/:id", h);
 function h() {}
 "#;
 const ITEM: &str = "GET /api/items/{id}";
-const CENTRALIZE: &str = "version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n[[centralize]]\nid = \"one-owner\"\nresources = [\"endpoint\"]\nowner = \"file\"\naccess = \"any\"\n";
+const CENTRALIZE: &str = "version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n[[centralize]]\nid = \"one-owner\"\nresources = [\"endpoint\"]\nowner = \"file\"\naccess = \"any\"\n[apps.whole]\nroots = [\".\"]\n";
 
 fn client(name: &str) -> String {
     format!(
@@ -190,10 +209,14 @@ const ONLY_IN: &str = r#"version = 1
 id = "axum-only-in-gen"
 select = [{ language = "rust", package = "axum", stdlib = false }]
 declare_only_in = ["gen"]
+[apps.whole]
+roots = ["."]
 "#;
 const DENY: &str = r#"version = 1
 [external_policy]
 deny = [{ language = "rust", package = "axum", stdlib = false, declarations = true }]
+[apps.whole]
+roots = ["."]
 "#;
 
 /// A member `app` of the checkout's root and a nested workspace package `gen`, each
