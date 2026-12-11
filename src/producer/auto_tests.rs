@@ -1081,6 +1081,7 @@ fn record(
         coverage: None,
         build_output_omitted: None,
         build_scripts_without_output: None,
+        nested_roots: None,
     }
 }
 

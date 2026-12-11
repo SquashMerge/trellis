@@ -223,6 +223,10 @@ pub struct RunRecord {
     /// edit there restarts it. `None` when every build script recorded its output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_scripts_without_output: Option<Vec<String>>,
+    /// How the run treated its revision's nested Cargo workspace roots (#1636). `None` for a
+    /// producer that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_roots: Option<crate::producer_records::NestedRoots>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

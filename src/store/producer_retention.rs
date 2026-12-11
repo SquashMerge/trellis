@@ -847,6 +847,7 @@ mod tests {
                     coverage: None,
                     build_output_omitted: None,
                     build_scripts_without_output: None,
+                    nested_roots: None,
                     request_id: None,
                     created_at: n as u64,
                     finished_at: Some(n as u64),
