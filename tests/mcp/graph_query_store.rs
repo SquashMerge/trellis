@@ -2377,7 +2377,8 @@ fn site_counts_over_the_measured_calls_fail_typed() {
     publisher.publish(&spec);
     drop(publisher);
     sql(state.path(), "UPDATE document_versions SET call_count=1");
-    let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+    let store =
+        trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), root.path()));
     let error = store
         .evidence_response()
         .unwrap()
