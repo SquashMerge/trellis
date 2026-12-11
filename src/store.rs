@@ -2262,207 +2262,8 @@ impl EvidenceResponse {
             return Err(failure);
         }
         // Retained manifests belong to this selected row and this admitted transaction.
-        // Their stored bytes were charged with the documents; source bytes are charged
-        // before hex decoding.
-        check()?;
-        let (source_set_id, native_revision_id, dependency_hash, retained): (String, String, String, String) = self.db.query_row(
-            "SELECT source_set_id,native_revision_id,dependency_hash,retained_dependencies FROM native_revisions WHERE id=?1",
-            [&selected.key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-        enum RetainedInput<'a> {
-            Present {
-                #[serde(borrow)]
-                path: &'a str,
-                #[serde(borrow)]
-                bytes: &'a str,
-                #[serde(rename = "byteLength")]
-                byte_length: u64,
-            },
-            Absent {
-                #[serde(borrow)]
-                path: &'a str,
-            },
-        }
-        let inputs: Vec<RetainedInput<'_>> = serde_json::from_str(&retained).context(
-            SelectedIntegrity("incompatible_index: corrupt retained dependencies".into()),
-        )?;
-        check()?;
-        let mut manifests = BTreeMap::new();
-        for input in inputs {
-            check()?;
-            let path = match &input {
-                RetainedInput::Present { path, .. } | RetainedInput::Absent { path } => *path,
-            };
-            // pyproject.toml declares Python source roots (#771), pnpm-workspace.yaml pnpm
-            // workspace packages (#773), and the Maven and Gradle files Java apps (#854);
-            // none is required.
-            let label = match path {
-                "Cargo.toml" => "Cargo",
-                "package.json" => "package.json",
-                "pyproject.toml" => "pyproject",
-                "pnpm-workspace.yaml" => "pnpm workspace",
-                "pom.xml"
-                | "build.gradle"
-                | "build.gradle.kts"
-                | "settings.gradle"
-                | "settings.gradle.kts" => "Java build",
-                _ => continue,
-            };
-            selected_ensure!(
-                !manifests.contains_key(path),
-                "incompatible_index: duplicate retained {} manifest",
-                label
-            );
-            let (bytes, content_hash) = match input {
-                RetainedInput::Absent { .. } => (None, None),
-                RetainedInput::Present {
-                    bytes, byte_length, ..
-                } => {
-                    ArchitectureByteLimits::check_retained(path, byte_length)?;
-                    selected_ensure!(
-                        byte_length.checked_mul(2) == Some(bytes.len() as u64),
-                        "incompatible_index: corrupt retained {} length",
-                        label
-                    );
-                    check()?;
-                    let bytes = hex::decode(bytes).context(SelectedIntegrity(format!(
-                        "incompatible_index: corrupt retained {label} bytes"
-                    )))?;
-                    use sha2::{Digest, Sha256};
-                    let hash = hex::encode(Sha256::digest(&bytes));
-                    (Some(bytes), Some(hash))
-                }
-            };
-            manifests.insert(
-                path.to_owned(),
-                crate::architecture_inputs::ManifestInput {
-                    source_set_id: source_set_id.clone(),
-                    native_revision_id: native_revision_id.clone(),
-                    dependency_hash: dependency_hash.clone(),
-                    path: path.into(),
-                    bytes,
-                    content_hash,
-                },
-            );
-        }
-        for path in ["Cargo.toml", "package.json"] {
-            let label = if path == "Cargo.toml" {
-                "Cargo"
-            } else {
-                "package.json"
-            };
-            selected_ensure!(
-                manifests.contains_key(path),
-                "incompatible_index: missing retained {} entry",
-                label
-            );
-        }
-        // The root TypeScript config rides the retained native config: a present
-        // `tsconfig.json`, else a present `jsconfig.json`.
-        check()?;
-        let retained_config: String = self.db.query_row(
-            "SELECT retained_config FROM native_revisions WHERE id=?1",
-            [&selected.key],
-            |row| row.get(0),
-        )?;
-        // Entries of other inputs have shapes this read does not need. A root config
-        // entry it does need is strictly `present` with bytes or `absent`.
-        #[derive(serde::Deserialize)]
-        struct ConfigEntry<'a> {
-            #[serde(borrow, default)]
-            path: Option<std::borrow::Cow<'a, str>>,
-            #[serde(borrow, default, rename = "type")]
-            kind: Option<std::borrow::Cow<'a, str>>,
-            #[serde(borrow, default)]
-            bytes: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default, rename = "byteLength")]
-            byte_length: Option<u64>,
-        }
-        let configs: Vec<ConfigEntry<'_>> = serde_json::from_str(&retained_config).context(
-            SelectedIntegrity("incompatible_index: corrupt retained config".into()),
-        )?;
-        check()?;
-        let mut root_tsconfig: Option<crate::architecture_inputs::RootTsconfigInput> = None;
-        for entry in configs {
-            check()?;
-            let ConfigEntry {
-                path: Some(path),
-                kind,
-                bytes,
-                byte_length,
-            } = entry
-            else {
-                continue;
-            };
-            let path = path.as_ref();
-            // Present nested manifests feed app detection (#784, #807, #854) and workspace
-            // member resolution (#772, #773); other consumers ignore them, as they do every
-            // path that is not a root input.
-            let nested = [
-                "/package.json",
-                "/Cargo.toml",
-                "/pyproject.toml",
-                "/pom.xml",
-                "/build.gradle",
-                "/build.gradle.kts",
-            ]
-            .iter()
-            .any(|suffix| path.ends_with(suffix));
-            if !nested && !matches!(path, "tsconfig.json" | "jsconfig.json") {
-                continue;
-            }
-            let (bytes, byte_length) = match (kind.as_deref(), bytes, byte_length) {
-                (Some("absent"), None, None) => continue,
-                (Some("present"), Some(bytes), Some(byte_length)) => (bytes, byte_length),
-                _ => {
-                    return Err(SelectedIntegrity(format!(
-                        "incompatible_index: corrupt retained {path} entry"
-                    ))
-                    .into());
-                }
-            };
-            if path == "jsconfig.json" && root_tsconfig.is_some() {
-                continue;
-            }
-            ArchitectureByteLimits::check_retained(path, byte_length)?;
-            selected_ensure!(
-                byte_length.checked_mul(2) == Some(bytes.len() as u64),
-                "incompatible_index: corrupt retained {} length",
-                path
-            );
-            check()?;
-            let bytes = hex::decode(bytes.as_ref()).context(SelectedIntegrity(format!(
-                "incompatible_index: corrupt retained {path} bytes"
-            )))?;
-            if nested {
-                use sha2::{Digest, Sha256};
-                let content_hash = hex::encode(Sha256::digest(&bytes));
-                selected_ensure!(
-                    manifests
-                        .insert(
-                            path.to_owned(),
-                            crate::architecture_inputs::ManifestInput {
-                                source_set_id: source_set_id.clone(),
-                                native_revision_id: native_revision_id.clone(),
-                                dependency_hash: dependency_hash.clone(),
-                                path: path.into(),
-                                bytes: Some(bytes),
-                                content_hash: Some(content_hash),
-                            },
-                        )
-                        .is_none(),
-                    "incompatible_index: duplicate retained nested manifest"
-                );
-                continue;
-            }
-            root_tsconfig = Some(crate::architecture_inputs::RootTsconfigInput {
-                source_set_id: source_set_id.clone(),
-                path: path.to_owned(),
-                bytes,
-            });
-        }
+        let (manifests, root_tsconfig) =
+            self.retained_manifests(&selected.key, &|_| true, &mut *check)?;
         // Every fallible step is done: only now are kept documents taken, so a read that
         // stops or fails anywhere leaves them where they were (#1315). The rest of the kept
         // set is superseded by this read.
@@ -2549,6 +2350,258 @@ impl EvidenceResponse {
             regions,
             tables,
         })
+    }
+
+    /// The retained build manifests and root TypeScript config of the selected native revision
+    /// `key` whose paths `keep` accepts, read in this admitted transaction. The caller has
+    /// charged their stored bytes; source bytes are checked before hex decoding, and an input
+    /// `keep` refuses is never decoded.
+    #[allow(clippy::type_complexity)]
+    fn retained_manifests(
+        &self,
+        key: &str,
+        keep: &dyn Fn(&str) -> bool,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(
+        BTreeMap<String, crate::architecture_inputs::ManifestInput>,
+        Option<crate::architecture_inputs::RootTsconfigInput>,
+    )> {
+        // Their stored bytes were charged with the documents; source bytes are charged
+        // before hex decoding.
+        check()?;
+        let (source_set_id, native_revision_id, dependency_hash, retained): (String, String, String, String) = self.db.query_row(
+            "SELECT source_set_id,native_revision_id,dependency_hash,retained_dependencies FROM native_revisions WHERE id=?1",
+            [key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+        enum RetainedInput<'a> {
+            Present {
+                #[serde(borrow)]
+                path: &'a str,
+                #[serde(borrow)]
+                bytes: &'a str,
+                #[serde(rename = "byteLength")]
+                byte_length: u64,
+            },
+            Absent {
+                #[serde(borrow)]
+                path: &'a str,
+            },
+        }
+        let inputs: Vec<RetainedInput<'_>> = serde_json::from_str(&retained).context(
+            SelectedIntegrity("incompatible_index: corrupt retained dependencies".into()),
+        )?;
+        check()?;
+        let mut manifests = BTreeMap::new();
+        for input in inputs {
+            check()?;
+            let path = match &input {
+                RetainedInput::Present { path, .. } | RetainedInput::Absent { path } => *path,
+            };
+            // pyproject.toml declares Python source roots (#771), pnpm-workspace.yaml pnpm
+            // workspace packages (#773), and the Maven and Gradle files Java apps (#854);
+            // none is required.
+            let label = match path {
+                "Cargo.toml" => "Cargo",
+                "package.json" => "package.json",
+                "pyproject.toml" => "pyproject",
+                "pnpm-workspace.yaml" => "pnpm workspace",
+                "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts" => "Java build",
+                _ => continue,
+            };
+            if !keep(path) {
+                continue;
+            }
+            selected_ensure!(
+                !manifests.contains_key(path),
+                "incompatible_index: duplicate retained {} manifest",
+                label
+            );
+            let (bytes, content_hash) = match input {
+                RetainedInput::Absent { .. } => (None, None),
+                RetainedInput::Present {
+                    bytes, byte_length, ..
+                } => {
+                    ArchitectureByteLimits::check_retained(path, byte_length)?;
+                    selected_ensure!(
+                        byte_length.checked_mul(2) == Some(bytes.len() as u64),
+                        "incompatible_index: corrupt retained {} length",
+                        label
+                    );
+                    check()?;
+                    let bytes = hex::decode(bytes).context(SelectedIntegrity(format!(
+                        "incompatible_index: corrupt retained {label} bytes"
+                    )))?;
+                    use sha2::{Digest, Sha256};
+                    let hash = hex::encode(Sha256::digest(&bytes));
+                    (Some(bytes), Some(hash))
+                }
+            };
+            manifests.insert(
+                path.to_owned(),
+                crate::architecture_inputs::ManifestInput {
+                    source_set_id: source_set_id.clone(),
+                    native_revision_id: native_revision_id.clone(),
+                    dependency_hash: dependency_hash.clone(),
+                    path: path.into(),
+                    bytes,
+                    content_hash,
+                },
+            );
+        }
+        for path in ["Cargo.toml", "package.json"]
+            .into_iter()
+            .filter(|path| keep(path))
+        {
+            let label = if path == "Cargo.toml" {
+                "Cargo"
+            } else {
+                "package.json"
+            };
+            selected_ensure!(
+                manifests.contains_key(path),
+                "incompatible_index: missing retained {} entry",
+                label
+            );
+        }
+        // The root TypeScript config rides the retained native config: a present
+        // `tsconfig.json`, else a present `jsconfig.json`.
+        check()?;
+        let retained_config: String = self.db.query_row(
+            "SELECT retained_config FROM native_revisions WHERE id=?1",
+            [key],
+            |row| row.get(0),
+        )?;
+        // Entries of other inputs have shapes this read does not need. A root config
+        // entry it does need is strictly `present` with bytes or `absent`.
+        #[derive(serde::Deserialize)]
+        struct ConfigEntry<'a> {
+            #[serde(borrow, default)]
+            path: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default, rename = "type")]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)]
+            bytes: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, rename = "byteLength")]
+            byte_length: Option<u64>,
+        }
+        let configs: Vec<ConfigEntry<'_>> = serde_json::from_str(&retained_config).context(
+            SelectedIntegrity("incompatible_index: corrupt retained config".into()),
+        )?;
+        check()?;
+        let mut root_tsconfig: Option<crate::architecture_inputs::RootTsconfigInput> = None;
+        for entry in configs {
+            check()?;
+            let ConfigEntry {
+                path: Some(path),
+                kind,
+                bytes,
+                byte_length,
+            } = entry
+            else {
+                continue;
+            };
+            let path = path.as_ref();
+            // Present nested manifests feed app detection (#784, #807, #854) and workspace
+            // member resolution (#772, #773); other consumers ignore them, as they do every
+            // path that is not a root input.
+            let nested = [
+                "/package.json",
+                "/Cargo.toml",
+                "/pyproject.toml",
+                "/pom.xml",
+                "/build.gradle",
+                "/build.gradle.kts",
+            ]
+            .iter()
+            .any(|suffix| path.ends_with(suffix));
+            if (!nested && !matches!(path, "tsconfig.json" | "jsconfig.json")) || !keep(path) {
+                continue;
+            }
+            let (bytes, byte_length) = match (kind.as_deref(), bytes, byte_length) {
+                (Some("absent"), None, None) => continue,
+                (Some("present"), Some(bytes), Some(byte_length)) => (bytes, byte_length),
+                _ => {
+                    return Err(SelectedIntegrity(format!(
+                        "incompatible_index: corrupt retained {path} entry"
+                    ))
+                    .into());
+                }
+            };
+            if path == "jsconfig.json" && root_tsconfig.is_some() {
+                continue;
+            }
+            ArchitectureByteLimits::check_retained(path, byte_length)?;
+            selected_ensure!(
+                byte_length.checked_mul(2) == Some(bytes.len() as u64),
+                "incompatible_index: corrupt retained {} length",
+                path
+            );
+            check()?;
+            let bytes = hex::decode(bytes.as_ref()).context(SelectedIntegrity(format!(
+                "incompatible_index: corrupt retained {path} bytes"
+            )))?;
+            if nested {
+                use sha2::{Digest, Sha256};
+                let content_hash = hex::encode(Sha256::digest(&bytes));
+                selected_ensure!(
+                    manifests
+                        .insert(
+                            path.to_owned(),
+                            crate::architecture_inputs::ManifestInput {
+                                source_set_id: source_set_id.clone(),
+                                native_revision_id: native_revision_id.clone(),
+                                dependency_hash: dependency_hash.clone(),
+                                path: path.into(),
+                                bytes: Some(bytes),
+                                content_hash: Some(content_hash),
+                            },
+                        )
+                        .is_none(),
+                    "incompatible_index: duplicate retained nested manifest"
+                );
+                continue;
+            }
+            root_tsconfig = Some(crate::architecture_inputs::RootTsconfigInput {
+                source_set_id: source_set_id.clone(),
+                path: path.to_owned(),
+                bytes,
+            });
+        }
+        Ok((manifests, root_tsconfig))
+    }
+
+    /// The retained `Cargo.toml` files of the admitted head, for `rules_for` (#1569): which
+    /// nested Cargo workspaces are apps, with no snapshot or projection. The two retained
+    /// inputs are charged by their stored length against the architecture read's bound
+    /// before either is loaded, and no other manifest is decoded.
+    pub(crate) fn head_manifests(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
+        let selected = self.selected(None)?;
+        check()?;
+        let (dependencies, config): (i64, i64) = self.db.query_row(
+            "SELECT length(CAST(retained_dependencies AS BLOB)),length(CAST(retained_config AS BLOB)) FROM native_revisions WHERE id=?1",
+            [&selected.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let stored = u64::try_from(dependencies)
+            .ok()
+            .zip(u64::try_from(config).ok())
+            .map(|(a, b)| a.saturating_add(b))
+            .context(SelectedIntegrity(
+                "incompatible_index: invalid retained input length".into(),
+            ))?;
+        ArchitectureByteLimits::current().check_stored(stored)?;
+        let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
+        let (manifests, _) = self.retained_manifests(&selected.key, &cargo, check)?;
+        Ok(manifests.into_values().collect())
     }
 
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {

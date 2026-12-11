@@ -1272,7 +1272,7 @@ fn a_captured_mimir_layout_reaches_core_app_candidates_as_three_apps() {
         !outcomes.contains_key("docs/pyproject.toml"),
         "{outcomes:?}"
     );
-    let detected = crate::apps::detect(&found, &Default::default());
+    let detected = crate::apps::detect(&found, &mut |_, _| Ok(false), &[], &mut || Ok(())).unwrap();
     let apps: Vec<(&str, crate::apps::AppKind, &str)> = detected
         .apps
         .iter()
@@ -1365,7 +1365,7 @@ fn captured_maven_and_gradle_multi_module_builds_reach_core_as_runnable_modules(
             "{not_app}: {outcomes:?}"
         );
     }
-    let detected = crate::apps::detect(&found, &Default::default());
+    let detected = crate::apps::detect(&found, &mut |_, _| Ok(false), &[], &mut || Ok(())).unwrap();
     let apps: Vec<(&str, crate::apps::AppKind, &str, &[String])> = detected
         .apps
         .iter()
@@ -1578,4 +1578,235 @@ fn the_core_keeps_an_app_assignment_and_only_a_repeating_failure() {
         crate::store::topology::StorageBusy
     )));
     assert!(!keeps_app_failure(&anyhow::anyhow!("store_unavailable: x")));
+}
+
+/// #1569, slice 3: a proved nested workspace is an app of the effective inventory, so an axum
+/// route in it and a `reqwest` call to it from the outer app are one `interfaces[]` pair, and
+/// `trellis_endpoints` lists the route under the nested app's `app` filter. `rules for` finds
+/// the nested app from the head's manifests alone.
+#[test]
+fn a_nested_app_serves_an_interface_pair_and_its_endpoints() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write(
+        dir,
+        "Cargo.toml",
+        "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreqwest = \"0.12\"\n",
+    );
+    write(
+        dir,
+        "src/main.rs",
+        "use reqwest::Client;\nasync fn call(client: &Client) { client.get(\"/health\").send().await; }\nfn main() {}\n",
+    );
+    write(
+        dir,
+        "inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\naxum = \"0.7\"\n",
+    );
+    write(dir, "inner/src/main.rs", SERVER);
+    let store = publish(&state, dir);
+    let config = crate::rules::parse("version = 1\n").unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    let (_, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    let names: Vec<&str> = part.apps.iter().map(|app| app.name.as_str()).collect();
+    assert_eq!(names, ["outer", "inner"]);
+    let layers: BTreeMap<&str, Option<&str>> = part
+        .layers
+        .iter()
+        .map(|(path, layer)| (path.as_str(), layer.as_deref()))
+        .collect();
+    let scope = crate::rules::AppScope::new(&config, &part.apps);
+    let pairs =
+        crate::interfaces::project(core.interfaces().unwrap(), &scope, &layers, &mut || Ok(()))
+            .unwrap()
+            .summary();
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(
+        (&pairs[0]["client"], &pairs[0]["server"]),
+        (&serde_json::json!("outer"), &serde_json::json!("inner")),
+        "{pairs:?}"
+    );
+    let arguments = serde_json::json!({"app": "inner"});
+    let parsed = EvidenceResponse::architecture_arguments("endpoints", &arguments).unwrap();
+    let answer = response
+        .architecture_response_at(
+            "endpoints",
+            &arguments,
+            &parsed,
+            Some(&config),
+            &core,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let endpoints = answer["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1, "{answer}");
+    assert!(endpoints[0].to_string().contains("/health"), "{answer}");
+    // `rules for` reads the head's manifests, with no core.
+    let manifests = response.head_manifests(&mut || Ok(())).unwrap();
+    let facts = [crate::rules::PathFacts {
+        path: "inner/src/main.rs".into(),
+        stored: None,
+    }];
+    let answer = crate::rules::rules_for(
+        &crate::rules::parse("version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n").unwrap(),
+        &facts,
+        &manifests,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(answer["paths"][0]["layer"]["name"], "inner");
+}
+
+/// Review of #1634: `rules for` reads the head's retained inputs only after their stored
+/// length passes the architecture read's bound, and decodes only `Cargo.toml` files.
+#[test]
+fn head_manifests_are_bounded_before_they_are_read_and_cargo_only() {
+    let (_state, _root, store) = published(true);
+    let response = store.evidence_response().unwrap();
+    let manifests = response.head_manifests(&mut || Ok(())).unwrap();
+    let paths: Vec<&str> = manifests.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "Cargo.toml",
+            "crates/alpha/Cargo.toml",
+            "tools/loose/Cargo.toml"
+        ]
+    );
+    let _limits =
+        crate::store::ArchitectureByteLimits::set_for_tests(crate::store::ArchitectureByteLimits {
+            document: 1024,
+            stored: 16,
+        });
+    let error = response.head_manifests(&mut || Ok(())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("bounded_work: architecture stored total"),
+        "{error:#}"
+    );
+}
+
+/// Review of #1634: keeping an app's rows checks every row against the assignment's shared
+/// index, so a stop during a long list stops the read.
+#[test]
+fn rows_kept_for_an_app_are_checked_one_by_one() {
+    let config =
+        crate::rules::parse("version = 1\n[layers.a]\norder = 1\npaths = [\"a/**\"]\n").unwrap();
+    let apps = vec![crate::apps::App::detected(
+        "x".into(),
+        crate::apps::AppKind::Cargo,
+        "a/Cargo.toml",
+        Vec::new(),
+    )];
+    let layers = BTreeMap::from([("a/x.rs".to_owned(), Some("a".to_owned()))]);
+    let assignment = crate::rules::AppAssignment::of(Some(&config), apps, layers);
+    let row = serde_json::json!({"rule":"$layers","sourceLayer":"a","destinationLayer":"a",
+        "target":{"path":"a/x.rs"}});
+    let payload = || {
+        serde_json::json!({"instances":[row.clone(), row.clone(), row.clone()],"testOnly":[],
+            "unassigned":[{"path":"a/x.rs"}]})
+    };
+    let named = BTreeSet::from([0]);
+    let mut checks = 0;
+    let mut kept = payload();
+    EvidenceResponse::check_rows_in(&mut kept, &assignment, &named, &mut || {
+        checks += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(kept["instances"].as_array().unwrap().len(), 3);
+    assert_eq!(kept["unassigned"].as_array().unwrap().len(), 1);
+    assert!(checks >= 4, "{checks}");
+    let mut calls = 0;
+    let stopped = EvidenceResponse::check_rows_in(&mut payload(), &assignment, &named, &mut || {
+        calls += 1;
+        anyhow::ensure!(calls < 2, "deadline_exceeded: stop");
+        Ok(())
+    });
+    assert!(stopped.is_err());
+}
+
+/// #1634 review (#1584 with #1569): Explore's checker context lists a nested app's implicit
+/// layer as `rules check` and `rules for` see it: its membership and app, and the
+/// configured dependency into it, allowed only when the source's authored app declares
+/// `may_use`. The added pair is a candidate under the same per-pair bound.
+#[test]
+fn explore_context_lists_a_nested_apps_implicit_layer() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ninner = { path = \"inner\" }\n",
+        ),
+        ("src/lib.rs", "pub fn shared() {}\n"),
+        (
+            "inner/Cargo.toml",
+            "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        ),
+        ("inner/src/lib.rs", "pub fn run() {}\n"),
+    ];
+    let plain = "version=1\n[apps.core]\nroots=['src']\n[layers.all]\napp='core'\norder=1\npaths=['src/**']\n";
+    let declared = "version=1\n[apps.core]\nroots=['src']\nmay_use={ inner = ['inner'] }\n[layers.all]\napp='core'\norder=1\npaths=['src/**']\n";
+    for (rules, allowed) in [(plain, false), (declared, true)] {
+        let (_state, _root, store) = explore_fixture(&files, Some(rules));
+        let context = captured_context(&store);
+        let names: Vec<&str> = context
+            .layers()
+            .iter()
+            .map(|layer| layer.name.as_str())
+            .collect();
+        assert_eq!(names, ["all", "inner"]);
+        let inner = &context.layers()[1];
+        let app = context.apps()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|app| app["name"] == "inner")
+            .unwrap();
+        assert_eq!(inner.apps, [app]);
+        let member = context
+            .memberships()
+            .iter()
+            .find(|member| member.document.path == "inner/src/lib.rs")
+            .unwrap();
+        assert_eq!((member.layer, member.app), (Some(1), Some(app)));
+        let from_all = context
+            .dependencies(Some(0), None, usize::MAX, &mut || Ok(()))
+            .unwrap();
+        let into_inner: Vec<_> = from_all
+            .iter()
+            .filter(|pair| pair.destination == 1)
+            .collect();
+        assert_eq!(into_inner.len(), usize::from(allowed), "{rules}");
+        if allowed {
+            assert_eq!(into_inner[0].destination_app, Some(app));
+        }
+        // The nested app declares no `may_use`: nothing of it reaches the root layer.
+        let from_inner = context
+            .dependencies(Some(1), None, usize::MAX, &mut || Ok(()))
+            .unwrap();
+        assert!(
+            from_inner.iter().all(|pair| pair.destination == 1),
+            "{from_inner:?}"
+        );
+        // Two candidates from `all` (its own layer and `inner`) plus its rows: one short of
+        // that fails typed.
+        let work = 2 + from_all.len();
+        context
+            .dependencies(Some(0), None, work, &mut || Ok(()))
+            .unwrap();
+        let error = context
+            .dependencies(Some(0), None, work - 1, &mut || Ok(()))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "bounded_work: configured dependency rows"
+        );
+    }
 }
