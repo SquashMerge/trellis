@@ -1467,6 +1467,14 @@ impl Checkout {
         let session =
             index_coordinator::establish_serving_session(&store, Some(&options), cancel).unwrap();
         let mut work = WatcherWork::new(&store, &session, &options).unwrap();
+        // Registration is checked apart from delivery: a watcher that failed
+        // to register runs degraded, and the forced inventory would still
+        // publish every change, hiding the failure.
+        assert!(
+            !work.watcher_degraded(),
+            "{}: the native watcher did not register (Trellis defect, not a lost OS event)",
+            root.display()
+        );
         assert!(
             work.reconcile_due(&store, &session, &options, cancel, true)
                 .unwrap()
@@ -1580,6 +1588,16 @@ fn a_nested_checkout_sees_its_own_edit_and_root_change_by_event_or_inventory() {
         Some("function before() {}\n")
     );
     let mut witness = trellis::watch::WatchSignals::new(witness_root.clone());
+    assert!(witness.watching(), "the witness watcher did not register");
+    // The inner watcher registered under an already watched outer root, and
+    // both are still registered natively once both exist.
+    for (name, checkout) in [("outer", &outer), ("inner", &inner)] {
+        assert!(
+            !checkout.work.watcher_degraded(),
+            "{name}: the native watcher is degraded before the edit (Trellis defect, not a lost OS \
+             event)"
+        );
+    }
     let witness_saw = |witness: &mut trellis::watch::WatchSignals, name: &str| {
         witness.drain().paths.contains(std::path::Path::new(name))
     };
