@@ -3,7 +3,7 @@
 - **Issue:** [#1651](https://github.com/SquashMerge/trellis/issues/1651), [#1653](https://github.com/SquashMerge/trellis/issues/1653)
 - **Owner ruling:** stop hard-excluding `build/` in capture; keep `target` and `dist` excluded, and rely on the in-root ignore rules and the capture bounds (owner, 2026-12-11, recorded on [#1651](https://github.com/SquashMerge/trellis/issues/1651))
 - **Date:** 2026-12-11
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08). It records the owner's explicit 2026-12-11 ruling on #1651 and #1653: capture stops hard-excluding `build/`, and `target` and `dist` stay excluded. Text cleared by Prime at efe6e970 (PR #1652)
 - **Amends:** [T05 — Watch, capture, reassembly and publication](../../local-topology.md#t05--watch-capture-reassembly-and-publication)
 
 The native source walker's fixed layout exclusions are `.git`, `node_modules`, `.venv` and
