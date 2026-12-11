@@ -283,24 +283,18 @@ pub(super) struct SemanticCalls<'a> {
     locate: Locate<'a>,
 }
 
-/// #1638: every binding row of one call in a payload, with what the per-call reader validates
-/// on it and on its proof: join, resolution, dispatch and declared target (columns 7 to 16, as
-/// `semantic_target_read` reads them), whether it has candidates, and its proof's basis
-/// (column 18), payload hash, evidence kind (column 20), raw-proof link (derived ID in column
-/// 21) and literal provenance ID (column 28). The proof columns are NULL when the row has no
-/// published proof. The rows come in no particular order: an `ORDER BY ordinal` would walk the
-/// payload's ordinal index instead of the `(payload_id, call_id)` one.
-const EXTERNAL_CALL_ROWS: &str = "SELECT b.join_document_language,b.join_document_path,b.join_kind,
-        b.join_status,b.join_content_hash,b.resolution,b.dispatch,
-        b.declared_kind,b.declared_internal_syntax_id,b.declared_internal_language,
-        b.declared_internal_path,b.declared_internal_native_revision_id,b.declared_external_scheme,
-        b.declared_external_symbol,b.declared_external_scope,b.declared_external_language,
-        b.declared_external_path,
-        EXISTS(SELECT 1 FROM semantic_call_candidates k WHERE k.binding_id=b.binding_id),
+/// #1638: every binding row of one call in a payload: the whole stored row (columns 0 to 28, as
+/// `semantic_call_binding_row` reads them), then its proof: basis (29), payload hash (30),
+/// evidence kind (31), derived raw proof ID (32), basis artifact hash, language and captured
+/// revision (33 to 35), capture (36), raw proof record kind and fact digest (37, 38), literal
+/// provenance ID (39), and whether the provenance row exists (40). The proof columns are NULL
+/// when the row has no provenance or basis. The rows come in no particular order: an `ORDER BY
+/// ordinal` would walk the payload's ordinal index instead of the `(payload_id, call_id)` one.
+const EXTERNAL_CALL_ROWS: &str = "SELECT b.*,
         s.basis_id,pay.content_hash,p.evidence_kind,
         CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,
         s.artifact_hash,s.language,s.captured_native_revision_id,p.capture_id,r.record_kind,r.fact_digest,
-        p.provenance_id
+        p.provenance_id,p.ordinal IS NOT NULL
     FROM semantic_call_bindings b
     LEFT JOIN semantic_provenance p ON p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal
     LEFT JOIN semantic_basis s ON s.payload_id=p.payload_id AND s.basis_id=p.basis_id
@@ -385,10 +379,11 @@ impl<'a> SemanticCalls<'a> {
     /// same external target, with no candidates: whichever row represents the call names that
     /// target, and contradictory rows cannot occur. `false` decides nothing; ask [`Self::call`].
     ///
-    /// The rows that decide it get the per-call reader's typed checks, with the same helpers:
-    /// every binding row's join, resolution, dispatch and declared target, and every proof's
-    /// payload hash, evidence kind, basis language, raw-proof link, freshness row (through the
-    /// same payload projection) and provenance identity (`proof_identity`). Corruption fails typed
+    /// Every binding row of the call is decoded by the tuple reader's own decoder
+    /// (`decode_semantic_call_binding`: join range, hash, kind, status and candidate IDs,
+    /// resolution, declared target, candidates, dispatch, possible dispatch, provenance ID), and
+    /// every proof gets the reader's checks: payload hash, evidence kind, basis language,
+    /// raw-proof link and freshness row, through the same payload projection. Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
     pub(super) fn certainly_external(
         &mut self,
@@ -412,43 +407,58 @@ impl<'a> SemanticCalls<'a> {
         };
         let encoded = id_codec::encode_occ(&call.id)
             .context(SelectedIntegrity("invalid selected call ID".into()))?;
-        let scope = document.projection.scope();
+        let projection = &document.projection;
+        let mut children = super::SemanticCallChildren::prepare(self.db)?;
         let mut statement = self.db.prepare_cached(EXTERNAL_CALL_ROWS)?;
         let mut rows = statement.query(params![document.payload, encoded])?;
         let mut target = None;
         let mut external = true;
         while let Some(row) = rows.next()? {
-            // The binding row, as `read_semantic_call_facts` decodes it.
-            id_codec::decode_digest(&row.get::<_, Vec<u8>>(4)?)?;
-            semantic_enum::<sem::JoinKind>(row.get(2)?)?;
-            semantic_enum::<sem::JoinStatus>(row.get(3)?)?;
-            semantic_enum::<sem::Resolution>(row.get(5)?)?;
-            semantic_enum::<sem::Dispatch>(row.get(6)?)?;
-            let declared = semantic_target_read(row, 7, &scope)?;
-            let candidates: bool = row.get(17)?;
+            // The binding row, decoded by the tuple reader's own decoder: join (document,
+            // revision, hash, range, kind, status, candidate IDs), resolution, declared target,
+            // candidates, dispatch and possible dispatch, and the row's provenance ID.
+            let stored = super::semantic_call_binding_row(row, projection)?;
+            let provenance = if row.get::<_, bool>(40)? {
+                projection.provenance_id_of(
+                    stored.provenance,
+                    row.get(39)?,
+                    row.get(32)?,
+                    row.get(31)?,
+                )?
+            } else {
+                // No provenance row: the reader's own read fails typed here.
+                projection.provenance_id(stored.provenance)?
+            };
+            let binding = super::decode_semantic_call_binding(
+                stored,
+                projection,
+                &projection.source_set,
+                &mut children,
+                provenance,
+            )?;
             // Its proof, as `read_semantic_tuple_with_reasons` decodes it, including the reading
-            // revision's freshness for its basis and its provenance ID.
-            let basis: Option<i64> = row.get(18)?;
+            // revision's freshness for its basis.
+            let basis: Option<i64> = row.get(29)?;
             let proven = basis.is_some();
             if let Some(basis) = basis {
-                id_codec::decode_digest(&row.get::<_, Option<Vec<u8>>>(19)?.context(
+                id_codec::decode_digest(&row.get::<_, Option<Vec<u8>>>(30)?.context(
                     SelectedIntegrity(
                         "incompatible_index: semantic payload without its content hash".into(),
                     ),
                 )?)?;
-                semantic_enum::<sem::EvidenceKind>(row.get(20)?)?;
-                let artifact_hash: String = row.get(22)?;
-                semantic_enum::<sem::Language>(row.get(23)?)?;
-                let basis_revision: String = row.get(24)?;
+                semantic_enum::<sem::EvidenceKind>(row.get(31)?)?;
+                let artifact_hash: String = row.get(33)?;
+                semantic_enum::<sem::Language>(row.get(34)?)?;
+                let basis_revision: String = row.get(35)?;
                 super::semantic_derived_from(
                     self.db,
                     true,
-                    (row.get(25)?, row.get(21)?, row.get(26)?, row.get(27)?),
+                    (row.get(36)?, row.get(32)?, row.get(37)?, row.get(38)?),
                     &super::RawProofContext {
                         language,
                         path,
                         producer_id: &document.producer,
-                        source_set: &document.projection.source_set,
+                        source_set: &projection.source_set,
                         basis_revision: &basis_revision,
                         artifact_hash: &artifact_hash,
                     },
@@ -456,18 +466,16 @@ impl<'a> SemanticCalls<'a> {
                 // Freshness does not decide the tag: an external target is `pointsElsewhere`
                 // whatever its freshness, and never proven bound elsewhere. Only its absence is
                 // corruption, as for the reader.
-                document.projection.freshness(basis)?;
-                semantic_payload::proof_identity(row.get(28)?, row.get(21)?, row.get(20)?)?;
+                projection.freshness(basis)?;
             }
             // `select_binding` considers only this document's rows with a proof.
-            if !(proven
-                && row.get::<_, String>(0)? == *language
-                && row.get::<_, String>(1)? == *path)
-            {
+            if !(proven && binding.join.anchor.document == *call.document) {
                 continue;
             }
-            match declared {
-                Some(declared @ sem::Target::External { .. }) if !candidates => {
+            match binding.declared_target {
+                Some(declared @ sem::Target::External { .. })
+                    if binding.candidates.is_empty() && binding.possible_dispatch.is_empty() =>
+                {
                     if target.get_or_insert_with(|| declared.clone()) != &declared {
                         external = false;
                     }

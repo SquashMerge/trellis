@@ -3722,10 +3722,10 @@ pub(crate) mod explore_semantic_tests {
     }
 
     /// #1638: the external-target shortcut keeps the per-call reader's typed corruption
-    /// checks. A damaged stored scheme, a proof whose raw-proof link is broken, or a missing
-    /// freshness row for the proof's basis fails the default scan as `SelectedIntegrity`, from
-    /// the shortcut itself (the test-support re-read never runs), instead of becoming an
-    /// omitted caller.
+    /// checks. A damaged stored scheme, a negative join range, a proof whose raw-proof link is
+    /// broken, or a missing freshness row for the proof's basis fails the default scan as typed
+    /// corruption (rebuild), from the shortcut itself (the test-support re-read never runs),
+    /// instead of becoming an omitted caller.
     #[cfg(feature = "test-support")]
     #[test]
     fn incoming_external_shortcut_rejects_corrupt_rows_typed() {
@@ -3744,6 +3744,13 @@ pub(crate) mod explore_semantic_tests {
                     "UPDATE semantic_provenance SET capture_id=987654 WHERE (payload_id,ordinal) IN ",
                     "(SELECT payload_id,provenance_ordinal FROM semantic_",
                     "call_bindings WHERE declared_kind='external')"
+                ),
+            ),
+            (
+                "negative join range",
+                concat!(
+                    "UPDATE semantic_",
+                    "call_bindings SET join_start=-5 WHERE declared_kind='external'"
                 ),
             ),
             (
@@ -3790,12 +3797,15 @@ pub(crate) mod explore_semantic_tests {
                 )
                 .err()
                 .unwrap_or_else(|| panic!("{fault}: corruption read as an omission"));
-            assert!(
-                error.downcast_ref::<SelectedIntegrity>().is_some(),
+            // Typed corruption, which schedules a rebuild: `SelectedIntegrity`, or the typed
+            // conversion failure the reader's row decoder raises for a bad stored target.
+            assert_eq!(
+                super::super::recovery_class(&error),
+                super::super::RecoveryClass::Rebuild,
                 "{fault}: {error:#}"
             );
             assert!(
-                error.to_string().contains("incompatible_index"),
+                format!("{error:#}").contains("incompatible_index"),
                 "{fault}: {error:#}"
             );
             assert_eq!(

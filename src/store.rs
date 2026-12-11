@@ -7355,8 +7355,6 @@ fn read_semantic_call_facts(
     result: &mut crate::semantic_records::SemanticSnapshot,
     selected_call: Option<&[u8]>,
 ) -> Result<()> {
-    use crate::semantic_records as sem;
-    let source_set = &document.source_set_id;
     let Some(tuple) = projection.payload_id else {
         return Ok(());
     };
@@ -7373,127 +7371,195 @@ fn read_semantic_call_facts(
             "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND {call_filter} ORDER BY {order}"
         ))?
         .query_map(params![tuple, selected_call], |r| {
-            let target = semantic_target_read(r, 14, &projection.scope()).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    14,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::other(e.to_string())),
-                )
-            })?;
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Vec<u8>>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, Option<String>>(12)?,
-                r.get::<_, String>(13)?,
-                target,
-                r.get::<_, String>(24)?,
-                r.get::<_, bool>(25)?,
-                r.get::<_, Option<bool>>(26)?,
-                r.get::<_, i64>(27)?,
-                r.get::<_, bool>(28)?,
-            ))
+            semantic_call_binding_row(r, projection)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut call_join_candidates = db.prepare_cached(
-        "SELECT ordinal,candidate_id FROM semantic_call_join_candidates WHERE binding_id=?1 ORDER BY ordinal",
-    )?;
-    let mut call_candidates = db.prepare_cached(
-        "SELECT * FROM semantic_call_candidates WHERE binding_id=?1 ORDER BY ordinal",
-    )?;
-    let mut possible_dispatch = db.prepare_cached(
-        "SELECT * FROM semantic_call_possible_dispatch WHERE binding_id=?1 ORDER BY ordinal",
-    )?;
-    for (
-        ordinal,
-        (
-            id,
-            stored,
-            call_id,
-            language,
-            path,
-            revision_id,
-            content_hash,
-            start,
-            end,
-            kind,
-            status,
-            diagnostic,
-            resolution,
-            declared_target,
-            dispatch,
-            possible_dispatch_complete,
-            stale_target,
-            provenance_id,
-            capture_bound,
-        ),
-    ) in call_rows.into_iter().enumerate()
-    {
+    let mut children = SemanticCallChildren::prepare(db)?;
+    for (ordinal, row) in call_rows.into_iter().enumerate() {
         selected_ensure!(
-            selected_call.is_some() || ordinal as i64 == stored,
+            selected_call.is_some() || ordinal as i64 == row.stored,
             "incompatible_index: corrupt semantic call ordinal"
         );
-        // #1279: the reading revision's dispatch, through the shared projection.
-        let dispatch = projection.dispatch(
-            semantic_enum(dispatch)?,
-            capture_bound,
-            declared_target.as_ref(),
-        )?;
-        result.call_bindings.push(sem::CallBinding {
-            call_id: call_id
-                .map(|id| {
-                    id_codec::decode_occ(&id).context(SelectedIntegrity(
-                        "incompatible_index: corrupt semantic call ID".into(),
-                    ))
-                })
-                .transpose()?,
-            join: sem::Join {
-                anchor: sem::MeasuredAnchor {
-                    document: crate::native_records::DocumentKey {
-                        source_set_id: source_set.clone(),
-                        language,
-                        path,
-                    },
-                    revision_id: projection.revision(revision_id),
-                    content_hash: id_codec::decode_digest(&content_hash)?,
-                    range: crate::native_records::Range {
-                        start: start.try_into().context(SelectedIntegrity(
-                            "incompatible_index: invalid semantic start".into(),
-                        ))?,
-                        end: end.try_into().context(SelectedIntegrity(
-                            "incompatible_index: invalid semantic end".into(),
-                        ))?,
-                    },
-                    kind: semantic_enum(kind)?,
-                },
-                status: semantic_enum(status)?,
-                candidate_ids: semantic_candidate_ids(&mut call_join_candidates, id, "call")?,
-                diagnostic,
-            },
-            resolution: semantic_enum(resolution)?,
-            declared_target,
-            candidates: semantic_targets(&mut call_candidates, 2, &[&id], &projection.scope())?,
-            dispatch,
-            possible_dispatch: semantic_targets(
-                &mut possible_dispatch,
-                2,
-                &[&id],
-                &projection.scope(),
-            )?,
-            possible_dispatch_complete,
-            stale_target,
-            provenance_id: projection.provenance_id(provenance_id)?,
-        });
+        let provenance = projection.provenance_id(row.provenance)?;
+        result.call_bindings.push(decode_semantic_call_binding(
+            row,
+            projection,
+            &document.source_set_id,
+            &mut children,
+            provenance,
+        )?);
     }
     Ok(())
+}
+
+/// One stored call-binding row (`SELECT *`, columns 0 to 28), its declared target
+/// already read through the payload projection's scope.
+pub(crate) struct SemanticCallBindingRow {
+    id: i64,
+    stored: i64,
+    call_id: Option<Vec<u8>>,
+    language: String,
+    path: String,
+    revision_id: Option<String>,
+    content_hash: Vec<u8>,
+    start: i64,
+    end: i64,
+    kind: String,
+    status: String,
+    diagnostic: Option<String>,
+    resolution: String,
+    declared_target: Option<crate::semantic_records::Target>,
+    dispatch: String,
+    possible_dispatch_complete: bool,
+    stale_target: Option<bool>,
+    /// The provenance row's ordinal.
+    pub provenance: i64,
+    capture_bound: bool,
+}
+
+/// Reads a call-binding row's columns from `r` (0 to 28, in table order).
+pub(crate) fn semantic_call_binding_row(
+    r: &rusqlite::Row<'_>,
+    projection: &semantic_payload::PayloadProjection<'_>,
+) -> rusqlite::Result<SemanticCallBindingRow> {
+    let declared_target = semantic_target_read(r, 14, &projection.scope()).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            14,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(e.to_string())),
+        )
+    })?;
+    Ok(SemanticCallBindingRow {
+        id: r.get(0)?,
+        stored: r.get(2)?,
+        call_id: r.get(3)?,
+        language: r.get(4)?,
+        path: r.get(5)?,
+        revision_id: r.get(6)?,
+        content_hash: r.get(7)?,
+        start: r.get(8)?,
+        end: r.get(9)?,
+        kind: r.get(10)?,
+        status: r.get(11)?,
+        diagnostic: r.get(12)?,
+        resolution: r.get(13)?,
+        declared_target,
+        dispatch: r.get(24)?,
+        possible_dispatch_complete: r.get(25)?,
+        stale_target: r.get(26)?,
+        provenance: r.get(27)?,
+        capture_bound: r.get(28)?,
+    })
+}
+
+/// The cached statements a call binding's child rows are read with.
+pub(crate) struct SemanticCallChildren<'c> {
+    join_candidates: rusqlite::CachedStatement<'c>,
+    candidates: rusqlite::CachedStatement<'c>,
+    possible_dispatch: rusqlite::CachedStatement<'c>,
+}
+
+impl<'c> SemanticCallChildren<'c> {
+    pub(crate) fn prepare(db: &'c Connection) -> Result<Self> {
+        Ok(Self {
+            join_candidates: db.prepare_cached(
+                "SELECT ordinal,candidate_id FROM semantic_call_join_candidates WHERE binding_id=?1 ORDER BY ordinal",
+            )?,
+            candidates: db.prepare_cached(
+                "SELECT * FROM semantic_call_candidates WHERE binding_id=?1 ORDER BY ordinal",
+            )?,
+            possible_dispatch: db.prepare_cached(
+                "SELECT * FROM semantic_call_possible_dispatch WHERE binding_id=?1 ORDER BY ordinal",
+            )?,
+        })
+    }
+}
+
+/// Decodes one stored call binding as the reading revision sees it: call ID, join (document,
+/// revision, hash, range, kind, status, candidate IDs), resolution, declared target, candidates,
+/// dispatch (#1279, through the projection) and possible dispatch. Every malformed field fails
+/// as `SelectedIntegrity`. `provenance` is the row's provenance ID. Shared by the tuple reader
+/// and #1638's external-target check.
+pub(crate) fn decode_semantic_call_binding(
+    row: SemanticCallBindingRow,
+    projection: &semantic_payload::PayloadProjection<'_>,
+    source_set: &str,
+    children: &mut SemanticCallChildren<'_>,
+    provenance: String,
+) -> Result<crate::semantic_records::CallBinding> {
+    use crate::semantic_records as sem;
+    let SemanticCallBindingRow {
+        id,
+        stored: _,
+        call_id,
+        language,
+        path,
+        revision_id,
+        content_hash,
+        start,
+        end,
+        kind,
+        status,
+        diagnostic,
+        resolution,
+        declared_target,
+        dispatch,
+        possible_dispatch_complete,
+        stale_target,
+        provenance: _,
+        capture_bound,
+    } = row;
+    // #1279: the reading revision's dispatch, through the shared projection.
+    let dispatch = projection.dispatch(
+        semantic_enum(dispatch)?,
+        capture_bound,
+        declared_target.as_ref(),
+    )?;
+    Ok(sem::CallBinding {
+        call_id: call_id
+            .map(|id| {
+                id_codec::decode_occ(&id).context(SelectedIntegrity(
+                    "incompatible_index: corrupt semantic call ID".into(),
+                ))
+            })
+            .transpose()?,
+        join: sem::Join {
+            anchor: sem::MeasuredAnchor {
+                document: crate::native_records::DocumentKey {
+                    source_set_id: source_set.to_owned(),
+                    language,
+                    path,
+                },
+                revision_id: projection.revision(revision_id),
+                content_hash: id_codec::decode_digest(&content_hash)?,
+                range: crate::native_records::Range {
+                    start: start.try_into().context(SelectedIntegrity(
+                        "incompatible_index: invalid semantic start".into(),
+                    ))?,
+                    end: end.try_into().context(SelectedIntegrity(
+                        "incompatible_index: invalid semantic end".into(),
+                    ))?,
+                },
+                kind: semantic_enum(kind)?,
+            },
+            status: semantic_enum(status)?,
+            candidate_ids: semantic_candidate_ids(&mut children.join_candidates, id, "call")?,
+            diagnostic,
+        },
+        resolution: semantic_enum(resolution)?,
+        declared_target,
+        candidates: semantic_targets(&mut children.candidates, 2, &[&id], &projection.scope())?,
+        dispatch,
+        possible_dispatch: semantic_targets(
+            &mut children.possible_dispatch,
+            2,
+            &[&id],
+            &projection.scope(),
+        )?,
+        possible_dispatch_complete,
+        stale_target,
+        provenance_id: provenance,
+    })
 }
 
 /// The pinned identity kind of a producer id; every producer outside the synthetic pin is an executable.

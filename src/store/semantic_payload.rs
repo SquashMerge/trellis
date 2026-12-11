@@ -650,6 +650,25 @@ impl PayloadProjection<'_> {
         Ok(self.proof(ordinal)?.0)
     }
 
+    /// [`Self::provenance_id`] of the row at `ordinal` whose stored literal ID, derived raw proof
+    /// ID (hex) and evidence kind the caller already read: the same check and mint, without
+    /// reading the row again (#1638).
+    pub(in crate::store) fn provenance_id_of(
+        &self,
+        ordinal: i64,
+        literal: Option<String>,
+        derived: Option<String>,
+        kind: String,
+    ) -> Result<String> {
+        if let Some(proof) = self.ids.borrow().get(&ordinal) {
+            return Ok(proof.0.clone());
+        }
+        let identity = proof_identity(literal, derived, kind)?;
+        let proof = (identity.provenance_id(&self.native), identity);
+        self.ids.borrow_mut().insert(ordinal, proof.clone());
+        Ok(proof.0)
+    }
+
     /// The reading revision's provenance ID for the row at `ordinal`, and the stable identity
     /// it is minted from (#1310).
     pub(in crate::store) fn proof(&self, ordinal: i64) -> Result<(String, sem::ProofIdentity)> {
