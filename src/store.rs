@@ -7254,13 +7254,16 @@ fn read_semantic_call_facts(
     let Some(tuple) = projection.payload_id else {
         return Ok(());
     };
+    // #1638: a selected call is a keyed lookup on (payload_id, call_id).
+    let call_filter = if selected_call.is_some() {
+        "call_id=?2"
+    } else {
+        "?2 IS NULL"
+    };
     let call_rows = db
-        // #1638: a selected call is a keyed lookup on (payload_id, call_id).
-        .prepare(if selected_call.is_some() {
-            "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND call_id=?2 ORDER BY ordinal"
-        } else {
-            "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND ?2 IS NULL ORDER BY ordinal"
-        })?
+        .prepare(&format!(
+            "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND {call_filter} ORDER BY ordinal"
+        ))?
         .query_map(params![tuple, selected_call], |r| {
             let target = semantic_target_read(r, 14, &projection.scope()).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
