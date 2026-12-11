@@ -364,6 +364,7 @@ impl Run<'_> {
                     via: None,
                     documents: recorded.documents,
                     error: None,
+                    build_scripts_without_output: None,
                 });
                 continue;
             }
@@ -441,6 +442,7 @@ impl Run<'_> {
                         via: Some(via.to_owned()),
                         documents,
                         error: None,
+                        build_scripts_without_output: None,
                     });
                 }
                 Emitted::Failed(code) => {
@@ -452,9 +454,15 @@ impl Run<'_> {
                         via: None,
                         documents: 0,
                         error: Some(code),
+                        build_scripts_without_output: None,
                     });
                 }
             }
+        }
+        // What each root's last session ran without output (#1651).
+        for recorded in &mut output.record.roots {
+            recorded.build_scripts_without_output =
+                self.nested_build_scripts.remove(&recorded.path);
         }
         Ok(Some(output))
     }
@@ -885,6 +893,28 @@ impl Run<'_> {
             Err(_) => return Ok(SessionUse::Refused),
         };
         test_hook("TRELLIS_TEST_PRODUCER_NESTED_LEASED_SOCKET");
+        // The session ran its root's build scripts at start; one that left no output makes its
+        // whole package a build input (#1651). A restarted session replaces the root's entry.
+        if profiles::keeps_build_data(&row) {
+            let (roots, identity) = self.ctx.store.state_topology();
+            let server = StateDir::open(roots, identity)
+                .and_then(|state| state.resident_dir(&root.session, lease.server_id()));
+            match server {
+                Ok(server) => {
+                    let missing =
+                        resident_use::build_scripts_without_output(&server.join("target"));
+                    if missing.is_empty() {
+                        self.nested_build_scripts.remove(&root.dir);
+                    } else {
+                        self.nested_build_scripts.insert(root.dir.clone(), missing);
+                    }
+                }
+                Err(error) => {
+                    lease.complete();
+                    return Err(error);
+                }
+            }
+        }
         match self.drive_nested(&mut lease, driver, root) {
             Ok(SessionUse::Restart) => {
                 lease.discard("stopped: inputs changed");

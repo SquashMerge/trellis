@@ -181,6 +181,11 @@ pub struct NestedRoot {
     /// Why it failed: a typed code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The packages whose build script this root's resident session ran without recording its
+    /// output (#1651), as the run record's own `buildScriptsWithoutOutput` names them for the
+    /// checkout root's server. `None` when no session was used or every script recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_scripts_without_output: Option<Vec<String>>,
 }
 
 /// A nested root a run did not plan (#1636): `refused` (it overlaps another root, #1569),

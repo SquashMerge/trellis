@@ -466,6 +466,9 @@ struct Run<'a> {
     recorder: Recorder<'a>,
     /// The revision's nested Cargo workspace roots, for a producer that analyses them (#1636).
     nested: Option<super::nested::Plan>,
+    /// Each nested root's build scripts its last resident session ran without recording their
+    /// output, by root directory (#1651).
+    nested_build_scripts: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// What a producer phase handed to batch writing.
@@ -2297,6 +2300,7 @@ impl ProducerOwner {
                 record,
             },
             nested: None,
+            nested_build_scripts: Default::default(),
         };
         let finish = match run.execute() {
             Ok(finish) => finish,

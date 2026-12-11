@@ -17,11 +17,19 @@ for example because it reads a file Trellis doesn't capture. Its package then ha
 paths, and, as for a script that names none, every file of the package is a build input. So an
 edit anywhere in that package restarts the server.
 
-**Run record.** An automatic run that leases a rust-analyzer server records
-`buildScriptsWithoutOutput`: the sorted names of the packages whose build script ran under the
-server's target directory (a run directory `<target>/[<triple>/]<profile>/build/<name>-<hash>/`
-holding `out/` or `invoked.timestamp`) and none of whose run directories holds Cargo's
-`output`. The field is absent when every build script that ran recorded its output. A server
-started again after an inputs change replaces the note with its own. It is a report only: it
-changes neither the fallback nor the run's outcome. If writing it fails, the run falls back to
-the batch command, as a failed transition to `running` does.
+**Run record.** An automatic run records, for each rust-analyzer server it leases, the sorted
+names of the packages whose build script ran under that server's target directory (a run
+directory `<target>/[<triple>/]<profile>/build/<name>-<hash>/` holding `out/` or
+`invoked.timestamp`) and none of whose run directories holds Cargo's `output`:
+
+- the checkout root's server, as `buildScriptsWithoutOutput` on the run record;
+- a nested Cargo workspace root's resident session (#1636), as `buildScriptsWithoutOutput` on
+  that root's entry in `nestedRoots.roots`.
+
+Each field is absent when every build script that ran under that server recorded its output,
+and on a nested root that no session served (`cache`, `oneShot` or `inherited`). A server or
+session started again after an inputs change or a `reload` replaces its own note. The note is a
+report only: it changes neither the fallback nor the run's outcome. If the checkout root's note
+cannot be written, the run falls back to the batch command, as a failed transition to `running`
+does; if a nested session's server directory cannot be read, that root falls back to its
+one-shot run.
