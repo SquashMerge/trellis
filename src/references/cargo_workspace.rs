@@ -1500,7 +1500,7 @@ impl Workspace {
 /// The nested Cargo workspace roots of one captured revision as the semantic producer plans
 /// them (#1636), each by its directory, in path order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct NestedWorkspaceRoots {
+pub(crate) struct NestedWorkspacePlan {
     /// The proved nested roots (#1569).
     pub proved: Vec<String>,
     /// The nested roots that parse and are refused for overlapping another root.
@@ -1513,10 +1513,10 @@ pub(crate) struct NestedWorkspaceRoots {
 /// The nested workspace roots of the retained `Cargo.toml` files `manifests` (path and bytes,
 /// `None` when unreadable), by the #1569 proof, bounded by `limit` units of work. Nothing is
 /// executed. A bound past `limit` is the typed `bounded_work` error.
-pub(crate) fn nested_workspace_roots(
+pub(crate) fn nested_workspace_plan(
     manifests: &[(String, Option<Vec<u8>>)],
     limit: usize,
-) -> Result<NestedWorkspaceRoots> {
+) -> Result<NestedWorkspacePlan> {
     let inputs: Vec<ManifestInput> = manifests
         .iter()
         .filter(|(path, _)| path == ROOT || path.ends_with("/Cargo.toml"))
@@ -1538,7 +1538,7 @@ pub(crate) fn nested_workspace_roots(
             .unwrap_or_default()
     };
     let nested = workspace.nested_roots();
-    let mut roots = NestedWorkspaceRoots {
+    let mut roots = NestedWorkspacePlan {
         proved: nested.proved.iter().map(|(_, path, _)| dir(path)).collect(),
         refused: nested.refused.iter().map(|(_, path)| dir(path)).collect(),
         reached: BTreeSet::new(),

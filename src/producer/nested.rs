@@ -162,7 +162,7 @@ pub fn plan(
     }
     let manifests: Vec<(String, Option<Vec<u8>>)> = manifests.into_iter().collect();
     let mut plan = Plan::default();
-    let proof = crate::references::nested_workspace_roots(&manifests, PLAN_WORK);
+    let proof = crate::references::nested_workspace_plan(&manifests, PLAN_WORK);
     let mut planned = Vec::new();
     match proof {
         Err(error) => {

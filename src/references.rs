@@ -26,7 +26,7 @@ use package_parts::{ExternalPackageTable, SourcePackageDescriptors};
 mod incremental;
 #[cfg(all(test, feature = "test-support"))]
 mod incremental_tests;
-pub(crate) use cargo_workspace::nested_workspace_roots;
+pub(crate) use cargo_workspace::nested_workspace_plan;
 pub(crate) use charge_plan::SourceChargePlan;
 pub use incremental::ReferenceReplayTrace;
 pub(crate) use incremental::SourceFacts;
