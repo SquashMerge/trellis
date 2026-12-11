@@ -51,6 +51,10 @@
 //! - `hangUntilCancel`: file; it is created and the request waits for its cancel, which is
 //!   answered `cancelled` at the request's revision (`cancelRevision`: `null` for none).
 //!
+//! As the native drivers do, it keeps the revision of its last emission and answers a `delta`
+//! from any other revision `stateMismatch`, and it asks for a new server (`reload`) when a path
+//! of the request's step is one of `buildInputs`, before anything else (#1636).
+//!
 //! `--sleep-forever` is the descendant mode used by `tree`.
 //!
 //! `--fake-gradle` and `--fake-scip-java` stand in for the build launcher and the scip-java
@@ -331,6 +335,8 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
         .expect("server directory")
         .to_path_buf();
     let mut lines = std::io::stdin().lock().lines();
+    // A native driver's revision: that of its last emission.
+    let mut at: Option<String> = None;
     let log_line = |mode: &Value, line: &str| {
         if let Some(log) = mode["log"].as_str() {
             let mut file = fs::OpenOptions::new()
@@ -371,10 +377,27 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                         Value::Null if mode.get("cancelRevision").is_some() => Value::Null,
                         _ => request["revision"].clone(),
                     };
+                    at = revision.as_str().map(str::to_owned);
                     send(json!({"v": 1, "id": id, "type": "cancelled", "revision": revision}));
                     break;
                 }
             }
+            continue;
+        }
+        let step_paths = || {
+            ["changed", "added", "deleted", "others"]
+                .into_iter()
+                .flat_map(|key| request[key].as_array().cloned().unwrap_or_default())
+        };
+        if rust
+            && let Some(inputs) = mode["buildInputs"].as_array()
+            && step_paths().any(|path| inputs.contains(&path))
+        {
+            send(json!({"v": 1, "id": id, "type": "reload", "reason": "build input"}));
+            continue;
+        }
+        if rust && request["op"] == "delta" && request["from"].as_str() != at.as_deref() {
+            send(json!({"v": 1, "id": id, "type": "stateMismatch", "revision": at}));
             continue;
         }
         if let Some(marker) = mode["mismatchOnce"].as_str()
@@ -460,6 +483,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             };
             let mut reply = json!({"v": 1, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted});
             engine(&mut reply);
+            at = request["revision"].as_str().map(str::to_owned);
             send(reply);
         } else {
             let reason = (request["op"] == "delta").then(|| {
@@ -479,6 +503,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                 reply["reason"] = json!(reason);
             }
             engine(&mut reply);
+            at = request["revision"].as_str().map(str::to_owned);
             send(reply);
         }
     }

@@ -647,6 +647,40 @@ pub fn sync_checkout(
     workspace: &Path,
     cancel: &AtomicBool,
 ) -> Result<Synced> {
+    let (mut synced, documents) = document_step(source, previous, languages, cancel)?;
+    let old_inputs = previous.map(|previous| &previous.inputs);
+    let retained = RetainedInputs::read(source)?;
+    let mut inputs: BTreeMap<String, String> = retained
+        .config
+        .iter()
+        .chain(&retained.dependencies)
+        .map(|file| (file.path.clone(), hex::encode(Sha256::digest(&file.bytes))))
+        .collect();
+    inputs.extend(live_build_logic(workspace, cancel)?);
+    synced.inputs_changed = old_inputs.is_some_and(|old| *old != inputs);
+    synced.manifest = ServerManifest {
+        version: 1,
+        revision: revision.to_owned(),
+        emitted: previous.and_then(|previous| previous.emitted.clone()),
+        documents,
+        inputs,
+    };
+    Ok(synced)
+}
+
+/// Every captured document by path: its language and content hash, as `worktree.json` records
+/// them.
+pub type Documents = BTreeMap<String, (String, String)>;
+
+/// The documents of `languages` that changed, were added or were deleted between `previous`
+/// and `source`, and every other language's among `others`, each sorted; and the documents
+/// `source` holds. Nothing is read or written but the captured identities.
+pub fn document_step(
+    source: &dyn SyncSource,
+    previous: Option<&ServerManifest>,
+    languages: &[&str],
+    cancel: &AtomicBool,
+) -> Result<(Synced, Documents)> {
     let empty = ServerManifest::default();
     let old = previous.unwrap_or(&empty);
     let mut synced = Synced::default();
@@ -682,27 +716,11 @@ pub fn sync_checkout(
             }
         }
     }
-    let retained = RetainedInputs::read(source)?;
-    let mut inputs: BTreeMap<String, String> = retained
-        .config
-        .iter()
-        .chain(&retained.dependencies)
-        .map(|file| (file.path.clone(), hex::encode(Sha256::digest(&file.bytes))))
-        .collect();
-    inputs.extend(live_build_logic(workspace, cancel)?);
-    synced.inputs_changed = previous.is_some() && old.inputs != inputs;
     synced.changed.sort();
     synced.added.sort();
     synced.deleted.sort();
     synced.others.sort();
-    synced.manifest = ServerManifest {
-        version: 1,
-        revision: revision.to_owned(),
-        emitted: old.emitted.clone(),
-        documents,
-        inputs,
-    };
-    Ok(synced)
+    Ok((synced, documents))
 }
 
 /// Whether `relative` (a checkout path) is Gradle build logic a warm build reads but the capture

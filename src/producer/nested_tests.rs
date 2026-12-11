@@ -92,7 +92,14 @@ fn checkout() -> Revision {
 }
 
 fn plan(revision: &Revision) -> Plan {
-    nested::plan(revision, "rust-analyzer", &["rust"], &json!("salt")).unwrap()
+    nested::plan(
+        revision,
+        "rust-analyzer",
+        &["rust"],
+        &json!("salt"),
+        nested::PLAN_WORK,
+    )
+    .unwrap()
 }
 
 fn skipped(plan: &Plan) -> Vec<(String, String)> {
@@ -133,6 +140,86 @@ fn a_root_an_outside_path_dependency_reaches_is_left_to_the_outer_run() {
     let plan = plan(&revision);
     assert!(plan.roots.is_empty());
     assert!(skipped(&plan).contains(&("ws".to_owned(), "dependedOn".to_owned())));
+    // Through the root's `[workspace.dependencies]`, inherited by a member.
+    let inherited = checkout().with(
+        "Cargo.toml",
+        &package(
+            "root",
+            "[dependencies]\nws = { workspace = true }\n[workspace]\n[workspace.dependencies]\nws = { path = \"ws\" }\n",
+        ),
+    );
+    assert!(skipped(&plan_of(&inherited)).contains(&("ws".to_owned(), "dependedOn".to_owned())));
+}
+
+fn plan_of(revision: &Revision) -> Plan {
+    plan(revision)
+}
+
+/// A path that the checkout root's analysis never loads is no proof of coverage: a package the
+/// root workspace excludes, and a `[workspace.dependencies]` entry no member uses.
+#[test]
+fn a_path_the_checkout_root_does_not_load_leaves_the_root_planned() {
+    let excluded = checkout()
+        .with(
+            "Cargo.toml",
+            &package("root", "[workspace]\nexclude = [\"tool\"]\n"),
+        )
+        .with(
+            "tool/Cargo.toml",
+            &package("tool", "[dependencies]\nws = { path = \"../ws\" }\n"),
+        )
+        .with("tool/src/main.rs", "fn main() {}\n");
+    let plan = plan(&excluded);
+    let dirs: Vec<&str> = plan.roots.iter().map(|root| root.dir.as_str()).collect();
+    assert_eq!(dirs, ["ws"], "{:?}", plan.skipped);
+
+    let unused = checkout().with(
+        "Cargo.toml",
+        &package(
+            "root",
+            "[workspace]\n[workspace.dependencies]\nws = { path = \"ws\" }\n",
+        ),
+    );
+    let dirs: Vec<String> = plan_of(&unused)
+        .roots
+        .into_iter()
+        .map(|root| root.dir)
+        .collect();
+    assert_eq!(dirs, ["ws"]);
+}
+
+/// Planning is bounded before the cap: several roots and path declarations under a small budget
+/// end in the typed planning failure, and every document stays the root workspace's.
+#[test]
+fn planning_past_its_budget_plans_nothing_and_says_so() {
+    let mut revision = checkout();
+    for n in 0..6 {
+        revision = revision
+            .with(
+                &format!("r{n}/Cargo.toml"),
+                &package(&format!("r{n}"), "[workspace]\n"),
+            )
+            .with(&format!("r{n}/src/lib.rs"), "pub fn r() {}\n");
+    }
+    let dependencies: String = (0..6)
+        .map(|n| format!("r{n} = {{ path = \"r{n}/src/deep/er\" }}\n"))
+        .collect();
+    revision = revision.with(
+        "Cargo.toml",
+        &package("root", &format!("[dependencies]\n{dependencies}")),
+    );
+    let generous = plan(&revision);
+    assert!(
+        generous.roots.len() + generous.skipped.len() >= 6,
+        "{generous:?}"
+    );
+    let tight = nested::plan(&revision, "rust-analyzer", &["rust"], &json!("salt"), 40).unwrap();
+    assert!(tight.roots.is_empty());
+    assert_eq!(
+        skipped(&tight),
+        [(String::new(), "planFailed (bounded_work)".to_owned())]
+    );
+    assert_eq!(tight.owner("r0/src/lib.rs"), None);
 }
 
 #[test]
@@ -153,7 +240,14 @@ fn keys_follow_only_their_own_files() {
     assert_eq!(manifest.root_key, base.root_key);
     assert_ne!(manifest.roots[0].key, base.roots[0].key);
 
-    let salted = nested::plan(&checkout(), "rust-analyzer", &["rust"], &json!("other")).unwrap();
+    let salted = nested::plan(
+        &checkout(),
+        "rust-analyzer",
+        &["rust"],
+        &json!("other"),
+        nested::PLAN_WORK,
+    )
+    .unwrap();
     assert_ne!(salted.roots[0].key, base.roots[0].key);
 }
 

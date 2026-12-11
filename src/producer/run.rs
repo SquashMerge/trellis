@@ -319,6 +319,15 @@ impl Drop for RunCleanup<'_> {
     }
 }
 
+/// Where a publication was refused (#1636): while its batch was written or preflighted, by
+/// the import, or not for what it carried.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refused {
+    No,
+    Written,
+    Import,
+}
+
 /// How a run ended, before its record and reply are written.
 struct Finish {
     state: RunState,
@@ -1237,6 +1246,7 @@ impl Run<'_> {
             prepare,
             handshake: resident_use::handshake(driver, prepared.pin.version.clone()),
             build_data: plan::build_data_key(prepared),
+            start: true,
             nested: None,
         };
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
@@ -1782,36 +1792,36 @@ impl Run<'_> {
     /// refuses a batch carrying nested roots' documents is retried once without them (#1636),
     /// so a nested root never fails the root workspace's evidence.
     fn publish(&mut self, mut produced: Produced) -> Result<Finish> {
-        let finish = self.publish_once(&produced)?;
-        let refused = finish.state != RunState::Done
+        let (finish, stage) = self.publish_once(&produced)?;
+        let code = finish
+            .error_code
+            .clone()
+            .unwrap_or_else(|| finish.outcome.to_owned());
+        let class = code.split(':').next().unwrap_or(&code).trim().to_owned();
+        // Only a refusal of what was written may drop the nested documents: the run's own state
+        // (a moved head, contention, a cancel) keeps its existing outcome.
+        let droppable = stage != Refused::No
+            && finish.state == RunState::Failed
             && !self.cancelled()
-            && finish.import.as_ref().is_some_and(|imported| {
-                !matches!(
-                    imported.error_class(),
-                    Some(
-                        "stale_basis"
-                            | ROOT_CHANGED
-                            | "storage_busy"
-                            | "rebuild_in_progress"
-                            | "index_not_ready"
-                            | "cancelled"
-                    )
-                )
-            });
+            && !RUN_ERRORS.contains(&class.as_str())
+            && class != "cancelled";
         let Some(nested) = produced
             .nested
             .as_ref()
-            .filter(|nested| refused && nested.carries() && !nested.part.alone)
+            .filter(|nested| droppable && nested.carries())
         else {
             return Ok(finish);
         };
-        let code = finish.error_code.clone().unwrap_or_default();
         let _ = writeln_stderr(&format!(
-            "producer run {}: import refused the nested roots' documents ({code}); retrying without them",
+            "producer run {}: the batch with the nested roots' documents was refused ({code}); \
+             retrying without them",
             self.active.run_id
         ));
-        let class = code.split(':').next().unwrap_or(&code).to_owned();
-        produced.nested = Some(nested.without_documents(&format!("import_refused ({class})")));
+        let label = match stage {
+            Refused::Import => "import_refused",
+            _ => "batch_refused",
+        };
+        produced.nested = Some(nested.without_documents(&format!("{label} ({class})")));
         for name in ["batch", "snapshot"] {
             let path = self.dir.join(name);
             if fs::symlink_metadata(&path).is_ok() {
@@ -1819,10 +1829,10 @@ impl Run<'_> {
                     .with_context(|| format!("producer_failed: nested retry cleanup of {name}"))?;
             }
         }
-        self.publish_once(&produced)
+        Ok(self.publish_once(&produced)?.0)
     }
 
-    fn publish_once(&mut self, produced: &Produced) -> Result<Finish> {
+    fn publish_once(&mut self, produced: &Produced) -> Result<(Finish, Refused)> {
         let store = self.ctx.store;
         let prepared = self.prepared;
         let row = prepared.row;
@@ -1842,13 +1852,13 @@ impl Run<'_> {
             None => finish,
         };
         if !self.transition(RunState::WritingBatch)? {
-            return Ok(self.cancel_finish(diagnostics.as_ref()));
+            return Ok((self.cancel_finish(diagnostics.as_ref()), Refused::No));
         }
         if driver.is_some() && test_flag("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH") {
             let error = anyhow::anyhow!(
                 "storage_busy: injected TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_PUBLISH"
             );
-            return Ok(self.finish_from_error(&error, None));
+            return Ok((self.finish_from_error(&error, None), Refused::No));
         }
         let mut table = profiles::run_generation(&row, &prepared.resolution);
         if let Some(driver) = &driver {
@@ -1856,6 +1866,16 @@ impl Run<'_> {
         }
         let generation = batch::run_generation(&table, GenerationOrigin::TrellisRun, &run_id);
         let written = store.with_native_reader(store.index_baseline()?, |reader| {
+            // Test-support fault: a batch carrying nested documents is refused while it is
+            // written (#1636).
+            ensure!(
+                !(produced
+                    .nested
+                    .as_ref()
+                    .is_some_and(|nested| nested.carries())
+                    && test_flag("TRELLIS_TEST_PRODUCER_FAIL_NESTED_WRITE")),
+                "producer_output_invalid: injected TRELLIS_TEST_PRODUCER_FAIL_NESTED_WRITE"
+            );
             // The head must still be the revision the worktree was written from.
             ensure!(
                 reader.header()?.revision.id == revision,
@@ -1877,7 +1897,12 @@ impl Run<'_> {
         });
         let written = match written {
             Ok(written) => written,
-            Err(error) => return Ok(self.finish_from_error(&error, diagnostics.as_ref())),
+            Err(error) => {
+                return Ok((
+                    self.finish_from_error(&error, diagnostics.as_ref()),
+                    Refused::Written,
+                ));
+            }
         };
         // The build output documents the batch dropped (#1510), reported with the run.
         if let Some(omitted) = &written.build_output_omitted {
@@ -1885,10 +1910,11 @@ impl Run<'_> {
                 .update(|record| record.build_output_omitted = Some(omitted.clone()))?;
         }
         if frozen && let Err(error) = self.preflight(&written) {
-            return Ok(match &diagnostics {
+            let finish = match &diagnostics {
                 Some(diagnostics) => self.preflight_finish(&error, diagnostics),
                 None => self.finish_from_error(&error, None),
-            });
+            };
+            return Ok((finish, Refused::Written));
         }
         let options = import::options_for(&written, GenerationOrigin::TrellisRun, &run_id)?;
 
@@ -1899,7 +1925,7 @@ impl Run<'_> {
             let mut control = self.active.control();
             if self.active.cancel.load(Ordering::SeqCst) {
                 drop(control);
-                return Ok(self.cancel_finish(diagnostics.as_ref()));
+                return Ok((self.cancel_finish(diagnostics.as_ref()), Refused::No));
             }
             let id = import::new_request_id();
             let (id, unobservable) = match import::submit(store, self.ctx.scheduler, &options, id) {
@@ -1927,6 +1953,11 @@ impl Run<'_> {
         test_hook("TRELLIS_TEST_PRODUCER_ENQUEUED_SOCKET");
         test_fault("TRELLIS_TEST_PRODUCER_FAIL_WAIT")?;
         let imported = import::wait(store, self.ctx.scheduler, &options, id)?;
+        let refused = if imported.is_done() {
+            Refused::No
+        } else {
+            Refused::Import
+        };
         let finish = if imported.is_done() {
             // From the published report, which counts each document's settled assignment: a
             // delta's inherited documents count as covered or excluded as its base left them.
@@ -1964,7 +1995,7 @@ impl Run<'_> {
                 ..with(Finish::failed(outcome, code))
             }
         };
-        Ok(finish)
+        Ok((finish, refused))
     }
 }
 

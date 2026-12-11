@@ -14,11 +14,17 @@ rust-analyzer. Other producers are unchanged.
 
 **Which roots.** Each rust-analyzer run reads its captured revision's retained `Cargo.toml`
 files through the #1569 proof ([nested roots are proved](../rules/1569-nested-workspace-roots.md)).
-It plans each proved nested root that owns a Rust document and that no `path` entry of a
-retained manifest outside it reaches, in path order, at most 16. A root an outside `path`
-dependency reaches is loaded by the outer workspace's own analysis, so it is not run twice. A
-document belongs to its deepest planned root. Nothing is executed to plan, which reads manifests
-within a fixed work bound. The run record's `nestedRoots` names each root that was not planned
+It plans each proved nested root that owns a Rust document, in path order, at most 16,
+unless the checkout root's own analysis is proved to load it: a `path` dependency of a proved
+member of the checkout root workspace (the root package included), written in the member or
+inherited from the root's `[workspace.dependencies]`, names a directory inside it.
+rust-analyzer loads every member and its path dependencies. A `path` named anywhere else (a
+package the root workspace excludes, an unused `[workspace.dependencies]` entry, a `[patch]`)
+proves nothing, and the root is planned. A
+document belongs to its deepest planned root. Nothing is executed to plan. Planning charges
+every manifest byte, dependency entry and ancestor lookup to a fixed work bound, before the cap
+applies; past it the run plans nothing (`planFailed (bounded_work)`) and every document stays
+the root workspace's. The run record's `nestedRoots` names each root that was not planned
 and why: `refused` (it overlaps another root, #1569), `capped`, `dependedOn` or `planFailed`.
 Those roots' documents keep the state they had, `failed` in a full batch.
 
@@ -45,26 +51,35 @@ admission validates what a hit supplies.
 documents among a step's `others`, where only an input of its own build scripts asks for a new
 server, and a nested root's inputs never restart it. When the root workspace's documents equal
 those its base run recorded and a planned root changed, the automatic run forms a delta of the
-changed roots alone, without the root workspace's server, and every root workspace document is
-inherited. A manifest change changes the revision's config hash, so that run is full (#1416 rule
+changed roots alone, and every root workspace document is inherited. It first asks the root
+workspace's live server whether a path of the step is an input of its own build scripts or proc
+macros: a `delta` from a revision the driver is not at, which it answers `reload` or
+`stateMismatch` and applies nothing. On `reload`, a server that is not live, or any other
+answer, the run takes its usual path through the root server, which restarts for its inputs. A manifest change changes the revision's config hash, so that run is full (#1416 rule
 3); only the changed root's session restarts.
 
 **Sessions.** A nested root's resident session is its own server, with its own directory, build
 data and failure back-off, under the producer's resident policy and approval. Each use is a
 `full` request, the qualified emission equal to the batch command's. Only a delta that re-emits
 the root starts a session; a full batch uses a live one. At most 2 nested sessions of a producer
-are live: starting another asks the least recently used ready one to stop. The existing monitor
+have a server, counted from launch to confirmed teardown: starting another asks the least
+recently used ready one to stop and waits for the owner's record of that stop before it
+launches. The existing monitor
 stops a session that is idle, over its memory bound or failed.
 
-**Bounds.** Each nested process keeps the run's timeout and memory bound. The merged artifact
+**Bounds.** Each nested process keeps the run's timeout and memory bound. Every nested artifact is read
+through the bound itself. The merged artifact, a nested-only artifact's metadata included,
 stays within the batch's artifact bound: a root that would cross it is `failed` with
 `limit_exceeded`.
 
 **Failure isolation.** A root that fails (its process, its output, a bound) is recorded `failed`
 with its typed code, and its documents are `failed`; the root workspace's artifact is
-unchanged. An import that refuses a batch carrying nested documents is retried once without
-them, those roots `failed` with `import_refused`. Only the run's own state (a moved head, a busy
-store, a cancel) ends the run.
+unchanged. A batch carrying nested documents that is refused while it is written,
+preflighted or imported is written again once without them, on the same delta base and with the
+same re-emitted documents, so those are `failed` (`batch_refused` or `import_refused`) and the
+root workspace's evidence, emitted or inherited, still publishes. A nested-only delta keeps its
+metadata, so its retry is a metadata-only artifact. The run's own state (a moved head,
+contention, a cancel, an enqueue whose outcome is unknown) keeps its existing outcome.
 
 **Unchanged.** The producer, its pin and qualification, the descriptor grammar, the wire, the
 MCP tools and `toolVersion`. The `nestedRoots` field of `run.json` is CLI-visible state only.

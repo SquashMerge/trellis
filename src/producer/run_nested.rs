@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 /// What the nested phase hands to publication.
 pub(super) struct NestedOutput {
     pub part: batch::NestedPart,
+    /// A nested-only artifact's metadata, which leads `part.bytes`: what remains of the
+    /// artifact when its documents are dropped.
+    pub head: Vec<u8>,
     /// The documents of every root this run did not inherit: emitted ones are covered, failed
     /// ones excluded `failed`. A delta re-emits them all.
     pub reemitted: BTreeSet<String>,
@@ -20,7 +23,7 @@ pub(super) struct NestedOutput {
 impl NestedOutput {
     /// Whether any root's documents are in the artifact.
     pub fn carries(&self) -> bool {
-        !self.part.bytes.is_empty()
+        self.part.bytes.len() > self.head.len()
             && self
                 .record
                 .roots
@@ -42,9 +45,10 @@ impl NestedOutput {
         }
         Self {
             part: batch::NestedPart {
-                bytes: Vec::new(),
+                bytes: self.head.clone(),
                 alone: self.part.alone,
             },
+            head: self.head.clone(),
             reemitted: self.reemitted.clone(),
             record,
         }
@@ -100,7 +104,13 @@ impl Run<'_> {
                 reader.header()?.revision.id == revision,
                 "stale_basis: head revision changed"
             );
-            nested::plan(reader, row.target.name(), row.target.languages(), &salt)
+            nested::plan(
+                reader,
+                row.target.name(),
+                row.target.languages(),
+                &salt,
+                nested::PLAN_WORK,
+            )
         })?;
         self.nested = Some(plan);
         Ok(())
@@ -207,6 +217,9 @@ impl Run<'_> {
         let Mode::Delta { base: delta, .. } = mode else {
             return Ok(None);
         };
+        if self.root_needs_step(owner, driver, &plan, &delta)? {
+            return Ok(None);
+        }
         let project_root = StageInput::generated(
             Path::new(store.workspace_root()),
             GenerationOrigin::TrellisRun,
@@ -269,11 +282,21 @@ impl Run<'_> {
         let state = StateDir::open(roots, identity)?;
         let cache = nested::Cache::new(state.path());
         let limit = plan::effective_limits(self.prepared.limits).artifact_bytes;
+        // A nested-only artifact names the run's project root and the base's tool version; that
+        // header counts toward the artifact bound with every root's documents.
+        let head = match &alone {
+            Some(metadata) => protobuf::Message::write_to_bytes(&scip::types::Index {
+                metadata: Some(metadata.clone()).into(),
+                ..Default::default()
+            })?,
+            None => Vec::new(),
+        };
         let mut output = NestedOutput {
             part: batch::NestedPart {
-                bytes: Vec::new(),
+                bytes: head.clone(),
                 alone: alone.is_some(),
             },
+            head: head.clone(),
             reemitted: BTreeSet::new(),
             record: NestedRoots {
                 root_key: plan.root_key.clone(),
@@ -282,7 +305,7 @@ impl Run<'_> {
                 skipped: plan.skipped.clone(),
             },
         };
-        let mut total = so_far;
+        let mut total = so_far + head.len() as u64;
         for root in &plan.roots {
             if self.cancelled() {
                 anyhow::bail!("cancelled");
@@ -387,16 +410,6 @@ impl Run<'_> {
                     });
                 }
             }
-        }
-        // A nested-only artifact names the run's project root and the base's tool version.
-        if let Some(metadata) = alone {
-            let head = scip::types::Index {
-                metadata: Some(metadata).into(),
-                ..Default::default()
-            };
-            let mut bytes = protobuf::Message::write_to_bytes(&head)?;
-            bytes.append(&mut output.part.bytes);
-            output.part.bytes = bytes;
         }
         Ok(Some(output))
     }
@@ -539,14 +552,9 @@ impl Run<'_> {
             anyhow::bail!("producer_failed: nested exit {:?}", diagnostics.exit.code);
         }
         ensure!(written, "producer_output_missing: nested artifact");
-        let bytes = fs::metadata(&artifact)?.len();
-        ensure!(
-            bytes <= limits.artifact_bytes,
-            "limit_exceeded: producer artifact bytes"
-        );
-        // A group not proven empty may still write the file: the bytes read here are the ones
-        // the batch carries, and only Trellis writes the batch's copy.
-        fs::read(&artifact).context("producer_output_missing: nested artifact")
+        // A group not proven empty may still write the file: the bounded read takes the bytes
+        // the batch carries, never past the bound, and only Trellis writes the batch's copy.
+        batch::read_bounded(&artifact, limits.artifact_bytes)
     }
 
     /// One root's emission by its resident session: a `full` request on a warm driver, which
@@ -571,16 +579,11 @@ impl Run<'_> {
         Ok(None)
     }
 
-    fn nested_session_once(
-        &mut self,
-        owner: &ResidentOwner,
-        driver: &resident_use::Driver,
-        root: &Root,
-        start: bool,
-    ) -> Result<SessionUse> {
+    /// The server key of `driver`'s resident command, as `use_resident_once` computes it: a
+    /// root's session and the checkout root's server share it.
+    fn resident_key(&self, driver: &resident_use::Driver) -> Result<String> {
         let prepared = self.prepared;
         let row = prepared.row;
-        let limits = plan::effective_limits(prepared.limits);
         let key_command = resident_use::command(
             &row,
             &prepared.resolution,
@@ -598,7 +601,145 @@ impl Run<'_> {
             TrustProfile::Trusted => "trusted",
         };
         let argv: Vec<OsString> = key_command.argv.iter().map(OsString::from).collect();
-        let key = resident::server_key(&template, trust, &argv, &key_command.env);
+        Ok(resident::server_key(
+            &template,
+            trust,
+            &argv,
+            &key_command.env,
+        ))
+    }
+
+    /// Whether the checkout root's server must see this step itself (#1636): a nested-only
+    /// delta leaves it alone only when it is live and answers that no path of the step is an
+    /// input of its own build scripts or proc macros. It is asked with a delta from a revision
+    /// it is not at: the driver checks the step's paths for a reload before anything else,
+    /// and otherwise answers `stateMismatch`; either way it applies nothing. A server that is
+    /// not live, or any other answer, keeps the run on its usual path.
+    fn root_needs_step(
+        &mut self,
+        owner: &ResidentOwner,
+        driver: &resident_use::Driver,
+        plan: &nested::Plan,
+        base: &crate::batch_descriptor::DeltaBase,
+    ) -> Result<bool> {
+        let prepared = self.prepared;
+        let row = prepared.row;
+        let limits = plan::effective_limits(prepared.limits);
+        let request = AcquireRequest {
+            producer: row.target.name().to_owned(),
+            key: self.resident_key(driver)?,
+            memory_bytes: limits.memory_bytes,
+            timeout: limits.timeout,
+            prepare: Box::new(|_| anyhow::bail!("resident: a probe starts no server")),
+            handshake: resident_use::handshake(driver, prepared.pin.version.clone()),
+            build_data: plan::build_data_key(prepared),
+            start: false,
+            nested: None,
+        };
+        let mut lease = match owner.acquire_server(request, &self.active.cancel) {
+            Ok(lease) => lease,
+            Err(Refusal::Cancelled) => anyhow::bail!("cancelled"),
+            Err(_) => return Ok(true),
+        };
+        let store = self.ctx.store;
+        let (roots, identity) = store.state_topology();
+        let server =
+            StateDir::open(roots, identity)?.resident_dir(row.target.name(), lease.server_id())?;
+        let Some(previous) = resident_use::read_manifest(&server)? else {
+            lease.complete();
+            return Ok(true);
+        };
+        let revision = self.active.source_revision.clone();
+        let step = store.with_native_reader(store.index_baseline()?, |reader| {
+            ensure!(
+                reader.header()?.revision.id == revision,
+                "stale_basis: head revision changed"
+            );
+            worktree::document_step(
+                reader,
+                Some(&previous),
+                row.target.languages(),
+                &self.active.cancel,
+            )
+        });
+        let (mut synced, _) = match step {
+            Ok(step) => step,
+            Err(error) => {
+                lease.complete();
+                return Err(error);
+            }
+        };
+        // As the root's own use does: a nested root's documents reach it among `others`.
+        for list in [&mut synced.changed, &mut synced.added, &mut synced.deleted] {
+            let (moved, kept): (Vec<String>, Vec<String>) = std::mem::take(list)
+                .into_iter()
+                .partition(|path| plan.owner(path).is_some());
+            *list = kept;
+            synced.others.extend(moved);
+        }
+        synced.others.sort();
+        let probe = resident_use::Step {
+            changed: &synced.changed,
+            added: &synced.added,
+            deleted: &synced.deleted,
+            others: &synced.others,
+        };
+        let use_id = Uuid::new_v4().simple().to_string();
+        let op = Op::Delta {
+            from: format!("probe-{use_id}"),
+            base: base.clone(),
+            typescript: None,
+        };
+        let project_root = format!("file://{}/", server.join("worktree").display());
+        test_hook("TRELLIS_TEST_PRODUCER_NESTED_PROBE_SOCKET");
+        match self.exchange(
+            &mut lease,
+            driver,
+            &use_id,
+            &revision,
+            &project_root,
+            &op,
+            probe,
+        ) {
+            Ok(Exchanged::Done(Reply::StateMismatch)) => {
+                lease.complete();
+                Ok(false)
+            }
+            Ok(Exchanged::Done(Reply::Reload { .. })) => {
+                // The next use of the server restarts it, as the driver asked.
+                lease.complete();
+                Ok(true)
+            }
+            Ok(Exchanged::NotSent) => {
+                lease.complete();
+                anyhow::bail!("cancelled")
+            }
+            Ok(Exchanged::Cancelled) => {
+                lease.discard("stopped: use cancelled");
+                anyhow::bail!("cancelled")
+            }
+            Ok(Exchanged::Done(_)) => {
+                lease.discard("stopped: unexpected probe reply");
+                Ok(true)
+            }
+            Err(error) => {
+                lease.fail(&resident_failed(&error));
+                Ok(true)
+            }
+        }
+    }
+
+    fn nested_session_once(
+        &mut self,
+        owner: &ResidentOwner,
+        driver: &resident_use::Driver,
+        root: &Root,
+        start: bool,
+    ) -> Result<SessionUse> {
+        let prepared = self.prepared;
+        let row = prepared.row;
+        let limits = plan::effective_limits(prepared.limits);
+        let key = self.resident_key(driver)?;
         let prepare = {
             let store = self.ctx.store.clone();
             let rules = prepared.rules.clone();
@@ -687,8 +828,8 @@ impl Run<'_> {
             prepare,
             handshake: resident_use::handshake(driver, prepared.pin.version.clone()),
             build_data: plan::build_data_key(prepared),
+            start,
             nested: Some(resident::NestedAcquire {
-                start,
                 cap: nested::MAX_NESTED_SESSIONS,
             }),
         };
@@ -795,14 +936,10 @@ impl Run<'_> {
             _ => anyhow::bail!("resident: unexpected nested reply"),
         };
         let artifact = server.join(resident_use::output_path(&use_id));
-        let length = fs::symlink_metadata(&artifact)
-            .context("resident: no artifact")?
-            .len();
-        ensure!(
-            length <= plan::effective_limits(prepared.limits).artifact_bytes,
-            "limit_exceeded: producer artifact bytes"
-        );
-        let bytes = fs::read(&artifact).context("resident: read artifact")?;
+        let bytes = batch::read_bounded(
+            &artifact,
+            plan::effective_limits(prepared.limits).artifact_bytes,
+        )?;
         fs::remove_file(&artifact).context("resident: remove artifact")?;
         if driver.is_native() {
             let emitted = batch::scan_artifact(&bytes)?.documents;

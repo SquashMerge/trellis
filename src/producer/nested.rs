@@ -34,8 +34,8 @@ use std::{
 pub const MAX_NESTED_ROOTS: usize = 16;
 /// The most nested roots of one producer that keep a resident session at once.
 pub const MAX_NESTED_SESSIONS: usize = 2;
-/// The work units planning may spend reading manifests.
-const PLAN_WORK: usize = 10_000_000;
+/// The work units planning may spend: the manifests' proof and the documents' ancestors.
+pub const PLAN_WORK: usize = 10_000_000;
 /// Bumped when what a key covers, or how a root's output is rewritten, changes.
 const KEY_VERSION: u32 = 1;
 
@@ -141,6 +141,7 @@ pub fn plan(
     producer: &str,
     languages: &[&str],
     salt: &Value,
+    limit: usize,
 ) -> Result<Plan> {
     let inputs = RetainedInputs::read(source)?;
     let mut documents: Vec<(String, String, String)> = Vec::new();
@@ -162,67 +163,53 @@ pub fn plan(
     }
     let manifests: Vec<(String, Option<Vec<u8>>)> = manifests.into_iter().collect();
     let mut plan = Plan::default();
-    let proof = crate::references::nested_workspace_plan(&manifests, PLAN_WORK);
-    let mut planned = Vec::new();
-    match proof {
-        Err(error) => {
-            let code = super::run::typed_code(&error).0;
-            plan.skipped.push(NestedSkipped {
-                path: String::new(),
-                reason: format!("planFailed ({code})"),
-            });
-        }
-        Ok(roots) => {
-            for dir in &roots.refused {
+    let planned: BTreeSet<String> =
+        match select(&manifests, &documents, languages, limit, &mut plan.skipped) {
+            Ok(planned) => planned,
+            Err(error) => {
+                // A bound or an unreadable proof plans nothing: every document stays the root
+                // workspace's, as without nested roots.
+                plan.skipped.clear();
                 plan.skipped.push(NestedSkipped {
-                    path: dir.clone(),
-                    reason: "refused".to_owned(),
+                    path: String::new(),
+                    reason: format!("planFailed ({})", super::run::typed_code(&error).0),
                 });
+                BTreeSet::new()
             }
-            for dir in roots.proved {
-                if roots.reached.contains(&dir) {
-                    plan.skipped.push(NestedSkipped {
-                        path: dir,
-                        reason: "dependedOn".to_owned(),
-                    });
-                    continue;
-                }
-                let owns = documents.iter().any(|(path, language, _)| {
-                    languages.contains(&language.as_str()) && under(&dir, path)
-                });
-                if !owns {
-                    continue;
-                }
-                if planned.len() == max_roots() {
-                    plan.skipped.push(NestedSkipped {
-                        path: dir,
-                        reason: "capped".to_owned(),
-                    });
-                } else {
-                    planned.push(dir);
-                }
-            }
-        }
-    }
+        };
     plan.skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    // Each document of the producer's languages belongs to its deepest planned root.
-    let owner = |path: &str| {
-        planned
-            .iter()
-            .filter(|dir| under(dir, path))
-            .max_by_key(|dir| dir.len())
-    };
+    // Each document of the producer's languages belongs to its deepest planned root, found by
+    // its ancestors; a root's key covers every captured file below it.
+    fn deepest<'a>(planned: &BTreeSet<String>, path: &'a str) -> Option<&'a str> {
+        ancestors(path).find(|dir| planned.contains(*dir))
+    }
     let mut owned: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut files: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut outside = Vec::new();
     for (path, language, hash) in &documents {
+        for dir in ancestors(path).filter(|dir| planned.contains(*dir)) {
+            files
+                .entry(dir)
+                .or_default()
+                .push(json!([path, language, hash]));
+        }
         if !languages.contains(&language.as_str()) {
             continue;
         }
-        match owner(path) {
+        match deepest(&planned, path) {
             Some(dir) => {
                 owned.entry(dir).or_default().insert(path.clone());
             }
             None => outside.push(json!([path, hash])),
+        }
+    }
+    let mut root_inputs: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for file in inputs.config.iter().chain(&inputs.dependencies) {
+        for dir in ancestors(&file.path).filter(|dir| planned.contains(*dir)) {
+            root_inputs
+                .entry(dir)
+                .or_default()
+                .push(json!([file.path, file.sha256()]));
         }
     }
     plan.root_key = digest(&json!({
@@ -234,24 +221,12 @@ pub fn plan(
         let Some(documents_owned) = owned.remove(dir.as_str()) else {
             continue;
         };
-        let files: Vec<Value> = documents
-            .iter()
-            .filter(|(path, _, _)| under(dir, path))
-            .map(|(path, language, hash)| json!([path, language, hash]))
-            .collect();
-        let inputs: Vec<Value> = inputs
-            .config
-            .iter()
-            .chain(&inputs.dependencies)
-            .filter(|file| under(dir, &file.path))
-            .map(|file| json!([file.path, file.sha256()]))
-            .collect();
         let key = digest(&json!({
             "keyVersion": KEY_VERSION,
             "salt": salt,
             "root": dir,
-            "documents": files,
-            "inputs": inputs,
+            "documents": files.remove(dir.as_str()).unwrap_or_default(),
+            "inputs": root_inputs.remove(dir.as_str()).unwrap_or_default(),
         }));
         let name = hex::encode(&Sha256::digest(dir.as_bytes())[..8]);
         plan.roots.push(Root {
@@ -262,6 +237,73 @@ pub fn plan(
         });
     }
     Ok(plan)
+}
+
+/// The directories above `path`, nearest first, not including the checkout's own.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(path.rsplit_once('/').map(|(dir, _)| dir), |dir| {
+        dir.rsplit_once('/').map(|(dir, _)| dir)
+    })
+}
+
+/// The proved roots to plan, within `limit` units of work: the #1569 proof and the
+/// checkout-root coverage it reads, then one pass over the documents by their ancestors. Roots
+/// left out are noted in `skipped`. A bound past `limit` is the typed `bounded_work` error.
+fn select(
+    manifests: &[(String, Option<Vec<u8>>)],
+    documents: &[(String, String, String)],
+    languages: &[&str],
+    limit: usize,
+    skipped: &mut Vec<NestedSkipped>,
+) -> Result<BTreeSet<String>> {
+    let roots = crate::references::nested_workspace_plan(manifests, limit)?;
+    for dir in &roots.refused {
+        skipped.push(NestedSkipped {
+            path: dir.clone(),
+            reason: "refused".to_owned(),
+        });
+    }
+    let candidates: BTreeSet<&str> = roots
+        .proved
+        .iter()
+        .map(String::as_str)
+        .filter(|dir| !roots.reached.contains(*dir))
+        .collect();
+    let mut work = crate::references::work::Work::new(limit);
+    let mut owning: BTreeSet<&str> = BTreeSet::new();
+    for (path, language, _) in documents {
+        if !languages.contains(&language.as_str()) {
+            continue;
+        }
+        for dir in ancestors(path) {
+            ensure!(work.charge(1), "bounded_work: nested root planning");
+            if candidates.contains(dir) {
+                owning.insert(dir);
+            }
+        }
+    }
+    let mut planned = BTreeSet::new();
+    for dir in &roots.proved {
+        if roots.reached.contains(dir) {
+            skipped.push(NestedSkipped {
+                path: dir.clone(),
+                reason: "dependedOn".to_owned(),
+            });
+            continue;
+        }
+        if !owning.contains(dir.as_str()) {
+            continue;
+        }
+        if planned.len() == max_roots() {
+            skipped.push(NestedSkipped {
+                path: dir.clone(),
+                reason: "capped".to_owned(),
+            });
+        } else {
+            planned.insert(dir.clone());
+        }
+    }
+    Ok(planned)
 }
 
 /// The metadata a nested-only artifact carries (#1636): the producer's tool and the version its

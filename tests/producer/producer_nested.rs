@@ -246,10 +246,9 @@ fn a_failed_nested_root_never_fails_the_root_workspace() {
     assert!(states.contains(&("ws/src/lib.rs".into(), "failed".into())));
 }
 
-#[test]
-fn a_nested_artifact_the_import_refuses_is_dropped_and_the_root_still_publishes() {
-    let world = world(&[], checkout);
-    // A document whose occurrence range has two values: a malformed artifact.
+/// `ws/`'s artifact with a document whose occurrence range has two values: the import refuses
+/// the whole artifact.
+fn malformed_ws_artifact(world: &World) -> PathBuf {
     let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
     let bad = edit_scip(
         &fixture.scip_bytes(
@@ -258,8 +257,37 @@ fn a_nested_artifact_the_import_refuses_is_dropped_and_the_root_still_publishes(
         ),
         |index| index.metadata.as_mut().unwrap().project_root = String::new(),
     );
-    let bad_path = world.stub_dir.path().join("bad.scip");
-    fs::write(&bad_path, bad).unwrap();
+    let path = world.stub_dir.path().join("bad.scip");
+    fs::write(&path, bad).unwrap();
+    path
+}
+
+/// A batch carrying nested documents that is refused before it is enqueued (here while it is
+/// written) is written again without them: the root still publishes.
+#[test]
+fn a_batch_refused_before_it_is_enqueued_is_written_again_without_nested_documents() {
+    let world = world(
+        &[("TRELLIS_TEST_PRODUCER_FAIL_NESTED_WRITE", "1")],
+        checkout,
+    );
+    world.mode(json!({
+        "emit": root_artifact(&world, 0),
+        "nested": {"src/lib.rs": {"emit": ws_artifact(&world, 0)}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    let root = &record["roots"][0];
+    assert_eq!(root["outcome"], "failed", "{record}");
+    assert_eq!(root["error"], "batch_refused (producer_output_invalid)");
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "failed".into())));
+}
+
+#[test]
+fn a_nested_artifact_the_import_refuses_is_dropped_and_the_root_still_publishes() {
+    let world = world(&[], checkout);
+    let bad_path = malformed_ws_artifact(&world);
     world.mode(json!({
         "emit": root_artifact(&world, 0),
         "nested": {"src/lib.rs": {"emit": bad_path}},
@@ -369,8 +397,18 @@ fn an_edit_in_a_nested_root_reemits_only_that_root_through_its_session() {
         record["nestedRoots"]["roots"][0]["via"], "session",
         "{record}"
     );
-    // The root package's server was not asked anything; ws's session emitted in full.
-    assert_eq!(requests(&world).len(), root_requests);
+    // The root package's server was only asked whether the step touches its build inputs: a
+    // delta from a revision it is not at, which it answered without applying anything.
+    let root = requests(&world);
+    assert_eq!(root.len(), root_requests + 1, "{root:?}");
+    let probe = root.last().unwrap();
+    assert_eq!(probe["op"], "delta");
+    assert!(
+        probe["from"].as_str().unwrap().starts_with("probe-"),
+        "{probe}"
+    );
+    assert_eq!(probe["changed"], json!([]));
+    assert_eq!(probe["others"], json!(["ws/src/lib.rs"]));
     let nested = nested_requests(&world);
     assert_eq!(nested.len(), 1, "{nested:?}");
     assert_eq!(nested[0]["op"], "full");
@@ -436,4 +474,78 @@ fn a_manifest_change_under_a_nested_root_replans_that_root() {
     assert_ne!(root["key"], before);
     assert_ne!(root["via"], "cache", "{record}");
     assert!(coverage(&world).contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+/// A nested edit that is an input of the root package's own build scripts goes through the root
+/// server, which asks for a new server, rather than the nested-only delta that would leave the
+/// root's evidence stale.
+#[test]
+fn a_nested_edit_that_is_a_root_build_input_goes_through_the_root_server() {
+    let world = resident_world();
+    opted_in(&world);
+    let ws = ws_artifact(&world, 1);
+    let root = root_artifact(&world, 9);
+    world.mode(json!({
+        "emit": root,
+        "driver": {
+            "log": root_log(&world),
+            "full": {"emit": root},
+            "buildInputs": ["ws/src/lib.rs"],
+        },
+        "nested": {"src/lib.rs": {
+            "emit": ws,
+            "driver": {"log": nested_log(&world), "full": {"emit": ws}},
+        }},
+    }));
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { input(); }\nfn input() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(
+        record["resident"], "resident: full (inputs changed)",
+        "{record}"
+    );
+    assert_eq!(record["nestedRoots"]["rootEmitted"], true, "{record}");
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+/// A nested-only delta whose nested documents the import refuses is retried with only the
+/// artifact's metadata, on the same base: the root package's evidence stays inherited and the
+/// changed root's documents are `failed`.
+#[test]
+fn a_refused_nested_only_delta_keeps_the_root_evidence_and_fails_the_nested_documents() {
+    let world = resident_world();
+    opted_in(&world);
+    let (base, _, _) = head_selection(&world);
+    let bad = malformed_ws_artifact(&world);
+    resident_mode(&world, &root_artifact(&world, 9), json!({}), &bad);
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { broken(); }\nfn broken() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(record["resident"], "resident: delta (nested roots only)");
+    let root = &record["nestedRoots"]["roots"][0];
+    assert_eq!(root["outcome"], "failed", "{record}");
+    assert!(
+        root["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("import_refused"),
+        "{record}"
+    );
+    let (_, delta_base, deltas) = head_selection(&world);
+    assert_eq!((delta_base, deltas), (Some(base), 1));
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "failed".into())));
 }

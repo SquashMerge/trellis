@@ -666,13 +666,23 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Reads the artifact under the generation directory, hashing it as it goes.
 fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
-    let path = dir.join(ARTIFACT_PATH);
+    let bytes = read_bounded(
+        &dir.join(ARTIFACT_PATH),
+        BatchLimits::PRODUCTION.artifact_bytes,
+    )?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    Ok((bytes, sha256))
+}
+
+/// The bytes of the regular file `path`, opened without following a symlink, read through at
+/// most `limit` bytes: the read itself enforces the bound, so a file that grows meanwhile is
+/// `limit_exceeded`, never read past it. A missing file is `producer_output_missing`.
+pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+        .open(path)
         .map_err(|_| anyhow::anyhow!("producer_output_missing: no artifact"))?;
-    let limit = BatchLimits::PRODUCTION.artifact_bytes;
     ensure!(
         file.metadata()?.is_file(),
         invalid("artifact is not a file")
@@ -683,8 +693,7 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
         bytes.len() as u64 <= limit,
         "limit_exceeded: producer artifact bytes"
     );
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    Ok((bytes, sha256))
+    Ok(bytes)
 }
 
 /// Writes `batch/descriptor.json` and its pages under `spec.dir` from the retained revision
