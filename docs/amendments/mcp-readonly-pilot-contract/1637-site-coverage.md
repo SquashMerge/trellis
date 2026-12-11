@@ -56,15 +56,17 @@ searched scope or the answer's items.
 - **`noEvidence`:** every other call: its document has no selected `complete` or `partial`
   tuple (failed, unselected, pending, or no producer), or the producer published no fact that
   joins it. A language without a producer has all its calls here.
-- **`opaqueSkips`:** the language's selected `partial` tuples' recorded unsupported
-  occurrences by gap kind, the counts that describe's `partialReasons.unsupportedOccurrences`
-  gave (zero when no tuple is partial). They are producer occurrences inside skipped
+- **`opaqueSkips`:** the recorded unsupported occurrences, by gap kind, of the selected
+  `partial` tuples under the selection rule above: the head's, and the basis tuple of each
+  `olderBasis` document (zero when no selected tuple is partial). They are producer occurrences inside skipped
   constructs, not measured calls, so they are not part of the partition. An occurrence there,
   a call included, has no native site to anchor to, so it shows here and not under
   `noEvidence`.
-- **Describe's partial reasons.** Describe's `partialReasons` drops `unsupportedOccurrences`,
-  which would now repeat `sites.opaqueSkips` in the same row; its other counts and `summary`
-  are unchanged. The import report and `trellis status` keep theirs.
+- **Describe's partial reasons.** `sites.opaqueSkips` replaces describe's
+  `partialReasons.unsupportedOccurrences`, which this amendment removes from describe: it
+  would repeat the same counts in the same row. The other `partialReasons` counts and its
+  `summary` are unchanged, and the import report and `trellis status` keep their
+  `unsupportedOccurrences`. Trellis is pre-release, so nothing keeps the old shape.
 - **Freshness.** The counts do not split by freshness: the row's `freshness` is the worst of
   its usable tuples, and during catch-up an `olderBasis` document's bound calls are
   `possiblyStale`, as its call items are.
@@ -75,18 +77,27 @@ searched scope or the answer's items.
   `unresolved` call counts on the payload, from the bindings it writes, with the rule above.
   Both are immutable with the row they sit on, and a payload shared by later revisions
   (Decision 0021) carries its counts with it. A read sums them over the head's documents and
-  selected tuples, one row per document, plus one row per `olderBasis` document during
-  catch-up, in the same admitted read as the rest of the row, with no pass over sources. The
-  index schema is **53** (previously 52), so an older index is rebuilt, never migrated.
+  selected tuples, one row per document, plus a point lookup on the full tuple key for each
+  `olderBasis` document during catch-up, in the same admitted read as the rest of the row,
+  with no pass over sources. The index schema is **53** (previously 52), so an older index is
+  rebuilt, never migrated.
+- **Checked on read.** Stored counts are trusted as published (#261), but the read checks the
+  sums it already has: if `bound + unresolved` exceeds the measured calls, or a sum
+  overflows, the counts cannot partition the calls. That is selected-index corruption: the
+  answer fails with the typed `store_unavailable` failure and a rebuild is scheduled, never
+  a success with numbers that do not partition.
 - **Bounds.** The 65,536-byte response cap and every page and frame-fit rule are unchanged;
   the field takes part in the fit like any other.
 
 ## The CLI
 
 Each `trellis status` (and `GET /api/status`) `semanticLanguages` row adds the same `sites`
-object, from the same counts. Its `calls`, `internal`, `external`, `ambiguous` and
-`unresolved` fields are unchanged; their `unresolved` (the calls not resolved, external or
-ambiguous) is `sites.unresolved + sites.noEvidence`.
+object, from the same counts. Its `calls` is now read from the same stored per-version
+counts, so it is the total `sites` partitions; its meaning is unchanged. `internal`,
+`external`, `ambiguous` and `unresolved` are unchanged and are still counted from the
+binding rows at read time, so `trellis status` keeps that per-binding read; the MCP rows do
+not make it. Their `unresolved` (the calls not resolved, external or ambiguous) is
+`sites.unresolved + sites.noEvidence`.
 
 ## Catalog
 
@@ -96,4 +107,28 @@ description says what `semantic.sites` counts and that a `partial` document is o
 bound outside skipped macro spans. The default advertised envelopes change only in that
 description, since they do not describe nested rows.
 
-Sizes: to be filled in from the measurement before ratification.
+## Measurements
+
+A fresh index of this repository at the implementing commit under a private `HOME`, with
+rust-analyzer and scip-typescript imported:
+
+| Language | Measured calls | `bound` | `unresolved` | `noEvidence` | `opaqueSkips` | Documents complete / partial / failed |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Rust | 311,934 | 299,936 (96.2%) | 7,542 | 4,456 | macroInvocation 36,769, attributeItem 13,733, macroDefinition 12 | 45 / 667 / 57 |
+| JavaScript | 86,437 | 20,672 | 21,514 | 44,251 | none | 275 / 1 / 0 |
+
+Response lines, with the parent commit's answer to the same request first (`index_workspace`):
+
+| Call | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `trellis_find_symbols` | 6,055 | 6,209 | +154 (one scope row) |
+| `trellis_find_symbols` compact | 2,398 | 2,552 | +154 |
+| `trellis_incoming_calls` (default 6 callers) | 26,861 | 27,571 | +710 (five scope rows) |
+| `trellis_incoming_calls` compact | 7,004 | 7,158 | +154 (one row) |
+| `trellis_workspace_describe` | 4,394 | 4,905 | +511 (`sites`, less describe's `unsupportedOccurrences`) |
+
+Catalog, the legacy `tools/list` line with the largest admitted request ID: the default
+catalog goes from 45,720 to 45,881 bytes (+161, the description), under the 65,536-byte
+frame budget, and describe's entry from 3,107 to 3,268 bytes, under 4,096. The opt-in full
+catalog (`--tools all --full-output-schemas`) goes from 257,968 to 261,638 bytes (+3,670),
+506 bytes under the 262,144-byte `CATALOG_BYTES` cap.

@@ -475,23 +475,23 @@ pub(super) fn status_semantics(
         status.stats.semantic_state = SemanticState::Unavailable;
         return Ok(());
     }
-    // Measured calls of each indexed language at this revision.
-    let languages = db
-        .prepare_cached(
-            "SELECT r.language,count(c.id) FROM revision_documents r
-             LEFT JOIN native_version_calls c ON c.vid=r.vid
-             WHERE r.revision_id=?1 GROUP BY r.language ORDER BY r.language",
-        )?
-        .query_map([&key], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
-        })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    let mut languages = languages;
+    // Measured calls of each indexed language at this revision, from the per-version counts
+    // native publication stored (#1637), so the site summary partitions the same total.
+    let mut languages = measured_calls(db, &key)?
+        .into_iter()
+        .map(|(language, calls)| {
+            usize::try_from(calls)
+                .map(|calls| (language, calls))
+                .map_err(|_| SelectedIntegrity("invalid measured call count".into()).into())
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     for language in reimports.keys() {
         languages.entry(language.clone()).or_insert(0);
     }
     let mut selected = BTreeSet::new();
     let mut notes: Vec<String> = Vec::new();
+    // Each language's site counts: head tuples, then older-basis documents (#1637).
+    let mut sites: BTreeMap<String, SiteCounts> = BTreeMap::new();
     for (language, calls) in languages {
         let producer = defaults.producer(&language).map(str::to_owned);
         let reimport = reimports.get(&language).cloned();
@@ -510,13 +510,15 @@ pub(super) fn status_semantics(
             external: 0,
             ambiguous: 0,
             unresolved: calls,
-            sites: site_summary(calls as u64, [0, 0], None),
+            sites: Default::default(),
             coverage: None,
         };
         if let Some(producer) = producer {
             language_counts(db, &key, &producer, &mut row)?;
-            let bound = bound_calls(db, &key, &producer, &row.language, None)?;
-            row.sites = site_summary(calls as u64, bound, row.coverage.as_ref());
+            sites.insert(
+                row.language.clone(),
+                language_site_counts(db, &key, &producer, &row.language)?,
+            );
             selected.insert(producer);
         }
         if let Some(note) = &row.semantic_note
@@ -554,21 +556,26 @@ pub(super) fn status_semantics(
                 language.unresolved = language
                     .calls
                     .saturating_sub(language.internal + language.external + language.ambiguous);
-                let [bound, unresolved] = bound_calls(
-                    db,
-                    &basis,
-                    &document.producer_id,
-                    &document.language,
-                    Some(&document.path),
-                )?;
-                let sites = &mut language.sites;
-                sites.bound += bound;
-                sites.unresolved += unresolved;
-                sites.no_evidence = (language.calls as u64)
-                    .saturating_sub(sites.bound.saturating_add(sites.unresolved));
+                sites
+                    .entry(language.language.clone())
+                    .or_default()
+                    .add(document_site_counts(
+                        db,
+                        &basis,
+                        &document.producer_id,
+                        &document.language,
+                        &document.path,
+                    )?)?;
             }
             language.documents.push(document);
         }
+    }
+    for row in &mut status.semantic_languages {
+        row.sites = sites
+            .get(&row.language)
+            .copied()
+            .unwrap_or_default()
+            .summary(row.calls as u64)?;
     }
     status.catching_up |= db.query_row(
         "SELECT EXISTS(SELECT 1 FROM semantic_pending_target WHERE revision_id=?1)",
@@ -668,51 +675,122 @@ pub(super) fn call_sites<'a>(bindings: impl IntoIterator<Item = &'a sem::CallBin
     [bound, calls.len() as u64 - bound]
 }
 
-/// How many of one tuple selection's measured calls the producer bound to a target and how
-/// many it saw without one (#1637), as `[bound, unresolved]`, summed from the counts
-/// publication stored on each payload: one row per document rather than one per binding.
-/// Publication counts a call once, bound when any of its rows names a target (resolved,
-/// external or ambiguous), as the reader prefers such a row ([`engine::call_disposition`]),
-/// else unresolved. `path` narrows the selection to one document.
-fn bound_calls(
+/// The stored site counts of a tuple selection (#1637): its payloads' `[bound, unresolved]`
+/// calls and its partial tuples' unsupported occurrences by gap kind, in [`sem::GAP_KINDS`]
+/// order. Publication stored both, so a read sums one row per document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SiteCounts {
+    calls: [u64; 2],
+    skips: [u64; 4],
+}
+
+impl SiteCounts {
+    fn add(&mut self, other: SiteCounts) -> Result<()> {
+        let overflow =
+            || SelectedIntegrity("store_unavailable: semantic site counts overflow".into());
+        for (total, part) in self
+            .calls
+            .iter_mut()
+            .chain(&mut self.skips)
+            .zip(other.calls.iter().chain(&other.skips))
+        {
+            *total = total.checked_add(*part).ok_or_else(overflow)?;
+        }
+        Ok(())
+    }
+
+    /// The language's site summary over `calls` measured calls. Stored counts that bind more
+    /// calls than were measured are selected-index corruption: the read fails typed, never
+    /// with numbers that do not partition the calls.
+    fn summary(self, calls: u64) -> Result<crate::model::SiteSummary> {
+        let [bound, unresolved] = self.calls;
+        let no_evidence = bound
+            .checked_add(unresolved)
+            .and_then(|seen| calls.checked_sub(seen))
+            .ok_or_else(|| {
+                SelectedIntegrity(
+                    "store_unavailable: semantic call site counts exceed the measured calls".into(),
+                )
+            })?;
+        let [macro_invocation, attribute_item, macro_definition, other] = self.skips;
+        Ok(crate::model::SiteSummary {
+            bound,
+            unresolved,
+            no_evidence,
+            opaque_skips: crate::model::GapOccurrences {
+                macro_invocation,
+                attribute_item,
+                macro_definition,
+                other,
+            },
+        })
+    }
+}
+
+/// The site counts summed over selected complete and partial tuples; `{path}` narrows them.
+const SITE_COUNTS: &str = "SELECT coalesce(sum(p.bound_calls),0),coalesce(sum(p.unresolved_calls),0),
+    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_invocation,rt.macro_invocation) END),0),
+    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.attribute_item,rt.attribute_item) END),0),
+    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_definition,rt.macro_definition) END),0),
+    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.other,rt.other) END),0)
+    FROM semantic_coverage c LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id
+    LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=c.payload_id
+    LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=c.tuple_id
+    WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3 AND c.selected=1
+      AND c.state IN ('complete','partial')";
+
+fn read_site_counts(
+    db: &Connection,
+    sql: &str,
+    values: impl rusqlite::Params,
+) -> Result<SiteCounts> {
+    let row: [i64; 6] = db.prepare_cached(sql)?.query_row(values, |row| {
+        Ok([
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ])
+    })?;
+    let mut counts = [0_u64; 6];
+    for (count, value) in counts.iter_mut().zip(row) {
+        *count = u64::try_from(value).map_err(|_| {
+            SelectedIntegrity("store_unavailable: invalid semantic site count".into())
+        })?;
+    }
+    Ok(SiteCounts {
+        calls: [counts[0], counts[1]],
+        skips: [counts[2], counts[3], counts[4], counts[5]],
+    })
+}
+
+/// A language's site counts over the selected tuples at revision `key`: one row per
+/// document of the language, read through the tuple key's language range.
+fn language_site_counts(
     db: &Connection,
     key: &str,
     producer: &str,
     language: &str,
-    path: Option<&str>,
-) -> Result<[u64; 2]> {
-    let mut statement = db.prepare_cached(
-        "SELECT coalesce(sum(p.bound_calls),0),coalesce(sum(p.unresolved_calls),0)
-         FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id
-         WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3
-           AND (?4 IS NULL OR c.path=?4) AND c.selected=1 AND c.state IN ('complete','partial')",
-    )?;
-    let (bound, unresolved): (i64, i64) = statement
-        .query_row(params![key, producer, language, path], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-    let count = |value: i64| {
-        u64::try_from(value).map_err(|_| SelectedIntegrity("invalid bound call count".into()))
-    };
-    Ok([count(bound)?, count(unresolved)?])
+) -> Result<SiteCounts> {
+    read_site_counts(db, SITE_COUNTS, params![key, producer, language])
 }
 
-/// A language's measured calls by selected semantic evidence (#1637), from `calls` measured
-/// calls and `[bound, unresolved]`; the rest have no selected binding. The opaque-construct
-/// skips are the partial tuples' #520 unsupported occurrences.
-fn site_summary(
-    calls: u64,
-    [bound, unresolved]: [u64; 2],
-    coverage: Option<&crate::model::SemanticCoverageSummary>,
-) -> crate::model::SiteSummary {
-    crate::model::SiteSummary {
-        bound,
-        unresolved,
-        no_evidence: calls.saturating_sub(bound.saturating_add(unresolved)),
-        opaque_skips: coverage
-            .map(|summary| summary.partial_reasons.unsupported_occurrences.clone())
-            .unwrap_or_default(),
-    }
+/// One document's site counts at revision `key`, a point lookup on the tuple key: an
+/// older-basis document (#620) reads its basis tuple this way.
+fn document_site_counts(
+    db: &Connection,
+    key: &str,
+    producer: &str,
+    language: &str,
+    path: &str,
+) -> Result<SiteCounts> {
+    read_site_counts(
+        db,
+        &format!("{SITE_COUNTS} AND c.path=?4"),
+        params![key, producer, language, path],
+    )
 }
 
 /// One language's selected bindings and state under its producer.
@@ -1302,9 +1380,9 @@ impl EvidenceResponse {
         let reimports = super::semantic_retention::semantic_reimport_at(&self.db, &selected.key)?;
         let calls = measured_calls(&self.db, &selected.key)?;
         let mut tiers: [LanguageTier; 5] = Default::default();
-        // `[bound, unresolved]` per language, head tuples then projected documents (#1637).
-        let mut bound = [[0_u64; 2]; 5];
-        for ((tier, language), bound) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(&mut bound) {
+        // Site counts per language, head tuples then older-basis documents (#1637).
+        let mut sites = [SiteCounts::default(); 5];
+        for ((tier, language), sites) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(&mut sites) {
             tier.freshness = "unavailable";
             tier.reimport = reimports.get(language).cloned();
             // The call tools' note (#1255); a selected producer's language keeps its reason.
@@ -1373,7 +1451,7 @@ impl EvidenceResponse {
                     language,
                 )?);
             }
-            *bound = bound_calls(&self.db, &selected.key, producer, language, None)?;
+            *sites = language_site_counts(&self.db, &selected.key, producer, language)?;
             if tier.counts[1] + tier.counts[2] == 0 {
                 continue;
             }
@@ -1438,22 +1516,19 @@ impl EvidenceResponse {
                     if tiers[at].freshness != "stale" {
                         tiers[at].freshness = "possiblyStale";
                     }
-                    let projected = bound_calls(
+                    sites[at].add(document_site_counts(
                         &self.db,
                         &basis,
                         &document.producer_id,
                         &document.language,
-                        Some(&document.path),
-                    )?;
-                    bound[at][0] += projected[0];
-                    bound[at][1] += projected[1];
+                        &document.path,
+                    )?)?;
                 }
                 tiers[at].documents.push(document);
             }
         }
-        for ((tier, language), bound) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(bound) {
-            let calls = calls.get(language).copied().unwrap_or(0);
-            tier.sites = site_summary(calls, bound, tier.partial_reasons.as_ref());
+        for ((tier, language), sites) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(sites) {
+            tier.sites = sites.summary(calls.get(language).copied().unwrap_or(0))?;
             tier.pending = apply_auto_run_labels(
                 language,
                 &mut tier.documents,
@@ -3237,10 +3312,12 @@ mod site_tests {
         assert_eq!(call_sites(&[]), [0, 0]);
     }
 
-    /// #1637: reads sum the stored counts of the selected complete and partial tuples' payloads;
-    /// unselected and failed tuples count nothing, and `path` keeps one document.
+    /// #1637: reads sum the stored counts of the selected complete and partial tuples'
+    /// payloads, and the partial tuples' recorded skips by gap kind (on the payload or, for a
+    /// payload-less tuple, on the tuple); unselected and failed tuples count nothing. One
+    /// document is a point lookup on the tuple key.
     #[test]
-    fn bound_calls_sum_the_selected_payloads() {
+    fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(CACHE_SCHEMA_V53).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -3249,6 +3326,7 @@ mod site_tests {
             (2, "b.rs", 1, "partial", 5, 2),
             (3, "c.rs", 0, "omitted", 7, 0),
             (4, "d.rs", 1, "failed", 11, 0),
+            (5, "e.rs", 1, "partial", 0, 0),
         ] {
             db.execute(
                 "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES(?1,'p','1','rust',?2,'v',?3,?4)",
@@ -3261,54 +3339,96 @@ mod site_tests {
             )
             .unwrap();
         }
-        assert_eq!(bound_calls(&db, "r", "p", "rust", None).unwrap(), [8, 3]);
+        db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(2,NULL,4,1,0,0,0,0,0)", []).unwrap();
+        db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(NULL,5,0,0,2,3,0,0,0)", []).unwrap();
+        let counts = |calls: [u64; 2], skips: [u64; 4]| SiteCounts { calls, skips };
         assert_eq!(
-            bound_calls(&db, "r", "p", "rust", Some("b.rs")).unwrap(),
-            [5, 2]
+            language_site_counts(&db, "r", "p", "rust").unwrap(),
+            counts([8, 3], [4, 1, 2, 3])
         );
         assert_eq!(
-            bound_calls(&db, "r", "p", "rust", Some("c.rs")).unwrap(),
-            [0, 0]
+            document_site_counts(&db, "r", "p", "rust", "b.rs").unwrap(),
+            counts([5, 2], [4, 1, 0, 0])
         );
-        assert_eq!(bound_calls(&db, "r", "q", "rust", None).unwrap(), [0, 0]);
         assert_eq!(
-            bound_calls(&db, "other", "p", "rust", None).unwrap(),
-            [0, 0]
+            document_site_counts(&db, "r", "p", "rust", "c.rs").unwrap(),
+            SiteCounts::default()
+        );
+        assert_eq!(
+            language_site_counts(&db, "r", "q", "rust").unwrap(),
+            SiteCounts::default()
+        );
+        // One document searches the whole tuple key, never the language's range.
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {SITE_COUNTS} AND c.path=?4"))
+            .unwrap()
+            .query_map(params!["r", "p", "rust", "b.rs"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("SEARCH c USING INDEX")
+                && step.contains("language=? AND path=?")),
+            "{plan:?}"
         );
     }
 
-    /// #1637: measured calls without a selected binding are `noEvidence`; the opaque skips are
-    /// the partial tuples' unsupported occurrences, zero without a partial summary.
+    /// #1637: the summary partitions the measured calls, and stored counts that bind more
+    /// calls than were measured, or overflow, are typed selected corruption.
     #[test]
-    fn site_summary_partitions_measured_calls() {
-        use crate::model::{GapOccurrences, SemanticCoverageSummary, SiteSummary};
-        let mut coverage = SemanticCoverageSummary::default();
-        coverage.partial_reasons.unsupported_occurrences = GapOccurrences {
-            macro_invocation: 7,
-            attribute_item: 2,
-            macro_definition: 1,
-            other: 0,
+    fn site_summary_partitions_measured_calls_or_fails_typed() {
+        use crate::model::{GapOccurrences, SiteSummary};
+        let counts = SiteCounts {
+            calls: [6, 1],
+            skips: [7, 2, 1, 0],
         };
         assert_eq!(
-            site_summary(10, [6, 1], Some(&coverage)),
+            counts.summary(10).unwrap(),
             SiteSummary {
                 bound: 6,
                 unresolved: 1,
                 no_evidence: 3,
-                opaque_skips: coverage.partial_reasons.unsupported_occurrences.clone(),
+                opaque_skips: GapOccurrences {
+                    macro_invocation: 7,
+                    attribute_item: 2,
+                    macro_definition: 1,
+                    other: 0,
+                },
             }
         );
+        assert_eq!(counts.summary(7).unwrap().no_evidence, 0);
         assert_eq!(
-            site_summary(4, [0, 0], None),
-            SiteSummary {
-                no_evidence: 4,
-                ..Default::default()
-            }
-        );
-        assert_eq!(
-            serde_json::to_value(site_summary(4, [3, 1], None)).unwrap(),
-            json!({"bound":3,"unresolved":1,"noEvidence":0,"opaqueSkips":{"macroInvocation":0,
+            serde_json::to_value(SiteCounts::default().summary(4).unwrap()).unwrap(),
+            json!({"bound":0,"unresolved":0,"noEvidence":4,"opaqueSkips":{"macroInvocation":0,
                 "attributeItem":0,"macroDefinition":0,"other":0}})
+        );
+        let error = counts.summary(6).unwrap_err();
+        assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+        assert!(
+            error.to_string().contains("exceed the measured calls"),
+            "{error:#}"
+        );
+        let mut huge = SiteCounts {
+            calls: [u64::MAX, 0],
+            skips: [0; 4],
+        };
+        assert!(huge.summary(u64::MAX).is_ok());
+        let error = huge
+            .add(SiteCounts {
+                calls: [1, 0],
+                skips: [0; 4],
+            })
+            .unwrap_err();
+        assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+        let unbound = SiteCounts {
+            calls: [u64::MAX, 1],
+            skips: [0; 4],
+        };
+        assert!(
+            unbound
+                .summary(u64::MAX)
+                .unwrap_err()
+                .is::<SelectedIntegrity>()
         );
     }
 

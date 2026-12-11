@@ -2288,16 +2288,29 @@ fn corrupt_stored_coverage_reason_count_schedules_a_rebuild() {
     assert!(store.recovery_pending_for_tests());
 }
 
+/// a.rs a partial tuple whose import recorded one macro-invocation skip.
+fn partial_with_macro_skip(semantic: &mut s::SemanticPublication) {
+    for row in &mut semantic.coverage {
+        if row.document_path == "a.rs" {
+            row.state = CoverageState::Partial;
+            row.diagnostic = Some("unsupported_native_gap".into());
+            row.reasons = Some(s::CoverageReasons::new([1, 0, 0, 0], false, false, false));
+        }
+    }
+}
+
 /// #1637: while a language reads an older semantic basis, its site summary still counts the
-/// basis bindings of each projected document, in status and in the MCP language rows, against
-/// the head's measured calls: the call z.rs gained has no binding yet.
+/// basis bindings and recorded skips of each projected document, in status and in the MCP
+/// language rows that describe and scope coverage project, against the head's measured calls:
+/// the call z.rs gained has no binding yet.
 #[test]
 fn older_basis_documents_keep_their_bound_sites() {
     let (state, root) = workspace();
     let mut publisher = Publisher::open(state.path(), root.path());
     let mut spec = Spec::new(&[("a.rs", CHAIN), ("z.rs", "fn z() {}\n")]);
     spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
-    let basis = publisher.publish(&spec);
+    let basis =
+        publisher.publish_with_semantic(&spec, |semantic, _| partial_with_macro_skip(semantic));
     let sites = |store: &Store| {
         let status = store.status().unwrap();
         let row = status
@@ -2317,6 +2330,7 @@ fn older_basis_documents_keep_their_bound_sites() {
     let (calls, before) = sites(&publisher.store);
     assert_eq!((calls, before.bound, before.unresolved), (2, 2, 0));
     assert_eq!(before.no_evidence, 0);
+    assert_eq!(before.opaque_skips.macro_invocation, 1);
     std::fs::write(root.path().join("z.rs"), "fn z() { z(); }\n").unwrap();
     let session = publisher.store.writer_session_for_tests().unwrap();
     let head = trellis::index_coordinator::IndexJobCoordinator::prepare_with_session(
@@ -2332,12 +2346,53 @@ fn older_basis_documents_keep_their_bound_sites() {
     )
     .unwrap();
     assert_ne!(head, basis);
+    let projection = publisher
+        .store
+        .semantic_projection_at(head, graph_fixtures::PRODUCER, "rust", "a.rs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        projection.semantic_status,
+        trellis::model::SemanticStatus::OlderBasis
+    );
     let (calls, after) = sites(&publisher.store);
     assert_eq!(calls, 3);
     assert_eq!(
         (after.bound, after.unresolved, after.no_evidence),
         (2, 0, 1)
     );
+    // The older-basis partial document's skip is not lost.
+    assert_eq!(after.opaque_skips, before.opaque_skips);
+}
+
+/// #1637: stored site counts that bind more calls than the head measured are selected-index
+/// corruption: status and the MCP language rows fail typed, never with counts that do not
+/// partition the calls, and the read schedules a rebuild.
+#[test]
+fn site_counts_over_the_measured_calls_fail_typed() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", CHAIN)]);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    publisher.publish(&spec);
+    drop(publisher);
+    sql(state.path(), "UPDATE document_versions SET call_count=1");
+    let store = Store::open_for_tests(state.path(), root.path()).unwrap();
+    let error = store
+        .evidence_response()
+        .unwrap()
+        .mcp_language_tiers()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("exceed the measured calls"),
+        "{error:#}"
+    );
+    let error = store.status().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("exceed the measured calls"),
+        "{error:#}"
+    );
+    assert!(store.recovery_pending_for_tests());
 }
 
 /// #1255: an older-basis language keeps its selected producer, so the call graph, the Files
