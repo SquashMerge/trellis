@@ -1198,7 +1198,6 @@ mod ingress_tests {
             ".trellis/rules.toml.tmp",
             "target/debug/gone.o",
             "dist/tmp/gone.js",
-            "build/tmp/gone.java",
         ] {
             assert!(excluded(created, &[gone]), "create of {gone}");
             assert!(excluded(removed, &[gone]), "remove of {gone}");
@@ -1213,6 +1212,8 @@ mod ingress_tests {
             "src/main/java/target/gone.java",
             "src/test/java/dist/gone.java",
             "src/testFixtures/java/build/gone.java",
+            // A `build/` directory is captured, subject to ignore rules (#1651).
+            "build/tmp/gone.java",
             "target/gone/../../src/gone.js",
             "target/.gitignore",
             "dist/nested/.ignore",

@@ -286,9 +286,15 @@ fn with_build_script(
             real::copy_tree(&real::fixture_dir("rust"), root);
             fs::write(root.join("build.rs"), build_rs).unwrap();
             fs::create_dir(root.join("gen")).unwrap();
-            fs::write(root.join("gen/names.rs"), "pub fn generated() {}\n").unwrap();
             // Not a file Trellis captures: a producer's worktree never holds it.
             fs::write(root.join("gen/names.txt"), "generated\n").unwrap();
+            // A `build/` directory is captured (#1651): the script may `include!` from it.
+            fs::create_dir(root.join("build")).unwrap();
+            fs::write(
+                root.join("build/inputs.rs"),
+                "const NAMES: &str = \"pub fn generated() {}\\n\";\n",
+            )
+            .unwrap();
             fs::create_dir(root.join(".git")).unwrap();
         },
         &env,
@@ -317,10 +323,11 @@ fn util(factor: u32) -> String {
     format!("pub fn double(value: u32) -> u32 {{\n    value * {factor}\n}}\n")
 }
 
-/// A build script that names its inputs narrowly (#1651): an edit outside them takes the delta
-/// path on the same server, and an edit to one restarts it.
+/// A build script that `include!`s a file under `build/`, as Trellis's own does, and names its
+/// inputs narrowly (#1651): it records its output in the server's worktree, so an edit outside
+/// its inputs takes the delta path on the same server, and an edit to one restarts it.
 fn narrow_build_script(availability: Availability) -> Option<String> {
-    let build_rs = "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=gen/names.rs\");\n    let code = std::fs::read_to_string(\"gen/names.rs\").unwrap();\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(std::path::Path::new(&out).join(\"names.rs\"), code).unwrap();\n}\n";
+    let build_rs = "include!(\"build/inputs.rs\");\n\nfn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=build/inputs.rs\");\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(std::path::Path::new(&out).join(\"names.rs\"), NAMES).unwrap();\n}\n";
     let (checkout, first) = with_build_script(availability, build_rs)?;
     assert_eq!(first.get("buildScriptsWithoutOutput"), None, "{first}");
 
@@ -331,8 +338,8 @@ fn narrow_build_script(availability: Availability) -> Option<String> {
 
     edit(
         &checkout,
-        "gen/names.rs",
-        "pub fn generated() {}\npub fn more() {}\n",
+        "build/inputs.rs",
+        "const NAMES: &str = \"pub fn generated() {}\\npub fn more() {}\\n\";\n",
     );
     let records = ended(&checkout, 3);
     assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
