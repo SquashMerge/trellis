@@ -3723,9 +3723,10 @@ pub(crate) mod explore_semantic_tests {
 
     /// #1638: the external-target shortcut keeps the per-call reader's typed corruption
     /// checks. A damaged stored scheme, a negative join range, a proof whose raw-proof link is
-    /// broken, or a missing freshness row for the proof's basis fails the default scan as typed
-    /// corruption (rebuild), from the shortcut itself (the test-support re-read never runs),
-    /// instead of becoming an omitted caller.
+    /// broken, a gap in the basis's lookup-dependency ordinals or in the tuple's coverage-role
+    /// ordinals, or a missing freshness row for the proof's basis fails the default scan as
+    /// typed corruption (rebuild) before the shortcut omits anything (the fast-path counter and
+    /// its test-support re-read never run), instead of becoming an omitted caller.
     #[cfg(feature = "test-support")]
     #[test]
     fn incoming_external_shortcut_rejects_corrupt_rows_typed() {
@@ -3752,6 +3753,14 @@ pub(crate) mod explore_semantic_tests {
                     "UPDATE semantic_",
                     "call_bindings SET join_start=-5 WHERE declared_kind='external'"
                 ),
+            ),
+            (
+                "lookup-dependency ordinal gap",
+                "INSERT INTO semantic_basis_lookup_dependencies(basis_id,ordinal,lookup_key) SELECT basis_id,3,'gap' FROM semantic_basis WHERE payload_id IN (SELECT payload_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
+            ),
+            (
+                "coverage-role ordinal gap",
+                "UPDATE semantic_coverage_roles SET ordinal=ordinal+5 WHERE payload_id IN (SELECT payload_id FROM semantic_coverage WHERE path='src/b_ext.rs') OR tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
             ),
             (
                 "missing freshness",

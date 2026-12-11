@@ -280,6 +280,10 @@ pub(super) struct SemanticCalls<'a> {
     /// #1638: per document, the selected tuple `certainly_external` may read, or `None` when
     /// it cannot select a binding there.
     external_documents: BTreeMap<(String, String), Option<std::rc::Rc<ExternalDocument<'a>>>>,
+    /// #1638: documents whose selected tuple the full per-call reader has read and validated in
+    /// this scan, and bases whose lookup dependencies the shortcut has validated.
+    validated_documents: BTreeSet<(String, String)>,
+    validated_bases: BTreeSet<i64>,
     locate: Locate<'a>,
 }
 
@@ -323,6 +327,8 @@ impl<'a> SemanticCalls<'a> {
             selection,
             tuples: BTreeMap::new(),
             external_documents: BTreeMap::new(),
+            validated_documents: BTreeSet::new(),
+            validated_bases: BTreeSet::new(),
             locate: Locate {
                 db,
                 selected,
@@ -379,11 +385,15 @@ impl<'a> SemanticCalls<'a> {
     /// same external target, with no candidates: whichever row represents the call names that
     /// target, and contradictory rows cannot occur. `false` decides nothing; ask [`Self::call`].
     ///
-    /// Every binding row of the call is decoded by the tuple reader's own decoder
+    /// The first call of each document is first read by [`Self::call`], which validates the
+    /// document's selected tuple and that call's proofs with all of the reader's checks; the
+    /// document is not used before the reader accepts it. Then every binding row of the call is
+    /// decoded by the tuple reader's own decoder
     /// (`decode_semantic_call_binding`: join range, hash, kind, status and candidate IDs,
     /// resolution, declared target, candidates, dispatch, possible dispatch, provenance ID), and
     /// every proof gets the reader's checks: payload hash, evidence kind, basis language,
-    /// raw-proof link and freshness row, through the same payload projection. Corruption fails typed
+    /// raw-proof link, freshness row (through the same payload projection) and, once per basis,
+    /// lookup dependencies (`semantic_lookup_dependencies`, ordinals checked). Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
     pub(super) fn certainly_external(
         &mut self,
@@ -405,11 +415,21 @@ impl<'a> SemanticCalls<'a> {
         let Some(document) = document else {
             return Ok(false);
         };
+        // The first call of each document goes through the full per-call reader, which reads and
+        // validates the document's selected tuple (producers, coverage and its roles, payload
+        // context) and the call's own proofs, with every check it has, ordinals included. A
+        // document the reader rejects therefore fails here, before any omission.
+        let key = (language.to_owned(), path.to_owned());
+        if !self.validated_documents.contains(&key) {
+            self.call(call)?;
+            self.validated_documents.insert(key);
+        }
+        let db = self.db;
         let encoded = id_codec::encode_occ(&call.id)
             .context(SelectedIntegrity("invalid selected call ID".into()))?;
         let projection = &document.projection;
-        let mut children = super::SemanticCallChildren::prepare(self.db)?;
-        let mut statement = self.db.prepare_cached(EXTERNAL_CALL_ROWS)?;
+        let mut children = super::SemanticCallChildren::prepare(db)?;
+        let mut statement = db.prepare_cached(EXTERNAL_CALL_ROWS)?;
         let mut rows = statement.query(params![document.payload, encoded])?;
         let mut target = None;
         let mut external = true;
@@ -451,7 +471,7 @@ impl<'a> SemanticCalls<'a> {
                 semantic_enum::<sem::Language>(row.get(34)?)?;
                 let basis_revision: String = row.get(35)?;
                 super::semantic_derived_from(
-                    self.db,
+                    db,
                     true,
                     (row.get(36)?, row.get(32)?, row.get(37)?, row.get(38)?),
                     &super::RawProofContext {
@@ -467,6 +487,10 @@ impl<'a> SemanticCalls<'a> {
                 // whatever its freshness, and never proven bound elsewhere. Only its absence is
                 // corruption, as for the reader.
                 projection.freshness(basis)?;
+                // The basis's lookup dependencies, with the reader's ordinal check, once per basis.
+                if self.validated_bases.insert(basis) {
+                    super::semantic_lookup_dependencies(db, basis)?;
+                }
             }
             // `select_binding` considers only this document's rows with a proof.
             if !(proven && binding.join.anchor.document == *call.document) {
