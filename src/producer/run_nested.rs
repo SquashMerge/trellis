@@ -414,7 +414,10 @@ impl Run<'_> {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid_request: non-UTF8 run directory"))?
             .to_owned();
-        private_dir(&self.dir.join("nested"))?;
+        let parent = self.dir.join("nested");
+        if fs::symlink_metadata(&parent).is_err() {
+            private_dir(&parent)?;
+        }
         if fs::symlink_metadata(&dir).is_ok() {
             fs::remove_dir_all(&dir).context("producer_failed: nested directory cleanup")?;
         }

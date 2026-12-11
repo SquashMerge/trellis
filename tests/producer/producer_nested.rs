@@ -136,7 +136,7 @@ fn marker_lines(world: &World) -> usize {
 
 #[test]
 fn a_proved_nested_root_gets_evidence_and_a_refused_one_keeps_its_reason() {
-    let world = world(&[], checkout);
+    let world = world(&[], two_roots);
     let ws = ws_artifact(&world, 0);
     world.mode(json!({
         "emit": root_artifact(&world, 0),
@@ -150,10 +150,14 @@ fn a_proved_nested_root_gets_evidence_and_a_refused_one_keeps_its_reason() {
             ("over/src/lib.rs", "failed"),
             ("src/main.rs", "complete"),
             ("ws/src/lib.rs", "complete"),
+            ("zz/src/lib.rs", "complete"),
         ])
     );
     let record = nested_record(&world, &run);
-    assert_eq!(record["roots"].as_array().unwrap().len(), 1, "{record}");
+    // Each proved root ran alone, one after the other.
+    assert_eq!(record["roots"].as_array().unwrap().len(), 2, "{record}");
+    assert_eq!(record["roots"][1]["path"], "zz", "{record}");
+    assert_eq!(record["roots"][1]["outcome"], "emitted", "{record}");
     let root = &record["roots"][0];
     assert_eq!(
         (
@@ -177,8 +181,8 @@ fn a_proved_nested_root_gets_evidence_and_a_refused_one_keeps_its_reason() {
             {"path": "over/inner", "reason": "refused"},
         ])
     );
-    // The root package's producer and the nested root's each ran once.
-    assert_eq!(marker_lines(&world), 2);
+    // The root package's producer and each nested root's ran once.
+    assert_eq!(marker_lines(&world), 3);
 
     // Unchanged, the root's output comes from the cache: no nested producer runs.
     world.mode(json!({
@@ -188,7 +192,8 @@ fn a_proved_nested_root_gets_evidence_and_a_refused_one_keeps_its_reason() {
     let run = imported(&world);
     let record = nested_record(&world, &run);
     assert_eq!(record["roots"][0]["via"], "cache", "{record}");
-    assert_eq!(marker_lines(&world), 3);
+    assert_eq!(record["roots"][1]["via"], "cache", "{record}");
+    assert_eq!(marker_lines(&world), 4);
     assert_eq!(
         coverage(&world)[3],
         ("ws/src/lib.rs".into(), "complete".into())
