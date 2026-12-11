@@ -2579,6 +2579,38 @@ thread_local! {
     static INCOMING_ROWS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Incoming callers left out by the #1638 external-target fast path on this thread.
+    static INCOMING_EXTERNAL_FAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// #1638, test-support builds only: a caller the fast path leaves out is exactly what the
+/// per-call reader would label `pointsElsewhere` and not bound elsewhere, so the two cannot
+/// drift. Every test that reaches the default scan checks it.
+#[cfg(feature = "test-support")]
+fn external_agrees_for_tests(
+    bindings: &mut super::semantic_display::SemanticCalls<'_>,
+    call: &crate::native_records::Call,
+    selected: &str,
+) -> Result<()> {
+    use super::semantic_display::BindingMatch;
+    INCOMING_EXTERNAL_FAST.with(|count| count.set(count.get() + 1));
+    let bound = bindings.call(call)?;
+    ensure!(
+        BindingMatch::of(bound.as_ref(), selected) == BindingMatch::PointsElsewhere
+            && bound.as_ref().is_some_and(|bound| {
+                !bound.bound_elsewhere(selected)
+                    && matches!(
+                        bound.binding.declared_target,
+                        Some(crate::semantic_records::Target::External { .. })
+                    )
+            }),
+        "store_unavailable: incoming external fast path disagrees with the call reader"
+    );
+    Ok(())
+}
+
 /// Count one fetched ranked incoming row for tests; nothing in production builds.
 fn note_incoming_row_fetched() {
     #[cfg(feature = "test-support")]
@@ -2590,6 +2622,12 @@ impl EvidenceResponse {
     #[cfg(feature = "test-support")]
     pub fn take_incoming_rows_fetched_for_tests() -> usize {
         INCOMING_ROWS_FETCHED.with(|rows| rows.replace(0))
+    }
+
+    /// Callers the #1638 external-target fast path left out on this thread since the last call.
+    #[cfg(feature = "test-support")]
+    pub fn take_incoming_external_fast_for_tests() -> usize {
+        INCOMING_EXTERNAL_FAST.with(|count| count.replace(0))
     }
 
     /// Name-matched incoming calls, every caller kept (no semantic exclusion).
@@ -2955,6 +2993,19 @@ impl EvidenceResponse {
                     return Err(self.corrupt_evidence(
                         "store_unavailable: incoming call or caller proof mismatch",
                     ));
+                }
+                // #1638: most left-out callers name an external target; a keyed read of the
+                // call's binding rows proves that without the whole per-call reader. Such a
+                // caller points elsewhere and is never proven bound elsewhere (no internal
+                // target), so it counts only in `points_elsewhere_omitted`.
+                if omit_elsewhere
+                    && let Some(bindings) = bindings.as_mut()
+                    && bindings.certainly_external(call)?
+                {
+                    #[cfg(feature = "test-support")]
+                    external_agrees_for_tests(bindings, call, &owner.declaration.syntax_id)?;
+                    points_elsewhere_omitted += 1;
+                    continue;
                 }
                 if let Some(bindings) = bindings.as_mut()
                     && let Some(bound) = bindings.call(call)?
@@ -3431,14 +3482,36 @@ pub(crate) mod explore_semantic_tests {
                 else {
                     continue;
                 };
-                let declaration = native
-                    .declarations
-                    .iter()
-                    .find(|declaration| {
-                        declaration.document.path == *destination
-                            && declaration.name.as_deref() == Some("Target")
-                    })
-                    .unwrap();
+                // `external:<symbol>` binds the call to an external symbol (#1638).
+                let (resolution, declared_target, dispatch) =
+                    if let Some(symbol) = destination.strip_prefix("external:") {
+                        (
+                            s::Resolution::External,
+                            s::Target::External {
+                                symbol: s::SymbolKey {
+                                    scheme: s::SymbolScheme::Scip,
+                                    symbol: symbol.to_owned(),
+                                    scope: s::SymbolScope::Global,
+                                    document: None,
+                                },
+                            },
+                            s::Dispatch::Unknown,
+                        )
+                    } else {
+                        let declaration = native
+                            .declarations
+                            .iter()
+                            .find(|declaration| {
+                                declaration.document.path == *destination
+                                    && declaration.name.as_deref() == Some("Target")
+                            })
+                            .unwrap();
+                        (
+                            s::Resolution::Resolved,
+                            target(declaration),
+                            s::Dispatch::Direct,
+                        )
+                    };
                 let id = format!("native-facts-call-{ordinal}");
                 semantic.provenance.push(proof(
                     id.clone(),
@@ -3453,13 +3526,14 @@ pub(crate) mod explore_semantic_tests {
                         s::JoinKind::Callee,
                         call.id.clone(),
                     ),
-                    resolution: s::Resolution::Resolved,
-                    declared_target: Some(target(declaration)),
+                    resolution,
+                    stale_target: matches!(declared_target, s::Target::Internal { .. })
+                        .then_some(false),
+                    declared_target: Some(declared_target),
                     candidates: vec![],
-                    dispatch: s::Dispatch::Direct,
+                    dispatch,
                     possible_dispatch: vec![],
                     possible_dispatch_complete: false,
-                    stale_target: Some(false),
                     provenance_id: id,
                 });
             }

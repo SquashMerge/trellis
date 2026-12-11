@@ -630,3 +630,86 @@ fn explore_callers_share_the_points_elsewhere_default() {
         projected.data["pointsElsewhereOmitted"]
     );
 }
+
+/// #1638: callers whose binding names an external symbol are left out by a keyed read of
+/// their binding rows, not the per-call reader. In test-support builds the scan checks each
+/// such caller against the per-call reader (`BindingMatch::of` is `pointsElsewhere`, not bound
+/// elsewhere) and fails on any disagreement, so this also pins the two paths together. A fresh
+/// internal binding elsewhere still goes through the reader and counts as bound elsewhere.
+#[cfg(feature = "test-support")]
+#[test]
+fn incoming_external_callers_are_omitted_by_the_keyed_read() {
+    use crate::store::EvidenceResponse;
+    use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+    use points_elsewhere::{callers, listed, page};
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("defs/other.rs", "fn Target() {}\n"),
+            ("src/a_keep.rs", "fn A() { Target(); }\n"),
+            ("src/b_ext.rs", "fn B() { Target(); }\n"),
+            ("src/c_other.rs", "fn C() { Target(); }\n"),
+            ("src/d_ext.rs", "fn D() { Target(); }\n"),
+            ("src/e_keep.rs", "fn E() { Target(); }\n"),
+        ],
+        &[
+            ("src/a_keep.rs", "defs/target.rs"),
+            (
+                "src/b_ext.rs",
+                "external:rust-analyzer cargo std 1.0.0 Target().",
+            ),
+            ("src/c_other.rs", "defs/other.rs"),
+            (
+                "src/d_ext.rs",
+                "external:rust-analyzer cargo std 1.0.0 Target().",
+            ),
+            ("src/e_keep.rs", "defs/target.rs"),
+        ],
+    );
+    EvidenceResponse::take_incoming_external_fast_for_tests();
+    let default = page(&fixture, 50, false);
+    assert_eq!(EvidenceResponse::take_incoming_external_fast_for_tests(), 2);
+    assert_eq!(
+        callers(&default),
+        listed(&[
+            ("src/a_keep.rs", "boundHere"),
+            ("src/e_keep.rs", "boundHere")
+        ]),
+        "{default}"
+    );
+    assert_eq!(default["data"]["pointsElsewhereOmitted"], 2, "{default}");
+    assert_eq!(default["data"]["boundElsewhereOmitted"], 1, "{default}");
+    assert_eq!(
+        default["data"]["bindingMatches"],
+        json!({"boundHere":2,"pointsHere":0,"pointsElsewhere":2,"noTarget":0})
+    );
+    // The opt-in reads every caller through the per-call reader and lists the same two as
+    // `pointsElsewhere`: the keyed read left out exactly those.
+    let listed_all = page(&fixture, 50, true);
+    assert_eq!(EvidenceResponse::take_incoming_external_fast_for_tests(), 0);
+    assert_eq!(
+        callers(&listed_all),
+        listed(&[
+            ("src/a_keep.rs", "boundHere"),
+            ("src/b_ext.rs", "pointsElsewhere"),
+            ("src/d_ext.rs", "pointsElsewhere"),
+            ("src/e_keep.rs", "boundHere"),
+        ]),
+        "{listed_all}"
+    );
+    assert_eq!(
+        listed_all["data"]["boundElsewhereOmitted"], 1,
+        "{listed_all}"
+    );
+    // Paging over the filtered list is unchanged: one caller; the scan passes both external
+    // callers and the bound-elsewhere one, then stops at the next kept caller.
+    let first = page(&fixture, 1, false);
+    assert_eq!(
+        callers(&first),
+        listed(&[("src/a_keep.rs", "boundHere")]),
+        "{first}"
+    );
+    assert_eq!(first["truncationReason"], "limit", "{first}");
+    assert_eq!(first["data"]["pointsElsewhereOmitted"], 2, "{first}");
+    assert_eq!(first["data"]["boundElsewhereOmitted"], 1, "{first}");
+}

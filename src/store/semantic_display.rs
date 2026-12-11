@@ -277,8 +277,27 @@ pub(super) struct SemanticCalls<'a> {
     selected: &'a ReadRevision,
     pub selection: ProducerSelection,
     tuples: BTreeMap<(String, String), Option<i64>>,
+    /// #1638: per document, the payload whose call bindings `certainly_external` may read,
+    /// or `None` when its selected tuple cannot select a binding there.
+    external_payloads: BTreeMap<(String, String), Option<i64>>,
     locate: Locate<'a>,
 }
+
+/// #1638: one call's binding rows as `select_binding` considers them (this call, joined at
+/// its own document, with a published proof): how many, how many declare an external target,
+/// how many distinct targets they declare, and how many carry candidates.
+const EXTERNAL_CALL_ROWS: &str = "SELECT count(*),
+        coalesce(sum(b.declared_kind='external'),0),
+        count(DISTINCT coalesce(b.declared_kind,'')||char(0)||coalesce(b.declared_external_scheme,'')||char(0)
+            ||coalesce(b.declared_external_symbol,'')||char(0)||coalesce(b.declared_external_scope,'')||char(0)
+            ||coalesce(b.declared_external_language,'')||char(0)||coalesce(b.declared_external_path,'')||char(0)
+            ||coalesce(hex(b.declared_internal_syntax_id),'')),
+        coalesce(sum(EXISTS(SELECT 1 FROM semantic_call_candidates k WHERE k.binding_id=b.binding_id)),0)
+    FROM semantic_call_bindings b
+    WHERE b.payload_id=?1 AND b.call_id=?2 AND b.join_document_language=?3 AND b.join_document_path=?4
+      AND EXISTS(SELECT 1 FROM semantic_provenance p JOIN semantic_basis s
+          ON s.payload_id=p.payload_id AND s.basis_id=p.basis_id
+          WHERE p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal)";
 
 impl<'a> SemanticCalls<'a> {
     pub(super) fn new(
@@ -292,6 +311,7 @@ impl<'a> SemanticCalls<'a> {
             selected,
             selection,
             tuples: BTreeMap::new(),
+            external_payloads: BTreeMap::new(),
             locate: Locate {
                 db,
                 selected,
@@ -338,6 +358,88 @@ impl<'a> SemanticCalls<'a> {
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
         self.tuples.insert(key, Some(tuple));
         Ok(Some(tuple))
+    }
+
+    /// #1638: `true` only when [`Self::call`] would select a binding that declares an external
+    /// target, so `BindingMatch::of` is `PointsElsewhere` and the call is not bound elsewhere,
+    /// read with one keyed query instead of the whole per-call reader. It holds when the
+    /// document's selected tuple is complete or partial and every binding row `select_binding`
+    /// considers for the call declares the same external target, with no candidates: whichever
+    /// row represents the call names that target, and contradictory rows cannot occur. `false`
+    /// decides nothing; ask [`Self::call`]. Like every selected read it trusts the published rows
+    /// (#261): the proofs' raw-proof links are checked by the per-call reader only.
+    pub(super) fn certainly_external(
+        &mut self,
+        call: &crate::native_records::Call,
+    ) -> Result<bool> {
+        let (language, path) = (&call.document.language, &call.document.path);
+        let Some(tuple) = self.tuple(language, path)? else {
+            return Ok(false);
+        };
+        let key = (language.to_owned(), path.to_owned());
+        let payload = match self.external_payloads.get(&key) {
+            Some(payload) => *payload,
+            None => {
+                let payload = self.external_payload(call, tuple)?;
+                self.external_payloads.insert(key, payload);
+                payload
+            }
+        };
+        let Some(payload) = payload else {
+            return Ok(false);
+        };
+        let encoded = id_codec::encode_occ(&call.id)
+            .context(SelectedIntegrity("invalid selected call ID".into()))?;
+        let (rows, external, targets, candidates): (i64, i64, i64, i64) = self
+            .db
+            .prepare_cached(EXTERNAL_CALL_ROWS)?
+            .query_row(params![payload, encoded, language, path], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        Ok(rows > 0 && external == rows && targets == 1 && candidates == 0)
+    }
+
+    /// The payload of a document's selected tuple, read as [`Self::call`] reads it, when that
+    /// tuple can select a binding: selected, complete or partial, in the call's source set.
+    fn external_payload(
+        &self,
+        call: &crate::native_records::Call,
+        tuple: i64,
+    ) -> Result<Option<i64>> {
+        let producer = self
+            .selection
+            .producer(&call.document.language)
+            .expect("selected tuple producer");
+        let projection = native_first::semantic_projection_for(
+            self.db,
+            self.selected.pin,
+            producer,
+            &call.document.language,
+            &call.document.path,
+        )?;
+        let basis_key = projection.map_or_else(
+            || self.selected.key.clone(),
+            |projection| semantic_pin_key(projection.semantic_basis_pin),
+        );
+        let row: Option<(String, bool, String, Option<i64>)> = self
+            .db
+            .query_row(
+                "SELECT r.source_set_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2",
+                params![tuple, basis_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((source_set, selected, state, payload)) = row else {
+            return Ok(None);
+        };
+        if source_set != call.document.source_set_id
+            || !selected
+            || !matches!(state.as_str(), "complete" | "partial")
+        {
+            return Ok(None);
+        }
+        native_first::context::validate_tuple(self.db, &basis_key, producer, payload)?;
+        Ok(payload)
     }
 
     /// The selected binding of one measured call, or `None` for syntax-only evidence.
