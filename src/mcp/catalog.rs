@@ -75,24 +75,41 @@ pub fn entries() -> Vec<Value> {
     let catalog = published();
     catalog[..catalog.len() - 1].to_vec()
 }
-/// How many times this process built `published()`: at most once (#1645).
-#[cfg(test)]
-static PUBLICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// `authored()` and then `trellis_explore`, with each output definition inlined wherever that
 /// makes the schema smaller (#1645). Input schemas, which clients convert for models, stay as
-/// written. Inlining is deterministic, so each process does it once, on first use.
-fn published() -> &'static [Value] {
-    static PUBLISHED: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    PUBLISHED.get_or_init(|| {
-        #[cfg(test)]
-        PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut entries = authored();
-        entries.push(super::explore::entry());
-        for entry in &mut entries {
-            super::schema_form::inline_definitions(&mut entry["outputSchema"]);
+/// written. Inlining is deterministic, so a catalog is built once, on first use.
+pub(crate) struct PublishedCatalog {
+    cell: std::sync::OnceLock<Vec<Value>>,
+    /// How many times this catalog was built: at most once.
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
+}
+impl PublishedCatalog {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cell: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
         }
-        entries
-    })
+    }
+    fn get(&self) -> &[Value] {
+        self.cell.get_or_init(|| {
+            #[cfg(test)]
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut entries = authored();
+            entries.push(super::explore::entry());
+            for entry in &mut entries {
+                super::schema_form::inline_definitions(&mut entry["outputSchema"]);
+            }
+            entries
+        })
+    }
+}
+/// The process's one published catalog.
+static PUBLISHED: PublishedCatalog = PublishedCatalog::new();
+fn published() -> &'static [Value] {
+    PUBLISHED.get()
 }
 /// The server's version is always the binary's package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -123,9 +140,18 @@ pub enum OutputSchemas {
 /// catalog built once per process (#1645); an envelope reads the schema as written, which
 /// validates exactly the same, so the default path never inlines.
 pub fn advertised(schemas: OutputSchemas, tools: ToolSet) -> Vec<Value> {
+    advertised_from(&PUBLISHED, schemas, tools)
+}
+/// `advertised`, with full schemas from `published`.
+pub(crate) fn advertised_from(
+    published: &PublishedCatalog,
+    schemas: OutputSchemas,
+    tools: ToolSet,
+) -> Vec<Value> {
     let allowed = |entry: &Value| tools.allows(entry["name"].as_str().expect("tool name"));
     if schemas == OutputSchemas::Full {
-        return published()
+        return published
+            .get()
             .iter()
             .filter(|entry| allowed(entry))
             .cloned()
@@ -480,23 +506,26 @@ mod tests {
             );
         }
     }
-    /// #1645: the full schemas are inlined once per process, however many full listings and
-    /// MCP identity checks ask for them.
+    /// #1645: a published catalog is inlined once, however many full listings and MCP identity
+    /// computations read it, and gives the process's catalog and identity.
     #[test]
-    fn full_schemas_are_inlined_once_per_process() {
+    fn full_schemas_are_inlined_once_per_catalog() {
+        let catalog = PublishedCatalog::new();
+        let advertise = |schemas, tools| advertised_from(&catalog, schemas, tools);
         for tools in [
             ToolSet::All,
             ToolSet::Default,
             ToolSet::Explore,
             ToolSet::All,
         ] {
-            for modern in [false, true] {
-                list(modern, OutputSchemas::Full, tools);
-            }
+            assert_eq!(
+                advertise(OutputSchemas::Full, tools),
+                advertised(OutputSchemas::Full, tools)
+            );
         }
-        crate::daemon::protocol::mcp_identity();
-        entries();
-        assert_eq!(PUBLICATIONS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let identity = crate::daemon::protocol::identity_of(advertise);
+        assert_eq!(identity, crate::daemon::protocol::mcp_identity());
+        assert_eq!(catalog.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
     /// The architecture tools' output definitions are exactly what their root reaches (#785),
     /// so a field never costs frame bytes for a definition nothing uses.
