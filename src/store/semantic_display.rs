@@ -286,7 +286,8 @@ pub(super) struct SemanticCalls<'a> {
 /// #1638: every binding row of one call in a payload, with what the per-call reader validates
 /// on it and on its proof: join, resolution, dispatch and declared target (columns 7 to 16, as
 /// `semantic_target_read` reads them), whether it has candidates, and its proof's payload hash,
-/// evidence kind, basis (column 18), raw-proof link and ordinal (column 28); the proof columns
+/// evidence kind (column 20), basis (column 18), raw-proof link (derived ID in column 21) and
+/// literal provenance ID (column 28); the proof columns
 /// are NULL when the row has no published proof.
 const EXTERNAL_CALL_ROWS: &str = "SELECT b.join_document_language,b.join_document_path,b.join_kind,
         b.join_status,b.join_content_hash,b.resolution,b.dispatch,
@@ -298,7 +299,7 @@ const EXTERNAL_CALL_ROWS: &str = "SELECT b.join_document_language,b.join_documen
         s.basis_id,pay.content_hash,p.evidence_kind,
         CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,
         s.artifact_hash,s.language,s.captured_native_revision_id,p.capture_id,r.record_kind,r.fact_digest,
-        p.ordinal
+        p.provenance_id
     FROM semantic_call_bindings b
     LEFT JOIN semantic_provenance p ON p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal
     LEFT JOIN semantic_basis s ON s.payload_id=p.payload_id AND s.basis_id=p.basis_id
@@ -385,8 +386,8 @@ impl<'a> SemanticCalls<'a> {
     ///
     /// The rows that decide it get the per-call reader's typed checks, with the same helpers:
     /// every binding row's join, resolution, dispatch and declared target, and every proof's
-    /// payload hash, evidence kind, basis language, raw-proof link, freshness row and
-    /// provenance ID, through the same payload projection. Corruption fails typed
+    /// payload hash, evidence kind, basis language, raw-proof link, freshness row (through the
+    /// same payload projection) and provenance identity (`proof_identity`). Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
     pub(super) fn certainly_external(
         &mut self,
@@ -455,7 +456,7 @@ impl<'a> SemanticCalls<'a> {
                 // whatever its freshness, and never proven bound elsewhere. Only its absence is
                 // corruption, as for the reader.
                 document.projection.freshness(basis)?;
-                document.projection.provenance_id(row.get(28)?)?;
+                semantic_payload::proof_identity(row.get(28)?, row.get(21)?, row.get(20)?)?;
             }
             // `select_binding` considers only this document's rows with a proof.
             if !(proven

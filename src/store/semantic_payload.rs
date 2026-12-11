@@ -490,6 +490,29 @@ pub(crate) struct PayloadProjection<'a> {
     unchanged: RefCell<BTreeMap<(String, String), bool>>,
 }
 
+/// A provenance row's stable identity from its stored literal ID, derived raw proof ID (hex)
+/// and evidence kind: exactly one of the first two, else a typed corrupt ID. Shared by
+/// [`PayloadProjection::proof`] and #1638's external-target check.
+pub(in crate::store) fn proof_identity(
+    literal: Option<String>,
+    derived: Option<String>,
+    kind: String,
+) -> Result<sem::ProofIdentity> {
+    Ok(match (literal, derived) {
+        (Some(id), None) => sem::ProofIdentity::Literal(id),
+        (None, Some(raw)) => sem::ProofIdentity::Derived {
+            raw,
+            kind: semantic_enum(kind)?,
+        },
+        _ => {
+            return Err(SelectedIntegrity(
+                "incompatible_index: corrupt semantic provenance ID".into(),
+            )
+            .into());
+        }
+    })
+}
+
 /// The projection of the payload named by manifest row `tuple_id` of `revision_key`.
 pub(crate) fn project_payload<'a>(
     db: &'a Connection,
@@ -648,19 +671,7 @@ impl PayloadProjection<'_> {
         let (literal, derived, kind) = row.context(SelectedIntegrity(
             "incompatible_index: semantic fact without provenance".into(),
         ))?;
-        let identity = match (literal, derived) {
-            (Some(id), None) => sem::ProofIdentity::Literal(id),
-            (None, Some(raw)) => sem::ProofIdentity::Derived {
-                raw,
-                kind: semantic_enum(kind)?,
-            },
-            _ => {
-                return Err(SelectedIntegrity(
-                    "incompatible_index: corrupt semantic provenance ID".into(),
-                )
-                .into());
-            }
-        };
+        let identity = proof_identity(literal, derived, kind)?;
         let proof = (identity.provenance_id(&self.native), identity);
         self.ids.borrow_mut().insert(ordinal, proof.clone());
         Ok(proof)

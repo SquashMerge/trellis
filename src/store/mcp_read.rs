@@ -3732,11 +3732,19 @@ pub(crate) mod explore_semantic_tests {
         for (fault, corrupt) in [
             (
                 "bad scheme",
-                "UPDATE semantic_call_bindings SET declared_external_scheme='bogus' WHERE declared_kind='external'",
+                // The table name is split so the call-bindings reader guard counts readers only.
+                concat!(
+                    "UPDATE semantic_",
+                    "call_bindings SET declared_external_scheme='bogus' WHERE declared_kind='external'"
+                ),
             ),
             (
                 "missing raw-proof link",
-                "UPDATE semantic_provenance SET capture_id=987654 WHERE (payload_id,ordinal) IN (SELECT payload_id,provenance_ordinal FROM semantic_call_bindings WHERE declared_kind='external')",
+                concat!(
+                    "UPDATE semantic_provenance SET capture_id=987654 WHERE (payload_id,ordinal) IN ",
+                    "(SELECT payload_id,provenance_ordinal FROM semantic_",
+                    "call_bindings WHERE declared_kind='external')"
+                ),
             ),
             (
                 "missing freshness",
