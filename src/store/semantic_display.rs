@@ -285,10 +285,11 @@ pub(super) struct SemanticCalls<'a> {
 
 /// #1638: every binding row of one call in a payload, with what the per-call reader validates
 /// on it and on its proof: join, resolution, dispatch and declared target (columns 7 to 16, as
-/// `semantic_target_read` reads them), whether it has candidates, and its proof's payload hash,
-/// evidence kind (column 20), basis (column 18), raw-proof link (derived ID in column 21) and
-/// literal provenance ID (column 28); the proof columns
-/// are NULL when the row has no published proof.
+/// `semantic_target_read` reads them), whether it has candidates, and its proof's basis
+/// (column 18), payload hash, evidence kind (column 20), raw-proof link (derived ID in column
+/// 21) and literal provenance ID (column 28). The proof columns are NULL when the row has no
+/// published proof. The rows come in no particular order: an `ORDER BY ordinal` would walk the
+/// payload's ordinal index instead of the `(payload_id, call_id)` one.
 const EXTERNAL_CALL_ROWS: &str = "SELECT b.join_document_language,b.join_document_path,b.join_kind,
         b.join_status,b.join_content_hash,b.resolution,b.dispatch,
         b.declared_kind,b.declared_internal_syntax_id,b.declared_internal_language,
@@ -305,7 +306,7 @@ const EXTERNAL_CALL_ROWS: &str = "SELECT b.join_document_language,b.join_documen
     LEFT JOIN semantic_basis s ON s.payload_id=p.payload_id AND s.basis_id=p.basis_id
     LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id
     LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id
-    WHERE b.payload_id=?1 AND b.call_id=?2 ORDER BY b.ordinal";
+    WHERE b.payload_id=?1 AND b.call_id=?2";
 /// #1638: what `certainly_external` reads once per document: the selected tuple's payload,
 /// projected as the per-call reader projects it (freshness, provenance IDs, target scope),
 /// and its producer.

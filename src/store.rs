@@ -7360,15 +7360,17 @@ fn read_semantic_call_facts(
     let Some(tuple) = projection.payload_id else {
         return Ok(());
     };
-    // #1638: a selected call is a keyed lookup on (payload_id, call_id).
-    let call_filter = if selected_call.is_some() {
-        "call_id=?2"
+    // #1638: a selected call is a keyed lookup on (payload_id, call_id). Its few rows are sorted
+    // after the lookup (`ordinal+0`); ordering by the bare column would walk the payload's
+    // ordinal index instead.
+    let (call_filter, order) = if selected_call.is_some() {
+        ("call_id=?2", "ordinal+0")
     } else {
-        "?2 IS NULL"
+        ("?2 IS NULL", "ordinal")
     };
     let call_rows = db
         .prepare(&format!(
-            "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND {call_filter} ORDER BY ordinal"
+            "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND {call_filter} ORDER BY {order}"
         ))?
         .query_map(params![tuple, selected_call], |r| {
             let target = semantic_target_read(r, 14, &projection.scope()).map_err(|e| {
