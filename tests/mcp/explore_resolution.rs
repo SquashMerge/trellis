@@ -92,20 +92,33 @@ async fn explore_resolution_same_name_symbols_return_candidates() {
 async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
     let checkout = Checkout::new().await;
     let mut session = checkout.session(ToolSet::Explore);
-    let exact_symbol = session.explore(json!({"schemaVersion":1,"target":"target","kind":"symbol"}));
+    let exact_symbol =
+        session.explore(json!({"schemaVersion":1,"target":"target","kind":"symbol"}));
     success(&exact_symbol);
     let syntax_id = &exact_symbol["data"]["resolved"]["identity"]["syntaxId"];
     assert!(syntax_id.is_string());
     for (arguments, expected) in [
-        (json!({"schemaVersion":1,"target":"no_such_thing"}), json!([])),
-        (json!({"schemaVersion":1,"target":"target","kind":"file"}),
-            json!([{"kind":"symbol","target":syntax_id}])),
-        (json!({"schemaVersion":1,"target":"src/lib.rs","kind":"symbol"}),
-            json!([{"kind":"file","target":"src/lib.rs"}])),
-        (json!({"schemaVersion":1,"target":"server","kind":"app"}),
-            json!([{"kind":"layer","target":"server"}])),
+        (
+            json!({"schemaVersion":1,"target":"no_such_thing"}),
+            json!([]),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"target","kind":"file"}),
+            json!([{"kind":"symbol","target":syntax_id}]),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"src/lib.rs","kind":"symbol"}),
+            json!([{"kind":"file","target":"src/lib.rs"}]),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"server","kind":"app"}),
+            json!([{"kind":"layer","target":"server"}]),
+        ),
         // Prose is not interpreted.
-        (json!({"schemaVersion":1,"target":"who calls target?"}), json!([])),
+        (
+            json!({"schemaVersion":1,"target":"who calls target?"}),
+            json!([]),
+        ),
     ] {
         let answer = session.explore(arguments.clone());
         assert_eq!(
@@ -118,7 +131,10 @@ async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
             json!(["symbol", "file", "directory", "endpoint", "layer", "app"])
         );
         assert_eq!(answer["error"].get("attemptedKind"), arguments.get("kind"));
-        assert_eq!(answer["error"]["candidates"], expected, "{arguments}: {answer}");
+        assert_eq!(
+            answer["error"]["candidates"], expected,
+            "{arguments}: {answer}"
+        );
     }
     for arguments in [
         json!({"schemaVersion":1,"target":"target","kind":"function"}),
@@ -313,7 +329,11 @@ async fn explore_lookup_file_and_layer_suggestions_are_exact_indexed_targets() {
 async fn explore_lookup_suggests_a_file_after_the_first_500_documents() {
     let early: Vec<_> = (0..501).map(|at| format!("src/a{at:03}.rs")).collect();
     let mut files = crate::explore_catalog::files();
-    files.extend(early.iter().map(|path| (path.as_str(), "pub fn filler() {}\n")));
+    files.extend(
+        early
+            .iter()
+            .map(|path| (path.as_str(), "pub fn filler() {}\n")),
+    );
     files.push(("src/zz_lookup.rs", "pub fn lookup() {}\n"));
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
@@ -321,7 +341,8 @@ async fn explore_lookup_suggests_a_file_after_the_first_500_documents() {
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
     let expected = json!({"kind":"file","target":"src/zz_lookup.rs"});
     assert_eq!(miss["error"]["candidates"][0], expected, "{miss}");
-    let exact = session.explore(json!({"schemaVersion":1,"kind":"file","target":expected["target"]}));
+    let exact =
+        session.explore(json!({"schemaVersion":1,"kind":"file","target":expected["target"]}));
     success(&exact);
     assert_eq!(exact["data"]["resolved"]["lookupKey"], expected["target"]);
 }
@@ -341,7 +362,11 @@ async fn explore_lookup_probes_inside_the_second_half_of_symbol_names() {
     let id = &exact["data"]["resolved"]["identity"]["syntaxId"];
     let miss = session.explore(json!({"schemaVersion":1,"target":"get_symbl","kind":"symbol"}));
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
-    assert_eq!(miss["error"]["candidates"][0], json!({"kind":"symbol","target":id}), "{miss}");
+    assert_eq!(
+        miss["error"]["candidates"][0],
+        json!({"kind":"symbol","target":id}),
+        "{miss}"
+    );
 }
 
 /// Each kind resolves from its literal form, with the kind's default aspects.

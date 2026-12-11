@@ -143,7 +143,10 @@ impl Search<'_> {
     }
 
     fn literal(&self) -> String {
-        let name = format!("instr(lower({}),lower(?{}))>0", self.name, self.query_parameter);
+        let name = format!(
+            "instr(lower({}),lower(?{}))>0",
+            self.name, self.query_parameter
+        );
         if self.ids.is_some() {
             format!("{name} OR {}", self.id_match())
         } else {
@@ -366,7 +369,11 @@ pub(super) fn w2_name_hits(
     query: &str,
     lookahead: i64,
 ) -> Result<Vec<(String, String)>> {
-    Search { ids: None, ..w2_search() }.hits(db, query, lookahead, &[&revision, &query, &lookahead])
+    Search {
+        ids: None,
+        ..w2_search()
+    }
+    .hits(db, query, lookahead, &[&revision, &query, &lookahead])
 }
 
 /// Fields, variants, parameters and variables rank after every other kind (#665; variants by
@@ -387,9 +394,11 @@ fn w2_search() -> Search<'static> {
         ),
         source: "native_version_declarations d",
         names: "native_declaration_trigrams",
-        ids: Some("SELECT d.rowid FROM revision_documents m
+        ids: Some(
+            "SELECT d.rowid FROM revision_documents m
             JOIN native_version_declarations d ON d.vid=m.vid
-            WHERE m.revision_id=?1 AND instr('sid:v1:'||lower(hex(d.syntax_id)),lower(?2))>0"),
+            WHERE m.revision_id=?1 AND instr('sid:v1:'||lower(hex(d.syntax_id)),lower(?2))>0",
+        ),
         joins: &[
             "revision_documents m ON m.vid=d.vid AND m.revision_id=?1",
             "document_versions v ON v.vid=d.vid",

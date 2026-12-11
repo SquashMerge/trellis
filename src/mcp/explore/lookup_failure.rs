@@ -92,7 +92,11 @@ fn suggestions(
         // cannot crowd out a name whose final trigram contains the typo.
         let middle = leaf.chars().count() / 2;
         for start in [middle.saturating_sub(3), middle] {
-            let at = |index| leaf.char_indices().nth(index).map_or(leaf.len(), |(at, _)| at);
+            let at = |index| {
+                leaf.char_indices()
+                    .nth(index)
+                    .map_or(leaf.len(), |(at, _)| at)
+            };
             let probe = &leaf[at(start)..at(start + 3)];
             if probe.chars().count() == 3 {
                 probes.insert(probe);
@@ -117,25 +121,26 @@ fn suggestions(
     };
     let leaf_bounds = bounds(&leaf);
     let path_bounds = bounds(&folded_path);
-    let mut consider = |kind, needle: &str, (len, max_edits): (usize, usize), name: &str, target| -> Result<()> {
-        check()?;
-        // Apply the same window to the exact selector, so even a short basename
-        // cannot produce a full path that exceeds the wire bounds when encoded.
-        if len != 0
-            && str::len(target) <= tools::FIND_QUERY_BYTES
-            && name.len() <= tools::FIND_QUERY_BYTES
-            && len.abs_diff(name.chars().count()) <= max_edits
-        {
-            let distance = strsim::osa_distance(needle, &name.to_ascii_lowercase());
-            if distance <= max_edits {
-                best.insert((distance, kind, target));
-                if best.len() > SUGGESTIONS {
-                    best.pop_last();
+    let mut consider =
+        |kind, needle: &str, (len, max_edits): (usize, usize), name: &str, target| -> Result<()> {
+            check()?;
+            // Apply the same window to the exact selector, so even a short basename
+            // cannot produce a full path that exceeds the wire bounds when encoded.
+            if len != 0
+                && str::len(target) <= tools::FIND_QUERY_BYTES
+                && name.len() <= tools::FIND_QUERY_BYTES
+                && len.abs_diff(name.chars().count()) <= max_edits
+            {
+                let distance = strsim::osa_distance(needle, &name.to_ascii_lowercase());
+                if distance <= max_edits {
+                    best.insert((distance, kind, target));
+                    if best.len() > SUGGESTIONS {
+                        best.pop_last();
+                    }
                 }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     for (name, id) in &symbols {
         consider("symbol", &leaf, leaf_bounds, name, id.as_str())?;
     }
