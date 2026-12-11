@@ -1435,7 +1435,9 @@ impl Run<'_> {
         };
         // The nested roots' documents and inputs belong to their own analyses (#1636): the root
         // workspace's driver gets their documents among `others`, where only an input of its own
-        // build scripts asks for a reload, and their inputs never restart it.
+        // build scripts asks for a reload, and their inputs never restart it. A root that a `path`
+        // entry outside it names may be loaded by this driver too: its documents and inputs stay
+        // the driver's own.
         let mut synced = synced;
         if let Some(plan) = self.nested.as_ref().filter(|plan| !plan.roots.is_empty()) {
             for list in [&mut synced.changed, &mut synced.added, &mut synced.deleted] {
@@ -1452,7 +1454,7 @@ impl Run<'_> {
                     .filter(|(path, _)| {
                         !path
                             .strip_prefix("worktree/")
-                            .is_some_and(|path| plan.owner(path).is_some())
+                            .is_some_and(|path| plan.hidden_from_root(path))
                     })
                     .map(|(path, sha)| (path.clone(), sha.clone()))
                     .collect::<Vec<_>>()

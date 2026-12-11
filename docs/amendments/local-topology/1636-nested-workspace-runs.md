@@ -51,7 +51,9 @@ admission validates what a hit supplies.
 **The root workspace's server.** The root workspace's resident server receives the documents
 of a nested root that is not named outside among a step's `others`, where only an input of its
 own build scripts asks for a new server; a named root's documents reach it as usual, so its own
-dependents are re-emitted. A nested root's inputs never restart it. When the root workspace's documents equal
+dependents are re-emitted. The inputs of a root that is not named outside never restart it; a
+named root's manifests and lockfile count as the root server's own inputs, so a change to them
+restarts it. When the root workspace's documents equal
 those its base run recorded and only planned roots that are not named outside changed, the
 automatic run forms a delta of the changed roots alone, and every root workspace document is
 inherited. It first asks the root
@@ -72,7 +74,8 @@ stops a session that is idle, over its memory bound or failed.
 
 **Bounds.** Each nested process keeps the run's timeout and memory bound. Every nested artifact is read
 through the bound itself. The merged artifact, a nested-only artifact's metadata included,
-stays within the batch's artifact bound: a root that would cross it is `failed` with
+stays within the batch's artifact bound, counted as the batch keeps it (the producer's own
+copies of nested documents are dropped and not counted): a root that would cross it is `failed` with
 `limit_exceeded`.
 
 **Failure isolation.** A root that fails (its process, its output, a bound) is recorded `failed`

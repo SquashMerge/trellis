@@ -312,6 +312,11 @@ fn a_nested_artifact_the_import_refuses_is_dropped_and_the_root_still_publishes(
 
 /// A daemon whose stub speaks rust-analyzer's driver protocol (#1419), with nested roots on.
 fn resident_world() -> World {
+    resident_world_of(checkout)
+}
+
+/// `resident_world` over the checkout `setup` writes.
+fn resident_world_of(setup: impl FnOnce(&Path)) -> World {
     let (name, value) = support::auto_intervals(FAST.0, FAST.1, FAST.2);
     let driver = support::stub_path().display().to_string();
     let env = [
@@ -322,7 +327,7 @@ fn resident_world() -> World {
         ("TRELLIS_TEST_RESIDENT_DRIVER", "rust"),
         ("TRELLIS_TEST_RA_DRIVER", driver.as_str()),
     ];
-    World::with_setup(&[], &env, checkout)
+    World::with_setup(&[], &env, setup)
 }
 
 fn root_log(world: &World) -> PathBuf {
@@ -602,4 +607,90 @@ fn a_retry_that_fails_before_its_submission_ends_the_run() {
     assert_eq!(record["state"], "failed", "{record}");
     assert!(record["finishedAt"].is_u64(), "{record}");
     assert_eq!(record["requestId"], Value::Null, "{record}");
+}
+
+/// `checkout` with the root package depending on `ws/` by path: the checkout root's analysis
+/// loads `ws`'s crate too.
+fn named(root: &Path) {
+    checkout(root);
+    fs::write(
+        root.join("Cargo.toml"),
+        package("root", "[dependencies]\nws = { path = \"ws\" }\n"),
+    )
+    .unwrap();
+}
+
+/// A manifest edit under a nested root that a `path` entry of the checkout root names is an
+/// input of the checkout root's server too: the server restarts and loads it, rather than
+/// emitting from stale Cargo metadata.
+#[test]
+fn a_manifest_edit_under_a_named_root_restarts_the_root_server() {
+    let world = resident_world_of(named);
+    opted_in(&world);
+    let ws = ws_artifact(&world, 2);
+    resident_mode(&world, &root_artifact(&world, 9), json!({}), &ws);
+    let manifest = format!("{}description = \"edited\"\n", package("ws", "")) + "[workspace]\n";
+    edit(&world, "ws/Cargo.toml", &manifest);
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(
+        record["resident"], "resident: full (inputs changed)",
+        "{record}"
+    );
+    assert!(coverage(&world).contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+/// The artifact bound counts the batch as written: the root package's copy of a nested
+/// document, which batch writing drops, is not charged, so a batch exactly at the bound
+/// passes.
+#[test]
+fn a_dropped_duplicate_is_not_charged_to_the_artifact_bound() {
+    let probe = world(&[], checkout);
+    let fixture = BatchFixture::from_published(&probe.index_db(), &probe.checkout.root).synthetic();
+    let main = DocSpec::new("src/main.rs")
+        .occurrence(&[0, 0, 1], &[], "pkg main().", 1)
+        .symbol("pkg main().", 17, &[]);
+    let strip = |index: &mut scip::types::Index| {
+        index.metadata.as_mut().unwrap().project_root = String::new()
+    };
+    let root_alone = edit_scip(
+        &fixture.scip_bytes("rust", std::slice::from_ref(&main)),
+        strip,
+    );
+    let copy = DocSpec::new("ws/src/lib.rs").occurrence(&[0, 0, 1], &[], "pkg copy().", 1);
+    let root_full = edit_scip(&fixture.scip_bytes("rust", &[main, copy]), strip);
+    // The nested document carries its symbol's information too: larger than the root's copy.
+    let ws_doc = DocSpec::new("src/lib.rs")
+        .occurrence(&[0, 7, 9], &[], "pkg ws().", 1)
+        .symbol("pkg ws().", 17, &[]);
+    let ws = edit_scip(&fixture.scip_bytes("rust", &[ws_doc]), strip);
+    let ws_rewritten = {
+        use protobuf::Message;
+        let mut index = scip::types::Index::parse_from_bytes(&ws).unwrap();
+        index.metadata = None.into();
+        index.documents[0].relative_path = "ws/src/lib.rs".into();
+        index.write_to_bytes().unwrap()
+    };
+    assert!(root_full.len() - root_alone.len() < ws_rewritten.len());
+    let bound = root_alone.len() + ws_rewritten.len();
+    drop(probe);
+
+    let limits = json!({"graceMs": 100, "artifactBytes": bound}).to_string();
+    let world = world(
+        &[("TRELLIS_TEST_PRODUCER_LIMITS", limits.as_str())],
+        checkout,
+    );
+    let root_path = world.stub_dir.path().join("root-full.scip");
+    fs::write(&root_path, &root_full).unwrap();
+    let ws_path = world.stub_dir.path().join("ws-large.scip");
+    fs::write(&ws_path, &ws).unwrap();
+    world.mode(json!({
+        "emit": root_path,
+        "nested": {"src/lib.rs": {"emit": ws_path}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    assert_eq!(record["roots"][0]["outcome"], "emitted", "{record}");
+    assert!(coverage(&world).contains(&("ws/src/lib.rs".into(), "complete".into())));
 }

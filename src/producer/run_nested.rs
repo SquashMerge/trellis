@@ -150,7 +150,7 @@ impl Run<'_> {
                 .and_then(|base| Self::base_nested(&base, store)),
             None => None,
         };
-        let so_far = fs::metadata(self.dir.join(ARTIFACT_PATH)).map_or(0, |meta| meta.len());
+        let so_far = self.root_bytes_kept()?;
         let start = produced.delta.is_some();
         let output = self.nested_phase(base.as_ref(), None, resident, start, so_far)?;
         if let (Some(delta), Some(output)) = (&mut produced.delta, &output) {
@@ -163,6 +163,35 @@ impl Run<'_> {
         }
         produced.nested = output;
         Ok(())
+    }
+
+    /// The bytes of the producer's own artifact that the batch keeps: its copies of planned
+    /// roots' documents are dropped when the batch is written, so they count toward nothing.
+    /// Read through the batch's bound, as batch writing reads it.
+    fn root_bytes_kept(&self) -> Result<u64> {
+        let path = self.dir.join(ARTIFACT_PATH);
+        let length = fs::metadata(&path).map_or(0, |meta| meta.len());
+        let owned = self
+            .nested
+            .as_ref()
+            .map(nested::Plan::nested_documents)
+            .unwrap_or_default();
+        if length == 0 || owned.is_empty() {
+            return Ok(length);
+        }
+        let artifact = batch::read_bounded(
+            &path,
+            crate::semantic_batch::BatchLimits::PRODUCTION.artifact_bytes,
+        )?;
+        let copies: BTreeSet<String> = batch::scan_artifact(&artifact)?
+            .documents
+            .intersection(&owned)
+            .cloned()
+            .collect();
+        if copies.is_empty() {
+            return Ok(artifact.len() as u64);
+        }
+        Ok(batch::without_documents(&artifact, &copies)?.len() as u64)
     }
 
     /// A delta that leaves the root workspace's server alone (#1636): when the root
