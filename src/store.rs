@@ -6504,7 +6504,7 @@ where
     Ok(output)
 }
 /// A semantic basis's lookup dependencies in ordinal order; a gap or duplicate ordinal is a
-/// typed corrupt child ordinal. Shared by the tuple reader and #1638's external-target check.
+/// typed corrupt child ordinal.
 pub(crate) fn semantic_lookup_dependencies(db: &Connection, basis_id: i64) -> Result<Vec<String>> {
     let mut stmt = db.prepare_cached(
         "SELECT ordinal,lookup_key FROM semantic_basis_lookup_dependencies WHERE basis_id=?1 ORDER BY ordinal",

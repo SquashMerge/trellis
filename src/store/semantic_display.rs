@@ -283,7 +283,9 @@ pub(super) struct SemanticCalls<'a> {
     /// #1638: documents whose selected tuple the full per-call reader has read and validated in
     /// this scan, and bases whose lookup dependencies the shortcut has validated.
     validated_documents: BTreeSet<(String, String)>,
-    validated_bases: BTreeSet<i64>,
+    /// #1638: (document, basis) pairs whose proofs the full per-call reader has decoded in this
+    /// scan. The shortcut decides a call only when every basis its proofs use is in here.
+    validated_bases: BTreeSet<(String, String, i64)>,
     locate: Locate<'a>,
 }
 
@@ -392,8 +394,9 @@ impl<'a> SemanticCalls<'a> {
     /// (`decode_semantic_call_binding`: join range, hash, kind, status and candidate IDs,
     /// resolution, declared target, candidates, dispatch, possible dispatch, provenance ID), and
     /// every proof gets the reader's checks: payload hash, evidence kind, basis language,
-    /// raw-proof link, freshness row (through the same payload projection) and, once per basis,
-    /// lookup dependencies (`semantic_lookup_dependencies`, ordinals checked). Corruption fails typed
+    /// raw-proof link and freshness row (through the same payload projection). A call whose
+    /// proofs use a basis the reader has not yet decoded for this document is first read by
+    /// [`Self::call`] too, so no basis is trusted before the reader accepts it. Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
     pub(super) fn certainly_external(
         &mut self,
@@ -420,10 +423,12 @@ impl<'a> SemanticCalls<'a> {
         // context) and the call's own proofs, with every check it has, ordinals included. A
         // document the reader rejects therefore fails here, before any omission.
         let key = (language.to_owned(), path.to_owned());
-        if !self.validated_documents.contains(&key) {
+        let read_by_reader = !self.validated_documents.contains(&key);
+        if read_by_reader {
             self.call(call)?;
             self.validated_documents.insert(key);
         }
+        let mut bases = BTreeSet::new();
         let db = self.db;
         let encoded = id_codec::encode_occ(&call.id)
             .context(SelectedIntegrity("invalid selected call ID".into()))?;
@@ -487,10 +492,7 @@ impl<'a> SemanticCalls<'a> {
                 // whatever its freshness, and never proven bound elsewhere. Only its absence is
                 // corruption, as for the reader.
                 projection.freshness(basis)?;
-                // The basis's lookup dependencies, with the reader's ordinal check, once per basis.
-                if self.validated_bases.insert(basis) {
-                    super::semantic_lookup_dependencies(db, basis)?;
-                }
+                bases.insert(basis);
             }
             // `select_binding` considers only this document's rows with a proof.
             if !(proven && binding.join.anchor.document == *call.document) {
@@ -506,6 +508,24 @@ impl<'a> SemanticCalls<'a> {
                 }
                 _ => external = false,
             }
+        }
+        drop(rows);
+        drop(statement);
+        // A proof basis the full reader has not decoded for this document yet: the reader reads
+        // this call first, decoding that basis (every column, its lookup dependencies with their
+        // ordinals, its freshness), so the shortcut never trusts a basis the reader has not
+        // accepted. A damaged basis fails there, before any omission.
+        let unread = bases.iter().any(|basis| {
+            !self
+                .validated_bases
+                .contains(&(language.to_owned(), path.to_owned(), *basis))
+        });
+        if unread && !read_by_reader {
+            self.call(call)?;
+        }
+        for basis in bases {
+            self.validated_bases
+                .insert((language.to_owned(), path.to_owned(), basis));
         }
         Ok(external && target.is_some())
     }

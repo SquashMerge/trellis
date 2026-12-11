@@ -3920,6 +3920,74 @@ pub(crate) mod explore_semantic_tests {
             );
         }
     }
+
+    /// #1638: a later call in a document whose proof uses a basis the full reader has not yet
+    /// decoded for that document is read by the reader before the shortcut decides it. Here the
+    /// document's second call is moved to a second basis whose producer hash is not text: the
+    /// first call is omitted by the shortcut, then the second fails the scan as typed corruption
+    /// (rebuild) before it is omitted.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_external_shortcut_reads_each_new_basis_through_the_reader() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                ("src/b_ext.rs", "fn B() { Target(); Target(); }\n"),
+            ],
+            &[
+                ("src/a_keep.rs", "defs/target.rs"),
+                (
+                    "src/b_ext.rs",
+                    "external:rust-analyzer cargo std 1.0.0 Target().",
+                ),
+            ],
+        );
+        {
+            let db = fixture.store.cache_write().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            db.execute_batch(concat!(
+                "CREATE TEMP TABLE second AS SELECT * FROM semantic_basis WHERE payload_id=",
+                "(SELECT payload_id FROM semantic_coverage WHERE path='src/b_ext.rs');",
+                "UPDATE second SET basis_id=(SELECT max(basis_id)+1 FROM semantic_basis),",
+                "producer_hash=x'00';",
+                "INSERT INTO semantic_basis SELECT * FROM second;",
+                "INSERT INTO semantic_coverage_freshness SELECT f.revision_id,f.tuple_id,",
+                "(SELECT basis_id FROM second),f.freshness FROM semantic_coverage_freshness f ",
+                "WHERE f.basis_id=(SELECT min(basis_id) FROM semantic_basis WHERE payload_id=",
+                "(SELECT payload_id FROM second));",
+                "UPDATE semantic_provenance SET basis_id=(SELECT basis_id FROM second) ",
+                "WHERE payload_id=(SELECT payload_id FROM second) AND ordinal=(SELECT max(ordinal) ",
+                "FROM semantic_provenance WHERE payload_id=(SELECT payload_id FROM second) ",
+                "AND evidence_kind='semanticReference');",
+                "DROP TABLE second;"
+            ))
+            .unwrap();
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        }
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        EvidenceResponse::take_incoming_external_fast_for_tests();
+        let error = read
+            .mcp_incoming_excluding_bound_elsewhere(
+                &root.syntax_id,
+                50,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                false,
+                &mut || Ok(()),
+            )
+            .err()
+            .expect("the second basis is read as an omission");
+        assert_eq!(
+            super::super::recovery_class(&error),
+            super::super::RecoveryClass::Rebuild,
+            "{error:#}"
+        );
+        // Only the document's first call, on the reader-checked basis, was left out by the
+        // shortcut; the call on the damaged basis never was.
+        assert_eq!(EvidenceResponse::take_incoming_external_fast_for_tests(), 1);
+    }
 }
 
 #[cfg(test)]
