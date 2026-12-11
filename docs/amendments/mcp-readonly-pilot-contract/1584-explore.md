@@ -39,7 +39,7 @@ Optional kind restricts the inventory, never prioritizes it. An explicit native 
 not wait for unrelated architecture. Missing unrestricted inventory is typed `building`,
 not false uniqueness. Selected-key errors are failures, not absence.
 
-*Proposed amendment: [#1584 Explore lookup failures](1584-explore-lookup-failures.md#lookup-failures).*
+*Proposed amendment: [#1639 Explore lookup failures](1639-explore-lookup-failures.md#lookup-failures).*
 
 | Kind | Literal selectors | Closed identity |
 |---|---|---|
@@ -89,7 +89,7 @@ sanitization and retryability, and has no success data. Its schema is the shared
 `Failure` of the architecture tools (as `trellis_rules_check` advertises it), with
 nullable `currentBasis` and `currentContentHash`.
 
-*Proposed amendment: [#1584 Explore lookup failure fields](1584-explore-lookup-failures.md#lookup-failures).*
+*Proposed amendment: [#1639 Explore lookup failure fields](1639-explore-lookup-failures.md#lookup-failures).*
 
 `Page={offset:UInt,nextOffset:UInt|null,total:UInt}`.
 `data={resolved:Candidate|null,candidates:Candidate[],sections:Section[],

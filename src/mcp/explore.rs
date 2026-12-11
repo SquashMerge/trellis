@@ -203,7 +203,7 @@ pub fn entry() -> Value {
     error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve one literal indexed target, then read sections without lookup chaining. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs with evidence metadata. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses report accepted kinds and may suggest exact targets; unsupported targets get guidance. See the Explore wire contract.",
+        "description":"Resolve one literal indexed target, then read sections without lookup chaining. Resolution is unranked. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs with evidence metadata. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses report accepted kinds and may suggest exact targets; unsupported targets get guidance. See the Explore wire contract.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

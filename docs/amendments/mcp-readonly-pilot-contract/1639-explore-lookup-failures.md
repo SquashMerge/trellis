@@ -1,8 +1,8 @@
-# Amendment (#1584): actionable Explore lookup failures
+# Amendment (#1639): actionable Explore lookup failures
 
-- **Issue:** [#1584](https://github.com/SquashMerge/trellis/issues/1584)
-- **Owner ruling:** Proposed follow-up to literal exploration; the lookup guidance and its wire fields are submitted for ratification.
-- **Date:** 2026-12-11
+- **Issue:** [#1639](https://github.com/SquashMerge/trellis/issues/1639)
+- **Owner ruling:** The owner approved building [#1639](https://github.com/SquashMerge/trellis/issues/1639) on 2026-12-10: make lookup failures actionable without changing literal resolution.
+- **Date:** 2026-12-10
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [#1584 session selection and input](1584-explore.md#session-selection-and-input), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
 
@@ -23,11 +23,12 @@ admission, index availability and basis failures retain their usual behavior.
   target is its authored name. Candidates can span kinds even when a kind was attempted.
   They do not resolve the miss, and `paths`, `limit`, and `offset` do not filter or page them.
 - Suggestions are best-effort over the admitted names only. Symbol probes use the
-  standalone find index, with at most 32 hits per distinct probe: the literal's leaf
-  after the last `::`, and its first and last trigrams, when the leaf can be represented
-  by the trigram index. File and layer names reuse the first 500 entries in their admitted
-  inventories. File similarity uses the path for a slash-containing literal and the
-  basename otherwise; symbol and layer similarity uses the leaf. Ranking uses
+  standalone find index's name matches only, with at most 32 hits per distinct probe:
+  the literal's leaf after the last `::` and trigrams from both halves and both ends,
+  when the leaf can be represented by the trigram index. File and layer similarity
+  considers the entire admitted inventories, skipping names outside the edit-length
+  window before computing distance. Files compare the path for slash-containing
+  literals and the basename otherwise; symbols and layers compare the leaf. Ranking uses
   ASCII-folded optimal string alignment distance (including adjacent transpositions),
   allowing one edit per three query characters, with a minimum of one and maximum of
   three. Ties use kind and target in byte order. Literals, compared names, or

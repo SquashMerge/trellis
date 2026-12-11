@@ -1009,7 +1009,7 @@ impl EvidenceResponse {
         let mut hits = BTreeSet::new();
         for probe in probes {
             check()?;
-            hits.extend(super::symbol_trigrams::w2_hits(
+            hits.extend(super::symbol_trigrams::w2_name_hits(
                 &self.db,
                 &selected.key,
                 probe,
