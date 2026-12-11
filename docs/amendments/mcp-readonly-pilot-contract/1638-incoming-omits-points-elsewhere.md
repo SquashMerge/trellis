@@ -24,6 +24,8 @@ In the 2026-12-10 hard benchmark (#1377), one lookup of the free function `path`
   apply to the filtered list: a page holds `limit` callers whenever that many remain, and a
   left-out caller never makes a page look truncated. The scan reads ranked rows one at a time
   after the deadline check and stops at the first kept caller beyond `limit`, as #724 says.
+  When few name matches are kept, it reads every match's binding; the call's deadline
+  bounds that work, and a scan that outlasts it fails `deadline_exceeded` (retryable).
   When no producer is selected for the searched language no caller has a binding, nothing is
   left out and the scan still reads at most `limit + 1` rows.
 - **Counts.** Data adds `pointsElsewhereOmitted:UInt` when at least one caller is left out
