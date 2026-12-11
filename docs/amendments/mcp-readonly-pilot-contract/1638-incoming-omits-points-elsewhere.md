@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08); it records the owner's explicit 2026-12-10 ruling on #1638 (revising #994 option B). Text cleared by Prime at 9fd5dee3 (PR #1642)
 - **Amends:** [Amendment (#994): incoming callers say what their binding says](../../mcp-readonly-pilot-contract.md#amendment-994-incoming-callers-say-what-their-binding-says)
 
-`toolVersion` is **59** (previously 55, [#1569](../rules/1569-nested-workspace-apps.md); open PRs hold 56–58),
+`toolVersion` is **58** (previously 57, [#1637](1637-site-coverage.md)),
 because the catalog changes.
 
 This revises the [#994 amendment](../../mcp-readonly-pilot-contract.md#amendment-994-incoming-callers-say-what-their-binding-says)'s
@@ -59,7 +59,7 @@ In the 2026-12-10 hard benchmark (#1377), one lookup of the free function `path`
 - **Catalog.** The `trellis_incoming_calls` input schema adds `includeElsewhere`, its full
   output schema adds the optional data property `pointsElsewhereOmitted`, and its
   description says what is left out and how to list it. Describe's `toolVersion` constant
-  becomes 59. Explore's catalog entry is unchanged (its sections are open objects).
+  becomes 58. Explore's catalog entry is unchanged (its sections are open objects).
 - **Unchanged.** The name admission rules, `match`, ranking, the #724 exclusion and
   `boundElsewhereOmitted`, each listed caller's `bindingMatch`, `compact`, warnings,
   `partial`, the summary text, every other tool, and every bound and MCP budget.

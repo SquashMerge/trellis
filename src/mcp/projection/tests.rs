@@ -139,7 +139,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 59);
+    assert_eq!(ready["data"]["toolVersion"], 58);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -251,24 +251,34 @@ for (const [name, output] of JSON.parse(readFileSync(0,'utf8'))) {
 const pin = {indexGeneration:'123e4567-e89b-42d3-a456-426614174000',indexRevision:2};
 const projection = {currentPin:pin,semanticBasisPin:{...pin,indexRevision:1},
   basisNativeRevisionId:'revision:v2:historical',semanticStatus:'olderBasis'};
+// #1645: a definition used once is written in place, so it is found by its JSON pointer.
+const at = (schema, pointer) => pointer.split('/').slice(1).reduce((node, key) => node[key], schema);
+const documents = '/oneOf/0/properties/data/properties/semanticDocuments/items';
 for (const name of ['trellis_outgoing_calls','trellis_incoming_calls']) {
-  const defs = catalog.find(tool => tool.name === name).outputSchema.$defs;
+  const schema = catalog.find(tool => tool.name === name).outputSchema;
+  const compile = pointer => ajv.compile({...at(schema, pointer), $defs:schema.$defs});
   const values = {
-    SemanticProjection:projection,
-    DocumentSemanticStatus:{producerId:'rust-analyzer',language:'rust',path:'src/lib.rs',projection}
+    '/$defs/SemanticProjection':projection,
+    [documents]:{producerId:'rust-analyzer',language:'rust',path:'src/lib.rs',projection}
   };
   for (const [definition,value] of Object.entries(values)) {
-    const validate = ajv.compile({$defs:defs,$ref:'#/$defs/' + definition});
+    const validate = compile(definition);
     if (!validate(value)) throw Error(name + ' valid ' + definition + ': ' + JSON.stringify(validate.errors));
     if (validate({...value,unknownProjectionField:true})) throw Error(name + ' accepted unknown ' + definition + ' field');
-    for (const field of defs[definition].required) {
+    for (const field of at(schema, definition).required) {
       const missing = {...value}; delete missing[field];
       if (validate(missing)) throw Error(name + ' accepted missing ' + definition + '.' + field);
     }
   }
-  const validateDocument = ajv.compile({$defs:defs,$ref:'#/$defs/DocumentSemanticStatus'});
-  if (validateDocument({...values.DocumentSemanticStatus,projection:{...projection,unknownProjectionField:true}})) {
+  const validateDocument = compile(documents);
+  if (validateDocument({...values[documents],projection:{...projection,unknownProjectionField:true}})) {
     throw Error(name + ' accepted unknown nested projection field');
+  }
+  // It fails for the nested field, not for a missing one.
+  const errors = validateDocument.errors;
+  if (!errors.some(error => error.instancePath === '/projection' && error.keyword === 'additionalProperties'
+      && error.params.additionalProperty === 'unknownProjectionField')) {
+    throw Error(name + ' rejected the nested projection for another reason: ' + JSON.stringify(errors));
   }
 }
 "#;
@@ -342,8 +352,13 @@ if (!validate(found)) throw Error('variant hit: ' + JSON.stringify(validate.erro
 const renamed = JSON.parse(JSON.stringify(found));
 renamed.data.symbols[0].kind = 'enumMember';
 if (validate(renamed)) throw Error('Kind accepted enumMember');
+// #1645: outgoing and incoming calls use Kind once, written in place.
+const inlined = ['trellis_outgoing_calls','trellis_incoming_calls'];
+const inlineKind = ['oneOf',1,'properties','data','properties','candidates','items','properties','kind'];
 for (const tool of catalog) {
-  const kind = tool.outputSchema.$defs?.Kind;
+  const kind = inlined.includes(tool.name)
+    ? inlineKind.reduce((node, key) => node[key], tool.outputSchema)
+    : tool.outputSchema.$defs?.Kind;
   if (kind && !kind.enum.includes('variant')) throw Error(tool.name + ': Kind lacks variant');
 }
 "#;
@@ -434,10 +449,9 @@ fn describe_names_why_semantic_tuples_are_partial() {
         described["data"]["languages"][1]["semantic"]["partialReasons"],
         json!({"nativeGaps":54,"nativeGapsOnly":53,"capped":2,"omitted":0,
             "capturedDiagnostics":0,"unrecorded":0,
-            "unsupportedOccurrences":{"macroInvocation":900,"attributeItem":40,
-                "macroDefinition":0,"other":0},
             "summary":"partial: 55 · native gaps 54, document cap 2"})
     );
+    // #1637: the occurrences are the row's `sites.opaqueSkips`, not repeated here.
     assert_eq!(
         described["data"]["languages"][0]["semantic"]["partialReasons"],
         Value::Null
@@ -447,6 +461,48 @@ fn describe_names_why_semantic_tuples_are_partial() {
         language_status(&[[0; 5]; 5], &tiers)[1]["semantic"]
             .get("partialReasons")
             .is_none()
+    );
+}
+
+/// #1637: every language row, in describe and in scope coverage, counts the language's
+/// measured calls by selected binding beside the opaque-construct skips.
+#[test]
+fn language_rows_carry_the_site_summary() {
+    use crate::model::{GapOccurrences, SiteSummary};
+    let mut tiers = rust_semantic("fresh", [355, 300, 55, 0, 0]);
+    tiers[1].sites = SiteSummary {
+        bound: 9000,
+        unresolved: 40,
+        no_evidence: 12,
+        opaque_skips: GapOccurrences {
+            macro_invocation: 900,
+            attribute_item: 40,
+            macro_definition: 3,
+            other: 1,
+        },
+    };
+    let expected = json!({"bound":9000,"unresolved":40,"noEvidence":12,
+        "opaqueSkips":{"macroInvocation":900,"attributeItem":40,"macroDefinition":3,"other":1}});
+    let zero = json!({"bound":0,"unresolved":0,"noEvidence":0,
+        "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}});
+    let scope = language_status(&[[0; 5]; 5], &tiers);
+    assert_eq!(scope[1]["semantic"]["sites"], expected);
+    assert_eq!(scope[0]["semantic"]["sites"], zero);
+    let described = describe(
+        &json!(1),
+        "project",
+        "ready",
+        None,
+        Some((
+            [[0; 5], [355, 300, 55, 0, 0], [0; 5], [0; 5], [0; 5]],
+            tiers,
+        )),
+        None,
+        false,
+    );
+    assert_eq!(
+        described["data"]["languages"][1]["semantic"]["sites"],
+        expected
     );
 }
 
@@ -481,7 +537,7 @@ fn describe_reports_the_imported_semantic_tier_per_language() {
         rust["semantic"],
         json!({"available":true,"producerId":"rust-analyzer","freshness":"fresh","note":null,
             "coverage":{"selected":355,"complete":300,"partial":55,"failed":0,"unselected":0},
-            "partialReasons":null,"reimport":null,"documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0}})
+            "partialReasons":null,"reimport":null,"documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},"sites":{"bound":0,"unresolved":0,"noEvidence":0,"opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}})
     );
     assert_eq!(
         fresh["data"]["languages"][0]["semantic"]["available"],

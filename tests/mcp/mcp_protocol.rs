@@ -969,12 +969,22 @@ fn exact_tool(v: &Value, code: Option<&str>, modern: bool, label: &str, home: &P
                 );
                 assert!(row["nativeCoverageTier"] == "syntax");
                 // #528: no import, so no language reports selected semantic evidence.
+                let mut semantic = row["semantic"].clone();
+                let sites = semantic.as_object_mut().unwrap().remove("sites").unwrap();
                 assert_eq!(
-                    row["semantic"],
+                    semantic,
                     json!({"available":false,"producerId":null,"freshness":"unavailable",
                         "coverage":{"selected":0,"complete":0,"partial":0,"failed":0,"unselected":0},
                         "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
                         "note":"no semantic producer published; showing syntax","partialReasons":null,"reimport":null})
+                );
+                // #1637: with no producer every measured call is `noEvidence`.
+                assert_eq!(sites["bound"], 0);
+                assert_eq!(sites["unresolved"], 0);
+                assert!(sites["noEvidence"].is_u64());
+                assert_eq!(
+                    sites["opaqueSkips"],
+                    json!({"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0})
                 );
             }
             let partial = languages
@@ -3742,11 +3752,14 @@ fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
         serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
     assert_eq!(catalog.as_array().unwrap().len(), 16);
     for entry in catalog.as_array().unwrap() {
-        let defs = &entry["outputSchema"]["$defs"];
-        // #864: one `Failure` per tool. An answering `workspace` requires `catchingUp` and
-        // excludes the unresolved `attemptedWorkspace` and `reason`; without a workspace there
-        // is no `catchingUp`.
-        let failure = &defs["Failure"];
+        // #864: one `Failure` per tool, the last root branch (written in place, #1645). An
+        // answering `workspace` requires `catchingUp` and excludes the unresolved
+        // `attemptedWorkspace` and `reason`; without a workspace there is no `catchingUp`.
+        let failure = entry["outputSchema"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
         assert_eq!(failure["if"], json!({"required":["workspace"]}));
         assert_eq!(failure["then"]["required"], json!(["catchingUp"]));
         let excluded = &failure["then"]["properties"]["error"]["properties"];
@@ -6262,8 +6275,12 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
         trellis::mcp::catalog::OutputSchemas::Full,
         Default::default(),
     );
-    let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
-        ["properties"]["code"]["enum"]
+    let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let codes = failure["properties"]["error"]["properties"]["code"]["enum"]
         .as_array()
         .unwrap()
         .clone();
@@ -7230,7 +7247,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 59,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 58,
             "{reply}"
         );
     }
@@ -8129,8 +8146,21 @@ async fn mcp_find_selected_snapshot_ranks_and_keeps_zero_hit_scope() {
                 "documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},
                 "note":"no semantic producer published; showing syntax","reimport":null}})
     };
+    // #1637: without a producer the site summaries bind nothing.
+    let mut scope = data["data"]["scopeCoverage"].clone();
+    for row in scope.as_array_mut().unwrap() {
+        let sites = row["semantic"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sites")
+            .unwrap();
+        assert_eq!(
+            (sites["bound"].as_u64(), sites["unresolved"].as_u64()),
+            (Some(0), Some(0))
+        );
+    }
     assert_eq!(
-        data["data"]["scopeCoverage"],
+        scope,
         json!([
             row("rust", [1, 1, 0, 0, 0]),
             row("python", [2, 0, 1, 1, 0]),

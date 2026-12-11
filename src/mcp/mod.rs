@@ -11,6 +11,7 @@ mod metrics;
 mod output_envelope;
 mod projection;
 mod readers;
+mod schema_form;
 pub mod search;
 pub mod session;
 pub mod show;
@@ -733,12 +734,14 @@ fn evidence_read(
             if cancelled() || runtime.mcp_clock_now() >= deadline {
                 anyhow::bail!("deadline_exceeded: MCP selected read deadline");
             }
+            // Only the pin is needed here: the head status, without the per-language semantic
+            // projection, which reads run inside the reported closure below (#1637).
             #[cfg(feature = "test-support")]
-            let status = response.status().inspect_err(|error| {
+            let status = response.status_head().inspect_err(|error| {
                 capture_evidence_error(evidence_error, id, "status", error);
             })?;
             #[cfg(not(feature = "test-support"))]
-            let status = response.status()?;
+            let status = response.status_head()?;
             let pin = status.revision;
             let mut envelope = match read(&runtime, &response, sampled, search_query.as_ref())
                 .map_err(|error| response.report_index_failure(error))
@@ -3278,8 +3281,10 @@ mod w1_error_tests {
             super::catalog::OutputSchemas::Full,
             Default::default(),
         );
-        let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
-            ["properties"]["code"]["enum"]
+        let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let codes = failure.last().unwrap()["properties"]["error"]["properties"]["code"]["enum"]
             .as_array()
             .unwrap();
         assert!(codes.iter().any(|item| item == code));
@@ -3302,8 +3307,10 @@ mod w1_error_tests {
             super::catalog::OutputSchemas::Full,
             Default::default(),
         );
-        let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
-            ["properties"]["code"]["enum"]
+        let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let codes = failure.last().unwrap()["properties"]["error"]["properties"]["code"]["enum"]
             .as_array()
             .unwrap();
         assert!(codes.iter().any(|item| item == code));

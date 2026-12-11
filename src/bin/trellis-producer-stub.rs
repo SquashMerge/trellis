@@ -23,6 +23,10 @@
 //!   exits; end of input exits 0, as every resident row must;
 //! - then one of `sleep` (forever), `abort`, or `exit` (code, default 0).
 //!
+//! `nested`, an object from a path to a mode object, stands in for a nested Cargo workspace
+//! root's run (#1636): when the working directory holds that path, the object's keys replace
+//! the mode's own, in batch and driver mode alike.
+//!
 //! With `--resident-driver <path> --driver-sha256 <hex>` the stub is a resident driver (#1417):
 //! it answers the NDJSON protocol of `src/producer/resident_use.rs`, re-reading its mode file's
 //! `driver` object for every request:
@@ -46,6 +50,10 @@
 //! new server (`reloadOnce`), and it answers an in-band cancel:
 //! - `hangUntilCancel`: file; it is created and the request waits for its cancel, which is
 //!   answered `cancelled` at the request's revision (`cancelRevision`: `null` for none).
+//!
+//! As the native drivers do, it keeps the revision of its last emission and answers a `delta`
+//! from any other revision `stateMismatch`, and it asks for a new server (`reload`) when a path
+//! of the request's step is one of `buildInputs`, before anything else (#1636).
 //!
 //! `--sleep-forever` is the descendant mode used by `tree`.
 //!
@@ -103,6 +111,7 @@ fn main() {
     }
     let mode: Value = mode_file
         .map(|path| serde_json::from_slice(&fs::read(path).expect("mode file")).expect("mode"))
+        .map(scoped)
         .unwrap_or_else(|| json!({}));
     let output = args
         .iter()
@@ -243,12 +252,31 @@ fn serve() -> ! {
     std::process::exit(0);
 }
 
+/// `mode` with the keys of each `nested` entry whose path the working directory holds.
+fn scoped(mut mode: Value) -> Value {
+    let Some(nested) = mode.get("nested").and_then(Value::as_object).cloned() else {
+        return mode;
+    };
+    let object = mode.as_object_mut().expect("mode object");
+    object.remove("nested");
+    for (path, entry) in nested {
+        if Path::new(&path).exists()
+            && let Some(entry) = entry.as_object()
+        {
+            for (key, value) in entry {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    mode
+}
+
 /// The `driver` object of the mode file, read now.
 fn driver_mode(mode_file: Option<&str>) -> Value {
     mode_file
         .and_then(|path| fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|mode| mode["driver"].clone())
+        .map(|mode| scoped(mode)["driver"].clone())
         .unwrap_or(Value::Null)
 }
 
@@ -307,6 +335,8 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
         .expect("server directory")
         .to_path_buf();
     let mut lines = std::io::stdin().lock().lines();
+    // A native driver's revision: that of its last emission.
+    let mut at: Option<String> = None;
     let log_line = |mode: &Value, line: &str| {
         if let Some(log) = mode["log"].as_str() {
             let mut file = fs::OpenOptions::new()
@@ -347,10 +377,27 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                         Value::Null if mode.get("cancelRevision").is_some() => Value::Null,
                         _ => request["revision"].clone(),
                     };
+                    at = revision.as_str().map(str::to_owned);
                     send(json!({"v": 1, "id": id, "type": "cancelled", "revision": revision}));
                     break;
                 }
             }
+            continue;
+        }
+        let step_paths = || {
+            ["changed", "added", "deleted", "others"]
+                .into_iter()
+                .flat_map(|key| request[key].as_array().cloned().unwrap_or_default())
+        };
+        if rust
+            && let Some(inputs) = mode["buildInputs"].as_array()
+            && step_paths().any(|path| inputs.contains(&path))
+        {
+            send(json!({"v": 1, "id": id, "type": "reload", "reason": "build input"}));
+            continue;
+        }
+        if rust && request["op"] == "delta" && request["from"].as_str() != at.as_deref() {
+            send(json!({"v": 1, "id": id, "type": "stateMismatch", "revision": at}));
             continue;
         }
         if let Some(marker) = mode["mismatchOnce"].as_str()
@@ -436,6 +483,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             };
             let mut reply = json!({"v": 1, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted});
             engine(&mut reply);
+            at = request["revision"].as_str().map(str::to_owned);
             send(reply);
         } else {
             let reason = (request["op"] == "delta").then(|| {
@@ -455,6 +503,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                 reply["reason"] = json!(reason);
             }
             engine(&mut reply);
+            at = request["revision"].as_str().map(str::to_owned);
             send(reply);
         }
     }

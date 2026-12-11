@@ -8971,7 +8971,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 59);
+    assert_eq!(describe["data"]["toolVersion"], 58);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -15066,6 +15066,34 @@ fn warning<'v>(envelope: &'v Value, code: &str) -> Option<&'v Value> {
         .find(|w| w["code"] == code)
 }
 
+/// #1637: stored site counts that bind more calls than the head measured fail a public MCP
+/// evidence call typed, and that call alone schedules the rebuild: the handler's pin read is
+/// the head status, so the projection runs inside the reported read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overcounted_sites_fail_an_mcp_read_typed_and_schedule_a_rebuild() {
+    let world = mixed_world();
+    publish_real_fixture(&world, JS_FIXTURE, &JS_FILES);
+    let mut mcp = McpSession::start(&world, 1637);
+    assert!(!mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
+    let db = rusqlite::Connection::open(&world.index_db).unwrap();
+    assert!(
+        db.execute(
+            "UPDATE document_versions SET call_count=0 WHERE language='javascript'",
+            []
+        )
+        .unwrap()
+            > 0
+    );
+    drop(db);
+    let found = mcp.call(
+        "trellis_find_symbols",
+        json!({"schemaVersion":1,"query":"caller"}),
+    );
+    assert_eq!(found["error"]["code"], "store_unavailable", "{found}");
+    assert!(mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
+    mcp.finish();
+}
+
 /// With rust-analyzer and scip-typescript both published, each language selects its own
 /// producer: status, the CLI query and symbols, MCP and the web sequence. An explicit
 /// producer still overrides and is validated.
@@ -15099,6 +15127,23 @@ async fn each_language_selects_its_own_published_producer() {
             assert_eq!(
                 row.internal + row.external + row.ambiguous + row.unresolved,
                 row.calls,
+                "{row:?}"
+            );
+            // #1637: the site summary partitions the same measured calls.
+            let sites = &row.sites;
+            assert_eq!(
+                sites.bound as usize,
+                row.internal + row.external + row.ambiguous,
+                "{row:?}"
+            );
+            assert_eq!(
+                (sites.bound + sites.unresolved + sites.no_evidence) as usize,
+                row.calls,
+                "{row:?}"
+            );
+            assert_eq!(
+                sites.unresolved + sites.no_evidence,
+                row.unresolved as u64,
                 "{row:?}"
             );
         }
@@ -15260,6 +15305,21 @@ async fn each_language_selects_its_own_published_producer() {
             .any(|c| c["targetId"] == json!(double)),
         "{incoming}"
     );
+    // #1637: every scope row reports the language's measured calls as status counts them.
+    let status = world.store.status().unwrap();
+    for row in incoming["data"]["scopeCoverage"].as_array().unwrap() {
+        let language = row["language"].as_str().unwrap();
+        let expected = status
+            .semantic_languages
+            .iter()
+            .find(|status| status.language == language)
+            .map_or(json!({"bound":0,"unresolved":0,"noEvidence":0,
+                "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}),
+                |status| serde_json::to_value(&status.sites).unwrap());
+        assert_eq!(row["semantic"]["sites"], expected, "{language}: {incoming}");
+    }
+    let rust = &incoming["data"]["scopeCoverage"][1]["semantic"]["sites"];
+    assert!(rust["bound"].as_u64().unwrap() > 0, "{incoming}");
     // An explicit producer outside the root's language leaves its calls syntax only (D8).
     let graph = mcp.call(
         "trellis_call_graph",
