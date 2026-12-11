@@ -427,6 +427,104 @@ async fn describe_lists_detected_and_authored_apps() {
     session.finish();
 }
 
+/// #1569, slice 3: a proved nested Cargo workspace is one more app in describe and in the
+/// rules check, with or without a rules file, and its files count under it in their implicit
+/// layer. A hidden layer that selects its manifest absorbs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn describe_and_check_list_a_nested_workspace_app() {
+    let mut files = files();
+    files.push((
+        "drivers/probe/Cargo.toml",
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    ));
+    files.push((
+        "drivers/probe/src/main.rs",
+        "mod io;\nfn main() { io::run(); }\n",
+    ));
+    files.push(("drivers/probe/src/io.rs", "pub fn run() {}\n"));
+    let expected = [
+        ("srv".to_owned(), "manifest".to_owned()),
+        ("admin".to_owned(), "manifest".to_owned()),
+        ("probe".to_owned(), "manifest".to_owned()),
+        ("web".to_owned(), "manifest".to_owned()),
+    ];
+    let checkout = Checkout::publish(&files, None, 15691).await;
+    let mut session = checkout.session();
+    let described = session.ask(
+        "trellis_workspace_describe",
+        json!({"schemaVersion":1}),
+        None,
+    );
+    let apps = &described["data"]["apps"];
+    assert_eq!(names(apps), expected, "{apps}");
+    let probe = &apps["items"][2];
+    assert_eq!(
+        (
+            &probe["kind"],
+            &probe["manifest"],
+            &probe["roots"],
+            &probe["entries"],
+            &probe["fileCount"]
+        ),
+        (
+            &json!("cargo"),
+            &json!("drivers/probe/Cargo.toml"),
+            &json!(["drivers/probe"]),
+            &json!(["probe"]),
+            &json!(2)
+        )
+    );
+    session.finish();
+
+    // A root pattern that matches into the nested root assigns nothing there.
+    let rules =
+        format!("{RULES}[layers.tools]\napp = \"srv\"\norder = 2\npaths = [\"drivers/**\"]\n");
+    let checkout = Checkout::publish(&files, Some(&rules), 15692).await;
+    let mut session = checkout.session();
+    let described = session.ask(
+        "trellis_workspace_describe",
+        json!({"schemaVersion":1}),
+        None,
+    );
+    assert_eq!(
+        names(&described["data"]["apps"]),
+        [
+            ("console".to_owned(), "override".to_owned()),
+            ("srv".to_owned(), "manifest".to_owned()),
+            ("probe".to_owned(), "manifest".to_owned()),
+            ("web".to_owned(), "manifest".to_owned()),
+        ]
+    );
+    let check = session.ask("trellis_rules_check", json!({"schemaVersion":1}), None);
+    let probe = check["data"]["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|app| app["name"] == "probe")
+        .cloned()
+        .unwrap();
+    assert_eq!(probe["manifest"], "drivers/probe/Cargo.toml");
+    assert_eq!(probe["counts"]["conforms"], 1, "{check}");
+    session.finish();
+
+    let hidden = format!(
+        "{RULES}[layers.tooling]\napp = \"srv\"\norder = 0\ndisplay = \"hidden\"\npaths = [\"drivers/**\"]\n"
+    );
+    let checkout = Checkout::publish(&files, Some(&hidden), 15693).await;
+    let mut session = checkout.session();
+    let described = session.ask(
+        "trellis_workspace_describe",
+        json!({"schemaVersion":1}),
+        None,
+    );
+    let absorbed: Vec<_> = names(&described["data"]["apps"])
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(absorbed, ["console", "srv", "web"]);
+    session.finish();
+}
+
 /// #909: describe's `languages` leave out an app's files in authored hidden layers (here Java
 /// and Python fixtures), which still count in its `fileCount`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

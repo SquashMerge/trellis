@@ -723,13 +723,15 @@ impl EvidenceResponse {
         );
         check()?;
         let (pin, stored) = self.rules_for_files(paths)?;
+        // #1569: which nested Cargo workspaces are apps, from the head's manifests alone.
+        let manifests = self.head_manifests(&mut *check)?;
         let facts: Vec<crate::rules::PathFacts> = paths
             .iter()
             .cloned()
             .zip(stored)
             .map(|(path, stored)| crate::rules::PathFacts { path, stored })
             .collect();
-        let mut payload = crate::rules::rules_for(config, &facts, check)?;
+        let mut payload = crate::rules::rules_for(config, &facts, &manifests, check)?;
         payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
         payload["indexRevision"] = serde_json::json!(pin.index_revision);
         Ok(payload)
@@ -943,7 +945,7 @@ impl EvidenceResponse {
             }
             (true, None) => Some(crate::rules::path_apps(
                 None,
-                &crate::rules::unruled_apps(core.app_candidates()?),
+                &crate::rules::unruled_apps(core.app_candidates()?, check)?,
                 &Default::default(),
                 &references,
                 check,
@@ -1063,7 +1065,7 @@ impl EvidenceResponse {
                 (base.apps().to_vec(), layers)
             }
             None => (
-                crate::rules::unruled_apps(core.app_candidates()?),
+                crate::rules::unruled_apps(core.app_candidates()?, check)?,
                 BTreeMap::new(),
             ),
         };
@@ -1156,26 +1158,34 @@ impl EvidenceResponse {
         named: &BTreeSet<usize>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        // Each kept row is one checked lookup in the assignment's shared index (#1569).
+        let mut keep = |rows: &mut Vec<serde_json::Value>,
+                        app: &dyn Fn(&serde_json::Value) -> Option<usize>|
+         -> Result<()> {
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in std::mem::take(rows) {
+                check()?;
+                if app(&row).is_some_and(|app| named.contains(&app)) {
+                    kept.push(row);
+                }
+            }
+            *rows = kept;
+            Ok(())
+        };
         for field in ["instances", "testOnly"] {
             let rows = payload[field]
                 .as_array_mut()
                 .context("store_unavailable: rule instances absent")?;
-            check()?;
-            rows.retain(|row| {
-                assignment
-                    .bucket(row)
-                    .is_some_and(|app| named.contains(&app))
-            });
+            keep(rows, &|row| assignment.bucket(row))?;
         }
         let unassigned = payload["unassigned"]
             .as_array_mut()
             .context("store_unavailable: unassigned catalog absent")?;
-        unassigned.retain(|identity| {
+        keep(unassigned, &|identity| {
             identity["path"]
                 .as_str()
                 .and_then(|path| assignment.file(path))
-                .is_some_and(|app| named.contains(&app))
-        });
+        })?;
         check()
     }
 
@@ -1273,7 +1283,7 @@ impl EvidenceResponse {
                     }
                     None => crate::rules::AppAssignment::new(
                         None,
-                        crate::rules::unruled_apps(&candidates),
+                        crate::rules::unruled_apps(&candidates, check)?,
                         &BTreeMap::new(),
                     ),
                 };
@@ -1353,7 +1363,7 @@ impl EvidenceResponse {
                 let candidates = crate::rules::app_candidates(&snapshot, check)?;
                 Some(crate::rules::path_apps(
                     None,
-                    &crate::rules::unruled_apps(&candidates),
+                    &crate::rules::unruled_apps(&candidates, check)?,
                     &Default::default(),
                     &references,
                     check,
