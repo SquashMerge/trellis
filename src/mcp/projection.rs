@@ -73,7 +73,8 @@ fn document_status(tier: &crate::store::LanguageTier) -> Value {
 /// selected imported evidence (#528). `nativeCoverageTier` and `coverage` describe the
 /// native syntax tuples; `semantic` separately reports the selected producer, its
 /// freshness and its tuple counts, with `available` true when it is selected, fresh and
-/// covers at least one document. Partial coverage of either stays visible.
+/// covers at least one document. Partial coverage of either stays visible. `sites` counts
+/// the language's measured calls by selected binding, with the opaque-construct skips (#1637).
 fn language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
     crate::semantic_evidence::LANGUAGE_ORDER
         .into_iter()
@@ -84,13 +85,14 @@ fn language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
             "semantic":{"available":tier.semantic(),"producerId":tier.producer_id,
                 "freshness":if tier.freshness.is_empty() {"unavailable"} else {tier.freshness},
                 "coverage":counts(&tier.counts),"note":tier.note,"reimport":tier.reimport,
-                "documentStatus":document_status(tier)}})
+                "documentStatus":document_status(tier),"sites":tier.sites}})
         })
         .collect()
 }
 
 /// Describe's `LanguageStatus` rows: each semantic block also says why its partial tuples
-/// are partial (#520), or `null` when none is.
+/// are partial (#520), or `null` when none is. Their unsupported occurrences are the row's
+/// `sites.opaqueSkips` (#1637), so the reasons leave them out.
 fn describe_language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
     let mut languages = language_status(rows, tiers);
     for (status, tier) in languages.iter_mut().zip(tiers) {
@@ -99,6 +101,10 @@ fn describe_language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
                 .as_ref()
                 .map_or(Value::Null, |summary| {
                     let mut reasons = json!(summary.partial_reasons);
+                    // #1637: the row's `sites.opaqueSkips` carries the occurrences.
+                    if let Some(reasons) = reasons.as_object_mut() {
+                        reasons.remove("unsupportedOccurrences");
+                    }
                     reasons["summary"] = json!(summary.summary);
                     reasons
                 });
