@@ -642,21 +642,34 @@ fn pending_note(pending: &LanguagePending) -> String {
 /// document rather than one per call.
 fn measured_calls(db: &Connection, key: &str) -> Result<BTreeMap<String, u64>> {
     let mut statement = db.prepare_cached(
-        "SELECT r.language,coalesce(sum(v.call_count),0) FROM revision_documents r
+        "SELECT r.language,total(v.call_count) FROM revision_documents r
          JOIN document_versions v ON v.vid=r.vid
          WHERE r.revision_id=?1 GROUP BY r.language ORDER BY r.language",
     )?;
     let rows = statement.query_map([key], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
     })?;
     let mut calls = BTreeMap::new();
     for row in rows {
-        let (language, count) = row?;
-        let count = u64::try_from(count)
-            .map_err(|_| SelectedIntegrity("invalid measured call count".into()))?;
-        calls.insert(language, count);
+        let (language, total) = row?;
+        calls.insert(language, stored_total(total)?);
     }
     Ok(calls)
+}
+
+/// A `total()` of stored nonnegative counts, each at most 2^53-1, as an exact count. SQLite's
+/// integer `sum()` fails with a plain SQL error on overflow, which is not typed corruption, so
+/// these sums use the floating `total()`: exact while it stays within 2^53-1, because every
+/// partial sum of nonnegative values is at most the total. A total beyond that, or a negative
+/// or fractional one, cannot come from valid counts, so it is selected-index corruption, typed
+/// and rebuilt, like any other count the read rejects (#1637).
+pub(super) fn stored_total(total: f64) -> Result<u64> {
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    if (0.0..=MAX_SAFE).contains(&total) && total.fract() == 0.0 {
+        Ok(total as u64)
+    } else {
+        Err(SelectedIntegrity("store_unavailable: semantic count total out of range".into()).into())
+    }
 }
 
 /// A payload's joined calls by outcome (#1637), as `[bound, unresolved]`: each call once,
@@ -728,11 +741,11 @@ impl SiteCounts {
 }
 
 /// The site counts summed over selected complete and partial tuples; `{path}` narrows them.
-const SITE_COUNTS: &str = "SELECT coalesce(sum(p.bound_calls),0),coalesce(sum(p.unresolved_calls),0),
-    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_invocation,rt.macro_invocation) END),0),
-    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.attribute_item,rt.attribute_item) END),0),
-    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_definition,rt.macro_definition) END),0),
-    coalesce(sum(CASE WHEN c.state='partial' THEN COALESCE(rp.other,rt.other) END),0)
+const SITE_COUNTS: &str = "SELECT total(p.bound_calls),total(p.unresolved_calls),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_invocation,rt.macro_invocation) END),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.attribute_item,rt.attribute_item) END),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_definition,rt.macro_definition) END),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.other,rt.other) END)
     FROM semantic_coverage c LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id
     LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=c.payload_id
     LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=c.tuple_id
@@ -744,7 +757,7 @@ fn read_site_counts(
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<SiteCounts> {
-    let row: [i64; 6] = db.prepare_cached(sql)?.query_row(values, |row| {
+    let row: [f64; 6] = db.prepare_cached(sql)?.query_row(values, |row| {
         Ok([
             row.get(0)?,
             row.get(1)?,
@@ -755,10 +768,8 @@ fn read_site_counts(
         ])
     })?;
     let mut counts = [0_u64; 6];
-    for (count, value) in counts.iter_mut().zip(row) {
-        *count = u64::try_from(value).map_err(|_| {
-            SelectedIntegrity("store_unavailable: invalid semantic site count".into())
-        })?;
+    for (count, total) in counts.iter_mut().zip(row) {
+        *count = stored_total(total)?;
     }
     Ok(SiteCounts {
         calls: [counts[0], counts[1]],
@@ -856,8 +867,8 @@ pub(super) fn coverage_summary(
                              AND COALESCE(rp.capped,rt.capped)=0 AND COALESCE(rp.omitted,rt.omitted)=0 AND COALESCE(rp.captured_diagnostics,rt.captured_diagnostics)=0),0),
                 coalesce(sum(COALESCE(rp.capped,rt.capped)),0), coalesce(sum(COALESCE(rp.omitted,rt.omitted)),0),
                 coalesce(sum(COALESCE(rp.captured_diagnostics,rt.captured_diagnostics)),0),
-                coalesce(sum(COALESCE(rp.macro_invocation,rt.macro_invocation)),0), coalesce(sum(COALESCE(rp.attribute_item,rt.attribute_item)),0),
-                coalesce(sum(COALESCE(rp.macro_definition,rt.macro_definition)),0), coalesce(sum(COALESCE(rp.other,rt.other)),0),
+                total(COALESCE(rp.macro_invocation,rt.macro_invocation)), total(COALESCE(rp.attribute_item,rt.attribute_item)),
+                total(COALESCE(rp.macro_definition,rt.macro_definition)), total(COALESCE(rp.other,rt.other)),
                 coalesce(sum(c.diagnostic='excluded_failed_by_producer'),0),
                 coalesce(sum(c.diagnostic='unmeasurable_source_anchor'),0),
                 coalesce(sum(c.diagnostic LIKE 'selected raw capture unavailable:%'),0)
@@ -883,8 +894,9 @@ pub(super) fn coverage_summary(
             "partial" => {
                 let documents =
                     |index| -> rusqlite::Result<usize> { Ok(row.get::<_, i64>(index)? as usize) };
+                // Floating totals, checked exact, so an overflowing sum is typed (#1637).
                 let occurrences =
-                    |index| -> rusqlite::Result<u64> { Ok(row.get::<_, i64>(index)? as u64) };
+                    |index| -> Result<u64> { stored_total(row.get::<_, f64>(index)?) };
                 summary.partial += count;
                 summary.partial_reasons = PartialReasons {
                     native_gaps: documents(3)?,
@@ -3430,6 +3442,85 @@ mod site_tests {
                 .unwrap_err()
                 .is::<SelectedIntegrity>()
         );
+    }
+
+    /// #1637: stored counts whose SQL sum would overflow a 64-bit integer, each within the
+    /// schema's bound, are typed selected corruption on every read that totals them, not a raw
+    /// SQL error that would skip the rebuild.
+    #[test]
+    fn overflowing_count_totals_fail_typed() {
+        const MAX: i64 = 9_007_199_254_740_991;
+        const ROWS: i64 = 1_025;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for row in 1..=ROWS {
+            let path = format!("f{row}.rs");
+            db.execute(
+                "INSERT INTO document_versions(vid,id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness,call_count) VALUES(?1,?2,'rust',?3,?4,?4,'native','1',0,x'',?4,?5)",
+                params![row, format!("v{row}"), path, "a".repeat(64), MAX],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO revision_documents VALUES('r','rust',?1,?2,1,NULL,NULL,1,1,'complete',NULL,?2,1)",
+                params![path, row],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES(?1,'p','1','rust',?2,'v',?3,0)",
+                params![row, path, MAX],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_coverage VALUES(?1,'r','p','1','rust',?2,1,1,'partial','unsupported_native_gap',?1)",
+                params![row, path],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(?1,NULL,?2,0,0,0,0,0,0)",
+                params![row, MAX],
+            )
+            .unwrap();
+        }
+        // SQLite's integer sum of these rows overflows.
+        for (table, column) in [
+            ("document_versions", "call_count"),
+            ("semantic_payloads", "bound_calls"),
+            ("semantic_coverage_reasons", "macro_invocation"),
+        ] {
+            assert!(
+                db.query_row(&format!("SELECT sum({column}) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .is_err(),
+                "{table}"
+            );
+        }
+        let typed = |error: anyhow::Error| {
+            assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+            assert!(error.to_string().contains("out of range"), "{error:#}");
+        };
+        typed(measured_calls(&db, "r").unwrap_err());
+        typed(language_site_counts(&db, "r", "p", "rust").unwrap_err());
+        typed(coverage_summary(&db, "r", "p", "rust").unwrap_err());
+        // One document's counts stay in range.
+        assert_eq!(
+            document_site_counts(&db, "r", "p", "rust", "f1.rs").unwrap(),
+            SiteCounts {
+                calls: [MAX as u64, 0],
+                skips: [MAX as u64, 0, 0, 0],
+            }
+        );
+        for (total, valid) in [
+            (0.0, true),
+            (9_007_199_254_740_991.0, true),
+            (-1.0, false),
+            (0.5, false),
+            (9_007_199_254_740_992.0, false),
+            (f64::INFINITY, false),
+        ] {
+            assert_eq!(stored_total(total).is_ok(), valid, "{total}");
+        }
     }
 
     /// #1637: measured calls sum the stored per-version counts of the revision's documents,

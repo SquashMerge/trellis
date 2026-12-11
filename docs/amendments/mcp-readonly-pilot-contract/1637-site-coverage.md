@@ -82,10 +82,14 @@ searched scope or the answer's items.
   with no pass over sources. The index schema is **53** (previously 52), so an older index is
   rebuilt, never migrated.
 - **Checked on read.** Stored counts are trusted as published (#261), but the read checks the
-  sums it already has: if `bound + unresolved` exceeds the measured calls, or a sum
-  overflows, the counts cannot partition the calls. That is selected-index corruption: the
+  sums it already has: if `bound + unresolved` exceeds the measured calls, or a total of
+  stored counts (including the partial tuples' skips) exceeds 2^53-1, the counts cannot
+  partition the calls. The totals are taken so that an overflow is this typed failure, not a
+  plain SQL error. That is selected-index corruption: the
   answer fails with the typed `store_unavailable` failure and a rebuild is scheduled, never
-  a success with numbers that do not partition.
+  a success with numbers that do not partition. Every MCP evidence read reaches that
+  failure inside its reported read: the pin it takes first is the head status, without the
+  per-language semantic projection.
 - **Bounds.** The 65,536-byte response cap and every page and frame-fit rule are unchanged;
   the field takes part in the fit like any other.
 

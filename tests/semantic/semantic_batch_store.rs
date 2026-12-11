@@ -15031,6 +15031,34 @@ fn warning<'v>(envelope: &'v Value, code: &str) -> Option<&'v Value> {
         .find(|w| w["code"] == code)
 }
 
+/// #1637: stored site counts that bind more calls than the head measured fail a public MCP
+/// evidence call typed, and that call alone schedules the rebuild: the handler's pin read is
+/// the head status, so the projection runs inside the reported read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overcounted_sites_fail_an_mcp_read_typed_and_schedule_a_rebuild() {
+    let world = mixed_world();
+    publish_real_fixture(&world, JS_FIXTURE, &JS_FILES);
+    let mut mcp = McpSession::start(&world, 1637);
+    assert!(!mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
+    let db = rusqlite::Connection::open(&world.index_db).unwrap();
+    assert!(
+        db.execute(
+            "UPDATE document_versions SET call_count=0 WHERE language='javascript'",
+            []
+        )
+        .unwrap()
+            > 0
+    );
+    drop(db);
+    let found = mcp.call(
+        "trellis_find_symbols",
+        json!({"schemaVersion":1,"query":"caller"}),
+    );
+    assert_eq!(found["error"]["code"], "store_unavailable", "{found}");
+    assert!(mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
+    mcp.finish();
+}
+
 /// With rust-analyzer and scip-typescript both published, each language selects its own
 /// producer: status, the CLI query and symbols, MCP and the web sequence. An explicit
 /// producer still overrides and is validated.
