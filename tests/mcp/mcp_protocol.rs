@@ -3742,11 +3742,14 @@ fn catalog_rejects_contradictory_unresolved_and_resolved_failures() {
         serde_json::from_str(include_str!("../fixtures/mcp/catalog.json")).unwrap();
     assert_eq!(catalog.as_array().unwrap().len(), 16);
     for entry in catalog.as_array().unwrap() {
-        let defs = &entry["outputSchema"]["$defs"];
-        // #864: one `Failure` per tool. An answering `workspace` requires `catchingUp` and
-        // excludes the unresolved `attemptedWorkspace` and `reason`; without a workspace there
-        // is no `catchingUp`.
-        let failure = &defs["Failure"];
+        // #864: one `Failure` per tool, the last root branch (written in place, #1645). An
+        // answering `workspace` requires `catchingUp` and excludes the unresolved
+        // `attemptedWorkspace` and `reason`; without a workspace there is no `catchingUp`.
+        let failure = entry["outputSchema"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
         assert_eq!(failure["if"], json!({"required":["workspace"]}));
         assert_eq!(failure["then"]["required"], json!(["catchingUp"]));
         let excluded = &failure["then"]["properties"]["error"]["properties"];
@@ -6262,8 +6265,12 @@ async fn describe_retries_direct_sqlite_contention_on_fresh_selected_snapshot() 
         trellis::mcp::catalog::OutputSchemas::Full,
         Default::default(),
     );
-    let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
-        ["properties"]["code"]["enum"]
+    let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let codes = failure["properties"]["error"]["properties"]["code"]["enum"]
         .as_array()
         .unwrap()
         .clone();
@@ -7230,7 +7237,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 55,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 56,
             "{reply}"
         );
     }

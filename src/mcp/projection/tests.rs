@@ -139,7 +139,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 55);
+    assert_eq!(ready["data"]["toolVersion"], 56);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -251,24 +251,34 @@ for (const [name, output] of JSON.parse(readFileSync(0,'utf8'))) {
 const pin = {indexGeneration:'123e4567-e89b-42d3-a456-426614174000',indexRevision:2};
 const projection = {currentPin:pin,semanticBasisPin:{...pin,indexRevision:1},
   basisNativeRevisionId:'revision:v2:historical',semanticStatus:'olderBasis'};
+// #1645: a definition used once is written in place, so it is found by its JSON pointer.
+const at = (schema, pointer) => pointer.split('/').slice(1).reduce((node, key) => node[key], schema);
+const documents = '/oneOf/0/properties/data/properties/semanticDocuments/items';
 for (const name of ['trellis_outgoing_calls','trellis_incoming_calls']) {
-  const defs = catalog.find(tool => tool.name === name).outputSchema.$defs;
+  const schema = catalog.find(tool => tool.name === name).outputSchema;
+  const compile = pointer => ajv.compile({...at(schema, pointer), $defs:schema.$defs});
   const values = {
-    SemanticProjection:projection,
-    DocumentSemanticStatus:{producerId:'rust-analyzer',language:'rust',path:'src/lib.rs',projection}
+    '/$defs/SemanticProjection':projection,
+    [documents]:{producerId:'rust-analyzer',language:'rust',path:'src/lib.rs',projection}
   };
   for (const [definition,value] of Object.entries(values)) {
-    const validate = ajv.compile({$defs:defs,$ref:'#/$defs/' + definition});
+    const validate = compile(definition);
     if (!validate(value)) throw Error(name + ' valid ' + definition + ': ' + JSON.stringify(validate.errors));
     if (validate({...value,unknownProjectionField:true})) throw Error(name + ' accepted unknown ' + definition + ' field');
-    for (const field of defs[definition].required) {
+    for (const field of at(schema, definition).required) {
       const missing = {...value}; delete missing[field];
       if (validate(missing)) throw Error(name + ' accepted missing ' + definition + '.' + field);
     }
   }
-  const validateDocument = ajv.compile({$defs:defs,$ref:'#/$defs/DocumentSemanticStatus'});
-  if (validateDocument({...values.DocumentSemanticStatus,projection:{...projection,unknownProjectionField:true}})) {
+  const validateDocument = compile(documents);
+  if (validateDocument({...values[documents],projection:{...projection,unknownProjectionField:true}})) {
     throw Error(name + ' accepted unknown nested projection field');
+  }
+  // It fails for the nested field, not for a missing one.
+  const errors = validateDocument.errors;
+  if (!errors.some(error => error.instancePath === '/projection' && error.keyword === 'additionalProperties'
+      && error.params.additionalProperty === 'unknownProjectionField')) {
+    throw Error(name + ' rejected the nested projection for another reason: ' + JSON.stringify(errors));
   }
 }
 "#;
@@ -342,8 +352,13 @@ if (!validate(found)) throw Error('variant hit: ' + JSON.stringify(validate.erro
 const renamed = JSON.parse(JSON.stringify(found));
 renamed.data.symbols[0].kind = 'enumMember';
 if (validate(renamed)) throw Error('Kind accepted enumMember');
+// #1645: outgoing and incoming calls use Kind once, written in place.
+const inlined = ['trellis_outgoing_calls','trellis_incoming_calls'];
+const inlineKind = ['oneOf',1,'properties','data','properties','candidates','items','properties','kind'];
 for (const tool of catalog) {
-  const kind = tool.outputSchema.$defs?.Kind;
+  const kind = inlined.includes(tool.name)
+    ? inlineKind.reduce((node, key) => node[key], tool.outputSchema)
+    : tool.outputSchema.$defs?.Kind;
   if (kind && !kind.enum.includes('variant')) throw Error(tool.name + ': Kind lacks variant');
 }
 "#;
