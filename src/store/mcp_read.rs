@@ -3720,6 +3720,78 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(all.relation.bound_elsewhere_omitted, 4);
         assert_eq!(all.bound_elsewhere_omitted(3, 1), 4);
     }
+
+    /// #1638: the external-target shortcut keeps the per-call reader's typed corruption
+    /// checks. A damaged stored scheme or a proof whose raw-proof link is broken fails the
+    /// default scan as `SelectedIntegrity`, from the shortcut itself (the test-support re-read
+    /// never runs), instead of becoming an omitted caller.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_external_shortcut_rejects_corrupt_rows_typed() {
+        for (fault, corrupt) in [
+            (
+                "bad scheme",
+                "UPDATE semantic_call_bindings SET declared_external_scheme='bogus' WHERE declared_kind='external'",
+            ),
+            (
+                "missing raw-proof link",
+                "UPDATE semantic_provenance SET capture_id=987654 WHERE (payload_id,ordinal) IN (SELECT payload_id,provenance_ordinal FROM semantic_call_bindings WHERE declared_kind='external')",
+            ),
+        ] {
+            let fixture = PublishedFixture::new(
+                &[
+                    ("defs/target.rs", "fn Target() {}\n"),
+                    ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                    ("src/b_ext.rs", "fn B() { Target(); }\n"),
+                ],
+                &[
+                    ("src/a_keep.rs", "defs/target.rs"),
+                    (
+                        "src/b_ext.rs",
+                        "external:rust-analyzer cargo std 1.0.0 Target().",
+                    ),
+                ],
+            );
+            {
+                let db = fixture.store.cache_write().unwrap();
+                // On-disk damage: the schema's checks and keys would refuse to write it.
+                db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+                db.pragma_update(None, "ignore_check_constraints", "ON")
+                    .unwrap();
+                assert!(db.execute(corrupt, []).unwrap() >= 1, "{fault}");
+                db.pragma_update(None, "ignore_check_constraints", "OFF")
+                    .unwrap();
+                db.pragma_update(None, "foreign_keys", "ON").unwrap();
+            }
+            let read = fixture.store.evidence_response().unwrap();
+            let root = fixture.declaration("defs/target.rs", "Target");
+            EvidenceResponse::take_incoming_external_fast_for_tests();
+            let error = read
+                .mcp_incoming_excluding_bound_elsewhere(
+                    &root.syntax_id,
+                    50,
+                    Some(fixture.pin),
+                    Some(PRODUCER),
+                    false,
+                    &mut || Ok(()),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{fault}: corruption read as an omission"));
+            assert!(
+                error.downcast_ref::<SelectedIntegrity>().is_some(),
+                "{fault}: {error:#}"
+            );
+            assert!(
+                error.to_string().contains("incompatible_index"),
+                "{fault}: {error:#}"
+            );
+            assert_eq!(
+                EvidenceResponse::take_incoming_external_fast_for_tests(),
+                0,
+                "{fault}: the shortcut itself must reject the row"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

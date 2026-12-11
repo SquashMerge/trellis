@@ -37,7 +37,9 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch`:
   `pointsElsewhereOmitted`, and `bindingMatches.pointsElsewhere` counts them too. The
   count covers only the callers scanned for this page: on a truncated page, a missing
   `pointsElsewhereOmitted` does not mean no caller was left out.
-- `bindingMatches` counts the listed callers per tag.
+- With `includeElsewhere:true`, `bindingMatches` counts the listed callers per tag, and the
+  four counters sum to the number listed. Without it, `boundHere`, `pointsHere` and
+  `noTarget` sum to the number listed, and `pointsElsewhere` counts the left-out callers.
 - `boundElsewhereOmitted` counts callers left out because a fresh binding proves they call
   another declaration with the same name.
 - Only `boundHere` is proof. Treat `pointsHere`, `pointsElsewhere` and `noTarget` callers

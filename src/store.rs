@@ -6686,6 +6686,93 @@ struct ReadAs<'a> {
     freshness: &'a BTreeMap<i64, crate::semantic_records::Freshness>,
 }
 
+/// The stored fields a provenance row's raw-proof link is checked against: the tuple's
+/// document and producer, the reading source set, and the row's basis.
+pub(crate) struct RawProofContext<'a> {
+    pub language: &'a str,
+    pub path: &'a str,
+    pub producer_id: &'a str,
+    pub source_set: &'a str,
+    pub basis_revision: &'a str,
+    pub artifact_hash: &'a str,
+}
+
+/// A provenance row's `derived_from`, from its capture, derived proof ID and its raw proof's
+/// record kind and fact digest (`row`). Any other shape, or a raw proof bound elsewhere, is a
+/// typed corrupt link. Shared by the tuple reader and #1638's external-target check.
+pub(crate) fn semantic_derived_from(
+    db: &Connection,
+    trusted_admitted_raw: bool,
+    row: (Option<i64>, Option<String>, Option<String>, Option<Vec<u8>>),
+    context: &RawProofContext<'_>,
+) -> Result<Option<crate::semantic_records::DerivedFrom>> {
+    use crate::semantic_records as sem;
+    let (capture_id, derived, record_kind, fact_digest) = row;
+    let fact_digest = fact_digest
+        .map(|digest| id_codec::decode_digest(&digest))
+        .transpose()?;
+    // A derived row's record kind and fact digest are its raw proof's (#1248 PR 2): a
+    // missing proof leaves them NULL and fails as a corrupt raw proof link below.
+    Ok(match (capture_id, derived, record_kind, fact_digest) {
+        (None, None, None, None) => None,
+        (Some(_), Some(proof), Some(kind), Some(digest)) if trusted_admitted_raw => {
+            Some(sem::DerivedFrom {
+                provenance_id: proof,
+                record_kind: semantic_enum(kind)?,
+                fact_digest: digest,
+            })
+        }
+        (Some(capture), Some(proof), Some(kind), Some(digest)) => {
+            // Reads trust the raw proof rows admission validated and published (#261):
+            // the envelope bytes are not stored (#1248 PR 3), so this checks only the
+            // row's binding to its capture and the proof ID it commits to. A missing
+            // proof fails typed.
+            type RawRow = (String, String, String, String, String, String);
+            let raw: Option<RawRow> = db.query_row(
+                "SELECT d.language,d.path,c.producer_id,c.source_set_id,c.captured_revision,c.artifact_hash FROM semantic_raw_proofs p JOIN semantic_raw_proof_documents d ON d.document_id=p.document_id JOIN semantic_raw_captures c ON c.capture_id=p.capture_id WHERE p.capture_id=?1 AND p.proof_id=?2",
+                params![capture, id_codec::encode_digest(&proof)],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+            ).optional()?;
+            let (
+                stored_language,
+                stored_path,
+                stored_producer,
+                stored_source_set,
+                stored_revision,
+                stored_artifact,
+            ) = raw.context(SelectedIntegrity(
+                "incompatible_index: missing raw proof".into(),
+            ))?;
+            // The record kind and fact digest are this row's own, read by the join above.
+            selected_ensure!(
+                stored_language == context.language
+                    && stored_path == context.path
+                    && stored_producer == context.producer_id
+                    && stored_source_set == context.source_set
+                    && stored_revision == context.basis_revision
+                    && stored_artifact == context.artifact_hash
+                    && crate::native_ids::digest(
+                        b"trellis.capture-proof.v1\0",
+                        &crate::native_ids::canonical(
+                            &serde_json::json!({"producerId":stored_producer,"artifactHash":stored_artifact,"sourceSetId":stored_source_set,"sourceRevision":stored_revision,"language":stored_language,"relativePath":stored_path,"factDigest":digest})
+                        )
+                    ) == proof,
+                "incompatible_index: corrupt raw proof binding"
+            );
+            Some(sem::DerivedFrom {
+                provenance_id: proof,
+                record_kind: semantic_enum(kind)?,
+                fact_digest: digest,
+            })
+        }
+        _ => {
+            return Err(
+                SelectedIntegrity("incompatible_index: corrupt raw proof link".into()).into(),
+            );
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_semantic_tuple_with_reasons(
     db: &Connection,
@@ -6831,70 +6918,19 @@ fn read_semantic_tuple_with_reasons(
                 id_codec::decode_digest(&content_hash.context(SelectedIntegrity(
                     "incompatible_index: semantic payload without its content hash".into(),
                 ))?)?;
-            let fact_digest = fact_digest
-                .map(|digest| id_codec::decode_digest(&digest))
-                .transpose()?;
-            // A derived row's record kind and fact digest are its raw proof's (#1248 PR 2): a
-            // missing proof leaves them NULL and fails as a corrupt raw proof link below.
-            let derived_from = match (capture_id, derived, record_kind, fact_digest) {
-                (None, None, None, None) => None,
-                (Some(_), Some(proof), Some(kind), Some(digest)) if trusted_admitted_raw => {
-                    Some(sem::DerivedFrom {
-                        provenance_id: proof,
-                        record_kind: semantic_enum(kind)?,
-                        fact_digest: digest,
-                    })
-                }
-                (Some(capture), Some(proof), Some(kind), Some(digest)) => {
-                    // Reads trust the raw proof rows admission validated and published (#261):
-                    // the envelope bytes are not stored (#1248 PR 3), so this checks only the
-                    // row's binding to its capture and the proof ID it commits to. A missing
-                    // proof fails typed.
-                    type RawRow = (String, String, String, String, String, String);
-                    let raw: Option<RawRow> = db.query_row(
-                        "SELECT d.language,d.path,c.producer_id,c.source_set_id,c.captured_revision,c.artifact_hash FROM semantic_raw_proofs p JOIN semantic_raw_proof_documents d ON d.document_id=p.document_id JOIN semantic_raw_captures c ON c.capture_id=p.capture_id WHERE p.capture_id=?1 AND p.proof_id=?2",
-                        params![capture, id_codec::encode_digest(&proof)],
-                        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
-                    ).optional()?;
-                    let (
-                        stored_language,
-                        stored_path,
-                        stored_producer,
-                        stored_source_set,
-                        stored_revision,
-                        stored_artifact,
-                    ) = raw.context(SelectedIntegrity(
-                        "incompatible_index: missing raw proof".into(),
-                    ))?;
-                    // The record kind and fact digest are this row's own, read by the join above.
-                    selected_ensure!(
-                        stored_language == language
-                            && stored_path == path
-                            && stored_producer == producer_id
-                            && stored_source_set == source_set
-                            && stored_revision == basis_revision
-                            && stored_artifact == artifact_hash
-                            && crate::native_ids::digest(
-                                b"trellis.capture-proof.v1\0",
-                                &crate::native_ids::canonical(
-                                    &serde_json::json!({"producerId":stored_producer,"artifactHash":stored_artifact,"sourceSetId":stored_source_set,"sourceRevision":stored_revision,"language":stored_language,"relativePath":stored_path,"factDigest":digest})
-                                )
-                            ) == proof,
-                        "incompatible_index: corrupt raw proof binding"
-                    );
-                    Some(sem::DerivedFrom {
-                        provenance_id: proof,
-                        record_kind: semantic_enum(kind)?,
-                        fact_digest: digest,
-                    })
-                }
-                _ => {
-                    return Err(SelectedIntegrity(
-                        "incompatible_index: corrupt raw proof link".into(),
-                    )
-                    .into());
-                }
-            };
+            let derived_from = semantic_derived_from(
+                db,
+                trusted_admitted_raw,
+                (capture_id, derived, record_kind, fact_digest),
+                &RawProofContext {
+                    language: &language,
+                    path: &path,
+                    producer_id: &producer_id,
+                    source_set: &source_set,
+                    basis_revision: &basis_revision,
+                    artifact_hash: &artifact_hash,
+                },
+            )?;
             let lookup_dependencies =
                 semantic_ordered_rows::<String>(&mut lookup_dependencies_stmt, &[&basis_id])?;
             result.provenance.push(sem::Provenance {

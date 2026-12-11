@@ -33,10 +33,11 @@ In the 2026-12-10 hard benchmark (#1377), one lookup of the free function `path`
   ranked callers as `boundElsewhereOmitted`: all of them when the scan reached the end,
   otherwise those ranked before the first kept caller beyond `limit`. So it is exact when
   `truncated` is false and a lower bound otherwise.
-  `bindingMatches` keeps its four counters. `boundHere`, `pointsHere` and `noTarget` count
-  the listed callers, and their sum is `callers.length`. `pointsElsewhere` counts the
-  listed `pointsElsewhere` callers with the opt-in, and equals `pointsElsewhereOmitted` (or
-  0) without it.
+  `bindingMatches` keeps its four counters. `boundHere`, `pointsHere` and `noTarget` always
+  count listed callers. By default `pointsElsewhere` equals `pointsElsewhereOmitted` (or 0)
+  and no listed caller is `pointsElsewhere`, so the other three sum to `callers.length`.
+  With the opt-in, `pointsElsewhere` counts the listed `pointsElsewhere` callers, and all
+  four sum to `callers.length`, as in #994.
 - **Opt-in.** The input adds optional `includeElsewhere:boolean` (default false; a
   non-boolean is `invalid_request`). `includeElsewhere:true` restores the #994 listing
   exactly: every caller the #724 exclusion keeps is listed and labelled, and
