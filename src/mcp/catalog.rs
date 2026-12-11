@@ -72,13 +72,27 @@ pub fn authored() -> Vec<Value> {
 }
 /// The full catalog: `authored()` with each output schema in its published form.
 pub fn entries() -> Vec<Value> {
-    authored().into_iter().map(published).collect()
+    let catalog = published();
+    catalog[..catalog.len() - 1].to_vec()
 }
-/// Each output definition inlined wherever that makes the schema smaller (#1645). Input
-/// schemas, which clients convert for models, stay as written.
-fn published(mut entry: Value) -> Value {
-    super::schema_form::inline_definitions(&mut entry["outputSchema"]);
-    entry
+/// How many times this process built `published()`: at most once (#1645).
+#[cfg(test)]
+static PUBLICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `authored()` and then `trellis_explore`, with each output definition inlined wherever that
+/// makes the schema smaller (#1645). Input schemas, which clients convert for models, stay as
+/// written. Inlining is deterministic, so each process does it once, on first use.
+fn published() -> &'static [Value] {
+    static PUBLISHED: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    PUBLISHED.get_or_init(|| {
+        #[cfg(test)]
+        PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut entries = authored();
+        entries.push(super::explore::entry());
+        for entry in &mut entries {
+            super::schema_form::inline_definitions(&mut entry["outputSchema"]);
+        }
+        entries
+    })
 }
 /// The server's version is always the binary's package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -105,22 +119,26 @@ pub enum OutputSchemas {
     /// Full, closed schemas for the selected tools: `trellis mcp --full-output-schemas`.
     Full,
 }
-/// The selected catalog as `tools/list` advertises it. Only `Full` pays for inlining (#1645):
-/// an envelope reads the schema as written, which validates exactly the same.
+/// The selected catalog as `tools/list` advertises it. Full schemas come from the inlined
+/// catalog built once per process (#1645); an envelope reads the schema as written, which
+/// validates exactly the same, so the default path never inlines.
 pub fn advertised(schemas: OutputSchemas, tools: ToolSet) -> Vec<Value> {
+    let allowed = |entry: &Value| tools.allows(entry["name"].as_str().expect("tool name"));
+    if schemas == OutputSchemas::Full {
+        return published()
+            .iter()
+            .filter(|entry| allowed(entry))
+            .cloned()
+            .collect();
+    }
     let mut entries = if matches!(tools, ToolSet::Explore) {
         vec![super::explore::entry()]
     } else {
         authored()
     };
-    entries.retain(|entry| tools.allows(entry["name"].as_str().expect("tool name")));
-    match schemas {
-        OutputSchemas::Envelope => {
-            for entry in &mut entries {
-                entry["outputSchema"] = super::output_envelope::envelope(&entry["outputSchema"]);
-            }
-        }
-        OutputSchemas::Full => entries = entries.into_iter().map(published).collect(),
+    entries.retain(allowed);
+    for entry in &mut entries {
+        entry["outputSchema"] = super::output_envelope::envelope(&entry["outputSchema"]);
     }
     entries
 }
@@ -461,6 +479,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+    /// #1645: the full schemas are inlined once per process, however many full listings and
+    /// MCP identity checks ask for them.
+    #[test]
+    fn full_schemas_are_inlined_once_per_process() {
+        for tools in [
+            ToolSet::All,
+            ToolSet::Default,
+            ToolSet::Explore,
+            ToolSet::All,
+        ] {
+            for modern in [false, true] {
+                list(modern, OutputSchemas::Full, tools);
+            }
+        }
+        crate::daemon::protocol::mcp_identity();
+        entries();
+        assert_eq!(PUBLICATIONS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
     /// The architecture tools' output definitions are exactly what their root reaches (#785),
     /// so a field never costs frame bytes for a definition nothing uses.
