@@ -3,7 +3,7 @@
 - **Issue:** [#1638](https://github.com/SquashMerge/trellis/issues/1638)
 - **Owner ruling:** `trellis_incoming_calls` omits name-matched callers whose binding names a different declaration (`pointsElsewhere`) by default and keeps only their count; this revises the #994 ruling (option B, 2026-11-26: label every name-matched caller and remove none) ([#1638](https://github.com/SquashMerge/trellis/issues/1638), owner, 2026-12-10)
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification under the supervisor's delegation; it matches the owner's explicit 2026-12-10 ruling on #1638
+- **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08); it records the owner's explicit 2026-12-10 ruling on #1638 (revising #994 option B). Text cleared by Prime at 9fd5dee3 (PR #1642)
 - **Amends:** [Amendment (#994): incoming callers say what their binding says](../../mcp-readonly-pilot-contract.md#amendment-994-incoming-callers-say-what-their-binding-says)
 
 `toolVersion` is **59** (previously 55, [#1569](../rules/1569-nested-workspace-apps.md); open PRs hold 56–58),
