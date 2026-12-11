@@ -142,6 +142,102 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
 }
 
 #[test]
+fn declaration_grouping_skips_local_and_field_initializers() {
+    use serde_json::json;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "src/db.ts", "export function query() {}\n");
+    write(
+        root.path(),
+        "src/store.ts",
+        "export class Store {\n\
+           field = import('./db');\n\
+           read() { const local = [import('./db'), import('./db')]; return local; }\n\
+         }\n\
+         export const moduleItem = import('./db');\n\
+         import('./db');\n",
+    );
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.store]\norder=2\npaths=['src/store.ts']\n[layers.db]\norder=1\npaths=['src/db.ts']\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let instance = checked["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$layers"
+                && row["target"]["path"] == "src/store.ts"
+                && row["destination"]["path"] == "src/db.ts"
+        })
+        .unwrap();
+    let mut arguments = json!({"rule":"$layers","target":instance["target"],
+        "destination":instance["destination"],"limit":10});
+    let default = response
+        .architecture_response("explain", &arguments, &mut || Ok(()))
+        .unwrap();
+    let row = &default["instances"][0];
+    let owners: Vec<_> = row["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|site| site["owner"]["name"].as_str())
+        .collect();
+    assert!(owners.contains(&"local"), "{row}");
+    assert!(owners.contains(&"field"), "{row}");
+    assert_eq!(row["referenceCount"], 5);
+
+    arguments["groupBy"] = json!("declaration");
+    let mut grouped = response
+        .architecture_response("explain", &arguments, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(
+        grouped["page"],
+        json!({"offset":0,"nextOffset":null,"total":4})
+    );
+    let summary = &grouped["instances"][0]["declarationGroups"];
+    assert_eq!(summary["referenceCount"], 5);
+    assert_eq!(summary["omittedReferences"], 0);
+    let groups = summary["groups"].as_array().unwrap();
+    let actual: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            (
+                g["declaration"]["name"].as_str(),
+                g["declaration"]["stableLookupKey"].as_str(),
+                g["referenceCount"].as_u64().unwrap(),
+                g["kindCounts"]["import"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (Some("read"), Some("src/store.ts::Store::read"), 2, 2),
+            (Some("Store"), Some("src/store.ts::Store"), 1, 1),
+            (Some("moduleItem"), Some("src/store.ts::moduleItem"), 1, 1),
+            (None, None, 1, 1),
+        ]
+    );
+    assert_eq!(groups[3]["attribution"], "file");
+    assert_eq!(groups[3]["declaration"], serde_json::Value::Null);
+    grouped.as_object_mut().unwrap().remove("groupBy");
+    grouped.as_object_mut().unwrap().remove("page");
+    grouped["instances"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("declarationGroups");
+    assert_eq!(grouped, default);
+}
+
+#[test]
 fn declaration_group_pages_keep_all_default_package_manifest_evidence() {
     assert_declaration_group_package_parity(false);
     assert_declaration_group_package_parity(true);
@@ -240,6 +336,9 @@ fn assert_declaration_group_package_parity(compact: bool) {
     args["expectedBasis"] = default["evidenceBasis"].clone();
     let mut names = Vec::new();
     let mut count = 0;
+    let reference_count = default["data"]["instances"][0]["referenceCount"]
+        .as_u64()
+        .unwrap();
     default["data"].as_object_mut().unwrap().remove("page");
     for offset in (0..23).step_by(PAGE_SIZE) {
         args["offset"] = json!(offset);
@@ -249,6 +348,10 @@ fn assert_declaration_group_package_parity(compact: bool) {
         assert_eq!(
             page["data"]["page"],
             json!({"offset":offset,"nextOffset":(end < 23).then_some(end),"total":23})
+        );
+        assert_eq!(
+            page["data"]["externalPackages"],
+            default["data"]["externalPackages"]
         );
         page["data"].as_object_mut().unwrap().remove("page");
         page["data"].as_object_mut().unwrap().remove("groupBy");
@@ -261,17 +364,20 @@ fn assert_declaration_group_package_parity(compact: bool) {
         let groups = summary["groups"].as_array().unwrap();
         assert_eq!(groups.len(), size);
         assert_eq!(summary["omittedGroups"], 23 - size);
+        let shown: u64 = groups
+            .iter()
+            .map(|group| group["referenceCount"].as_u64().unwrap())
+            .sum();
+        assert_eq!(summary["referenceCount"], reference_count);
+        assert_eq!(summary["omittedReferences"], reference_count - shown);
         for group in groups {
             names.push(group["declaration"]["name"].as_str().unwrap().to_owned());
-            count += group["referenceCount"].as_u64().unwrap();
         }
+        count += shown;
         assert_eq!(page, default, "compact={compact}, offset={offset}");
     }
     assert_eq!(names, (0..23).map(|i| format!("f{i}")).collect::<Vec<_>>());
-    assert_eq!(
-        Some(count),
-        default["data"]["instances"][0]["referenceCount"].as_u64()
-    );
+    assert_eq!(count, reference_count);
 }
 
 // Exact source selection must not interpret route-directory brackets as globs.

@@ -9,7 +9,9 @@
 Review requirements (not an owner ruling): [declaration grouping review](https://github.com/SquashMerge/trellis/pull/1543#pullrequestreview-6205408803).
 
 The catalog-visible input/output additions in this amendment use `toolVersion`
-**52**. Schema version remains 1. Default-mode responses remain unchanged.
+**52**; the [nearest-owner refinement (#1621)](https://github.com/SquashMerge/trellis/issues/1621)
+uses `toolVersion` **56**. Schema version remains 1. Default-mode responses remain
+unchanged.
 
 ## Group explanation references by declaration
 
@@ -27,12 +29,14 @@ than using the architecture core's bounded witnesses; normal work budgets still
 apply and a budget failure is an error, never partial counts. No live source
 scan or regex attribution is used.
 
-Ownership reuses the reference pipeline's indexed declaration intervals: choose
-the smallest enclosing byte range, preferring a non-module declaration, then the
-deepest ancestor chain on ties. Indistinguishable tied owners are unknown.
-Thus nested declarations get their own references, exactly once, never also on
-their ancestors. Unknown/missing ownership and file modules go into an explicit
-`attribution:"file", declaration:null` bucket per source document.
+Ownership uses the indexed declaration intervals. For [#1621](https://github.com/SquashMerge/trellis/issues/1621),
+choose the smallest enclosing byte range among functions, methods, types and
+module-level items (namespaces, implementations, aliases and variables whose
+indexed ancestors are only the file module or namespaces). Skip parameters,
+locals, fields and the synthetic file module. Prefer the deepest ancestor chain
+on ties; indistinguishable tied owners are unknown. Each reference counts once.
+When no eligible owner is known, use the explicit `attribution:"file",
+declaration:null` bucket per source document.
 Named groups include syntax ID, stable lookup key when available, display and
 qualified names, document identity, byte range (end-exclusive) and 1-based
 inclusive declaration lines. Same-named methods remain separate by syntax ID.
@@ -120,10 +124,6 @@ failures remain in force. Unsupported `groupBy` values fail `invalid_request`.
 ## Follow-ups
 
 Count/position/identity ordering and reachable group pages are implemented.
-The desired attribution is the nearest enclosing
-callable/type/item rather than parameter/local/field owners. The current range
-rule above still describes implementation behavior until that change lands
-([#1621](https://github.com/SquashMerge/trellis/issues/1621)).
 The core-tally/deadline improvement is deferred to [#1593](https://github.com/SquashMerge/trellis/issues/1593)
 and is not a ratification blocker here: very large files may return typed
 `deadline_exceeded`. Full MCP tools/call schema coverage is tracked in

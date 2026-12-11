@@ -1,8 +1,9 @@
 //! Opt-in grouping of complete, selected rule evidence, never of its public samples.
+use crate::native_evidence::{Declaration, Range};
 use crate::references::Snapshot;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const GROUP_LIMIT: usize = 20;
 
@@ -32,9 +33,19 @@ fn sort_groups(groups: &mut [Value]) {
     });
 }
 
-/// Ownership was assigned by the reference pipeline's indexed interval lookup. It
-/// chooses the smallest enclosing range (non-module, then deepest ancestor chain
-/// on ties); indistinguishable owners are unknown. Do not attribute to ancestors.
+fn eligible_owner(declaration: &Declaration) -> bool {
+    match declaration.kind.as_str() {
+        "function" | "method" | "type" => true,
+        "namespace" | "implementation" | "alias" | "variable" => declaration
+            .ancestors
+            .iter()
+            .all(|key| matches!(key.kind.as_str(), "module" | "namespace")),
+        _ => false,
+    }
+}
+
+/// Group each site by the smallest eligible enclosing declaration. The public
+/// evidence owner is independent of grouping and can be a parameter, local or field.
 pub(crate) fn group_declarations(
     payload: &mut Value,
     snapshot: &Snapshot,
@@ -50,7 +61,7 @@ pub(crate) fn group_declarations(
         snapshot.documents.len(),
         work::snapshot_bytes(snapshot, check)?,
     ));
-    let selected_documents: std::collections::BTreeSet<String> = ["instances", "testOnly"]
+    let selected_documents: BTreeSet<String> = ["instances", "testOnly"]
         .into_iter()
         .filter_map(|field| payload[field].as_array())
         .flatten()
@@ -58,20 +69,15 @@ pub(crate) fn group_declarations(
         .flatten()
         .map(|evidence| evidence["document"].to_string())
         .collect();
-    let mut declarations = BTreeMap::new();
     let mut documents = BTreeMap::new();
     for doc in &snapshot.documents {
         check()?;
-        if !selected_documents.contains(&json!(doc.key).to_string()) {
+        let document = json!(doc.key).to_string();
+        if !selected_documents.contains(&document) {
             continue;
         }
-        documents.insert(
-            json!(doc.key).to_string(),
-            (
-                doc,
-                RangeIndex::new(doc.declarations.iter().map(|d| &d.range), &mut work, check)?,
-            ),
-        );
+        let ranges = RangeIndex::new(doc.declarations.iter().map(|d| &d.range), &mut work, check)?;
+        let keys = crate::references::callers::lookup_keys(doc, check)?;
         let newlines: Vec<_> = doc
             .file
             .text
@@ -79,10 +85,12 @@ pub(crate) fn group_declarations(
             .enumerate()
             .filter_map(|(i, b)| (b == b'\n').then_some(i))
             .collect();
+        // Keep the same indices as the interval lookup.
+        let mut declarations = Vec::with_capacity(doc.declarations.len());
         for d in &doc.declarations {
             check()?;
-            // File modules are the explicit file-level bucket, not a named declaration.
-            if d.kind == "module" && d.ancestors.is_empty() {
+            if !eligible_owner(d) {
+                declarations.push(None);
                 continue;
             }
             let names: Vec<_> = d
@@ -91,19 +99,17 @@ pub(crate) fn group_declarations(
                 .filter_map(|key| key.name.as_deref())
                 .chain(d.name.as_deref())
                 .collect();
-            declarations.insert(
-                (json!(doc.key).to_string(), d.syntax_id.clone()),
-                json!({
-                    "syntaxId": d.syntax_id, "stableLookupKey": null,
-                    "name": d.name, "qualifiedName": names.join("::"),
-                    "document": doc.key, "range": d.range,
-                    "lines": {
-                        "start": newlines.partition_point(|&p| p < d.range.start) + 1,
-                        "end": newlines.partition_point(|&p| p < d.range.end.saturating_sub(1)) + 1
-                    }
-                }),
-            );
+            declarations.push(Some(json!({
+                "syntaxId": d.syntax_id, "stableLookupKey": keys.get(&d.syntax_id),
+                "name": d.name, "qualifiedName": names.join("::"),
+                "document": doc.key, "range": d.range,
+                "lines": {
+                    "start": newlines.partition_point(|&p| p < d.range.start) + 1,
+                    "end": newlines.partition_point(|&p| p < d.range.end.saturating_sub(1)) + 1
+                }
+            })));
         }
+        documents.insert(document, (doc, ranges, declarations));
     }
     let limit = limit.unwrap_or(GROUP_LIMIT).min(GROUP_LIMIT);
     let mut max_groups = 0;
@@ -120,41 +126,20 @@ pub(crate) fn group_declarations(
                     continue;
                 };
                 let document = &evidence["document"];
-                // Endpoint evidence has no reference-owner field. Attribute its indexed
-                // range with the very same interval lookup, not just its callable caller.
-                // An explicit unknown reference owner stays unknown.
-                let range_owner = if evidence.get("owner").is_none() {
-                    if let Some((doc, ranges)) = documents.get(&document.to_string()) {
-                        let range: crate::native_evidence::Range =
-                            serde_json::from_value(evidence["range"].clone())
-                                .context("store_unavailable: endpoint evidence range")?;
-                        crate::references::owner(
-                            doc,
-                            ranges.enclosing(range.start, range.end, &mut work, check)?,
-                        )
-                        .map(|index| doc.declarations[index].syntax_id.as_str())
-                    } else {
-                        None
-                    }
+                let declaration = if let Some((doc, ranges, declarations)) =
+                    documents.get(&document.to_string())
+                {
+                    let range: Range = serde_json::from_value(evidence["range"].clone())
+                        .context("store_unavailable: grouped rule evidence range")?;
+                    let mut candidates =
+                        ranges.enclosing(range.start, range.end, &mut work, check)?;
+                    candidates.retain(|&index| declarations[index].is_some());
+                    crate::references::owner(doc, candidates)
+                        .and_then(|index| declarations[index].as_ref())
+                        .unwrap_or(&Value::Null)
                 } else {
-                    None
+                    &Value::Null
                 };
-                let declaration = evidence["owner"]["syntaxId"]
-                    .as_str()
-                    .or(range_owner)
-                    .and_then(|id| declarations.get(&(document.to_string(), id.to_owned())));
-                let mut declaration = declaration.cloned().unwrap_or(Value::Null);
-                if !declaration.is_null() {
-                    declaration["stableLookupKey"] = evidence["owner"]
-                        .get("stableLookupKey")
-                        .or_else(|| {
-                            (evidence["caller"]["syntaxId"] == declaration["syntaxId"])
-                                .then(|| evidence["caller"].get("stableLookupKey"))
-                                .flatten()
-                        })
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                }
                 // Identity includes document and syntax ID/range, never just the name.
                 let key = json!([document, declaration["syntaxId"]]).to_string();
                 let group = groups.entry(key).or_insert_with(|| {
@@ -276,6 +261,33 @@ mod tests {
     }
 
     #[test]
+    fn declaration_grouping_skips_parameter_default_owner() {
+        let source = "def load(row=query()):\n    return row\n";
+        let snapshot = crate::rules::access_tests::snapshot(&[("a.py", source)]);
+        let doc = &snapshot.documents[0];
+        let parameter = doc
+            .declarations
+            .iter()
+            .find(|d| d.kind == "parameter" && d.name.as_deref() == Some("row"))
+            .unwrap();
+        let start = source.find("query").unwrap();
+        assert!(parameter.range.start <= start && start + 7 <= parameter.range.end);
+        let mut payload = json!({"instances":[{
+            "referenceCount":1,"destination":null,"destinationLayer":null,
+            "evidence":[{
+                "document":doc.key,"relationKind":"call","range":{"start":start,"end":start+7},
+                "owner":{"syntaxId":parameter.syntax_id,"stableLookupKey":"a.py::load::row"}
+            }]
+        }],"testOnly":[]});
+        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
+        let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
+        assert_eq!(group["declaration"]["name"], "load");
+        assert_eq!(group["declaration"]["stableLookupKey"], "a.py::load");
+        assert_eq!(group["referenceCount"], 1);
+        assert_eq!(group["kindCounts"]["call"], 1);
+    }
+
+    #[test]
     fn endpoint_range_ownership_prefers_nested_declaration_without_borrowing_caller_identity() {
         let source = "def outer():\n    def inner():\n        query()\n";
         let snapshot = crate::rules::access_tests::snapshot(&[("a.py", source)]);
@@ -296,20 +308,24 @@ mod tests {
         group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
         let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
         assert_eq!(group["declaration"]["name"], "inner");
-        assert_eq!(group["declaration"]["stableLookupKey"], Value::Null);
+        assert_eq!(
+            group["declaration"]["stableLookupKey"],
+            "a.py::outer::inner"
+        );
         assert_eq!(group["referenceCount"], 1);
     }
 
     #[test]
     fn unknown_ownership_is_counted_once_and_incomplete_evidence_is_an_error() {
-        let snapshot = crate::rules::access_tests::snapshot(&[("a.py", "def a():\n    pass\n")]);
+        let snapshot =
+            crate::rules::access_tests::snapshot(&[("a.py", "query()\ndef a():\n    pass\n")]);
         let document = json!(snapshot.documents[0].key);
         let mut payload = json!({"instances":[{"referenceCount":3,
             "destination":null,"destinationLayer":null,
             "evidence":[
-                {"document":document,"owner":null,"relationKind":"call"},
-                {"document":document,"owner":{"syntaxId":"unknown"},"relationKind":"type"},
-                {"document":document,"owner":null,"relationKind":"reference"}
+                {"document":document,"range":{"start":0,"end":7},"relationKind":"call"},
+                {"document":document,"range":{"start":0,"end":5},"relationKind":"type"},
+                {"document":document,"range":{"start":0,"end":5},"relationKind":"reference"}
             ]}],"testOnly":[]});
         let original = payload.clone();
         group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
