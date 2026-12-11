@@ -3,7 +3,7 @@
 - **Issue:** [#1636](https://github.com/SquashMerge/trellis/issues/1636); builds on [#1569](https://github.com/SquashMerge/trellis/issues/1569) slice 1
 - **Owner ruling:** the owner approved building #1636 on 2026-12-10, and added that rust-analyzer's incremental updates must work for nested workspaces too, through the resident server per root, the watcher-triggered re-run and the delta import (recorded on [#1636](https://github.com/SquashMerge/trellis/issues/1636))
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification by the supervisor under the owner's amendment-ratification delegation (2026-11-08) and the owner's approval of 2026-12-10
+- **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-10 approval of #1636, including the owner's requirement that incremental (resident) updates work for nested workspaces. Text cleared by Prime at 7547fda4 (PR #1643)
 - **Amends:** [T09 — Semantic producer orchestration (#21)](../../local-topology.md#t09--semantic-producer-orchestration-21)
 
 rust-analyzer loads the workspace of the directory it runs in, so a run on the checkout's root
