@@ -11,8 +11,7 @@ not be anchored to native syntax, usually one inside a skipped macro invocation 
 On this repository that made 640 of 738 Rust documents `partial` while almost every call in
 them was bound, and every `scopeCoverage` row read "partial". Benchmark agents took that as
 weak evidence and re-checked Trellis answers with grep. Each language row now also counts
-the language's call sites. `toolVersion` is **58** (previously 54; 55, 56 and 57 are held by
-#1634, #1621 and #1633). This section adds to the #528 language-status bullet and the #930
+the language's call sites. `toolVersion` is **57** (previously 56, #1645). This section adds to the #528 language-status bullet and the #930
 rows bullet; everything else in them stands.
 
 ## What `partial` means

@@ -217,6 +217,10 @@ pub struct RunRecord {
     /// admission (#1510). `None` when nothing was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_output_omitted: Option<crate::producer_records::BuildOutputOmission>,
+    /// How the run treated its revision's nested Cargo workspace roots (#1636). `None` for a
+    /// producer that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_roots: Option<crate::producer_records::NestedRoots>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.

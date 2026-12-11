@@ -11,6 +11,7 @@ mod metrics;
 mod output_envelope;
 mod projection;
 mod readers;
+mod schema_form;
 pub mod search;
 pub mod session;
 pub mod show;
@@ -3280,8 +3281,10 @@ mod w1_error_tests {
             super::catalog::OutputSchemas::Full,
             Default::default(),
         );
-        let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
-            ["properties"]["code"]["enum"]
+        let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let codes = failure.last().unwrap()["properties"]["error"]["properties"]["code"]["enum"]
             .as_array()
             .unwrap();
         assert!(codes.iter().any(|item| item == code));
@@ -3304,8 +3307,10 @@ mod w1_error_tests {
             super::catalog::OutputSchemas::Full,
             Default::default(),
         );
-        let codes = catalog["tools"][0]["outputSchema"]["$defs"]["Failure"]["properties"]["error"]
-            ["properties"]["code"]["enum"]
+        let failure = catalog["tools"][0]["outputSchema"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let codes = failure.last().unwrap()["properties"]["error"]["properties"]["code"]["enum"]
             .as_array()
             .unwrap();
         assert!(codes.iter().any(|item| item == code));

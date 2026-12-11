@@ -659,8 +659,13 @@ fn producer_spawn_reachable_only_from_run() {
     start.sort();
     assert_eq!(
         spawn,
-        ["src/producer/exec.rs", "src/producer/run.rs"],
-        "spawn_producer is reachable from exec.rs (definition) and run.rs only"
+        [
+            "src/producer/exec.rs",
+            "src/producer/run.rs",
+            "src/producer/run_nested.rs"
+        ],
+        "spawn_producer is reachable from exec.rs (definition) and the run owner (run.rs and \
+         its nested-root phase, run_nested.rs, #1636) only"
     );
     assert_eq!(
         start,
@@ -712,7 +717,9 @@ fn resident_servers_start_only_through_their_owner() {
     );
     for file in naming("acquire_server") {
         assert!(
-            file == "src/producer/resident.rs" || file == "src/producer/run.rs",
+            file == "src/producer/resident.rs"
+                || file == "src/producer/run.rs"
+                || file == "src/producer/run_nested.rs",
             "{file} acquires a resident server outside the run path"
         );
     }

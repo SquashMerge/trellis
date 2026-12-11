@@ -1123,8 +1123,9 @@ for (const name of ['trellis_rules_check','trellis_rules_explain']) {
   const destination = ajv.compile({$defs:defs,$ref:'#/$defs/Destination'});
   if (destination({...instances[0].destination, extra:1})) throw Error(name + ' accepted an open endpoint');
 }
+// #1645: Change is used once, so it is written in place as the Changes item.
 const defs = tool('trellis_rules_diff').outputSchema.$defs;
-const validate = ajv.compile({$defs:defs,$ref:'#/$defs/Change'});
+const validate = ajv.compile({...defs.Changes.items, $defs:defs});
 for (const change of changes) {
   if (!validate(change)) throw Error('diff: ' + JSON.stringify(validate.errors) + JSON.stringify(change));
 }

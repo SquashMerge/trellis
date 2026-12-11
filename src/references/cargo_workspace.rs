@@ -182,6 +182,10 @@ pub(crate) struct NestedRoots {
     /// `workspace` key and are not a proved root. A fact about each file: none is named a
     /// root.
     pub unproved: Vec<(String, String)>,
+    /// The nested workspace roots that parse and are not disjoint from every other root, so
+    /// are refused (#1569): a subset of `unproved`, which the semantic producer reports by
+    /// this reason (#1636).
+    pub refused: Vec<(String, String)>,
 }
 
 /// The path of the manifest in `dir`.
@@ -1117,6 +1121,10 @@ impl Workspace {
             )? {
                 if !root.proved {
                     refused.insert(root.dir.to_owned());
+                    result
+                        .nested
+                        .refused
+                        .push((source_set.to_owned(), manifest_path(root.dir)));
                     continue;
                 }
                 let workspace = workspaces.len();
@@ -1362,6 +1370,16 @@ impl Workspace {
             .collect()
     }
 
+    /// Each proved member's package name and directory (`""` for the root package), so a
+    /// rules file can tell the members of its own scope (#1569, slice 3).
+    pub(super) fn member_dirs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.sets.values().flat_map(|set| {
+            set.members
+                .iter()
+                .map(|member| (member.package.as_str(), member.dir.as_str()))
+        })
+    }
+
     /// Whether `path` is under the directory of a nested workspace root that is not
     /// disjoint from every other root, and so adds nothing (#1569).
     pub(super) fn refused(&self, source_set: &str, path: &str) -> bool {
@@ -1477,6 +1495,118 @@ impl Workspace {
         }
         externs
     }
+}
+
+/// The nested Cargo workspace roots of one captured revision as the semantic producer plans
+/// them (#1636), each by its directory, in path order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NestedWorkspacePlan {
+    /// The proved nested roots (#1569).
+    pub proved: Vec<String>,
+    /// The nested roots that parse and are refused for overlapping another root.
+    pub refused: Vec<String>,
+    /// The proved roots a `path` entry of a retained manifest outside them names, in any
+    /// dependency, `[workspace.dependencies]` or `[patch]` table: another analysis may load
+    /// their crates. An over-approximation, used only to keep such a root's edits visible to
+    /// the checkout root's analysis, never to skip the root's own (#1636).
+    pub named_outside: BTreeSet<String>,
+}
+
+/// The nested workspace roots of the retained `Cargo.toml` files `manifests` (path and bytes,
+/// `None` when unreadable), by the #1569 proof, charged to `work`. Nothing is executed. A bound
+/// past `work` is the typed `bounded_work` error.
+pub(crate) fn nested_workspace_plan(
+    manifests: &[(String, Option<Vec<u8>>)],
+    work: &mut Work,
+) -> Result<NestedWorkspacePlan> {
+    let inputs: Vec<ManifestInput> = manifests
+        .iter()
+        .filter(|(path, _)| path == ROOT || path.ends_with("/Cargo.toml"))
+        .map(|(path, bytes)| ManifestInput {
+            source_set_id: String::new(),
+            native_revision_id: String::new(),
+            dependency_hash: String::new(),
+            path: path.clone(),
+            content_hash: None,
+            bytes: bytes.clone(),
+        })
+        .collect();
+    let mut check = || Ok(());
+    let workspace = Workspace::new(&inputs, work, &mut check)?;
+    let dir = |path: &str| {
+        path.strip_suffix(ROOT)
+            .map(|dir| dir.trim_end_matches('/').to_owned())
+            .unwrap_or_default()
+    };
+    let nested = workspace.nested_roots();
+    let mut roots = NestedWorkspacePlan {
+        proved: nested.proved.iter().map(|(_, path, _)| dir(path)).collect(),
+        refused: nested.refused.iter().map(|(_, path)| dir(path)).collect(),
+        named_outside: BTreeSet::new(),
+    };
+    roots.proved.sort();
+    roots.refused.sort();
+    if roots.proved.is_empty() {
+        return Ok(roots);
+    }
+    let proved: BTreeSet<String> = roots.proved.iter().cloned().collect();
+    // The proved root holding `path`, by its ancestors: bounded by the depth.
+    let holder = |path: &str, work: &mut Work| -> Result<Option<String>> {
+        for dir in std::iter::once(path).chain(ancestors(path)) {
+            ensure!(
+                work.charge(1),
+                "bounded_work: nested workspace path dependencies"
+            );
+            if proved.contains(dir) {
+                return Ok(Some(dir.to_owned()));
+            }
+        }
+        Ok(None)
+    };
+    for manifest in &inputs {
+        let Some(table) = parse(manifest, work)? else {
+            continue;
+        };
+        let from = dir(&manifest.path);
+        let own = holder(&from, work)?;
+        let mut sections = declaration_tables(&table);
+        let shared = table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        sections.extend(shared.map(|deps| (String::new(), deps)));
+        let patches = table.get("patch").and_then(toml::Value::as_table);
+        sections.extend(
+            patches
+                .into_iter()
+                .flat_map(|patch| patch.values())
+                .filter_map(toml::Value::as_table)
+                .map(|deps| (String::new(), deps)),
+        );
+        for (_, entries) in sections {
+            for entry in entries.values() {
+                ensure!(
+                    work.charge(1),
+                    "bounded_work: nested workspace path dependencies"
+                );
+                let Some(target) = entry
+                    .as_table()
+                    .and_then(|entry| entry.get("path"))
+                    .and_then(toml::Value::as_str)
+                    .and_then(|path| join(&from, path))
+                else {
+                    continue;
+                };
+                if let Some(root) = holder(&target, work)?
+                    && own.as_ref() != Some(&root)
+                {
+                    roots.named_outside.insert(root);
+                }
+            }
+        }
+    }
+    Ok(roots)
 }
 
 #[cfg(test)]

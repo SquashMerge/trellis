@@ -377,6 +377,24 @@ pub struct BatchSpec<'a> {
     pub snapshot: bool,
     /// Write a delta batch on this base instead of a full one (#1416).
     pub delta: Option<DeltaSpec>,
+    /// The nested Cargo workspace roots' output appended to the artifact (#1636).
+    pub nested: Option<&'a NestedPart>,
+}
+
+/// What the nested Cargo workspace roots of a run add to its artifact (#1636): `Index` fields
+/// appended to the producer's own artifact, so the batch keeps one artifact and publishes in
+/// one transaction. Protobuf concatenation merges them: their documents follow the producer's.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NestedPart {
+    /// Serialized `Index` fields: documents, and metadata when `alone`.
+    pub bytes: Vec<u8>,
+    /// The producer phase wrote no artifact: a delta that inherits every root workspace
+    /// document carries only nested documents.
+    pub alone: bool,
+    /// Every document a planned nested root owns. They come from the nested roots' own
+    /// analyses only: a copy in the producer's own artifact (a checkout-root crate that loads
+    /// a nested crate by path) is dropped, so no document is emitted twice.
+    pub owned: BTreeSet<String>,
 }
 
 /// A delta batch's base and the documents the producer re-emitted (#1416). A re-emitted
@@ -652,13 +670,23 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Reads the artifact under the generation directory, hashing it as it goes.
 fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
-    let path = dir.join(ARTIFACT_PATH);
+    let bytes = read_bounded(
+        &dir.join(ARTIFACT_PATH),
+        BatchLimits::PRODUCTION.artifact_bytes,
+    )?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    Ok((bytes, sha256))
+}
+
+/// The bytes of the regular file `path`, opened without following a symlink, read through at
+/// most `limit` bytes: the read itself enforces the bound, so a file that grows meanwhile is
+/// `limit_exceeded`, never read past it. A missing file is `producer_output_missing`.
+pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+        .open(path)
         .map_err(|_| anyhow::anyhow!("producer_output_missing: no artifact"))?;
-    let limit = BatchLimits::PRODUCTION.artifact_bytes;
     ensure!(
         file.metadata()?.is_file(),
         invalid("artifact is not a file")
@@ -669,8 +697,7 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
         bytes.len() as u64 <= limit,
         "limit_exceeded: producer artifact bytes"
     );
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    Ok((bytes, sha256))
+    Ok(bytes)
 }
 
 /// Writes `batch/descriptor.json` and its pages under `spec.dir` from the retained revision
@@ -681,7 +708,38 @@ fn read_artifact(dir: &Path) -> Result<(Vec<u8>, String)> {
 /// one of the artifact's languages and the artifact omits it, and `notRequested` for any other
 /// language.
 pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<WrittenBatch> {
-    let (mut artifact, mut artifact_sha256) = read_artifact(spec.dir)?;
+    let (mut artifact, mut artifact_sha256) = match spec.nested {
+        Some(nested) if nested.alone => (Vec::new(), String::new()),
+        _ => read_artifact(spec.dir)?,
+    };
+    // A nested root's documents come only from its own analysis (#1636).
+    let mut dropped_owned = false;
+    if let Some(nested) = spec
+        .nested
+        .filter(|nested| !nested.alone && !nested.owned.is_empty())
+    {
+        let copies: BTreeSet<String> = scan_artifact(&artifact)?
+            .documents
+            .intersection(&nested.owned)
+            .cloned()
+            .collect();
+        if !copies.is_empty() {
+            artifact = without_documents(&artifact, &copies)?;
+            artifact_sha256 = hex::encode(Sha256::digest(&artifact));
+            dropped_owned = true;
+        }
+    }
+    // The nested roots' documents follow the producer's own (#1636), in a copy only Trellis
+    // writes, as the snapshot slot holds.
+    let appended = spec.nested.is_some_and(|nested| !nested.bytes.is_empty());
+    if let Some(nested) = spec.nested.filter(|_| appended) {
+        artifact.extend_from_slice(&nested.bytes);
+        ensure!(
+            artifact.len() as u64 <= BatchLimits::PRODUCTION.artifact_bytes,
+            "limit_exceeded: producer artifact bytes"
+        );
+        artifact_sha256 = hex::encode(Sha256::digest(&artifact));
+    }
     // scip-typescript 0.4.0 emits a file once for every project that includes it (#1511):
     // the first document emitted wins, as scip-typescript 0.5.1 and later keep it. The kept
     // bytes are frozen into the snapshot the descriptor names.
@@ -730,7 +788,13 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     }
     // A frozen copy, and a copy without repeated (#1511) or dropped (#1510) documents, take
     // the snapshot slot, which retention strips like the producer's own output.
-    let artifact_path = if spec.snapshot || deduplicated || build_output_omitted.is_some() {
+    let artifact_path = if spec.snapshot
+        || deduplicated
+        || build_output_omitted.is_some()
+        || spec.nested.is_some_and(|nested| nested.alone)
+        || appended
+        || dropped_owned
+    {
         let dir = spec.dir.join("snapshot");
         fs::DirBuilder::new()
             .mode(0o700)
