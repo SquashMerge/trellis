@@ -3722,9 +3722,10 @@ pub(crate) mod explore_semantic_tests {
     }
 
     /// #1638: the external-target shortcut keeps the per-call reader's typed corruption
-    /// checks. A damaged stored scheme or a proof whose raw-proof link is broken fails the
-    /// default scan as `SelectedIntegrity`, from the shortcut itself (the test-support re-read
-    /// never runs), instead of becoming an omitted caller.
+    /// checks. A damaged stored scheme, a proof whose raw-proof link is broken, or a missing
+    /// freshness row for the proof's basis fails the default scan as `SelectedIntegrity`, from
+    /// the shortcut itself (the test-support re-read never runs), instead of becoming an
+    /// omitted caller.
     #[cfg(feature = "test-support")]
     #[test]
     fn incoming_external_shortcut_rejects_corrupt_rows_typed() {
@@ -3736,6 +3737,10 @@ pub(crate) mod explore_semantic_tests {
             (
                 "missing raw-proof link",
                 "UPDATE semantic_provenance SET capture_id=987654 WHERE (payload_id,ordinal) IN (SELECT payload_id,provenance_ordinal FROM semantic_call_bindings WHERE declared_kind='external')",
+            ),
+            (
+                "missing freshness",
+                "DELETE FROM semantic_coverage_freshness WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
             ),
         ] {
             let fixture = PublishedFixture::new(
@@ -3789,6 +3794,102 @@ pub(crate) mod explore_semantic_tests {
                 EvidenceResponse::take_incoming_external_fast_for_tests(),
                 0,
                 "{fault}: the shortcut itself must reject the row"
+            );
+        }
+    }
+
+    /// #1638: freshness never changes an external binding's tag, so a stale or possibly stale
+    /// one is left out by the shortcut exactly as the per-call reader labels it:
+    /// `pointsElsewhere`, not proven bound elsewhere. The reader's own decision is read
+    /// through the opt-in, independently of the test-support re-read.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_external_shortcut_matches_the_reader_for_stale_bindings() {
+        use super::super::semantic_display::BindingMatch;
+        for freshness in ["stale", "possiblyStale"] {
+            let fixture = PublishedFixture::new(
+                &[
+                    ("defs/target.rs", "fn Target() {}\n"),
+                    ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                    ("src/b_ext.rs", "fn B() { Target(); }\n"),
+                ],
+                &[
+                    ("src/a_keep.rs", "defs/target.rs"),
+                    (
+                        "src/b_ext.rs",
+                        "external:rust-analyzer cargo std 1.0.0 Target().",
+                    ),
+                ],
+            );
+            {
+                let db = fixture.store.cache_write().unwrap();
+                let changed = db
+                    .execute(
+                        "UPDATE semantic_coverage_freshness SET freshness=?1 WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
+                        [freshness],
+                    )
+                    .unwrap();
+                assert!(changed >= 1, "{freshness}");
+            }
+            let read = fixture.store.evidence_response().unwrap();
+            let root = fixture.declaration("defs/target.rs", "Target");
+            let scan = |include| {
+                read.mcp_incoming_excluding_bound_elsewhere(
+                    &root.syntax_id,
+                    50,
+                    Some(fixture.pin),
+                    Some(PRODUCER),
+                    include,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let paths = |found: &McpIncomingWithLines| {
+                found
+                    .calls
+                    .iter()
+                    .map(|call| call.call.document.path.clone())
+                    .collect::<Vec<_>>()
+            };
+            EvidenceResponse::take_incoming_external_fast_for_tests();
+            let default = scan(false);
+            assert_eq!(
+                EvidenceResponse::take_incoming_external_fast_for_tests(),
+                1,
+                "{freshness}: the shortcut decides the external caller"
+            );
+            assert_eq!(paths(&default), ["src/a_keep.rs"], "{freshness}");
+            assert_eq!(default.points_elsewhere_omitted, 1, "{freshness}");
+            assert_eq!(default.bound_elsewhere_omitted, 0, "{freshness}");
+            // The per-call reader, through the opt-in, labels it the same way.
+            let listed = scan(true);
+            assert_eq!(
+                EvidenceResponse::take_incoming_external_fast_for_tests(),
+                0,
+                "{freshness}"
+            );
+            assert_eq!(
+                paths(&listed),
+                ["src/a_keep.rs", "src/b_ext.rs"],
+                "{freshness}"
+            );
+            let semantic = read
+                .mcp_call_semantics(
+                    Some(PRODUCER),
+                    &root.document,
+                    listed.calls.iter().map(|call| &call.call),
+                )
+                .unwrap();
+            let bound = semantic.call(1);
+            assert_eq!(
+                BindingMatch::of(bound, &root.syntax_id),
+                BindingMatch::PointsElsewhere,
+                "{freshness}"
+            );
+            assert!(
+                bound.is_some_and(|bound| !bound.bound_elsewhere(&root.syntax_id)),
+                "{freshness}"
             );
         }
     }
