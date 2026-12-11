@@ -69,6 +69,19 @@ impl ArchitectureConfiguration {
     pub fn text(&self) -> Option<&str> {
         self.config.as_ref().map(|config| config.text.as_str())
     }
+
+    pub(crate) fn has_rule_name(&self, name: &str) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.has_rule_name(name))
+    }
+
+    /// The same authored names used by the effective checker layer inventory.
+    pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .iter()
+            .flat_map(crate::rules::Config::layer_names)
+    }
 }
 
 /// An ordinal in the complete effective checker inventory, not a durable identifier.
