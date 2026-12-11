@@ -139,7 +139,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 63);
+    assert_eq!(ready["data"]["toolVersion"], 56);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -271,8 +271,14 @@ for (const name of ['trellis_outgoing_calls','trellis_incoming_calls']) {
     }
   }
   const validateDocument = compile(documents);
-  if (validateDocument({...values.DocumentSemanticStatus,projection:{...projection,unknownProjectionField:true}})) {
+  if (validateDocument({...values[documents],projection:{...projection,unknownProjectionField:true}})) {
     throw Error(name + ' accepted unknown nested projection field');
+  }
+  // It fails for the nested field, not for a missing one.
+  const errors = validateDocument.errors;
+  if (!errors.some(error => error.instancePath === '/projection' && error.keyword === 'additionalProperties'
+      && error.params.additionalProperty === 'unknownProjectionField')) {
+    throw Error(name + ' rejected the nested projection for another reason: ' + JSON.stringify(errors));
   }
 }
 "#;

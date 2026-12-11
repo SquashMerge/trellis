@@ -6,8 +6,8 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Catalog compaction (#836)](../../mcp-readonly-pilot-contract.md#amendment-836-catalog-compaction), [One failure schema per tool (#864)](../../mcp-readonly-pilot-contract.md#amendment-864-one-failure-schema-per-tool)
 
-`toolVersion` is **63** (previously 55, #1569), because the catalog text changes. That is the
-one change to what a tool returns: describe's `toolVersion` is the constant 63. Otherwise no
+`toolVersion` is **56** (previously 55, #1569), because the catalog text changes. That is the
+one change to what a tool returns: describe's `toolVersion` is the constant 56. Otherwise no
 tool accepts or returns anything different. Every output schema accepts exactly the instances
 it accepted at `toolVersion` 55, and every input schema, description and the default catalog's
 envelopes are unchanged.
