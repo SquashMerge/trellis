@@ -43,7 +43,7 @@ use serde::Serialize;
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     rc::{Rc, Weak},
     sync::atomic::Ordering,
 };
@@ -116,6 +116,10 @@ pub(super) struct JoinCtx<'a> {
     ledger: RefCell<BTreeMap<&'static str, u64>>,
     /// Cumulative (lookup steps, row attempts) at the end of each pass, for the diagnostic.
     passes: RefCell<Vec<(&'static str, u64, u64)>>,
+    /// Wall-clock pass timings for the opt-in diagnostics (#1656).
+    timer: RefCell<crate::diagnostic_markers::PhaseTimer>,
+    /// A delta join's copy scan, active during captured discovery (#1656).
+    delta_scan: RefCell<Option<DeltaScan>>,
     /// The stage file size when the join started, the base of the output-bytes meter.
     stage_base: u64,
     mutations: DestinationMutations,
@@ -198,6 +202,8 @@ impl<'a> JoinCtx<'a> {
             rows: Cell::new(0),
             ledger: RefCell::new(BTreeMap::new()),
             passes: RefCell::new(Vec::new()),
+            timer: RefCell::new(crate::diagnostic_markers::PhaseTimer::new("join")),
+            delta_scan: RefCell::new(None),
             stage_base,
             mutations: if shared {
                 DestinationMutations::default()
@@ -312,6 +318,7 @@ impl JoinCtx<'_> {
 
     /// Records the cumulative lookup steps and row attempts at the end of a pass.
     fn pass(&self, name: &'static str) {
+        self.timer.borrow_mut().mark(name);
         self.passes
             .borrow_mut()
             .push((name, self.budget.borrow().used(), self.rows.get()));
@@ -700,6 +707,43 @@ fn decode_reserved_claim(
 }
 
 /// Parsed claims belong to one document/pass, not to the native cache or a cursor page.
+/// A delta join's copy scan (#1656): the symbols whose global facts the delta's documents may
+/// change, and the inherited documents still eligible for a copy. Captured discovery loads
+/// every document's claims; a candidate any of whose claims names one of the symbols is
+/// settled again.
+struct DeltaScan {
+    symbols: HashSet<String>,
+    candidates: HashSet<(String, String)>,
+    hits: HashSet<(String, String)>,
+}
+
+impl DeltaScan {
+    fn check(&mut self, document: &native::DocumentKey, claims: &DocumentClaims) {
+        let key = (document.language.clone(), document.path.clone());
+        if !self.candidates.contains(&key) || self.hits.contains(&key) {
+            return;
+        }
+        if claims
+            .claims
+            .iter()
+            .any(|claim| names_any(&claim.envelope.raw, &self.symbols))
+        {
+            self.hits.insert(key);
+        }
+    }
+}
+
+/// Whether any string anywhere in a claim's raw fact is one of `symbols`: its symbol, a
+/// relationship's, an enclosing symbol or a signature occurrence's.
+fn names_any(value: &serde_json::Value, symbols: &HashSet<String>) -> bool {
+    match value {
+        serde_json::Value::String(text) => symbols.contains(text),
+        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, symbols)),
+        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, symbols)),
+        _ => false,
+    }
+}
+
 struct DocumentClaims {
     claims: Vec<CapturedClaim>,
     coordinates: RefCell<Option<BTreeMap<u8, CoordinateMap>>>,
@@ -1800,6 +1844,9 @@ struct StagedJoin<'a> {
     identity_kind: &'static str,
     descriptor_sha256: &'a str,
     witnessed: bool,
+    /// A delta's inherited documents whose head tuples it copies, with their settlement
+    /// records, by `(language, path)` (#1656).
+    copies: RefCell<HashMap<(String, String), SettlementRecord>>,
 }
 
 const COVERAGE: usize = 0;
@@ -2067,6 +2114,11 @@ impl StagedJoin<'_> {
         self.identical_joins.set(true);
         for document in self.destination.documents() {
             let document = document?;
+            let key = (document.language.clone(), document.path.clone());
+            if let Some(record) = self.copies.borrow().get(&key) {
+                self.copied_document(&document, record, settling.then_some(&mut tallies))?;
+                continue;
+            }
             let (_, joined) = self.eligibility_document(&document, global)?;
             if !settling {
                 continue;
@@ -2094,11 +2146,214 @@ impl StagedJoin<'_> {
             return Ok(Some(tallies));
         }
         self.identical_joins.set(false);
-        for table in OUTPUT_TABLES {
+        // The separate settlement settles every document: nothing is copied.
+        self.copies.borrow_mut().clear();
+        self.conn().execute("DELETE FROM delta_copies", [])?;
+        for table in OUTPUT_TABLES.iter().chain(&["out_settlements"]) {
             self.conn().execute(&format!("DELETE FROM {table}"), [])?;
         }
         self.emitted.set([0; 7]);
         Ok(None)
+    }
+
+    /// Starts a delta's copy scan before captured discovery (#1656). The candidates are the
+    /// inherited documents whose head tuples `join_staged` staged in `delta_copies` and that
+    /// settled; the symbols are those whose discovery rows the documents the delta does not
+    /// inherit can change: each symbol their claims (base and delta copies) give presence to.
+    /// Returns whether any candidate remains.
+    fn prepare_copies(&self) -> Result<bool> {
+        let conn = self.conn();
+        let mut candidates = HashSet::new();
+        {
+            let mut statement = conn.prepare(
+                "SELECT s.language,s.path,d.record FROM delta_copies d JOIN sources s ON s.ord=d.source_ord",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let record: SettlementRecord =
+                    serde_json::from_str(row.get_ref(2)?.as_str()?).context("settlement record")?;
+                if record.settled() {
+                    candidates.insert((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                }
+            }
+        }
+        if candidates.is_empty() || self.copies_disqualified()? {
+            return Ok(false);
+        }
+        let mut symbols = HashSet::new();
+        for sql in [
+            "SELECT symbol FROM delta_prior_symbols",
+            "SELECT DISTINCT c.symbol FROM claims c JOIN coverage v ON v.source_ord=c.source_ord \
+             WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
+        ] {
+            let mut statement = conn.prepare(sql)?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                symbols.insert(row.get::<_, String>(0)?);
+            }
+        }
+        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan {
+            symbols,
+            candidates,
+            hits: HashSet::new(),
+        });
+        Ok(true)
+    }
+
+    /// Whether the documents the delta does not inherit change a language-wide fact the
+    /// settlement reads (`has_unclaimed_source`): a capped document, or a source read as a
+    /// placeholder at either capture. A base copy whose claims were not read is unknown.
+    fn copies_disqualified(&self) -> Result<bool> {
+        let conn = self.conn();
+        if exists(conn, "SELECT 1 FROM delta_prior_unknown", &[])? {
+            return Ok(true);
+        }
+        if exists(
+            conn,
+            "SELECT 1 FROM documents d JOIN coverage v ON v.source_ord=d.source_ord \
+             WHERE v.inherited=0 AND d.capped<>0 LIMIT 1",
+            &[],
+        )? {
+            return Ok(true);
+        }
+        for language in &self.producer.languages {
+            let language = language.as_str();
+            let [oversized, not_utf8] = crate::skipped_source::placeholder_hashes(language);
+            if exists(
+                conn,
+                "SELECT 1 FROM sources s LEFT JOIN coverage v ON v.source_ord=s.ord \
+                 WHERE s.language=?1 AND s.content_hash IN (?2,?3) AND COALESCE(v.inherited,0)=0 LIMIT 1",
+                &[&language, &oversized, &not_utf8],
+            )? || exists(
+                conn,
+                "SELECT 1 FROM base_documents b WHERE b.language=?1 AND b.content_hash IN (?2,?3) LIMIT 1",
+                &[&language, &oversized, &not_utf8],
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Ends the copy scan after captured discovery (#1656). Every discovery row the documents
+    /// the delta does not inherit own must name a symbol the scan checked, or nothing is
+    /// copied. A candidate whose claims named one is settled; each other one is copied, with
+    /// its bases' freshness at the destination.
+    fn finish_copies(&self) -> Result<()> {
+        let Some(scan) = self.ctx.delta_scan.borrow_mut().take() else {
+            return Ok(());
+        };
+        let conn = self.conn();
+        let mut owned = conn.prepare(
+            "SELECT symbol FROM g_definitions WHERE side=0 AND owner_doc IN (SELECT source_ord FROM coverage WHERE inherited=0) \
+             UNION SELECT symbol FROM g_methods WHERE side=0 AND owner_doc IN (SELECT source_ord FROM coverage WHERE inherited=0)",
+        )?;
+        let mut rows = owned.query([])?;
+        while let Some(row) = rows.next()? {
+            let symbol = row.get_ref(0)?.as_str()?;
+            if !symbol.starts_with("local ") && !scan.symbols.contains(symbol) {
+                conn.execute("DELETE FROM delta_copies", [])?;
+                return Ok(());
+            }
+        }
+        let unchanged = self.producer_documents_unchanged()?;
+        let staged: Vec<(i64, String, String, String, String)> = conn
+            .prepare(
+                "SELECT d.source_ord,s.language,s.path,d.record,d.bases FROM delta_copies d JOIN sources s ON s.ord=d.source_ord",
+            )?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut copies = self.copies.borrow_mut();
+        for (ord, language, path, record, bases) in staged {
+            let key = (language, path);
+            let document = native::DocumentKey {
+                source_set_id: self.captured.source_set_id().to_owned(),
+                language: key.0.clone(),
+                path: key.1.clone(),
+            };
+            let captured = self.captured.doc_row(&document)?;
+            let destination = self.destination.doc_row(&document)?;
+            let record: SettlementRecord =
+                serde_json::from_str(&record).context("settlement record")?;
+            let (Some((_, captured)), Some((_, destination))) = (captured, destination) else {
+                conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
+                continue;
+            };
+            if scan.hits.contains(&key) || !record.settled() || !scan.candidates.contains(&key) {
+                conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
+                continue;
+            }
+            let bases: Vec<crate::store::delta_batch::CopyBasis> =
+                serde_json::from_str(&bases).context("copy bases")?;
+            let mut freshness = Vec::with_capacity(bases.len());
+            for basis in &bases {
+                let fresh = self.basis_freshness(
+                    captured.content_hash != destination.content_hash,
+                    unchanged,
+                    &settle::BasisComponents {
+                        toolchain_hash: &basis.toolchain_hash,
+                        config_hash: &basis.config_hash,
+                        dependency_hash: &basis.dependency_hash,
+                        producer_version: &basis.producer_version,
+                        producer_hash: &basis.producer_hash,
+                        language: language_of(&basis.language)?,
+                    },
+                );
+                freshness.push((basis.basis_id, fresh));
+            }
+            conn.execute(
+                "UPDATE delta_copies SET freshness=?2 WHERE source_ord=?1",
+                params![ord, to_json(&freshness)?],
+            )?;
+            copies.insert(key, record);
+        }
+        Ok(())
+    }
+
+    /// A copied document's eligibility row and report contribution, from its payload's
+    /// settlement record (#1656). It emits no `out_*` row: the publication names its head
+    /// tuple's payload.
+    fn copied_document(
+        &self,
+        document: &native::DocumentKey,
+        record: &SettlementRecord,
+        tallies: Option<&mut BTreeMap<semantic::Language, LanguageTally>>,
+    ) -> Result<()> {
+        self.ctx.check_cancel()?;
+        self.ctx.row("w_docs")?;
+        let w = record
+            .w
+            .map(i64::try_from)
+            .map(|value| value.unwrap_or(i64::MAX));
+        self.conn()
+            .prepare_cached(
+                "INSERT INTO w_docs SELECT ord,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 FROM sources WHERE language=?1 AND path=?2",
+            )?
+            .execute(params![
+                document.language,
+                document.path,
+                w[0],
+                w[1],
+                w[2],
+                w[3],
+                w[4],
+                w[5],
+                w[6],
+                w[7],
+                w[8],
+                w[9],
+            ])?;
+        let language = language_of(&document.language)?;
+        if let Some(tallies) = tallies
+            && self.producer.languages.contains(&language)
+        {
+            add_tally(tallies, language, record);
+        }
+        #[cfg(feature = "test-support")]
+        crate::semantic_batch::testing::note_settlement(document, true);
+        Ok(())
     }
 
     /// Classifies each claim of one captured document against its captured facts and the
@@ -2512,16 +2767,11 @@ impl StagedJoin<'_> {
             .unwrap_or(false)
         })?;
         let body = to_json(&row)?;
+        let ord = self.next_ord(COVERAGE);
         self.emit(
             "out_coverage",
             "INSERT INTO out_coverage VALUES(?1,?2,?3,?4,?5)",
-            &[
-                &self.next_ord(COVERAGE),
-                &doc.language,
-                &doc.path,
-                &body,
-                &outcome.provenance,
-            ],
+            &[&ord, &doc.language, &doc.path, &body, &outcome.provenance],
         )?;
         // [requested, matched, skipped, ambiguous, unsupported]; every claim without a settled
         // outcome is skipped, and a failed document skips all of its claims.
@@ -2538,20 +2788,31 @@ impl StagedJoin<'_> {
                 .and_then(|settled| flags.claims.checked_sub(settled))
                 .context("incomplete semantic import claim tally")?;
         }
-        let tally = tallies.entry(language).or_default();
-        tally.documents += 1;
-        for (total, count) in tally.counts.iter_mut().zip(counts) {
-            *total += count;
-        }
-        match state {
-            semantic::CoverageState::Complete => tally.complete += 1,
-            semantic::CoverageState::Partial => tally.partial += 1,
-            semantic::CoverageState::Failed => tally.failed += 1,
-            semantic::CoverageState::Omitted => tally.omitted += 1,
-            _ => {}
-        }
-        tally.unsupported_documents += u64::from(unsupported);
-        tally.reasons.add(&row);
+        // The settlement record a delta reads back when it copies this document's payload
+        // instead of settling it again (#1656).
+        let record = SettlementRecord {
+            w: [
+                u64::from(flags.requested),
+                u64::from(flags.failed),
+                u64::from(flags.eligible),
+                u64::from(flags.unsupported),
+                flags.unsupported_claims,
+                flags.claims,
+                flags.gaps[0],
+                flags.gaps[1],
+                flags.gaps[2],
+                flags.gaps[3],
+            ],
+            counts,
+            unsupported,
+            coverage: row,
+        };
+        self.emit(
+            "out_settlements",
+            "INSERT INTO out_settlements VALUES(?1,?2,?3,?4)",
+            &[&ord, &doc.language, &doc.path, &to_json(&record)?],
+        )?;
+        add_tally(tallies, language, &record);
         Ok(())
     }
 
@@ -2565,6 +2826,15 @@ impl StagedJoin<'_> {
         let encoding = self.admitted_encoding;
         self.ctx.pass("native");
         let shared = self.destination.rev == self.captured.rev;
+        #[cfg(feature = "test-support")]
+        let fuse = shared && !crate::semantic_batch::testing::settlement_separated();
+        #[cfg(not(feature = "test-support"))]
+        let fuse = shared;
+        // A delta copies only through the fused walk, whose settlement is the one it skips.
+        let copying = fuse && self.prepare_copies()?;
+        if !copying {
+            self.conn().execute("DELETE FROM delta_copies", [])?;
+        }
         let captured = in_transaction(self.conn(), || {
             streaming::discover_side(
                 &self.captured,
@@ -2577,10 +2847,9 @@ impl StagedJoin<'_> {
             )
         })?;
         self.ctx.pass("captured discovery");
-        #[cfg(feature = "test-support")]
-        let fuse = shared && !crate::semantic_batch::testing::settlement_separated();
-        #[cfg(not(feature = "test-support"))]
-        let fuse = shared;
+        if copying {
+            in_transaction(self.conn(), || self.finish_copies())?;
+        }
         if fuse {
             let fused = in_transaction(self.conn(), || self.eligibility_and_settlement(&captured))?;
             self.ctx.pass("eligibility and settlement");
@@ -2622,8 +2891,52 @@ impl StagedJoin<'_> {
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::run_before_closure_hook(self.conn());
         self.closure()?;
-        self.report(tallies)
+        self.ctx.timer.borrow_mut().mark("closure");
+        let report = self.report(tallies);
+        self.ctx.timer.borrow_mut().mark("report");
+        report
     }
+}
+
+/// What a settled document adds to its eligibility row and the report (#1656): its `w_docs`
+/// values, its claim counts `[requested, matched, skipped, ambiguous, unsupported]`, whether it
+/// is an unsupported document, and its coverage row. Stored with a new payload, so a delta
+/// that copies the payload reproduces the document's eligibility and report contribution.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SettlementRecord {
+    w: [u64; 10],
+    counts: [u64; 5],
+    unsupported: bool,
+    coverage: semantic::Coverage,
+}
+
+impl SettlementRecord {
+    /// Whether the document settled: requested or not, eligible and not failed.
+    fn settled(&self) -> bool {
+        self.w[2] == 1 && self.w[1] == 0
+    }
+}
+
+/// Adds one document's settlement to its language's report tally.
+fn add_tally(
+    tallies: &mut BTreeMap<semantic::Language, LanguageTally>,
+    language: semantic::Language,
+    record: &SettlementRecord,
+) {
+    let tally = tallies.entry(language).or_default();
+    tally.documents += 1;
+    for (total, count) in tally.counts.iter_mut().zip(record.counts) {
+        *total += count;
+    }
+    match record.coverage.state {
+        semantic::CoverageState::Complete => tally.complete += 1,
+        semantic::CoverageState::Partial => tally.partial += 1,
+        semantic::CoverageState::Failed => tally.failed += 1,
+        semantic::CoverageState::Omitted => tally.omitted += 1,
+        _ => {}
+    }
+    tally.unsupported_documents += u64::from(record.unsupported);
+    tally.reasons.add(&record.coverage);
 }
 
 /// The claim counts and document states of one language, for the bounded report.
@@ -2781,7 +3094,19 @@ impl StagedJoin<'_> {
             }
             total
         };
-        if count("SELECT COUNT(*) FROM out_coverage")? != requested {
+        // A delta's copied document has no coverage row here: its head tuple is its row
+        // (#1656), and no document is both copied and emitted.
+        if count(
+            "SELECT COUNT(*) FROM delta_copies d JOIN sources s ON s.ord=d.source_ord \
+             JOIN out_coverage c ON c.language=s.language AND c.path=s.path",
+        )? != 0
+        {
+            return Err(closure_failure("copied document also emitted", None));
+        }
+        if count(
+            "SELECT (SELECT COUNT(*) FROM out_coverage)+(SELECT COUNT(*) FROM delta_copies WHERE freshness IS NOT NULL)",
+        )? != requested
+        {
             return Err(closure_failure(
                 "coverage count differs from the requested-language source count",
                 None,
@@ -2923,6 +3248,7 @@ pub fn join_staged(
     cancel: &CancelFlag,
 ) -> Result<JoinedBatch> {
     let captured_pin = admitted.captured_pin();
+    stage_copy_candidates(admitted, store, destination)?;
     join_staged_using(
         admitted,
         destination,
@@ -2941,6 +3267,60 @@ pub fn join_staged(
             }
         },
     )
+}
+
+/// Stages the head tuples a delta may copy instead of settling (#1656): for a delta joined at
+/// its own capture, each inherited document's head tuple that names a keyed base payload
+/// written at the document's version, whose rows name only inherited documents. A base copy
+/// the delta replaces that was capped, read as no claims, makes every copy unknown.
+fn stage_copy_candidates(
+    admitted: &mut AdmittedBatch,
+    store: &Store,
+    destination: IndexPin,
+) -> Result<()> {
+    let captured_pin = admitted.captured_pin();
+    let parts = admitted.join_parts()?;
+    let conn = parts.conn;
+    conn.execute("DELETE FROM delta_copies", [])?;
+    let Some(base) = parts.delta.as_ref() else {
+        return Ok(());
+    };
+    if captured_pin != destination || parts.reimport_destination.is_some() {
+        return Ok(());
+    }
+    let inherited: BTreeSet<(String, String)> = conn
+        .prepare(
+            "SELECT s.language,s.path FROM coverage c JOIN sources s ON s.ord=c.source_ord WHERE c.inherited=1",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if inherited.is_empty() {
+        return Ok(());
+    }
+    if store.delta_base_unread(base.batch_id, &inherited)? {
+        conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
+        return Ok(());
+    }
+    let candidates = store.delta_copy_candidates(
+        destination,
+        &parts.producer.name,
+        base.batch_id,
+        &inherited,
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO delta_copies(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
+    )?;
+    for candidate in candidates {
+        insert.execute(params![
+            candidate.language,
+            candidate.path,
+            candidate.tuple_id,
+            candidate.payload_id,
+            candidate.record,
+            to_json(&candidate.bases)?
+        ])?;
+    }
+    Ok(())
 }
 
 /// The two retained revisions a join reads, each with its header.
@@ -3047,6 +3427,7 @@ fn build_join<'a>(
         identity_kind: descriptor.producer.identity_kind.as_str(),
         descriptor_sha256: parts.descriptor_sha256,
         witnessed: resume.witnessed,
+        copies: RefCell::default(),
     }
 }
 

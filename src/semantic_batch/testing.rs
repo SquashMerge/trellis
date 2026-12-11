@@ -153,6 +153,35 @@ pub fn take_closure_failure_lines() -> Vec<String> {
     CLOSURE_FAILURES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
+thread_local! {
+    static SETTLEMENTS: std::cell::RefCell<SettledDocuments> = std::cell::RefCell::new(SettledDocuments::default());
+}
+
+/// The documents staged joins on this thread settled, and those a delta copied instead
+/// (#1656), as `(language, path)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettledDocuments {
+    pub settled: std::collections::BTreeSet<(String, String)>,
+    pub copied: std::collections::BTreeSet<(String, String)>,
+}
+
+pub(crate) fn note_settlement(document: &native::DocumentKey, copied: bool) {
+    SETTLEMENTS.with(|cell| {
+        let mut documents = cell.borrow_mut();
+        let key = (document.language.clone(), document.path.clone());
+        if copied {
+            documents.copied.insert(key);
+        } else {
+            documents.settled.insert(key);
+        }
+    });
+}
+
+/// What staged joins on this thread settled and copied since the last call (#1656).
+pub fn take_settled_documents() -> SettledDocuments {
+    SETTLEMENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
 /// The terminal error a semantic import request that failed with `error` records (#445).
 pub fn semantic_import_stored_failure(error: &anyhow::Error) -> String {
     crate::store::requests::stored_failure(

@@ -100,6 +100,10 @@ CREATE TABLE out_declaration_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT N
 CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, reference_id TEXT NOT NULL UNIQUE, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(language,path));
+CREATE TABLE delta_prior_symbols(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE delta_prior_unknown(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL, freshness TEXT);
 ";
 
 /// Tables one join attempt fills from its claims and destination. Every attempt clears them all;
@@ -116,6 +120,7 @@ pub const JOIN_TABLES: &[&str] = &[
     "out_references",
     "out_call_bindings",
     "out_type_relationships",
+    "out_settlements",
 ];
 
 fn valid_component(text: &str) -> bool {
@@ -1027,6 +1032,27 @@ impl<'c> StageClaimSink<'c> {
 }
 
 impl ClaimSink for StageClaimSink<'_> {
+    fn skipped_document(
+        &mut self,
+        symbols: Option<&[String]>,
+    ) -> std::result::Result<(), ScipCaptureError> {
+        let Some(symbols) = symbols else {
+            let unknown = self
+                .conn
+                .execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", []);
+            self.record(unknown)?;
+            return Ok(());
+        };
+        for symbol in symbols {
+            let inserted = self
+                .conn
+                .prepare_cached("INSERT OR IGNORE INTO delta_prior_symbols VALUES(?1)")
+                .and_then(|mut statement| statement.execute([symbol]));
+            self.record(inserted)?;
+        }
+        Ok(())
+    }
+
     fn begin_document(
         &mut self,
         doc: &UnitDocument<'_>,

@@ -1492,6 +1492,11 @@ pub(super) fn discover_document(
         sizes::document(document)?,
     ])?)?;
     let claims = DocumentClaims::load(side, document)?;
+    if side.side == 0
+        && let Some(scan) = side.ctx.delta_scan.borrow_mut().as_mut()
+    {
+        scan.check(document, &claims);
+    }
     if claims.claims.is_empty() {
         return Ok(());
     }
@@ -2183,6 +2188,8 @@ mod reservation_tests {
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unread: Default::default(),
             proofs: Default::default(),
+            timer: RefCell::new(crate::diagnostic_markers::PhaseTimer::new("join")),
+            delta_scan: Default::default(),
         }
     }
 
@@ -2449,6 +2456,8 @@ mod reservation_tests {
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unread: Default::default(),
             proofs: Default::default(),
+            timer: RefCell::new(crate::diagnostic_markers::PhaseTimer::new("join")),
+            delta_scan: Default::default(),
         };
         let global = CompletedGlobal {
             ctx: &ctx,

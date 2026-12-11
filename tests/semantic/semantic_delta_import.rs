@@ -680,6 +680,72 @@ fn a_delta_equals_a_full_import_at_the_same_capture() {
     }
 }
 
+fn keys(paths: &[&str]) -> BTreeSet<(String, String)> {
+    paths
+        .iter()
+        .map(|path| ("javascript".to_owned(), (*path).to_owned()))
+        .collect()
+}
+
+/// The `languages` tallies of the report `pin` holds for `run`.
+fn report_languages(world: &World, pin: IndexPin, run: &Run) -> serde_json::Value {
+    world
+        .store
+        .semantic_batch_report_at(pin, &run.sha)
+        .unwrap()
+        .unwrap()["languages"]
+        .clone()
+}
+
+/// #1656: a one-file body edit settles only the edited document and the one that calls into
+/// it; every other inherited document keeps its head tuple. The delta's evidence and its
+/// report's tallies still equal a full import of the same capture.
+#[test]
+fn a_one_file_delta_settles_only_the_affected_documents() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let _ = testing::take_settled_documents();
+    let delta_run = world.delta(&["src/b.js"]);
+    let delta = world.import(&delta_run).unwrap();
+    let work = testing::take_settled_documents();
+    // a.js calls `beta`, which b.js defines: its rows name b.js, and its claims name a
+    // symbol b.js gives presence to.
+    assert_eq!(work.settled, keys(&["src/a.js", "src/b.js"]));
+    assert_eq!(work.copied, keys(&["src/c.js", "src/k.js", "src/u.js"]));
+    let full_run = world.full();
+    let full = world.import(&full_run).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    assert_eq!(
+        report_languages(&world, delta, &delta_run),
+        report_languages(&world, full, &full_run)
+    );
+}
+
+/// #1656 over a selected delta: the next delta on the same base re-emits both edited
+/// documents, settles them and their callers, and copies the rest from the head, which the
+/// earlier delta published. It still equals a full import of its capture.
+#[test]
+fn a_delta_after_a_delta_copies_from_the_head() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+    world.edit(&[("src/k.js", Some("class K { run(){ return 1; } }\n"))]);
+    let _ = testing::take_settled_documents();
+    let delta_run = world.delta(&["src/b.js", "src/k.js"]);
+    let delta = world.import(&delta_run).unwrap();
+    let work = testing::take_settled_documents();
+    assert_eq!(
+        work.settled,
+        keys(&["src/a.js", "src/b.js", "src/k.js", "src/u.js"])
+    );
+    assert_eq!(work.copied, keys(&["src/c.js"]));
+    let full_run = world.full();
+    let full = world.import(&full_run).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    assert_eq!(
+        report_languages(&world, delta, &delta_run),
+        report_languages(&world, full, &full_run)
+    );
+}
+
 /// A direct call to a method another document declares keeps its `direct` while that document
 /// is unchanged since the capture, and every read demotes it otherwise (#1279). An inherited
 /// caller's base payload names the target's hash at C, so it is reused only while the target is

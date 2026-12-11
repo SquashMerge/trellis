@@ -816,6 +816,7 @@ pub fn stage_batch(
 ) -> Result<AdmittedBatch> {
     #[cfg(feature = "test-support")]
     super::testing::reset_whole_snapshot_reads();
+    let mut timer = crate::diagnostic_markers::PhaseTimer::new("stage");
     check_cancel(cancel)?;
     let root = input.input_root.as_path();
     let (file, len) = open_semantic_input(root, descriptor_path)?;
@@ -861,6 +862,7 @@ pub fn stage_batch(
     };
     let mut inputs = FileInputs { root };
     passes.begin(stage.conn()?, &bytes, descriptor_sha256)?;
+    timer.mark("descriptor");
     let delta = match descriptor.delta {
         Some(_) => Some(super::delta::admit_base(
             store,
@@ -871,6 +873,7 @@ pub fn stage_batch(
         )?),
         None => None,
     };
+    timer.mark("delta_base");
     let cargo_targets = store.with_native_reader(captured, |reader| {
         let mut native = ReaderSource {
             reader,
@@ -878,7 +881,9 @@ pub fn stage_batch(
         };
         passes.source_pass(stage.conn()?, &mut inputs, &mut native, counters)
     })?;
+    timer.mark("source_pass");
     passes.coverage_pass(stage.conn()?, &mut inputs, counters)?;
+    timer.mark("coverage_pass");
     let dir = stage.dir().to_owned();
     store.with_native_reader(captured, |reader| {
         let mut native = ReaderSource {
@@ -893,6 +898,7 @@ pub fn stage_batch(
             &cargo_targets,
             counters,
         )?;
+        timer.mark("artifact_pass");
         if let Some(base) = &delta {
             super::delta::base_artifact_pass(
                 &passes,
@@ -905,6 +911,7 @@ pub fn stage_batch(
                 counters,
             )?;
             check_assigned_documents(stage.conn()?)?;
+            timer.mark("base_artifact_pass");
         }
         Ok(())
     })?;

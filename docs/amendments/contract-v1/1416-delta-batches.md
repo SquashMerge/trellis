@@ -92,6 +92,7 @@ rule, per-document cap and exclusion applies per artifact, unchanged. The delta 
 producer's whole effective contribution in one compare-and-swap transaction, as any batch does,
 and the revision's selection names both the delta and its base. FULL, for a selection with a
 delta, is the from-scratch join of its effective batch, and a completed S still equals that FULL.
+*Amended by [#1656: a delta copies its unaffected inherited documents from the head](1656-delta-copies-unaffected.md).*
 
 **Proof identity.** An inherited document keeps its base raw proofs: its `capturedProofId`,
 `factDigest`, `artifactHash` and `SemanticBasis` name the base artifact and capture C. Decision
