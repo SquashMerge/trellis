@@ -9,6 +9,13 @@ import { createRequire } from "node:module";
 const require = createRequire(new URL("./mcp/package.json", import.meta.url));
 const { ListToolsResultSchema, ListPromptsResultSchema, GetPromptResultSchema } = require("@modelcontextprotocol/sdk/types.js");
 const tools = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog.json", import.meta.url)));
+// #1645: a published full schema inlines each definition wherever that is smaller (every one
+// used once, for example), so a test names where a definition sits by its JSON pointer.
+const at = (schema, pointer) => pointer.split("/").slice(1).reduce((node, key) => node[key], schema);
+const SYMBOL = "/oneOf/0/properties/data/properties/symbols/items/anyOf/0";
+const SEARCH_HIT = "/oneOf/0/properties/data/properties/hits/items/anyOf/0";
+const SEARCH_INDEX = "/oneOf/0/properties/data/properties/searchIndex";
+const CALL_ITEM = "/oneOf/0/properties/data/properties/calls/items";
 
 test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
   for (const result of [{ tools }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools }]) {
@@ -75,12 +82,12 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
 });
 
 test("find and declaration schemas require closed declaration roles", () => {
-  for (const [toolName, definitionName] of [
-    ["trellis_find_symbols", "Symbol"],
-    ["trellis_search_symbols", "SearchHit"],
-    ["trellis_declaration", "Declaration"],
+  for (const [toolName, pointer] of [
+    ["trellis_find_symbols", SYMBOL],
+    ["trellis_search_symbols", SEARCH_HIT],
+    ["trellis_declaration", "/oneOf/0/properties/data/properties/declaration"],
   ]) {
-    const definition = tools.find(tool => tool.name === toolName).outputSchema.$defs[definitionName];
+    const definition = at(tools.find(tool => tool.name === toolName).outputSchema, pointer);
     assert.deepEqual(definition.properties.role.enum, ["test", "production"]);
     assert.ok(definition.required.includes("role"));
     assert.equal(definition.additionalProperties, false);
@@ -104,6 +111,7 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
 // Draft 2020-12 is the advertised wire schema, rather than an SDK-only shape check.
 const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
+const compileAt = (schema, pointer) => ajv.compile({ ...at(schema, pointer), $defs: schema.$defs });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
 test("the opt-in sixteen-tool order and describe version are explicit", () => {
@@ -115,14 +123,15 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 55);
+  assert.equal(describe.toolVersion.const, 63);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
-  const findSymbol = tools[1].outputSchema.$defs.Symbol;
-  const { rank, matchedBy, ...symbolFields } = search.outputSchema.$defs.SearchHit.properties;
+  const findSymbol = at(tools[1].outputSchema, SYMBOL);
+  const hit = at(search.outputSchema, SEARCH_HIT);
+  const { rank, matchedBy, ...symbolFields } = hit.properties;
   assert.deepEqual(symbolFields, findSymbol.properties);
-  assert.deepEqual(search.outputSchema.$defs.SearchHit.required,
+  assert.deepEqual(hit.required,
     [...findSymbol.required, "rank", "matchedBy"]);
 });
 
@@ -166,7 +175,7 @@ test("ranked metrics success and every failure branch are explicit", () => {
     "root_changed", "store_unavailable", "checkout_capacity", "daemon_unavailable", "daemon_stopping",
     "outcome_unknown", "input_bounds_exceeded", "invalid_rules", "bounded_work", "response_too_large",
     "workspace_selection_failed", "building"];
-  assert.deepEqual(ranked.outputSchema.$defs.Failure.properties.error.properties.code.enum, codes);
+  assert.deepEqual(ranked.outputSchema.oneOf.at(-1).properties.error.properties.code.enum, codes);
   for (const code of codes) {
     const failure = {
       schemaVersion: 1, requestId: "r", workspace: "/w", catchingUp: false,
@@ -237,9 +246,7 @@ test("declaration advertises a boolean body opt-in and has a closed body schema"
 });
 
 test("describe configuration is optional, closed, and separate from query readiness", () => {
-  const schema = tools[0].outputSchema;
-  const validate = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs,
-    $ref: "#/$defs/SearchAvailability" });
+  const validate = compileAt(tools[0].outputSchema, SEARCH_INDEX);
   const availability = { backend: "cpu", unavailableReason: "model_not_configured" };
   const configuration = {
     configFile: "/home/test/.config/trellis/config.toml", modelsDir: "/home/test/models",
@@ -266,8 +273,7 @@ test("describe configuration is optional, closed, and separate from query readin
   ]) {
     assert.equal(validate({ ...availability, configuration: invalid }), false);
   }
-  const validateReadiness = ajv.compile({ $schema: search.outputSchema.$schema,
-    $defs: search.outputSchema.$defs, $ref: "#/$defs/SearchIndexStatus" });
+  const validateReadiness = compileAt(search.outputSchema, SEARCH_INDEX);
   const readiness = { state: "unavailable", modelId: null, modelName: null, backend: "cpu",
     declarations: 1, embedded: 0, lexical: "complete", unavailableReason: "model_not_configured" };
   assert.ok(validateReadiness(readiness), JSON.stringify(validateReadiness.errors));
@@ -275,11 +281,16 @@ test("describe configuration is optional, closed, and separate from query readin
 });
 
 test("native coverage labels do not claim the selected semantic tier", () => {
+  const scope = "/properties/data/properties/scopeCoverage/items";
+  const languageStatus = {
+    trellis_workspace_describe: "/oneOf/0/properties/data/properties/languages/items",
+    trellis_find_symbols: `/oneOf/0${scope}`, trellis_search_symbols: `/oneOf/0${scope}`,
+    trellis_declaration: `/oneOf/1${scope}`, trellis_outgoing_calls: `/oneOf/1${scope}`,
+    trellis_incoming_calls: "/$defs/LanguageStatus", trellis_call_graph: `/oneOf/1${scope}`,
+  };
   for (const tool of tools) {
-    const schema = tool.outputSchema;
-    if (!schema.$defs?.LanguageStatus) continue;
-    const validate = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs,
-      $ref: "#/$defs/LanguageStatus" });
+    if (!(tool.name in languageStatus)) continue;
+    const validate = compileAt(tool.outputSchema, languageStatus[tool.name]);
     const coverage = { selected: 2, complete: 1, partial: 1, failed: 0, unselected: 0 };
     const documentStatus = { olderBasis: 3, catchingUp: 1, needsReimport: 0 };
     const semantic = { available: true, producerId: "rust-analyzer", freshness: "fresh",
@@ -308,9 +319,9 @@ test("native coverage labels do not claim the selected semantic tier", () => {
     }
   }
   // The field rename must not rewrite item-level evidence semantics.
-  assert.deepEqual(tools[1].outputSchema.$defs.Symbol.properties.evidenceTier,
+  assert.deepEqual(at(tools[1].outputSchema, SYMBOL).properties.evidenceTier,
     { const: "syntax" });
-  assert.deepEqual(tools[4].outputSchema.$defs.CallItem.properties.evidenceTier.enum,
+  assert.deepEqual(at(tools[4].outputSchema, CALL_ITEM).properties.evidenceTier.enum,
     ["syntax", "semantic"]);
 });
 
@@ -331,10 +342,7 @@ test("search accepts only its closed public input", () => {
 });
 
 test("search status and rank membership definitions are closed", () => {
-  const defs = search.outputSchema.$defs;
-  const definition = name => ajv.compile({ $schema: search.outputSchema.$schema,
-    $defs: defs, $ref: `#/$defs/${name}` });
-  const validateStatus = definition("SearchIndexStatus");
+  const validateStatus = compileAt(search.outputSchema, SEARCH_INDEX);
   const status = { state: "unavailable", modelId: null, modelName: null, backend: null,
     declarations: 3, embedded: 0, lexical: "complete", unavailableReason: null };
   for (const backend of [null, "cpu", "metal"]) {
@@ -349,14 +357,15 @@ test("search status and rank membership definitions are closed", () => {
     delete missing[field];
     assert.equal(validateStatus(missing), false, field);
   }
-  const validateArms = ajv.compile(defs.SearchHit.properties.matchedBy);
+  const hit = at(search.outputSchema, SEARCH_HIT);
+  const validateArms = ajv.compile(hit.properties.matchedBy);
   for (const arms of [["lexical"], ["vector"], ["lexical", "vector"]]) {
     assert.ok(validateArms(arms));
   }
   for (const arms of [[], ["vector", "lexical"], ["lexical", "lexical"], ["other"]]) {
     assert.equal(validateArms(arms), false);
   }
-  const validateRank = ajv.compile(defs.SearchHit.properties.rank);
+  const validateRank = ajv.compile(hit.properties.rank);
   assert.ok(validateRank(1));
   for (const rank of [0, -1, 1.5, null]) assert.equal(validateRank(rank), false);
 });
@@ -406,7 +415,7 @@ test("outgoing calls accept a closed includeExternal; incoming calls do not", ()
 // scope rows may be fewer than five but never none; the full shapes still validate.
 test("compact call items drop hints and labels; compact incoming keeps at least one scope row", () => {
   const outgoing = tools.find(tool => tool.name === "trellis_outgoing_calls").outputSchema;
-  const item = ajv.compile({ $defs: outgoing.$defs, $ref: "#/$defs/CallItem" });
+  const item = compileAt(outgoing, CALL_ITEM);
   const compact = {
     callId: `occ:v2:${"b".repeat(32)}`, ownerSyntaxId: `sid:v1:${"a".repeat(32)}`, ordinal: 0, doc: 0,
     lines: { start: 3, end: 3 }, range: { start: 40, end: 50 }, calleeRange: { start: 40, end: 43 },
@@ -640,9 +649,10 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
       assert.equal(validate(failure).valid, want, `${tool.name} ${JSON.stringify(failure)}`);
     }
     // The root keeps one failure branch, last, and the old per-shape definitions are gone.
-    assert.deepEqual(tool.outputSchema.oneOf.at(-1), { $ref: "#/$defs/Failure" }, tool.name);
-    for (const gone of ["NoWorkspaceFailure", "AttemptedWorkspace", "ResolvedFailureCode", "BuildingError",
-      "LocatedRuleError"])
+    // #1645: the one `Failure` is written in place there.
+    assert.deepEqual(tool.outputSchema.oneOf.at(-1).required, ["schemaVersion", "requestId", "error"], tool.name);
+    for (const gone of ["Failure", "NoWorkspaceFailure", "AttemptedWorkspace", "ResolvedFailureCode",
+      "BuildingError", "LocatedRuleError"])
       assert.ok(!(gone in tool.outputSchema.$defs), `${tool.name} ${gone}`);
   }
   assert.ok(accepted > 2000, `${accepted} accepted failures`);
