@@ -3,7 +3,7 @@
 - **Issue:** [#1637](https://github.com/SquashMerge/trellis/issues/1637)
 - **Owner ruling:** the owner approved building [#1637](https://github.com/SquashMerge/trellis/issues/1637) on 2026-12-10: add a per-language site-level summary to `scopeCoverage` and its CLI equivalent (bound sites, sites without evidence, unresolved sites and opaque-construct skips by gap kind), from the published index with no extra pass over sources at read time, keep the per-document states, and say what `partial` means
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification by the supervisor under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-10 approval of #1637
+- **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-10 approval of #1637. Text cleared by Prime2 at 728197e3 (PR #1644)
 - **Amends:** [Amendment (#528): imported evidence and agent-sized responses](../../mcp-readonly-pilot-contract.md#amendment-528-imported-evidence-and-agent-sized-responses), [Import trust and freshness](../../daemon-v1.md#import-trust-and-freshness)
 
 A Rust document's semantic tuple is `partial` when even one producer occurrence in it could
