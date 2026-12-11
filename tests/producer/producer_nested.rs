@@ -469,6 +469,41 @@ fn a_nested_sessions_build_script_without_output_is_named_on_its_root() {
     assert_eq!(record.get("buildScriptsWithoutOutput"), None, "{record}");
 }
 
+/// A nested root whose session ran a build script without output, and then failed, falls back
+/// to its one-shot run: no session served it, so its entry carries no note (#1651).
+#[test]
+fn a_nested_root_served_by_its_one_shot_run_carries_no_session_note() {
+    let world = resident_world_with(&[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")], checkout);
+    opted_in(&world);
+    let edited = ws_artifact(&world, 1);
+    let root = root_artifact(&world, 9);
+    world.mode(json!({
+        "emit": root,
+        "driver": {"log": root_log(&world), "full": {"emit": root}, "delta": {}},
+        "nested": {"src/lib.rs": {
+            "emit": edited,
+            "driver": {
+                "log": nested_log(&world),
+                "error": "internal",
+                "buildScripts": {"ws-0123456789abcdef": false},
+            },
+        }},
+    }));
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { helper(); }\nfn helper() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    // The session was leased and asked: it scanned its target before it failed.
+    assert_eq!(nested_requests(&world).len(), 1);
+    let ws = &record["nestedRoots"]["roots"][0];
+    assert_eq!((&ws["path"], &ws["via"]), (&json!("ws"), &json!("oneShot")));
+    assert_eq!(ws.get("buildScriptsWithoutOutput"), None, "{record}");
+}
+
 #[test]
 fn an_edit_in_the_root_workspace_leaves_nested_roots_alone() {
     let world = resident_world();

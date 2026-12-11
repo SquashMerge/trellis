@@ -459,10 +459,13 @@ impl Run<'_> {
                 }
             }
         }
-        // What each root's last session ran without output (#1651).
+        // What each root's last session ran without output (#1651), on a root that session
+        // served: a root that fell back to its one-shot run, or failed, carries none.
         for recorded in &mut output.record.roots {
-            recorded.build_scripts_without_output =
-                self.nested_build_scripts.remove(&recorded.path);
+            let note = self.nested_build_scripts.remove(&recorded.path);
+            if recorded.via.as_deref() == Some("session") {
+                recorded.build_scripts_without_output = note;
+            }
         }
         Ok(Some(output))
     }

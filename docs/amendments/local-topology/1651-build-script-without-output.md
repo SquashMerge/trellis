@@ -17,19 +17,28 @@ for example because it reads a file Trellis doesn't capture. Its package then ha
 paths, and, as for a script that names none, every file of the package is a build input. So an
 edit anywhere in that package restarts the server.
 
-**Run record.** An automatic run records, for each rust-analyzer server it leases, the sorted
-names of the packages whose build script ran under that server's target directory (a run
-directory `<target>/[<triple>/]<profile>/build/<name>-<hash>/` holding `out/` or
-`invoked.timestamp`) and none of whose run directories holds Cargo's `output`:
+**Run record.** An automatic run records, for each rust-analyzer server it leases to emit, the
+sorted names of the packages whose build script ran under that server's target directory and none
+of whose run directories holds Cargo's `output`. A run directory is
+`<target>/[<triple>/]<profile>/build/<name>-<hash>/`, holding `out/` or `invoked.timestamp`.
 
-- the checkout root's server, as `buildScriptsWithoutOutput` on the run record;
-- a nested Cargo workspace root's resident session (#1636), as `buildScriptsWithoutOutput` on
-  that root's entry in `nestedRoots.roots`.
+- **The checkout root's server**, leased for a full or delta emission: `buildScriptsWithoutOutput`
+  on the run record.
+- **A nested Cargo workspace root's resident session (#1636)** that served the root's emission
+  (`via: "session"`): `buildScriptsWithoutOutput` on that root's entry in `nestedRoots.roots`.
 
-Each field is absent when every build script that ran under that server recorded its output,
-and on a nested root that no session served (`cache`, `oneShot` or `inherited`). A server or
-session started again after an inputs change or a `reload` replaces its own note. The note is a
-report only: it changes neither the fallback nor the run's outcome. If the checkout root's note
-cannot be written, the run falls back to the batch command, as a failed transition to `running`
-does; if a nested session's server directory cannot be read, that root falls back to its
-one-shot run.
+**What isn't recorded.** A lease that only probes is not one of these. On a nested-only step, the
+checkout root's server is asked only whether the step changes its build inputs, and that leaves
+no run-level note. Each field is absent when every build script that ran under that server
+recorded its output. It is also absent on a nested root no session served: `cache`, `oneShot`
+(including a session that failed, or whose restart was refused, before the root fell back to
+its one-shot run), `inherited`, or `failed`.
+
+**Restarts.** A server or session started again after an inputs change or a `reload` replaces its
+own note.
+
+**The note is a report only.** It changes neither the fallback nor the run's outcome.
+
+**If recording fails.** If the checkout root's note cannot be written, the run falls back to the
+batch command, as a failed transition to `running` does. If a nested session's server directory
+cannot be read, that root falls back to its one-shot run.
