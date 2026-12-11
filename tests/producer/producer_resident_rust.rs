@@ -551,6 +551,68 @@ fn a_server_takes_the_kept_build_data_and_keeps_it_at_a_clean_stop() {
     assert_eq!(runs(), 3, "the batch run reused the server's build data");
 }
 
+/// A build script the server ran without recording its output (it failed) makes its whole
+/// package a build input, so the run record names it (#1651); one that recorded its output, and
+/// a server whose scripts all did, are not named.
+#[test]
+fn a_build_script_that_recorded_no_output_is_named_in_the_run_record() {
+    let world = world(&[], &[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")]);
+    approve(&world, &[]);
+    let full = world.artifact(|_| {});
+    mode(
+        &world,
+        None,
+        json!({
+            "buildScripts": {
+                "app-0123456789abcdef": true,
+                "my-gen-89abcdef01234567": false,
+                "my-gen-fedcba9876543210": false,
+            },
+            "full": {"emit": full},
+        }),
+    );
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(records[0]["resident"], "resident: full (first use)");
+    assert_eq!(records[0]["buildScriptsWithoutOutput"], json!(["my-gen"]));
+}
+
+#[test]
+fn build_scripts_that_recorded_their_output_are_not_named() {
+    let world = world(&[], &[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")]);
+    approve(&world, &[]);
+    let full = world.artifact(|_| {});
+    mode(
+        &world,
+        None,
+        json!({
+            // A stale failed run beside a recorded one: the driver reads the recorded output.
+            "buildScripts": {"gen-0123456789abcdef": true, "gen-89abcdef01234567": false},
+            "full": {"emit": full},
+        }),
+    );
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0].get("buildScriptsWithoutOutput"),
+        None,
+        "{}",
+        records[0]
+    );
+}
+
 #[test]
 fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
     let world = world(

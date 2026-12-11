@@ -462,6 +462,55 @@ pub fn pyrefly_check_args(batch: &[String]) -> Result<Vec<String>> {
 /// The placeholder that stands for a server's directory when its key is computed.
 pub const SERVER_PLACEHOLDER: &str = "{serverDir}";
 
+/// The packages whose build script ran under `target`, a server's `CARGO_TARGET_DIR`, without
+/// recording its output (#1651), sorted. Cargo writes a run's `output`, the lines the driver
+/// reads `rerun-if-changed` paths from, only when the script succeeds; a run directory
+/// (`<target>/[<triple>/]<profile>/build/<name>-<hash>/`, holding `out/` or
+/// `invoked.timestamp`) without one is a script that failed. A package counts when none of its
+/// run directories holds an output, as the driver reads them: the driver then takes every file
+/// of the package for a build input. Unreadable directories count as empty.
+pub fn build_scripts_without_output(target: &Path) -> Vec<String> {
+    let dirs = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut builds = Vec::new();
+    for first in dirs(target) {
+        builds.push(first.join("build"));
+        for second in dirs(&first) {
+            builds.push(second.join("build"));
+        }
+    }
+    let mut ran = BTreeSet::new();
+    let mut recorded = BTreeSet::new();
+    for build in builds {
+        for dir in dirs(&build) {
+            let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some((package, hash)) = name.rsplit_once('-') else {
+                continue;
+            };
+            if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            if dir.join("output").is_file() {
+                recorded.insert(package.to_owned());
+            } else if dir.join("out").is_dir() || dir.join("invoked.timestamp").is_file() {
+                ran.insert(package.to_owned());
+            }
+        }
+    }
+    ran.difference(&recorded).cloned().collect()
+}
+
 /// Write the driver into a new server's directory, with the server's private `home/`, `tmp/`,
 /// `out/` and `logs/`. Trellis writes these; nothing comes from the checkout. rust-analyzer's
 /// driver is copied from its installed binary, and the copy must have the qualified hash, so

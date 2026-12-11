@@ -1220,6 +1220,10 @@ impl Run<'_> {
             Err(refusal) => return Used::Fallback(refusal.code()),
         };
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_LEASED_SOCKET");
+        if let Err(error) = self.note_build_scripts(&lease) {
+            lease.complete();
+            return Used::Fallback(resident_failed(&error));
+        }
         // Until the worktree is touched the server is as it was: a cancel returns it ready.
         match self.transition(RunState::Running) {
             Ok(true) => {}
@@ -1311,6 +1315,26 @@ impl Run<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Record the build scripts the leased server ran without recording their output (#1651).
+    /// Such a script makes its whole package a build input, so an edit anywhere in the package
+    /// restarts the server; the record says why.
+    fn note_build_scripts(&mut self, lease: &ResidentLease) -> Result<()> {
+        if !profiles::keeps_build_data(&self.prepared.row) {
+            return Ok(());
+        }
+        let (roots, identity) = self.ctx.store.state_topology();
+        let server = StateDir::open(roots, identity)?
+            .resident_dir(self.prepared.row.target.name(), lease.server_id())?;
+        let missing = resident_use::build_scripts_without_output(&server.join("target"));
+        // A restarted server replaces the stopped one's note.
+        let missing = (!missing.is_empty()).then_some(missing);
+        if self.recorder.record.build_scripts_without_output == missing {
+            return Ok(());
+        }
+        self.recorder
+            .update(|record| record.build_scripts_without_output = missing)
     }
 
     /// The leased part of a use.
@@ -2097,6 +2121,7 @@ impl ProducerOwner {
             resident: None,
             coverage: None,
             build_output_omitted: None,
+            build_scripts_without_output: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
         // activation) never takes it for a crash leftover (#1239).

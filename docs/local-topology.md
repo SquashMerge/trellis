@@ -368,6 +368,8 @@ A value out of range, including `minIntervalSecs` below its floor of 60, is reje
 
 *Amended by [#1419: rust-analyzer's resident row runs the released driver](amendments/local-topology/1419-rust-analyzer-resident.md).*
 
+*Amended by [#1651: a build script that records no output is named in the run record](amendments/local-topology/1651-build-script-without-output.md).*
+
 *Amended by [#1508: Pyrefly's resident row runs the released driver](amendments/local-topology/1508-pyrefly-resident.md).*
 
 *Amended by [#1547: scip-java's resident row keeps a warm Gradle build in the checkout](amendments/local-topology/1547-java-resident.md): `[auto.scip-java]` also takes `residentExcludeTasks`.*

@@ -37,7 +37,10 @@
 //! - `hang`: file; it is created and the stub sleeps without answering;
 //! - `ready`: a JSON object to send instead of the ready line, or `"skip"` to send none;
 //! - `buildData`: file; as in batch mode, the server appends to `$CARGO_TARGET_DIR/stub-runs`
-//!   at start and writes the number of lines there into it.
+//!   at start and writes the number of lines there into it;
+//! - `buildScripts`: `{"<package>-<hash>": recorded}`; at start the server makes each build
+//!   script run directory `$CARGO_TARGET_DIR/debug/build/<package>-<hash>/out`, with Cargo's
+//!   `output` file when `recorded` is true (#1651).
 //!
 //! With `--resident-native <key>` it speaks a native driver's variant, rust-analyzer's (#1419,
 //! `rustAnalyzer`) or Pyrefly's (#1508, `pyrefly`): its ready line names the engine under that
@@ -282,6 +285,17 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             .lines()
             .count();
         fs::write(report, count.to_string()).expect("build data report");
+    }
+    if let Some(scripts) = mode["buildScripts"].as_object() {
+        let target = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR"));
+        for (name, recorded) in scripts {
+            let run = target.join("debug/build").join(name);
+            fs::create_dir_all(run.join("out")).expect("build script run directory");
+            if recorded.as_bool() == Some(true) {
+                fs::write(run.join("output"), "cargo:rerun-if-changed=build.rs\n")
+                    .expect("build script output");
+            }
+        }
     }
     match &mode["ready"] {
         Value::String(skip) if skip == "skip" => {}

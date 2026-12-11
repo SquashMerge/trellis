@@ -264,3 +264,136 @@ fn automatic_runs_use_the_resident_rust_analyzer_driver() {
 fn automatic_runs_use_the_resident_rust_analyzer_driver_strict() {
     assert!(resident_runs(Availability::Required).is_some());
 }
+
+/// A daemon with the resident rust-analyzer driver on the Rust fixture plus a build script
+/// (`build_rs`) and the files it may read, after the manual run that approves automatic runs
+/// and the first automatic run (a full emission), whose record is returned.
+fn with_build_script(
+    availability: Availability,
+    build_rs: &str,
+) -> Option<(support::Checkout, Value)> {
+    let driver = driver(availability)?;
+    let (name, value) = support::auto_intervals(50, 0, 200);
+    let mut env = real::real_producer_env();
+    env.push((name, value));
+    env.push(support::native_watcher());
+    env.push((
+        "TRELLIS_TEST_RA_DRIVER".to_owned(),
+        driver.display().to_string(),
+    ));
+    let checkout = start_checkout(
+        |root| {
+            real::copy_tree(&real::fixture_dir("rust"), root);
+            fs::write(root.join("build.rs"), build_rs).unwrap();
+            fs::create_dir(root.join("gen")).unwrap();
+            fs::write(root.join("gen/names.rs"), "pub fn generated() {}\n").unwrap();
+            // Not a file Trellis captures: a producer's worktree never holds it.
+            fs::write(root.join("gen/names.txt"), "generated\n").unwrap();
+            fs::create_dir(root.join(".git")).unwrap();
+        },
+        &env,
+    );
+    let plan = availability.resolve(PRODUCER, real::plan(&checkout, PRODUCER, "trusted", &[]))?;
+    let hash = plan["planSha256"].as_str().unwrap().to_owned();
+    let output = real::producer_command(
+        &checkout,
+        "run",
+        PRODUCER,
+        &["--trust", "trusted", "--plan-sha256", &hash],
+    )
+    .output()
+    .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["outcome"], "imported", "{reply}");
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
+    edit(&checkout, "src/util.rs", &util(3));
+    let first = ended(&checkout, 1).remove(0);
+    assert_eq!(first["outcome"], "imported", "{first}");
+    assert_eq!(first["resident"], "resident: full (first use)");
+    Some((checkout, first))
+}
+
+fn util(factor: u32) -> String {
+    format!("pub fn double(value: u32) -> u32 {{\n    value * {factor}\n}}\n")
+}
+
+/// A build script that names its inputs narrowly (#1651): an edit outside them takes the delta
+/// path on the same server, and an edit to one restarts it.
+fn narrow_build_script(availability: Availability) -> Option<String> {
+    let build_rs = "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=gen/names.rs\");\n    let code = std::fs::read_to_string(\"gen/names.rs\").unwrap();\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(std::path::Path::new(&out).join(\"names.rs\"), code).unwrap();\n}\n";
+    let (checkout, first) = with_build_script(availability, build_rs)?;
+    assert_eq!(first.get("buildScriptsWithoutOutput"), None, "{first}");
+
+    edit(&checkout, "src/util.rs", &util(4));
+    let records = ended(&checkout, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: delta", "{}", records[1]);
+
+    edit(
+        &checkout,
+        "gen/names.rs",
+        "pub fn generated() {}\npub fn more() {}\n",
+    );
+    let records = ended(&checkout, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(
+        records[2]["resident"], "resident: full (inputs changed)",
+        "{}",
+        records[2]
+    );
+    let line = "E2E-EVIDENCE producer=rust-analyzer resident buildScript=narrow outside=delta inside=reload".to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn a_narrow_build_script_keeps_other_edits_on_the_resident_delta_path() {
+    narrow_build_script(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn a_narrow_build_script_keeps_other_edits_on_the_resident_delta_path_strict() {
+    assert!(narrow_build_script(Availability::Required).is_some());
+}
+
+/// A build script that fails in the worktree, here on a file Trellis does not capture, records
+/// no output: its whole package is a build input, so every edit restarts the server, and each
+/// run's record names it (#1651).
+fn failing_build_script(availability: Availability) -> Option<String> {
+    let build_rs = "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=gen/names.txt\");\n    std::fs::read_to_string(\"gen/names.txt\").expect(\"read gen/names.txt\");\n}\n";
+    let (checkout, first) = with_build_script(availability, build_rs)?;
+    assert_eq!(
+        first["buildScriptsWithoutOutput"],
+        json!(["trellis_fixture"]),
+        "{first}"
+    );
+
+    edit(&checkout, "src/util.rs", &util(4));
+    let records = ended(&checkout, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(
+        records[1]["resident"], "resident: full (inputs changed)",
+        "{}",
+        records[1]
+    );
+    assert_eq!(
+        records[1]["buildScriptsWithoutOutput"],
+        json!(["trellis_fixture"])
+    );
+    let line =
+        "E2E-EVIDENCE producer=rust-analyzer resident buildScript=failed reported=true".to_owned();
+    println!("{line}");
+    Some(line)
+}
+
+#[test]
+fn a_build_script_without_output_is_reported_and_restarts_on_every_edit() {
+    failing_build_script(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn a_build_script_without_output_is_reported_and_restarts_on_every_edit_strict() {
+    assert!(failing_build_script(Availability::Required).is_some());
+}

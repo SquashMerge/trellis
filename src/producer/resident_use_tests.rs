@@ -1213,3 +1213,91 @@ fn an_artifact_limit_is_its_own_reply() {
         "resident: malformed reply"
     );
 }
+
+/// Cargo's build script run directories, at both depths the driver reads, by whether any run of
+/// the package recorded its output (#1651); compile directories and other names are not runs.
+#[test]
+fn build_scripts_without_output_are_the_packages_no_run_of_which_recorded_one() {
+    let target = tempfile::tempdir().unwrap();
+    let run = |relative: &str, output: bool| {
+        let dir = target.path().join(relative);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        if output {
+            fs::write(dir.join("output"), "cargo:rerun-if-changed=build.rs\n").unwrap();
+        }
+    };
+    assert!(build_scripts_without_output(target.path()).is_empty());
+    run("debug/build/trellis-57874b13e3db3e30", false);
+    run(
+        "aarch64-apple-darwin/debug/build/cross-gen-0123456789abcdef",
+        false,
+    );
+    run("debug/build/ok-0123456789abcdef", true);
+    run("debug/build/stale-0123456789abcdef", false);
+    run("debug/build/stale-fedcba9876543210", true);
+    run("debug/build/not-a-hash", false);
+    // A compile directory holds the script binary, never `out/` or `output`.
+    fs::create_dir_all(target.path().join("debug/build/compiled-977d9cff51c26358")).unwrap();
+    fs::write(
+        target
+            .path()
+            .join("debug/build/compiled-977d9cff51c26358/build-script-build"),
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        build_scripts_without_output(target.path()),
+        ["cross-gen", "trellis"]
+    );
+}
+
+/// The driver hashes build.rs compiles in are those of every driver file, read whole (#1651):
+/// a checkout that holds them all never gets the marker build.rs hashes for a missing one,
+/// which only a producer's worktree (the captured files alone) sees.
+#[test]
+fn a_full_checkouts_driver_hashes_cover_every_driver_file() {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hash = |files: &[String]| {
+        let mut hash = Sha256::new();
+        for file in files {
+            let bytes = std::fs::read(root.join(file)).unwrap();
+            hash.update(file.as_bytes());
+            hash.update([0]);
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        }
+        hex::encode(hash.finalize())
+    };
+    let native = |driver: &str, patch: &str| {
+        let mut files = vec![
+            format!("{driver}/Cargo.toml"),
+            format!("{driver}/Cargo.lock"),
+            format!("{driver}/{patch}"),
+        ];
+        let mut sources: Vec<String> = std::fs::read_dir(root.join(driver).join("src"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".rs"))
+            .map(|name| format!("{driver}/src/{name}"))
+            .collect();
+        sources.sort();
+        files.extend(sources);
+        hash(&files)
+    };
+    assert_eq!(
+        native("drivers/rust-analyzer", "ide-compute-only.patch"),
+        crate::producer_pin::RUST_ANALYZER_DRIVER_SOURCE_SHA256
+    );
+    assert_eq!(
+        native("drivers/pyrefly", "pyrefly-driver.patch"),
+        crate::producer_pin::PYREFLY_DRIVER_SOURCE_SHA256
+    );
+    assert_eq!(
+        hash(&[
+            "src/producer/java_driver.rs".to_owned(),
+            "src/producer/drivers/scip-java-resident-init.gradle".to_owned(),
+        ]),
+        crate::producer_pin::JAVA_DRIVER_SHA256
+    );
+}

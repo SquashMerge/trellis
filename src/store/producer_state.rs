@@ -217,6 +217,12 @@ pub struct RunRecord {
     /// admission (#1510). `None` when nothing was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_output_omitted: Option<crate::producer_records::BuildOutputOmission>,
+    /// The packages whose build script a resident rust-analyzer use's server ran without
+    /// recording its output (#1651): the script failed, for example on a file its worktree
+    /// does not hold, so the server counts every file of the package as a build input and an
+    /// edit there restarts it. `None` when every build script recorded its output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_scripts_without_output: Option<Vec<String>>,
 }
 
 /// `pickup.json` (D6): at most one entry per producer.
