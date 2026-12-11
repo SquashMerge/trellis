@@ -292,7 +292,7 @@ class SchemaParity(unittest.TestCase):
             db.execute("INSERT INTO semantic_revision_raw_selections VALUES(?,'scip-typescript',1,?,NULL,NULL,0)",
                        (pins[name], pins["r1"]))
         payload_id = tuple_id
-        db.execute("INSERT INTO semantic_payloads VALUES(?,?,'scip-typescript','1','javascript','js/a.js','version-a',1,NULL,?)",
+        db.execute("INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id,join_inputs,content_hash) VALUES(?,?,'scip-typescript','1','javascript','js/a.js','version-a',1,NULL,?)",
                    (payload_id, HEX, bytes.fromhex(HEX)))
         db.execute("INSERT INTO semantic_coverage VALUES(?,?,'scip-typescript','1','javascript','js/a.js',1,1,'complete',NULL,?)",
                    (tuple_id, pins["r2"], payload_id))
@@ -312,7 +312,7 @@ class SchemaParity(unittest.TestCase):
         db.execute("INSERT INTO semantic_projection_dependency_targets VALUES(?,'javascript','js/b.js',?,1)", (payload_id, target_sid))
         db.execute("INSERT INTO semantic_projection_contexts VALUES(?)", (payload_id,))
         db.execute("INSERT INTO semantic_projection_lookup_dependencies VALUES(?,'lookup')", (payload_id,))
-        db.execute("INSERT INTO semantic_payloads VALUES(?,NULL,'scip-typescript','1','javascript','js/a.js','version-old',1,NULL,NULL)",
+        db.execute("INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id,join_inputs,content_hash) VALUES(?,NULL,'scip-typescript','1','javascript','js/a.js','version-old',1,NULL,NULL)",
                    (payload_id + 1,))
         db.execute("INSERT INTO semantic_coverage VALUES(?,?,'scip-typescript','1','javascript','js/a.js',1,1,'complete',NULL,?)",
                    (tuple_id + 1, pins["r1"], payload_id + 1))
