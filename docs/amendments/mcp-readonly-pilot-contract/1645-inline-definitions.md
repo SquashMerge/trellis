@@ -3,7 +3,7 @@
 - **Issue:** [#1645](https://github.com/SquashMerge/trellis/issues/1645)
 - **Owner ruling:** make the full catalog smaller by removing schema repetition, without changing any tool's behaviour, inputs, outputs or descriptions ([#1645](https://github.com/SquashMerge/trellis/issues/1645), owner, 2026-12-10)
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-10 approval of #1645 (shrink the full catalog with no behaviour change), keeps the 2026-12-09 catalog ruling's bounds, and changes no validation rule. Text cleared by Prime2 at 267fbacd (PR #1650)
 - **Amends:** [Catalog compaction (#836)](../../mcp-readonly-pilot-contract.md#amendment-836-catalog-compaction), [One failure schema per tool (#864)](../../mcp-readonly-pilot-contract.md#amendment-864-one-failure-schema-per-tool)
 
 `toolVersion` is **56** (previously 55, #1569), because the catalog text changes. That is the
