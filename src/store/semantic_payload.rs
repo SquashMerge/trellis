@@ -1402,8 +1402,10 @@ mod tests {
             ("src/graph_read.rs", 9),
             // Architecture semantic inputs (projected), counts, and the dependency-only
             // alternatives of visited bindings (two, by binding ID); the latter do not consume
-            // dispatch.
-            ("src/store/semantic_display.rs", 6),
+            // dispatch. #1638's external-target check reads only the declared target kind and
+            // external key and the join document, which the projection never remaps (it remaps
+            // revisions, and dispatch only for capture-bound internal targets).
+            ("src/store/semantic_display.rs", 7),
             // GC of unnamed payloads, and this module's projection tests.
             ("src/store/semantic_payload.rs", 7),
             // The original import's rows, read at the captured revision.
