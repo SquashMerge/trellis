@@ -664,8 +664,7 @@ fn measured_calls(db: &Connection, key: &str) -> Result<BTreeMap<String, u64>> {
 /// or fractional one, cannot come from valid counts, so it is selected-index corruption, typed
 /// and rebuilt, like any other count the read rejects (#1637).
 pub(super) fn stored_total(total: f64) -> Result<u64> {
-    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    if (0.0..=MAX_SAFE).contains(&total) && total.fract() == 0.0 {
+    if (0.0..=MAX_SITE_COUNT as f64).contains(&total) && total.fract() == 0.0 {
         Ok(total as u64)
     } else {
         Err(SelectedIntegrity("store_unavailable: semantic count total out of range".into()).into())
@@ -698,25 +697,41 @@ struct SiteCounts {
 }
 
 impl SiteCounts {
+    /// Adds another selection's counts. Each combined count must stay a wire `UInt`, at most
+    /// 2^53-1, like each stored total: past that, the counts are typed corruption (#1637).
     fn add(&mut self, other: SiteCounts) -> Result<()> {
-        let overflow =
-            || SelectedIntegrity("store_unavailable: semantic site counts overflow".into());
         for (total, part) in self
             .calls
             .iter_mut()
             .chain(&mut self.skips)
             .zip(other.calls.iter().chain(&other.skips))
         {
-            *total = total.checked_add(*part).ok_or_else(overflow)?;
+            *total = total
+                .checked_add(*part)
+                .filter(|sum| *sum <= MAX_SITE_COUNT)
+                .ok_or_else(|| {
+                    SelectedIntegrity("store_unavailable: semantic site counts out of range".into())
+                })?;
         }
         Ok(())
     }
 
     /// The language's site summary over `calls` measured calls. Stored counts that bind more
-    /// calls than were measured are selected-index corruption: the read fails typed, never
-    /// with numbers that do not partition the calls.
+    /// calls than were measured, or any count past 2^53-1, are selected-index corruption: the
+    /// read fails typed, never with numbers that do not partition the calls or fit the wire.
     fn summary(self, calls: u64) -> Result<crate::model::SiteSummary> {
         let [bound, unresolved] = self.calls;
+        if calls
+            .max(bound)
+            .max(unresolved)
+            .max(self.skips.into_iter().max().unwrap_or(0))
+            > MAX_SITE_COUNT
+        {
+            return Err(SelectedIntegrity(
+                "store_unavailable: semantic site counts out of range".into(),
+            )
+            .into());
+        }
         let no_evidence = bound
             .checked_add(unresolved)
             .and_then(|seen| calls.checked_sub(seen))
@@ -739,6 +754,9 @@ impl SiteCounts {
         })
     }
 }
+
+/// The largest count a site summary carries: the wire `UInt` bound, 2^53-1.
+const MAX_SITE_COUNT: u64 = 9_007_199_254_740_991;
 
 /// The site counts summed over selected complete and partial tuples; `{path}` narrows them.
 const SITE_COUNTS: &str = "SELECT total(p.bound_calls),total(p.unresolved_calls),
@@ -3420,28 +3438,36 @@ mod site_tests {
             error.to_string().contains("exceed the measured calls"),
             "{error:#}"
         );
-        let mut huge = SiteCounts {
+        // Every combined count stays a wire `UInt`: the maximum plus zero passes, the maximum
+        // plus one across two selections fails typed, for each count.
+        const MAX: u64 = MAX_SITE_COUNT;
+        for index in 0..6 {
+            let at = |value: u64| {
+                let mut counts = SiteCounts::default();
+                if index < 2 {
+                    counts.calls[index] = value;
+                } else {
+                    counts.skips[index - 2] = value;
+                }
+                counts
+            };
+            let mut head = at(MAX);
+            head.add(at(0)).unwrap();
+            assert_eq!(head, at(MAX), "{index}");
+            assert!(head.summary(MAX).is_ok(), "{index}");
+            let mut head = at(1);
+            let error = head.add(at(MAX)).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{index}: {error:#}");
+            assert!(error.to_string().contains("out of range"), "{error:#}");
+            let error = at(MAX + 1).summary(MAX + 1).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{index}: {error:#}");
+        }
+        let mut huge = SiteCounts::default();
+        let unbounded = SiteCounts {
             calls: [u64::MAX, 0],
             skips: [0; 4],
         };
-        assert!(huge.summary(u64::MAX).is_ok());
-        let error = huge
-            .add(SiteCounts {
-                calls: [1, 0],
-                skips: [0; 4],
-            })
-            .unwrap_err();
-        assert!(error.is::<SelectedIntegrity>(), "{error:#}");
-        let unbound = SiteCounts {
-            calls: [u64::MAX, 1],
-            skips: [0; 4],
-        };
-        assert!(
-            unbound
-                .summary(u64::MAX)
-                .unwrap_err()
-                .is::<SelectedIntegrity>()
-        );
+        assert!(huge.add(unbounded).unwrap_err().is::<SelectedIntegrity>());
     }
 
     /// #1637: stored counts whose SQL sum would overflow a 64-bit integer, each within the
