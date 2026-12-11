@@ -39,6 +39,8 @@ impl NestedOutput {
             if root.outcome == "emitted" {
                 root.outcome = "failed".to_owned();
                 root.via = None;
+                // Its session no longer served it (#1651).
+                root.build_scripts_without_output = None;
                 root.documents = 0;
                 root.error = Some(code.to_owned());
             }

@@ -604,11 +604,24 @@ fn a_nested_edit_that_is_a_root_build_input_goes_through_the_root_server() {
 /// changed root's documents are `failed`.
 #[test]
 fn a_refused_nested_only_delta_keeps_the_root_evidence_and_fails_the_nested_documents() {
-    let world = resident_world();
+    let world = resident_world_with(&[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")], checkout);
     opted_in(&world);
     let (base, _, _) = head_selection(&world);
     let bad = malformed_ws_artifact(&world);
-    resident_mode(&world, &root_artifact(&world, 9), json!({}), &bad);
+    let root = root_artifact(&world, 9);
+    // The session that emits the refused documents ran a build script without output (#1651).
+    world.mode(json!({
+        "emit": root,
+        "driver": {"log": root_log(&world), "full": {"emit": root}, "delta": {}},
+        "nested": {"src/lib.rs": {
+            "emit": bad,
+            "driver": {
+                "log": nested_log(&world),
+                "full": {"emit": bad},
+                "buildScripts": {"ws-0123456789abcdef": false},
+            },
+        }},
+    }));
     edit(
         &world,
         "ws/src/lib.rs",
@@ -627,6 +640,9 @@ fn a_refused_nested_only_delta_keeps_the_root_evidence_and_fails_the_nested_docu
             .starts_with("import_refused"),
         "{record}"
     );
+    // Demoted to `failed`, the root is no longer one its session served: no session note.
+    assert_eq!(root.get("via"), None, "{record}");
+    assert_eq!(root.get("buildScriptsWithoutOutput"), None, "{record}");
     let (_, delta_base, deltas) = head_selection(&world);
     assert_eq!((delta_base, deltas), (Some(base), 1));
     let states = coverage(&world);
