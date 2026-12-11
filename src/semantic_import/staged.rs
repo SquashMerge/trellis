@@ -2349,7 +2349,7 @@ impl StagedJoin<'_> {
         if let Some(tallies) = tallies
             && self.producer.languages.contains(&language)
         {
-            add_tally(tallies, language, record);
+            add_tally(tallies, language, &document.path, record);
         }
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::note_settlement(document, true);
@@ -2805,14 +2805,16 @@ impl StagedJoin<'_> {
             ],
             counts,
             unsupported,
-            coverage: row,
+            state: row.state,
+            diagnostic: row.diagnostic.clone(),
+            reasons: row.reasons.clone(),
         };
         self.emit(
             "out_settlements",
             "INSERT INTO out_settlements VALUES(?1,?2,?3,?4)",
             &[&ord, &doc.language, &doc.path, &to_json(&record)?],
         )?;
-        add_tally(tallies, language, &record);
+        add_tally(tallies, language, &doc.path, &record);
         Ok(())
     }
 
@@ -2900,14 +2902,17 @@ impl StagedJoin<'_> {
 
 /// What a settled document adds to its eligibility row and the report (#1656): its `w_docs`
 /// values, its claim counts `[requested, matched, skipped, ambiguous, unsupported]`, whether it
-/// is an unsupported document, and its coverage row. Stored with a new payload, so a delta
-/// that copies the payload reproduces the document's eligibility and report contribution.
+/// is an unsupported document, and its coverage row's state, diagnostic and reasons. Stored
+/// with a new payload, so a delta that copies the payload reproduces the document's
+/// eligibility and report contribution. It names no revision, source set or path.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettlementRecord {
     w: [u64; 10],
     counts: [u64; 5],
     unsupported: bool,
-    coverage: semantic::Coverage,
+    state: semantic::CoverageState,
+    diagnostic: Option<String>,
+    reasons: Option<semantic::CoverageReasons>,
 }
 
 impl SettlementRecord {
@@ -2921,6 +2926,7 @@ impl SettlementRecord {
 fn add_tally(
     tallies: &mut BTreeMap<semantic::Language, LanguageTally>,
     language: semantic::Language,
+    path: &str,
     record: &SettlementRecord,
 ) {
     let tally = tallies.entry(language).or_default();
@@ -2928,7 +2934,7 @@ fn add_tally(
     for (total, count) in tally.counts.iter_mut().zip(record.counts) {
         *total += count;
     }
-    match record.coverage.state {
+    match record.state {
         semantic::CoverageState::Complete => tally.complete += 1,
         semantic::CoverageState::Partial => tally.partial += 1,
         semantic::CoverageState::Failed => tally.failed += 1,
@@ -2936,7 +2942,9 @@ fn add_tally(
         _ => {}
     }
     tally.unsupported_documents += u64::from(record.unsupported);
-    tally.reasons.add(&record.coverage);
+    tally
+        .reasons
+        .add_document(path, record.diagnostic.as_deref(), record.reasons.as_ref());
 }
 
 /// The claim counts and document states of one language, for the bounded report.

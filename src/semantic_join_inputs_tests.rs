@@ -10,6 +10,14 @@ use std::{collections::BTreeSet, path::Path};
 /// cannot change a settled payload row for unchanged inputs.
 const NON_OUTPUT_ITEMS: &[(&str, &str)] = &[
     (
+        "diagnostic_markers::PhaseTimer",
+        "opt-in wall-clock phase markers on stderr (#1656); it writes no row",
+    ),
+    (
+        "store::delta_batch::CopyBasis",
+        "a copied payload's stored basis components, read for the revision's freshness of a delta copy (#1656); it changes no payload row",
+    ),
+    (
         "architecture_identity::Fingerprint",
         "hashes read-time Architecture inventories only; it cannot change settled semantic payload rows",
     ),
