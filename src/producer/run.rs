@@ -1441,7 +1441,7 @@ impl Run<'_> {
             for list in [&mut synced.changed, &mut synced.added, &mut synced.deleted] {
                 let (moved, kept): (Vec<String>, Vec<String>) = std::mem::take(list)
                     .into_iter()
-                    .partition(|path| plan.owner(path).is_some());
+                    .partition(|path| plan.hidden_from_root(path));
                 *list = kept;
                 synced.others.extend(moved);
             }
@@ -1822,6 +1822,19 @@ impl Run<'_> {
             _ => "batch_refused",
         };
         produced.nested = Some(nested.without_documents(&format!("{label} ({class})")));
+        // The refused request is terminal: it is retired before anything else, so a retry that
+        // fails, or a second submission that is rejected, ends the run with its own terminal
+        // record. Only an accepted (or possibly accepted) second request names the run again.
+        {
+            let mut control = self.active.control();
+            control.request_id = None;
+            control.phase = RunState::WritingBatch;
+        }
+        self.recorder.update(|record| {
+            record.state = RunState::WritingBatch;
+            record.request_id = None;
+        })?;
+        test_fault("TRELLIS_TEST_PRODUCER_FAIL_NESTED_RETRY")?;
         for name in ["batch", "snapshot"] {
             let path = self.dir.join(name);
             if fs::symlink_metadata(&path).is_ok() {

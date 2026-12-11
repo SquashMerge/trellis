@@ -47,6 +47,7 @@ impl NestedOutput {
             part: batch::NestedPart {
                 bytes: self.head.clone(),
                 alone: self.part.alone,
+                owned: self.part.owned.clone(),
             },
             head: self.head.clone(),
             reemitted: self.reemitted.clone(),
@@ -153,6 +154,11 @@ impl Run<'_> {
         let start = produced.delta.is_some();
         let output = self.nested_phase(base.as_ref(), None, resident, start, so_far)?;
         if let (Some(delta), Some(output)) = (&mut produced.delta, &output) {
+            // The root's server never re-emits a nested root's document: that root's own
+            // analysis does, or the delta inherits it.
+            delta
+                .reemitted
+                .retain(|path| !output.part.owned.contains(path));
             delta.reemitted.extend(output.reemitted.iter().cloned());
         }
         produced.nested = output;
@@ -190,6 +196,15 @@ impl Run<'_> {
                 .any(|r| r.path == root.dir && r.key == root.key)
         };
         if recorded.root_key != plan.root_key || plan.roots.iter().all(inherited) {
+            return Ok(None);
+        }
+        // A changed root that a `path` entry outside it names may be loaded by the checkout
+        // root's analysis too, whose dependents then change: that step goes through its server.
+        if plan
+            .roots
+            .iter()
+            .any(|root| !inherited(root) && plan.named_outside.contains(&root.dir))
+        {
             return Ok(None);
         }
         let table =
@@ -295,6 +310,7 @@ impl Run<'_> {
             part: batch::NestedPart {
                 bytes: head.clone(),
                 alone: alone.is_some(),
+                owned: plan.nested_documents(),
             },
             head: head.clone(),
             reemitted: BTreeSet::new(),
@@ -673,7 +689,7 @@ impl Run<'_> {
         for list in [&mut synced.changed, &mut synced.added, &mut synced.deleted] {
             let (moved, kept): (Vec<String>, Vec<String>) = std::mem::take(list)
                 .into_iter()
-                .partition(|path| plan.owner(path).is_some());
+                .partition(|path| plan.hidden_from_root(path));
             *list = kept;
             synced.others.extend(moved);
         }

@@ -1087,6 +1087,11 @@ fn make_room(st: &mut State, session: &str, cap: usize) -> Room {
     if live < cap {
         return Room::Free;
     }
+    // A stop already under way frees the slot this start needs: wait for it rather than evict
+    // another warm session.
+    if going {
+        return Room::Wait;
+    }
     if let Some((_, name)) = oldest {
         if let Some(server) = st.entries.get_mut(&name).and_then(|e| e.server.as_mut()) {
             server.stop = Some(StopReason::requested("stopped: nested session cap"));
@@ -1094,7 +1099,7 @@ fn make_room(st: &mut State, session: &str, cap: usize) -> Room {
         st.bump();
         return Room::Wait;
     }
-    if going { Room::Wait } else { Room::Busy }
+    Room::Busy
 }
 
 /// Why a prepared start must not spawn: the owner closed, the producer is no longer retained,

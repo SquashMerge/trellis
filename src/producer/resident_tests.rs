@@ -1373,4 +1373,12 @@ fn a_third_nested_session_waits_for_the_evicted_ones_teardown() {
     });
     assert!(oldest.stopped.load(Ordering::SeqCst));
     assert_eq!(h.spawner.count(), 3);
+    // The third waited for the stop under way and evicted nothing else: the second session is
+    // still warm and is lent again without a restart.
+    let second = h
+        .owner
+        .acquire_server(session("0000000000000002"), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(h.spawner.count(), 3);
+    second.complete();
 }

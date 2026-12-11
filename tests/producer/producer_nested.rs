@@ -549,3 +549,57 @@ fn a_refused_nested_only_delta_keeps_the_root_evidence_and_fails_the_nested_docu
     assert!(states.contains(&("src/main.rs".into(), "complete".into())));
     assert!(states.contains(&("ws/src/lib.rs".into(), "failed".into())));
 }
+
+/// A nested root's documents come from its own run: a copy the root package's analysis also
+/// emits (here a malformed one, which the import would refuse) is dropped.
+#[test]
+fn a_nested_document_the_root_also_emits_comes_from_the_nested_run() {
+    let world = world(&[], checkout);
+    let fixture = BatchFixture::from_published(&world.index_db(), &world.checkout.root).synthetic();
+    let root = edit_scip(
+        &fixture.scip_bytes(
+            "rust",
+            &[
+                DocSpec::new("src/main.rs")
+                    .occurrence(&[0, 0, 1], &[], "pkg main().", 1)
+                    .symbol("pkg main().", 17, &[]),
+                DocSpec::new("ws/src/lib.rs").occurrence(&[0, 0], &[], "pkg copy().", 1),
+            ],
+        ),
+        |index| index.metadata.as_mut().unwrap().project_root = String::new(),
+    );
+    let root_path = world.stub_dir.path().join("root-with-copy.scip");
+    fs::write(&root_path, root).unwrap();
+    world.mode(json!({
+        "emit": root_path,
+        "nested": {"src/lib.rs": {"emit": ws_artifact(&world, 0)}},
+    }));
+    let run = imported(&world);
+    let record = nested_record(&world, &run);
+    assert_eq!(record["roots"][0]["outcome"], "emitted", "{record}");
+    let states = coverage(&world);
+    assert!(states.contains(&("src/main.rs".into(), "complete".into())));
+    assert!(states.contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+/// The refused request is retired before the retry: a retry that fails ends the run with a
+/// terminal record of its own, never as an accepted import it can no longer observe.
+#[test]
+fn a_retry_that_fails_before_its_submission_ends_the_run() {
+    let world = world(
+        &[("TRELLIS_TEST_PRODUCER_FAIL_NESTED_RETRY", "1")],
+        checkout,
+    );
+    let bad = malformed_ws_artifact(&world);
+    world.mode(json!({
+        "emit": root_artifact(&world, 0),
+        "nested": {"src/lib.rs": {"emit": bad}},
+    }));
+    let output = world.run(&[]);
+    let run = reply(&output);
+    assert_eq!(run["state"], "failed", "{run} {}", stderr(&output));
+    let record = world.record(run["runId"].as_str().unwrap());
+    assert_eq!(record["state"], "failed", "{record}");
+    assert!(record["finishedAt"].is_u64(), "{record}");
+    assert_eq!(record["requestId"], Value::Null, "{record}");
+}

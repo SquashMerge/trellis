@@ -1362,24 +1362,6 @@ impl Workspace {
         &self.nested
     }
 
-    /// The directories of the checkout root workspace's proved members, `""` for the root
-    /// package (#1636).
-    pub(super) fn checkout_members(&self) -> BTreeSet<String> {
-        self.sets
-            .values()
-            .flat_map(|set| {
-                set.members
-                    .iter()
-                    .filter(|member| {
-                        set.workspaces
-                            .get(member.workspace)
-                            .is_some_and(|root| root.dir.is_empty())
-                    })
-                    .map(|member| member.dir.clone())
-            })
-            .collect()
-    }
-
     /// The package names of every proved member, crate roots or not (#1269).
     pub(super) fn member_packages(&self) -> std::collections::BTreeSet<&str> {
         self.sets
@@ -1523,17 +1505,19 @@ pub(crate) struct NestedWorkspacePlan {
     pub proved: Vec<String>,
     /// The nested roots that parse and are refused for overlapping another root.
     pub refused: Vec<String>,
-    /// The proved roots a `path` dependency of a proved member of the checkout root workspace
-    /// reaches: the checkout root's own analysis loads their crates.
-    pub reached: BTreeSet<String>,
+    /// The proved roots a `path` entry of a retained manifest outside them names, in any
+    /// dependency, `[workspace.dependencies]` or `[patch]` table: another analysis may load
+    /// their crates. An over-approximation, used only to keep such a root's edits visible to
+    /// the checkout root's analysis, never to skip the root's own (#1636).
+    pub named_outside: BTreeSet<String>,
 }
 
 /// The nested workspace roots of the retained `Cargo.toml` files `manifests` (path and bytes,
-/// `None` when unreadable), by the #1569 proof, bounded by `limit` units of work. Nothing is
-/// executed. A bound past `limit` is the typed `bounded_work` error.
+/// `None` when unreadable), by the #1569 proof, charged to `work`. Nothing is executed. A bound
+/// past `work` is the typed `bounded_work` error.
 pub(crate) fn nested_workspace_plan(
     manifests: &[(String, Option<Vec<u8>>)],
-    limit: usize,
+    work: &mut Work,
 ) -> Result<NestedWorkspacePlan> {
     let inputs: Vec<ManifestInput> = manifests
         .iter()
@@ -1547,9 +1531,8 @@ pub(crate) fn nested_workspace_plan(
             bytes: bytes.clone(),
         })
         .collect();
-    let mut work = Work::new(limit);
     let mut check = || Ok(());
-    let workspace = Workspace::new(&inputs, &mut work, &mut check)?;
+    let workspace = Workspace::new(&inputs, work, &mut check)?;
     let dir = |path: &str| {
         path.strip_suffix(ROOT)
             .map(|dir| dir.trim_end_matches('/').to_owned())
@@ -1559,73 +1542,66 @@ pub(crate) fn nested_workspace_plan(
     let mut roots = NestedWorkspacePlan {
         proved: nested.proved.iter().map(|(_, path, _)| dir(path)).collect(),
         refused: nested.refused.iter().map(|(_, path)| dir(path)).collect(),
-        reached: BTreeSet::new(),
+        named_outside: BTreeSet::new(),
     };
     roots.proved.sort();
     roots.refused.sort();
-    // A proved root the checkout root workspace's own analysis loads: a `path` dependency of one
-    // of its proved members (the root package included) names a directory inside it, directly
-    // or through the checkout root's `[workspace.dependencies]` with `workspace = true`.
-    // rust-analyzer loads every member and each member's path dependencies, so that is proof of
-    // coverage. A path named anywhere else proves nothing and suppresses no root (#1636).
-    let proved: BTreeSet<&str> = roots.proved.iter().map(String::as_str).collect();
-    let members = workspace.checkout_members();
-    let by_dir: BTreeMap<String, &ManifestInput> = inputs
-        .iter()
-        .map(|input| (dir(&input.path), input))
-        .collect();
-    let inherited = match by_dir.get("") {
-        Some(root) => parse(root, &mut work)?.and_then(|table| {
-            table
-                .get("workspace")?
-                .as_table()?
-                .get("dependencies")?
-                .as_table()
-                .cloned()
-        }),
-        None => None,
+    if roots.proved.is_empty() {
+        return Ok(roots);
+    }
+    let proved: BTreeSet<String> = roots.proved.iter().cloned().collect();
+    // The proved root holding `path`, by its ancestors: bounded by the depth.
+    let holder = |path: &str, work: &mut Work| -> Result<Option<String>> {
+        for dir in std::iter::once(path).chain(ancestors(path)) {
+            ensure!(
+                work.charge(1),
+                "bounded_work: nested workspace path dependencies"
+            );
+            if proved.contains(dir) {
+                return Ok(Some(dir.to_owned()));
+            }
+        }
+        Ok(None)
     };
-    for member in &members {
-        let Some(table) = by_dir
-            .get(member.as_str())
-            .map(|input| parse(input, &mut work))
-            .transpose()?
-            .flatten()
-        else {
+    for manifest in &inputs {
+        let Some(table) = parse(manifest, work)? else {
             continue;
         };
-        for (_, entries) in declaration_tables(&table) {
-            for (key, entry) in entries {
+        let from = dir(&manifest.path);
+        let own = holder(&from, work)?;
+        let mut sections = declaration_tables(&table);
+        let shared = table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        sections.extend(shared.map(|deps| (String::new(), deps)));
+        let patches = table.get("patch").and_then(toml::Value::as_table);
+        sections.extend(
+            patches
+                .into_iter()
+                .flat_map(|patch| patch.values())
+                .filter_map(toml::Value::as_table)
+                .map(|deps| (String::new(), deps)),
+        );
+        for (_, entries) in sections {
+            for entry in entries.values() {
                 ensure!(
                     work.charge(1),
                     "bounded_work: nested workspace path dependencies"
                 );
-                let Some(entry) = entry.as_table() else {
+                let Some(target) = entry
+                    .as_table()
+                    .and_then(|entry| entry.get("path"))
+                    .and_then(toml::Value::as_str)
+                    .and_then(|path| join(&from, path))
+                else {
                     continue;
                 };
-                let target = match entry.get("workspace") {
-                    Some(toml::Value::Boolean(true)) => inherited
-                        .as_ref()
-                        .and_then(|shared| shared.get(key)?.as_table()?.get("path")?.as_str())
-                        .and_then(|path| join("", path)),
-                    _ => entry
-                        .get("path")
-                        .and_then(toml::Value::as_str)
-                        .and_then(|path| join(member, path)),
-                };
-                let Some(target) = target else {
-                    continue;
-                };
-                // The proved root holding the target, by its ancestors: bounded by the depth.
-                for dir in std::iter::once(target.as_str()).chain(ancestors(&target)) {
-                    ensure!(
-                        work.charge(1),
-                        "bounded_work: nested workspace path dependencies"
-                    );
-                    if proved.contains(dir) {
-                        roots.reached.insert(dir.to_owned());
-                        break;
-                    }
+                if let Some(root) = holder(&target, work)?
+                    && own.as_ref() != Some(&root)
+                {
+                    roots.named_outside.insert(root);
                 }
             }
         }

@@ -4,6 +4,7 @@ use super::worktree::{RetainedSource, SyncEntry, SyncSource};
 use anyhow::Result;
 use protobuf::Message;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// A captured revision: Rust documents and `Cargo.toml` config inputs.
 struct Revision {
@@ -131,34 +132,35 @@ fn a_proved_root_is_planned_and_overlapping_roots_are_refused() {
     assert!(plan.owner("wsx/src/lib.rs").is_none());
 }
 
+/// A root that a `path` entry outside it names still runs: one named member is no proof that
+/// the checkout root's analysis loads the rest of its workspace. The name only keeps its edits
+/// visible to the checkout root's server.
 #[test]
-fn a_root_an_outside_path_dependency_reaches_is_left_to_the_outer_run() {
-    let revision = checkout().with(
-        "Cargo.toml",
-        &package("root", "[dependencies]\nws = { path = \"ws\" }\n"),
-    );
+fn a_root_a_path_entry_names_still_runs_and_is_named_for_the_root() {
+    let revision = checkout()
+        .with(
+            "Cargo.toml",
+            &package("root", "[dependencies]\nalpha = { path = \"two/a\" }\n"),
+        )
+        .with("two/Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n")
+        .with("two/a/Cargo.toml", &package("alpha", ""))
+        .with("two/a/src/lib.rs", "pub fn a() {}\n")
+        .with("two/b/Cargo.toml", &package("beta", ""))
+        .with("two/b/src/lib.rs", "pub fn b() {}\n");
     let plan = plan(&revision);
-    assert!(plan.roots.is_empty());
-    assert!(skipped(&plan).contains(&("ws".to_owned(), "dependedOn".to_owned())));
-    // Through the root's `[workspace.dependencies]`, inherited by a member.
-    let inherited = checkout().with(
-        "Cargo.toml",
-        &package(
-            "root",
-            "[dependencies]\nws = { workspace = true }\n[workspace]\n[workspace.dependencies]\nws = { path = \"ws\" }\n",
-        ),
+    let dirs: Vec<&str> = plan.roots.iter().map(|root| root.dir.as_str()).collect();
+    assert_eq!(dirs, ["two", "ws"], "{:?}", plan.skipped);
+    assert_eq!(
+        plan.roots[0].documents,
+        ["two/a/src/lib.rs".to_owned(), "two/b/src/lib.rs".to_owned()]
+            .into_iter()
+            .collect()
     );
-    assert!(skipped(&plan_of(&inherited)).contains(&("ws".to_owned(), "dependedOn".to_owned())));
-}
-
-fn plan_of(revision: &Revision) -> Plan {
-    plan(revision)
-}
-
-/// A path that the checkout root's analysis never loads is no proof of coverage: a package the
-/// root workspace excludes, and a `[workspace.dependencies]` entry no member uses.
-#[test]
-fn a_path_the_checkout_root_does_not_load_leaves_the_root_planned() {
+    assert_eq!(plan.named_outside, ["two".to_owned()].into_iter().collect());
+    assert!(!plan.hidden_from_root("two/b/src/lib.rs"));
+    assert!(plan.hidden_from_root("ws/src/lib.rs"));
+    assert!(!plan.hidden_from_root("src/main.rs"));
+    // An excluded package or an unused shared entry is named too: only the routing changes.
     let excluded = checkout()
         .with(
             "Cargo.toml",
@@ -169,18 +171,7 @@ fn a_path_the_checkout_root_does_not_load_leaves_the_root_planned() {
             &package("tool", "[dependencies]\nws = { path = \"../ws\" }\n"),
         )
         .with("tool/src/main.rs", "fn main() {}\n");
-    let plan = plan(&excluded);
-    let dirs: Vec<&str> = plan.roots.iter().map(|root| root.dir.as_str()).collect();
-    assert_eq!(dirs, ["ws"], "{:?}", plan.skipped);
-
-    let unused = checkout().with(
-        "Cargo.toml",
-        &package(
-            "root",
-            "[workspace]\n[workspace.dependencies]\nws = { path = \"ws\" }\n",
-        ),
-    );
-    let dirs: Vec<String> = plan_of(&unused)
+    let dirs: Vec<String> = plan_of(&excluded)
         .roots
         .into_iter()
         .map(|root| root.dir)
@@ -188,38 +179,52 @@ fn a_path_the_checkout_root_does_not_load_leaves_the_root_planned() {
     assert_eq!(dirs, ["ws"]);
 }
 
-/// Planning is bounded before the cap: several roots and path declarations under a small budget
-/// end in the typed planning failure, and every document stays the root workspace's.
+fn plan_of(revision: &Revision) -> Plan {
+    plan(revision)
+}
+
+/// Planning is bounded as a whole: the manifests' proof, the `path` entries and the documents'
+/// ancestors all spend one budget, and running out in any of them plans nothing and says why.
 #[test]
-fn planning_past_its_budget_plans_nothing_and_says_so() {
+fn every_planning_stage_is_charged_to_one_budget() {
     let mut revision = checkout();
-    for n in 0..6 {
+    for n in 0..4 {
         revision = revision
             .with(
                 &format!("r{n}/Cargo.toml"),
                 &package(&format!("r{n}"), "[workspace]\n"),
             )
             .with(&format!("r{n}/src/lib.rs"), "pub fn r() {}\n");
+        for m in 0..20 {
+            revision = revision.with(&format!("r{n}/src/a/b/c/d/e/m{m}.rs"), "fn m() {}\n");
+        }
     }
-    let dependencies: String = (0..6)
-        .map(|n| format!("r{n} = {{ path = \"r{n}/src/deep/er\" }}\n"))
+    let dependencies: String = (0..40)
+        .map(|n| format!("d{n} = {{ path = \"r{}/x/y/z/w/v/u/t\" }}\n", n % 4))
         .collect();
     revision = revision.with(
         "Cargo.toml",
         &package("root", &format!("[dependencies]\n{dependencies}")),
     );
     let generous = plan(&revision);
-    assert!(
-        generous.roots.len() + generous.skipped.len() >= 6,
-        "{generous:?}"
-    );
-    let tight = nested::plan(&revision, "rust-analyzer", &["rust"], &json!("salt"), 40).unwrap();
-    assert!(tight.roots.is_empty());
-    assert_eq!(
-        skipped(&tight),
-        [(String::new(), "planFailed (bounded_work)".to_owned())]
-    );
-    assert_eq!(tight.owner("r0/src/lib.rs"), None);
+    assert_eq!(generous.roots.len(), 5, "{:?}", generous.skipped);
+    let mut reasons = BTreeSet::new();
+    for limit in (0..20_000).step_by(25) {
+        let tight =
+            nested::plan(&revision, "rust-analyzer", &["rust"], &json!("salt"), limit).unwrap();
+        if let [only] = tight.skipped.as_slice() {
+            assert!(tight.roots.is_empty());
+            assert_eq!(tight.owner("r0/src/lib.rs"), None);
+            reasons.insert(only.reason.clone());
+        }
+    }
+    for stage in [
+        "planFailed (bounded_work: reference manifest parsing)",
+        "planFailed (bounded_work: nested workspace path dependencies)",
+        "planFailed (bounded_work: nested root planning)",
+    ] {
+        assert!(reasons.contains(stage), "{stage} not reached: {reasons:?}");
+    }
 }
 
 #[test]

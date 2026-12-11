@@ -391,6 +391,10 @@ pub struct NestedPart {
     /// The producer phase wrote no artifact: a delta that inherits every root workspace
     /// document carries only nested documents.
     pub alone: bool,
+    /// Every document a planned nested root owns. They come from the nested roots' own
+    /// analyses only: a copy in the producer's own artifact (a checkout-root crate that loads
+    /// a nested crate by path) is dropped, so no document is emitted twice.
+    pub owned: BTreeSet<String>,
 }
 
 /// A delta batch's base and the documents the producer re-emitted (#1416). A re-emitted
@@ -708,6 +712,23 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         Some(nested) if nested.alone => (Vec::new(), String::new()),
         _ => read_artifact(spec.dir)?,
     };
+    // A nested root's documents come only from its own analysis (#1636).
+    let mut dropped_owned = false;
+    if let Some(nested) = spec
+        .nested
+        .filter(|nested| !nested.alone && !nested.owned.is_empty())
+    {
+        let copies: BTreeSet<String> = scan_artifact(&artifact)?
+            .documents
+            .intersection(&nested.owned)
+            .cloned()
+            .collect();
+        if !copies.is_empty() {
+            artifact = without_documents(&artifact, &copies)?;
+            artifact_sha256 = hex::encode(Sha256::digest(&artifact));
+            dropped_owned = true;
+        }
+    }
     // The nested roots' documents follow the producer's own (#1636), in a copy only Trellis
     // writes, as the snapshot slot holds.
     let appended = spec.nested.is_some_and(|nested| !nested.bytes.is_empty());
@@ -772,6 +793,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         || build_output_omitted.is_some()
         || spec.nested.is_some_and(|nested| nested.alone)
         || appended
+        || dropped_owned
     {
         let dir = spec.dir.join("snapshot");
         fs::DirBuilder::new()

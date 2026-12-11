@@ -184,8 +184,7 @@ pub struct NestedRoot {
 }
 
 /// A nested root a run did not plan (#1636): `refused` (it overlaps another root, #1569),
-/// `capped` (past the per-revision count), `dependedOn` (an outside `path` dependency reaches
-/// it, so the outer analysis loads it) or `planFailed`.
+/// `capped` (past the per-revision count) or `planFailed (<typed line>)`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NestedSkipped {
