@@ -126,10 +126,12 @@ pub(crate) fn group_declarations(
                     continue;
                 };
                 let document = &evidence["document"];
-                let declaration = if let Some((doc, ranges, declarations)) =
-                    documents.get(&document.to_string())
-                {
-                    let range: Range = serde_json::from_value(evidence["range"].clone())
+                // A site without a range cannot establish the nearest eligible owner.
+                let declaration = if let (Some((doc, ranges, declarations)), Some(range)) = (
+                    documents.get(&document.to_string()),
+                    evidence.get("range").filter(|range| !range.is_null()),
+                ) {
+                    let range: Range = serde_json::from_value(range.clone())
                         .context("store_unavailable: grouped rule evidence range")?;
                     let mut candidates =
                         ranges.enclosing(range.start, range.end, &mut work, check)?;
@@ -313,6 +315,37 @@ mod tests {
             "a.py::outer::inner"
         );
         assert_eq!(group["referenceCount"], 1);
+    }
+
+    #[test]
+    fn missing_ranges_group_under_the_document_even_with_an_owner() {
+        let snapshot = crate::rules::access_tests::snapshot(&[("a.py", "def load():\n    pass\n")]);
+        let doc = &snapshot.documents[0];
+        let owner = doc
+            .declarations
+            .iter()
+            .find(|d| d.kind == "function")
+            .unwrap();
+        let mut payload = json!({"instances":[{
+            "referenceCount":1,"destination":null,"destinationLayer":null,
+            "evidence":[{"document":doc.key,"relationKind":"call",
+                         "owner":{"syntaxId":owner.syntax_id}}]
+        }],"testOnly":[{
+            "referenceCount":1,"destination":null,"destinationLayer":null,
+            "evidence":[{"document":doc.key,"relationKind":"reference","range":null}]
+        }]});
+        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
+        for (field, kind) in [("instances", "call"), ("testOnly", "reference")] {
+            let summary = &payload[field][0]["declarationGroups"];
+            assert_eq!(summary["totalGroups"], 1);
+            assert_eq!(summary["omittedReferences"], 0);
+            let group = &summary["groups"][0];
+            assert_eq!(group["attribution"], "file");
+            assert_eq!(group["document"], json!(doc.key));
+            assert_eq!(group["declaration"], Value::Null);
+            assert_eq!(group["referenceCount"], 1);
+            assert_eq!(group["kindCounts"][kind], 1);
+        }
     }
 
     #[test]
