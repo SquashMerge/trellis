@@ -500,10 +500,12 @@ pub const BUILD_SCAN_MAX_NAMES: usize = 256;
 /// of the package for a build input.
 ///
 /// Build scripts are the repository's code and may write anything under the target, so the
-/// scan follows no symbolic link (a linked directory is not descended, a linked `output` is not
-/// one), reads at most [`BUILD_SCAN_MAX_ENTRIES`] entries, and reports any directory it could
-/// not read as [`BuildScriptScan::Incomplete`]. A target or `build` directory that does not
-/// exist is empty.
+/// scan never follows a symbolic link it observes (a linked directory is not descended, a linked
+/// `output` is not one), reads at most [`BUILD_SCAN_MAX_ENTRIES`] entries, and reports any
+/// directory it could not read as [`BuildScriptScan::Incomplete`]. A target or `build`
+/// directory that does not exist is empty. The scan is not atomic: a tree changed while it runs
+/// can only make this diagnostic inaccurate or incomplete, never index data. Concurrent hostile
+/// changes by a same-user process are outside T00.
 pub fn build_scripts_without_output(target: &Path) -> BuildScriptScan {
     build_scripts_scan(target, BUILD_SCAN_MAX_ENTRIES)
 }
