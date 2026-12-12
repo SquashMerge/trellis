@@ -1,6 +1,9 @@
 //! Opt-in grouping of complete, selected rule evidence, never of its public samples.
 use crate::native_evidence::{Declaration, Range};
-use crate::references::Snapshot;
+use crate::references::{
+    DocumentInput, RangeIndex, Snapshot,
+    work::{self, Work},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +47,87 @@ fn eligible_owner(declaration: &Declaration) -> bool {
     }
 }
 
+// The ordinary reference pipeline has its own tie policy. Here, an equal range
+// and depth is ambiguous regardless of kind or declaration order.
+fn group_owner(
+    doc: &DocumentInput,
+    candidates: impl Iterator<Item = usize> + Clone,
+) -> Option<usize> {
+    let winner = candidates.clone().min_by_key(|&index| {
+        let d = &doc.declarations[index];
+        (
+            d.range.end - d.range.start,
+            std::cmp::Reverse(d.ancestors.len()),
+            index,
+        )
+    })?;
+    let best = &doc.declarations[winner];
+    // A different interval of the same width can sit between two identical intervals
+    // in rank order. Check all the eligible contenders, not just the runner-up.
+    (!candidates.filter(|&index| index != winner).any(|index| {
+        let d = &doc.declarations[index];
+        d.range == best.range && d.ancestors.len() == best.ancestors.len()
+    }))
+    .then_some(winner)
+}
+
+struct GroupDocument<'a> {
+    doc: &'a DocumentInput,
+    ranges: RangeIndex<'a>,
+    declarations: Vec<Option<Value>>,
+    keys: Option<BTreeMap<String, String>>,
+}
+
+impl GroupDocument<'_> {
+    fn declaration_at(
+        &mut self,
+        range: Range,
+        work: &mut Work,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<&Value> {
+        let candidates = self.ranges.enclosing(range.start, range.end, work, check)?;
+        let declarations = &self.declarations;
+        let Some(index) = group_owner(
+            self.doc,
+            candidates
+                .iter()
+                .copied()
+                .filter(|&index| declarations[index].is_some()),
+        ) else {
+            return Ok(&Value::Null);
+        };
+        let d = &self.doc.declarations[index];
+        let declaration = self.declarations[index]
+            .as_mut()
+            .expect("eligible declaration");
+        // The full key map is needed at most once, and only if a named group uses it.
+        if d.name.is_some() && declaration.get("stableLookupKey").is_none() {
+            if self.keys.is_none() {
+                self.keys = Some(
+                    crate::symbol_lookup::keys_checked_metered(
+                        &self.doc.key.path,
+                        &self.doc.key.language,
+                        &self.doc.file.text,
+                        &self.doc.declarations,
+                        check,
+                        &mut |units| {
+                            ensure!(
+                                work.charge(units),
+                                "bounded_work: declaration group stable lookup keys"
+                            );
+                            Ok(())
+                        },
+                    )?
+                    .unwrap_or_default(),
+                );
+            }
+            declaration["stableLookupKey"] =
+                json!(self.keys.as_ref().and_then(|keys| keys.get(&d.syntax_id)));
+        }
+        Ok(declaration)
+    }
+}
+
 /// Group each site by the smallest eligible enclosing declaration. The public
 /// evidence owner is independent of grouping and can be a parameter, local or field.
 pub(crate) fn group_declarations(
@@ -53,20 +137,32 @@ pub(crate) fn group_declarations(
     limit: Option<usize>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<()> {
-    use crate::references::{
-        RangeIndex,
-        work::{self, Work},
-    };
-    let mut work = Work::new(work::rules_limit(
+    let work = Work::new(work::rules_limit(
         snapshot.documents.len(),
         work::snapshot_bytes(snapshot, check)?,
     ));
+    group_with_work(payload, snapshot, offset, limit, work, check)
+}
+
+fn evidence_range(evidence: &Value) -> Option<&Value> {
+    evidence.get("range").filter(|range| !range.is_null())
+}
+
+fn group_with_work(
+    payload: &mut Value,
+    snapshot: &Snapshot,
+    offset: u64,
+    limit: Option<usize>,
+    mut work: Work,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<()> {
     let selected_documents: BTreeSet<String> = ["instances", "testOnly"]
         .into_iter()
         .filter_map(|field| payload[field].as_array())
         .flatten()
         .filter_map(|row| row["evidence"].as_array())
         .flatten()
+        .filter(|evidence| evidence_range(evidence).is_some())
         .map(|evidence| evidence["document"].to_string())
         .collect();
     let mut documents = BTreeMap::new();
@@ -77,7 +173,6 @@ pub(crate) fn group_declarations(
             continue;
         }
         let ranges = RangeIndex::new(doc.declarations.iter().map(|d| &d.range), &mut work, check)?;
-        let keys = crate::references::callers::lookup_keys(doc, check)?;
         let newlines: Vec<_> = doc
             .file
             .text
@@ -99,22 +194,35 @@ pub(crate) fn group_declarations(
                 .filter_map(|key| key.name.as_deref())
                 .chain(d.name.as_deref())
                 .collect();
-            declarations.push(Some(json!({
-                "syntaxId": d.syntax_id, "stableLookupKey": keys.get(&d.syntax_id),
+            let mut declaration = json!({
+                "syntaxId": d.syntax_id,
                 "name": d.name, "qualifiedName": names.join("::"),
                 "document": doc.key, "range": d.range,
                 "lines": {
                     "start": newlines.partition_point(|&p| p < d.range.start) + 1,
                     "end": newlines.partition_point(|&p| p < d.range.end.saturating_sub(1)) + 1
                 }
-            })));
+            });
+            if d.name.is_none() {
+                declaration["stableLookupKey"] = Value::Null;
+            }
+            declarations.push(Some(declaration));
         }
-        documents.insert(document, (doc, ranges, declarations));
+        documents.insert(
+            document,
+            GroupDocument {
+                doc,
+                ranges,
+                declarations,
+                keys: None,
+            },
+        );
     }
     let limit = limit.unwrap_or(GROUP_LIMIT).min(GROUP_LIMIT);
     let mut max_groups = 0;
+    let mut summaries = Vec::new();
     for field in ["instances", "testOnly"] {
-        for row in payload[field].as_array_mut().into_iter().flatten() {
+        for (index, row) in payload[field].as_array().into_iter().flatten().enumerate() {
             let mut groups: BTreeMap<String, Value> = BTreeMap::new();
             let mut total = 0usize;
             for evidence in row["evidence"]
@@ -127,18 +235,13 @@ pub(crate) fn group_declarations(
                 };
                 let document = &evidence["document"];
                 // A site without a range cannot establish the nearest eligible owner.
-                let declaration = if let (Some((doc, ranges, declarations)), Some(range)) = (
-                    documents.get(&document.to_string()),
-                    evidence.get("range").filter(|range| !range.is_null()),
+                let declaration = if let (Some(doc), Some(range)) = (
+                    documents.get_mut(&document.to_string()),
+                    evidence_range(evidence),
                 ) {
                     let range: Range = serde_json::from_value(range.clone())
                         .context("store_unavailable: grouped rule evidence range")?;
-                    let mut candidates =
-                        ranges.enclosing(range.start, range.end, &mut work, check)?;
-                    candidates.retain(|&index| declarations[index].is_some());
-                    crate::references::owner(doc, candidates)
-                        .and_then(|index| declarations[index].as_ref())
-                        .unwrap_or(&Value::Null)
+                    doc.declaration_at(range, &mut work, check)?
                 } else {
                     &Value::Null
                 };
@@ -177,15 +280,22 @@ pub(crate) fn group_declarations(
                 .iter()
                 .map(|g| g["referenceCount"].as_u64().unwrap())
                 .sum();
-            row["declarationGroups"] = json!({
-                "groups": groups, "groupLimit": GROUP_LIMIT,
-                "offset": offset, "nextOffset": (end < group_count).then_some(end),
-                "totalGroups": group_count, "omittedGroups": group_count - groups.len(),
-                "referenceCount": total, "omittedReferences": total as u64 - shown
-            });
+            summaries.push((
+                field,
+                index,
+                json!({
+                    "groups": groups, "groupLimit": GROUP_LIMIT,
+                    "offset": offset, "nextOffset": (end < group_count).then_some(end),
+                    "totalGroups": group_count, "omittedGroups": group_count - groups.len(),
+                    "referenceCount": total, "omittedReferences": total as u64 - shown
+                }),
+            ));
         }
     }
     ensure!(offset <= max_groups as u64, "range_too_large: group offset");
+    for (field, index, summary) in summaries {
+        payload[field][index]["declarationGroups"] = summary;
+    }
     let next = offset + limit as u64;
     payload["page"] = json!({"offset":offset,"nextOffset":(next < max_groups as u64).then_some(next),"total":max_groups});
     payload["groupBy"] = json!("declaration");
@@ -318,6 +428,100 @@ mod tests {
     }
 
     #[test]
+    fn mixed_kind_ties_are_file_owned_unless_one_owner_is_deeper() {
+        let mut snapshot = crate::rules::access_tests::snapshot(&[(
+            "a.py",
+            "def load():\n    query()\n\nclass Container:\n    pass\n",
+        )]);
+        let doc = &mut snapshot.documents[0];
+        let function = doc
+            .declarations
+            .iter()
+            .position(|d| d.kind == "function")
+            .unwrap();
+        let ty = doc
+            .declarations
+            .iter()
+            .position(|d| d.kind == "type")
+            .unwrap();
+        doc.declarations[ty].range = doc.declarations[function].range.clone();
+        assert_eq!(
+            doc.declarations[ty].ancestors.len(),
+            doc.declarations[function].ancestors.len()
+        );
+        assert!(crate::references::owner(doc, vec![function, ty]).is_some());
+        let start = doc.file.text.find("query").unwrap();
+        let input = json!({"instances":[{"referenceCount":1,"evidence":[{
+            "document":doc.key,"relationKind":"call","range":{"start":start,"end":start+5}
+        }]}],"testOnly":[]});
+        for _ in 0..2 {
+            let mut payload = input.clone();
+            // Only the interval build and lookup are allowed: neither tie can use keys.
+            let budget = 3 * snapshot.documents[0].declarations.len();
+            group_with_work(
+                &mut payload,
+                &snapshot,
+                0,
+                None,
+                Work::new(budget),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
+            assert_eq!(group["attribution"], "file");
+            assert_eq!(group["declaration"], Value::Null);
+            snapshot.documents[0].declarations.reverse();
+        }
+        let parent = snapshot.documents[0].declarations[function].key.clone();
+        let deeper = &mut snapshot.documents[0].declarations[ty];
+        deeper.ancestors.push(parent);
+        let sid = deeper.syntax_id.clone();
+        let mut payload = input;
+        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
+        let group = &payload["instances"][0]["declarationGroups"]["groups"][0];
+        assert_eq!(group["attribution"], "declaration");
+        assert_eq!(group["declaration"]["syntaxId"], sid);
+    }
+
+    #[test]
+    fn stable_lookup_work_refuses_typed_without_publishing_partial_groups() {
+        let source = "struct Store; impl Store { fn load(&self) { query(); } }";
+        let snapshot = crate::rules::access_tests::snapshot(&[("src/a.rs", source)]);
+        let doc = &snapshot.documents[0];
+        let start = source.find("query").unwrap();
+        let mut payload = json!({"instances":[
+            {"referenceCount":1,"evidence":[{"document":doc.key,"relationKind":"call"}]},
+            {"referenceCount":1,"evidence":[{"document":doc.key,"relationKind":"call",
+                "range":{"start":start,"end":start+5}}]}
+        ],"testOnly":[]});
+        let original = payload.clone();
+        // Plenty for the interval lookup and declaration scan, but not the Rust reparse.
+        let error = group_with_work(
+            &mut payload,
+            &snapshot,
+            0,
+            None,
+            Work::new(100),
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        let failure = crate::mcp::architecture::failure(&json!(1), &error);
+        assert_eq!(failure["error"]["code"], "bounded_work");
+        assert!(
+            failure["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("declaration group stable lookup keys")
+        );
+        assert_eq!(payload, original);
+        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
+        assert_eq!(
+            payload["instances"][1]["declarationGroups"]["groups"][0]["declaration"]["stableLookupKey"],
+            "src/a.rs::Store::load"
+        );
+    }
+
+    #[test]
     fn missing_ranges_group_under_the_document_even_with_an_owner() {
         let snapshot = crate::rules::access_tests::snapshot(&[("a.py", "def load():\n    pass\n")]);
         let doc = &snapshot.documents[0];
@@ -334,7 +538,10 @@ mod tests {
             "referenceCount":1,"destination":null,"destinationLayer":null,
             "evidence":[{"document":doc.key,"relationKind":"reference","range":null}]
         }]});
-        group_declarations(&mut payload, &snapshot, 0, None, &mut || Ok(())).unwrap();
+        group_with_work(&mut payload, &snapshot, 0, None, Work::new(0), &mut || {
+            Ok(())
+        })
+        .unwrap();
         for (field, kind) in [("instances", "call"), ("testOnly", "reference")] {
             let summary = &payload[field][0]["declarationGroups"];
             assert_eq!(summary["totalGroups"], 1);

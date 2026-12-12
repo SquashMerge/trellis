@@ -5,7 +5,7 @@ use crate::{
     syntax_bounds::{DEPTH, PARSE_TICKS, VISITS, parse_work},
 };
 use anyhow::Result;
-use std::{collections::BTreeMap, time::Instant};
+use std::{cell::RefCell, collections::BTreeMap, time::Instant};
 use tree_sitter::Node;
 
 /// Every named, recoverable declaration, keyed by its unchanged native SID. Values need not
@@ -49,6 +49,7 @@ fn keys_until(
     };
     let limit = Limit {
         check: &mut check,
+        charge: None,
         polls: 0,
     };
     derive(file, declarations, limit).map_err(|refused| match refused {
@@ -71,12 +72,44 @@ pub(crate) fn keys_checked(
     declarations: &[Declaration],
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<BTreeMap<String, String>>> {
+    keys_with_meter(path, language, text, declarations, check, None)
+}
+
+/// As `keys_checked`, but a caller's aggregate work refusal is propagated just like cancellation,
+/// never cached or mistaken for a document with no keys.
+pub(crate) fn keys_checked_metered(
+    path: &str,
+    language: &str,
+    text: &str,
+    declarations: &[Declaration],
+    check: &mut dyn FnMut() -> Result<()>,
+    charge: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Option<BTreeMap<String, String>>> {
+    keys_with_meter(path, language, text, declarations, check, Some(charge))
+}
+
+fn keys_with_meter<'a>(
+    path: &str,
+    language: &str,
+    text: &str,
+    declarations: &[Declaration],
+    check: &'a mut dyn FnMut() -> Result<()>,
+    charge: Option<&'a mut dyn FnMut(usize) -> Result<()>>,
+) -> Result<Option<BTreeMap<String, String>>> {
     let file = &Source {
         path,
         language,
         text,
     };
-    match derive(file, declarations, Limit { check, polls: 0 }) {
+    match derive(
+        file,
+        declarations,
+        Limit {
+            check,
+            charge,
+            polls: 0,
+        },
+    ) {
         Ok(keys) => Ok(Some(keys)),
         Err(Refused::Bound(_)) => Ok(None),
         Err(Refused::Stopped(error)) => Err(error),
@@ -117,10 +150,18 @@ const HUNG: &str = "deadline_exceeded: stable lookup Rust syntax hang backstop r
 /// in [`POLL`] steps, the first step included.
 struct Limit<'a> {
     check: &'a mut dyn FnMut() -> Result<()>,
+    charge: Option<&'a mut dyn FnMut(usize) -> Result<()>>,
     polls: usize,
 }
 const POLL: usize = 256;
 impl Limit<'_> {
+    fn charge(&mut self, units: usize) -> Result<(), Refused> {
+        if let Some(charge) = &mut self.charge {
+            charge(units).map_err(Refused::Stopped)?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self) -> Result<(), Refused> {
         let due = self.polls == 0;
         self.polls = (self.polls + 1) % POLL;
@@ -142,8 +183,24 @@ enum Refused {
 fn derive(
     file: &Source<'_>,
     declarations: &[Declaration],
-    limit: Limit<'_>,
+    mut limit: Limit<'_>,
 ) -> Result<BTreeMap<String, String>, Refused> {
+    if limit.charge.is_some() {
+        // Prepay the declaration scans and ancestor walks. Each anonymous impl ancestor
+        // can also require serializing its whole path prefix.
+        for d in declarations {
+            limit.step()?;
+            let depth = d.ancestors.len();
+            limit.charge(1 + depth)?;
+            if file.language == "rust" {
+                for (i, ancestor) in d.ancestors.iter().enumerate() {
+                    if ancestor.kind == "implementation" && ancestor.name.is_none() {
+                        limit.charge(i + 1)?;
+                    }
+                }
+            }
+        }
+    }
     let implementations: BTreeMap<_, _> = declarations
         .iter()
         .filter(|d| d.kind == "implementation" && d.name.is_none())
@@ -237,6 +294,12 @@ fn impl_targets(
     if file.text.len() > FILE_INPUT_LIMIT {
         return Err(Refused::Bound(OVER_SIZE));
     }
+    // Account for scanning the source and the bytes macro reparses may consume, even
+    // if a parse completes before its first progress callback.
+    limit.charge(
+        1 + (file.text.len() + crate::native_rust_macros::byte_budget(file.text.len()))
+            .div_ceil(64),
+    )?;
     let mut parser = crate::measured_parse::parser();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -249,11 +312,12 @@ fn impl_targets(
     let mut stopped = None;
     let mut ticks = 0;
     let mut progress = |state: &tree_sitter::ParseState| {
-        ticks += parse_work(state);
+        let units = parse_work(state);
+        ticks += units;
         let step = if ticks > PARSE_TICKS || meter.beyond() {
             Err(Refused::Bound(OVER_PARSE))
         } else {
-            limit.step()
+            limit.charge(units).and_then(|()| limit.step())
         };
         match step {
             Ok(()) => std::ops::ControlFlow::Continue(()),
@@ -275,21 +339,40 @@ fn impl_targets(
     };
     let mut visits = 0;
     bounded_tree(tree.root_node(), &mut limit, &mut visits)?;
-    // The measured byte budget and the rest of the parse-work bound bound the expansions; no
-    // clock interrupts them.
+    // The macro parser has its own deterministic local cap; use its stop hook to debit
+    // the aggregate meter as well, and surface that refusal even if syntax is unavailable.
+    let metered = limit.charge.is_some();
+    let limit = RefCell::new(limit);
+    let stopped = RefCell::new(None);
+    let stop = || {
+        if stopped.borrow().is_some() {
+            return true;
+        }
+        if let Err(error) = limit.borrow_mut().charge(1) {
+            *stopped.borrow_mut() = Some(error);
+            return true;
+        }
+        false
+    };
     let mut expansions =
         crate::native_rust_macros::Expansions::new(file.text).with_parse_ticks(PARSE_TICKS - ticks);
+    if metered {
+        expansions = expansions.with_hang_check(&stop);
+    }
     let mut checked = std::collections::BTreeSet::new();
     checked.insert(tree.root_node().id());
     let mut targets = BTreeMap::new();
     for (path, declaration) in required {
-        limit.step()?;
+        limit.borrow_mut().step()?;
+        limit.borrow_mut().charge(1)?;
         let range = &declaration.range;
-        let root = expansions
-            .root_within_ticks(tree.root_node(), range.start, range.end)
-            .ok_or(Refused::Bound(OVER_PARSE))?;
+        let root = expansions.root_within_ticks(tree.root_node(), range.start, range.end);
+        if let Some(error) = stopped.borrow_mut().take() {
+            return Err(error);
+        }
+        let root = root.ok_or(Refused::Bound(OVER_PARSE))?;
         if checked.insert(root.id()) {
-            bounded_tree(root, &mut limit, &mut visits)?;
+            bounded_tree(root, &mut limit.borrow_mut(), &mut visits)?;
         }
         // Expansion's absence can mean its byte budget ran out. Never treat that as proof
         // that another impl is the only match. All requested native impls need exact syntax.
@@ -304,7 +387,7 @@ fn impl_targets(
         let target = node
             .child_by_field_name("type")
             .and_then(|node| written_type(node, file.text.as_bytes()));
-        limit.step()?;
+        limit.borrow_mut().step()?;
         targets.insert(path.clone(), target);
     }
     Ok(targets)
@@ -324,6 +407,7 @@ fn bounded_tree(root: Node<'_>, limit: &mut Limit<'_>, visits: &mut usize) -> Re
             return Err(Refused::Bound(OVER_DEPTH));
         }
         limit.step()?;
+        limit.charge(1)?;
         if cursor.goto_first_child() {
             depth += 1;
             continue;
