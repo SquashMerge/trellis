@@ -734,12 +734,14 @@ fn evidence_read(
             if cancelled() || runtime.mcp_clock_now() >= deadline {
                 anyhow::bail!("deadline_exceeded: MCP selected read deadline");
             }
+            // Only the pin is needed here: the head status, without the per-language semantic
+            // projection, which reads run inside the reported closure below (#1637).
             #[cfg(feature = "test-support")]
-            let status = response.status().inspect_err(|error| {
+            let status = response.status_head().inspect_err(|error| {
                 capture_evidence_error(evidence_error, id, "status", error);
             })?;
             #[cfg(not(feature = "test-support"))]
-            let status = response.status()?;
+            let status = response.status_head()?;
             let pin = status.revision;
             let mut envelope = match read(&runtime, &response, sampled, search_query.as_ref())
                 .map_err(|error| response.report_index_failure(error))
