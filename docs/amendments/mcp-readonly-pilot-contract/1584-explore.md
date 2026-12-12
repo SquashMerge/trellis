@@ -32,6 +32,8 @@ globs; absent/empty means all native source documents. Limit is 1–50. Presence
 including zero, requires exactly one explicit aspect. Nulls and unknown fields fail.
 UInt, workspace, basis and typed failures retain the parent contract.
 
+*Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) adds optional `detail`.*
+
 Resolve exhaustively before cardinality, never through a ranked first page. Paths never
 filter resolution. Zero matches is `not_found`; one resolves with no candidates; more
 than one returns candidates only, full total and bounded continuation, no sections.
@@ -108,6 +110,8 @@ Inherited DTOs retain their exact existing noncompact fields and optionality:
 DeclarationValue, IncomingItem, OutgoingItem, file-mode ReferenceModule/ExternalPackage/
 ProductionEdge/TestEdge/Unresolved, RuleInstance/TestOnly/Unassigned/ExternalPackage,
 complete GovernanceData, Endpoint/Handler/Site, and SourceValue from their original tools.
+
+*Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) specifies the default rows and metadata; `detail:"full"` retains the DTOs below.*
 
 `AppRef={identity:AppIdentity,app:App}` (the complete workspace-describe App).
 `LayerRef={identity:LayerIdentity,name:string}`. A layer's served apps are not copied into
@@ -261,6 +265,8 @@ closure/counts/status/labels each time, never rereading or timing hints.
 Count final JSON-RPC, structuredContent, escaped text summary and LF against65536 bytes;
 summary ≤512 UTF-8 bytes. Ordinary architecture continuation alone is not truncated.
 Unrequested/not-applicable are not failed partial reads.
+
+*Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) fits both projections under these same bounds.*
 
 The advertised entry follows [#1590](1590-small-output-schemas.md). Its full output schema
 (`--full-output-schemas`) is deliberately shallow on success: the outer object is closed,

@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Resolve one literal indexed target, then read sections without lookup chaining. Resolution is unranked. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs with evidence metadata. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses report accepted kinds and may suggest exact targets; unsupported targets get guidance. See the Explore wire contract.",
+    "description": "Resolve one literal indexed target and read sections. Default aspects depend on kind. Sections are compact by default, with navigation keys, locations, freshness and resolution status; pass `detail:\"full\"` for proofs, provenance, coverage and bindings. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses may suggest exact targets; unsupported targets get guidance.",
     "inputSchema": {
       "additionalProperties": false,
       "if": {
@@ -30,6 +30,14 @@
           "minItems": 1,
           "type": "array",
           "uniqueItems": true
+        },
+        "detail": {
+          "default": "compact",
+          "enum": [
+            "compact",
+            "full"
+          ],
+          "type": "string"
         },
         "expectedBasis": {
           "additionalProperties": false,

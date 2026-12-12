@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
 //! Sections page independently; a page never drops a row silently (#1584).
-use crate::explore_catalog::{Checkout, section, success};
+use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
@@ -114,16 +114,34 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
         .map(|i| {
             format!(
                 "pub fn caller_{}_{i:03}() {{ crate::target(); }}\n",
-                "x".repeat(800)
+                "x".repeat(1_450)
             )
         })
         .collect();
     files.push(("src/many.rs", &many));
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
-    let arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
+    let mut arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["declaration","callers"],"limit":50});
-    let answer = session.explore(arguments);
+    let compact = assert_over_budget_is_resumable(&mut session, arguments.clone());
+    arguments["detail"] = json!("full");
+    let full = assert_over_budget_is_resumable(&mut session, arguments);
+    assert!(compact >= full, "compact {compact}, full {full}");
+}
+
+fn bounded_explore(session: &mut Session, arguments: Value) -> Value {
+    let reply = session.request(
+        "tools/call",
+        json!({"name":"trellis_explore","arguments":arguments}),
+    );
+    assert!(serde_json::to_vec(&reply).unwrap().len() < trellis::mcp::wire::RESPONSE_BYTES);
+    let summary = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(summary.len() <= 512);
+    reply["result"]["structuredContent"].clone()
+}
+
+fn assert_over_budget_is_resumable(session: &mut Session, mut arguments: Value) -> u64 {
+    let answer = bounded_explore(session, arguments.clone());
     success(&answer);
     let callers = section(&answer, "callers");
     let total = callers["page"]["total"].as_u64().unwrap();
@@ -146,6 +164,7 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
         "response_bytes"
     );
     assert_eq!(answer["truncated"], true);
+    assert_eq!(answer["partial"], true);
     // The declaration section is whole.
     assert_eq!(
         section(&answer, "declaration")["page"]["nextOffset"],
@@ -153,15 +172,49 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
     );
     let mut seen = callers["rows"].as_array().unwrap().len() as u64;
     let mut offset = Some(next);
+    arguments["aspects"] = json!(["callers"]);
+    arguments["expectedBasis"] = answer["basis"].clone();
     while let Some(at) = offset {
-        let page = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
-            "aspects":["callers"],"offset":at,"limit":50}));
+        arguments["offset"] = json!(at);
+        let page = bounded_explore(session, arguments.clone());
         success(&page);
         let callers = section(&page, "callers");
         seen += callers["rows"].as_array().unwrap().len() as u64;
         offset = callers["page"]["nextOffset"].as_u64();
     }
     assert_eq!(seen, total);
+    next
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_source_byte_bound_applies_to_both_detail_modes() {
+    let line = format!("// {}\n", "x".repeat(1000));
+    let source = line.repeat(40);
+    let checkout = Checkout::with_files(&[("a.rs", &source)]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut args = json!({"schemaVersion":1,"target":"a.rs","kind":"file","aspects":["source"],
+        "limit":50});
+    for detail in [None, Some("full")] {
+        if let Some(detail) = detail {
+            args["detail"] = json!(detail);
+        }
+        let page = bounded_explore(&mut session, args.clone());
+        success(&page);
+        let source = section(&page, "source");
+        let rows = source["rows"].as_array().unwrap();
+        let text_bytes: usize = rows
+            .iter()
+            .map(|row| row["row"]["text"].as_str().unwrap().len())
+            .sum();
+        assert_eq!(rows.len(), 16);
+        assert!(text_bytes <= 16_384 && text_bytes + line.len() > 16_384);
+        assert_eq!(
+            source["page"],
+            json!({"offset":0,"nextOffset":16,"total":40})
+        );
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["truncationReason"], "limit");
+    }
 }
 
 /// A shared layer serving many apps allows one row per app pair. The rows are compact,
@@ -195,17 +248,28 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
     let target = json!({"schemaVersion":1,"target":"shared","kind":"layer","aspects":["rules"]});
-    let first = session.explore(target.clone());
+    let first = bounded_explore(&mut session, target.clone());
     success(&first);
     let rules = section(&first, "rules");
     let total = rules["page"]["total"].as_u64().unwrap();
+    assert!(serde_json::to_vec(rules).unwrap().len() <= 24_576);
     let mut rows = rules["rows"].as_array().unwrap().clone();
     let mut next = rules["page"]["nextOffset"].as_u64();
     assert!(next.is_some(), "{APPS}² policy rows fit one page");
+    assert_eq!(first["truncated"], false);
+    let mut full_target = target.clone();
+    full_target["detail"] = json!("full");
+    let full = bounded_explore(&mut session, full_target);
+    success(&full);
+    let full_rules = section(&full, "rules");
+    assert!(serde_json::to_vec(full_rules).unwrap().len() <= 24_576);
+    assert_eq!(full_rules["page"]["total"], total);
+    assert!(full_rules["page"]["nextOffset"].is_number(), "{full_rules}");
+    assert_eq!(full["truncated"], false);
     while let Some(offset) = next {
         let mut arguments = target.clone();
         arguments["offset"] = json!(offset);
-        let page = session.explore(arguments);
+        let page = bounded_explore(&mut session, arguments);
         success(&page);
         let rules = section(&page, "rules");
         assert_eq!(rules["page"]["total"], total);
