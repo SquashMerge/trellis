@@ -10,6 +10,18 @@ use std::{collections::BTreeSet, path::Path};
 /// cannot change a settled payload row for unchanged inputs.
 const NON_OUTPUT_ITEMS: &[(&str, &str)] = &[
     (
+        "diagnostic_markers::PhaseTimer",
+        "opt-in wall-clock phase markers on stderr (#1656); it writes no row",
+    ),
+    (
+        "store::delta_batch::CopyCandidate",
+        "a head tuple a delta may copy, streamed into the stage (#1656); it changes no payload row",
+    ),
+    (
+        "store::delta_batch::CopyBasis",
+        "a copied payload's stored basis components, read for the revision's freshness of a delta copy (#1656); it changes no payload row",
+    ),
+    (
         "architecture_identity::Fingerprint",
         "hashes read-time Architecture inventories only; it cannot change settled semantic payload rows",
     ),
@@ -320,7 +332,7 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "the test oracle's re-authenticated producer descriptor",
     ),
     (
-        "CACHE_SCHEMA_V53",
+        "CACHE_SCHEMA_V54",
         "the schema text; a change bumps the schema version",
     ),
     (

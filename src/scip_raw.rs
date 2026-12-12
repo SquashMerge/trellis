@@ -1101,6 +1101,33 @@ pub trait ClaimSink {
     fn begin_document(&mut self, doc: &UnitDocument<'_>) -> Result<(), ScipCaptureError>;
     fn claim(&mut self, claim: CapturedClaim) -> Result<(), ScipCaptureError>;
     fn end_document(&mut self) -> Result<(), ScipCaptureError>;
+    /// A document the resolver skipped (a delta's base copy of a document it does not
+    /// inherit, #1416): the non-local symbols its claims would have given presence to, or
+    /// `None` when they were not read (a capped document). It authors nothing (#1656).
+    fn skipped_document(&mut self, _symbols: Option<&[String]>) -> Result<(), ScipCaptureError> {
+        Ok(())
+    }
+}
+
+/// The non-local symbols a document's claims give presence to (`claim_presence`): each
+/// symbol information's, and each definition occurrence's (#1656).
+fn presence_symbols(d: &types::Document) -> Vec<String> {
+    let mut symbols: BTreeSet<&str> = BTreeSet::new();
+    for o in &d.occurrences {
+        if !o.symbol.is_empty() && o.symbol_roles & 1 != 0 {
+            symbols.insert(&o.symbol);
+        }
+    }
+    for information in &d.symbols {
+        if !information.symbol.is_empty() {
+            symbols.insert(&information.symbol);
+        }
+    }
+    symbols
+        .into_iter()
+        .filter(|symbol| !symbol.starts_with("local "))
+        .map(str::to_owned)
+        .collect()
 }
 /// Collects claims in memory; `finish` applies the language/path/bytes sort and dedup and the
 /// digest-collision check that the whole-Index decoder applied.
@@ -1676,6 +1703,9 @@ pub(crate) struct ScipDecodeContinuation<R> {
     external_symbols: u64,
     relationships: u64,
     traversed: usize,
+    /// The presence symbols of the document the resolver last skipped; `None` when its
+    /// claims were not read.
+    skipped: Option<Vec<String>>,
 }
 
 impl<R: Read> ScipDecodeContinuation<R> {
@@ -1702,6 +1732,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
             external_symbols: 0,
             relationships: 0,
             traversed: 0,
+            skipped: None,
         })
     }
 
@@ -1857,7 +1888,9 @@ impl<R: Read> ScipDecodeContinuation<R> {
         // delta's re-emitted copy replaces its base copy whole (#1416). Its source is not read.
         let (d, source, cap) =
             match self.admit_document(artifact, resolve, unit, budget, limits, cancel) {
-                Err(ScipCaptureError::Skip) => return Ok(()),
+                Err(ScipCaptureError::Skip) => {
+                    return sink.skipped_document(self.skipped.take().as_deref());
+                }
                 admitted => admitted?,
             };
         // An unread source (#576) is admitted with no claims: the producer read the real
@@ -1917,6 +1950,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
             if !valid_path(&path) {
                 return Err(invalid("unlisted document"));
             }
+            self.skipped = None;
             let source = resolve(&path, &language)?;
             let text = if unread(&source) {
                 None
@@ -1945,7 +1979,13 @@ impl<R: Read> ScipDecodeContinuation<R> {
             if !valid_path(&d.relative_path) {
                 return Err(invalid("unlisted document"));
             }
-            let source = resolve(&d.relative_path, &d.language)?;
+            let source = match resolve(&d.relative_path, &d.language) {
+                Err(ScipCaptureError::Skip) => {
+                    self.skipped = Some(presence_symbols(&d));
+                    return Err(ScipCaptureError::Skip);
+                }
+                source => source?,
+            };
             let problem = d.occurrences.iter().enumerate().find_map(|(ordinal, o)| {
                 range_problem(artifact.module_roots, o, &source.language, &d.relative_path)
                     .map(|values| (ordinal, values))

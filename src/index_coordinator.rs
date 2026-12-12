@@ -2000,6 +2000,7 @@ fn run_semantic_batch_request(
     let mut budget = LookupBudget::new(&limits);
     let mut counters = BatchCounters::default();
     let incarnation = session.incarnation().to_string();
+    let mut timer = crate::diagnostic_markers::PhaseTimer::new("request");
     let mut admitted = stage_batch(
         store,
         &input,
@@ -2014,6 +2015,7 @@ fn run_semantic_batch_request(
         cancel,
     )
     .map_err(batch_error)?;
+    timer.mark("stage_batch");
     let mut native_options = store
         .recorded_index_options()?
         .unwrap_or_else(|| IndexOptions::new(root.to_owned()));
@@ -2064,6 +2066,7 @@ fn run_semantic_batch_request(
             cancel,
         )
         .map_err(batch_error)?;
+        timer.mark("join_staged");
         #[cfg(all(feature = "test-support", unix))]
         if store.with_native_reader(destination_pin, |reader| {
             Ok(reader.header()?.revision.id != admitted.descriptor().source_revision)
@@ -2088,6 +2091,7 @@ fn run_semantic_batch_request(
                 work.reconcile_due(store, session, &native_options, cancel, true)?;
             }
         }
+        timer.mark("watcher_reconcile");
         if store.index_baseline()? != destination_pin {
             continue;
         }
@@ -2131,7 +2135,9 @@ fn run_semantic_batch_request(
             }
             anyhow::bail!("revision conflict: semantic import native reconciliation required");
         }
+        timer.mark("capture_check");
         let publication = store.enter_publication(cancel, std::time::Duration::from_millis(250))?;
+        timer.mark("enter_publication");
         if generation.as_ref().map(|g| g.load(Ordering::SeqCst)) != before_generation
             || store.index_baseline()? != destination_pin
         {
@@ -2196,6 +2202,7 @@ fn run_semantic_batch_request(
             }
         }
         drop(publication);
+        timer.mark("publish");
         match pin {
             Err(error) if error.to_string().starts_with("revision conflict") => continue,
             result => return result.map_err(batch_error),

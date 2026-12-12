@@ -3087,6 +3087,7 @@ fn streaming_join_charges_only_its_retained_owners_and_each_output_row_once() {
             "g_methods",
             "w_docs",
             "out_coverage",
+            "out_settlements",
             "out_provenance",
             "out_symbols",
             "out_declaration_bindings",
