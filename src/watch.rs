@@ -1897,77 +1897,58 @@ mod notify9_tests {
         });
     }
 
-    /// Edit `dir` until `watch` reports one of the edits as
-    /// `reported/edit<n>.js`, writing a new file about every half second
-    /// and counting the files in `edits`.
-    ///
-    /// One write is not enough (#1619). On a loaded macOS host, FSEvents
-    /// can drop a single file event with no rescan notice, on a stream that
-    /// is already live and has delivered other events, and with either
-    /// start mode (a concrete event ID or "since now"). A readiness signal
-    /// cannot help, so the edit itself is repeated until one is observed.
-    /// Each attempt is a new path, so none shares a file with an earlier,
-    /// possibly undelivered event. The property under test is the
-    /// path form an edit is reported in, not the delivery of any one write;
-    /// the hang backstop still bounds the wait.
-    fn edit_until_reported(
-        watch: &mut WatchSignals,
-        dir: &Path,
-        reported: &Path,
-        edits: &mut usize,
-        what: &str,
-    ) {
-        let mut polls = 0;
-        crate::testing::wait_until(what, || {
-            let reported_edit = |path: &PathBuf| {
-                path.parent() == Some(reported)
-                    && path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("edit"))
-            };
-            if watch.drain().paths.iter().any(reported_edit) {
-                return true;
-            }
-            if polls % 50 == 0 {
-                fs::write(dir.join(format!("edit{edits}.js")), "function e() {}\n").unwrap();
-                *edits += 1;
-            }
-            polls += 1;
-            false
-        });
-    }
-
-    /// Audits 2, 4 and 5 with real OS delivery: a checkout nested inside
-    /// another watched checkout sees its own edits, in its own root's path
-    /// form, and its own root change. Each checkout has its own notify
-    /// watcher, so FSEvents never coalesces the inner root into the outer
-    /// stream.
+    /// Audits 2, 4 and 5 for a checkout nested inside another watched
+    /// checkout: each owns its own watcher, and an edit inside the inner one
+    /// reaches each in its own root's path form, as a targeted change rather
+    /// than a full inventory. The inner root's move forces the inner
+    /// checkout's urgent full inventory; the outer one sees a directory rename
+    /// it must inventory. The events are those notify 9 reports from FSEvents,
+    /// delivered through the native callback. Real OS delivery, which a
+    /// loaded host can drop or delay (#1654), is tested end to end with the
+    /// inventory fallback in `tests/daemon/watch.rs`.
     #[test]
     fn a_nested_checkout_sees_its_own_edits_and_root_change() {
         let temp = tempfile::tempdir().unwrap();
         let outer_root = fs::canonicalize(temp.path()).unwrap().join("outer");
         let inner_root = outer_root.join("inner");
         fs::create_dir_all(&inner_root).unwrap();
-        let mut outer = native(&outer_root);
-        let mut inner = native(&inner_root);
-        let mut edits = 0;
-        edit_until_reported(
-            &mut inner,
-            &inner_root,
-            Path::new(""),
-            &mut edits,
-            "the inner edit",
+        fs::write(inner_root.join("a.js"), "function after() {}\n").unwrap();
+        let mut outer = synthetic(&outer_root);
+        let mut inner = synthetic(&inner_root);
+        let edit = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(inner_root.join("a.js"));
+        for (watch, reported) in [(&mut inner, "a.js"), (&mut outer, "inner/a.js")] {
+            (watch.callback)(Ok(edit.clone()));
+            let batch = watch.drain();
+            assert_eq!(
+                batch.paths,
+                BTreeSet::from([PathBuf::from(reported)]),
+                "{reported}"
+            );
+            assert!(!batch.full && !watch.urgent, "{reported}: not targeted");
+            assert!(watch.acknowledge(&batch));
+        }
+        let moved = outer_root.join("moved");
+        fs::rename(&inner_root, &moved).unwrap();
+        (inner.callback)(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::From,
+        )))
+        .set_info("root changed")
+        .add_path(inner_root.clone())));
+        let batch = inner.drain();
+        assert!(batch.full && inner.urgent, "the inner root change");
+        // FSEvents names each end of a rename separately, without pairing.
+        for path in [&inner_root, &moved] {
+            (outer.callback)(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                RenameMode::Any,
+            )))
+            .add_path(path.clone())));
+        }
+        let batch = outer.drain();
+        assert!(batch.full, "the outer copy of the inner root's move");
+        assert!(
+            batch.paths.contains(Path::new("inner")) && batch.paths.contains(Path::new("moved"))
         );
-        // The outer watcher still holds every inner edit it was sent.
-        edit_until_reported(
-            &mut outer,
-            &inner_root,
-            Path::new("inner"),
-            &mut edits,
-            "the outer copy of an inner edit",
-        );
-        fs::rename(&inner_root, outer_root.join("moved")).unwrap();
-        wait_urgent(&mut inner, "the inner root change");
     }
 
     /// Audit 2 with real OS delivery: deleting a watched root forces an
