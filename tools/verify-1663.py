@@ -27,6 +27,9 @@ REQUIRED = {
             ("semantic_delta_import", "1466_exactness"),
         )
     ],
+    "producer": ["producer_e2e_resident::" + PREFIX + name for name in (
+        "git_binding", "acquisition_boundary",
+    )],
 }
 EXTERNAL = {
     "lib": ["semantic_batch::testing::" + PREFIX + name for name in (

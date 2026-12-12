@@ -426,7 +426,8 @@ fn proof_store(binding: &CompactProofBinding) -> Result<Store> {
     use crate::store::topology::WorkspaceIdentity;
     let roots = proof_topology(&binding.home);
     let identity =
-        WorkspaceIdentity::discover_unattached(Some(&binding.workspace), &binding.workspace)?;
+        WorkspaceIdentity::discover_unattached(Some(&binding.workspace), &binding.workspace)?
+            .attach_existing_marker_readonly()?;
     anyhow::ensure!(
         roots.index_db(&identity) == binding.index_db,
         "explicit proof index does not match HOME/workspace topology"
@@ -437,21 +438,33 @@ fn proof_store(binding: &CompactProofBinding) -> Result<Store> {
 /// Resolve the run's own durable publication, never today's HEAD. The preserved producer
 /// record, durable request result, selected batch and descriptor generation must all agree.
 pub fn compact_join_pin_from_env() -> Result<CompactProofBinding> {
+    compact_join_pin_selection(
+        &proof_path("TRELLIS_1663_WORKSPACE")?,
+        &proof_path("TRELLIS_1663_HOME")?,
+        &std::env::var("TRELLIS_1663_PRODUCER")?,
+        &serde_json::from_slice(&std::fs::read(proof_path("TRELLIS_1663_RUN_JSON")?)?)?,
+    )
+}
+
+/// Explicit equivalent of the environment-bound selector, for deterministic published fixtures.
+pub fn compact_join_pin_selection(
+    workspace: &Path,
+    home: &Path,
+    producer: &str,
+    reply: &serde_json::Value,
+) -> Result<CompactProofBinding> {
     use crate::store::{
         producer_state::{RunState, StateDir},
         topology::WorkspaceIdentity,
     };
     use rusqlite::OpenFlags;
-    let workspace = std::fs::canonicalize(proof_path("TRELLIS_1663_WORKSPACE")?)?;
-    let home = std::fs::canonicalize(proof_path("TRELLIS_1663_HOME")?)?;
+    let workspace = std::fs::canonicalize(workspace)?;
+    let home = std::fs::canonicalize(home)?;
     anyhow::ensure!(
         home.parent().is_some() && !workspace.starts_with(&home),
         "invalid private topology"
     );
-    let producer = std::env::var("TRELLIS_1663_PRODUCER")?;
     anyhow::ensure!(!producer.is_empty(), "missing producer");
-    let reply: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(proof_path("TRELLIS_1663_RUN_JSON")?)?)?;
     let run_id = reply["runId"]
         .as_str()
         .ok_or_else(|| anyhow!("missing runId"))?;
@@ -460,7 +473,8 @@ pub fn compact_join_pin_from_env() -> Result<CompactProofBinding> {
         "unsuccessful proof run"
     );
     let roots = proof_topology(&home);
-    let identity = WorkspaceIdentity::discover_unattached(Some(&workspace), &workspace)?;
+    let identity = WorkspaceIdentity::discover_unattached(Some(&workspace), &workspace)?
+        .attach_existing_marker_readonly()?;
     let _guard = roots.index_use_existing(&identity)?;
     let state = StateDir::existing(&roots, &identity)?
         .ok_or_else(|| anyhow!("missing preserved run state"))?;
@@ -510,7 +524,7 @@ pub fn compact_join_pin_from_env() -> Result<CompactProofBinding> {
         published_revision: pin,
         captured_pin: pin,
         published_native_revision: String::new(),
-        producer,
+        producer: producer.to_owned(),
         run_id: run_id.into(),
         request_id,
         batch_id: 0,
