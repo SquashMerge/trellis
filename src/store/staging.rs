@@ -101,11 +101,42 @@ CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, refer
 CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(language,path));
-CREATE TABLE delta_prior_symbols(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
-CREATE TABLE delta_prior_unknown(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 CREATE TABLE delta_affected(source_ord INTEGER PRIMARY KEY);
-CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL, freshness TEXT);
+CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, freshness TEXT NOT NULL);
 ";
+
+/// A delta's optional copy analysis (#1656) keeps its scratch in an in-memory database each
+/// stage connection attaches as `scratch`, never in the stage's files, so it is outside the
+/// stage's staging and disk gates. Its own allowance bounds its page bytes
+/// ([`scratch_fits`]). A reopened connection starts with an empty scratch, which is not ready:
+/// the analysis then gives up, and every inherited document is settled.
+const SCRATCH_SCHEMA: &str = "
+ATTACH DATABASE ':memory:' AS scratch;
+CREATE TABLE scratch.delta_prior_symbols(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE scratch.delta_scan_ready(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+CREATE TABLE scratch.delta_scan_given_up(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+CREATE TABLE scratch.delta_copy_candidates(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL);
+";
+
+/// Whether the copy analysis's in-memory scratch is within its allowance, by its own page count
+/// (#1656).
+pub(crate) fn scratch_fits(conn: &Connection) -> rusqlite::Result<bool> {
+    let pages: i64 = conn.query_row("PRAGMA scratch.page_count", [], |row| row.get(0))?;
+    let size: i64 = conn.query_row("PRAGMA scratch.page_size", [], |row| row.get(0))?;
+    Ok(
+        u64::try_from(pages.saturating_mul(size)).unwrap_or(u64::MAX)
+            <= crate::semantic_batch::delta::scan_allowance(),
+    )
+}
+
+/// Ends the copy analysis for this stage (#1656): its scratch is cleared and marked given up,
+/// so nothing is copied and every inherited document is settled.
+pub(crate) fn give_up_scan(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM scratch.delta_prior_symbols; DELETE FROM scratch.delta_copy_candidates; \
+         INSERT OR IGNORE INTO scratch.delta_scan_given_up VALUES(1);",
+    )
+}
 
 /// Tables one join attempt fills from its claims and destination. Every attempt clears them all;
 /// only `nat_docs` (and `nat_done`) outlive an attempt, as its retained native seed.
@@ -295,6 +326,8 @@ fn open_connection(path: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=FILE; PRAGMA cache_size=-{STAGE_CACHE_KIB};"
     ))
     .context("stage pragmas")?;
+    conn.execute_batch(SCRATCH_SCHEMA)
+        .context("stage scratch")?;
     Ok(conn)
 }
 
@@ -1039,18 +1072,21 @@ impl ClaimSink for StageClaimSink<'_> {
         symbols: Option<&[String]>,
     ) -> std::result::Result<(), ScipCaptureError> {
         let Some(symbols) = symbols else {
-            let unknown = self
-                .conn
-                .execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", []);
-            self.record(unknown)?;
+            let given_up = give_up_scan(self.conn);
+            self.record(given_up)?;
             return Ok(());
         };
         for symbol in symbols {
             let inserted = self
                 .conn
-                .prepare_cached("INSERT OR IGNORE INTO delta_prior_symbols VALUES(?1)")
+                .prepare_cached("INSERT OR IGNORE INTO scratch.delta_prior_symbols VALUES(?1)")
                 .and_then(|mut statement| statement.execute([symbol]));
             self.record(inserted)?;
+        }
+        let fits = scratch_fits(self.conn);
+        if !self.record(fits)? {
+            let given_up = give_up_scan(self.conn);
+            self.record(given_up)?;
         }
         Ok(())
     }

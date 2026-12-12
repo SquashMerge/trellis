@@ -574,13 +574,13 @@ impl Passes<'_> {
     pub(crate) fn scan_skipped(
         &self,
         side: ArtifactSide<'_>,
-        staged: &Path,
+        bytes: &[u8],
         conn: &Connection,
         cargo_targets: &scip_raw::CargoTargets,
         counters: &mut BatchCounters,
     ) -> Result<()> {
         let mut decoder = scip_raw::ScipDecodeContinuation::new(
-            std::fs::File::open(staged).context("staged artifact")?,
+            std::io::Cursor::new(bytes),
             side.entry.byte_length,
             self.limits,
         )?;

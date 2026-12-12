@@ -176,6 +176,36 @@ impl Store {
 
     /// Copies the stored original artifact `ordinal` of raw batch `batch_id` to `dest`,
     /// returning its length and SHA-256.
+    /// Reads the stored original artifact `ordinal` of raw batch `batch_id` into memory, with
+    /// its SHA-256, for a read the caller has bounded by the artifact's length.
+    pub(crate) fn read_raw_capture(
+        &self,
+        batch_id: i64,
+        ordinal: u32,
+    ) -> Result<(Vec<u8>, String)> {
+        self.with_evidence(|db| {
+            let capture: i64 = db
+                .query_row(
+                    "SELECT capture_id FROM semantic_raw_captures WHERE batch_id=?1 AND ordinal=?2",
+                    params![batch_id, ordinal],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("delta base artifact missing")?;
+            let mut blob = db.blob_open(
+                rusqlite::MAIN_DB,
+                "semantic_raw_captures",
+                "binary_bytes",
+                capture,
+                true,
+            )?;
+            let mut bytes = Vec::new();
+            blob.read_to_end(&mut bytes)?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            Ok((bytes, sha))
+        })
+    }
+
     pub(crate) fn copy_raw_capture(
         &self,
         batch_id: i64,
@@ -373,8 +403,8 @@ pub(crate) struct CopyCandidate {
 impl Store {
     /// Streams the copy candidates among a delta's inherited documents, which `next` yields one
     /// at a time and `inherited` tests, at `destination` for `producer` over base batch
-    /// `base_batch`, to `emit` (#1656). Nothing is collected; cancellation is checked per
-    /// document.
+    /// `base_batch`, to `emit`, until it returns false (#1656). Nothing is collected;
+    /// cancellation is checked per document.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn delta_copy_candidates(
         &self,
@@ -383,7 +413,7 @@ impl Store {
         base_batch: i64,
         next: &mut dyn FnMut() -> Result<Option<(String, String)>>,
         inherited: &mut dyn FnMut(&str, &str) -> Result<bool>,
-        emit: &mut dyn FnMut(CopyCandidate) -> Result<()>,
+        emit: &mut dyn FnMut(CopyCandidate) -> Result<bool>,
         cancel: &CancelFlag,
     ) -> Result<()> {
         let join_inputs = self.payload_key_inputs().join_inputs().to_owned();
@@ -477,14 +507,16 @@ impl Store {
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                emit(CopyCandidate {
+                if !emit(CopyCandidate {
                     language: language.clone(),
                     path: path.clone(),
                     tuple_id,
                     payload_id,
                     record,
                     bases,
-                })?;
+                })? {
+                    break;
+                }
             }
             Ok(())
         })

@@ -207,6 +207,21 @@ pub(crate) fn delta_scan_allowance() -> Option<u64> {
     DELTA_SCAN_ALLOWANCE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static SCAN_GIVE_UPS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The copy analysis gave up while staging candidates, after `staged` of them (#1656).
+pub(crate) fn note_scan_give_up(staged: usize) {
+    SCAN_GIVE_UPS.with(|cell| cell.borrow_mut().push(staged));
+}
+
+/// How many candidates each copy analysis that gave up while staging them had staged, since
+/// the last call (#1656).
+pub fn take_scan_give_ups() -> Vec<usize> {
+    SCAN_GIVE_UPS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
 /// What staged joins on this thread settled and copied since the last call (#1656).
 pub fn take_settled_documents() -> SettledDocuments {
     SETTLEMENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))

@@ -51,7 +51,11 @@ When the delta's join cannot bound what it changed, every inherited document is 
 when any of the "nothing is copied" conditions above holds, or when the copy analysis does not
 finish within its own allowance. The copy analysis is the old-presence read and the symbol set.
 That analysis is optional work, kept apart from the batch's admission and join budgets, so it
-never fails a delta that fits them. Unaffected settled documents keep the R1 rule.
+never fails a delta that fits them. Its scratch lives in memory, never in the stage's files, and
+its own allowance bounds it, measured by the scratch's page count. Past the allowance it gives
+up: nothing is copied, and every inherited document is affected. With the analysis on, the stage
+never holds more than with it off. A copied document writes one row in place of its settled
+rows. Unaffected settled documents keep the R1 rule.
 
 **What a copy records.** A copied document's freshness is computed as for a settled one, by the
 same rule, against the delta's capture N. Its coverage row is the head tuple's. It adds the same

@@ -2158,7 +2158,7 @@ impl StagedJoin<'_> {
         let allowance = crate::semantic_batch::delta::scan_allowance();
         let mut held = 0u64;
         let mut symbols = HashSet::new();
-        let mut statement = conn.prepare("SELECT symbol FROM delta_prior_symbols")?;
+        let mut statement = conn.prepare("SELECT symbol FROM scratch.delta_prior_symbols")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             self.ctx.check_cancel()?;
@@ -2181,7 +2181,7 @@ impl StagedJoin<'_> {
     fn all_inherited_affected(&self) -> Result<()> {
         self.conn().execute_batch(
             "INSERT OR IGNORE INTO delta_affected SELECT source_ord FROM coverage WHERE inherited=1; \
-             DELETE FROM delta_copies;",
+             DELETE FROM delta_copies; DELETE FROM scratch.delta_copy_candidates;",
         )?;
         Ok(())
     }
@@ -2191,7 +2191,9 @@ impl StagedJoin<'_> {
     /// placeholder at either capture. A base copy whose claims were not read is unknown.
     fn copies_disqualified(&self) -> Result<bool> {
         let conn = self.conn();
-        if exists(conn, "SELECT 1 FROM delta_prior_unknown", &[])? {
+        if !exists(conn, "SELECT 1 FROM scratch.delta_scan_ready", &[])?
+            || exists(conn, "SELECT 1 FROM scratch.delta_scan_given_up", &[])?
+        {
             return Ok(true);
         }
         if exists(
@@ -2251,16 +2253,25 @@ impl StagedJoin<'_> {
             #[cfg(feature = "test-support")]
             crate::semantic_batch::testing::run_before_delta_copy();
             self.ctx.check_cancel()?;
-            let row: Option<(i64, String, String, String, String)> = conn
+            let row: Option<(i64, String, String, String, String, i64, i64)> = conn
                 .prepare_cached(
-                    "SELECT d.source_ord,s.language,s.path,d.record,d.bases FROM delta_copies d \
-                     JOIN sources s ON s.ord=d.source_ord WHERE d.source_ord>?1 ORDER BY d.source_ord LIMIT 1",
+                    "SELECT d.source_ord,s.language,s.path,d.record,d.bases,d.tuple_id,d.payload_id \
+                     FROM scratch.delta_copy_candidates d JOIN sources s ON s.ord=d.source_ord \
+                     WHERE d.source_ord>?1 ORDER BY d.source_ord LIMIT 1",
                 )?
                 .query_row([after], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
                 })
                 .optional()?;
-            let Some((ord, language, path, record, bases)) = row else {
+            let Some((ord, language, path, record, bases, tuple_id, payload_id)) = row else {
                 return Ok(());
             };
             after = ord;
@@ -2268,7 +2279,6 @@ impl StagedJoin<'_> {
             if sizes::sum(&[sizes::text(&record), sizes::text(&bases)])?
                 > crate::semantic_batch::delta::scan_allowance()
             {
-                conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
                 continue;
             }
             let document = native::DocumentKey {
@@ -2281,11 +2291,9 @@ impl StagedJoin<'_> {
             let captured = self.captured.doc_row(&document)?;
             let destination = self.destination.doc_row(&document)?;
             let (Some((_, captured)), Some((_, destination))) = (captured, destination) else {
-                conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
                 continue;
             };
             if !record.settled() {
-                conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
                 continue;
             }
             let bases: Vec<crate::store::delta_batch::CopyBasis> =
@@ -2306,9 +2314,11 @@ impl StagedJoin<'_> {
                 );
                 freshness.push((basis.basis_id, fresh));
             }
+            // Only a document actually copied writes to the stage, one row in place of the
+            // settled rows it would have written.
             conn.execute(
-                "UPDATE delta_copies SET freshness=?2 WHERE source_ord=?1",
-                params![ord, to_json(&freshness)?],
+                "INSERT INTO delta_copies(source_ord,tuple_id,payload_id,freshness) VALUES(?1,?2,?3,?4)",
+                params![ord, tuple_id, payload_id, to_json(&freshness)?],
             )?;
         }
     }
@@ -2324,8 +2334,8 @@ impl StagedJoin<'_> {
         let record: Option<String> = self
             .conn()
             .prepare_cached(
-                "SELECT d.record FROM delta_copies d JOIN sources s ON s.ord=d.source_ord \
-                 WHERE s.language=?1 AND s.path=?2 AND d.freshness IS NOT NULL",
+                "SELECT c.record FROM delta_copies d JOIN scratch.delta_copy_candidates c ON c.source_ord=d.source_ord \
+                 JOIN sources s ON s.ord=d.source_ord WHERE s.language=?1 AND s.path=?2",
             )?
             .query_row(params![document.language, document.path], |row| row.get(0))
             .optional()?;
@@ -3307,13 +3317,13 @@ fn stage_copy_candidates(
     let captured_pin = admitted.captured_pin();
     let parts = admitted.join_parts()?;
     let conn = parts.conn;
-    conn.execute("DELETE FROM delta_copies", [])?;
+    conn.execute_batch("DELETE FROM delta_copies; DELETE FROM scratch.delta_copy_candidates;")?;
     let Some(base) = parts.delta.as_ref() else {
         return Ok(());
     };
     if captured_pin != destination || parts.reimport_destination.is_some() {
         // No scan bounds this join's changes: every inherited document is affected.
-        conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
+        crate::store::staging::give_up_scan(conn)?;
         return Ok(());
     }
     let mut inherited = |language: &str, path: &str| -> Result<bool> {
@@ -3326,17 +3336,20 @@ fn stage_copy_candidates(
             .unwrap_or(false))
     };
     if store.delta_base_unread(base.batch_id, &mut inherited)? {
-        conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
+        crate::store::staging::give_up_scan(conn)?;
         return Ok(());
     }
-    // The delta copies' presence symbols join the base copies' before the join starts, so
-    // the scan's stage writes are not the join's output.
+    // The delta copies' presence symbols join the base copies' in the in-memory scratch.
     conn.execute(
-        "INSERT OR IGNORE INTO delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+        "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
          JOIN coverage v ON v.source_ord=c.source_ord \
          WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
         [],
     )?;
+    if !crate::store::staging::scratch_fits(conn)? {
+        crate::store::staging::give_up_scan(conn)?;
+        return Ok(());
+    }
     // One inherited document at a time, by source ordinal.
     let mut after = -1i64;
     let mut next = || -> Result<Option<(String, String)>> {
@@ -3352,9 +3365,12 @@ fn stage_copy_candidates(
             (language, path)
         }))
     };
-    let mut emit = |candidate: crate::store::delta_batch::CopyCandidate| -> Result<()> {
+    // Each candidate goes to the in-memory scratch, checked against the allowance; past it
+    // the analysis gives up and the stream stops.
+    let mut staged = 0usize;
+    let mut emit = |candidate: crate::store::delta_batch::CopyCandidate| -> Result<bool> {
         conn.prepare_cached(
-            "INSERT INTO delta_copies(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
+            "INSERT INTO scratch.delta_copy_candidates(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
         )?
         .execute(params![
             candidate.language,
@@ -3364,7 +3380,14 @@ fn stage_copy_candidates(
             candidate.record,
             to_json(&candidate.bases)?
         ])?;
-        Ok(())
+        if crate::store::staging::scratch_fits(conn)? {
+            staged += 1;
+            return Ok(true);
+        }
+        crate::store::staging::give_up_scan(conn)?;
+        #[cfg(feature = "test-support")]
+        crate::semantic_batch::testing::note_scan_give_up(staged);
+        Ok(false)
     };
     store.delta_copy_candidates(
         destination,

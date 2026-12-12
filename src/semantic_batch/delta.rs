@@ -233,12 +233,10 @@ pub(crate) fn base_artifact_pass(
         if !stage_base_artifact(conn, side)? {
             // No inherited document is assigned to it: every document it holds is replaced
             // or gone, and a copy must still see the presence its old claims gave (#1656).
-            // That read is optional, so it never fails the delta: past its own allowance, or
-            // on any failure but cancellation, the presence is unknown and nothing is copied.
-            let scanned = scan_unassigned(passes, store, base, side, &dest, conn, cargo_targets);
-            let _ = std::fs::remove_file(&dest);
-            if !scanned? {
-                conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
+            // That read is optional, in memory and within its own allowance, so it never
+            // fails the delta: on any failure but cancellation the analysis gives up.
+            if !scan_unassigned(passes, store, base, side, conn, cargo_targets)? {
+                crate::store::staging::give_up_scan(conn)?;
             }
             continue;
         }
@@ -249,6 +247,11 @@ pub(crate) fn base_artifact_pass(
         passes.budget.check()?;
         passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
     }
+    // Every skipped base copy's presence is read, unless the analysis gave up.
+    conn.execute(
+        "INSERT OR IGNORE INTO scratch.delta_scan_ready VALUES(1)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -265,25 +268,23 @@ pub(crate) fn scan_allowance() -> u64 {
 
 /// Reads an unassigned base artifact's old presence within [`scan_allowance`], with counters of
 /// its own; `Ok(false)` when it does not finish. Only cancellation and storage faults fail.
-#[allow(clippy::too_many_arguments)]
 fn scan_unassigned(
     passes: &Passes<'_>,
     store: &Store,
     base: &StagedDeltaBase,
     side: ArtifactSide<'_>,
-    dest: &Path,
     conn: &Connection,
     cargo_targets: &scip_raw::CargoTargets,
 ) -> Result<bool> {
     if side.entry.byte_length > scan_allowance() {
         return Ok(false);
     }
-    let (length, sha256) = store.copy_raw_capture(base.batch_id, side.entry.ordinal, dest)?;
-    if length != side.entry.byte_length || sha256 != side.entry.sha256 {
+    let (bytes, sha256) = store.read_raw_capture(base.batch_id, side.entry.ordinal)?;
+    if bytes.len() as u64 != side.entry.byte_length || sha256 != side.entry.sha256 {
         return Ok(false);
     }
     let mut own = BatchCounters::default();
-    match passes.scan_skipped(side, dest, conn, cargo_targets, &mut own) {
+    match passes.scan_skipped(side, &bytes, conn, cargo_targets, &mut own) {
         Ok(()) => Ok(true),
         Err(error) if is_cancel(&error) => Err(error),
         Err(error) if error.is::<rusqlite::Error>() || error.is::<std::io::Error>() => Err(error),

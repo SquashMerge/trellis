@@ -894,12 +894,14 @@ fn a_copy_analysis_past_its_allowance_copies_nothing() {
 #[test]
 fn the_copy_analysis_never_fails_a_delta_the_batch_fits() {
     type Field = fn(&mut BatchLimits) -> &mut u64;
-    let fields: [(&str, Field); 5] = [
+    let fields: [(&str, Field); 7] = [
         ("candidates", |l| &mut l.candidates),
         ("wire_fields", |l| &mut l.wire_fields),
         ("unit_expansion_bytes", |l| &mut l.unit_expansion_bytes),
         ("staged_rows", |l| &mut l.staged_rows),
         ("lookup_steps", |l| &mut l.lookup_steps),
+        ("staging_bytes", |l| &mut l.staging_bytes),
+        ("disk_growth_bytes", |l| &mut l.disk_growth_bytes),
     ];
     let attempt = |limits: BatchLimits, allowance: Option<u64>| {
         let (world, delta) = replaced_artifact_world();
@@ -910,7 +912,7 @@ fn the_copy_analysis_never_fails_a_delta_the_batch_fits() {
     };
     for (name, field) in fields {
         let mut outcomes = BTreeSet::new();
-        for shift in (2..=20).step_by(2) {
+        for shift in (2..=26).step_by(2) {
             let mut limits = BatchLimits::PRODUCTION;
             *field(&mut limits) = 1u64 << shift;
             let without = attempt(limits.clone(), Some(0));
@@ -927,6 +929,63 @@ fn the_copy_analysis_never_fails_a_delta_the_batch_fits() {
             "{name}: the sweep must include a limit the delta fits and one it does not"
         );
     }
+}
+
+/// #1656: the copy analysis keeps its scratch in memory, so with it on the stage file is never
+/// larger than with it off (allowance none), also when the analysis gives up after staging
+/// some candidates.
+#[test]
+fn the_copy_analysis_never_grows_the_stage() {
+    // Enough inherited documents that their candidates span several scratch pages.
+    let files: Vec<(String, String)> = (0..48)
+        .map(|n| {
+            (
+                format!("src/f{n:02}.js"),
+                format!("function f{n:02}(){{ }}\n"),
+            )
+        })
+        .chain([("src/b.js".to_owned(), "function beta(){ }\n".to_owned())])
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let stage_bytes = |allowance: Option<u64>| {
+        let world = world_of(&files, "javascript");
+        world.import(&world.full()).unwrap();
+        world.edit(&[("src/b.js", Some(B_EDITED))]);
+        let bytes = std::rc::Rc::new(std::cell::Cell::new(0i64));
+        let seen = bytes.clone();
+        testing::before_join_closure(move |conn| {
+            let pages: i64 = conn
+                .query_row("PRAGMA main.page_count", [], |row| row.get(0))
+                .unwrap();
+            let size: i64 = conn
+                .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+                .unwrap();
+            seen.set(pages * size);
+        });
+        testing::set_delta_scan_allowance(allowance);
+        let _ = testing::take_scan_give_ups();
+        let imported = world.import(&world.delta(&["src/b.js"]));
+        testing::set_delta_scan_allowance(None);
+        imported.unwrap();
+        (bytes.get(), testing::take_scan_give_ups())
+    };
+    let (off, _) = stage_bytes(Some(0));
+    let mut partway = false;
+    for allowance in (0..=64).map(|kib| Some(kib * 1024)).chain([None]) {
+        let (on, give_ups) = stage_bytes(allowance);
+        assert!(
+            on <= off,
+            "allowance {allowance:?}: stage {on} bytes, off {off}"
+        );
+        partway |= give_ups.iter().any(|staged| *staged > 0);
+    }
+    assert!(
+        partway,
+        "some allowance must give up after staging candidates"
+    );
 }
 
 /// #1656: a cancel during the copy walk ends the join typed `cancelled`, and nothing

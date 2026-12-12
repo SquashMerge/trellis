@@ -1509,7 +1509,10 @@ pub(super) fn discover_document(
             && scan.names(&claims)
         {
             conn.execute("INSERT OR IGNORE INTO delta_affected VALUES(?1)", [ord])?;
-            conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
+            conn.execute(
+                "DELETE FROM scratch.delta_copy_candidates WHERE source_ord=?1",
+                [ord],
+            )?;
         }
     }
     if claims.claims.is_empty() {
