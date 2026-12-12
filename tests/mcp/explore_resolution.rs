@@ -106,9 +106,14 @@ async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
             json!({"schemaVersion":1,"target":"target","kind":"file"}),
             json!([{"kind":"symbol","target":syntax_id}]),
         ),
+        // A wrong-kind miss still returns ranked suggestions: the exact file
+        // ranks first, but does not suppress other files within the edit window.
         (
             json!({"schemaVersion":1,"target":"src/lib.rs","kind":"symbol"}),
-            json!([{"kind":"file","target":"src/lib.rs"}]),
+            json!([
+                {"kind":"file","target":"src/lib.rs"},
+                {"kind":"file","target":"src/main.rs"}
+            ]),
         ),
         (
             json!({"schemaVersion":1,"target":"server","kind":"app"}),
